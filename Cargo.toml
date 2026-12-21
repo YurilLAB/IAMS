@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/iams-core",
+    "crates/iams-crypto",
+    "crates/iams-mfa",
+    "crates/iams-audit",
+    "crates/iams-oidc",
+    "crates/iams-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/YurilLAB/IAMS"
+homepage = "https://github.com/YurilLAB/IAMS"
+authors = ["YurilLAB"]
+keywords = ["iam", "oidc", "oauth2", "rbac", "security"]
+categories = ["authentication", "web-programming"]
+
+[workspace.dependencies]
+iams-core = { path = "crates/iams-core", version = "0.1.0" }
+iams-crypto = { path = "crates/iams-crypto", version = "0.1.0" }
+iams-mfa = { path = "crates/iams-mfa", version = "0.1.0" }
+iams-audit = { path = "crates/iams-audit", version = "0.1.0" }
+iams-oidc = { path = "crates/iams-oidc", version = "0.1.0" }
+
+argon2 = { version = "0.5", features = ["std"] }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "form", "query", "tracing"] }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+data-encoding = "2"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+hkdf = "0.12"
+hmac = "0.12"
+http-body-util = "0.1"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+parking_lot = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.5"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit", "timeout", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

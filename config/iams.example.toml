@@ -1,0 +1,69 @@
+# IAMS example configuration.
+#
+#   cp config/iams.example.toml iams.toml
+#   iams check-config -c iams.toml
+#   iams serve -c iams.toml
+#
+# Unknown keys are rejected, so typos fail loudly.
+
+[server]
+# Public URL clients use to reach IAMS. Must be https:// in production;
+# http:// is accepted only for localhost during development.
+issuer = "http://localhost:8080"
+bind = "127.0.0.1:8080"
+# Holds master.key, signing keys, store.json and audit.jsonl. Back it up and
+# keep it private (IAMS creates it with mode 0700).
+data_dir = "./data"
+# EdDSA (Ed25519, default) or ES256 (P-256) for newly generated signing keys.
+signing_alg = "EdDSA"
+# fsync the audit log after every record.
+audit_fsync = true
+
+[security]
+access_token_ttl_secs = 600         # 10 minutes
+id_token_ttl_secs = 600
+refresh_token_ttl_secs = 2592000    # 30 days, absolute (not extended by rotation)
+code_ttl_secs = 60
+login_ttl_secs = 600
+max_attempts_per_login = 5
+lockout_max_failures = 5
+lockout_secs = 900
+password_min_length = 12
+# OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
+argon2_memory_kib = 19456
+argon2_iterations = 2
+argon2_parallelism = 1
+
+# --- Bootstrap -------------------------------------------------------------
+# Created on first start if missing. Existing records are never overwritten,
+# so changes made through the admin API survive restarts.
+
+[[tenants]]
+slug = "acme"
+name = "Acme Pty Ltd"
+
+[[tenants.roles]]
+name = "iam-admin"
+description = "Full control of this tenant's identities"
+permissions = ["iams:*"]
+
+[[tenants.roles]]
+name = "helpdesk"
+description = "Create and manage users, but not roles or clients"
+permissions = ["iams:users:*", "iams:roles:read"]
+
+[[tenants.users]]
+username = "admin"
+email = "admin@acme.example"
+display_name = "Acme Administrator"
+# Generate with:  echo 'your passphrase' | iams hash-password
+password_hash = "REPLACE_WITH_OUTPUT_OF_iams_hash-password"
+roles = ["iam-admin"]
+
+[[tenants.clients]]
+client_id = "acme-portal"
+name = "Acme Portal"
+# Generate with:  iams new-client-secret   (omit for public clients such as SPAs)
+secret_hash = "REPLACE_WITH_OUTPUT_OF_iams_new-client-secret"
+redirect_uris = ["http://localhost:9000/callback"]
+scopes = ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin"]

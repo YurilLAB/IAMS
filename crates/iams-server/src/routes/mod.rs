@@ -1,0 +1,51 @@
+//! HTTP handlers.
+
+pub mod account;
+pub mod admin;
+pub mod oidc;
+
+use iams_core::model::{User, UserStatus};
+use serde::Serialize;
+
+/// Public view of a user: no hashes, no MFA secrets.
+#[derive(Debug, Serialize)]
+pub struct UserView {
+    /// ID.
+    pub id: String,
+    /// Username.
+    pub username: String,
+    /// E-mail.
+    pub email: Option<String>,
+    /// Display name.
+    pub display_name: Option<String>,
+    /// `active` or `disabled`.
+    pub status: UserStatus,
+    /// Role IDs.
+    pub roles: Vec<String>,
+    /// TOTP enrolled.
+    pub mfa_enabled: bool,
+    /// Unused recovery codes left.
+    pub recovery_codes_remaining: usize,
+    /// Currently locked out.
+    pub locked: bool,
+    /// Unix time.
+    pub created_at: u64,
+}
+
+impl UserView {
+    /// Build the view.
+    pub fn new(u: &User, now: u64) -> Self {
+        Self {
+            id: u.id.to_string(),
+            username: u.username.clone(),
+            email: u.email.clone(),
+            display_name: u.display_name.clone(),
+            status: u.status,
+            roles: u.roles.iter().map(ToString::to_string).collect(),
+            mfa_enabled: u.mfa.enabled(),
+            recovery_codes_remaining: u.mfa.recovery_hashes.len(),
+            locked: u.is_locked(now),
+            created_at: u.created_at,
+        }
+    }
+}

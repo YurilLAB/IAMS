@@ -1,0 +1,25 @@
+//! IAMS domain model.
+//!
+//! * [`model`] - tenants, users, roles and OAuth records.
+//! * [`permission`] / [`rbac`] - deny-by-default, tenant-isolated RBAC.
+//! * [`password`] / [`policy`] - Argon2id hashing, NIST-style password rules
+//!   and account lockout.
+//! * [`store`] - the storage trait, with an in-memory / snapshot backend in
+//!   [`memory`].
+
+pub mod clock;
+pub mod ids;
+pub mod memory;
+pub mod model;
+pub mod password;
+pub mod permission;
+pub mod policy;
+pub mod rbac;
+pub mod store;
+pub mod validate;
+
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use ids::{RoleId, TenantId, UserId};
+pub use memory::MemoryStore;
+pub use permission::Permission;
+pub use store::{Redemption, Store, StoreError};

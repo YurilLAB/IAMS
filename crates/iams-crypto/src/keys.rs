@@ -1,0 +1,360 @@
+//! Token signing keys, JWKs and key rotation.
+//!
+//! Key IDs are RFC 7638 JWK thumbprints, so a `kid` is derived from the public
+//! key itself and can never point at a different key.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{b64, hash, random};
+
+/// JWS signing algorithms IAMS supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Algorithm {
+    /// Ed25519 (RFC 8037). The default: fast, deterministic, misuse-resistant.
+    EdDSA,
+    /// ECDSA P-256 with SHA-256, for relying parties that lack Ed25519.
+    ES256,
+}
+
+impl Algorithm {
+    /// JOSE `alg` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EdDSA => "EdDSA",
+            Self::ES256 => "ES256",
+        }
+    }
+}
+
+impl fmt::Display for Algorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Algorithm {
+    type Err = KeyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "EdDSA" => Ok(Self::EdDSA),
+            "ES256" => Ok(Self::ES256),
+            _ => Err(KeyError::UnsupportedAlgorithm),
+        }
+    }
+}
+
+/// Key handling errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyError {
+    /// The key bytes are not a valid key for the algorithm.
+    #[error("invalid key material")]
+    InvalidKey,
+    /// The algorithm name is not supported.
+    #[error("unsupported signing algorithm")]
+    UnsupportedAlgorithm,
+}
+
+enum SecretKey {
+    Ed25519(ed25519_dalek::SigningKey),
+    P256(p256::ecdsa::SigningKey),
+}
+
+/// A private signing key together with its derived public key and `kid`.
+pub struct SigningKey {
+    secret: SecretKey,
+    public: VerifyingKey,
+}
+
+impl fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningKey")
+            .field("alg", &self.public.alg)
+            .field("kid", &self.public.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SigningKey {
+    /// Generate a fresh key from the OS CSPRNG.
+    pub fn generate(alg: Algorithm) -> Self {
+        loop {
+            // Any 32 bytes is a valid Ed25519 seed. For P-256 the scalar must be
+            // in [1, n-1]; a random value falls outside with probability ~2^-32,
+            // in which case we simply draw again.
+            if let Ok(key) = Self::from_secret_bytes(alg, &*random::bytes::<32>()) {
+                return key;
+            }
+        }
+    }
+
+    /// Load a key from its raw secret scalar / seed (32 bytes for both algorithms).
+    pub fn from_secret_bytes(alg: Algorithm, bytes: &[u8]) -> Result<Self, KeyError> {
+        let secret = match alg {
+            Algorithm::EdDSA => {
+                let seed: [u8; 32] = bytes.try_into().map_err(|_| KeyError::InvalidKey)?;
+                SecretKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&seed))
+            }
+            Algorithm::ES256 => SecretKey::P256(
+                p256::ecdsa::SigningKey::from_slice(bytes).map_err(|_| KeyError::InvalidKey)?,
+            ),
+        };
+        Ok(Self::from_secret(secret))
+    }
+
+    fn from_secret(secret: SecretKey) -> Self {
+        let public = match &secret {
+            SecretKey::Ed25519(k) => VerifyingKey::new(PublicKey::Ed25519(k.verifying_key())),
+            SecretKey::P256(k) => VerifyingKey::new(PublicKey::P256(*k.verifying_key())),
+        };
+        Self { secret, public }
+    }
+
+    /// Raw secret bytes for persistence. Handle with care.
+    pub fn secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        match &self.secret {
+            SecretKey::Ed25519(k) => Zeroizing::new(k.to_bytes().to_vec()),
+            SecretKey::P256(k) => Zeroizing::new(k.to_bytes().to_vec()),
+        }
+    }
+
+    /// Signing algorithm.
+    pub fn alg(&self) -> Algorithm {
+        self.public.alg
+    }
+
+    /// Key ID (RFC 7638 thumbprint).
+    pub fn kid(&self) -> &str {
+        &self.public.kid
+    }
+
+    /// Public half of this key.
+    pub fn verifying_key(&self) -> &VerifyingKey {
+        &self.public
+    }
+
+    /// Produce a JWS signature over `msg`.
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        match &self.secret {
+            SecretKey::Ed25519(k) => ed25519_dalek::Signer::sign(k, msg).to_bytes().to_vec(),
+            SecretKey::P256(k) => {
+                let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(k, msg);
+                sig.to_bytes().to_vec()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PublicKey {
+    Ed25519(ed25519_dalek::VerifyingKey),
+    P256(p256::ecdsa::VerifyingKey),
+}
+
+/// A public verification key with its JWK representation.
+#[derive(Debug, Clone)]
+pub struct VerifyingKey {
+    alg: Algorithm,
+    kid: String,
+    key: PublicKey,
+    jwk: Value,
+}
+
+impl VerifyingKey {
+    fn new(key: PublicKey) -> Self {
+        // RFC 7638: required members only, lexicographic order, no whitespace.
+        let (alg, canonical, mut jwk) = match &key {
+            PublicKey::Ed25519(k) => {
+                let x = b64::encode(k.as_bytes());
+                (
+                    Algorithm::EdDSA,
+                    format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#),
+                    json!({ "kty": "OKP", "crv": "Ed25519", "x": x }),
+                )
+            }
+            PublicKey::P256(k) => {
+                let point = k.to_sec1_point(false);
+                let x = b64::encode(point.x().expect("uncompressed point has x"));
+                let y = b64::encode(point.y().expect("uncompressed point has y"));
+                (
+                    Algorithm::ES256,
+                    format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#),
+                    json!({ "kty": "EC", "crv": "P-256", "x": x, "y": y }),
+                )
+            }
+        };
+        let kid = b64::encode(hash::sha256(canonical.as_bytes()));
+        jwk["kid"] = json!(kid);
+        jwk["alg"] = json!(alg.as_str());
+        jwk["use"] = json!("sig");
+        Self { alg, kid, key, jwk }
+    }
+
+    /// Algorithm this key is bound to.
+    pub fn alg(&self) -> Algorithm {
+        self.alg
+    }
+
+    /// Key ID (RFC 7638 thumbprint).
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// Public JWK (RFC 7517) for publication in a JWKS document.
+    pub fn jwk(&self) -> &Value {
+        &self.jwk
+    }
+
+    /// Verify a JWS signature. Ed25519 uses strict verification (rejects
+    /// small-order keys and malleable signatures).
+    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
+        match &self.key {
+            PublicKey::Ed25519(k) => ed25519_dalek::Signature::from_slice(sig)
+                .is_ok_and(|s| k.verify_strict(msg, &s).is_ok()),
+            PublicKey::P256(k) => p256::ecdsa::Signature::from_slice(sig)
+                .is_ok_and(|s| p256::ecdsa::signature::Verifier::verify(k, msg, &s).is_ok()),
+        }
+    }
+}
+
+/// The active signing key plus retired keys that are still trusted for
+/// verification while tokens they signed are alive.
+#[derive(Debug)]
+pub struct KeyRing {
+    active: SigningKey,
+    retired: Vec<VerifyingKey>,
+}
+
+impl KeyRing {
+    /// A ring with a single active key.
+    pub fn new(active: SigningKey) -> Self {
+        Self {
+            active,
+            retired: Vec::new(),
+        }
+    }
+
+    /// A ring with an active key and previously used verification keys.
+    pub fn with_retired(active: SigningKey, retired: Vec<VerifyingKey>) -> Self {
+        let retired = retired
+            .into_iter()
+            .filter(|k| k.kid != active.kid())
+            .collect();
+        Self { active, retired }
+    }
+
+    /// Key used to sign new tokens.
+    pub fn active(&self) -> &SigningKey {
+        &self.active
+    }
+
+    /// Find a verification key by `kid`.
+    pub fn find(&self, kid: &str) -> Option<&VerifyingKey> {
+        if self.active.kid() == kid {
+            return Some(self.active.verifying_key());
+        }
+        self.retired.iter().find(|k| k.kid == kid)
+    }
+
+    /// JWKS document (RFC 7517 §5) with every trusted public key.
+    pub fn jwks(&self) -> Value {
+        let mut keys = vec![self.active.verifying_key().jwk().clone()];
+        keys.extend(self.retired.iter().map(|k| k.jwk().clone()));
+        json!({ "keys": keys })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RFC 8037 Appendix A.1-A.3.
+    const RFC8037_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
+    const RFC8037_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+    const RFC8037_THUMBPRINT: &str = "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k";
+
+    fn rfc8037_key() -> SigningKey {
+        SigningKey::from_secret_bytes(Algorithm::EdDSA, &b64::decode(RFC8037_D).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ed25519_public_key_and_thumbprint_match_rfc8037() {
+        let key = rfc8037_key();
+        assert_eq!(key.verifying_key().jwk()["x"], RFC8037_X);
+        assert_eq!(key.kid(), RFC8037_THUMBPRINT);
+    }
+
+    #[test]
+    fn ed25519_signature_matches_rfc8037_a4() {
+        let key = rfc8037_key();
+        let input = "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc";
+        let expected = "hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg";
+        assert_eq!(b64::encode(key.sign(input.as_bytes())), expected);
+        assert!(
+            key.verifying_key()
+                .verify(input.as_bytes(), &b64::decode(expected).unwrap())
+        );
+    }
+
+    #[test]
+    fn sign_verify_both_algorithms() {
+        for alg in [Algorithm::EdDSA, Algorithm::ES256] {
+            let key = SigningKey::generate(alg);
+            let sig = key.sign(b"message");
+            assert!(key.verifying_key().verify(b"message", &sig), "{alg}");
+            assert!(!key.verifying_key().verify(b"messagE", &sig), "{alg}");
+            assert!(!key.verifying_key().verify(b"message", &sig[1..]), "{alg}");
+        }
+    }
+
+    #[test]
+    fn secret_bytes_round_trip() {
+        for alg in [Algorithm::EdDSA, Algorithm::ES256] {
+            let key = SigningKey::generate(alg);
+            let again = SigningKey::from_secret_bytes(alg, &key.secret_bytes()).unwrap();
+            assert_eq!(key.kid(), again.kid());
+        }
+        assert_eq!(
+            SigningKey::from_secret_bytes(Algorithm::EdDSA, &[1, 2, 3]).unwrap_err(),
+            KeyError::InvalidKey
+        );
+    }
+
+    #[test]
+    fn es256_jwk_shape() {
+        let key = SigningKey::generate(Algorithm::ES256);
+        let jwk = key.verifying_key().jwk();
+        assert_eq!(jwk["kty"], "EC");
+        assert_eq!(jwk["crv"], "P-256");
+        assert_eq!(jwk["alg"], "ES256");
+        assert_eq!(jwk["x"].as_str().unwrap().len(), 43);
+        assert_eq!(jwk["y"].as_str().unwrap().len(), 43);
+        assert!(
+            jwk.get("d").is_none(),
+            "private part must never be published"
+        );
+    }
+
+    #[test]
+    fn key_ring_lookup_and_jwks() {
+        let old = SigningKey::generate(Algorithm::EdDSA);
+        let new = SigningKey::generate(Algorithm::ES256);
+        let ring = KeyRing::with_retired(new, vec![old.verifying_key().clone()]);
+        assert!(ring.find(old.kid()).is_some());
+        assert!(ring.find(ring.active().kid()).is_some());
+        assert!(ring.find("nope").is_none());
+        assert_eq!(ring.jwks()["keys"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn debug_never_prints_secret() {
+        let key = rfc8037_key();
+        let dbg = format!("{key:?}");
+        assert!(!dbg.contains(RFC8037_D));
+    }
+}

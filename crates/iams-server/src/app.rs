@@ -1,0 +1,87 @@
+//! Application state and router.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{get, post};
+use iams_core::policy::PasswordPolicy;
+use iams_oidc::Provider;
+use iams_oidc::discovery::{
+    AUTHORIZE_PATH, DISCOVERY_PATH, JWKS_PATH, LOGIN_MFA_PATH, LOGIN_PATH, REVOKE_PATH, TOKEN_PATH,
+    USERINFO_PATH,
+};
+use tower_http::timeout::TimeoutLayer;
+
+use crate::routes::{account, admin, oidc};
+use crate::{html, http};
+
+/// Everything handlers need.
+#[derive(Debug)]
+pub struct AppState {
+    /// The identity provider.
+    pub provider: Provider,
+    /// Rules for new passwords.
+    pub password_policy: PasswordPolicy,
+    /// Issuer is HTTPS: mark cookies `Secure`, use `__Host-` names, send HSTS.
+    pub secure_cookies: bool,
+    /// Content-Security-Policy header value.
+    pub csp: String,
+}
+
+impl AppState {
+    /// Build state around a provider.
+    pub fn new(provider: Provider, password_policy: PasswordPolicy) -> Self {
+        let secure_cookies = provider.config.issuer.starts_with("https://");
+        Self {
+            provider,
+            password_policy,
+            secure_cookies,
+            csp: html::csp(),
+        }
+    }
+
+    /// Name of the cookie binding a sign-in flow to one browser.
+    pub fn flow_cookie_name(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Host-iams_flow"
+        } else {
+            "iams_flow"
+        }
+    }
+}
+
+/// Shared state handle.
+pub type Shared = Arc<AppState>;
+
+/// Maximum request body.
+pub const BODY_LIMIT: usize = 64 * 1024;
+
+/// Build the router.
+pub fn router(state: Shared) -> Router {
+    Router::new()
+        .route(DISCOVERY_PATH, get(oidc::discovery))
+        .route(JWKS_PATH, get(oidc::jwks))
+        .route(AUTHORIZE_PATH, get(oidc::authorize))
+        .route(LOGIN_PATH, post(oidc::login))
+        .route(LOGIN_MFA_PATH, post(oidc::login_second_factor))
+        .route(TOKEN_PATH, post(oidc::token))
+        .route(REVOKE_PATH, post(oidc::revoke))
+        .route(USERINFO_PATH, get(oidc::userinfo).post(oidc::userinfo))
+        .route("/healthz", get(|| async { "ok" }))
+        .nest("/admin/v1", admin::router())
+        .nest("/account/v1", account::router())
+        .layer(middleware::map_response_with_state(
+            state.clone(),
+            http::security_headers,
+        ))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .with_state(state)
+}

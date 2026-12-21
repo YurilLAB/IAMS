@@ -1,0 +1,15 @@
+//! IAMS identity provider server.
+//!
+//! The binary (`iams`) lives in `main.rs`; everything here is a library so it
+//! can be embedded and tested without a network socket.
+
+pub mod app;
+pub mod bootstrap;
+pub mod config;
+pub mod html;
+pub mod http;
+pub mod keystore;
+pub mod routes;
+pub mod runtime;
+
+pub use app::{AppState, Shared, router};

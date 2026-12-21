@@ -1,0 +1,58 @@
+//! OpenID Provider metadata and JWKS.
+
+use serde_json::{Value, json};
+
+use crate::Provider;
+
+/// Authorization endpoint path.
+pub const AUTHORIZE_PATH: &str = "/authorize";
+/// Password form target.
+pub const LOGIN_PATH: &str = "/login";
+/// Second-factor form target.
+pub const LOGIN_MFA_PATH: &str = "/login/mfa";
+/// Token endpoint path.
+pub const TOKEN_PATH: &str = "/token";
+/// Revocation endpoint path.
+pub const REVOKE_PATH: &str = "/revoke";
+/// UserInfo endpoint path.
+pub const USERINFO_PATH: &str = "/userinfo";
+/// JWKS path.
+pub const JWKS_PATH: &str = "/jwks.json";
+/// Discovery document path.
+pub const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
+
+impl Provider {
+    /// OpenID Connect Discovery 1.0 metadata.
+    pub fn discovery(&self) -> Value {
+        let iss = &self.config.issuer;
+        let url = |path: &str| format!("{iss}{path}");
+        json!({
+            "issuer": iss,
+            "authorization_endpoint": url(AUTHORIZE_PATH),
+            "token_endpoint": url(TOKEN_PATH),
+            "userinfo_endpoint": url(USERINFO_PATH),
+            "jwks_uri": url(JWKS_PATH),
+            "revocation_endpoint": url(REVOKE_PATH),
+            "response_types_supported": ["code"],
+            "response_modes_supported": ["query"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": [self.keys.active().alg().as_str()],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+            "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+            "scopes_supported": ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin"],
+            "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "tid", "preferred_username", "name", "email"],
+            "prompt_values_supported": ["login", "none"],
+            "authorization_response_iss_parameter_supported": true,
+            "request_parameter_supported": false,
+            "request_uri_parameter_supported": false,
+            "claims_parameter_supported": false,
+        })
+    }
+
+    /// Public signing keys.
+    pub fn jwks(&self) -> Value {
+        self.keys.jwks()
+    }
+}

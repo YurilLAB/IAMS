@@ -1,0 +1,19 @@
+//! Cryptographic building blocks for IAMS.
+//!
+//! Everything in this crate is deliberately small and opinionated:
+//!
+//! * one way to do each job, with no algorithm negotiation driven by input;
+//! * secrets are compared in constant time and wiped from memory on drop;
+//! * opaque tokens are stored as SHA-256 fingerprints, never in the clear;
+//! * JWTs are verified against a key ring where **the key decides the
+//!   algorithm**, so `alg: none` and algorithm-confusion attacks cannot work.
+
+pub mod b64;
+pub mod hash;
+pub mod jwt;
+pub mod keys;
+pub mod random;
+pub mod seal;
+
+pub use keys::{Algorithm, KeyError, KeyRing, SigningKey, VerifyingKey};
+pub use seal::{SealError, SealKey};

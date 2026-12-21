@@ -1,0 +1,275 @@
+//! OIDC endpoints and the browser sign-in pages.
+
+use axum::Json;
+use axum::extract::rejection::{FormRejection, QueryRejection};
+use axum::extract::{Form, Query, State};
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
+use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
+use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, parse_basic};
+use serde_json::json;
+
+use crate::app::Shared;
+use crate::html;
+use crate::http::{ApiError, ClientIp, authorization, cookie};
+
+fn cacheable_json(value: serde_json::Value) -> Response {
+    let mut res = Json(value).into_response();
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    res
+}
+
+/// `GET /.well-known/openid-configuration`
+pub async fn discovery(State(s): State<Shared>) -> Response {
+    cacheable_json(s.provider.discovery())
+}
+
+/// `GET /jwks.json`
+pub async fn jwks(State(s): State<Shared>) -> Response {
+    cacheable_json(s.provider.jwks())
+}
+
+fn error_page(status: StatusCode, message: &str) -> Response {
+    (status, Html(html::error(message))).into_response()
+}
+
+fn internal_page(e: &dyn std::fmt::Display) -> Response {
+    tracing::error!(error = %e, "internal error");
+    error_page(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "An internal error occurred. Please try again later.",
+    )
+}
+
+fn flow_cookie(s: &Shared, value: &str, max_age: u64) -> HeaderValue {
+    let secure = if s.secure_cookies { "; Secure" } else { "" };
+    let v = format!(
+        "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
+        s.flow_cookie_name()
+    );
+    HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+/// `GET /authorize`
+pub async fn authorize(
+    State(s): State<Shared>,
+    query: Result<Query<AuthorizeParams>, QueryRejection>,
+) -> Response {
+    let Ok(Query(params)) = query else {
+        return error_page(
+            StatusCode::BAD_REQUEST,
+            "The sign-in request is malformed (duplicate or invalid parameters).",
+        );
+    };
+    match s.provider.authorize(params).await {
+        Ok(AuthorizeOutcome::Login {
+            pending,
+            flow_secret,
+            client_name,
+        }) => {
+            let mut res = Html(html::login(&client_name, &pending.id, None)).into_response();
+            res.headers_mut().insert(
+                header::SET_COOKIE,
+                flow_cookie(&s, &flow_secret, s.provider.config.login_ttl),
+            );
+            res
+        }
+        Ok(AuthorizeOutcome::Reject(msg)) => error_page(StatusCode::BAD_REQUEST, msg),
+        Ok(AuthorizeOutcome::RedirectError(url)) => Redirect::to(&url).into_response(),
+        Err(e) => internal_page(&e),
+    }
+}
+
+fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
+    match outcome {
+        LoginOutcome::Redirect(url) => {
+            let mut res = Redirect::to(&url).into_response();
+            res.headers_mut()
+                .insert(header::SET_COOKIE, flow_cookie(s, "", 0));
+            res
+        }
+        LoginOutcome::PasswordForm {
+            pending_id,
+            client_name,
+            error,
+        } => (
+            StatusCode::UNAUTHORIZED,
+            Html(html::login(&client_name, &pending_id, error)),
+        )
+            .into_response(),
+        LoginOutcome::SecondFactorForm {
+            pending_id,
+            client_name,
+            error,
+        } => {
+            let status = if error.is_some() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Html(html::second_factor(&client_name, &pending_id, error)),
+            )
+                .into_response()
+        }
+        LoginOutcome::Failed(msg) => error_page(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+/// `POST /login`
+pub async fn login(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<PasswordForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The sign-in form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s.provider.submit_password(form, flow.as_deref(), ip).await {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+/// `POST /login/mfa`
+pub async fn login_second_factor(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<SecondFactorForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => {
+            return bad_page_form(&rejection, "The verification form is incomplete.");
+        }
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s
+        .provider
+        .submit_second_factor(form, flow.as_deref(), ip)
+        .await
+    {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+fn oauth_error_response(e: TokenError) -> Response {
+    match e {
+        TokenError::OAuth(OAuthError {
+            error,
+            description,
+            status,
+            basic_challenge,
+        }) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            let mut res = (
+                status,
+                Json(json!({ "error": error, "error_description": description })),
+            )
+                .into_response();
+            if basic_challenge {
+                res.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static(r#"Basic realm="iams""#),
+                );
+            }
+            res
+        }
+        TokenError::Internal(e) => {
+            tracing::error!(error = %e, "token endpoint internal error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "server_error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn bad_form(rejection: &FormRejection) -> Response {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "invalid_request", "error_description": "request body too large" })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "invalid_request",
+            "error_description": "expected an application/x-www-form-urlencoded body without duplicate parameters"
+        })),
+    )
+        .into_response()
+}
+
+fn bad_page_form(rejection: &FormRejection, message: &str) -> Response {
+    let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    error_page(status, message)
+}
+
+/// `POST /token`
+pub async fn token(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<TokenRequest>, FormRejection>,
+) -> Response {
+    let Form(req) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_form(&rejection),
+    };
+    let basic = authorization(&headers).and_then(parse_basic);
+    match s.provider.token(req, basic, ip).await {
+        Ok(tokens) => {
+            let mut res = Json(tokens).into_response();
+            res.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            res
+        }
+        Err(e) => oauth_error_response(e),
+    }
+}
+
+/// `POST /revoke`
+pub async fn revoke(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<RevokeRequest>, FormRejection>,
+) -> Response {
+    let Form(req) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_form(&rejection),
+    };
+    let basic = authorization(&headers).and_then(parse_basic);
+    match s.provider.revoke(req, basic, ip).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => oauth_error_response(e),
+    }
+}
+
+/// `GET|POST /userinfo`
+pub async fn userinfo(State(s): State<Shared>, headers: HeaderMap) -> Response {
+    match s.provider.userinfo(authorization(&headers)).await {
+        Ok(Ok(claims)) => Json(claims).into_response(),
+        Ok(Err(e)) => ApiError::bearer(e).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}

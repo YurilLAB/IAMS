@@ -1,0 +1,28 @@
+[package]
+name = "iams-oidc"
+description = "OAuth 2.0 / OpenID Connect provider logic for IAMS (authorization code + PKCE, refresh rotation, MFA sign-in)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+base64.workspace = true
+iams-audit.workspace = true
+iams-core.workspace = true
+iams-crypto.workspace = true
+iams-mfa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+url.workspace = true
+
+[dev-dependencies]
+iams-core = { workspace = true, features = ["test-util"] }
+tokio.workspace = true
+
+[lints]
+workspace = true

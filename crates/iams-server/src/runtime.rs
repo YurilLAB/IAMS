@@ -1,0 +1,138 @@
+//! Turn a [`Config`] into a running provider: keys, audit log, store, bootstrap.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome};
+use iams_core::password::PasswordHasher;
+use iams_core::policy::{LockoutPolicy, PasswordPolicy};
+use iams_core::{Clock, MemoryStore, Store, SystemClock};
+use iams_oidc::{Provider, ProviderConfig};
+
+use crate::app::AppState;
+use crate::config::Config;
+use crate::{bootstrap, keystore};
+
+/// Startup failure.
+#[derive(Debug, thiserror::Error)]
+pub enum StartupError {
+    /// Key material problem.
+    #[error(transparent)]
+    Keys(#[from] keystore::KeystoreError),
+    /// The existing audit log failed verification.
+    #[error(
+        "audit log {path} failed verification: {source}. Refusing to start: investigate, then move the file aside to begin a new chain"
+    )]
+    AuditTampered {
+        /// Path.
+        path: PathBuf,
+        /// Details.
+        source: iams_audit::AuditError,
+    },
+    /// Audit log could not be opened.
+    #[error("cannot open audit log {path}: {source}")]
+    AuditOpen {
+        /// Path.
+        path: PathBuf,
+        /// Cause.
+        source: std::io::Error,
+    },
+    /// Store snapshot problem.
+    #[error("store: {0}")]
+    Store(#[from] iams_core::StoreError),
+    /// Bootstrap problem.
+    #[error(transparent)]
+    Bootstrap(#[from] bootstrap::BootstrapError),
+    /// Bad Argon2 parameters, or the audit log rejected a write.
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Path of the audit log inside `data_dir`.
+pub fn audit_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("audit.jsonl")
+}
+
+/// Verify the audit log at `path` with the deployment's audit key.
+pub fn verify_audit_log(
+    path: &Path,
+    audit_key: &[u8; 32],
+) -> Result<iams_audit::Verified, iams_audit::AuditError> {
+    iams_audit::verify(audit_key, &iams_audit::read_jsonl(path)?)
+}
+
+/// Build the application state from configuration.
+pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let now = clock.now();
+    let data = &cfg.server.data_dir;
+
+    let secrets = keystore::load_secrets(data)?;
+    let keys = keystore::load_key_ring(data, &secrets, cfg.server.signing_alg, now)?;
+
+    let audit_file = audit_path(data);
+    let verified = verify_audit_log(&audit_file, &secrets.audit_key).map_err(|source| {
+        StartupError::AuditTampered {
+            path: audit_file.clone(),
+            source,
+        }
+    })?;
+    tracing::info!(records = verified.count, "audit log verified");
+    let sink = JsonlFileSink::open(&audit_file, cfg.server.audit_fsync).map_err(|source| {
+        StartupError::AuditOpen {
+            path: audit_file.clone(),
+            source,
+        }
+    })?;
+    let audit = Arc::new(AuditLog::new(
+        secrets.audit_key,
+        Box::new(sink),
+        verified.last.as_ref(),
+    ));
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::open(&data.join("store.json"))?);
+    bootstrap::apply(store.as_ref(), cfg, now).await?;
+
+    let sec = &cfg.security;
+    let hasher = PasswordHasher::new(
+        sec.argon2_memory_kib,
+        sec.argon2_iterations,
+        sec.argon2_parallelism,
+    )
+    .map_err(|e| StartupError::Other(e.to_string()))?;
+
+    let mut pc = ProviderConfig::new(&cfg.server.issuer);
+    pc.access_token_ttl = sec.access_token_ttl_secs;
+    pc.id_token_ttl = sec.id_token_ttl_secs;
+    pc.refresh_token_ttl = sec.refresh_token_ttl_secs;
+    pc.code_ttl = sec.code_ttl_secs;
+    pc.login_ttl = sec.login_ttl_secs;
+    pc.max_attempts_per_login = sec.max_attempts_per_login;
+    pc.lockout = LockoutPolicy {
+        max_failures: sec.lockout_max_failures,
+        lock_secs: sec.lockout_secs,
+    };
+
+    let provider = Provider {
+        store,
+        keys: Arc::new(keys),
+        clock,
+        hasher,
+        seal: Arc::new(secrets.seal),
+        audit,
+        config: pc,
+    };
+    provider
+        .record(
+            Event::new("system", "system.start", Outcome::Success)
+                .detail("version", env!("CARGO_PKG_VERSION"))
+                .detail("kid", provider.keys.active().kid()),
+        )
+        .map_err(|e| StartupError::Other(e.to_string()))?;
+
+    let policy = PasswordPolicy {
+        min_len: sec.password_min_length,
+        ..PasswordPolicy::default()
+    };
+    Ok(AppState::new(provider, policy))
+}

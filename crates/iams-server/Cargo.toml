@@ -1,0 +1,42 @@
+[package]
+name = "iams-server"
+description = "IAMS identity provider server: OIDC endpoints, sign-in pages, admin and account APIs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "iams"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+iams-audit.workspace = true
+iams-core.workspace = true
+iams-crypto.workspace = true
+iams-mfa.workspace = true
+iams-oidc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+iams-core = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+tower.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

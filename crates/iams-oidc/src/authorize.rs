@@ -1,0 +1,165 @@
+//! `GET /authorize`: validate the request and start a sign-in flow.
+
+use iams_core::model::{LoginStage, PendingAuthorization};
+use iams_crypto::{hash, random};
+use serde::Deserialize;
+
+use crate::{Provider, ProviderError, parse_scopes, redirect_with};
+
+/// Query parameters of an authorization request.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthorizeParams {
+    /// Must be `code`.
+    pub response_type: Option<String>,
+    /// Client ID.
+    pub client_id: Option<String>,
+    /// Must exactly match a registered URI.
+    pub redirect_uri: Option<String>,
+    /// Requested scopes.
+    pub scope: Option<String>,
+    /// Opaque client state.
+    pub state: Option<String>,
+    /// OIDC nonce.
+    pub nonce: Option<String>,
+    /// PKCE challenge.
+    pub code_challenge: Option<String>,
+    /// Must be `S256`.
+    pub code_challenge_method: Option<String>,
+    /// `none` is answered with `login_required` (no SSO sessions yet).
+    pub prompt: Option<String>,
+    /// Request objects are not supported.
+    pub request: Option<String>,
+    /// Request URIs are not supported.
+    pub request_uri: Option<String>,
+}
+
+/// What the HTTP layer should do next.
+#[derive(Debug)]
+pub enum AuthorizeOutcome {
+    /// Show the sign-in form. `flow_secret` must be set as an HttpOnly cookie
+    /// so the form can only be completed by this browser.
+    Login {
+        /// The stored flow.
+        pending: Box<PendingAuthorization>,
+        /// Cookie value.
+        flow_secret: String,
+        /// Client display name.
+        client_name: String,
+    },
+    /// The client or redirect URI is invalid: show an error page and
+    /// **never** redirect (RFC 6749 §4.1.2.1).
+    Reject(&'static str),
+    /// Redirect an OAuth error response back to the (validated) client.
+    RedirectError(String),
+}
+
+const MAX_STATE_LEN: usize = 1024;
+const MAX_NONCE_LEN: usize = 512;
+
+impl Provider {
+    /// Validate an authorization request.
+    pub async fn authorize(&self, p: AuthorizeParams) -> Result<AuthorizeOutcome, ProviderError> {
+        let Some(client_id) = p.client_id.as_deref() else {
+            return Ok(AuthorizeOutcome::Reject(
+                "The request is missing client_id.",
+            ));
+        };
+        let Some(client) = self.store.client(client_id).await? else {
+            return Ok(AuthorizeOutcome::Reject("Unknown application."));
+        };
+        let Some(redirect_uri) = p.redirect_uri.as_deref() else {
+            return Ok(AuthorizeOutcome::Reject(
+                "The request is missing redirect_uri.",
+            ));
+        };
+        if !client.redirect_uris.iter().any(|r| r == redirect_uri) {
+            return Ok(AuthorizeOutcome::Reject(
+                "The redirect_uri is not registered for this application.",
+            ));
+        }
+
+        // From here on errors go back to the client.
+        let state = p.state.as_deref().filter(|s| s.len() <= MAX_STATE_LEN);
+        let fail = |error: &str, description: &str| {
+            let mut params = vec![("error", error), ("error_description", description)];
+            if let Some(s) = state {
+                params.push(("state", s));
+            }
+            params.push(("iss", self.config.issuer.as_str()));
+            Ok(AuthorizeOutcome::RedirectError(redirect_with(
+                redirect_uri,
+                &params,
+            )))
+        };
+
+        if p.state.as_ref().is_some_and(|s| s.len() > MAX_STATE_LEN) {
+            return fail("invalid_request", "state is too long");
+        }
+        if p.request.is_some() {
+            return fail("request_not_supported", "request objects are not supported");
+        }
+        if p.request_uri.is_some() {
+            return fail("request_uri_not_supported", "request_uri is not supported");
+        }
+        if p.response_type.as_deref() != Some("code") {
+            return fail(
+                "unsupported_response_type",
+                "only response_type=code is supported",
+            );
+        }
+        let scopes = parse_scopes(p.scope.as_deref().unwrap_or_default());
+        if scopes.is_empty() {
+            return fail("invalid_scope", "scope is required");
+        }
+        if scopes.iter().any(|s| !client.allowed_scopes.contains(s)) {
+            return fail(
+                "invalid_scope",
+                "a requested scope is not allowed for this client",
+            );
+        }
+        let Some(challenge) = p.code_challenge.as_deref() else {
+            return fail("invalid_request", "PKCE code_challenge is required");
+        };
+        if p.code_challenge_method.as_deref() != Some("S256") {
+            return fail("invalid_request", "code_challenge_method must be S256");
+        }
+        let challenge_ok = challenge.len() == 43
+            && challenge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !challenge_ok {
+            return fail("invalid_request", "code_challenge is malformed");
+        }
+        if p.nonce.as_ref().is_some_and(|n| n.len() > MAX_NONCE_LEN) {
+            return fail("invalid_request", "nonce is too long");
+        }
+        if p.prompt
+            .as_deref()
+            .is_some_and(|pr| pr.split(' ').any(|x| x == "none"))
+        {
+            return fail("login_required", "interactive sign-in is required");
+        }
+
+        let flow_secret = random::token();
+        let pending = PendingAuthorization {
+            id: random::token(),
+            flow_fingerprint: hash::fingerprint(&flow_secret),
+            client_id: client.client_id.clone(),
+            tenant_id: client.tenant_id,
+            redirect_uri: redirect_uri.to_string(),
+            scopes,
+            state: p.state,
+            nonce: p.nonce,
+            code_challenge: challenge.to_string(),
+            stage: LoginStage::Password,
+            attempts: 0,
+            expires_at: self.now() + self.config.login_ttl,
+        };
+        self.store.put_pending(pending.clone()).await?;
+        Ok(AuthorizeOutcome::Login {
+            pending: Box::new(pending),
+            flow_secret,
+            client_name: client.name,
+        })
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "iams-mfa"
+description = "Multi-factor authentication for IAMS: RFC 6238 TOTP with replay protection and recovery codes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+hmac.workspace = true
+iams-crypto.workspace = true
+serde.workspace = true
+sha1.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
