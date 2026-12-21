@@ -101,6 +101,21 @@ impl OAuthError {
     fn invalid_grant(description: &'static str) -> Self {
         Self::new("invalid_grant", description)
     }
+
+    /// `invalid_request` with a description.
+    pub fn invalid_request(description: &'static str) -> Self {
+        Self::new("invalid_request", description)
+    }
+
+    /// A public client called an endpoint reserved for confidential clients.
+    pub fn invalid_client_public() -> Self {
+        Self {
+            error: "invalid_client",
+            description: "this endpoint requires a confidential client",
+            status: 401,
+            basic_challenge: false,
+        }
+    }
 }
 
 /// Token endpoint failure.

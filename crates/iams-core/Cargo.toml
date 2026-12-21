@@ -11,7 +11,7 @@ authors.workspace = true
 [features]
 # Exposes deliberately weak Argon2 parameters so downstream test suites run fast.
 # Never enable in production builds.
-test-util = []
+test-util = ["dep:tokio"]
 
 [dependencies]
 argon2.workspace = true
@@ -21,6 +21,7 @@ rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 

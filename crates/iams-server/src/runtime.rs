@@ -8,9 +8,10 @@ use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_oidc::{Provider, ProviderConfig};
+use iams_store_postgres::{PostgresOptions, PostgresStore};
 
 use crate::app::AppState;
-use crate::config::Config;
+use crate::config::{Backend, Config};
 use crate::{bootstrap, keystore};
 
 /// Startup failure.
@@ -90,7 +91,26 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
         verified.last.as_ref(),
     ));
 
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::open(&data.join("store.json"))?);
+    let store: Arc<dyn Store> = match cfg.storage.backend {
+        Backend::File => Arc::new(MemoryStore::open(&data.join("store.json"))?),
+        Backend::Postgres => {
+            let var = &cfg.storage.database_url_env;
+            let url = std::env::var(var).map_err(|_| {
+                StartupError::Other(format!("storage.backend is postgres but ${var} is not set"))
+            })?;
+            let pg = PostgresStore::connect(
+                &url,
+                PostgresOptions {
+                    max_connections: cfg.storage.max_connections,
+                    schema: cfg.storage.schema.clone(),
+                    ..PostgresOptions::default()
+                },
+            )
+            .await?;
+            tracing::info!("connected to PostgreSQL");
+            Arc::new(pg)
+        }
+    };
     bootstrap::apply(store.as_ref(), cfg, now).await?;
 
     let sec = &cfg.security;
@@ -136,5 +156,12 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
         min_len: sec.password_min_length,
         ..PasswordPolicy::default()
     };
-    Ok(AppState::new(provider, policy))
+    let mut state = AppState::new(provider, policy).with_trusted_proxies(
+        cfg.trusted_proxies()
+            .map_err(|e| StartupError::Other(e.to_string()))?,
+    );
+    if sec.rate_limit_per_minute > 0 {
+        state = state.with_rate_limit(sec.rate_limit_per_minute, sec.rate_limit_burst);
+    }
+    Ok(state)
 }

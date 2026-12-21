@@ -27,6 +27,7 @@ pub mod authorize;
 pub mod bearer;
 pub mod claims;
 pub mod discovery;
+pub mod introspect;
 pub mod login;
 pub mod token;
 

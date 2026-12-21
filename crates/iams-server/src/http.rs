@@ -1,12 +1,13 @@
 //! Shared HTTP plumbing: client IP, cookies, security headers, JSON errors.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::Json;
-use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use iams_core::StoreError;
 use iams_oidc::ProviderError;
@@ -14,8 +15,14 @@ use iams_oidc::bearer::BearerError;
 use serde_json::json;
 
 use crate::app::Shared;
+use crate::limits;
 
-/// The TCP peer address, for audit records. Proxy headers are not trusted.
+/// The client address after trusted-proxy resolution (set by [`resolve_ip`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedIp(pub IpAddr);
+
+/// The client address for audit records: the resolved address, or the TCP
+/// peer when no resolution ran.
 #[derive(Debug, Clone)]
 pub struct ClientIp(pub Option<String>);
 
@@ -23,13 +30,53 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(addr)| addr.ip().to_string()),
-        ))
+        let ip = parts
+            .extensions
+            .get::<ResolvedIp>()
+            .map(|r| r.0)
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|ConnectInfo(addr)| addr.ip())
+            });
+        Ok(Self(ip.map(|i| i.to_string())))
     }
+}
+
+/// Middleware: work out the real client address once per request.
+pub async fn resolve_ip(State(state): State<Shared>, mut req: Request, next: Next) -> Response {
+    if let Some(peer) = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| a.ip())
+    {
+        let ip = limits::resolve_client_ip(peer, req.headers(), &state.trusted_proxies);
+        req.extensions_mut().insert(ResolvedIp(ip));
+    }
+    next.run(req).await
+}
+
+/// Middleware: per-client rate limit for sensitive endpoints.
+pub async fn rate_limit(State(state): State<Shared>, req: Request, next: Next) -> Response {
+    let ip = req.extensions().get::<ResolvedIp>().map(|r| r.0);
+    if let (Some(limiter), Some(ip)) = (&state.limiter, ip)
+        && let Err(wait) = limiter.check(ip)
+    {
+        tracing::warn!(%ip, path = %req.uri().path(), "rate limited");
+        let secs = wait.as_secs().max(1);
+        let mut res = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("too many requests; retry in {secs}s"),
+        )
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
+    }
+    next.run(req).await
 }
 
 /// Read one cookie from the request.
@@ -146,7 +193,7 @@ impl ApiError {
         let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::UNAUTHORIZED);
         let (code, message) = match e {
             BearerError::Missing => ("unauthorized", "bearer token required"),
-            BearerError::InvalidToken(_) | BearerError::InactiveUser => {
+            BearerError::InvalidToken(_) | BearerError::InactiveUser | BearerError::Revoked => {
                 ("invalid_token", "token is invalid or expired")
             }
             BearerError::InsufficientScope(_) => {

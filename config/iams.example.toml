@@ -18,6 +18,19 @@ data_dir = "./data"
 signing_alg = "EdDSA"
 # fsync the audit log after every record.
 audit_fsync = true
+# Reverse proxies allowed to set X-Forwarded-For (CIDR). Leave empty when
+# IAMS is reached directly; never list networks your users are on.
+trusted_proxies = []
+
+[storage]
+# "file": in-memory with an atomic JSON snapshot in data_dir (single instance).
+# "postgres": required when running more than one IAMS instance.
+backend = "file"
+# For postgres, the connection URL is read from this environment variable so
+# credentials never appear in this file, e.g.
+#   IAMS_DATABASE_URL=postgres://iams:secret@db.internal/iams?sslmode=require
+database_url_env = "IAMS_DATABASE_URL"
+max_connections = 10
 
 [security]
 access_token_ttl_secs = 600         # 10 minutes
@@ -27,6 +40,8 @@ code_ttl_secs = 60
 login_ttl_secs = 600
 step_up_max_age_secs = 600          # MFA changes need a sign-in this recent
 login_min_response_ms = 400         # every sign-in submission takes at least this long (anti-enumeration)
+rate_limit_per_minute = 60          # per client IP (per /64 for IPv6) on sign-in/token endpoints; 0 disables
+rate_limit_burst = 20
 max_attempts_per_login = 5
 lockout_max_failures = 5
 lockout_secs = 900

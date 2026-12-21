@@ -38,6 +38,7 @@ pub fn router() -> Router<Shared> {
         .route("/mfa/totp/confirm", post(totp_confirm))
         .route("/mfa/totp/disable", post(totp_disable))
         .route("/mfa/recovery-codes", post(regenerate_recovery_codes))
+        .route("/sessions/revoke", post(sign_out_everywhere))
 }
 
 async fn caller(s: &Shared, headers: &HeaderMap) -> Result<Authenticated, ApiError> {
@@ -169,7 +170,7 @@ async fn change_password(
     let now = s.provider.now();
     user.release_attempt();
     user.password_hash = Some(s.provider.hash_secret(&req.new_password).await?);
-    user.updated_at = now;
+    user.revoke_access_tokens(now);
     s.provider.store.update_user(user.clone()).await?;
     // Sign out every other session.
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
@@ -346,4 +347,27 @@ async fn regenerate_recovery_codes(
         "note": "all previous recovery codes are now invalid",
     }))
     .into_response())
+}
+
+/// Sign out everywhere: revoke every refresh token and every access token
+/// issued so far (including the one making this call).
+async fn sign_out_everywhere(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let auth = caller(&s, &headers).await?;
+    let mut user = auth.user;
+    let now = s.provider.now();
+    user.revoke_access_tokens(now.saturating_add(1));
+    s.provider.store.update_user(user.clone()).await?;
+    let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
+    s.provider.record(
+        event(&user, "account.sessions_revoked", Outcome::Success, ip)
+            .detail("revoked_refresh_tokens", revoked),
+    )?;
+    Ok(
+        Json(json!({ "status": "signed out everywhere", "revoked_refresh_tokens": revoked }))
+            .into_response(),
+    )
 }

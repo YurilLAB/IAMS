@@ -35,12 +35,16 @@ pub async fn harness() -> H {
 /// Harness with a specific hasher. A slower hasher widens race windows so
 /// concurrency tests are deterministic.
 pub async fn harness_with(hasher: PasswordHasher) -> H {
-    harness_with_store(hasher, MemoryStore::new()).await
+    harness_with_arc(hasher, default_store().await).await
 }
 
-/// Harness over a specific store (e.g. one with simulated write latency).
+/// Harness over a specific in-memory store (e.g. with simulated latency).
 pub async fn harness_with_store(hasher: PasswordHasher, store: MemoryStore) -> H {
-    let store: Arc<dyn Store> = Arc::new(store);
+    harness_with_arc(hasher, Arc::new(store)).await
+}
+
+/// Harness over any store.
+pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> H {
     let clock = Arc::new(ManualClock::new(START));
     let audit = Arc::new(MemorySink::default());
     let tenant = Tenant {
@@ -226,4 +230,34 @@ pub async fn sign_in_web(h: &H, scope: &str) -> TokenResponse {
     )
     .await
     .unwrap()
+}
+
+/// Store for protocol tests: in-memory by default; a fresh PostgreSQL schema
+/// when `IAMS_TEST_STORE=postgres` (and `IAMS_TEST_DATABASE_URL`) are set, so
+/// every protocol and attack test can be run against both backends.
+pub async fn default_store() -> std::sync::Arc<dyn iams_core::Store> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if std::env::var("IAMS_TEST_STORE").as_deref() == Ok("postgres") {
+        let url = std::env::var("IAMS_TEST_DATABASE_URL")
+            .expect("IAMS_TEST_STORE=postgres needs IAMS_TEST_DATABASE_URL");
+        let schema = format!(
+            "p{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
+        let store = iams_store_postgres::PostgresStore::connect(
+            &url,
+            iams_store_postgres::PostgresOptions {
+                max_connections: 4,
+                schema: Some(schema),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect to test database");
+        std::sync::Arc::new(store)
+    } else {
+        std::sync::Arc::new(iams_core::MemoryStore::new())
+    }
 }

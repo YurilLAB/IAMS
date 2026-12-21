@@ -86,6 +86,22 @@ impl PasswordHasher {
             .is_ok()
     }
 
+    /// Whether a stored hash uses different parameters (or algorithm/version)
+    /// than this hasher, so it should be upgraded at the next sign-in.
+    pub fn needs_rehash(&self, phc: &str) -> bool {
+        let Ok(parsed) = PasswordHash::new(phc) else {
+            return true;
+        };
+        let Ok(params) = Params::try_from(&parsed) else {
+            return true;
+        };
+        parsed.algorithm != Algorithm::Argon2id.ident()
+            || parsed.version != Some(Version::V0x13.into())
+            || params.m_cost() != self.params.m_cost()
+            || params.t_cost() != self.params.t_cost()
+            || params.p_cost() != self.params.p_cost()
+    }
+
     /// Burn the same work as a real verification and return `false`. Call this
     /// when the account does not exist, is disabled or locked, so response
     /// timing does not reveal which.
@@ -137,6 +153,15 @@ mod tests {
         .to_string();
         assert!(!h.verify("pw", &argon2i));
         assert!(h.hash(&"x".repeat(MAX_INPUT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn detects_outdated_hashes() {
+        let current = PasswordHasher::insecure_fast_for_tests();
+        let old = PasswordHasher::new(128, 2, 1).unwrap();
+        assert!(!current.needs_rehash(&current.hash("pw").unwrap()));
+        assert!(current.needs_rehash(&old.hash("pw").unwrap()));
+        assert!(current.needs_rehash("garbage"));
     }
 
     #[test]

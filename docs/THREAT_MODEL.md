@@ -53,6 +53,10 @@ This document lists what IAMS defends against, how, and what it currently does
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
 | Audit tampering | HMAC hash chain; startup and CLI verification; server refuses to start on a broken chain | yes |
 | Request flooding (body) | 64 KiB body limit; 30 s request timeout | yes |
+| Online guessing / credential stuffing at volume | Per-client token-bucket rate limit on sign-in, token, revoke and introspection endpoints (IPv6 keyed per /64) | yes |
+| Spoofed client address | `X-Forwarded-For` honoured only from configured trusted proxies, read right-to-left; client-written entries cannot influence the result | yes |
+| Stolen access token after revocation | Per-user `tokens_valid_after`; enforced by IAMS APIs and introspection | yes |
+| Token probing by other tenants | Introspection requires a confidential client and only describes same-tenant tokens; refresh tokens only to their own client | yes |
 | Vulnerable dependencies | `cargo audit` in CI | CI |
 
 ## How this is tested
@@ -70,30 +74,29 @@ This document lists what IAMS defends against, how, and what it currently does
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
   single use, tenant isolation) are deliberately broken to confirm the suite fails.
 
-## Known gaps (v0.1)
+## Known gaps
 
-These are accepted for the foundation release and tracked in the roadmap:
+Tracked in the roadmap:
 
-- **Access tokens can't be revoked** before expiry (10 min default). Disabled users
-  are still refused by IAMS's own APIs immediately, but third-party resource
-  servers that only verify the JWT will accept it until `exp`. Planned:
-  introspection (RFC 7662) and short-TTL guidance.
-- **No IP-based rate limiting.** Lockout is per account, which lets an attacker
-  lock out a known user (a denial-of-service trade-off). Planned: per-IP and
-  per-tenant throttling, and progressive delays instead of hard locks.
-- **Audit tail truncation** is not detectable on its own. Mitigation: ship the
-  `last MAC` from `iams audit verify` to an external system, or use append-only
-  storage. Planned: periodic external anchoring.
+- **Local-only JWT validation.** Resource servers that verify access tokens
+  themselves (without `/introspect`) accept a revoked token until `exp`
+  (10 minutes by default). Use introspection where that matters.
+- **Lockout DoS.** Lockout is per account, so anyone can lock out a known
+  username for `lockout_secs`. Rate limiting reduces this; progressive delays
+  and risk-based challenges are planned.
+- **Audit tail truncation** isn't detectable on its own. Ship the `last MAC`
+  from `iams audit verify` to an external system, or use append-only storage.
+  External anchoring is planned. With several instances, each keeps its own
+  audit chain.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets and
-  re-MAC the audit log. Planned: KMS/HSM-backed keys and separate audit-signing keys.
-- **Single node.** `MemoryStore` isn't shared across instances. Planned: PostgreSQL.
-- **No SSO session.** Every authorization requests a fresh sign-in (`prompt=none`
-  returns `login_required`).
-- **Proxy awareness.** The audit log records the TCP peer address; behind a
-  reverse proxy that is the proxy's IP. Planned: trusted-proxy configuration.
+  re-MAC the audit log. KMS/HSM-backed keys and separate audit-signing keys
+  are planned.
+- **No SSO session.** Every authorization requests a fresh sign-in
+  (`prompt=none` returns `login_required`).
 - **Breached-password screening** is limited to a small built-in list.
-  Planned: k-anonymity HIBP check and a configurable list.
 - **No WebAuthn / passkeys** yet.
+- **Rate limits are per instance.** Behind a load balancer, the effective
+  limit is multiplied by the number of instances.
 
 ## Reporting
 

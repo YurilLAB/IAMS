@@ -336,6 +336,33 @@ impl Store for MemoryStore {
         Ok(self.durable.read().clients.get(client_id).cloned())
     }
 
+    async fn update_client(&self, client: OAuthClient) -> Result<(), StoreError> {
+        self.mutate(|d| {
+            let existing = d
+                .clients
+                .get(&client.client_id)
+                .ok_or(StoreError::NotFound)?;
+            if existing.tenant_id != client.tenant_id {
+                return Err(StoreError::Invalid("tenant is immutable".into()));
+            }
+            d.clients.insert(client.client_id.clone(), client);
+            Ok(())
+        })
+    }
+
+    async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError> {
+        let mut clients: Vec<OAuthClient> = self
+            .durable
+            .read()
+            .clients
+            .values()
+            .filter(|c| c.tenant_id == tenant)
+            .cloned()
+            .collect();
+        clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+        Ok(clients)
+    }
+
     async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
         let mut e = self.ephemeral.lock();
         if e.pending.contains_key(&pending.id) {
@@ -459,6 +486,10 @@ impl Store for MemoryStore {
             Ok(before - d.refresh.len())
         })?;
         Ok(removed)
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 
@@ -793,6 +824,30 @@ mod tests {
             s.tenant_by_slug("globex").await.unwrap().is_none(),
             "a failed write must not be visible"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn passes_the_store_conformance_suite() {
+        crate::conformance::run(|| async {
+            std::sync::Arc::new(MemoryStore::new()) as std::sync::Arc<dyn Store>
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn passes_the_conformance_suite_with_a_snapshot_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        crate::conformance::run(|| {
+            let path = dir.path().join(format!(
+                "s{}.json",
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            async move {
+                std::sync::Arc::new(MemoryStore::open(&path).unwrap()) as std::sync::Arc<dyn Store>
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -99,6 +99,11 @@ pub struct User {
     pub pending_since: Option<u64>,
     /// Locked out until this Unix time.
     pub locked_until: Option<u64>,
+    /// Access tokens issued before this Unix time are no longer accepted.
+    /// Moved forward by disabling, password change, MFA reset and "sign out
+    /// everywhere", which makes JWT access tokens revocable in practice.
+    #[serde(default)]
+    pub tokens_valid_after: u64,
     /// Unix time.
     pub created_at: u64,
     /// Unix time.
@@ -127,6 +132,7 @@ impl User {
             pending_attempts: 0,
             pending_since: None,
             locked_until: None,
+            tokens_valid_after: 0,
             created_at: now,
             updated_at: now,
             version: 0,
@@ -136,6 +142,26 @@ impl User {
     /// Whether the account is enabled.
     pub fn is_active(&self) -> bool {
         self.status == UserStatus::Active
+    }
+
+    /// Whether an access token issued at `iat` is still honoured.
+    pub fn accepts_token_issued_at(&self, iat: u64) -> bool {
+        iat >= self.tokens_valid_after
+    }
+
+    /// Invalidate every access token issued before `now`.
+    pub fn revoke_access_tokens(&mut self, now: u64) {
+        self.tokens_valid_after = self.tokens_valid_after.max(now);
+        self.updated_at = now;
+    }
+
+    /// Clear lockout state (administrative unlock).
+    pub fn unlock(&mut self, now: u64) {
+        self.failed_logins = 0;
+        self.pending_attempts = 0;
+        self.pending_since = None;
+        self.locked_until = None;
+        self.updated_at = now;
     }
 
     /// Whether sign-in is currently blocked by the lockout policy.

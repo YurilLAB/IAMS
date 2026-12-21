@@ -8,6 +8,8 @@
 //!   [`memory`].
 
 pub mod clock;
+#[cfg(any(test, feature = "test-util"))]
+pub mod conformance;
 pub mod ids;
 pub mod memory;
 pub mod model;

@@ -5,36 +5,9 @@
 
 mod common;
 
-use axum::http::{Method, StatusCode, header};
+use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::json;
-
-async fn user_id(t: &T, name: &str) -> String {
-    t.store
-        .user_by_username(t.tenant, name)
-        .await
-        .unwrap()
-        .unwrap()
-        .id
-        .to_string()
-}
-
-async fn refresh(t: &T, refresh_token: &str) -> serde_json::Value {
-    let r = send(
-        t,
-        post_form(
-            "/token",
-            form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-            ]),
-            &[(header::AUTHORIZATION, basic(t))],
-        ),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    r.json()
-}
 
 #[tokio::test]
 async fn lower_privileged_admins_cannot_disable_or_enable_their_superiors() {

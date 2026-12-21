@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
+use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
 use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, parse_basic};
 use serde_json::json;
@@ -271,5 +272,37 @@ pub async fn userinfo(State(s): State<Shared>, headers: HeaderMap) -> Response {
         Ok(Ok(claims)) => Json(claims).into_response(),
         Ok(Err(e)) => ApiError::bearer(e).into_response(),
         Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// `POST /introspect` (RFC 7662)
+pub async fn introspect(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    form: Result<Form<IntrospectRequest>, FormRejection>,
+) -> Response {
+    let Form(req) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_form(&rejection),
+    };
+    let basic = authorization(&headers).and_then(parse_basic);
+    match s.provider.introspect(req, basic).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => oauth_error_response(e),
+    }
+}
+
+/// `GET /readyz`: 200 when storage answers, 503 otherwise.
+pub async fn readyz(State(s): State<Shared>) -> Response {
+    match s.provider.store.ping().await {
+        Ok(()) => Json(json!({ "status": "ready" })).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "readiness check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable" })),
+            )
+                .into_response()
+        }
     }
 }

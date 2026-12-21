@@ -16,6 +16,9 @@ pub struct Config {
     /// Security tunables.
     #[serde(default)]
     pub security: SecurityConfig,
+    /// Where identities and tokens are stored.
+    #[serde(default)]
+    pub storage: StorageConfig,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
@@ -39,6 +42,9 @@ pub struct ServerConfig {
     /// fsync the audit log after every record.
     #[serde(default = "yes")]
     pub audit_fsync: bool,
+    /// Reverse proxies (CIDR) whose `X-Forwarded-For` is trusted.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 /// `[security]`
@@ -59,6 +65,10 @@ pub struct SecurityConfig {
     pub step_up_max_age_secs: u64,
     /// Minimum duration of every sign-in form submission (timing-attack floor).
     pub login_min_response_ms: u64,
+    /// Sustained requests per minute per client to sign-in/token endpoints (0 disables).
+    pub rate_limit_per_minute: u32,
+    /// Burst size for the rate limit.
+    pub rate_limit_burst: u32,
     /// Failed attempts per sign-in flow.
     pub max_attempts_per_login: u32,
     /// Failures before an account locks.
@@ -85,6 +95,8 @@ impl Default for SecurityConfig {
             login_ttl_secs: 600,
             step_up_max_age_secs: 600,
             login_min_response_ms: 400,
+            rate_limit_per_minute: 60,
+            rate_limit_burst: 20,
             max_attempts_per_login: 5,
             lockout_max_failures: 5,
             lockout_secs: 900,
@@ -92,6 +104,42 @@ impl Default for SecurityConfig {
             argon2_memory_kib: 19 * 1024,
             argon2_iterations: 2,
             argon2_parallelism: 1,
+        }
+    }
+}
+
+/// Storage backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// In-memory with an all-or-nothing JSON snapshot in `data_dir`. Single node.
+    File,
+    /// PostgreSQL. Required for more than one IAMS instance.
+    Postgres,
+}
+
+/// `[storage]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StorageConfig {
+    /// Which backend.
+    pub backend: Backend,
+    /// Environment variable holding the PostgreSQL URL. The URL itself is
+    /// never read from the config file, so credentials stay out of it.
+    pub database_url_env: String,
+    /// Connection pool size.
+    pub max_connections: u32,
+    /// Optional PostgreSQL schema (default `public`).
+    pub schema: Option<String>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            backend: Backend::File,
+            database_url_env: "IAMS_DATABASE_URL".into(),
+            max_connections: 10,
+            schema: None,
         }
     }
 }
@@ -210,6 +258,18 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Parsed `server.trusted_proxies`.
+    pub fn trusted_proxies(&self) -> Result<Vec<crate::limits::Cidr>, ConfigError> {
+        self.server
+            .trusted_proxies
+            .iter()
+            .map(|c| {
+                c.parse()
+                    .map_err(|e| ConfigError::Invalid(format!("server.trusted_proxies: {e}")))
+            })
+            .collect()
+    }
+
     /// Whether the issuer is served over HTTPS.
     pub fn is_https(&self) -> bool {
         self.server.issuer.starts_with("https://")
@@ -233,7 +293,16 @@ impl Config {
                 );
             }
         }
+        self.trusted_proxies()?;
+        if self.storage.backend == Backend::Postgres
+            && (self.storage.database_url_env.is_empty() || self.storage.max_connections == 0)
+        {
+            return bad("storage: database_url_env and max_connections are required for postgres");
+        }
         let s = &self.security;
+        if s.rate_limit_per_minute > 0 && s.rate_limit_burst == 0 {
+            return bad("security.rate_limit_burst must be at least 1");
+        }
         if s.password_min_length < 8 {
             return bad("security.password_min_length must be at least 8");
         }
@@ -309,10 +378,29 @@ mod tests {
             "[server]\nissuer = \"https://id.example.com\"\n[security]\npassword_min_length = 4",
             "[server]\nissuer = \"https://id.example.com\"\n[security]\nargon2_memory_kib = 1024",
             "[server]\nissuer = \"https://id.example.com\"\n[security]\naccess_token_tll_secs = 60",
+            "[server]\nissuer = \"https://id.example.com\"\ntrusted_proxies = [\"10.0.0.0/40\"]",
             "[server]\nissuer = \"https://id.example.com\"\n[[tenants]]\nslug=\"a\"\nname=\"A\"\n[[tenants.users]]\nusername=\"x\"\npassword_hash=\"hunter2\"",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn storage_defaults_and_postgres() {
+        assert_eq!(Config::parse(MIN).unwrap().storage.backend, Backend::File);
+        let pg = Config::parse(&format!(
+            "{MIN}\n[storage]\nbackend = \"postgres\"\nmax_connections = 4"
+        ))
+        .unwrap();
+        assert_eq!(pg.storage.backend, Backend::Postgres);
+        assert_eq!(pg.storage.database_url_env, "IAMS_DATABASE_URL");
+        // A URL (and its password) must never be put in the file itself.
+        assert!(
+            Config::parse(&format!(
+                "{MIN}\n[storage]\nbackend = \"postgres\"\nurl = \"postgres://u:pw@db/iams\""
+            ))
+            .is_err()
+        );
     }
 
     #[test]

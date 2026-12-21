@@ -13,7 +13,7 @@ use iams_audit::{AuditLog, MemorySink};
 use iams_core::model::{ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
-use iams_core::{ManualClock, MemoryStore, Permission, RoleId, Store, TenantId};
+use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::{Provider, ProviderConfig};
 use iams_server::{AppState, router};
@@ -36,7 +36,12 @@ pub struct T {
 }
 
 pub async fn setup() -> T {
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    setup_with(|s| s).await
+}
+
+/// Setup with a customised application state (rate limits, proxies, ...).
+pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
+    let store: Arc<dyn Store> = default_store().await;
     let hasher = PasswordHasher::insecure_fast_for_tests();
     let tenant = Tenant {
         id: TenantId::generate(),
@@ -121,7 +126,10 @@ pub async fn setup() -> T {
             ..ProviderConfig::new(ISSUER)
         },
     };
-    let state = Arc::new(AppState::new(provider, PasswordPolicy::default()));
+    let state = Arc::new(customise(AppState::new(
+        provider,
+        PasswordPolicy::default(),
+    )));
     T {
         app: router(state),
         clock,
@@ -310,4 +318,69 @@ pub async fn sign_in(t: &T, user: &str, scope: &str) -> Value {
 
 pub fn access(tokens: &Value) -> String {
     tokens["access_token"].as_str().unwrap().to_string()
+}
+
+/// Attach a TCP peer address, as the real server does via ConnectInfo.
+pub fn from_peer(mut req: Request<Body>, peer: &str) -> Request<Body> {
+    let addr: std::net::SocketAddr = format!("{peer}:40000").parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
+    req
+}
+
+pub async fn user_id(t: &T, name: &str) -> String {
+    t.store
+        .user_by_username(t.tenant, name)
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_string()
+}
+
+pub async fn refresh(t: &T, refresh_token: &str) -> Value {
+    let r = send(
+        t,
+        post_form(
+            "/token",
+            form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ]),
+            &[(header::AUTHORIZATION, basic(t))],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.json()
+}
+
+/// Store for protocol tests: in-memory by default; a fresh PostgreSQL schema
+/// when `IAMS_TEST_STORE=postgres` (and `IAMS_TEST_DATABASE_URL`) are set, so
+/// every protocol and attack test can be run against both backends.
+pub async fn default_store() -> std::sync::Arc<dyn iams_core::Store> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if std::env::var("IAMS_TEST_STORE").as_deref() == Ok("postgres") {
+        let url = std::env::var("IAMS_TEST_DATABASE_URL")
+            .expect("IAMS_TEST_STORE=postgres needs IAMS_TEST_DATABASE_URL");
+        let schema = format!(
+            "p{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
+        let store = iams_store_postgres::PostgresStore::connect(
+            &url,
+            iams_store_postgres::PostgresOptions {
+                max_connections: 4,
+                schema: Some(schema),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect to test database");
+        std::sync::Arc::new(store)
+    } else {
+        std::sync::Arc::new(iams_core::MemoryStore::new())
+    }
 }

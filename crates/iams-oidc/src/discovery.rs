@@ -14,6 +14,8 @@ pub const LOGIN_MFA_PATH: &str = "/login/mfa";
 pub const TOKEN_PATH: &str = "/token";
 /// Revocation endpoint path.
 pub const REVOKE_PATH: &str = "/revoke";
+/// Introspection endpoint path.
+pub const INTROSPECT_PATH: &str = "/introspect";
 /// UserInfo endpoint path.
 pub const USERINFO_PATH: &str = "/userinfo";
 /// JWKS path.
@@ -33,6 +35,8 @@ impl Provider {
             "userinfo_endpoint": url(USERINFO_PATH),
             "jwks_uri": url(JWKS_PATH),
             "revocation_endpoint": url(REVOKE_PATH),
+            "introspection_endpoint": url(INTROSPECT_PATH),
+            "introspection_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code", "refresh_token"],

@@ -107,7 +107,11 @@ pub mod builtin {
     pub const ROLES_WRITE: &str = "iams:roles:write";
     /// Assign roles to users.
     pub const ROLES_ASSIGN: &str = "iams:roles:assign";
-    /// Register OAuth clients.
+    /// Reset another user's MFA (helpdesk recovery). Sensitive.
+    pub const USERS_MFA_RESET: &str = "iams:users:mfa-reset";
+    /// List OAuth clients.
+    pub const CLIENTS_READ: &str = "iams:clients:read";
+    /// Register OAuth clients and rotate their secrets.
     pub const CLIENTS_WRITE: &str = "iams:clients:write";
 }
 

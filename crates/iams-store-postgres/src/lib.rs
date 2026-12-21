@@ -1,0 +1,784 @@
+//! PostgreSQL [`Store`] for IAMS.
+//!
+//! Security-relevant operations are atomic at the database level:
+//!
+//! * code redemption and refresh-token consumption are single conditional
+//!   `UPDATE ... WHERE NOT used RETURNING ...` statements, so concurrent
+//!   requests (across any number of IAMS instances) get exactly one winner;
+//! * user and sign-in-flow updates are optimistic (`WHERE version = $n`);
+//! * lockout counters run under a row lock (`SELECT ... FOR UPDATE`).
+//!
+//! Columns hold keys, constraints and atomically-changing fields; the full
+//! record is stored as JSONB next to them. Column values are authoritative
+//! and are overlaid on the record when it is read.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use iams_core::model::{
+    AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+};
+use iams_core::policy::LockoutPolicy;
+use iams_core::{LoginGate, Redemption, Store, StoreError, TenantId, UserId};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sqlx_core::query::query;
+use sqlx_core::query_scalar::query_scalar;
+use sqlx_core::row::Row;
+use sqlx_core::types::Json;
+use sqlx_postgres::{PgConnection, PgPool, PgPoolOptions, PgRow};
+
+/// Ordered, append-only schema migrations.
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+
+/// Authorization codes are kept this long past expiry so a late replay is
+/// still detected (matches `MemoryStore`).
+const CODE_REPLAY_WINDOW: i64 = 10 * 60;
+
+/// Connection settings.
+#[derive(Debug, Clone)]
+pub struct PostgresOptions {
+    /// Maximum pool size.
+    pub max_connections: u32,
+    /// Time to wait for a free connection.
+    pub acquire_timeout: Duration,
+    /// Use this schema instead of `public` (created if missing). Must match
+    /// `[a-z_][a-z0-9_]{0,62}`.
+    pub schema: Option<String>,
+}
+
+impl Default for PostgresOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: 10,
+            acquire_timeout: Duration::from_secs(5),
+            schema: None,
+        }
+    }
+}
+
+/// PostgreSQL-backed store.
+#[derive(Debug, Clone)]
+pub struct PostgresStore {
+    pool: PgPool,
+}
+
+fn backend(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Backend(e.to_string())
+}
+
+/// Map driver errors to store errors without leaking query details.
+fn db(e: sqlx_core::Error) -> StoreError {
+    if let sqlx_core::Error::Database(d) = &e {
+        match d.code().as_deref() {
+            Some("23505") => return StoreError::Conflict("record already exists".into()),
+            Some("23503") => return StoreError::Invalid("unknown tenant".into()),
+            _ => {}
+        }
+    }
+    backend(e)
+}
+
+/// Split a migration file into statements. Migration files are ours and
+/// must not contain `;` inside literals; `--` comments are stripped.
+fn statements(sql: &str) -> Vec<String> {
+    sql.lines()
+        .map(|l| l.split("--").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn ts(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn version(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn decode<T: DeserializeOwned>(row: &PgRow) -> Result<T, StoreError> {
+    let Json(v): Json<T> = row.try_get("data").map_err(db)?;
+    Ok(v)
+}
+
+fn json<T: Serialize>(v: &T) -> Json<&T> {
+    Json(v)
+}
+
+fn valid_schema(s: &str) -> bool {
+    let mut chars = s.chars();
+    s.len() <= 63
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+impl PostgresStore {
+    /// Connect and apply pending migrations.
+    pub async fn connect(url: &str, opts: PostgresOptions) -> Result<Self, StoreError> {
+        if let Some(schema) = &opts.schema {
+            if !valid_schema(schema) {
+                return Err(StoreError::Invalid(format!(
+                    "invalid schema name {schema:?}"
+                )));
+            }
+            // Create the schema on a throwaway connection first.
+            let bootstrap = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(opts.acquire_timeout)
+                .connect(url)
+                .await
+                .map_err(db)?;
+            let create = format!("CREATE SCHEMA IF NOT EXISTS {schema}");
+            query(&create).execute(&bootstrap).await.map_err(db)?;
+            bootstrap.close().await;
+        }
+        let schema = opts.schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(opts.max_connections)
+            .acquire_timeout(opts.acquire_timeout)
+            .after_connect(move |conn, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    if let Some(s) = schema {
+                        let set = format!("SET search_path TO {s}");
+                        query(&set).execute(&mut *conn).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await
+            .map_err(db)?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Apply migrations not yet recorded, under an advisory lock so several
+    /// instances starting together migrate exactly once.
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let conn: &mut PgConnection = &mut tx;
+        query("SELECT pg_advisory_xact_lock(hashtext('iams-schema-migrations'))")
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        query(
+            "CREATE TABLE IF NOT EXISTS iams_schema_migrations (
+                 version BIGINT PRIMARY KEY,
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+             )",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+        let current: Option<i64> = query_scalar("SELECT max(version) FROM iams_schema_migrations")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db)?;
+        for &(v, sql) in MIGRATIONS {
+            if current.is_some_and(|c| c >= v) {
+                continue;
+            }
+            for statement in statements(sql) {
+                query(&statement).execute(&mut *conn).await.map_err(db)?;
+            }
+            query("INSERT INTO iams_schema_migrations (version) VALUES ($1)")
+                .bind(v)
+                .execute(&mut *conn)
+                .await
+                .map_err(db)?;
+            tracing::info!(version = v, "applied database migration");
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    /// Close the pool.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    fn user_from(row: &PgRow) -> Result<User, StoreError> {
+        let mut u: User = decode(row)?;
+        u.version = version(row.try_get("version").map_err(db)?);
+        Ok(u)
+    }
+
+    fn pending_from(row: &PgRow) -> Result<PendingAuthorization, StoreError> {
+        let mut p: PendingAuthorization = decode(row)?;
+        p.version = version(row.try_get("version").map_err(db)?);
+        Ok(p)
+    }
+
+    fn code_from(row: &PgRow) -> Result<AuthCode, StoreError> {
+        let mut c: AuthCode = decode(row)?;
+        c.used = row.try_get("used").map_err(db)?;
+        Ok(c)
+    }
+
+    fn refresh_from(row: &PgRow) -> Result<RefreshToken, StoreError> {
+        let mut t: RefreshToken = decode(row)?;
+        t.consumed = row.try_get("consumed").map_err(db)?;
+        t.revoked = row.try_get("revoked").map_err(db)?;
+        Ok(t)
+    }
+
+    /// Lock a user row, let `f` change it, and write it back if `f` says so.
+    async fn with_user_locked<T>(
+        &self,
+        id: UserId,
+        f: impl FnOnce(&mut User) -> (bool, T),
+    ) -> Result<Option<(User, T)>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let row = query("SELECT data, version FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id.0)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut user = Self::user_from(&row)?;
+        let (write, out) = f(&mut user);
+        if write {
+            user.version += 1;
+            write_user(&mut tx, &user).await?;
+            tx.commit().await.map_err(db)?;
+        }
+        Ok(Some((user, out)))
+    }
+}
+
+async fn write_user(conn: &mut PgConnection, user: &User) -> Result<(), StoreError> {
+    query("UPDATE users SET data = $2, version = $3 WHERE id = $1")
+        .bind(user.id.0)
+        .bind(json(user))
+        .bind(ts(user.version))
+        .execute(conn)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+#[async_trait]
+impl Store for PostgresStore {
+    // ---- tenants -------------------------------------------------------
+    async fn create_tenant(&self, tenant: Tenant) -> Result<(), StoreError> {
+        query("INSERT INTO tenants (id, slug, data) VALUES ($1, $2, $3)")
+            .bind(tenant.id.0)
+            .bind(&tenant.slug)
+            .bind(json(&tenant))
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn tenant(&self, id: TenantId) -> Result<Option<Tenant>, StoreError> {
+        query("SELECT data FROM tenants WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| decode(&r))
+            .transpose()
+    }
+
+    async fn tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>, StoreError> {
+        query("SELECT data FROM tenants WHERE slug = $1")
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| decode(&r))
+            .transpose()
+    }
+
+    // ---- users ---------------------------------------------------------
+    async fn create_user(&self, user: User) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO users (id, tenant_id, username, version, data) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user.id.0)
+        .bind(user.tenant_id.0)
+        .bind(&user.username)
+        .bind(ts(user.version))
+        .bind(json(&user))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn user(&self, id: UserId) -> Result<Option<User>, StoreError> {
+        query("SELECT data, version FROM users WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| Self::user_from(&r))
+            .transpose()
+    }
+
+    async fn user_by_username(
+        &self,
+        tenant: TenantId,
+        username: &str,
+    ) -> Result<Option<User>, StoreError> {
+        query("SELECT data, version FROM users WHERE tenant_id = $1 AND username = $2")
+            .bind(tenant.0)
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| Self::user_from(&r))
+            .transpose()
+    }
+
+    async fn update_user(&self, user: User) -> Result<(), StoreError> {
+        let mut next = user.clone();
+        next.version = user.version + 1;
+        let done = query(
+            "UPDATE users SET data = $1, version = version + 1
+             WHERE id = $2 AND version = $3 AND tenant_id = $4 AND username = $5",
+        )
+        .bind(json(&next))
+        .bind(user.id.0)
+        .bind(ts(user.version))
+        .bind(user.tenant_id.0)
+        .bind(&user.username)
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        if done.rows_affected() == 1 {
+            return Ok(());
+        }
+        let row = query("SELECT tenant_id, username FROM users WHERE id = $1")
+            .bind(user.id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        match row {
+            None => Err(StoreError::NotFound),
+            Some(r) => {
+                let tenant: uuid::Uuid = r.try_get("tenant_id").map_err(db)?;
+                let name: String = r.try_get("username").map_err(db)?;
+                if tenant != user.tenant_id.0 || name != user.username {
+                    Err(StoreError::Invalid(
+                        "tenant and username are immutable".into(),
+                    ))
+                } else {
+                    Err(StoreError::Conflict(
+                        "user was modified concurrently; reload and retry".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn reserve_login_attempt(
+        &self,
+        user: UserId,
+        now: u64,
+        policy: &LockoutPolicy,
+    ) -> Result<LoginGate, StoreError> {
+        let out = self
+            .with_user_locked(user, |u| {
+                let ok = u.reserve_attempt(now, policy);
+                (ok, ok)
+            })
+            .await?;
+        Ok(match out {
+            None => LoginGate::NoSuchUser,
+            Some((_, true)) => LoginGate::Reserved,
+            Some((_, false)) => LoginGate::Locked,
+        })
+    }
+
+    async fn fail_login_attempt(
+        &self,
+        user: UserId,
+        now: u64,
+        policy: &LockoutPolicy,
+    ) -> Result<Option<User>, StoreError> {
+        Ok(self
+            .with_user_locked(user, |u| {
+                u.fail_attempt(now, policy);
+                (true, ())
+            })
+            .await?
+            .map(|(u, ())| u))
+    }
+
+    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError> {
+        self.with_user_locked(user, |u| {
+            u.release_attempt();
+            (true, ())
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError> {
+        self.with_user_locked(user, |u| {
+            u.record_successful_login(now);
+            (true, ())
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
+        query("SELECT data, version FROM users WHERE tenant_id = $1 ORDER BY username")
+            .bind(tenant.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?
+            .iter()
+            .map(Self::user_from)
+            .collect()
+    }
+
+    // ---- roles ---------------------------------------------------------
+    async fn create_role(&self, role: Role) -> Result<(), StoreError> {
+        query("INSERT INTO roles (id, tenant_id, name, data) VALUES ($1, $2, $3, $4)")
+            .bind(role.id.0)
+            .bind(role.tenant_id.0)
+            .bind(&role.name)
+            .bind(json(&role))
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn role_by_name(&self, tenant: TenantId, name: &str) -> Result<Option<Role>, StoreError> {
+        query("SELECT data FROM roles WHERE tenant_id = $1 AND name = $2")
+            .bind(tenant.0)
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| decode(&r))
+            .transpose()
+    }
+
+    async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {
+        query("SELECT data FROM roles WHERE tenant_id = $1 ORDER BY name")
+            .bind(tenant.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    // ---- OAuth clients -------------------------------------------------
+    async fn create_client(&self, client: OAuthClient) -> Result<(), StoreError> {
+        query("INSERT INTO clients (client_id, tenant_id, data) VALUES ($1, $2, $3)")
+            .bind(&client.client_id)
+            .bind(client.tenant_id.0)
+            .bind(json(&client))
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {
+        query("SELECT data FROM clients WHERE client_id = $1")
+            .bind(client_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| decode(&r))
+            .transpose()
+    }
+
+    async fn update_client(&self, client: OAuthClient) -> Result<(), StoreError> {
+        let done = query("UPDATE clients SET data = $1 WHERE client_id = $2 AND tenant_id = $3")
+            .bind(json(&client))
+            .bind(&client.client_id)
+            .bind(client.tenant_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        if done.rows_affected() == 1 {
+            return Ok(());
+        }
+        let exists: Option<i32> = query_scalar("SELECT 1 FROM clients WHERE client_id = $1")
+            .bind(&client.client_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        Err(match exists {
+            Some(_) => StoreError::Invalid("tenant is immutable".into()),
+            None => StoreError::NotFound,
+        })
+    }
+
+    async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError> {
+        query("SELECT data FROM clients WHERE tenant_id = $1 ORDER BY client_id")
+            .bind(tenant.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    // ---- browser sign-in flows ----------------------------------------
+    async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO pending_authorizations (id, version, expires_at, data) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&pending.id)
+        .bind(ts(pending.version))
+        .bind(ts(pending.expires_at))
+        .bind(json(&pending))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        query("SELECT data, version FROM pending_authorizations WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| Self::pending_from(&r))
+            .transpose()
+    }
+
+    async fn update_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
+        let done = query(
+            "UPDATE pending_authorizations
+             SET data = $1, version = version + 1, expires_at = $2
+             WHERE id = $3 AND version = $4",
+        )
+        .bind(json(&pending))
+        .bind(ts(pending.expires_at))
+        .bind(&pending.id)
+        .bind(ts(pending.version))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        if done.rows_affected() == 1 {
+            return Ok(());
+        }
+        let exists: Option<i32> =
+            query_scalar("SELECT 1 FROM pending_authorizations WHERE id = $1")
+                .bind(&pending.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db)?;
+        Err(match exists {
+            Some(_) => StoreError::Conflict("sign-in flow was modified concurrently".into()),
+            None => StoreError::NotFound,
+        })
+    }
+
+    async fn take_pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        query("DELETE FROM pending_authorizations WHERE id = $1 RETURNING data, version")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| Self::pending_from(&r))
+            .transpose()
+    }
+
+    // ---- authorization codes ------------------------------------------
+    async fn put_code(&self, code: AuthCode) -> Result<(), StoreError> {
+        query("INSERT INTO auth_codes (code_hash, used, expires_at, data) VALUES ($1, $2, $3, $4)")
+            .bind(&code.code_hash)
+            .bind(code.used)
+            .bind(ts(code.expires_at))
+            .bind(json(&code))
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn redeem_code(&self, code_hash: &str) -> Result<Redemption<AuthCode>, StoreError> {
+        let fresh = query(
+            "UPDATE auth_codes SET used = TRUE WHERE code_hash = $1 AND NOT used
+             RETURNING data, used",
+        )
+        .bind(code_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        if let Some(row) = fresh {
+            return Ok(Redemption::Fresh(Self::code_from(&row)?));
+        }
+        let row = query("SELECT data, used FROM auth_codes WHERE code_hash = $1")
+            .bind(code_hash)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(match row {
+            Some(r) => Redemption::Replayed(Self::code_from(&r)?),
+            None => Redemption::Missing,
+        })
+    }
+
+    // ---- refresh tokens -----------------------------------------------
+    async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO refresh_tokens
+                 (token_hash, family_id, user_id, consumed, revoked, expires_at, data)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&token.token_hash)
+        .bind(&token.family_id)
+        .bind(token.user_id.0)
+        .bind(token.consumed)
+        .bind(token.revoked)
+        .bind(ts(token.expires_at))
+        .bind(json(&token))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn refresh(&self, token_hash: &str) -> Result<Option<RefreshToken>, StoreError> {
+        query("SELECT data, consumed, revoked FROM refresh_tokens WHERE token_hash = $1")
+            .bind(token_hash)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| Self::refresh_from(&r))
+            .transpose()
+    }
+
+    async fn consume_refresh(
+        &self,
+        token_hash: &str,
+    ) -> Result<Redemption<RefreshToken>, StoreError> {
+        let fresh = query(
+            "UPDATE refresh_tokens SET consumed = TRUE
+             WHERE token_hash = $1 AND NOT consumed AND NOT revoked
+             RETURNING data, consumed, revoked",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        if let Some(row) = fresh {
+            return Ok(Redemption::Fresh(Self::refresh_from(&row)?));
+        }
+        Ok(match self.refresh(token_hash).await? {
+            Some(t) => Redemption::Replayed(t),
+            None => Redemption::Missing,
+        })
+    }
+
+    async fn revoke_family(&self, family_id: &str) -> Result<usize, StoreError> {
+        let n: i64 = query_scalar(
+            "WITH r AS (
+                 UPDATE refresh_tokens SET revoked = TRUE
+                 WHERE family_id = $1 AND NOT revoked
+                 RETURNING consumed
+             )
+             SELECT count(*) FILTER (WHERE NOT consumed) FROM r",
+        )
+        .bind(family_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError> {
+        let n: i64 = query_scalar(
+            "WITH r AS (
+                 UPDATE refresh_tokens SET revoked = TRUE
+                 WHERE user_id = $1 AND NOT revoked
+                 RETURNING consumed
+             )
+             SELECT count(*) FILTER (WHERE NOT consumed) FROM r",
+        )
+        .bind(user.0)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    // ---- housekeeping --------------------------------------------------
+    async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
+        let now = ts(now);
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut removed = 0u64;
+        for (sql, cutoff) in [
+            (
+                "DELETE FROM pending_authorizations WHERE expires_at <= $1",
+                now,
+            ),
+            (
+                "DELETE FROM auth_codes WHERE expires_at <= $1",
+                now - CODE_REPLAY_WINDOW,
+            ),
+            ("DELETE FROM refresh_tokens WHERE expires_at <= $1", now),
+        ] {
+            removed += query(sql)
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?
+                .rows_affected();
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(usize::try_from(removed).unwrap_or(usize::MAX))
+    }
+
+    async fn ping(&self) -> Result<(), StoreError> {
+        query("SELECT 1").execute(&self.pool).await.map_err(db)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_split_into_statements() {
+        let parts = statements(MIGRATIONS[0].1);
+        assert!(parts.len() >= 8, "{parts:?}");
+        assert!(parts.iter().all(|p| !p.contains(';') && !p.contains("--")));
+        assert!(parts[0].starts_with("CREATE TABLE tenants"));
+    }
+
+    #[test]
+    fn schema_names_are_validated() {
+        for ok in ["iams", "_t1", "t_0123456789"] {
+            assert!(valid_schema(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "1abc",
+            "Iams",
+            "a-b",
+            "a;drop table users",
+            "a b",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_schema(bad), "{bad}");
+        }
+    }
+}

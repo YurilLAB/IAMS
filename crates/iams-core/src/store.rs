@@ -113,6 +113,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn create_client(&self, client: OAuthClient) -> Result<(), StoreError>;
     /// Fetch by client ID.
     async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError>;
+    /// Replace an existing client (same ID and tenant).
+    async fn update_client(&self, client: OAuthClient) -> Result<(), StoreError>;
+    /// All clients of a tenant.
+    async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError>;
 
     // ---- browser sign-in flows ----------------------------------------
     /// Insert a new pending authorization.
@@ -151,4 +155,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     // ---- housekeeping --------------------------------------------------
     /// Drop expired flows, codes and tokens. Returns how many were removed.
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError>;
+    /// Cheap liveness check of the backend (for readiness probes).
+    async fn ping(&self) -> Result<(), StoreError>;
 }

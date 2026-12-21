@@ -35,6 +35,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --locked
 
+  postgres:
+    name: tests on PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: iams-ci
+          POSTGRES_DB: iams_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      IAMS_TEST_DATABASE_URL: postgres://postgres:iams-ci@127.0.0.1:5432/iams_test
+      IAMS_TEST_STORE: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
+
   audit:
     name: dependency audit
     runs-on: ubuntu-latest

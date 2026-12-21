@@ -1,0 +1,546 @@
+//! Behavioural test suite every [`Store`] backend must pass.
+//!
+//! Backends call [`run`] with a factory producing a fresh, empty store. The
+//! same checks run against `MemoryStore` and `PostgresStore`, which is what
+//! guarantees the security-relevant semantics (atomic single use, optimistic
+//! concurrency, lockout reservations, tenant constraints) are identical.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
+
+use crate::ids::{RoleId, TenantId, UserId};
+use crate::model::{
+    AuthCode, ClientKind, LoginStage, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    Tenant, TotpEnrollment, User, UserStatus,
+};
+use crate::permission::Permission;
+use crate::policy::LockoutPolicy;
+use crate::store::{LoginGate, Redemption, Store, StoreError};
+
+type S = Arc<dyn Store>;
+
+/// Run every check, each against a fresh store from `make`.
+pub async fn run<F, Fut>(make: F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    tenants(make().await).await;
+    users(make().await).await;
+    user_versions(make().await).await;
+    user_round_trip(make().await).await;
+    counters(make().await).await;
+    roles(make().await).await;
+    clients(make().await).await;
+    pending(make().await).await;
+    codes(make().await).await;
+    refresh(make().await).await;
+    purge(make().await).await;
+    concurrent_single_use(make().await).await;
+    concurrent_reservations(make().await).await;
+    concurrent_updates(make().await).await;
+    make().await.ping().await.unwrap();
+}
+
+pub fn tenant(slug: &str) -> Tenant {
+    Tenant {
+        id: TenantId::generate(),
+        slug: slug.into(),
+        name: format!("{slug} Pty Ltd"),
+        created_at: 1,
+    }
+}
+
+async fn with_tenant(s: &S, slug: &str) -> Tenant {
+    let t = tenant(slug);
+    s.create_tenant(t.clone()).await.unwrap();
+    t
+}
+
+fn code(hash: &str, expires_at: u64) -> AuthCode {
+    AuthCode {
+        code_hash: hash.into(),
+        client_id: "c".into(),
+        tenant_id: TenantId::generate(),
+        user_id: UserId::generate(),
+        redirect_uri: "https://app.example/cb".into(),
+        scopes: vec!["openid".into()],
+        nonce: Some("n".into()),
+        code_challenge: "x".repeat(43),
+        auth_time: 5,
+        amr: vec!["pwd".into()],
+        expires_at,
+        used: false,
+    }
+}
+
+fn rt(hash: &str, family: &str, user: UserId, tenant: TenantId, expires_at: u64) -> RefreshToken {
+    RefreshToken {
+        token_hash: hash.into(),
+        family_id: family.into(),
+        client_id: "c".into(),
+        tenant_id: tenant,
+        user_id: user,
+        scopes: vec!["openid".into(), "offline_access".into()],
+        auth_time: 5,
+        amr: vec!["pwd".into()],
+        issued_at: 5,
+        expires_at,
+        consumed: false,
+        revoked: false,
+    }
+}
+
+fn flow(id: &str, tenant: TenantId, expires_at: u64) -> PendingAuthorization {
+    PendingAuthorization {
+        id: id.into(),
+        flow_fingerprint: "fp".into(),
+        client_id: "c".into(),
+        tenant_id: tenant,
+        redirect_uri: "https://app.example/cb".into(),
+        scopes: vec!["openid".into()],
+        state: Some("s".into()),
+        nonce: None,
+        code_challenge: "x".repeat(43),
+        stage: LoginStage::Password,
+        attempts: 0,
+        expires_at,
+        version: 0,
+    }
+}
+
+async fn tenants(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    assert!(matches!(
+        s.create_tenant(tenant("acme")).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(s.tenant(t.id).await.unwrap(), Some(t.clone()));
+    assert_eq!(s.tenant_by_slug("acme").await.unwrap(), Some(t));
+    assert_eq!(s.tenant_by_slug("nope").await.unwrap(), None);
+    assert_eq!(s.tenant(TenantId::generate()).await.unwrap(), None);
+}
+
+async fn users(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let t2 = with_tenant(&s, "globex").await;
+    s.create_user(User::new(t.id, "zed".into(), 1))
+        .await
+        .unwrap();
+    s.create_user(User::new(t.id, "alice".into(), 1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.create_user(User::new(t.id, "alice".into(), 1)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    s.create_user(User::new(t2.id, "alice".into(), 1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.create_user(User::new(TenantId::generate(), "x".into(), 1))
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    let names: Vec<String> = s
+        .list_users(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.username)
+        .collect();
+    assert_eq!(names, ["alice", "zed"]);
+    let a = s.user_by_username(t.id, "alice").await.unwrap().unwrap();
+    assert_eq!(a.tenant_id, t.id);
+    assert_eq!(s.user(a.id).await.unwrap().unwrap().id, a.id);
+    assert!(s.user_by_username(t.id, "ALICE").await.unwrap().is_none());
+    assert!(s.user(UserId::generate()).await.unwrap().is_none());
+}
+
+async fn user_versions(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    let mut a = s.user(u.id).await.unwrap().unwrap();
+    assert_eq!(a.version, 0);
+    let stale = a.clone();
+    a.status = UserStatus::Disabled;
+    s.update_user(a).await.unwrap();
+    let after = s.user(u.id).await.unwrap().unwrap();
+    assert_eq!(after.version, 1);
+    assert_eq!(after.status, UserStatus::Disabled);
+    assert!(matches!(
+        s.update_user(stale.clone()).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(!s.user(u.id).await.unwrap().unwrap().is_active());
+    let mut moved = after.clone();
+    moved.tenant_id = TenantId::generate();
+    assert!(matches!(
+        s.update_user(moved).await,
+        Err(StoreError::Invalid(_))
+    ));
+    let mut renamed = after;
+    renamed.username = "mallory".into();
+    assert!(matches!(
+        s.update_user(renamed).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(
+        s.update_user(User::new(t.id, "ghost".into(), 1)).await,
+        Err(StoreError::NotFound)
+    );
+}
+
+async fn user_round_trip(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let mut u = User::new(t.id, "alice".into(), 7);
+    u.email = Some("alice@acme.example".into());
+    u.display_name = Some("Älice \"Q\" O'Neil".into());
+    u.password_hash = Some("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into());
+    u.roles = BTreeSet::from([RoleId::generate(), RoleId::generate()]);
+    u.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: "v1.abc".into(),
+        last_used_step: Some(42),
+        enrolled_at: 9,
+    });
+    u.mfa.recovery_hashes = vec!["h1".into(), "h2".into()];
+    u.tokens_valid_after = 99;
+    s.create_user(u.clone()).await.unwrap();
+    assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
+}
+
+async fn counters(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    // An admin disables the user; counter writes must never undo that.
+    let mut d = s.user(u.id).await.unwrap().unwrap();
+    d.status = UserStatus::Disabled;
+    s.update_user(d).await.unwrap();
+
+    let p = LockoutPolicy {
+        max_failures: 2,
+        lock_secs: 60,
+    };
+    let gate = |r: Result<LoginGate, StoreError>| r.unwrap();
+    assert_eq!(
+        gate(s.reserve_login_attempt(u.id, 10, &p).await),
+        LoginGate::Reserved
+    );
+    assert_eq!(
+        gate(s.reserve_login_attempt(u.id, 10, &p).await),
+        LoginGate::Reserved
+    );
+    assert_eq!(
+        gate(s.reserve_login_attempt(u.id, 10, &p).await),
+        LoginGate::Locked
+    );
+    let one = s.fail_login_attempt(u.id, 11, &p).await.unwrap().unwrap();
+    assert!(!one.is_locked(11));
+    let two = s.fail_login_attempt(u.id, 11, &p).await.unwrap().unwrap();
+    assert!(two.is_locked(11));
+    assert!(!two.is_active());
+    assert_eq!(
+        gate(s.reserve_login_attempt(u.id, 20, &p).await),
+        LoginGate::Locked
+    );
+    // Lock expires.
+    assert_eq!(
+        gate(s.reserve_login_attempt(u.id, 72, &p).await),
+        LoginGate::Reserved
+    );
+    s.release_login_attempt(u.id).await.unwrap();
+    assert_eq!(s.user(u.id).await.unwrap().unwrap().pending_attempts, 0);
+    assert_eq!(
+        gate(s.reserve_login_attempt(u.id, 72, &p).await),
+        LoginGate::Reserved
+    );
+    s.record_login_success(u.id, 73).await.unwrap();
+    let after = s.user(u.id).await.unwrap().unwrap();
+    assert_eq!((after.failed_logins, after.pending_attempts), (0, 0));
+    assert!(!after.is_active(), "status survived every counter write");
+    assert_eq!(
+        gate(s.reserve_login_attempt(UserId::generate(), 1, &p).await),
+        LoginGate::NoSuchUser
+    );
+    assert!(
+        s.fail_login_attempt(UserId::generate(), 1, &p)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn roles(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let t2 = with_tenant(&s, "globex").await;
+    let mk = |tenant: TenantId, name: &str| Role {
+        id: RoleId::generate(),
+        tenant_id: tenant,
+        name: name.into(),
+        description: Some("d".into()),
+        permissions: BTreeSet::from([Permission::parse("iams:users:*").unwrap()]),
+        created_at: 1,
+    };
+    let admin = mk(t.id, "admin");
+    s.create_role(mk(t.id, "viewer")).await.unwrap();
+    s.create_role(admin.clone()).await.unwrap();
+    assert!(matches!(
+        s.create_role(mk(t.id, "admin")).await,
+        Err(StoreError::Conflict(_))
+    ));
+    s.create_role(mk(t2.id, "admin")).await.unwrap();
+    assert!(matches!(
+        s.create_role(mk(TenantId::generate(), "x")).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(s.role_by_name(t.id, "admin").await.unwrap(), Some(admin));
+    let names: Vec<String> = s
+        .list_roles(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["admin", "viewer"]);
+}
+
+async fn clients(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let t2 = with_tenant(&s, "globex").await;
+    let mk = |id: &str, tenant: TenantId| OAuthClient {
+        client_id: id.into(),
+        tenant_id: tenant,
+        name: "App".into(),
+        kind: ClientKind::Confidential {
+            secret_hash: "$argon2id$x".into(),
+        },
+        redirect_uris: vec!["https://app.example/cb".into()],
+        allowed_scopes: BTreeSet::from(["openid".to_string()]),
+        created_at: 1,
+    };
+    let a = mk("app-b", t.id);
+    s.create_client(a.clone()).await.unwrap();
+    s.create_client(mk("app-a", t.id)).await.unwrap();
+    s.create_client(mk("other", t2.id)).await.unwrap();
+    assert!(matches!(
+        s.create_client(mk("app-b", t.id)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        s.create_client(mk("x", TenantId::generate())).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(s.client("app-b").await.unwrap(), Some(a.clone()));
+    let ids: Vec<String> = s
+        .list_clients(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.client_id)
+        .collect();
+    assert_eq!(ids, ["app-a", "app-b"]);
+    let mut rotated = a.clone();
+    rotated.kind = ClientKind::Public;
+    s.update_client(rotated.clone()).await.unwrap();
+    assert_eq!(s.client("app-b").await.unwrap(), Some(rotated));
+    let mut moved = a;
+    moved.tenant_id = t2.id;
+    assert!(matches!(
+        s.update_client(moved).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(
+        s.update_client(mk("ghost", t.id)).await,
+        Err(StoreError::NotFound)
+    );
+}
+
+async fn pending(s: S) {
+    let t = TenantId::generate();
+    let p = flow("p", t, 100);
+    s.create_pending(p.clone()).await.unwrap();
+    assert!(matches!(
+        s.create_pending(p.clone()).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(s.pending("p").await.unwrap(), Some(p.clone()));
+    let mut a = p.clone();
+    a.attempts = 1;
+    s.update_pending(a).await.unwrap();
+    let now = s.pending("p").await.unwrap().unwrap();
+    assert_eq!((now.attempts, now.version), (1, 1));
+    let mut stale = p.clone();
+    stale.stage = LoginStage::SecondFactor {
+        user_id: UserId::generate(),
+    };
+    assert!(matches!(
+        s.update_pending(stale).await,
+        Err(StoreError::Conflict(_))
+    ));
+    let mut adv = now.clone();
+    let uid = UserId::generate();
+    adv.stage = LoginStage::SecondFactor { user_id: uid };
+    s.update_pending(adv).await.unwrap();
+    let taken = s.take_pending("p").await.unwrap().unwrap();
+    assert_eq!(taken.stage, LoginStage::SecondFactor { user_id: uid });
+    assert_eq!(taken.version, 2);
+    assert!(s.take_pending("p").await.unwrap().is_none());
+    assert!(s.pending("p").await.unwrap().is_none());
+    assert_eq!(s.update_pending(taken).await, Err(StoreError::NotFound));
+}
+
+async fn codes(s: S) {
+    let c = code("h", 100);
+    s.put_code(c.clone()).await.unwrap();
+    assert!(matches!(
+        s.put_code(c.clone()).await,
+        Err(StoreError::Conflict(_))
+    ));
+    match s.redeem_code("h").await.unwrap() {
+        Redemption::Fresh(got) => {
+            assert!(got.used);
+            assert_eq!(got.nonce, c.nonce);
+            assert_eq!(got.code_challenge, c.code_challenge);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        s.redeem_code("h").await.unwrap(),
+        Redemption::Replayed(_)
+    ));
+    assert_eq!(s.redeem_code("nope").await.unwrap(), Redemption::Missing);
+}
+
+async fn refresh(s: S) {
+    let (u, u2, t) = (UserId::generate(), UserId::generate(), TenantId::generate());
+    for r in [
+        rt("a", "fam", u, t, 100),
+        rt("b", "fam", u, t, 100),
+        rt("c", "other", u, t, 100),
+        rt("d", "solo", u2, t, 100),
+    ] {
+        s.put_refresh(r).await.unwrap();
+    }
+    assert!(matches!(
+        s.put_refresh(rt("a", "x", u, t, 1)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(s.refresh("a").await.unwrap().unwrap().family_id, "fam");
+    assert!(s.refresh("zzz").await.unwrap().is_none());
+    match s.consume_refresh("a").await.unwrap() {
+        Redemption::Fresh(t) => assert!(t.consumed),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        s.consume_refresh("a").await.unwrap(),
+        Redemption::Replayed(_)
+    ));
+    // "a" consumed, "b" active: one active token revoked.
+    assert_eq!(s.revoke_family("fam").await.unwrap(), 1);
+    assert!(s.refresh("b").await.unwrap().unwrap().revoked);
+    assert!(matches!(
+        s.consume_refresh("b").await.unwrap(),
+        Redemption::Replayed(_)
+    ));
+    assert_eq!(s.revoke_family("fam").await.unwrap(), 0);
+    assert_eq!(s.revoke_user_tokens(u).await.unwrap(), 1);
+    assert!(matches!(
+        s.consume_refresh("d").await.unwrap(),
+        Redemption::Fresh(_)
+    ));
+    assert_eq!(s.consume_refresh("zzz").await.unwrap(), Redemption::Missing);
+}
+
+async fn purge(s: S) {
+    let (u, t) = (UserId::generate(), TenantId::generate());
+    s.put_refresh(rt("old", "f", u, t, 50)).await.unwrap();
+    s.put_refresh(rt("new", "f", u, t, 1_000)).await.unwrap();
+    s.create_pending(flow("old", t, 60)).await.unwrap();
+    s.create_pending(flow("new", t, 1_000)).await.unwrap();
+    // Codes are kept 10 minutes past expiry so late replays are still caught.
+    s.put_code(code("old", 10)).await.unwrap();
+    s.put_code(code("recent", 99)).await.unwrap();
+    assert_eq!(s.purge_expired(650).await.unwrap(), 3);
+    assert!(s.refresh("old").await.unwrap().is_none());
+    assert!(s.refresh("new").await.unwrap().is_some());
+    assert!(s.pending("old").await.unwrap().is_none());
+    assert!(s.pending("new").await.unwrap().is_some());
+    assert_eq!(s.redeem_code("old").await.unwrap(), Redemption::Missing);
+    assert!(matches!(
+        s.redeem_code("recent").await.unwrap(),
+        Redemption::Fresh(_)
+    ));
+}
+
+async fn concurrent_single_use(s: S) {
+    s.put_code(code("race", 100)).await.unwrap();
+    let (u, t) = (UserId::generate(), TenantId::generate());
+    s.put_refresh(rt("race", "f", u, t, 100)).await.unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let s = s.clone();
+        tasks.push(tokio::spawn(async move {
+            let c = matches!(s.redeem_code("race").await.unwrap(), Redemption::Fresh(_));
+            let r = matches!(
+                s.consume_refresh("race").await.unwrap(),
+                Redemption::Fresh(_)
+            );
+            (c, r)
+        }));
+    }
+    let (mut codes, mut tokens) = (0, 0);
+    for t in tasks {
+        let (c, r) = t.await.unwrap();
+        codes += usize::from(c);
+        tokens += usize::from(r);
+    }
+    assert_eq!((codes, tokens), (1, 1), "exactly one winner each");
+}
+
+async fn concurrent_reservations(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    let p = LockoutPolicy {
+        max_failures: 5,
+        lock_secs: 60,
+    };
+    let mut tasks = Vec::new();
+    for _ in 0..40 {
+        let s = s.clone();
+        tasks.push(tokio::spawn(async move {
+            s.reserve_login_attempt(u.id, 10, &p).await.unwrap() == LoginGate::Reserved
+        }));
+    }
+    let mut reserved = 0;
+    for t in tasks {
+        reserved += usize::from(t.await.unwrap());
+    }
+    assert_eq!(reserved, 5, "never more checks in flight than the budget");
+    assert_eq!(s.user(u.id).await.unwrap().unwrap().pending_attempts, 5);
+}
+
+async fn concurrent_updates(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    let base = s.user(u.id).await.unwrap().unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let (s, mut copy) = (s.clone(), base.clone());
+        tasks.push(tokio::spawn(async move {
+            copy.display_name = Some(format!("writer {i}"));
+            s.update_user(copy).await.is_ok()
+        }));
+    }
+    let mut ok = 0;
+    for t in tasks {
+        ok += usize::from(t.await.unwrap());
+    }
+    assert_eq!(ok, 1, "exactly one writer with the same version wins");
+}

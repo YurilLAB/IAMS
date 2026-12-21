@@ -204,6 +204,31 @@ impl Provider {
         }
     }
 
+    /// Re-hash a correct password whose stored hash uses outdated Argon2
+    /// parameters. Best effort: a concurrent update simply skips it.
+    async fn upgrade_hash_if_needed(
+        &self,
+        user_id: UserId,
+        current: Option<&str>,
+        password: &str,
+    ) -> Result<(), ProviderError> {
+        if !current.is_some_and(|h| self.hasher.needs_rehash(h)) {
+            return Ok(());
+        }
+        let new_hash = self.hash_secret(password).await?;
+        let Some(mut user) = self.store.user(user_id).await? else {
+            return Ok(());
+        };
+        if user.password_hash.as_deref() != current {
+            return Ok(());
+        }
+        user.password_hash = Some(new_hash);
+        match self.store.update_user(user).await {
+            Ok(()) | Err(StoreError::Conflict(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Handle the username + password step.
     pub async fn submit_password(
         &self,
@@ -322,6 +347,8 @@ impl Provider {
         };
 
         self.record(event(user.id.to_string(), Outcome::Success))?;
+        self.upgrade_hash_if_needed(user.id, user.password_hash.as_deref(), &form.password)
+            .await?;
         if user.mfa.enabled() {
             // Give the attempt back but keep earlier failures: counters are
             // only reset once *all* factors pass, so a password holder cannot

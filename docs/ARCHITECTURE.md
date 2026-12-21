@@ -57,16 +57,35 @@ sequenceDiagram
 
 ## Storage
 
-`iams_core::Store` is an async trait. Two operations must be atomic in every
-backend: `redeem_code` and `consume_refresh`. They are what make replay and
-reuse detection sound. `update_user` is version-checked (optimistic
-concurrency); login counters use dedicated atomic operations.
+`iams_core::Store` is an async trait. Its security-relevant guarantees are
+pinned down by `iams_core::conformance`, a suite every backend must pass:
 
-The v0.1 backend, `MemoryStore`, keeps everything in memory and writes durable
-records (tenants, users, roles, clients, refresh tokens) to `store.json` after
-each change. It writes a temporary file, fsyncs it, renames it over the old one,
-and sets mode 0600. Sign-in flows and authorization codes stay in memory only.
-A PostgreSQL backend is the top roadmap item.
+- `redeem_code` and `consume_refresh` are atomic: under any concurrency
+  exactly one caller sees `Fresh`. Replay and reuse detection rely on this.
+- `update_user` and `update_pending` are version-checked (optimistic
+  concurrency): a stale writer gets `Conflict` and changes nothing.
+- `take_pending` is an atomic remove: only one request completes a flow.
+- Lockout counters (`reserve_login_attempt` and friends) are atomic, and
+  keep `failed + in_flight <= max_failures`.
+- Writes are all-or-nothing.
+
+Two backends ship today:
+
+| Backend | Use | How the guarantees are met |
+| --- | --- | --- |
+| `MemoryStore` (`backend = "file"`) | single instance, home labs, tests | one lock; durable records written to `store.json` on a copy, fsynced (file + directory), then swapped in |
+| `PostgresStore` (`backend = "postgres"`) | production, several instances | conditional `UPDATE ... RETURNING` for single use, `WHERE version = $n` for optimistic updates, `SELECT ... FOR UPDATE` for counters; schema migrations under an advisory lock |
+
+The protocol, attack and HTTP test suites run against either backend
+(`IAMS_TEST_STORE=postgres`).
+
+## Request handling
+
+```text
+client ─► body limit / timeout ─► resolve client IP ─► rate limit* ─► handler ─► security headers
+                                   (X-Forwarded-For only    (* sign-in, token,
+                                    from trusted proxies)     revoke, introspect)
+```
 
 ## Keys and secrets
 
@@ -91,6 +110,16 @@ itself.
   role, the caller must already hold every permission in it.
 - Admin calls also need the `iams:admin` **scope** in the token, so a token
   issued to an ordinary app can't drive the admin API even for an admin user.
+- Actions on another account (disable, enable, unlock, MFA reset, role
+  removal) also require the caller to hold every permission the target holds.
+
+## Token revocation
+
+Access tokens are JWTs, but each user has a `tokens_valid_after` timestamp.
+Disabling the user, changing their password, resetting their MFA or "sign out
+everywhere" moves it forward. IAMS's own APIs and `/introspect` refuse any
+token issued earlier, so resource servers that introspect see revocation
+immediately; those that only verify signatures locally see it at `exp`.
 
 ## Audit
 

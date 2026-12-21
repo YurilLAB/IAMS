@@ -16,6 +16,8 @@ pub enum BearerError {
     InvalidToken(JwtError),
     /// The user no longer exists or is disabled.
     InactiveUser,
+    /// The token was issued before the user's sessions were revoked.
+    Revoked,
     /// Valid token without the required scope.
     InsufficientScope(&'static str),
 }
@@ -33,7 +35,7 @@ impl BearerError {
     pub fn challenge(&self) -> String {
         match self {
             Self::Missing => r#"Bearer realm="iams""#.to_string(),
-            Self::InvalidToken(_) | Self::InactiveUser => {
+            Self::InvalidToken(_) | Self::InactiveUser | Self::Revoked => {
                 r#"Bearer realm="iams", error="invalid_token""#.to_string()
             }
             Self::InsufficientScope(scope) => {
@@ -106,6 +108,9 @@ impl Provider {
         let Some(user) = user else {
             return Ok(Err(BearerError::InactiveUser));
         };
+        if !user.accepts_token_issued_at(claims.iat) {
+            return Ok(Err(BearerError::Revoked));
+        }
         if !claims.has_scope(required_scope) {
             return Ok(Err(BearerError::InsufficientScope(required_scope)));
         }

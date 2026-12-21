@@ -1,0 +1,448 @@
+//! Rate limiting, proxy handling, introspection and the newer admin/account
+//! operations, exercised over HTTP.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use common::*;
+use iams_mfa::totp;
+use serde_json::json;
+
+fn token_probe() -> Request<Body> {
+    post_form("/token", form(&[("grant_type", "nope")]), &[])
+}
+
+#[tokio::test]
+async fn sensitive_endpoints_are_rate_limited_per_client() {
+    let t = setup_with(|s| s.with_rate_limit(60, 3)).await;
+    for _ in 0..3 {
+        let r = send(&t, from_peer(token_probe(), "203.0.113.5")).await;
+        assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let r = send(&t, from_peer(token_probe(), "203.0.113.5")).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.header(header::RETRY_AFTER).parse::<u64>().unwrap() >= 1);
+    assert_eq!(r.json()["error"], "rate_limited");
+    // Other clients and unlimited endpoints are unaffected.
+    assert_ne!(
+        send(&t, from_peer(token_probe(), "203.0.113.6"))
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let jwks = Request::get("/jwks.json").body(Body::empty()).unwrap();
+    assert_eq!(
+        send(&t, from_peer(jwks, "203.0.113.5")).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn spoofed_forwarded_for_does_not_escape_the_limit() {
+    let t = setup_with(|s| s.with_rate_limit(60, 2)).await;
+    // A direct client rotating X-Forwarded-For values is still one client.
+    for i in 0..2 {
+        let mut req = token_probe();
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            format!("198.51.100.{i}").parse().unwrap(),
+        );
+        assert_ne!(
+            send(&t, from_peer(req, "203.0.113.5")).await.status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let mut req = token_probe();
+    req.headers_mut()
+        .insert("x-forwarded-for", "198.51.100.99".parse().unwrap());
+    assert_eq!(
+        send(&t, from_peer(req, "203.0.113.5")).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn trusted_proxies_pass_the_real_client_address() {
+    let t = setup_with(|s| {
+        s.with_rate_limit(60, 1)
+            .with_trusted_proxies(vec!["10.0.0.0/8".parse().unwrap()])
+    })
+    .await;
+    let via_proxy = |client: &str| {
+        let mut req = token_probe();
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            format!("6.6.6.6, {client}").parse().unwrap(),
+        );
+        from_peer(req, "10.0.0.2")
+    };
+    // Two different real clients behind the same proxy get separate budgets...
+    assert_ne!(
+        send(&t, via_proxy("203.0.113.1")).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_ne!(
+        send(&t, via_proxy("203.0.113.2")).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // ...and the same client is limited even though the left-most (client-
+    // written) entry stays constant.
+    assert_eq!(
+        send(&t, via_proxy("203.0.113.1")).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn introspection_and_readiness_over_http() {
+    let t = setup().await;
+    let tokens = sign_in(&t, "bob", "openid").await;
+    let r = send(
+        &t,
+        post_form(
+            "/introspect",
+            form(&[("token", tokens["access_token"].as_str().unwrap())]),
+            &[(header::AUTHORIZATION, basic(&t))],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["active"], true);
+    assert_eq!(r.json()["username"], "bob");
+    let anonymous = send(&t, post_form("/introspect", form(&[("token", "x")]), &[])).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let d = send(
+        &t,
+        Request::get("/.well-known/openid-configuration")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .json();
+    assert!(
+        d["introspection_endpoint"]
+            .as_str()
+            .unwrap()
+            .ends_with("/introspect")
+    );
+    let ready = send(&t, Request::get("/readyz").body(Body::empty()).unwrap()).await;
+    assert_eq!(ready.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn sign_out_everywhere_revokes_every_session() {
+    let t = setup().await;
+    let a = sign_in(&t, "bob", "openid iams:account offline_access").await;
+    let b = sign_in(&t, "bob", "openid offline_access").await;
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            "/account/v1/sessions/revoke",
+            &access(&a),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["revoked_refresh_tokens"], 2);
+    for tokens in [&a, &b] {
+        let r = send(&t, api(Method::GET, "/userinfo", &access(tokens), None)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        let r = send(
+            &t,
+            post_form(
+                "/token",
+                form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                ]),
+                &[(header::AUTHORIZATION, basic(&t))],
+            ),
+        )
+        .await;
+        assert_eq!(r.json()["error"], "invalid_grant");
+    }
+    // Signing in again works (a second later).
+    t.clock.advance(1);
+    let fresh = sign_in(&t, "bob", "openid").await;
+    assert_eq!(
+        send(&t, api(Method::GET, "/userinfo", &access(&fresh), None))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn password_change_kills_existing_access_tokens() {
+    let t = setup().await;
+    let other_device = sign_in(&t, "bob", "openid").await;
+    let me = sign_in(&t, "bob", "openid iams:account").await;
+    t.clock.advance(5);
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            "/account/v1/password",
+            &access(&me),
+            Some(json!({"current_password": PASSWORD, "new_password": "brand new sturdy phrase"})),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = send(
+        &t,
+        api(Method::GET, "/userinfo", &access(&other_device), None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admin_unlocks_a_locked_out_user() {
+    let t = setup().await;
+    for _ in 0..5 {
+        let f = start_flow(&t, "openid").await;
+        submit_password(&t, &f, "bob", "wrong password guess").await;
+    }
+    let f = start_flow(&t, "openid").await;
+    assert_eq!(
+        submit_password(&t, &f, "bob", PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let bob = user_id(&t, "bob").await;
+    let detail = send(
+        &t,
+        api(Method::GET, &format!("/admin/v1/users/{bob}"), &admin, None),
+    )
+    .await;
+    assert_eq!(detail.json()["locked"], true);
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            &format!("/admin/v1/users/{bob}/unlock"),
+            &admin,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["locked"], false);
+    sign_in(&t, "bob", "openid").await;
+}
+
+/// Enrol TOTP for `user`; returns the secret and the session token used.
+async fn enrol_totp(t: &T, user: &str) -> (Vec<u8>, String) {
+    let token = access(&sign_in(t, user, "openid iams:account").await);
+    let e = send(
+        t,
+        api(Method::POST, "/account/v1/mfa/totp/enroll", &token, None),
+    )
+    .await
+    .json();
+    let secret = totp::decode_secret(e["secret"].as_str().unwrap()).unwrap();
+    let code = totp::code_at(
+        &secret,
+        iams_core::Clock::now(&*t.clock),
+        &totp::TotpConfig::default(),
+    );
+    let r = send(
+        t,
+        api(
+            Method::POST,
+            "/account/v1/mfa/totp/confirm",
+            &token,
+            Some(json!({"code": code})),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    (secret, token)
+}
+
+#[tokio::test]
+async fn helpdesk_mfa_reset_is_guarded() {
+    let t = setup().await;
+    let (_, bob_session) = enrol_totp(&t, "bob").await;
+    let f = start_flow(&t, "openid").await;
+    assert!(
+        submit_password(&t, &f, "bob", PASSWORD)
+            .await
+            .body
+            .contains("Two-step verification")
+    );
+
+    let admin_tokens = sign_in(&t, "admin", "openid iams:admin offline_access").await;
+    let admin = access(&admin_tokens);
+    let bob = user_id(&t, "bob").await;
+    let admin_id = user_id(&t, "admin").await;
+
+    // Not on yourself.
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            &format!("/admin/v1/users/{admin_id}/mfa/reset"),
+            &admin,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Helen holds iams:users:* (which covers mfa-reset) but not the admin's
+    // permissions: she may not reset the admin's MFA.
+    let helen = access(&sign_in(&t, "helen", "openid iams:admin").await);
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            &format!("/admin/v1/users/{admin_id}/mfa/reset"),
+            &helen,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    // A stale admin session (refreshed long after sign-in) is refused.
+    t.clock.advance(3600);
+    let stale = refresh(&t, admin_tokens["refresh_token"].as_str().unwrap()).await;
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            &format!("/admin/v1/users/{bob}/mfa/reset"),
+            &access(&stale),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "login_required");
+    // A fresh admin sign-in may reset Bob's MFA...
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            &format!("/admin/v1/users/{bob}/mfa/reset"),
+            &admin,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["mfa_enabled"], false);
+    // ...which also ends Bob's existing sessions...
+    let r = send(&t, api(Method::GET, "/userinfo", &bob_session, None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // ...and Bob signs in with just his password again.
+    t.clock.advance(1);
+    sign_in(&t, "bob", "openid").await;
+    assert!(
+        t.audit
+            .records()
+            .iter()
+            .any(|r| r.action == "admin.mfa_reset")
+    );
+}
+
+#[tokio::test]
+async fn roles_can_be_removed_and_take_effect_immediately() {
+    let t = setup().await;
+    let helen = access(&sign_in(&t, "helen", "openid iams:admin").await);
+    assert_eq!(
+        send(&t, api(Method::GET, "/admin/v1/users", &helen, None))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let helen_id = user_id(&t, "helen").await;
+    let r = send(
+        &t,
+        api(
+            Method::DELETE,
+            &format!("/admin/v1/users/{helen_id}/roles/helpdesk"),
+            &admin,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        send(&t, api(Method::GET, "/admin/v1/users", &helen, None))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let again = send(
+        &t,
+        api(
+            Method::DELETE,
+            &format!("/admin/v1/users/{helen_id}/roles/helpdesk"),
+            &admin,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn client_secret_rotation_retires_the_old_secret_immediately() {
+    let t = setup().await;
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let list = send(&t, api(Method::GET, "/admin/v1/clients", &admin, None)).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(
+        !list.body.contains("argon2"),
+        "secret hashes must not be listed"
+    );
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            "/admin/v1/clients/portal/rotate-secret",
+            &admin,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let new_secret = r.json()["client_secret"].as_str().unwrap().to_string();
+
+    let probe = |auth: String| {
+        post_form(
+            "/token",
+            form(&[("grant_type", "authorization_code"), ("code", "x")]),
+            &[(header::AUTHORIZATION, auth)],
+        )
+    };
+    let old = send(&t, probe(basic(&t))).await;
+    assert_eq!(
+        old.status,
+        StatusCode::UNAUTHORIZED,
+        "old secret must stop working"
+    );
+    let new_basic = format!(
+        "Basic {}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("portal:{new_secret}")
+        )
+    );
+    let new = send(&t, probe(new_basic)).await;
+    assert_eq!(
+        new.json()["error"],
+        "invalid_request",
+        "new secret authenticates"
+    );
+}

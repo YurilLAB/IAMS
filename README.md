@@ -8,22 +8,23 @@ directory and a tamper-evident audit trail, built in Rust by
 company can build its sign-in, access control and audit story on, rather than
 another kitchen-sink IdP with every legacy protocol switched on.
 
-> **Status: v0.1 foundation.** The protocol and security core is implemented and
-> tested end to end, but storage is single-node (in memory, persisted to a JSON
-> snapshot in which every secret is hashed or sealed) and there is no admin UI yet. See [the roadmap](docs/ROADMAP.md)
-> before running it for anything important.
+> **Status: v0.2 foundation.** The protocol and security core is implemented,
+> attack-tested and runs on PostgreSQL (multi-instance) or a single-node file
+> store. There is no admin web UI yet and it has not had an external security
+> review. See [the roadmap](docs/ROADMAP.md) before running it for anything important.
 
 ## What you get
 
 | Area | Included in v0.1 |
 | --- | --- |
 | **OAuth 2.0 / OIDC** | Authorization code flow with **mandatory PKCE (S256)**, ID tokens, JWT access tokens (RFC 9068), UserInfo, discovery, JWKS, token revocation (RFC 7009), `iss` in authorization responses (RFC 9207) |
-| **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family |
+| **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
-| **Authentication** | Argon2id passwords (OWASP parameters), NIST 800-63B password rules, account lockout, **TOTP MFA** with replay protection, single-use recovery codes |
+| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
-| **Operations** | One static binary, TOML config with strict validation, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
+| **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
+| **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
 wildcard redirect URIs, `alg` negotiation in tokens, request objects.
@@ -79,6 +80,22 @@ On first start IAMS creates `./data/` (mode 0700) with a master key, an initial
 signing key, the store snapshot and the audit log. **Back up `master.key`**:
 without it the sealed TOTP seeds and signing keys can't be decrypted.
 
+### PostgreSQL
+
+```toml
+[storage]
+backend = "postgres"
+database_url_env = "IAMS_DATABASE_URL"   # the URL is read from the environment, never the file
+```
+
+```sh
+export IAMS_DATABASE_URL='postgres://iams:secret@db.internal/iams?sslmode=require'
+iams serve -c iams.toml     # applies schema migrations on start
+```
+
+Run several instances against one database by giving them the same `data_dir`
+key material (`master.key` and `signing/`); each instance keeps its own audit log.
+
 ### Connect an application
 
 Point any standard OIDC client library at the issuer. It discovers everything
@@ -92,6 +109,8 @@ from `/.well-known/openid-configuration`.
 | UserInfo | `GET` / `POST /userinfo` |
 | JWKS | `GET /jwks.json` |
 | Revocation | `POST /revoke` |
+| Introspection | `POST /introspect` (confidential clients; same-tenant tokens only) |
+| Health / readiness | `GET /healthz`, `GET /readyz` |
 
 Scopes: `openid`, `profile`, `email`, `offline_access` (refresh token),
 `iams:account` (self-service API), `iams:admin` (admin API).
@@ -100,18 +119,24 @@ Scopes: `openid`, `profile`, `email`, `offline_access` (refresh token),
 
 | Method & path | Permission |
 | --- | --- |
-| `GET /users` | `iams:users:read` |
+| `GET /users` · `GET /users/{id}` | `iams:users:read` |
 | `POST /users` | `iams:users:write` (+ `iams:roles:assign` to set roles) |
-| `POST /users/{id}/disable` · `/enable` | `iams:users:write` (disabling revokes refresh tokens) |
-| `POST /users/{id}/roles` | `iams:roles:assign` |
-| `GET /roles` | `iams:roles:read` |
-| `POST /roles` | `iams:roles:write` |
-| `POST /clients` | `iams:clients:write` (client secret is returned once) |
+| `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:users:write` (disabling revokes every token) |
+| `POST /users/{id}/mfa/reset` | `iams:users:mfa-reset` + recent sign-in; never on yourself |
+| `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:roles:assign` |
+| `GET /roles` · `POST /roles` | `iams:roles:read` · `iams:roles:write` |
+| `GET /clients` | `iams:clients:read` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:clients:write` (secrets are returned once) |
+
+Every action *on* another account also requires the caller to hold all of that
+account's permissions, and nobody can grant a permission they don't hold.
 
 ### Account API (`/account/v1`, needs the `iams:account` scope)
 
 `GET /me` · `POST /password` · `POST /mfa/totp/enroll` ·
-`POST /mfa/totp/confirm` (returns 10 recovery codes) · `POST /mfa/totp/disable`
+`POST /mfa/totp/confirm` (returns 10 recovery codes) · `POST /mfa/totp/disable` ·
+`POST /mfa/recovery-codes` · `POST /sessions/revoke` (sign out everywhere).
+MFA changes need a sign-in within the last 10 minutes.
 
 ### CLI
 
@@ -133,7 +158,8 @@ crates/
   iams-audit    HMAC hash-chained audit log + verifier
   iams-core     tenants, users, roles, RBAC, Argon2id, policies, storage trait + backend
   iams-oidc     OAuth 2.0 / OIDC provider logic (framework-independent)
-  iams-server   HTTP server (axum), sign-in pages, admin/account APIs, `iams` CLI
+  iams-server   HTTP server (axum), sign-in pages, admin/account APIs, rate limits, `iams` CLI
+  iams-store-postgres  PostgreSQL storage backend with migrations
 docs/           architecture, threat model, roadmap
 config/         example configuration
 ```
@@ -147,12 +173,23 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo audit
+
+# The same protocol, attack and HTTP suites against PostgreSQL:
+export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
+IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server
 ```
 
-The suite covers RFC test vectors (RFC 4226, 6238, 7636, 8037, 4231), and
-attack-driven protocol tests: code replay, refresh-token reuse, login CSRF,
-PKCE downgrade, open redirects, algorithm confusion, privilege escalation,
-cross-tenant access, TOTP brute force and audit tampering.
+The suite has four layers:
+
+- **RFC test vectors** (RFC 4226, 6238, 7636, 8037, 4231).
+- **Attack tests** for every class of bypass found in review: parallel brute
+  force against the lockout, timing-based account enumeration, code replay,
+  refresh-token reuse, login CSRF, double code issuance, PKCE downgrade, open
+  redirects, algorithm confusion, privilege escalation and lateral action
+  against superiors, stale-token MFA takeover, cross-tenant access.
+- **Property tests** (proptest) for every parser and security invariant.
+- **A storage conformance suite** that both backends must pass, including
+  concurrency (one winner per code, exactly the lockout budget in flight).
 
 ## Contributing and security
 

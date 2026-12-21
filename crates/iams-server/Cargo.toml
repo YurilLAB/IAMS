@@ -21,6 +21,8 @@ iams-core.workspace = true
 iams-crypto.workspace = true
 iams-mfa.workspace = true
 iams-oidc.workspace = true
+iams-store-postgres.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -32,6 +34,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+iams-store-postgres.workspace = true
 proptest.workspace = true
 http-body-util.workspace = true
 iams-core = { workspace = true, features = ["test-util"] }
