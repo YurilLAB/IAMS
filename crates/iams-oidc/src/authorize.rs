@@ -25,6 +25,8 @@ pub struct AuthorizeParams {
     pub code_challenge: Option<String>,
     /// Must be `S256`.
     pub code_challenge_method: Option<String>,
+    /// Only `query` (the default for `code`) is supported.
+    pub response_mode: Option<String>,
     /// `none` is answered with `login_required` (no SSO sessions yet).
     pub prompt: Option<String>,
     /// Request objects are not supported.
@@ -101,6 +103,9 @@ impl Provider {
         if p.request_uri.is_some() {
             return fail("request_uri_not_supported", "request_uri is not supported");
         }
+        if p.response_mode.as_deref().is_some_and(|m| m != "query") {
+            return fail("invalid_request", "only response_mode=query is supported");
+        }
         if p.response_type.as_deref() != Some("code") {
             return fail(
                 "unsupported_response_type",
@@ -154,8 +159,9 @@ impl Provider {
             stage: LoginStage::Password,
             attempts: 0,
             expires_at: self.now() + self.config.login_ttl,
+            version: 0,
         };
-        self.store.put_pending(pending.clone()).await?;
+        self.store.create_pending(pending.clone()).await?;
         Ok(AuthorizeOutcome::Login {
             pending: Box::new(pending),
             flow_secret,

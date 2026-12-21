@@ -20,12 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User};
 use crate::policy::LockoutPolicy;
-use crate::store::{Redemption, Store, StoreError};
+use crate::store::{LoginGate, Redemption, Store, StoreError};
 
 /// Codes are kept this long past expiry so a late replay is still detected.
 const CODE_REPLAY_WINDOW: u64 = 10 * 60;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Durable {
     version: u32,
     tenants: HashMap<TenantId, Tenant>,
@@ -47,6 +47,9 @@ pub struct MemoryStore {
     durable: RwLock<Durable>,
     ephemeral: Mutex<Ephemeral>,
     snapshot: Option<PathBuf>,
+    /// Simulated latency for durable writes (tests of timing side channels).
+    #[cfg(any(test, feature = "test-util"))]
+    write_delay: Option<std::time::Duration>,
 }
 
 impl MemoryStore {
@@ -70,20 +73,55 @@ impl MemoryStore {
             durable: RwLock::new(durable),
             ephemeral: Mutex::default(),
             snapshot: Some(path.to_path_buf()),
+            #[cfg(any(test, feature = "test-util"))]
+            write_delay: None,
         })
     }
 
-    /// Apply `f` to the durable state and persist it before releasing the lock.
+    /// Make every durable write take at least `delay`, like a remote
+    /// database would. Test builds only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_write_delay(mut self, delay: std::time::Duration) -> Self {
+        self.write_delay = Some(delay);
+        self
+    }
+
+    /// Apply `f` to the durable state. With a snapshot file the change is
+    /// made on a copy, written to disk, and only then swapped in, so a failed
+    /// write leaves no trace in memory (all-or-nothing).
     fn mutate<T>(
         &self,
         f: impl FnOnce(&mut Durable) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut d = self.durable.write();
-        let out = f(&mut d)?;
-        if let Some(path) = &self.snapshot {
-            persist(path, &d)?;
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(delay) = self.write_delay {
+            std::thread::sleep(delay);
         }
-        Ok(out)
+        let mut d = self.durable.write();
+        match &self.snapshot {
+            None => f(&mut d),
+            Some(path) => {
+                let mut next = d.clone();
+                let out = f(&mut next)?;
+                persist(path, &next)?;
+                *d = next;
+                Ok(out)
+            }
+        }
+    }
+
+    fn update_counters(
+        &self,
+        user: UserId,
+        f: impl FnOnce(&mut User),
+    ) -> Result<Option<User>, StoreError> {
+        self.mutate(|d| {
+            Ok(d.users.get_mut(&user).map(|u| {
+                f(u);
+                u.version += 1;
+                u.clone()
+            }))
+        })
     }
 }
 
@@ -102,6 +140,13 @@ fn persist(path: &Path, d: &Durable) -> Result<(), StoreError> {
     f.write_all(&bytes).map_err(backend)?;
     f.sync_all().map_err(backend)?;
     fs::rename(&tmp, path).map_err(backend)?;
+    // Make the rename itself durable.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(backend)?;
+    }
     Ok(())
 }
 
@@ -184,29 +229,42 @@ impl Store for MemoryStore {
         })
     }
 
-    async fn record_login_failure(
+    async fn reserve_login_attempt(
+        &self,
+        user: UserId,
+        now: u64,
+        policy: &LockoutPolicy,
+    ) -> Result<LoginGate, StoreError> {
+        self.mutate(|d| {
+            let Some(u) = d.users.get_mut(&user) else {
+                return Ok(LoginGate::NoSuchUser);
+            };
+            if u.reserve_attempt(now, policy) {
+                u.version += 1;
+                Ok(LoginGate::Reserved)
+            } else {
+                Ok(LoginGate::Locked)
+            }
+        })
+    }
+
+    async fn fail_login_attempt(
         &self,
         user: UserId,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
-        self.mutate(|d| {
-            Ok(d.users.get_mut(&user).map(|u| {
-                u.record_failed_login(now, policy);
-                u.version += 1;
-                u.clone()
-            }))
-        })
+        self.update_counters(user, |u| u.fail_attempt(now, policy))
+    }
+
+    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError> {
+        self.update_counters(user, User::release_attempt)
+            .map(|_| ())
     }
 
     async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError> {
-        self.mutate(|d| {
-            if let Some(u) = d.users.get_mut(&user) {
-                u.record_successful_login(now);
-                u.version += 1;
-            }
-            Ok(())
-        })
+        self.update_counters(user, |u| u.record_successful_login(now))
+            .map(|_| ())
     }
 
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
@@ -278,11 +336,12 @@ impl Store for MemoryStore {
         Ok(self.durable.read().clients.get(client_id).cloned())
     }
 
-    async fn put_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
-        self.ephemeral
-            .lock()
-            .pending
-            .insert(pending.id.clone(), pending);
+    async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
+        let mut e = self.ephemeral.lock();
+        if e.pending.contains_key(&pending.id) {
+            return Err(StoreError::Conflict("pending authorization".into()));
+        }
+        e.pending.insert(pending.id.clone(), pending);
         Ok(())
     }
 
@@ -290,9 +349,21 @@ impl Store for MemoryStore {
         Ok(self.ephemeral.lock().pending.get(id).cloned())
     }
 
-    async fn delete_pending(&self, id: &str) -> Result<(), StoreError> {
-        self.ephemeral.lock().pending.remove(id);
+    async fn update_pending(&self, mut pending: PendingAuthorization) -> Result<(), StoreError> {
+        let mut e = self.ephemeral.lock();
+        let current = e.pending.get(&pending.id).ok_or(StoreError::NotFound)?;
+        if current.version != pending.version {
+            return Err(StoreError::Conflict(
+                "sign-in flow was modified concurrently".into(),
+            ));
+        }
+        pending.version += 1;
+        e.pending.insert(pending.id.clone(), pending);
         Ok(())
+    }
+
+    async fn take_pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        Ok(self.ephemeral.lock().pending.remove(id))
     }
 
     async fn put_code(&self, code: AuthCode) -> Result<(), StoreError> {
@@ -497,18 +568,89 @@ mod tests {
             max_failures: 2,
             lock_secs: 60,
         };
-        s.record_login_failure(u.id, 10, &policy).await.unwrap();
+        let gate = |r: Result<LoginGate, StoreError>| r.unwrap();
+        assert_eq!(
+            gate(s.reserve_login_attempt(u.id, 10, &policy).await),
+            LoginGate::Reserved
+        );
+        assert_eq!(
+            gate(s.reserve_login_attempt(u.id, 10, &policy).await),
+            LoginGate::Reserved
+        );
+        assert_eq!(
+            gate(s.reserve_login_attempt(u.id, 10, &policy).await),
+            LoginGate::Locked
+        );
         let after = s
-            .record_login_failure(u.id, 11, &policy)
+            .fail_login_attempt(u.id, 11, &policy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!after.is_locked(11), "one failure + one check in flight");
+        let after = s
+            .fail_login_attempt(u.id, 11, &policy)
             .await
             .unwrap()
             .unwrap();
         assert!(after.is_locked(11));
-        assert!(!after.is_active());
+        assert!(
+            !after.is_active(),
+            "counter writes never clobber the admin's change"
+        );
         s.record_login_success(u.id, 12).await.unwrap();
         let after = s.user(u.id).await.unwrap().unwrap();
         assert!(!after.is_locked(12));
-        assert_eq!(after.version, 4);
+        assert_eq!(after.version, 6);
+        assert_eq!(
+            gate(
+                s.reserve_login_attempt(UserId::generate(), 12, &policy)
+                    .await
+            ),
+            LoginGate::NoSuchUser
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_flows_cannot_be_rewound_or_resurrected() {
+        let s = MemoryStore::new();
+        let p = PendingAuthorization {
+            id: "p".into(),
+            flow_fingerprint: "f".into(),
+            client_id: "c".into(),
+            tenant_id: TenantId::generate(),
+            redirect_uri: "https://app/cb".into(),
+            scopes: vec![],
+            state: None,
+            nonce: None,
+            code_challenge: "x".into(),
+            stage: LoginStage::Password,
+            attempts: 0,
+            expires_at: 60,
+            version: 0,
+        };
+        s.create_pending(p.clone()).await.unwrap();
+        assert!(matches!(
+            s.create_pending(p.clone()).await,
+            Err(StoreError::Conflict(_))
+        ));
+        let mut a = p.clone();
+        a.attempts = 1;
+        s.update_pending(a).await.unwrap();
+        // A second writer holding the old version loses.
+        let mut stale = p.clone();
+        stale.stage = LoginStage::SecondFactor {
+            user_id: UserId::generate(),
+        };
+        assert!(matches!(
+            s.update_pending(stale).await,
+            Err(StoreError::Conflict(_))
+        ));
+        // Only one taker wins, and a taken flow cannot be written back.
+        assert!(s.take_pending("p").await.unwrap().is_some());
+        assert!(s.take_pending("p").await.unwrap().is_none());
+        let mut late = p;
+        late.version = 1;
+        assert_eq!(s.update_pending(late).await, Err(StoreError::NotFound));
     }
 
     #[tokio::test]
@@ -578,7 +720,7 @@ mod tests {
         let (u, t) = (UserId::generate(), TenantId::generate());
         s.put_refresh(refresh("f", u, t, 50)).await.unwrap();
         s.put_refresh(refresh("f", u, t, 500)).await.unwrap();
-        s.put_pending(PendingAuthorization {
+        s.create_pending(PendingAuthorization {
             id: "p".into(),
             flow_fingerprint: "f".into(),
             client_id: "c".into(),
@@ -591,6 +733,7 @@ mod tests {
             stage: LoginStage::Password,
             attempts: 0,
             expires_at: 60,
+            version: 0,
         })
         .await
         .unwrap();
@@ -630,6 +773,26 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_snapshot_write_leaves_no_partial_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let s = MemoryStore::open(&sub.join("store.json")).unwrap();
+        s.create_tenant(tenant("acme")).await.unwrap();
+        // The disk goes away: writes must fail *and* leave memory untouched,
+        // otherwise callers see an error for a change that is live anyway.
+        fs::remove_dir_all(&sub).unwrap();
+        assert!(matches!(
+            s.create_tenant(tenant("globex")).await,
+            Err(StoreError::Backend(_))
+        ));
+        assert!(
+            s.tenant_by_slug("globex").await.unwrap().is_none(),
+            "a failed write must not be visible"
+        );
     }
 
     #[tokio::test]

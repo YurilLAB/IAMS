@@ -52,6 +52,13 @@ pub struct Authenticated {
     pub user: User,
 }
 
+impl Authenticated {
+    /// Whether the user signed in (with every factor) within `max_age` seconds.
+    pub fn signed_in_recently(&self, now: u64, max_age: u64) -> bool {
+        now.saturating_sub(self.claims.auth_time) <= max_age
+    }
+}
+
 /// Extract the token from an `Authorization` header value.
 pub fn bearer_token(header: Option<&str>) -> Option<&str> {
     let (scheme, token) = header?.trim().split_once(' ')?;

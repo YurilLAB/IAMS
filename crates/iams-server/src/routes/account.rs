@@ -1,5 +1,11 @@
-//! Self-service account API (`/account/v1`): profile, password change and
-//! TOTP enrolment. Requires an access token with the `iams:account` scope.
+//! Self-service account API (`/account/v1`): profile, password change, TOTP
+//! enrolment and recovery codes. Requires an access token with the
+//! `iams:account` scope.
+//!
+//! Every proof a caller presents here (current password, TOTP code) goes
+//! through the same reserve-then-verify lockout budget as the sign-in page,
+//! so a stolen access token cannot be used to guess the user's other
+//! secrets. MFA changes additionally require a *recent* sign-in.
 
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -8,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
+use iams_core::LoginGate;
 use iams_core::model::{MfaState, TotpEnrollment, User};
 use iams_mfa::{recovery, totp};
 use iams_oidc::bearer::Authenticated;
@@ -19,7 +26,7 @@ use crate::app::Shared;
 use crate::http::{ApiError, ClientIp, authorization};
 use crate::routes::UserView;
 
-/// Number of recovery codes issued at enrolment.
+/// Number of recovery codes issued at enrolment or regeneration.
 pub const RECOVERY_CODES: usize = 10;
 
 /// Account routes.
@@ -30,6 +37,7 @@ pub fn router() -> Router<Shared> {
         .route("/mfa/totp/enroll", post(totp_enroll))
         .route("/mfa/totp/confirm", post(totp_confirm))
         .route("/mfa/totp/disable", post(totp_disable))
+        .route("/mfa/recovery-codes", post(regenerate_recovery_codes))
 }
 
 async fn caller(s: &Shared, headers: &HeaderMap) -> Result<Authenticated, ApiError> {
@@ -50,6 +58,81 @@ fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
         .map_err(|e| ApiError::bad_request(e.body_text()))
 }
 
+/// Sensitive changes need a recent interactive sign-in, not merely a valid
+/// (possibly refreshed, possibly stolen) access token.
+fn require_recent_sign_in(s: &Shared, auth: &Authenticated) -> Result<(), ApiError> {
+    let p = &s.provider;
+    if auth.signed_in_recently(p.now(), p.config.step_up_max_age) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "login_required",
+            "sign in again to make this change (recent authentication required)",
+        ))
+    }
+}
+
+/// Reserve an attempt from the lockout budget before checking a proof, then
+/// reload the user so the later version-checked write sees the reservation.
+async fn reserve_proof(s: &Shared, user: &User) -> Result<User, ApiError> {
+    let p = &s.provider;
+    match p
+        .store
+        .reserve_login_attempt(user.id, p.now(), &p.config.lockout)
+        .await?
+    {
+        LoginGate::Reserved => {}
+        LoginGate::Locked => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "locked",
+                "account is temporarily locked",
+            ));
+        }
+        LoginGate::NoSuchUser => return Err(ApiError::not_found("user")),
+    }
+    p.store
+        .user(user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user"))
+}
+
+/// The proof was wrong: keep the attempt counted (possibly locking) and audit.
+async fn failed_proof(
+    s: &Shared,
+    user: &User,
+    action: &str,
+    ip: Option<String>,
+) -> Result<(), ApiError> {
+    let p = &s.provider;
+    p.store
+        .fail_login_attempt(user.id, p.now(), &p.config.lockout)
+        .await?;
+    p.record(event(user, action, Outcome::Failure, ip))?;
+    Ok(())
+}
+
+/// Check a TOTP code against the user's enrolled factor. Returns the
+/// accepted time step.
+fn check_totp(s: &Shared, user: &User, code: &str) -> Result<Option<u64>, ApiError> {
+    let Some(enrollment) = &user.mfa.totp else {
+        return Ok(None);
+    };
+    let secret = s
+        .provider
+        .seal
+        .open(&Provider::totp_context(user.id), &enrollment.sealed_secret)
+        .map_err(|e| ApiError::internal(&e))?;
+    Ok(totp::verify(
+        &secret,
+        code,
+        s.provider.now(),
+        &s.provider.config.totp,
+        enrollment.last_used_step,
+    ))
+}
+
 async fn me(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
     let auth = caller(&s, &headers).await?;
     Ok(Json(UserView::new(&auth.user, s.provider.now())).into_response())
@@ -62,40 +145,15 @@ struct ChangePassword {
     new_password: String,
 }
 
-/// Count a failed proof (wrong password / code) toward lockout so a stolen
-/// access token cannot be used to brute-force the user's other secrets.
-async fn failed_proof(
-    s: &Shared,
-    user: &User,
-    action: &str,
-    ip: Option<String>,
-) -> Result<(), ApiError> {
-    let now = s.provider.now();
-    s.provider
-        .store
-        .record_login_failure(user.id, now, &s.provider.config.lockout)
-        .await?;
-    s.provider
-        .record(event(user, action, Outcome::Failure, ip))?;
-    Ok(())
-}
-
 async fn change_password(
     State(s): State<Shared>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     json: Result<Json<ChangePassword>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let mut user = caller(&s, &headers).await?.user;
+    let caller = caller(&s, &headers).await?.user;
     let req = body(json)?;
-    let now = s.provider.now();
-    if user.is_locked(now) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "locked",
-            "account is temporarily locked",
-        ));
-    }
+    let mut user = reserve_proof(&s, &caller).await?;
     if !s
         .provider
         .verify_secret(&req.current_password, user.password_hash.as_deref())
@@ -104,9 +162,12 @@ async fn change_password(
         failed_proof(&s, &user, "account.password_change", ip).await?;
         return Err(ApiError::bad_request("current password is incorrect"));
     }
-    s.password_policy
-        .check(&req.new_password, &user.username)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if let Err(problem) = s.password_policy.check(&req.new_password, &user.username) {
+        s.provider.store.release_login_attempt(user.id).await?;
+        return Err(ApiError::bad_request(problem.to_string()));
+    }
+    let now = s.provider.now();
+    user.release_attempt();
     user.password_hash = Some(s.provider.hash_secret(&req.new_password).await?);
     user.updated_at = now;
     s.provider.store.update_user(user.clone()).await?;
@@ -127,7 +188,9 @@ async fn totp_enroll(
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let mut user = caller(&s, &headers).await?.user;
+    let auth = caller(&s, &headers).await?;
+    require_recent_sign_in(&s, &auth)?;
+    let mut user = auth.user;
     if user.mfa.enabled() {
         return Err(ApiError::conflict(
             "TOTP is already enabled; disable it first",
@@ -176,16 +239,21 @@ async fn totp_confirm(
     headers: HeaderMap,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let mut user = caller(&s, &headers).await?.user;
+    let auth = caller(&s, &headers).await?;
+    require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
+    if auth.user.mfa.pending_totp.is_none() {
+        return Err(ApiError::bad_request("no TOTP enrolment in progress"));
+    }
+    let mut user = reserve_proof(&s, &auth.user).await?;
     let Some(sealed) = user.mfa.pending_totp.clone() else {
+        s.provider.store.release_login_attempt(user.id).await?;
         return Err(ApiError::bad_request("no TOTP enrolment in progress"));
     };
-    let ctx = Provider::totp_context(user.id);
     let secret = s
         .provider
         .seal
-        .open(&ctx, &sealed)
+        .open(&Provider::totp_context(user.id), &sealed)
         .map_err(|e| ApiError::internal(&e))?;
     let now = s.provider.now();
     let Some(step) = totp::verify(&secret, &req.code, now, &s.provider.config.totp, None) else {
@@ -193,6 +261,7 @@ async fn totp_confirm(
         return Err(ApiError::bad_request("code is not valid"));
     };
     let codes = recovery::generate(RECOVERY_CODES);
+    user.release_attempt();
     user.mfa = MfaState {
         totp: Some(TotpEnrollment {
             sealed_secret: sealed,
@@ -220,40 +289,61 @@ async fn totp_disable(
     headers: HeaderMap,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let mut user = caller(&s, &headers).await?.user;
+    let auth = caller(&s, &headers).await?;
+    require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
-    let now = s.provider.now();
-    if user.is_locked(now) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "locked",
-            "account is temporarily locked",
-        ));
-    }
-    let Some(enrollment) = user.mfa.totp.clone() else {
+    if !auth.user.mfa.enabled() {
         return Err(ApiError::bad_request("TOTP is not enabled"));
-    };
-    let secret = s
-        .provider
-        .seal
-        .open(&Provider::totp_context(user.id), &enrollment.sealed_secret)
-        .map_err(|e| ApiError::internal(&e))?;
-    if totp::verify(
-        &secret,
-        &req.code,
-        now,
-        &s.provider.config.totp,
-        enrollment.last_used_step,
-    )
-    .is_none()
-    {
+    }
+    let mut user = reserve_proof(&s, &auth.user).await?;
+    if check_totp(&s, &user, &req.code)?.is_none() {
         failed_proof(&s, &user, "mfa.totp_disable", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     }
+    user.release_attempt();
     user.mfa = MfaState::default();
-    user.updated_at = now;
+    user.updated_at = s.provider.now();
     s.provider.store.update_user(user.clone()).await?;
     s.provider
         .record(event(&user, "mfa.totp_disabled", Outcome::Success, ip))?;
     Ok(Json(json!({ "status": "TOTP disabled" })).into_response())
+}
+
+async fn regenerate_recovery_codes(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    json: Result<Json<CodeBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let auth = caller(&s, &headers).await?;
+    require_recent_sign_in(&s, &auth)?;
+    let req = body(json)?;
+    if !auth.user.mfa.enabled() {
+        return Err(ApiError::bad_request("TOTP is not enabled"));
+    }
+    let mut user = reserve_proof(&s, &auth.user).await?;
+    let Some(step) = check_totp(&s, &user, &req.code)? else {
+        failed_proof(&s, &user, "mfa.recovery_codes_regenerated", ip).await?;
+        return Err(ApiError::bad_request("code is not valid"));
+    };
+    let codes = recovery::generate(RECOVERY_CODES);
+    user.release_attempt();
+    user.mfa.recovery_hashes = codes.hashes;
+    if let Some(enrollment) = user.mfa.totp.as_mut() {
+        // The code was used: it must not work again at sign-in.
+        enrollment.last_used_step = Some(step);
+    }
+    user.updated_at = s.provider.now();
+    s.provider.store.update_user(user.clone()).await?;
+    s.provider.record(event(
+        &user,
+        "mfa.recovery_codes_regenerated",
+        Outcome::Success,
+        ip,
+    ))?;
+    Ok(Json(json!({
+        "recovery_codes": codes.plaintext,
+        "note": "all previous recovery codes are now invalid",
+    }))
+    .into_response())
 }

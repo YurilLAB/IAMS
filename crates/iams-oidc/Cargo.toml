@@ -17,10 +17,11 @@ iams-mfa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 url.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 iams-core = { workspace = true, features = ["test-util"] }
 tokio.workspace = true
 

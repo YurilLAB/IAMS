@@ -9,7 +9,7 @@ pub struct InvalidInput {
     /// Field name.
     pub field: &'static str,
     /// Human-readable reason.
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 impl From<InvalidInput> for StoreError {
@@ -18,8 +18,11 @@ impl From<InvalidInput> for StoreError {
     }
 }
 
-fn invalid(field: &'static str, reason: &'static str) -> InvalidInput {
-    InvalidInput { field, reason }
+fn invalid(field: &'static str, reason: impl Into<String>) -> InvalidInput {
+    InvalidInput {
+        field,
+        reason: reason.into(),
+    }
 }
 
 /// Usernames are case-insensitive: trimmed and lower-cased, 1-64 characters
@@ -82,35 +85,65 @@ pub fn display_text(field: &'static str, input: &str) -> Result<String, InvalidI
     Ok(t.to_string())
 }
 
-/// OAuth `redirect_uri` registration rules: absolute, no fragment, and HTTPS
-/// unless the host is a loopback address (RFC 8252 §7.3).
+/// OAuth `redirect_uri` registration rules: absolute, HTTPS unless the host
+/// is a loopback address (RFC 8252 §7.3), no credentials or fragment, and in
+/// **canonical form**: the string must be exactly what a WHATWG URL parser
+/// serialises it to. Exact-match comparison is only safe if the registered
+/// string and the URL the browser is sent to are the same thing, so forms
+/// like `/a/../b`, `HTTPS://Host`, `:443` or a missing `/` path are refused.
 pub fn redirect_uri(input: &str) -> Result<String, InvalidInput> {
-    let err = |reason| invalid("redirect_uri", reason);
-    if input.len() > 2048 || input.contains('#') || input.chars().any(char::is_whitespace) {
-        return Err(err("must be an absolute URL without a fragment"));
+    let err = |reason: &str| invalid("redirect_uri", reason);
+    if input.len() > 2048 {
+        return Err(err("is too long"));
     }
-    let (scheme, rest) = input
-        .split_once("://")
-        .ok_or_else(|| err("must be an absolute URL"))?;
-    let host_port = rest.split(['/', '?']).next().unwrap_or_default();
-    if host_port.is_empty() || host_port.contains('@') {
-        return Err(err("must have a host and no credentials"));
+    let url = url::Url::parse(input).map_err(|_| err("must be an absolute URL"))?;
+    if url.cannot_be_a_base() || url.host_str().is_none_or(str::is_empty) {
+        return Err(err("must be an absolute URL with a host"));
     }
-    let host = if host_port.starts_with('[') {
-        host_port.split(']').next().map(|h| format!("{h}]"))
-    } else {
-        host_port.split(':').next().map(str::to_string)
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(err("must not contain credentials"));
     }
-    .unwrap_or_default();
-    match scheme {
-        "https" => Ok(input.to_string()),
-        "http" if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") => {
-            Ok(input.to_string())
+    if url.fragment().is_some() {
+        return Err(err("must not contain a fragment"));
+    }
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        _ => {
+            return Err(err(
+                "must use https (http is only allowed for loopback hosts)",
+            ));
         }
-        _ => Err(err(
-            "must use https (http is only allowed for loopback hosts)",
-        )),
     }
+    const RESERVED: &[&str] = &[
+        "code",
+        "state",
+        "iss",
+        "error",
+        "error_description",
+        "error_uri",
+        "id_token",
+        "access_token",
+        "token_type",
+        "expires_in",
+        "session_state",
+    ];
+    if url
+        .query_pairs()
+        .any(|(k, _)| RESERVED.contains(&k.as_ref()))
+    {
+        return Err(err(
+            "must not carry OAuth response parameters (code, state, iss, error, ...) in its query",
+        ));
+    }
+    if url.as_str() != input {
+        return Err(invalid(
+            "redirect_uri",
+            format!("must be written in canonical form: {}", url.as_str()),
+        ));
+    }
+    Ok(input.to_string())
 }
 
 /// OAuth scope token (RFC 6749 §3.3), restricted to a sensible alphabet.
@@ -184,9 +217,24 @@ mod tests {
             "https://user:pw@app.example/cb",
             "http://localhost.evil.example/cb",
             "https:///cb",
+            "https://app.example/a/../b",
+            "https://APP.example/cb",
+            "https://app.example",
+            "https://app.example:443/cb",
+            "HTTPS://app.example/cb",
+            "https://app.example/cb ",
+            "https://app.example/cb?code=x",
+            "https://app.example/cb?state=x&a=b",
+            "https://app.example/cb?%69ss=x",
         ] {
             assert!(redirect_uri(bad).is_err(), "{bad}");
         }
+        assert!(
+            redirect_uri("https://app.example")
+                .unwrap_err()
+                .reason
+                .contains("https://app.example/")
+        );
     }
 
     #[test]

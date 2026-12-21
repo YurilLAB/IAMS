@@ -55,6 +55,10 @@ pub struct SecurityConfig {
     pub code_ttl_secs: u64,
     /// Time allowed to complete sign-in.
     pub login_ttl_secs: u64,
+    /// How recent a sign-in must be for MFA changes.
+    pub step_up_max_age_secs: u64,
+    /// Minimum duration of every sign-in form submission (timing-attack floor).
+    pub login_min_response_ms: u64,
     /// Failed attempts per sign-in flow.
     pub max_attempts_per_login: u32,
     /// Failures before an account locks.
@@ -79,6 +83,8 @@ impl Default for SecurityConfig {
             refresh_token_ttl_secs: 30 * 24 * 3600,
             code_ttl_secs: 60,
             login_ttl_secs: 600,
+            step_up_max_age_secs: 600,
+            login_min_response_ms: 400,
             max_attempts_per_login: 5,
             lockout_max_failures: 5,
             lockout_secs: 900,
@@ -239,6 +245,12 @@ impl Config {
         }
         if s.code_ttl_secs == 0 || s.code_ttl_secs > 600 {
             return bad("security.code_ttl_secs must be between 1 and 600");
+        }
+        if s.login_min_response_ms > 5000 {
+            return bad("security.login_min_response_ms must be at most 5000");
+        }
+        if s.step_up_max_age_secs == 0 || s.step_up_max_age_secs > 3600 {
+            return bad("security.step_up_max_age_secs must be between 1 and 3600");
         }
         if s.lockout_max_failures == 0 || s.max_attempts_per_login == 0 {
             return bad("lockout and attempt limits must be at least 1");

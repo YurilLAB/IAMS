@@ -62,6 +62,14 @@ pub struct ProviderConfig {
     pub max_attempts_per_login: u32,
     /// Clock skew tolerance when verifying tokens.
     pub leeway: u64,
+    /// Sensitive self-service actions (enrolling or removing MFA) require the
+    /// user to have signed in within this many seconds. A token refreshed
+    /// long after sign-in is not enough.
+    pub step_up_max_age: u64,
+    /// Every password and second-factor submission takes at least this long.
+    /// Masks timing differences between unknown, locked and real accounts
+    /// (store writes, hash parameters); set it above your p99 sign-in time.
+    pub login_min_response: std::time::Duration,
     /// Account lockout.
     pub lockout: LockoutPolicy,
     /// TOTP parameters.
@@ -80,6 +88,8 @@ impl ProviderConfig {
             login_ttl: 10 * 60,
             max_attempts_per_login: 5,
             leeway: 30,
+            step_up_max_age: 10 * 60,
+            login_min_response: std::time::Duration::from_millis(400),
             lockout: LockoutPolicy::default(),
             totp: TotpConfig::default(),
         }

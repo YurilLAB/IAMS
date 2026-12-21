@@ -107,6 +107,8 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
     pc.refresh_token_ttl = sec.refresh_token_ttl_secs;
     pc.code_ttl = sec.code_ttl_secs;
     pc.login_ttl = sec.login_ttl_secs;
+    pc.step_up_max_age = sec.step_up_max_age_secs;
+    pc.login_min_response = std::time::Duration::from_millis(sec.login_min_response_ms);
     pc.max_attempts_per_login = sec.max_attempts_per_login;
     pc.lockout = LockoutPolicy {
         max_failures: sec.lockout_max_failures,

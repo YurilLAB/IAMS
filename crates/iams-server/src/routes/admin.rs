@@ -102,6 +102,31 @@ impl Admin {
         Ok(())
     }
 
+    /// Privilege boundary for actions *on* another account (disable, enable,
+    /// MFA reset): the caller must already hold every permission the target
+    /// holds, so a helpdesk role cannot lock out or re-enable its superiors.
+    fn require_authority_over(&self, s: &Shared, target: &User) -> Result<(), ApiError> {
+        let target_perms: Vec<&Permission> =
+            rbac::effective_roles(target, &self.roles, self.tenant())
+                .flat_map(|r| r.permissions.iter())
+                .collect();
+        if let Some(p) =
+            rbac::first_uncovered(&self.auth.user, &self.roles, self.tenant(), target_perms)
+        {
+            s.provider.record(
+                self.event("authz.target_out_of_reach", Outcome::Denied)
+                    .target(target.id)
+                    .detail("permission", p),
+            )?;
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "you cannot manage an account that holds permissions you do not",
+            ));
+        }
+        Ok(())
+    }
+
     async fn user_in_tenant(&self, s: &Shared, id: &str) -> Result<User, ApiError> {
         let id: UserId = id.parse().map_err(|_| ApiError::not_found("user"))?;
         s.provider
@@ -214,6 +239,7 @@ async fn set_status(
     if user.id == admin.auth.user.id && status == UserStatus::Disabled {
         return Err(ApiError::bad_request("you cannot disable your own account"));
     }
+    admin.require_authority_over(&s, &user)?;
     user.status = status;
     user.updated_at = s.provider.now();
     s.provider.store.update_user(user.clone()).await?;

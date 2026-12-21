@@ -28,6 +28,17 @@ pub enum StoreError {
     Backend(String),
 }
 
+/// Result of reserving a sign-in attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginGate {
+    /// An attempt was reserved; the credential may be checked.
+    Reserved,
+    /// Locked out (or every remaining attempt is in flight): do not check.
+    Locked,
+    /// The user does not exist.
+    NoSuchUser,
+}
+
 /// Result of a single-use redemption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Redemption<T> {
@@ -65,15 +76,26 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// `user.version` is not the stored version (someone else wrote first).
     /// On success the stored version is incremented.
     async fn update_user(&self, user: User) -> Result<(), StoreError>;
-    /// Atomically count a failed sign-in (and lock if the policy says so).
-    /// Returns the updated user.
-    async fn record_login_failure(
+    /// Atomically reserve one attempt from the user's lockout budget
+    /// (see [`User::reserve_attempt`]). Call **before** checking a credential.
+    async fn reserve_login_attempt(
+        &self,
+        user: UserId,
+        now: u64,
+        policy: &LockoutPolicy,
+    ) -> Result<LoginGate, StoreError>;
+    /// Atomically mark a reserved attempt as failed, locking the account when
+    /// the budget is spent. Returns the updated user.
+    async fn fail_login_attempt(
         &self,
         user: UserId,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError>;
-    /// Atomically reset sign-in failure counters.
+    /// Atomically give a reserved attempt back (credential was right, but
+    /// sign-in continues with a second factor).
+    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError>;
+    /// Atomically reset sign-in failure counters after a complete sign-in.
     async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError>;
     /// All users of a tenant.
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError>;
@@ -93,12 +115,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError>;
 
     // ---- browser sign-in flows ----------------------------------------
-    /// Insert or replace a pending authorization.
-    async fn put_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError>;
+    /// Insert a new pending authorization.
+    async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError>;
     /// Fetch a pending authorization.
     async fn pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError>;
-    /// Remove a pending authorization.
-    async fn delete_pending(&self, id: &str) -> Result<(), StoreError>;
+    /// Replace a pending authorization. Fails with [`StoreError::Conflict`]
+    /// if `pending.version` is stale and [`StoreError::NotFound`] if it was
+    /// already taken, so a slow request can never resurrect or rewind a flow.
+    async fn update_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError>;
+    /// Atomically remove and return a pending authorization. Only the caller
+    /// that receives `Some` may complete the flow.
+    async fn take_pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError>;
 
     // ---- authorization codes ------------------------------------------
     /// Insert a code.

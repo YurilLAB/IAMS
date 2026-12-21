@@ -1,0 +1,229 @@
+//! Shared test harness.
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use iams_audit::{AuditLog, MemorySink};
+use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
+use iams_core::password::PasswordHasher;
+use iams_core::{ManualClock, MemoryStore, Store, TenantId};
+use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash};
+use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
+use iams_oidc::login::{LoginOutcome, PasswordForm};
+use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
+use iams_oidc::{Provider, ProviderConfig};
+
+pub const ISSUER: &str = "https://id.acme.example";
+pub const PASSWORD: &str = "correct horse battery staple";
+pub const START: u64 = 1_800_000_000;
+pub const WEB_REDIRECT: &str = "https://app.acme.example/callback";
+pub const SPA_REDIRECT: &str = "http://localhost:5173/cb";
+
+pub struct H {
+    pub p: Provider,
+    pub clock: Arc<ManualClock>,
+    pub audit: Arc<MemorySink>,
+    pub user: User,
+    pub web_secret: String,
+}
+
+pub async fn harness() -> H {
+    harness_with(PasswordHasher::insecure_fast_for_tests()).await
+}
+
+/// Harness with a specific hasher. A slower hasher widens race windows so
+/// concurrency tests are deterministic.
+pub async fn harness_with(hasher: PasswordHasher) -> H {
+    harness_with_store(hasher, MemoryStore::new()).await
+}
+
+/// Harness over a specific store (e.g. one with simulated write latency).
+pub async fn harness_with_store(hasher: PasswordHasher, store: MemoryStore) -> H {
+    let store: Arc<dyn Store> = Arc::new(store);
+    let clock = Arc::new(ManualClock::new(START));
+    let audit = Arc::new(MemorySink::default());
+    let tenant = Tenant {
+        id: TenantId::generate(),
+        slug: "acme".into(),
+        name: "Acme".into(),
+        created_at: START,
+    };
+    store.create_tenant(tenant.clone()).await.unwrap();
+    let mut user = User::new(tenant.id, "alice".into(), START);
+    user.email = Some("alice@acme.example".into());
+    user.display_name = Some("Alice".into());
+    user.password_hash = Some(hasher.hash(PASSWORD).unwrap());
+    store.create_user(user.clone()).await.unwrap();
+
+    let scopes: BTreeSet<String> = ["openid", "profile", "email", "offline_access"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let web_secret = iams_crypto::random::token();
+    store
+        .create_client(OAuthClient {
+            client_id: "web".into(),
+            tenant_id: tenant.id,
+            name: "Acme Web".into(),
+            kind: ClientKind::Confidential {
+                secret_hash: hasher.hash(&web_secret).unwrap(),
+            },
+            redirect_uris: vec![WEB_REDIRECT.into()],
+            allowed_scopes: scopes.clone(),
+            created_at: START,
+        })
+        .await
+        .unwrap();
+    store
+        .create_client(OAuthClient {
+            client_id: "spa".into(),
+            tenant_id: tenant.id,
+            name: "Acme SPA".into(),
+            kind: ClientKind::Public,
+            redirect_uris: vec![SPA_REDIRECT.into()],
+            allowed_scopes: scopes,
+            created_at: START,
+        })
+        .await
+        .unwrap();
+
+    let p = Provider {
+        store,
+        keys: Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA))),
+        clock: clock.clone(),
+        hasher,
+        seal: Arc::new(SealKey::new(&[9; 32])),
+        audit: Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None)),
+        config: ProviderConfig {
+            login_min_response: std::time::Duration::ZERO,
+            ..ProviderConfig::new(ISSUER)
+        },
+    };
+    H {
+        p,
+        clock,
+        audit,
+        user,
+        web_secret,
+    }
+}
+
+pub fn pkce() -> (String, String) {
+    let verifier = iams_crypto::random::token();
+    let challenge = hash::pkce_s256(&verifier);
+    (verifier, challenge)
+}
+
+pub fn params(client: &str, redirect: &str, scope: &str, challenge: &str) -> AuthorizeParams {
+    AuthorizeParams {
+        response_type: Some("code".into()),
+        client_id: Some(client.into()),
+        redirect_uri: Some(redirect.into()),
+        scope: Some(scope.into()),
+        state: Some("st4te".into()),
+        nonce: Some("n0nce".into()),
+        code_challenge: Some(challenge.into()),
+        code_challenge_method: Some("S256".into()),
+        ..AuthorizeParams::default()
+    }
+}
+
+/// Start a flow, returning (pending id, flow cookie).
+pub async fn start(
+    h: &H,
+    client: &str,
+    redirect: &str,
+    scope: &str,
+    challenge: &str,
+) -> (String, String) {
+    match h
+        .p
+        .authorize(params(client, redirect, scope, challenge))
+        .await
+        .unwrap()
+    {
+        AuthorizeOutcome::Login {
+            pending,
+            flow_secret,
+            client_name,
+        } => {
+            assert!(client_name.starts_with("Acme"));
+            (pending.id, flow_secret)
+        }
+        other => panic!("expected login, got {other:?}"),
+    }
+}
+
+pub async fn password(h: &H, pending: &str, cookie: &str, pw: &str) -> LoginOutcome {
+    h.p.submit_password(
+        PasswordForm {
+            pending: pending.into(),
+            username: "Alice".into(),
+            password: pw.into(),
+        },
+        Some(cookie),
+        Some("203.0.113.9".into()),
+    )
+    .await
+    .unwrap()
+}
+
+pub fn query_param(url: &str, name: &str) -> Option<String> {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+pub fn code_from(outcome: LoginOutcome) -> String {
+    match outcome {
+        LoginOutcome::Redirect(url) => {
+            assert!(url.starts_with(WEB_REDIRECT) || url.starts_with(SPA_REDIRECT));
+            assert_eq!(query_param(&url, "state").as_deref(), Some("st4te"));
+            assert_eq!(query_param(&url, "iss").as_deref(), Some(ISSUER));
+            query_param(&url, "code").unwrap()
+        }
+        other => panic!("expected redirect, got {other:?}"),
+    }
+}
+
+pub fn web_creds(h: &H) -> Option<BasicCredentials> {
+    Some(BasicCredentials {
+        client_id: "web".into(),
+        client_secret: h.web_secret.clone(),
+    })
+}
+
+pub fn code_request(code: &str, verifier: &str, redirect: &str) -> TokenRequest {
+    TokenRequest {
+        grant_type: Some("authorization_code".into()),
+        code: Some(code.into()),
+        redirect_uri: Some(redirect.into()),
+        code_verifier: Some(verifier.into()),
+        ..TokenRequest::default()
+    }
+}
+
+pub fn oauth_error(r: Result<TokenResponse, TokenError>) -> &'static str {
+    match r {
+        Err(TokenError::OAuth(e)) => e.error,
+        Err(TokenError::Internal(e)) => panic!("internal error: {e}"),
+        Ok(_) => panic!("expected an OAuth error"),
+    }
+}
+
+/// Full happy path for the confidential client; returns the token response.
+pub async fn sign_in_web(h: &H, scope: &str) -> TokenResponse {
+    let (verifier, challenge) = pkce();
+    let (pending, cookie) = start(h, "web", WEB_REDIRECT, scope, &challenge).await;
+    let code = code_from(password(h, &pending, &cookie, PASSWORD).await);
+    h.p.token(
+        code_request(&code, &verifier, WEB_REDIRECT),
+        web_creds(h),
+        None,
+    )
+    .await
+    .unwrap()
+}

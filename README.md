@@ -44,8 +44,13 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
   cookie, which blocks login CSRF. Failure messages are identical for unknown users,
   wrong passwords, locked and disabled accounts, and timing is equalised with a
   dummy Argon2 verification.
+- **Lockout holds under parallel attack.** Attempts are reserved atomically
+  *before* a credential is checked, so a burst of parallel guesses gets no more
+  verdicts than the lockout budget. Every sign-in submission also takes a
+  minimum time, so latency can't reveal which accounts exist.
 - **MFA can't be brute-forced around.** TOTP failures count toward account
-  lockout, and lockout counters only reset after *all* factors pass.
+  lockout, lockout counters only reset after *all* factors pass, and changing
+  MFA needs a recent sign-in (a stolen or refreshed token isn't enough).
 - **No lost updates.** User records use optimistic concurrency, so a slow request
   can never overwrite a newer change (for example, quietly re-enabling a
   disabled account).

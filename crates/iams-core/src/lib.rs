@@ -22,4 +22,4 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use ids::{RoleId, TenantId, UserId};
 pub use memory::MemoryStore;
 pub use permission::Permission;
-pub use store::{Redemption, Store, StoreError};
+pub use store::{LoginGate, Redemption, Store, StoreError};

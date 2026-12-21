@@ -1,8 +1,19 @@
 //! Browser sign-in: password step, then (if enrolled) a second factor.
+//!
+//! Concurrency rules (each closes a race found by adversarial testing):
+//!
+//! * **Reserve, then verify.** An attempt is taken from the account's
+//!   lockout budget and from the flow's attempt budget *before* any
+//!   credential is checked. However many requests arrive in parallel, no more
+//!   guesses are evaluated than the budgets allow.
+//! * **Version-checked flow updates.** A slow request cannot rewind a flow's
+//!   stage or resurrect a finished flow.
+//! * **One winner.** A flow is completed only by the request that atomically
+//!   takes it from the store, so one authorization request yields one code.
 
 use iams_audit::{Event, Outcome};
 use iams_core::model::{AuthCode, LoginStage, PendingAuthorization, User};
-use iams_core::validate;
+use iams_core::{LoginGate, StoreError, UserId, validate};
 use iams_crypto::{hash, random};
 use iams_mfa::{recovery, totp};
 use serde::Deserialize;
@@ -20,6 +31,9 @@ pub const MSG_TOO_MANY: &str =
 pub const MSG_BAD_CREDENTIALS: &str = "Incorrect username or password.";
 /// Wrong second factor.
 pub const MSG_BAD_CODE: &str = "That code is not valid. Try again.";
+
+/// Retries for optimistic-concurrency conflicts on a single flow.
+const FLOW_RETRIES: usize = 8;
 
 /// Password form submission.
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +82,13 @@ pub enum LoginOutcome {
     Failed(&'static str),
 }
 
+/// Which stage a submission is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    Password,
+    SecondFactor,
+}
+
 impl Provider {
     async fn load_flow(
         &self,
@@ -97,20 +118,90 @@ impl Provider {
             .map_or_else(|| client_id.to_string(), |c| c.name))
     }
 
-    /// Count a failed attempt against the flow; abandon it at the limit.
-    async fn flow_failure(
+    /// Atomically spend one attempt from the flow's budget.
+    async fn reserve_flow_attempt(
         &self,
-        mut pending: PendingAuthorization,
+        id: &str,
+        flow_cookie: Option<&str>,
+        expect: Expect,
+    ) -> Result<Result<PendingAuthorization, &'static str>, ProviderError> {
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut p) = self.load_flow(id, flow_cookie).await? else {
+                return Ok(Err(MSG_EXPIRED));
+            };
+            let stage_ok = matches!(
+                (expect, &p.stage),
+                (Expect::Password, LoginStage::Password)
+                    | (Expect::SecondFactor, LoginStage::SecondFactor { .. })
+            );
+            if !stage_ok {
+                return Ok(Err(MSG_EXPIRED));
+            }
+            if p.attempts >= self.config.max_attempts_per_login {
+                self.store.take_pending(id).await?;
+                return Ok(Err(MSG_TOO_MANY));
+            }
+            p.attempts += 1;
+            match self.store.update_pending(p.clone()).await {
+                Ok(()) => {
+                    p.version += 1;
+                    return Ok(Ok(p));
+                }
+                Err(StoreError::Conflict(_)) => continue,
+                Err(StoreError::NotFound) => return Ok(Err(MSG_EXPIRED)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Persistent contention on one flow is itself suspicious.
+        Ok(Err(MSG_EXPIRED))
+    }
+
+    /// After a failed attempt: re-show the form, or end the flow if its
+    /// budget is spent.
+    async fn after_failure(
+        &self,
+        pending: &PendingAuthorization,
         rerender: impl FnOnce(String) -> LoginOutcome,
     ) -> Result<LoginOutcome, ProviderError> {
-        pending.attempts += 1;
         if pending.attempts >= self.config.max_attempts_per_login {
-            self.store.delete_pending(&pending.id).await?;
+            self.store.take_pending(&pending.id).await?;
             return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
         }
-        let id = pending.id.clone();
-        self.store.put_pending(pending).await?;
-        Ok(rerender(id))
+        Ok(rerender(pending.id.clone()))
+    }
+
+    /// Move a flow to the second-factor stage (version-checked, retried).
+    async fn advance_to_second_factor(
+        &self,
+        id: &str,
+        user_id: UserId,
+    ) -> Result<bool, ProviderError> {
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut p) = self.store.pending(id).await? else {
+                return Ok(false);
+            };
+            match p.stage {
+                LoginStage::SecondFactor { user_id: u } => return Ok(u == user_id),
+                LoginStage::Password => {}
+            }
+            p.stage = LoginStage::SecondFactor { user_id };
+            p.attempts = 0;
+            match self.store.update_pending(p).await {
+                Ok(()) => return Ok(true),
+                Err(StoreError::Conflict(_)) => continue,
+                Err(StoreError::NotFound) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sleep until `started + login_min_response`.
+    async fn pad_response(&self, started: std::time::Instant) {
+        let floor = self.config.login_min_response;
+        if let Some(rest) = floor.checked_sub(started.elapsed()) {
+            tokio::time::sleep(rest).await;
+        }
     }
 
     /// Handle the username + password step.
@@ -120,39 +211,80 @@ impl Provider {
         flow_cookie: Option<&str>,
         ip: Option<String>,
     ) -> Result<LoginOutcome, ProviderError> {
+        let started = std::time::Instant::now();
+        let out = self.password_step(form, flow_cookie, ip).await;
+        self.pad_response(started).await;
+        out
+    }
+
+    /// Handle the TOTP / recovery code step.
+    pub async fn submit_second_factor(
+        &self,
+        form: SecondFactorForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let started = std::time::Instant::now();
+        let out = self.second_factor_step(form, flow_cookie, ip).await;
+        self.pad_response(started).await;
+        out
+    }
+
+    async fn password_step(
+        &self,
+        form: PasswordForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
         let now = self.now();
-        let Some(mut pending) = self.load_flow(&form.pending, flow_cookie).await? else {
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        let pending = match self
+            .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Password)
+            .await?
+        {
+            Ok(p) => p,
+            Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
-        if pending.stage != LoginStage::Password {
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-        }
         let client_name = self.client_name(&pending.client_id).await?;
+        let policy = self.config.lockout;
 
         let user = match validate::username(&form.username) {
             Ok(u) => self.store.user_by_username(pending.tenant_id, &u).await?,
             Err(_) => None,
         };
-        // Every branch performs exactly one Argon2 verification.
-        let (verified, reason) = match &user {
+        // Every branch performs exactly one Argon2 verification so response
+        // timing does not reveal which branch was taken.
+        let (verified, reason, user) = match user {
             None => (
                 self.verify_secret(&form.password, None).await,
                 "unknown_user",
+                None,
             ),
-            Some(u) if !u.is_active() => {
-                (self.verify_secret(&form.password, None).await, "disabled")
-            }
-            Some(u) if u.is_locked(now) => {
-                (self.verify_secret(&form.password, None).await, "locked")
-            }
-            Some(u) => match u.password_hash.as_deref() {
-                Some(h) => match self.verify_secret(&form.password, Some(h)).await {
-                    true => (true, "ok"),
-                    false => (false, "bad_password"),
-                },
-                None => (
+            Some(u) if !u.is_active() => (
+                self.verify_secret(&form.password, None).await,
+                "disabled",
+                Some(u),
+            ),
+            Some(u) => match self.store.reserve_login_attempt(u.id, now, &policy).await? {
+                LoginGate::Reserved => {
+                    let ok = self
+                        .verify_secret(&form.password, u.password_hash.as_deref())
+                        .await;
+                    let reason = match (ok, u.password_hash.is_some()) {
+                        (true, _) => "ok",
+                        (false, true) => "bad_password",
+                        (false, false) => "no_password",
+                    };
+                    (ok, reason, Some(u))
+                }
+                LoginGate::Locked => (
                     self.verify_secret(&form.password, None).await,
-                    "no_password",
+                    "locked",
+                    Some(u),
+                ),
+                LoginGate::NoSuchUser => (
+                    self.verify_secret(&form.password, None).await,
+                    "unknown_user",
+                    None,
                 ),
             },
         };
@@ -164,79 +296,94 @@ impl Provider {
                 .detail("client_id", &pending.client_id)
         };
 
-        match (verified, user) {
-            (true, Some(mut user)) => {
-                self.record(event(user.id.to_string(), Outcome::Success))?;
-                if user.mfa.enabled() {
-                    // Lockout counters are only reset once *all* factors pass,
-                    // so a password holder cannot reset them between TOTP guesses.
-                    pending.stage = LoginStage::SecondFactor { user_id: user.id };
-                    pending.attempts = 0;
-                    let pending_id = pending.id.clone();
-                    self.store.put_pending(pending).await?;
-                    return Ok(LoginOutcome::SecondFactorForm {
-                        pending_id,
-                        client_name,
-                        error: None,
-                    });
+        let Some(user) = user.clone().filter(|_| verified) else {
+            let actor = match &user {
+                Some(u) => u.id.to_string(),
+                None => form.username.chars().take(64).collect(),
+            };
+            self.record(event(actor, Outcome::Failure).detail("reason", reason))?;
+            if let Some(u) = user.filter(|_| matches!(reason, "bad_password" | "no_password")) {
+                let updated = self.store.fail_login_attempt(u.id, now, &policy).await?;
+                if updated.is_some_and(|u| u.is_locked(now)) {
+                    self.record(
+                        Event::new(u.id.to_string(), "auth.lockout", Outcome::Denied)
+                            .tenant(u.tenant_id)
+                            .ip(ip.clone()),
+                    )?;
                 }
-                user.record_successful_login(now);
-                self.store.record_login_success(user.id, now).await?;
-                let url = self.complete(pending, &user, &["pwd"], ip).await?;
-                Ok(LoginOutcome::Redirect(url))
             }
-            (_, user) => {
-                let actor = match &user {
-                    Some(u) => u.id.to_string(),
-                    None => form.username.chars().take(64).collect(),
-                };
-                self.record(event(actor, Outcome::Failure).detail("reason", reason))?;
-                if let Some(u) = user.filter(|_| reason == "bad_password") {
-                    let updated = self
-                        .store
-                        .record_login_failure(u.id, now, &self.config.lockout)
-                        .await?;
-                    if updated.is_some_and(|u| u.is_locked(now)) {
-                        self.record(
-                            Event::new(u.id.to_string(), "auth.lockout", Outcome::Denied)
-                                .tenant(u.tenant_id)
-                                .ip(ip.clone()),
-                        )?;
-                    }
-                }
-                self.flow_failure(pending, |pending_id| LoginOutcome::PasswordForm {
+            return self
+                .after_failure(&pending, |pending_id| LoginOutcome::PasswordForm {
                     pending_id,
                     client_name,
                     error: Some(MSG_BAD_CREDENTIALS),
                 })
-                .await
+                .await;
+        };
+
+        self.record(event(user.id.to_string(), Outcome::Success))?;
+        if user.mfa.enabled() {
+            // Give the attempt back but keep earlier failures: counters are
+            // only reset once *all* factors pass, so a password holder cannot
+            // reset them between TOTP guesses.
+            self.store.release_login_attempt(user.id).await?;
+            if !self.advance_to_second_factor(&pending.id, user.id).await? {
+                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
             }
+            return Ok(LoginOutcome::SecondFactorForm {
+                pending_id: pending.id,
+                client_name,
+                error: None,
+            });
         }
+        self.store.record_login_success(user.id, now).await?;
+        let Some(taken) = self.store.take_pending(&pending.id).await? else {
+            // Another request completed this flow first.
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let url = self.complete(taken, &user, &["pwd"], ip).await?;
+        Ok(LoginOutcome::Redirect(url))
     }
 
-    /// Handle the TOTP / recovery code step.
-    pub async fn submit_second_factor(
+    async fn second_factor_step(
         &self,
         form: SecondFactorForm,
         flow_cookie: Option<&str>,
         ip: Option<String>,
     ) -> Result<LoginOutcome, ProviderError> {
         let now = self.now();
-        let Some(pending) = self.load_flow(&form.pending, flow_cookie).await? else {
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        let pending = match self
+            .reserve_flow_attempt(&form.pending, flow_cookie, Expect::SecondFactor)
+            .await?
+        {
+            Ok(p) => p,
+            Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
         let LoginStage::SecondFactor { user_id } = pending.stage else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
+        let policy = self.config.lockout;
+        match self
+            .store
+            .reserve_login_attempt(user_id, now, &policy)
+            .await?
+        {
+            LoginGate::Reserved => {}
+            LoginGate::Locked => {
+                self.store.take_pending(&pending.id).await?;
+                return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
+            }
+            LoginGate::NoSuchUser => {
+                self.store.take_pending(&pending.id).await?;
+                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+            }
+        }
+        // Load *after* reserving so the version is current for the write below.
         let user = self.store.user(user_id).await?;
         let Some(mut user) = user.filter(|u| u.is_active() && u.mfa.enabled()) else {
-            self.store.delete_pending(&pending.id).await?;
+            self.store.take_pending(&pending.id).await?;
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
-        if user.is_locked(now) {
-            self.store.delete_pending(&pending.id).await?;
-            return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
-        }
         let client_name = self.client_name(&pending.client_id).await?;
 
         let (ok, method) = if recovery::looks_like_recovery_code(&form.code) {
@@ -273,58 +420,71 @@ impl Provider {
                 .detail("client_id", &pending.client_id)
         };
 
-        if ok {
-            self.record(event(Outcome::Success))?;
-            if method == "recovery_code" {
+        if !ok {
+            self.record(event(Outcome::Failure))?;
+            let locked = self
+                .store
+                .fail_login_attempt(user_id, now, &policy)
+                .await?
+                .is_some_and(|u| u.is_locked(now));
+            if locked {
                 self.record(
-                    Event::new(
-                        user_id.to_string(),
-                        "mfa.recovery_code_used",
-                        Outcome::Success,
-                    )
-                    .tenant(pending.tenant_id)
-                    .ip(ip.clone())
-                    .detail("remaining", user.mfa.recovery_hashes.len()),
+                    Event::new(user_id.to_string(), "auth.lockout", Outcome::Denied)
+                        .tenant(pending.tenant_id)
+                        .ip(ip.clone()),
                 )?;
+                self.store.take_pending(&pending.id).await?;
+                return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
             }
-            // Version-checked write: if another sign-in used a factor
-            // concurrently, this one fails rather than undoing its replay
-            // protection.
-            user.record_successful_login(now);
-            self.store.update_user(user.clone()).await?;
-            let amr: &[&str] = if method == "totp" {
-                &["pwd", "otp", "mfa"]
-            } else {
-                &["pwd", "mfa"]
-            };
-            let url = self.complete(pending, &user, amr, ip).await?;
-            return Ok(LoginOutcome::Redirect(url));
+            return self
+                .after_failure(&pending, |pending_id| LoginOutcome::SecondFactorForm {
+                    pending_id,
+                    client_name,
+                    error: Some(MSG_BAD_CODE),
+                })
+                .await;
         }
 
-        self.record(event(Outcome::Failure))?;
-        let locked = self
-            .store
-            .record_login_failure(user_id, now, &self.config.lockout)
-            .await?
-            .is_some_and(|u| u.is_locked(now));
-        if locked {
-            self.record(
-                Event::new(user_id.to_string(), "auth.lockout", Outcome::Denied)
-                    .tenant(pending.tenant_id)
-                    .ip(ip.clone()),
-            )?;
-            self.store.delete_pending(&pending.id).await?;
-            return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
+        // Version-checked write of the consumed factor (TOTP step or
+        // recovery code) together with the counter reset. If another request
+        // used a factor concurrently this write loses, so a code can never be
+        // accepted twice.
+        user.record_successful_login(now);
+        match self.store.update_user(user.clone()).await {
+            Ok(()) => {}
+            Err(StoreError::Conflict(_)) => {
+                self.record(event(Outcome::Denied).detail("reason", "concurrent_use"))?;
+                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+            }
+            Err(e) => return Err(e.into()),
         }
-        self.flow_failure(pending, |pending_id| LoginOutcome::SecondFactorForm {
-            pending_id,
-            client_name,
-            error: Some(MSG_BAD_CODE),
-        })
-        .await
+        self.record(event(Outcome::Success))?;
+        if method == "recovery_code" {
+            self.record(
+                Event::new(
+                    user_id.to_string(),
+                    "mfa.recovery_code_used",
+                    Outcome::Success,
+                )
+                .tenant(pending.tenant_id)
+                .ip(ip.clone())
+                .detail("remaining", user.mfa.recovery_hashes.len()),
+            )?;
+        }
+        let Some(taken) = self.store.take_pending(&pending.id).await? else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let amr: &[&str] = if method == "totp" {
+            &["pwd", "otp", "mfa"]
+        } else {
+            &["pwd", "mfa"]
+        };
+        let url = self.complete(taken, &user, amr, ip).await?;
+        Ok(LoginOutcome::Redirect(url))
     }
 
-    /// Issue an authorization code and build the client redirect.
+    /// Issue an authorization code for a flow the caller has taken, and build
+    /// the client redirect.
     async fn complete(
         &self,
         pending: PendingAuthorization,
@@ -351,7 +511,6 @@ impl Provider {
                 used: false,
             })
             .await?;
-        self.store.delete_pending(&pending.id).await?;
         self.record(
             Event::new(user.id.to_string(), "auth.login", Outcome::Success)
                 .tenant(pending.tenant_id)

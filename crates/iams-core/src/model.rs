@@ -12,6 +12,9 @@ use crate::ids::{RoleId, TenantId, UserId};
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
 
+/// Seconds after which an unfinished credential check is considered abandoned.
+pub const PENDING_ATTEMPT_TTL: u64 = 60;
+
 /// An organisation. Users, roles and clients always belong to exactly one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
@@ -85,8 +88,15 @@ pub struct User {
     pub roles: BTreeSet<RoleId>,
     /// Second factors.
     pub mfa: MfaState,
-    /// Consecutive failed sign-in attempts.
+    /// Failed credential checks since the last complete sign-in.
     pub failed_logins: u32,
+    /// Credential checks reserved but not yet finished (in flight).
+    #[serde(default)]
+    pub pending_attempts: u32,
+    /// When the most recent attempt was reserved; in-flight reservations
+    /// older than [`PENDING_ATTEMPT_TTL`] are treated as abandoned.
+    #[serde(default)]
+    pub pending_since: Option<u64>,
     /// Locked out until this Unix time.
     pub locked_until: Option<u64>,
     /// Unix time.
@@ -114,6 +124,8 @@ impl User {
             roles: BTreeSet::new(),
             mfa: MfaState::default(),
             failed_logins: 0,
+            pending_attempts: 0,
+            pending_since: None,
             locked_until: None,
             created_at: now,
             updated_at: now,
@@ -131,11 +143,50 @@ impl User {
         self.locked_until.is_some_and(|until| now < until)
     }
 
-    /// Count a failed sign-in, locking the account when the policy says so.
-    pub fn record_failed_login(&mut self, now: u64, policy: &LockoutPolicy) {
+    /// Spend one attempt from the lockout budget **before** checking a
+    /// credential. Returns `false` (and changes nothing) when the account is
+    /// locked or the budget is used up by failures plus checks in flight.
+    ///
+    /// Invariant: `failed_logins + pending_attempts <= max_failures`. With a
+    /// budget of 5, at most 5 credential checks can ever be outstanding or
+    /// failed before the account locks, however requests interleave, and a
+    /// successful sign-in forgives past failures without forgetting checks
+    /// that are still running.
+    pub fn reserve_attempt(&mut self, now: u64, policy: &LockoutPolicy) -> bool {
         if self.locked_until.is_some_and(|until| now >= until) {
             self.locked_until = None;
+            self.failed_logins = 0;
         }
+        if self
+            .pending_since
+            .is_some_and(|t| now.saturating_sub(t) > PENDING_ATTEMPT_TTL)
+        {
+            // Reservations whose request never finished (crash, timeout).
+            self.pending_attempts = 0;
+            self.pending_since = None;
+        }
+        if self.is_locked(now)
+            || self.failed_logins.saturating_add(self.pending_attempts) >= policy.max_failures
+        {
+            return false;
+        }
+        self.pending_attempts += 1;
+        self.pending_since = Some(now);
+        self.updated_at = now;
+        true
+    }
+
+    fn finish_attempt(&mut self) {
+        self.pending_attempts = self.pending_attempts.saturating_sub(1);
+        if self.pending_attempts == 0 {
+            self.pending_since = None;
+        }
+    }
+
+    /// The reserved attempt failed: count it, and lock the account once the
+    /// budget is spent.
+    pub fn fail_attempt(&mut self, now: u64, policy: &LockoutPolicy) {
+        self.finish_attempt();
         self.failed_logins = self.failed_logins.saturating_add(1);
         if self.failed_logins >= policy.max_failures {
             self.locked_until = Some(now.saturating_add(policy.lock_secs));
@@ -144,8 +195,25 @@ impl User {
         self.updated_at = now;
     }
 
-    /// Reset lockout counters after a successful sign-in.
+    /// The reserved attempt succeeded but sign-in is not finished yet (a
+    /// second factor is still required): give the attempt back without
+    /// forgiving earlier failures.
+    pub fn release_attempt(&mut self) {
+        self.finish_attempt();
+    }
+
+    /// Reserve and immediately fail an attempt (convenience for callers that
+    /// verify synchronously).
+    pub fn record_failed_login(&mut self, now: u64, policy: &LockoutPolicy) {
+        if self.reserve_attempt(now, policy) {
+            self.fail_attempt(now, policy);
+        }
+    }
+
+    /// A reserved attempt completed a full sign-in: forgive past failures
+    /// (checks still in flight stay counted).
     pub fn record_successful_login(&mut self, now: u64) {
+        self.finish_attempt();
         self.failed_logins = 0;
         self.locked_until = None;
         self.updated_at = now;
@@ -248,6 +316,9 @@ pub struct PendingAuthorization {
     pub attempts: u32,
     /// Unix time.
     pub expires_at: u64,
+    /// Optimistic-concurrency version, bumped by the store on every update.
+    #[serde(default)]
+    pub version: u64,
 }
 
 /// An issued authorization code. Stored by fingerprint, single use.
@@ -332,5 +403,49 @@ mod tests {
         assert_eq!(u.failed_logins, 1);
         u.record_successful_login(201);
         assert_eq!(u.failed_logins, 0);
+    }
+
+    #[test]
+    fn reservations_bound_parallel_attempts() {
+        let policy = LockoutPolicy {
+            max_failures: 3,
+            lock_secs: 100,
+        };
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        // Three checks may be in flight; the fourth is refused up front.
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(!u.reserve_attempt(10, &policy));
+        // One turns out correct and completes sign-in: past failures are
+        // forgiven but the two checks still running stay counted.
+        u.record_successful_login(10);
+        assert_eq!(u.pending_attempts, 2);
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(!u.reserve_attempt(10, &policy));
+        // The rest fail: the account locks.
+        u.fail_attempt(11, &policy);
+        u.fail_attempt(11, &policy);
+        u.fail_attempt(11, &policy);
+        assert!(u.is_locked(11));
+        assert!(!u.reserve_attempt(50, &policy));
+        // After the lock expires there is a full budget again.
+        assert!(u.reserve_attempt(111, &policy));
+        assert_eq!(u.pending_attempts, 1);
+    }
+
+    #[test]
+    fn abandoned_reservations_expire() {
+        let policy = LockoutPolicy {
+            max_failures: 2,
+            lock_secs: 100,
+        };
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(!u.reserve_attempt(10 + PENDING_ATTEMPT_TTL, &policy));
+        // A crashed request must not shrink the budget forever.
+        assert!(u.reserve_attempt(11 + PENDING_ATTEMPT_TTL, &policy));
+        assert!(!u.is_locked(11 + PENDING_ATTEMPT_TTL));
     }
 }
