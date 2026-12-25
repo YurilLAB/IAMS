@@ -128,6 +128,10 @@ pub struct SecurityConfig {
     pub id_token_ttl_secs: u64,
     /// Absolute refresh token lifetime.
     pub refresh_token_ttl_secs: u64,
+    /// How long someone who signed in with a password can stay signed in before
+    /// having to type it again, so that it is compared with newly leaked ones.
+    /// No effect without a breached-password list.
+    pub password_recheck_secs: u64,
     /// Authorization code lifetime.
     pub code_ttl_secs: u64,
     /// Time allowed to complete sign-in.
@@ -179,6 +183,7 @@ impl Default for SecurityConfig {
             access_token_ttl_secs: 600,
             id_token_ttl_secs: 600,
             refresh_token_ttl_secs: 30 * 24 * 3600,
+            password_recheck_secs: 14 * 24 * 3600,
             code_ttl_secs: 60,
             login_ttl_secs: 600,
             step_up_max_age_secs: 600,
@@ -477,6 +482,9 @@ impl Config {
         if s.code_ttl_secs == 0 || s.code_ttl_secs > 600 {
             return bad("security.code_ttl_secs must be between 1 and 600");
         }
+        if !(3600..=365 * 24 * 3600).contains(&s.password_recheck_secs) {
+            return bad("security.password_recheck_secs must be between an hour and a year");
+        }
         if s.login_min_response_ms > 5000 {
             return bad("security.login_min_response_ms must be at most 5000");
         }
@@ -571,6 +579,9 @@ mod tests {
         assert!(with("admin_bind = \"127.0.0.1:8081\"", "").is_ok());
         assert!(with("admin_bind = \"127.0.0.1:8080\"", "").is_err());
         assert!(with("", "admin_session_max_age_secs = 60").is_err());
+        assert!(with("", "password_recheck_secs = 0").is_err());
+        assert!(with("", "password_recheck_secs = 99999999").is_err());
+        assert!(with("", "password_recheck_secs = 86400").is_ok());
         assert!(with("", "breached_passwords = \"off\"").is_ok());
         assert!(with("", "breached_passwords_url = \"http://example.com/range/\"").is_err());
     }

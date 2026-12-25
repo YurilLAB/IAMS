@@ -191,10 +191,10 @@ refuses them for new passwords, and when somebody signs in with one it writes
 | `breached_passwords = "off"` | Nothing: only a small built-in list applies |
 
 ```sh
-# A local copy of the full list: 2 billion passwords in about 8 GB (as text it
-# would be 90 GB). If it is interrupted, run it again to carry on.
+# A local copy of the full list: 2 billion passwords in about 12 GB (as text
+# it would be 90 GB). If it is interrupted, run it again to carry on.
 iams download-breached-passwords /var/lib/iams/pwned.list
-# Only those seen at least 100 times, which attackers try first: about 300 MB.
+# Only those seen at least 100 times, which attackers try first: about 450 MB.
 iams download-breached-passwords --min-count 100 /var/lib/iams/pwned.list
 # ...or convert a list you have: plain passwords, one per line, or the text file
 # of Have I Been Pwned's own downloader.
@@ -208,14 +208,42 @@ breached_passwords_file = "/var/lib/iams/pwned.list"
 
 **Lookups are fast and never write anything.** IAMS keeps a small index (8 MB) in
 memory that says where in the file a password would be, so each lookup is one read
-of a few kilobytes, however long the list is. The answer is then remembered, in
-memory only, until the password or the list changes: signing in again with the
-same password reads nothing at all.
+of a few kilobytes, however long the list is. The answer is then remembered for a
+day, in memory only: signing in again with the same password reads nothing at all.
 
-The list grows over time. Now and then, download it under a new name and move it
-over the old one; IAMS notices without a restart. To save space, the file keeps 52
-of the 160 bits of each hash. Every leaked password is still found, and about one
-in two million others is taken for a leaked one.
+**Everybody is checked again and again.** New leaks appear all the time, and a
+password can only be compared with them while it is being typed, because IAMS
+stores nothing that could be used for it.
+
+- At sign-in, a password is looked up again when the last answer is a day old, and
+  straight away when the list or the password has changed.
+- Nobody can put that off by staying signed in: after 14 days
+  (`password_recheck_secs`), people who used a password have to type it again.
+  Signing in with only a passkey is not affected, since nothing was typed that
+  could have leaked.
+
+**Replace a local list now and then**, or there is nothing new to find. Download it
+under a new name and move it over the old one; IAMS notices without a restart, and
+warns when a list is more than 90 days old.
+
+To save space, the file keeps 68 of the 160 bits of each hash. Every leaked password
+is still found. The price is that about one in 140 billion others would be refused
+as well.
+
+### Passwords in memory
+
+A password has to be in memory while it is checked. IAMS makes sure that it doesn't
+stay there or get anywhere else:
+
+- All memory is wiped as soon as it is given back, and connections are closed after
+  a form has been submitted, so that nothing is left in their buffers.
+- Passwords, codes and application secrets can't be written to the log by mistake.
+- On Linux, a crash leaves no memory dump on disk, and other programs of the same
+  user can't look into the process.
+- On Linux, memory is kept out of swap space if IAMS is allowed to lock it:
+  `LimitMEMLOCK=infinity` in a systemd unit, `--ulimit memlock=-1` for a container
+  (or the capability `IPC_LOCK`).
+  It warns if it can't and the machine has swap.
 
 ### Keep the parts of IAMS apart
 
@@ -261,6 +289,9 @@ These limits apply to everybody, including full administrators:
    the configuration file, no longer through the admin API.
 6. IAMS now contacts `api.pwnedpasswords.com`, unless you use a local list or
    turn it off.
+7. **Signing in with a password now lasts 14 days** instead of the 30 of the
+   refresh token, unless leaked passwords aren't checked at all. See
+   `password_recheck_secs`.
 
 ### Connect an application
 

@@ -37,7 +37,8 @@ This document lists what IAMS defends against, how, and what it currently does
 | Passkey response captured or replayed | 256-bit challenge bound to one flow and browser, replaced before every check; empty or short challenges never match | yes (concurrency tests) |
 | Cloned authenticator | Signature counters must increase when the authenticator keeps one | yes |
 | Skipping a mandatory passkey, or registering one before all factors have passed | Registration and "continue" are valid only in the stage reached after a complete sign-in, and are re-checked on the flow record actually taken | yes |
-| Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable, damaged or wrongly sorted local list is an error, never a pass. Answers are reused only for the same password hash and the same list | yes |
+| Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable, damaged or wrongly sorted local list is an error, never a pass. Answers are reused for a day at most, and only for the same password hash and the same list | yes |
+| Password that leaks after it was chosen, while its owner stays signed in | Signing in with a password lasts `password_recheck_secs` (14 days) at most, whatever the refresh token lifetime, and then it has to be typed and looked up again. A local list older than 90 days is reported | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
 | Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, a second-factor lockout after a correct password, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
@@ -80,6 +81,9 @@ This document lists what IAMS defends against, how, and what it currently does
 | XSS on sign-in pages | One constant script, allowed by hash (needed for passkeys); all output HTML-escaped; CSP `default-src 'none'` with a hashed stylesheet | yes |
 | Clickjacking | `frame-ancestors 'none'` + `X-Frame-Options: DENY` | yes |
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
+| Passwords, codes and keys left in memory | Freed memory is always wiped (by the allocator, so parser and network buffers too); a connection ends after a submission, which frees what it had buffered | yes (the memory of the running program is searched for them) |
+| Memory reaching the disk or other programs | On Linux: no crash dumps, no access for other processes of the same user, and no swapping where locking memory is allowed (otherwise a warning) | yes, except swapping |
+| Secrets in logs | Passwords, codes, tokens and client secrets in requests have a type that prints as `(secret)` | yes |
 | Audit tampering | HMAC hash chain; startup and CLI verification; server refuses to start on a broken chain | yes |
 | Request flooding (body) | 64 KiB body limit; 30 s request timeout | yes |
 | Online guessing / credential stuffing at volume | Per-client token-bucket rate limit on sign-in, token, revoke and introspection endpoints (IPv6 keyed per /64) | yes |
@@ -131,7 +135,12 @@ Tracked in the roadmap:
   or an outage there would stop every sign-in here. A local list has no such
   gap. A leaked password noticed at sign-in is reported but not blocked.
 - **A local list can be wrong about a password that has not leaked**, about once in
-  two million. The user has to choose another one.
+  140 billion. The user has to choose another one.
+- **Passwords are in memory while they are checked**, for a fraction of a second.
+  Someone who controls the machine as root can catch them then, or change the
+  program. The signing keys and the master key are there all the time.
+- **Outside Linux**, crash dumps, swapping and access by other programs are up to the
+  operating system.
 - **First passkey on a password-only account.** Whoever signs in first with the
   password can register a passkey, the owner or somebody who stole the
   password. The owner is e-mailed and can undo it for as long as the link works;

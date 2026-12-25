@@ -39,7 +39,7 @@ async fn add_resource_server(h: &H, tenant: TenantId, id: &str) -> BasicCredenti
         .unwrap();
     BasicCredentials {
         client_id: id.into(),
-        client_secret: secret,
+        client_secret: secret.into(),
     }
 }
 
@@ -103,7 +103,7 @@ async fn introspection_is_tenant_isolated_and_needs_a_confidential_client() {
     let public =
         h.p.introspect(
             IntrospectRequest {
-                token: Some(tokens.access_token.clone()),
+                token: Some(tokens.access_token.as_str().into()),
                 client_id: Some("spa".into()),
                 ..IntrospectRequest::default()
             },
@@ -153,7 +153,7 @@ async fn introspection_reports_consumed_refresh_tokens_inactive() {
     h.p.token(
         TokenRequest {
             grant_type: Some("refresh_token".into()),
-            refresh_token: Some(rt.clone()),
+            refresh_token: Some(rt.as_str().into()),
             ..TokenRequest::default()
         },
         web_creds(&h),

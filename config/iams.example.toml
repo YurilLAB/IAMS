@@ -39,6 +39,7 @@ max_connections = 10
 access_token_ttl_secs = 600         # 10 minutes
 id_token_ttl_secs = 600
 refresh_token_ttl_secs = 2592000    # 30 days, absolute (not extended by rotation)
+password_recheck_secs = 1209600     # 14 days, then type the password again, to compare it with newly leaked ones
 code_ttl_secs = 60
 login_ttl_secs = 600
 step_up_max_age_secs = 600          # MFA changes and admin changes need a sign-in this recent
@@ -61,8 +62,9 @@ passkeys = "offer"
 # hash, never the password; "off" sends nothing.
 breached_passwords = "online"
 # A local copy, used instead: nothing leaves this server. Create it with
-# `iams download-breached-passwords` (about 8 GB, or 300 MB with
+# `iams download-breached-passwords` (about 12 GB, or 450 MB with
 # `--min-count 100`) or `iams import-breached-passwords`.
+# Replace it every month or so: move a new one over it, without a restart.
 # breached_passwords_file = "/var/lib/iams/pwned.list"
 # OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
 argon2_memory_kib = 19456

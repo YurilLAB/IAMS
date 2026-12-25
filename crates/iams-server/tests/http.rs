@@ -11,6 +11,20 @@ use common::*;
 use iams_mfa::totp;
 use serde_json::json;
 
+/// What people submit stays in the buffer of their connection, so that has to
+/// end. (`memory.rs` shows what for.)
+#[tokio::test]
+async fn a_connection_ends_after_a_submission() {
+    let t = setup().await;
+    let closes = |r: Resp| r.header(header::CONNECTION) == "close";
+    for path in ["/login", "/token", "/account/v1/password", "/nowhere"] {
+        let r = send(&t, post_form(path, "password=x".into(), &[])).await;
+        assert!(closes(r), "{path}");
+        let r = send(&t, Request::get(path).body(Body::empty()).unwrap()).await;
+        assert!(!closes(r), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn discovery_jwks_and_security_headers() {
     let t = setup().await;

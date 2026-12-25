@@ -4,7 +4,7 @@ use base64::Engine;
 use iams_audit::{Event, Outcome};
 use iams_core::Redemption;
 use iams_core::model::{ClientKind, OAuthClient, RefreshToken, User};
-use iams_crypto::{hash, jwt, random};
+use iams_crypto::{Secret, hash, jwt, random};
 use serde::{Deserialize, Serialize};
 
 use crate::claims::{AccessClaims, IdClaims};
@@ -19,32 +19,32 @@ pub struct TokenRequest {
     /// `authorization_code` or `refresh_token`.
     pub grant_type: Option<String>,
     /// Authorization code.
-    pub code: Option<String>,
+    pub code: Option<Secret>,
     /// Redirect URI used in the authorization request.
     pub redirect_uri: Option<String>,
     /// PKCE verifier.
-    pub code_verifier: Option<String>,
+    pub code_verifier: Option<Secret>,
     /// Refresh token.
-    pub refresh_token: Option<String>,
+    pub refresh_token: Option<Secret>,
     /// Optional narrower scope on refresh.
     pub scope: Option<String>,
     /// Client ID (public clients, or `client_secret_post`).
     pub client_id: Option<String>,
     /// Client secret (`client_secret_post`).
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Secret>,
 }
 
 /// Form body of a revocation request (RFC 7009).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RevokeRequest {
     /// Token to revoke.
-    pub token: Option<String>,
+    pub token: Option<Secret>,
     /// Ignored hint.
     pub token_type_hint: Option<String>,
     /// Client ID.
     pub client_id: Option<String>,
     /// Client secret.
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Secret>,
 }
 
 /// Successful token response.
@@ -151,7 +151,7 @@ pub struct BasicCredentials {
     /// Client ID.
     pub client_id: String,
     /// Client secret.
-    pub client_secret: String,
+    pub client_secret: Secret,
 }
 
 /// Parse `Authorization: Basic ...` per RFC 6749 §2.3.1 (both halves are
@@ -168,7 +168,7 @@ pub fn parse_basic(header: &str) -> Option<BasicCredentials> {
     let (id, secret) = decoded.split_once(':')?;
     Some(BasicCredentials {
         client_id: form_decode(id)?,
-        client_secret: form_decode(secret)?,
+        client_secret: form_decode(secret)?.into(),
     })
 }
 
@@ -246,7 +246,7 @@ impl Provider {
             }
             (None, secret) => {
                 let id = client_id.ok_or(OAuthError::invalid_client(false))?;
-                (id.to_string(), secret.map(str::to_string))
+                (id.to_string(), secret.map(Secret::from))
             }
         };
         let fail = |reason: &str| -> Result<OAuthClient, TokenError> {
@@ -444,7 +444,9 @@ impl Provider {
                 OAuthError::invalid_grant("refresh token was issued to another client").into(),
             );
         }
-        if self.now() >= rt.expires_at {
+        // Checked here as well, for tokens issued before a setting changed.
+        let password_due = self.password_due_at(rt.auth_time, &rt.amr);
+        if self.now() >= rt.expires_at.min(password_due) {
             return Err(OAuthError::invalid_grant("refresh token expired").into());
         }
         let scopes = match req.scope.as_deref() {
@@ -489,6 +491,17 @@ impl Provider {
                 .detail("grant_type", "refresh_token"),
         )?;
         Ok(response)
+    }
+
+    /// When someone who signed in with a password has to do so again. It can
+    /// only be compared with newly leaked ones while it is being typed: what
+    /// is stored is a hash made to be useless for that.
+    fn password_due_at(&self, auth_time: u64, amr: &[String]) -> u64 {
+        if self.breached.is_some() && amr.iter().any(|m| m == "pwd") {
+            auth_time.saturating_add(self.config.password_recheck)
+        } else {
+            u64::MAX
+        }
     }
 
     async fn issue(&self, g: Grant<'_>) -> Result<TokenResponse, ProviderError> {
@@ -556,11 +569,12 @@ impl Provider {
                     user_id: g.user.id,
                     scopes: g.refresh_scopes,
                     auth_time: g.auth_time,
-                    amr: g.amr,
                     issued_at: now,
                     expires_at: g
                         .refresh_expires_at
-                        .unwrap_or(now + self.config.refresh_token_ttl),
+                        .unwrap_or(now + self.config.refresh_token_ttl)
+                        .min(self.password_due_at(g.auth_time, &g.amr)),
+                    amr: g.amr,
                     consumed: false,
                     revoked: false,
                 })

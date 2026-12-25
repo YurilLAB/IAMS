@@ -6,6 +6,7 @@
 pub mod app;
 pub mod bootstrap;
 pub mod config;
+pub mod harden;
 pub mod hibp;
 pub mod html;
 pub mod http;

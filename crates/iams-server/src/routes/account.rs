@@ -16,6 +16,7 @@ use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
 use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
+use iams_crypto::Secret;
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::AlertKind;
 use iams_oidc::bearer::Authenticated;
@@ -142,8 +143,8 @@ async fn me(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, Api
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangePassword {
-    current_password: String,
-    new_password: String,
+    current_password: Secret,
+    new_password: Secret,
 }
 
 async fn change_password(
@@ -240,7 +241,7 @@ async fn totp_enroll(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeBody {
-    code: String,
+    code: Secret,
 }
 
 async fn totp_confirm(

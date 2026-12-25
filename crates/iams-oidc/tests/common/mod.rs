@@ -203,7 +203,7 @@ pub fn code_from(outcome: LoginOutcome) -> String {
 pub fn web_creds(h: &H) -> Option<BasicCredentials> {
     Some(BasicCredentials {
         client_id: "web".into(),
-        client_secret: h.web_secret.clone(),
+        client_secret: h.web_secret.as_str().into(),
     })
 }
 

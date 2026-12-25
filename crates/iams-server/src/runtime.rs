@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
@@ -93,6 +94,24 @@ pub fn password_screen(cfg: &Config) -> Result<Option<Arc<dyn PasswordScreen>>, 
     })
 }
 
+/// Checking passwords again and again is of little use against an old list.
+const LIST_IS_OLD_AFTER: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// What to tell the administrator if the local list needs replacing.
+pub fn outdated_list(cfg: &Config, now: SystemTime) -> Option<String> {
+    let path = cfg.security.breached_passwords_file.as_ref()?;
+    let made = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let age = now.duration_since(made).ok()?;
+    (age > LIST_IS_OLD_AFTER).then(|| {
+        format!(
+            "the list of leaked passwords is {} days old and misses newer leaks; download it \
+             again to another name and move it to {}",
+            age.as_secs() / (24 * 3600),
+            path.display()
+        )
+    })
+}
+
 /// A running configuration.
 #[derive(Debug)]
 pub struct Running {
@@ -165,10 +184,11 @@ pub async fn build(cfg: &Config) -> Result<Running, StartupError> {
     pc.access_token_ttl = sec.access_token_ttl_secs;
     pc.id_token_ttl = sec.id_token_ttl_secs;
     pc.refresh_token_ttl = sec.refresh_token_ttl_secs;
+    pc.password_recheck = sec.password_recheck_secs;
     pc.code_ttl = sec.code_ttl_secs;
     pc.login_ttl = sec.login_ttl_secs;
     pc.step_up_max_age = sec.step_up_max_age_secs;
-    pc.login_min_response = std::time::Duration::from_millis(sec.login_min_response_ms);
+    pc.login_min_response = Duration::from_millis(sec.login_min_response_ms);
     pc.max_attempts_per_login = sec.max_attempts_per_login;
     pc.passkeys = sec.passkeys;
     pc.admin_requires_mfa = sec.admin_require_mfa;
@@ -241,4 +261,45 @@ pub async fn build(cfg: &Config) -> Result<Running, StartupError> {
         state.time_zone = zone;
     }
     Ok(Running { state, mailer })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(dir: &Path, security: &str) -> Config {
+        Config::parse(&format!(
+            "[server]\nissuer = \"http://localhost:1\"\ndata_dir = {dir:?}\n[security]\n{security}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_old_list_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("pwned.list");
+        let cfg = config(dir.path(), &format!("breached_passwords_file = {list:?}"));
+        let now = SystemTime::now();
+        assert_eq!(outdated_list(&cfg, now), None, "reported elsewhere");
+        std::fs::write(&list, "x").unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        assert_eq!(outdated_list(&cfg, now + 89 * day), None);
+        let advice = outdated_list(&cfg, now + 100 * day).unwrap();
+        assert!(advice.contains(" 99 days") || advice.contains(" 100 days"));
+        assert!(advice.contains("pwned.list"));
+        let online = config(dir.path(), "");
+        assert_eq!(outdated_list(&online, now + 100 * day), None);
+    }
+
+    #[tokio::test]
+    async fn password_checks_follow_the_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), "password_recheck_secs = 7200");
+        let p = build(&cfg).await.unwrap().state.provider;
+        assert_eq!(p.config.password_recheck, 7200);
+        assert!(p.breached.is_some(), "online unless switched off");
+        let p = ProviderConfig::new("https://id.acme.example");
+        let default = config(dir.path(), "").security;
+        assert_eq!(p.password_recheck, default.password_recheck_secs);
+    }
 }

@@ -19,6 +19,7 @@ use iams_oidc::passkey::{
     ContinueForm, MSG_BAD_PASSKEY, MSG_SETUP_FAILED, MSG_SETUP_REQUIRED, PasskeyForm,
     PasskeySetupForm,
 };
+use iams_oidc::token::TokenRequest;
 use iams_oidc::{PasskeyPolicy, Provider};
 use iams_webauthn::testing::{Authenticator, Got};
 
@@ -199,6 +200,19 @@ async fn amr(h: &H, f: &Flow, o: LoginOutcome) -> Vec<String> {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect()
+}
+
+/// Sign in, and see whether that still counts `days` later.
+async fn lasts(h: &H, f: &Flow, o: LoginOutcome, days: u64) -> bool {
+    let request = code_request(&code_from(o), &f.verifier, WEB_REDIRECT);
+    let tokens = h.p.token(request, web_creds(h), None).await.unwrap();
+    h.clock.advance(days * DAY);
+    let request = TokenRequest {
+        grant_type: Some("refresh_token".into()),
+        refresh_token: tokens.refresh_token.as_deref().map(Into::into),
+        ..TokenRequest::default()
+    };
+    h.p.token(request, web_creds(h), None).await.is_ok()
 }
 
 /// Reasons recorded for failed events with this action.
@@ -893,4 +907,30 @@ async fn unknown_accounts_and_known_ones_look_the_same() {
             ..
         }
     ));
+}
+
+/// Passwords have to be typed again now and then to be compared with new
+/// leaks. Someone who didn't use one has nothing to compare.
+#[tokio::test]
+async fn only_passwords_are_due_for_a_check() {
+    #[derive(Debug)]
+    struct Nothing;
+    impl iams_core::breached::PasswordScreen for Nothing {
+        fn screen(&self, _: &str) -> std::io::Result<iams_core::breached::Screening> {
+            Ok(iams_core::breached::Screening::NotFound)
+        }
+    }
+    let (mut h, a) = with_passkey(PasskeyPolicy::Offer).await;
+    h.p.breached = Some(std::sync::Arc::new(Nothing));
+    let f = begin(&h).await;
+    let done = use_passkey(&h, &f, &a, f.challenge()).await;
+    assert!(lasts(&h, &f, done, 20).await);
+
+    let f = begin(&h).await;
+    let page = password(&h, &f.id, &f.cookie, PASSWORD).await;
+    let done = use_passkey(&h, &f, &a, &factor_challenge(&page)).await;
+    assert!(
+        !lasts(&h, &f, done, 20).await,
+        "a password was used as well"
+    );
 }

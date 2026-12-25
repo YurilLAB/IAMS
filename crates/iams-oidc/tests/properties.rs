@@ -26,7 +26,7 @@ proptest! {
     fn basic_auth_round_trips(id in ".{1,30}", secret in ".{0,40}") {
         let raw = format!("{}:{}", form_encode(&id), form_encode(&secret));
         let header = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw));
-        prop_assert_eq!(parse_basic(&header), Some(BasicCredentials { client_id: id, client_secret: secret }));
+        prop_assert_eq!(parse_basic(&header), Some(BasicCredentials { client_id: id, client_secret: secret.into() }));
     }
 
     #[test]

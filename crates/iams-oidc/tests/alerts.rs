@@ -259,7 +259,7 @@ async fn a_stolen_recovery_code_is_reported_and_undone() {
     assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_err());
     let refresh = TokenRequest {
         grant_type: Some("refresh_token".into()),
-        refresh_token: stolen.refresh_token,
+        refresh_token: stolen.refresh_token.map(Into::into),
         ..TokenRequest::default()
     };
     let r = h.p.token(refresh, web_creds(&h), None).await;

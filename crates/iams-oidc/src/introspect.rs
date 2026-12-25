@@ -7,7 +7,7 @@
 //!   revoked, so introspecting resource servers see revocation immediately.
 //! * Refresh tokens are only described to the client they were issued to.
 
-use iams_crypto::hash;
+use iams_crypto::{Secret, hash};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,13 +18,13 @@ use crate::token::{BasicCredentials, OAuthError, TokenError};
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IntrospectRequest {
     /// Token to describe.
-    pub token: Option<String>,
+    pub token: Option<Secret>,
     /// Ignored hint.
     pub token_type_hint: Option<String>,
     /// Client ID (`client_secret_post`).
     pub client_id: Option<String>,
     /// Client secret (`client_secret_post`).
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Secret>,
 }
 
 fn inactive() -> Value {

@@ -8,6 +8,7 @@ use axum::extract::rejection::{FormRejection, QueryRejection};
 use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
+use iams_crypto::Secret;
 use iams_oidc::alert::{AlertLink, Secured, SignInMethod};
 use serde::Deserialize;
 
@@ -33,9 +34,9 @@ pub struct LinkForm {
 /// The change-password form.
 #[derive(Debug, Deserialize)]
 pub struct SecureForm {
-    t: String,
-    password: String,
-    new_password: String,
+    t: Secret,
+    password: Secret,
+    new_password: Secret,
     remove_added: Option<String>,
 }
 

@@ -16,7 +16,7 @@ use iams_audit::{Event, Outcome};
 use iams_core::breached::Screening;
 use iams_core::model::{AuthCode, LoginStage, PendingAuthorization, User};
 use iams_core::{LoginGate, StoreError, UserId, validate};
-use iams_crypto::{hash, random};
+use iams_crypto::{Secret, hash, random};
 use iams_mfa::{recovery, totp};
 use serde::Deserialize;
 
@@ -50,7 +50,7 @@ pub struct PasswordForm {
     /// Username as typed.
     pub username: String,
     /// Password.
-    pub password: String,
+    pub password: Secret,
 }
 
 /// Second-factor form submission.
@@ -59,7 +59,7 @@ pub struct SecondFactorForm {
     /// Flow handle.
     pub pending: String,
     /// TOTP code or recovery code.
-    pub code: String,
+    pub code: Secret,
 }
 
 /// What the HTTP layer should do next.

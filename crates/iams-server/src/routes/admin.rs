@@ -37,7 +37,7 @@ use iams_audit::{Event, Outcome};
 use iams_core::model::{ClientKind, OAuthClient, Role, User, UserStatus};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
-use iams_crypto::{b64, random};
+use iams_crypto::{Secret, b64, random};
 use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::bearer::Authenticated;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
@@ -267,7 +267,7 @@ struct CreateUser {
     username: String,
     email: Option<String>,
     display_name: Option<String>,
-    password: Option<String>,
+    password: Option<Secret>,
     #[serde(default)]
     roles: Vec<String>,
 }

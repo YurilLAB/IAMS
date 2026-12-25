@@ -3,20 +3,24 @@
 //! SHA-1 values are evenly spread, so their first digits say where in a sorted
 //! list they are. A table of where each block starts is small enough to keep
 //! in memory, and a lookup then reads exactly one block. What is left of a hash
-//! is cut to 32 bits, a tenth of its size as text.
+//! is cut to 48 bits, a seventh of its size as text.
 //!
 //! ```text
 //! header   magic, bits, smallest count kept
-//! blocks   2^bits times: length, checksum, sorted 32-bit entries
+//! blocks   2^bits times: length, checksum, sorted 48-bit entries
 //! index    the length of every block
 //! seal     SHA-1 of header and index
 //! ```
 //!
 //! A hash belongs to the block numbered by its first `bits` bits (20, or five
-//! hex digits, in a full list), as the 32 bits that follow. A password that is
-//! not on the full list therefore has a chance of about one in two million of
-//! being taken for one that is. The opposite cannot happen: every listed
-//! password is found, and a damaged block is an error.
+//! hex digits, in a full list), as the 48 bits that follow. A password that is
+//! not on the list could only be taken for one that is by agreeing with one of
+//! the 2,000 entries of its block in all 48 bits: a chance of about one in 140
+//! billion. The opposite cannot happen: every listed password is found, and a
+//! damaged block is an error.
+//!
+//! The first version of this format kept 32 bits, which made that one in two
+//! million. Such lists can still be read.
 //!
 //! The checksums are there to notice damage, not tampering: whoever can write
 //! the file could as well write a valid one.
@@ -31,7 +35,15 @@ use sha1::{Digest, Sha1};
 
 use super::{Hash, invalid};
 
-pub(super) const MAGIC: [u8; 8] = *b"IAMSPWL1";
+/// What every version starts with; the version is the digit that follows.
+pub(super) const MAGIC: [u8; 7] = *b"IAMSPWL";
+/// Bytes per entry in version 1 and in the one written now, version 2.
+const OLD_ENTRY_LEN: usize = 4;
+const ENTRY_LEN: usize = 6;
+
+/// What a list stores of a hash: the bits after those that pick the block.
+pub type Entry = [u8; ENTRY_LEN];
+
 const HEADER_LEN: usize = 20;
 const BLOCK_HEAD_LEN: usize = 8;
 const SEAL_LEN: usize = 20;
@@ -42,13 +54,13 @@ pub(super) const MAX_BITS: u32 = 20;
 const BLOCK_ENTRIES: u64 = 1024;
 
 /// Block number and entry of a hash.
-fn split(hash: &Hash, bits: u32) -> (usize, u32) {
-    let [a, b, c, d, e, f, g, h, ..] = *hash;
-    let top = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
-    let entry = (top << bits) >> 32;
-    let block = top >> 32 >> (32 - bits);
-    // Both fit: `bits` is at most 20.
-    (block as usize, entry as u32)
+fn split(hash: &Hash, bits: u32) -> (usize, Entry) {
+    let [a, b, c, d, e, f, g, h, i, ..] = *hash;
+    let top = u128::from_be_bytes([0, 0, 0, 0, 0, 0, 0, a, b, c, d, e, f, g, h, i]);
+    // 72 bits, of which the first `bits`, at most 20, are the block.
+    let block = (top >> (72 - bits)) as usize;
+    let [.., e0, e1, e2, e3, e4, e5, _, _, _] = (top << bits).to_be_bytes();
+    (block, [e0, e1, e2, e3, e4, e5])
 }
 
 /// How many bits a list of about `passwords` should be divided by.
@@ -60,20 +72,28 @@ pub(super) fn bits_for(passwords: u64) -> u32 {
 
 fn header(bits: u32, min_count: u64) -> [u8; HEADER_LEN] {
     let mut out = [0; HEADER_LEN];
-    out[..8].copy_from_slice(&MAGIC);
+    out[..7].copy_from_slice(&MAGIC);
+    out[7] = b'2';
     out[8..12].copy_from_slice(&bits.to_le_bytes());
     out[12..].copy_from_slice(&min_count.to_le_bytes());
     out
 }
 
-/// Read a header back: bits and smallest count.
-fn parse_header(raw: &[u8; HEADER_LEN]) -> io::Result<(u32, u64)> {
-    let [m0, m1, m2, m3, m4, m5, m6, m7, b0, b1, b2, b3, count @ ..] = *raw;
-    let bits = u32::from_le_bytes([b0, b1, b2, b3]);
-    if [m0, m1, m2, m3, m4, m5, m6, m7] != MAGIC || bits > MAX_BITS {
+/// Read a header back: bytes per entry, bits and smallest count.
+fn parse_header(raw: &[u8; HEADER_LEN]) -> io::Result<(usize, u32, u64)> {
+    let [magic @ .., b0, b1, b2, b3, _, _, _, _, _, _, _, _] = raw;
+    let [.., c0, c1, c2, c3, c4, c5, c6, c7] = *raw;
+    let bits = u32::from_le_bytes([*b0, *b1, *b2, *b3]);
+    let entry_len = match magic.strip_prefix(&MAGIC) {
+        Some(b"1") => OLD_ENTRY_LEN,
+        Some(b"2") => ENTRY_LEN,
+        _ => 0,
+    };
+    if entry_len == 0 || bits > MAX_BITS {
         return Err(invalid("not a compact list that this version can read"));
     }
-    Ok((bits, u64::from_le_bytes(count)))
+    let min_count = u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]);
+    Ok((entry_len, bits, min_count))
 }
 
 /// Covers the block's number as well, so a block in the wrong place is noticed.
@@ -110,6 +130,7 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 /// An open list.
 pub(super) struct CompactList {
     file: File,
+    entry_len: usize,
     bits: u32,
     min_count: u64,
     /// Where each block starts, and where the last one ends.
@@ -131,7 +152,7 @@ impl CompactList {
         let mut head = [0; HEADER_LEN];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut head).map_err(|_| damaged())?;
-        let (bits, min_count) = parse_header(&head)?;
+        let (entry_len, bits, min_count) = parse_header(&head)?;
 
         let blocks = 1usize << bits;
         let mut tail = vec![0; blocks * 4 + SEAL_LEN];
@@ -148,7 +169,8 @@ impl CompactList {
         let mut at = HEADER_LEN as u64;
         starts.push(at);
         for entries in index.as_chunks::<4>().0 {
-            at += BLOCK_HEAD_LEN as u64 + 4 * u64::from(u32::from_le_bytes(*entries));
+            let entries = u64::from(u32::from_le_bytes(*entries));
+            at += BLOCK_HEAD_LEN as u64 + entry_len as u64 * entries;
             starts.push(at);
         }
         if at != data_end {
@@ -156,6 +178,7 @@ impl CompactList {
         }
         Ok(Self {
             file,
+            entry_len,
             bits,
             min_count,
             starts,
@@ -165,11 +188,16 @@ impl CompactList {
     pub(super) fn passwords(&self) -> u64 {
         let blocks = self.starts.len() as u64 - 1;
         let data = self.starts[self.starts.len() - 1] - HEADER_LEN as u64;
-        (data - blocks * BLOCK_HEAD_LEN as u64) / 4
+        (data - blocks * BLOCK_HEAD_LEN as u64) / self.entry_len as u64
     }
 
     pub(super) fn min_count(&self) -> u64 {
         self.min_count
+    }
+
+    /// Whether this is the first version, which is a little less exact.
+    pub(super) fn is_old(&self) -> bool {
+        self.entry_len == OLD_ENTRY_LEN
     }
 
     /// One read, however long the list is.
@@ -182,9 +210,14 @@ impl CompactList {
         if head[4..] != checksum(number, entries) {
             return Err(invalid("a block of the list is damaged; create it again"));
         }
-        // Big-endian, so comparing bytes compares numbers.
-        let entries = entries.as_chunks::<4>().0;
-        Ok(entries.binary_search(&entry.to_be_bytes()).is_ok())
+        Ok(if self.is_old() {
+            let entry: &[u8] = &entry[..OLD_ENTRY_LEN];
+            let entries = entries.as_chunks::<OLD_ENTRY_LEN>().0;
+            entries.binary_search_by(|e| e[..].cmp(entry)).is_ok()
+        } else {
+            let entries = entries.as_chunks::<ENTRY_LEN>().0;
+            entries.binary_search(&entry).is_ok()
+        })
     }
 }
 
@@ -223,17 +256,17 @@ impl<W: Write> ListWriter<W> {
     }
 
     /// Write the next block. The order of `entries` doesn't matter.
-    pub fn push(&mut self, mut entries: Vec<u32>) -> io::Result<()> {
+    pub fn push(&mut self, mut entries: Vec<Entry>) -> io::Result<()> {
         if self.lens.len() >> self.bits != 0 {
             return Err(invalid("more blocks than the list has room for"));
         }
         entries.sort_unstable();
         entries.dedup();
-        let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_be_bytes()).collect();
+        let bytes = entries.as_flattened();
         let len = u32::try_from(entries.len()).map_err(io::Error::other)?;
         self.out.write_all(&len.to_le_bytes())?;
-        self.out.write_all(&checksum(self.lens.len(), &bytes))?;
-        self.out.write_all(&bytes)?;
+        self.out.write_all(&checksum(self.lens.len(), bytes))?;
+        self.out.write_all(bytes)?;
         self.lens.push(len);
         Ok(())
     }
@@ -268,14 +301,18 @@ impl ListWriter<BufWriter<File>> {
         let len = file.metadata()?.len();
         let mut lens = Vec::new();
         let mut keep = 0;
+        file.seek(SeekFrom::Start(0))?;
         if len >= HEADER_LEN as u64 {
             let mut input = BufReader::with_capacity(1 << 20, &file);
             let mut head = [0; HEADER_LEN];
             input.read_exact(&mut head)?;
             let refuse = |why| io::Error::new(io::ErrorKind::InvalidInput, why);
-            let (found, started_with) = parse_header(&head).map_err(|_| {
-                refuse("another version of IAMS started this download; delete it".to_string())
-            })?;
+            let (entry_len, found, started_with) = parse_header(&head)
+                .ok()
+                .filter(|(entry_len, ..)| *entry_len == ENTRY_LEN)
+                .ok_or_else(|| {
+                    refuse("another version of IAMS started this download; delete it".to_string())
+                })?;
             if (found, started_with) != (bits, min_count) {
                 return Err(refuse(format!(
                     "this download was started with --min-count {started_with}; use the same \
@@ -293,7 +330,7 @@ impl ListWriter<BufWriter<File>> {
                 input.read_exact(&mut head)?;
                 let [n0, n1, n2, n3, check @ ..] = head;
                 let entries = u32::from_le_bytes([n0, n1, n2, n3]);
-                let size = 4 * u64::from(entries);
+                let size = entry_len as u64 * u64::from(entries);
                 if left - (head.len() as u64) < size {
                     break;
                 }
@@ -324,7 +361,7 @@ impl ListWriter<BufWriter<File>> {
 /// Collects hashes that come in order into blocks.
 pub(super) struct Sorted<W: Write> {
     list: ListWriter<W>,
-    block: Vec<u32>,
+    block: Vec<Entry>,
     previous: Option<Hash>,
 }
 
@@ -385,10 +422,12 @@ mod tests {
     fn hashes_are_split_after_the_first_bits() {
         let h = hash([0x5B, 0xAA, 0x61, 0xE4, 0xC9, 0xB9, 0x3F, 0x3F]);
         // The range Have I Been Pwned calls 5BAA6, and what follows.
-        assert_eq!(split(&h, 20), (0x5BAA6, 0x1E4C_9B93));
-        assert_eq!(split(&h, 0), (0, 0x5BAA_61E4));
-        assert_eq!(split(&hash([0xFF; 8]), 20), (0xF_FFFF, u32::MAX));
-        assert_eq!(split(&hash([0xFF; 8]), 1), (1, u32::MAX));
+        let entry = [0x1E, 0x4C, 0x9B, 0x93, 0xF3, 0xF0];
+        assert_eq!(split(&h, 20), (0x5BAA6, entry));
+        let entry = [0x5B, 0xAA, 0x61, 0xE4, 0xC9, 0xB9];
+        assert_eq!(split(&h, 0), (0, entry));
+        assert_eq!(split(&[0xFF; 20], 20), (0xF_FFFF, [0xFF; 6]));
+        assert_eq!(split(&[0xFF; 20], 1), (1, [0xFF; 6]));
     }
 
     #[test]
@@ -413,7 +452,7 @@ mod tests {
         };
         assert!(check(&good).unwrap());
         // Any flipped bit that a lookup of this password could be affected by.
-        let block = HEADER_LEN..HEADER_LEN + BLOCK_HEAD_LEN + 32 * 4;
+        let block = HEADER_LEN..HEADER_LEN + BLOCK_HEAD_LEN + 32 * ENTRY_LEN;
         let tail = good.len() - 8 * 4 - SEAL_LEN..good.len();
         for i in (0..HEADER_LEN).chain(block).chain(tail) {
             for bit in 0..8 {
@@ -432,9 +471,9 @@ mod tests {
         // Both ends intact, but something missing or added in between, after
         // the block that this password is in.
         let mut gap = good.clone();
-        gap.drain(good.len() - 100..good.len() - 96);
+        gap.drain(good.len() - 100..good.len() - 100 + ENTRY_LEN);
         let mut extra = good.clone();
-        extra.splice(good.len() - 100..good.len() - 100, [0; 4]);
+        extra.splice(good.len() - 100..good.len() - 100, [0; ENTRY_LEN]);
         assert!(check(&gap).is_err() && check(&extra).is_err());
     }
 
@@ -442,24 +481,85 @@ mod tests {
     fn blocks_may_be_written_in_any_order_and_with_duplicates() {
         let mut f = tempfile::tempfile().unwrap();
         let mut w = ListWriter::new(&mut f, 0, 1).unwrap();
-        w.push(vec![9, 3, u32::MAX, 3, 0, 7, 9]).unwrap();
+        let entry = |last: u8| [1, 2, 3, 4, 5, last];
+        w.push([9, 3, 255, 3, 0, 7, 9].map(entry).to_vec()).unwrap();
         assert_eq!(w.passwords(), 5);
-        assert!(w.push(vec![1]).is_err(), "there is only one block");
+        assert!(w.push(vec![[1; 6]]).is_err(), "there is only one block");
         w.finish().unwrap();
         let l = CompactList::open(f).unwrap();
-        for (entry, listed) in [(9, true), (3, true), (0, true), (7, true), (8, false)] {
+        for last in 0..=255 {
             let mut h = [0xAB; 20];
-            h[..4].copy_from_slice(&u32::to_be_bytes(entry));
-            assert_eq!(l.contains(&h).unwrap(), listed, "{entry}");
+            h[..6].copy_from_slice(&entry(last));
+            let listed = [0, 3, 7, 9, 255].contains(&last);
+            assert_eq!(l.contains(&h).unwrap(), listed, "{last}");
         }
-        assert!(l.contains(&[0xFF; 20]).unwrap());
+    }
+
+    /// Lists made before entries got longer still work, and are only as exact
+    /// as they were.
+    #[test]
+    fn the_first_version_can_still_be_read() {
+        let (a, b) = (hash([0x11; 8]), hash([0xEE; 8]));
+        let mut head = header(1, 7);
+        head[7] = b'1';
+        let mut old = head.to_vec();
+        for (n, h) in [a, b].iter().enumerate() {
+            let entry = &split(h, 1).1[..4];
+            old.extend(1u32.to_le_bytes());
+            old.extend(checksum(n, entry));
+            old.extend(entry);
+        }
+        let index = [1u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        old.extend(&index);
+        old.extend(seal(&head, &index));
+
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&old).unwrap();
+        let l = CompactList::open(f.try_clone().unwrap()).unwrap();
+        assert!(l.is_old());
+        assert_eq!((l.passwords(), l.min_count()), (2, 7));
+        assert!(l.contains(&a).unwrap() && l.contains(&b).unwrap());
+        // 33 bits of agreement are too few now, but were enough then.
+        let alike = hash([0x11, 0x11, 0x11, 0x11, 0x11, 0, 0, 0]);
+        assert!(l.contains(&alike).unwrap());
+        assert!(!l.contains(&hash([0x12; 8])).unwrap());
+        let new = CompactList::open(list(&[a, b], 1).reopen().unwrap()).unwrap();
+        assert!(!new.is_old() && !new.contains(&alike).unwrap());
+
+        // One file has entries of one length.
+        let e = ListWriter::resume_divided(f, 1, 7).unwrap_err();
+        assert!(e.to_string().contains("another version"), "{e}");
+    }
+
+    #[test]
+    fn resuming_starts_at_the_beginning_of_the_file() {
+        let made = list(&[hash([1; 8]), hash([200; 8])], 1);
+        let mut f = made.reopen().unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let w = ListWriter::resume_divided(f, 1, 1).unwrap();
+        assert_eq!((w.next_block(), w.passwords()), (2, 2));
+    }
+
+    /// The first 48 bits after the block all count.
+    #[test]
+    fn one_different_bit_is_a_different_password() {
+        let known = [0x5A; 20];
+        for bits in [0, 3, 20] {
+            let l = CompactList::open(list(&[known], bits).reopen().unwrap()).unwrap();
+            assert!(l.contains(&known).unwrap());
+            for bit in 0..48 + bits as usize {
+                let mut other = known;
+                other[bit / 8] ^= 0x80 >> (bit % 8);
+                assert!(!l.contains(&other).unwrap(), "{bits} bits, bit {bit}");
+            }
+        }
     }
 
     #[test]
     fn a_block_in_the_wrong_place_is_noticed() {
         let (a, b) = (hash([0x00; 8]), hash([0xFF; 8]));
         let good = std::fs::read(list(&[a, b], 1).path()).unwrap();
-        let size = BLOCK_HEAD_LEN + 4;
+        let size = BLOCK_HEAD_LEN + ENTRY_LEN;
         let (first, second) = (HEADER_LEN, HEADER_LEN + size);
         let mut swapped = good.clone();
         swapped[first..second].copy_from_slice(&good[second..second + size]);
@@ -474,7 +574,10 @@ mod tests {
     /// as never having been interrupted.
     #[test]
     fn a_resumed_list_equals_an_uninterrupted_one() {
-        let entries = |n: u32| (0..n % 5).map(|i| n * 31 + i).collect::<Vec<_>>();
+        let entries = |n: u32| {
+            let entry = |i| [n as u8, i as u8, 1, 2, 3, 4];
+            (0..n % 5).map(entry).collect::<Vec<Entry>>()
+        };
         let write = |file: File, blocks: u32| {
             let mut w = ListWriter::resume_divided(file, 6, 1).unwrap();
             let from = w.next_block();
@@ -550,13 +653,11 @@ mod tests {
         /// Arbitrary files are refused, never a panic or a huge allocation.
         #[test]
         fn arbitrary_files_are_safe(
-            magic in any::<bool>(),
+            magic in prop::sample::select(&["", "IAMSPWL", "IAMSPWL1", "IAMSPWL2"][..]),
             rest in prop::collection::vec(any::<u8>(), 0..300),
         ) {
             let mut f = tempfile::tempfile().unwrap();
-            if magic {
-                f.write_all(&MAGIC).unwrap();
-            }
+            f.write_all(magic.as_bytes()).unwrap();
             f.write_all(&rest).unwrap();
             prop_assert!(CompactList::open(f.try_clone().unwrap()).is_err());
             let _ = ListWriter::resume(f, 1);

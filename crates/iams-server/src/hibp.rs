@@ -12,9 +12,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use iams_core::breached::{ListWriter, PasswordScreen, Screening, sha1_hex};
+use iams_core::breached::{Entry, ListWriter, PasswordScreen, Screening, sha1_hex};
 use parking_lot::Mutex;
 use ureq::tls::{RootCerts, TlsConfig};
 
@@ -140,10 +140,10 @@ impl PwnedPasswords {
 }
 
 impl PasswordScreen for PwnedPasswords {
-    /// New leaks are added all the time, so ask again every day.
+    /// New leaks are added all the time and nobody says when. Answers are
+    /// only reused for a day anyway.
     fn edition(&self) -> io::Result<Option<String>> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        Ok(now.ok().map(|t| format!("day {}", t.as_secs() / 86400)))
+        Ok(Some("online".into()))
     }
 
     fn screen(&self, password: &str) -> io::Result<Screening> {
@@ -193,7 +193,7 @@ pub fn partial_path(output: &Path) -> PathBuf {
 }
 
 /// The entries of one range, in the form a compact list wants.
-fn fetch(api: &PwnedPasswords, n: u32, opts: &DownloadOptions) -> io::Result<Vec<u32>> {
+fn fetch(api: &PwnedPasswords, n: u32, opts: &DownloadOptions) -> io::Result<Vec<Entry>> {
     let prefix = format!("{n:05X}");
     let mut wait = Duration::from_millis(500);
     let mut attempt = 1;
@@ -214,7 +214,11 @@ fn fetch(api: &PwnedPasswords, n: u32, opts: &DownloadOptions) -> io::Result<Vec
         .filter_map(parse)
         .filter(|(_, count)| *count >= opts.min_count.max(1))
         // `parse` has made sure that these are 35 hex digits.
-        .map(|(suffix, _)| u32::from_str_radix(&suffix[..8], 16).map_err(io::Error::other))
+        .map(|(suffix, _)| {
+            let digits = u64::from_str_radix(&suffix[..12], 16).map_err(io::Error::other)?;
+            let [_, _, entry @ ..] = digits.to_be_bytes();
+            Ok(entry)
+        })
         .collect()
 }
 
@@ -250,7 +254,7 @@ pub fn download(
             .ranges
             .min(next.saturating_add(u32::try_from(workers * 16).unwrap_or(u32::MAX)));
         let todo = Mutex::new(next..end);
-        let done: Vec<Mutex<Vec<u32>>> = (next..end).map(|_| Mutex::default()).collect();
+        let done: Vec<Mutex<Vec<Entry>>> = (next..end).map(|_| Mutex::default()).collect();
         let failed: Mutex<Option<io::Error>> = Mutex::default();
         std::thread::scope(|scope| {
             for _ in 0..workers {

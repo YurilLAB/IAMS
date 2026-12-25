@@ -38,6 +38,10 @@ tracing-subscriber.workspace = true
 ureq.workspace = true
 url.workspace = true
 zeroize.workspace = true
+zeroizing-alloc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 iams-store-postgres.workspace = true

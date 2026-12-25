@@ -175,5 +175,7 @@ fn finish(routes: Router<Shared>, state: Shared) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
+        // Last, so that it applies whatever the answer is.
+        .layer(middleware::from_fn(http::close_after_submission))
         .with_state(state)
 }

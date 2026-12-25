@@ -7,7 +7,7 @@
 //! The file is best a compact list (see `compact.rs`), which takes one read
 //! per lookup. The text file that the official Have I Been Pwned downloader
 //! writes (`haveibeenpwned-downloader pwnedpasswords --single`), with one
-//! `SHA1:COUNT` per line, sorted by hash, works as it is, but it is eleven times
+//! `SHA1:COUNT` per line, sorted by hash, works as it is, but it is seven times
 //! as big and takes a few dozen reads to search. [`import`] turns one into the
 //! other. Either way the hash is only a lookup key; stored passwords are always
 //! Argon2id.
@@ -23,8 +23,8 @@ use std::time::SystemTime;
 use parking_lot::Mutex;
 use sha1::{Digest, Sha1};
 
-pub use compact::ListWriter;
 use compact::{CompactList, Sorted, bits_for};
+pub use compact::{Entry, ListWriter};
 
 type Hash = [u8; 20];
 
@@ -300,6 +300,11 @@ impl BreachedPasswords {
     /// For people: what kind of list this is.
     pub fn describe(&self) -> io::Result<String> {
         Ok(match &*self.current()?.list {
+            List::Compact(l) if l.is_old() => format!(
+                "{} passwords, made by an earlier version; downloading it again makes it more \
+                 exact",
+                l.passwords()
+            ),
             List::Compact(l) if l.min_count() > 1 => format!(
                 "{} passwords seen at least {} times",
                 l.passwords(),

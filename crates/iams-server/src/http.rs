@@ -120,6 +120,22 @@ pub fn authorization(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
 }
 
+/// End the connection after a request that brings something with it.
+///
+/// What arrives on a connection stays in its buffer until that is full or the
+/// connection ends, and a reverse proxy keeps connections open to use them for
+/// everyone: the passwords of many people would pile up in memory. A new
+/// connection from a proxy costs next to nothing compared to a password hash.
+pub async fn close_after_submission(req: Request, next: Next) -> Response {
+    let submission = !req.method().is_safe();
+    let mut res = next.run(req).await;
+    if submission {
+        let close = HeaderValue::from_static("close");
+        res.headers_mut().insert(header::CONNECTION, close);
+    }
+    res
+}
+
 /// Adds defensive headers to every response unless a handler set them.
 pub async fn security_headers(State(state): State<Shared>, mut res: Response) -> Response {
     let h = res.headers_mut();

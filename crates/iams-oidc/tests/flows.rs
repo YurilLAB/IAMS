@@ -371,7 +371,7 @@ async fn client_authentication() {
     );
     // Two methods at once.
     let mut r = req();
-    r.client_secret = Some(h.web_secret.clone());
+    r.client_secret = Some(h.web_secret.as_str().into());
     assert_eq!(
         oauth_error(h.p.token(r, web_creds(&h), None).await),
         "invalid_request"
@@ -379,7 +379,7 @@ async fn client_authentication() {
     // client_secret_post works.
     let mut r = req();
     r.client_id = Some("web".into());
-    r.client_secret = Some(h.web_secret.clone());
+    r.client_secret = Some(h.web_secret.as_str().into());
     assert_eq!(oauth_error(h.p.token(r, None, None).await), "invalid_grant");
 }
 
@@ -411,7 +411,7 @@ async fn code_replay_revokes_issued_refresh_tokens() {
     );
     let refresh = TokenRequest {
         grant_type: Some("refresh_token".into()),
-        refresh_token: first.refresh_token,
+        refresh_token: first.refresh_token.map(Into::into),
         ..TokenRequest::default()
     };
     assert_eq!(
@@ -470,7 +470,7 @@ async fn refresh_scope_can_narrow_but_not_widen() {
         .unwrap();
     let narrow = TokenRequest {
         grant_type: Some("refresh_token".into()),
-        refresh_token: Some(rt),
+        refresh_token: Some(rt.into()),
         scope: Some("openid".into()),
         ..TokenRequest::default()
     };
@@ -479,7 +479,7 @@ async fn refresh_scope_can_narrow_but_not_widen() {
     // The rotated refresh token keeps the original grant.
     let widen = TokenRequest {
         grant_type: Some("refresh_token".into()),
-        refresh_token: resp.refresh_token,
+        refresh_token: resp.refresh_token.map(Into::into),
         scope: Some("openid profile".into()),
         ..TokenRequest::default()
     };
@@ -501,7 +501,7 @@ async fn refresh_has_an_absolute_lifetime() {
         h.p.token(
             TokenRequest {
                 grant_type: Some("refresh_token".into()),
-                refresh_token: Some(rt),
+                refresh_token: Some(rt.into()),
                 ..TokenRequest::default()
             },
             web_creds(&h),
@@ -512,7 +512,7 @@ async fn refresh_has_an_absolute_lifetime() {
     h.clock.advance(20);
     let expired = TokenRequest {
         grant_type: Some("refresh_token".into()),
-        refresh_token: resp.refresh_token,
+        refresh_token: resp.refresh_token.map(Into::into),
         ..TokenRequest::default()
     };
     assert_eq!(
@@ -537,7 +537,7 @@ async fn disabled_users_lose_access() {
     );
     let refresh = TokenRequest {
         grant_type: Some("refresh_token".into()),
-        refresh_token: tokens.refresh_token,
+        refresh_token: tokens.refresh_token.map(Into::into),
         ..TokenRequest::default()
     };
     assert_eq!(
@@ -556,7 +556,7 @@ async fn revocation_kills_the_family_and_is_client_bound() {
     // Another client cannot revoke it.
     h.p.revoke(
         iams_oidc::token::RevokeRequest {
-            token: Some(rt.clone()),
+            token: Some(rt.as_str().into()),
             client_id: Some("spa".into()),
             ..Default::default()
         },
@@ -576,7 +576,7 @@ async fn revocation_kills_the_family_and_is_client_bound() {
     // The owner can.
     h.p.revoke(
         iams_oidc::token::RevokeRequest {
-            token: Some(rt.clone()),
+            token: Some(rt.as_str().into()),
             ..Default::default()
         },
         web_creds(&h),

@@ -23,7 +23,7 @@ use iams_core::breached::{PasswordScreen, Screening};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, Store, StoreError};
-use iams_crypto::{KeyRing, SealKey};
+use iams_crypto::{KeyRing, SealKey, Secret};
 use iams_mfa::TotpConfig;
 
 pub mod alert;
@@ -108,6 +108,10 @@ pub struct ProviderConfig {
     pub id_token_ttl: u64,
     /// Absolute refresh token family lifetime in seconds.
     pub refresh_token_ttl: u64,
+    /// Someone who signed in with a password has to type it again after this
+    /// many seconds, however long the refresh token would last, so that it is
+    /// compared with newly leaked ones. Only if there is a list to do so.
+    pub password_recheck: u64,
     /// Authorization code lifetime in seconds.
     pub code_ttl: u64,
     /// How long a user has to finish signing in.
@@ -147,6 +151,7 @@ impl ProviderConfig {
             access_token_ttl: 10 * 60,
             id_token_ttl: 10 * 60,
             refresh_token_ttl: 30 * 24 * 60 * 60,
+            password_recheck: 14 * 24 * 60 * 60,
             code_ttl: 60,
             login_ttl: 10 * 60,
             max_attempts_per_login: 5,
@@ -226,7 +231,7 @@ impl Provider {
     /// `None` burns equivalent time and returns `false`.
     pub async fn verify_secret(&self, secret: &str, phc: Option<&str>) -> bool {
         let hasher = self.hasher.clone();
-        let secret = secret.to_string();
+        let secret = Secret::from(secret);
         let phc = phc.map(str::to_string);
         tokio::task::spawn_blocking(move || match phc {
             Some(h) => hasher.verify(&secret, &h),
@@ -243,7 +248,7 @@ impl Provider {
         let Some(list) = self.breached.clone() else {
             return Ok(Screening::NotFound);
         };
-        let password = password.to_string();
+        let password = Secret::from(password);
         tokio::task::spawn_blocking(move || list.screen(&password))
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?
@@ -260,18 +265,19 @@ impl Provider {
         let (Some(list), Some(hash)) = (self.breached.clone(), user.password_hash.clone()) else {
             return Ok(Screening::NotFound);
         };
-        let (known, id, password) = (self.screened.clone(), user.id, password.to_string());
+        let (known, id, now) = (self.screened.clone(), user.id, self.now());
+        let password = Secret::from(password);
         tokio::task::spawn_blocking(move || {
             // Asked first: if the list is replaced during the lookup, the
             // answer is filed under the old one and never used.
             let Some(edition) = list.edition()? else {
                 return list.screen(&password);
             };
-            if let Some(answer) = known.get(id, &hash, &edition) {
+            if let Some(answer) = known.get(id, &hash, &edition, now) {
                 return Ok(answer);
             }
             let answer = list.screen(&password)?;
-            known.put(id, &hash, &edition, answer);
+            known.put(id, &hash, &edition, answer, now);
             Ok(answer)
         })
         .await
@@ -281,10 +287,17 @@ impl Provider {
         })
     }
 
+    /// Forget whatever has expired. Returns how many stored records that was.
+    pub async fn purge_expired(&self) -> Result<usize, ProviderError> {
+        let now = self.now();
+        self.screened.forget_expired(now);
+        Ok(self.store.purge_expired(now).await?)
+    }
+
     /// Hash a secret off the async runtime.
     pub async fn hash_secret(&self, secret: &str) -> Result<String, ProviderError> {
         let hasher = self.hasher.clone();
-        let secret = secret.to_string();
+        let secret = Secret::from(secret);
         tokio::task::spawn_blocking(move || hasher.hash(&secret))
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?

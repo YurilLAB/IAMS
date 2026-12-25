@@ -1,12 +1,13 @@
 //! `iams` command-line entry point.
 
+use std::alloc::System;
 use std::future::IntoFuture;
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Parser, Subcommand};
 use iams_core::Clock;
@@ -15,10 +16,12 @@ use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_crypto::random;
 use iams_server::config::{BreachedPasswordsMode, Config};
+use iams_server::harden::{self, Protection};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
 use iams_server::{admin_router, keystore, router, runtime};
 use tracing_subscriber::EnvFilter;
+use zeroizing_alloc::ZeroAlloc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,7 +53,7 @@ enum Command {
     /// Generate a client secret and its Argon2id hash.
     NewClientSecret,
     /// Download the whole Have I Been Pwned password list, free, for
-    /// `security.breached_passwords_file`: about 8 GB, or 300 MB with
+    /// `security.breached_passwords_file`: about 12 GB, or 450 MB with
     /// `--min-count 100`. If it is interrupted, run it again to carry on.
     DownloadBreachedPasswords {
         /// File to create.
@@ -78,7 +81,7 @@ enum Command {
     /// Convert a list of leaked passwords for
     /// `security.breached_passwords_file`: either plain passwords, one per
     /// line, or the text file of Have I Been Pwned's own downloader, which
-    /// becomes eleven times smaller and much faster to search.
+    /// becomes seven times smaller and much faster to search.
     ImportBreachedPasswords {
         /// Text list.
         input: PathBuf,
@@ -118,14 +121,20 @@ enum AuditCommand {
     },
 }
 
+/// Wipes memory whenever any of it is given back. A password that arrives in a
+/// request leaves copies in every parser and buffer it goes through.
+#[global_allocator]
+static WIPING: ZeroAlloc<System> = ZeroAlloc(System);
+
 fn main() -> ExitCode {
+    let protection = harden::protect_memory();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
         .init();
-    match run(Cli::parse()) {
+    match run(Cli::parse(), protection) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -134,7 +143,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn run(cli: Cli, protection: Protection) -> Result<(), String> {
     match cli.command {
         Command::Serve { config } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
@@ -142,7 +151,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
-                .block_on(serve(cfg))
+                .block_on(serve(cfg, protection))
         }
         Command::CheckConfig { config } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
@@ -170,6 +179,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         "leaked passwords: refused, using {} ({about})",
                         path.display()
                     );
+                    if let Some(advice) = runtime::outdated_list(&cfg, SystemTime::now()) {
+                        println!("warning: {advice}");
+                    }
                 }
                 (None, BreachedPasswordsMode::Online) => println!(
                     "leaked passwords: refused, asking {} (it is never told the password)",
@@ -370,20 +382,37 @@ async fn shutdown_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn serve(cfg: Config) -> Result<(), String> {
+async fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     if !cfg.is_https() {
         tracing::warn!("issuer is not HTTPS: development mode only (cookies are not Secure)");
+    }
+    if cfg!(target_os = "linux") && !protection.private {
+        tracing::warn!("crash dumps, which would contain passwords, could not be switched off");
+    }
+    if !protection.locked && harden::has_swap() {
+        tracing::warn!(
+            "memory, which passwords pass through, may be written to this machine's swap space; \
+             allow iams to lock it (LimitMEMLOCK=infinity, or --ulimit memlock=-1)"
+        );
     }
     let running = runtime::build(&cfg).await.map_err(|e| e.to_string())?;
     let state = Arc::new(running.state);
 
     let purge_state = state.clone();
+    let settings = cfg.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut minute = 0u64;
         loop {
             tick.tick().await;
+            if minute.is_multiple_of(24 * 60)
+                && let Some(advice) = runtime::outdated_list(&settings, SystemTime::now())
+            {
+                tracing::warn!("{advice}");
+            }
+            minute += 1;
             let p = &purge_state.provider;
-            match p.store.purge_expired(p.now()).await {
+            match p.purge_expired().await {
                 Ok(0) => {}
                 Ok(n) => tracing::debug!(removed = n, "purged expired records"),
                 Err(e) => tracing::error!(error = %e, "purge failed"),
