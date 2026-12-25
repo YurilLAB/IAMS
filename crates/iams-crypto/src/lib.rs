@@ -9,11 +9,13 @@
 //!   algorithm**, so `alg: none` and algorithm-confusion attacks cannot work.
 
 pub mod b64;
+pub mod credential;
 pub mod hash;
 pub mod jwt;
 pub mod keys;
 pub mod random;
 pub mod seal;
 
+pub use credential::CredentialKey;
 pub use keys::{Algorithm, KeyError, KeyRing, SigningKey, VerifyingKey};
 pub use seal::{SealError, SealKey};

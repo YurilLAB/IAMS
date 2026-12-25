@@ -7,6 +7,7 @@
 //! * [`store`] - the storage trait, with an in-memory / snapshot backend in
 //!   [`memory`].
 
+pub mod breached;
 pub mod clock;
 #[cfg(any(test, feature = "test-util"))]
 pub mod conformance;

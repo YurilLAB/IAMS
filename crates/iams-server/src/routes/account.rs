@@ -1,5 +1,5 @@
 //! Self-service account API (`/account/v1`): profile, password change, TOTP
-//! enrolment and recovery codes. Requires an access token with the
+//! enrolment, passkeys and recovery codes. Requires an access token with the
 //! `iams:account` scope.
 //!
 //! Every proof a caller presents here (current password, TOTP code) goes
@@ -7,27 +7,24 @@
 //! so a stolen access token cannot be used to guess the user's other
 //! secrets. MFA changes additionally require a *recent* sign-in.
 
-use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
-use iams_core::model::{MfaState, TotpEnrollment, User};
+use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
 use iams_mfa::{recovery, totp};
 use iams_oidc::bearer::Authenticated;
-use iams_oidc::{Provider, SCOPE_ACCOUNT};
+use iams_oidc::{PasskeyPolicy, Provider, SCOPE_ACCOUNT};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::Shared;
 use crate::http::{ApiError, ClientIp, authorization};
 use crate::routes::UserView;
-
-/// Number of recovery codes issued at enrolment or regeneration.
-pub const RECOVERY_CODES: usize = 10;
 
 /// Account routes.
 pub fn router() -> Router<Shared> {
@@ -38,6 +35,8 @@ pub fn router() -> Router<Shared> {
         .route("/mfa/totp/confirm", post(totp_confirm))
         .route("/mfa/totp/disable", post(totp_disable))
         .route("/mfa/recovery-codes", post(regenerate_recovery_codes))
+        .route("/mfa/passkeys", get(list_passkeys).post(request_passkey))
+        .route("/mfa/passkeys/{id}", delete(remove_passkey))
         .route("/sessions/revoke", post(sign_out_everywhere))
 }
 
@@ -163,9 +162,12 @@ async fn change_password(
         failed_proof(&s, &user, "account.password_change", ip).await?;
         return Err(ApiError::bad_request("current password is incorrect"));
     }
-    if let Err(problem) = s.password_policy.check(&req.new_password, &user.username) {
+    if let Err(refused) = s
+        .check_new_password(&req.new_password, &user.username)
+        .await
+    {
         s.provider.store.release_login_attempt(user.id).await?;
-        return Err(ApiError::bad_request(problem.to_string()));
+        return Err(refused);
     }
     let now = s.provider.now();
     user.release_attempt();
@@ -192,7 +194,7 @@ async fn totp_enroll(
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let mut user = auth.user;
-    if user.mfa.enabled() {
+    if user.mfa.totp_enabled() {
         return Err(ApiError::conflict(
             "TOTP is already enabled; disable it first",
         ));
@@ -261,17 +263,16 @@ async fn totp_confirm(
         failed_proof(&s, &user, "mfa.totp_enrollment_confirm", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
-    let codes = recovery::generate(RECOVERY_CODES);
+    let codes = recovery::generate(recovery::COUNT);
     user.release_attempt();
-    user.mfa = MfaState {
-        totp: Some(TotpEnrollment {
-            sealed_secret: sealed,
-            last_used_step: Some(step),
-            enrolled_at: now,
-        }),
-        pending_totp: None,
-        recovery_hashes: codes.hashes,
-    };
+    // Field by field: any passkeys must survive.
+    user.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: sealed,
+        last_used_step: Some(step),
+        enrolled_at: now,
+    });
+    user.mfa.pending_totp = None;
+    user.mfa.recovery_hashes = codes.hashes;
     user.updated_at = now;
     s.provider.store.update_user(user.clone()).await?;
     s.provider
@@ -293,7 +294,7 @@ async fn totp_disable(
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
-    if !auth.user.mfa.enabled() {
+    if !auth.user.mfa.totp_enabled() {
         return Err(ApiError::bad_request("TOTP is not enabled"));
     }
     let mut user = reserve_proof(&s, &auth.user).await?;
@@ -302,7 +303,9 @@ async fn totp_disable(
         return Err(ApiError::bad_request("code is not valid"));
     }
     user.release_attempt();
-    user.mfa = MfaState::default();
+    user.mfa.totp = None;
+    user.mfa.pending_totp = None;
+    user.mfa.drop_orphaned_recovery_codes();
     user.updated_at = s.provider.now();
     s.provider.store.update_user(user.clone()).await?;
     s.provider
@@ -319,7 +322,7 @@ async fn regenerate_recovery_codes(
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
-    if !auth.user.mfa.enabled() {
+    if !auth.user.mfa.totp_enabled() {
         return Err(ApiError::bad_request("TOTP is not enabled"));
     }
     let mut user = reserve_proof(&s, &auth.user).await?;
@@ -327,7 +330,7 @@ async fn regenerate_recovery_codes(
         failed_proof(&s, &user, "mfa.recovery_codes_regenerated", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
-    let codes = recovery::generate(RECOVERY_CODES);
+    let codes = recovery::generate(recovery::COUNT);
     user.release_attempt();
     user.mfa.recovery_hashes = codes.hashes;
     if let Some(enrollment) = user.mfa.totp.as_mut() {
@@ -347,6 +350,88 @@ async fn regenerate_recovery_codes(
         "note": "all previous recovery codes are now invalid",
     }))
     .into_response())
+}
+
+async fn list_passkeys(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let user = caller(&s, &headers).await?.user;
+    let list: Vec<_> = user
+        .mfa
+        .passkeys
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.credential_id,
+                "name": p.name,
+                "synced": p.synced,
+                "created_at": p.created_at,
+                "last_used_at": p.last_used_at,
+            })
+        })
+        .collect();
+    Ok(Json(list).into_response())
+}
+
+/// Offer passkey registration at the next sign-in. Browsers only create
+/// passkeys for a page on the identity provider's own origin, so this cannot
+/// be done from the application calling the API. Tying it to a complete
+/// sign-in also means a stolen access token cannot add a passkey.
+async fn request_passkey(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut user = caller(&s, &headers).await?.user;
+    let p = &s.provider;
+    if p.config.passkeys == PasskeyPolicy::Off || p.relying_party().is_none() {
+        return Err(ApiError::conflict("passkeys are not enabled"));
+    }
+    if user.mfa.passkeys.len() >= MAX_PASSKEYS {
+        return Err(ApiError::conflict("remove a passkey before adding another"));
+    }
+    user.mfa.passkey_requested = true;
+    user.updated_at = p.now();
+    p.store.update_user(user.clone()).await?;
+    p.record(event(&user, "mfa.passkey_requested", Outcome::Success, ip))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "sign in again to add a passkey",
+            "next": "send the user through /authorize",
+        })),
+    )
+        .into_response())
+}
+
+async fn remove_passkey(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let auth = caller(&s, &headers).await?;
+    require_recent_sign_in(&s, &auth)?;
+    let mut user = auth.user;
+    let Some(at) = user.mfa.passkeys.iter().position(|p| p.credential_id == id) else {
+        return Err(ApiError::not_found("passkey"));
+    };
+    if s.provider.config.passkeys == PasskeyPolicy::Require && user.mfa.passkeys.len() == 1 {
+        return Err(ApiError::conflict(
+            "a passkey is required; add another before removing this one",
+        ));
+    }
+    let removed = user.mfa.passkeys.remove(at);
+    user.mfa.drop_orphaned_recovery_codes();
+    user.updated_at = s.provider.now();
+    s.provider.store.update_user(user.clone()).await?;
+    s.provider.record(
+        event(&user, "mfa.passkey_removed", Outcome::Success, ip)
+            .detail("name", &removed.name)
+            .detail("remaining", user.mfa.passkeys.len()),
+    )?;
+    Ok(
+        Json(json!({ "status": "passkey removed", "remaining": user.mfa.passkeys.len() }))
+            .into_response(),
+    )
 }
 
 /// Sign out everywhere: revoke every refresh token and every access token

@@ -656,6 +656,7 @@ mod tests {
             code_challenge: "x".into(),
             stage: LoginStage::Password,
             attempts: 0,
+            webauthn_challenge: String::new(),
             expires_at: 60,
             version: 0,
         };
@@ -763,6 +764,7 @@ mod tests {
             code_challenge: "x".into(),
             stage: LoginStage::Password,
             attempts: 0,
+            webauthn_challenge: String::new(),
             expires_at: 60,
             version: 0,
         })

@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome};
+use iams_core::breached::BreachedPasswords;
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
-use iams_oidc::{Provider, ProviderConfig};
+use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 
 use crate::app::AppState;
@@ -44,6 +45,14 @@ pub enum StartupError {
     /// Bootstrap problem.
     #[error(transparent)]
     Bootstrap(#[from] bootstrap::BootstrapError),
+    /// Breached-password list problem.
+    #[error("breached-password list {path}: {source}")]
+    Breached {
+        /// Path.
+        path: PathBuf,
+        /// Cause.
+        source: std::io::Error,
+    },
     /// Bad Argon2 parameters, or the audit log rejected a write.
     #[error("{0}")]
     Other(String),
@@ -60,6 +69,20 @@ pub fn verify_audit_log(
     audit_key: &[u8; 32],
 ) -> Result<iams_audit::Verified, iams_audit::AuditError> {
     iams_audit::verify(audit_key, &iams_audit::read_jsonl(path)?)
+}
+
+/// Open the configured breached-password list, if any.
+pub fn open_breached_passwords(cfg: &Config) -> Result<Option<BreachedPasswords>, StartupError> {
+    cfg.security
+        .breached_passwords_file
+        .as_ref()
+        .map(|path| {
+            BreachedPasswords::open(path).map_err(|source| StartupError::Breached {
+                path: path.clone(),
+                source,
+            })
+        })
+        .transpose()
 }
 
 /// Build the application state from configuration.
@@ -130,12 +153,20 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
     pc.step_up_max_age = sec.step_up_max_age_secs;
     pc.login_min_response = std::time::Duration::from_millis(sec.login_min_response_ms);
     pc.max_attempts_per_login = sec.max_attempts_per_login;
+    pc.passkeys = sec.passkeys;
+    if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
+        tracing::warn!(
+            "passkeys are unavailable: the issuer needs a domain name, not an IP address"
+        );
+    }
     pc.lockout = LockoutPolicy {
         max_failures: sec.lockout_max_failures,
         lock_secs: sec.lockout_secs,
     };
 
+    let breached = open_breached_passwords(cfg)?;
     let provider = Provider {
+        breached,
         store,
         keys: Arc::new(keys),
         clock,

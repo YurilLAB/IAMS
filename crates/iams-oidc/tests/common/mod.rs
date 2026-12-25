@@ -12,7 +12,7 @@ use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
-use iams_oidc::{Provider, ProviderConfig};
+use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 
 pub const ISSUER: &str = "https://id.acme.example";
 pub const PASSWORD: &str = "correct horse battery staple";
@@ -99,8 +99,12 @@ pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> 
         hasher,
         seal: Arc::new(SealKey::new(&[9; 32])),
         audit: Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None)),
+        breached: None,
         config: ProviderConfig {
             login_min_response: std::time::Duration::ZERO,
+            // The passkey page would come before every redirect; its own
+            // tests switch it on.
+            passkeys: PasskeyPolicy::Off,
             ..ProviderConfig::new(ISSUER)
         },
     };
@@ -151,6 +155,7 @@ pub async fn start(
             pending,
             flow_secret,
             client_name,
+            ..
         } => {
             assert!(client_name.starts_with("Acme"));
             (pending.id, flow_secret)

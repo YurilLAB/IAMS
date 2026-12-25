@@ -14,6 +14,7 @@ iams-audit.workspace = true
 iams-core.workspace = true
 iams-crypto.workspace = true
 iams-mfa.workspace = true
+iams-webauthn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -24,6 +25,7 @@ url.workspace = true
 iams-store-postgres.workspace = true
 proptest.workspace = true
 iams-core = { workspace = true, features = ["test-util"] }
+iams-webauthn = { workspace = true, features = ["test-util"] }
 tokio.workspace = true
 
 [lints]

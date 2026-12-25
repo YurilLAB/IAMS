@@ -205,9 +205,7 @@ async fn create_user(
         .transpose()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if let Some(pw) = &req.password {
-        s.password_policy
-            .check(pw, &user.username)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        s.check_new_password(pw, &user.username).await?;
         user.password_hash = Some(s.provider.hash_secret(pw).await?);
     }
     if !req.roles.is_empty() {

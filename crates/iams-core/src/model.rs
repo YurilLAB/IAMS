@@ -49,6 +49,30 @@ pub struct TotpEnrollment {
     pub enrolled_at: u64,
 }
 
+/// Most passkeys one account can hold.
+pub const MAX_PASSKEYS: usize = 20;
+
+/// A registered WebAuthn credential. Nothing here is secret: the private key
+/// never leaves the user's device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passkey {
+    /// Credential ID (base64url).
+    pub credential_id: String,
+    /// COSE public key (base64url).
+    pub public_key: String,
+    /// Label chosen by the user.
+    pub name: String,
+    /// Last signature counter seen (zero for synced passkeys).
+    pub sign_count: u32,
+    /// The passkey can be synced between devices (a password manager or
+    /// platform account) rather than being bound to one piece of hardware.
+    pub synced: bool,
+    /// Unix time.
+    pub created_at: u64,
+    /// Unix time.
+    pub last_used_at: Option<u64>,
+}
+
 /// Multi-factor state for a user.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MfaState {
@@ -58,12 +82,41 @@ pub struct MfaState {
     pub pending_totp: Option<String>,
     /// Hashes of unused recovery codes.
     pub recovery_hashes: Vec<String>,
+    /// Registered passkeys.
+    #[serde(default)]
+    pub passkeys: Vec<Passkey>,
+    /// The user asked to add a passkey; offer it at the next sign-in.
+    #[serde(default)]
+    pub passkey_requested: bool,
+    /// The user said "not now": don't offer a passkey again before this time.
+    #[serde(default)]
+    pub passkey_offer_after: u64,
 }
 
 impl MfaState {
-    /// Whether a second factor is required at sign-in.
+    /// Whether a password alone is not enough to sign in.
     pub fn enabled(&self) -> bool {
+        self.totp_enabled() || self.has_passkey()
+    }
+
+    /// Whether an authenticator app is enrolled.
+    pub fn totp_enabled(&self) -> bool {
         self.totp.is_some()
+    }
+
+    /// Whether at least one passkey is registered. Such an account no longer
+    /// accepts TOTP codes at sign-in: they can be phished, so honouring them
+    /// would let an attacker sidestep the passkey.
+    pub fn has_passkey(&self) -> bool {
+        !self.passkeys.is_empty()
+    }
+
+    /// Recovery codes stand in for another factor; without one they must not
+    /// linger.
+    pub fn drop_orphaned_recovery_codes(&mut self) {
+        if !self.enabled() {
+            self.recovery_hashes.clear();
+        }
     }
 }
 
@@ -236,6 +289,13 @@ impl User {
         }
     }
 
+    /// A password and a passkey both checked out: forgive past failures.
+    /// Unlike [`User::record_successful_login`] this finishes no reservation,
+    /// because checking a passkey never takes one.
+    pub fn forgive_failures(&mut self) {
+        self.failed_logins = 0;
+    }
+
     /// A reserved attempt completed a full sign-in: forgive past failures
     /// (checks still in flight stay counted).
     pub fn record_successful_login(&mut self, now: u64) {
@@ -313,6 +373,18 @@ pub enum LoginStage {
         /// The authenticated user.
         user_id: UserId,
     },
+    /// Fully signed in; the browser is being offered (or told) to register a
+    /// passkey before returning to the application.
+    PasskeySetup {
+        /// The authenticated user.
+        user_id: UserId,
+        /// How they signed in.
+        amr: Vec<String>,
+        /// When they signed in.
+        auth_time: u64,
+        /// The sign-in cannot be finished without registering.
+        required: bool,
+    },
 }
 
 /// A validated `/authorize` request waiting for the user to sign in.
@@ -340,6 +412,10 @@ pub struct PendingAuthorization {
     pub stage: LoginStage,
     /// Failed attempts in this flow.
     pub attempts: u32,
+    /// WebAuthn challenge for the page currently shown. Replaced every time a
+    /// submission is accepted for checking, so it is good for one attempt.
+    #[serde(default)]
+    pub webauthn_challenge: String,
     /// Unix time.
     pub expires_at: u64,
     /// Optimistic-concurrency version, bumped by the store on every update.
@@ -458,6 +534,31 @@ mod tests {
         // After the lock expires there is a full budget again.
         assert!(u.reserve_attempt(111, &policy));
         assert_eq!(u.pending_attempts, 1);
+    }
+
+    #[test]
+    fn forgiving_failures_leaves_checks_in_flight_counted() {
+        let policy = LockoutPolicy {
+            max_failures: 3,
+            lock_secs: 100,
+        };
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        u.record_failed_login(10, &policy);
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(u.reserve_attempt(10, &policy));
+        u.forgive_failures();
+        assert_eq!((u.failed_logins, u.pending_attempts), (0, 2));
+        assert!(u.reserve_attempt(10, &policy));
+        assert!(!u.reserve_attempt(10, &policy));
+    }
+
+    #[test]
+    fn records_from_before_passkeys_still_load() {
+        let old = r#"{"totp":null,"pending_totp":null,"recovery_hashes":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<MfaState>(old).unwrap(),
+            MfaState::default()
+        );
     }
 
     #[test]

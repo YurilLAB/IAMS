@@ -24,6 +24,12 @@ This document lists what IAMS defends against, how, and what it currently does
 
 | Threat | Mitigation | Tested |
 | --- | --- | --- |
+| Phishing, including look-alike sites and proxies that relay the real sign-in page | Passkeys: the browser puts the true origin in what is signed; origin, RP ID, ceremony type, challenge and framing are all checked | yes (unit, flow and real-browser tests) |
+| Downgrade from a passkey to something phishable | An account with a passkey refuses TOTP codes, valid or not; only a single-use recovery code remains. Turning the feature off in the config doesn't lift this | yes |
+| Passkey response captured or replayed | 256-bit challenge bound to one flow and browser, replaced before every check; empty or short challenges never match | yes (concurrency tests) |
+| Cloned authenticator | Signature counters must increase when the authenticator keeps one | yes |
+| Skipping a mandatory passkey, or registering one before all factors have passed | Registration and "continue" are valid only in the stage reached after a complete sign-in, and are re-checked on the flow record actually taken | yes |
+| Leaked passwords (credential stuffing with a correct password) | Optional offline breached-password list: refused for new passwords, audited at sign-in; an unreadable or wrongly sorted list is an error, never a pass | yes |
 | Authorization code interception | Mandatory PKCE S256; `plain` refused; code bound to client and redirect URI; 60 s lifetime | yes |
 | Code replay | Atomic single-use redemption; replay revokes every refresh token issued from that code | yes |
 | Refresh token theft | Rotation on every use; reuse of an old token revokes the whole family; client binding; absolute lifetime | yes |
@@ -48,7 +54,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Stale permissions in tokens | Permissions are not in tokens; RBAC evaluated live on every call; disabled users rejected immediately | yes |
 | Lost updates (e.g. re-enabling a disabled user) | Optimistic concurrency on users; atomic counter operations | yes |
 | Partial writes | Snapshot writes are all-or-nothing: a change is applied to a copy, fsynced (file and directory) and only then made visible | yes |
-| XSS on sign-in pages | No JavaScript; all output HTML-escaped; CSP `default-src 'none'` with a hashed stylesheet | yes |
+| XSS on sign-in pages | One constant script, allowed by hash (needed for passkeys); all output HTML-escaped; CSP `default-src 'none'` with a hashed stylesheet | yes |
 | Clickjacking | `frame-ancestors 'none'` + `X-Frame-Options: DENY` | yes |
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
 | Audit tampering | HMAC hash chain; startup and CLI verification; server refuses to start on a broken chain | yes |
@@ -69,10 +75,11 @@ This document lists what IAMS defends against, how, and what it currently does
   mutation resistance, forged headers, sealing tamper-resistance, permission
   prefix containment and transitivity, RBAC decision table, the lockout
   invariant under arbitrary interleavings, canonical redirect URIs, TOTP
-  window and replay, recovery single-use, audit-chain edit/drop/swap detection,
+  window and replay, recovery single-use, bit-flips and garbage in every part
+  of a passkey response, breached-list search against a set, audit-chain edit/drop/swap detection,
   Basic-auth round trips.
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
-  single use, tenant isolation) are deliberately broken to confirm the suite fails.
+  single use, tenant isolation, every passkey rule) are deliberately broken to confirm the suite fails.
 
 ## Known gaps
 
@@ -82,7 +89,7 @@ Tracked in the roadmap:
   themselves (without `/introspect`) accept a revoked token until `exp`
   (10 minutes by default). Use introspection where that matters.
 - **Lockout DoS.** Lockout is per account, so anyone can lock out a known
-  username for `lockout_secs`. Rate limiting reduces this; progressive delays
+  username for `lockout_secs`. Passkey sign-in is unaffected by the lockout. Rate limiting reduces this; progressive delays
   and risk-based challenges are planned.
 - **Audit tail truncation** isn't detectable on its own. Ship the `last MAC`
   from `iams audit verify` to an external system, or use append-only storage.
@@ -93,8 +100,17 @@ Tracked in the roadmap:
   are planned.
 - **No SSO session.** Every authorization requests a fresh sign-in
   (`prompt=none` returns `login_required`).
-- **Breached-password screening** is limited to a small built-in list.
-- **No WebAuthn / passkeys** yet.
+- **Breached-password screening is opt-in.** Without a configured list, only a
+  small built-in one applies. A leaked password noticed at sign-in is audited
+  but not blocked.
+- **First passkey on a password-only account.** Whoever signs in first with the
+  password can register a passkey, the owner or somebody who stole the
+  password. Registration is audited (`mfa.passkey_registered`), and an
+  administrator can reset MFA. Notifying the user by e-mail is planned.
+- **Recovery codes can be phished**, unlike passkeys. Each works once and its
+  use is audited.
+- **Passkey attestation is not evaluated**, so IAMS can't enforce particular
+  authenticator models.
 - **Rate limits are per instance.** Behind a load balancer, the effective
   limit is multiplied by the number of instances.
 

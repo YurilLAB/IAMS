@@ -1,0 +1,590 @@
+//! Passkeys in the browser sign-in flow.
+//!
+//! * **Passwordless**: from the first page, with nothing typed.
+//! * **Second factor**: after a password, for accounts that have a passkey.
+//! * **Registration**: right after signing in, in the same browser flow, so
+//!   it needs no extra session and always follows a complete sign-in.
+//!
+//! Rules:
+//!
+//! * **One challenge, one attempt.** Every submission replaces the flow's
+//!   challenge before the old one is checked, so a captured or replayed
+//!   response is useless, however many requests race.
+//! * **No downgrade.** Once an account has a passkey, a password plus TOTP
+//!   code no longer signs in: both can be phished. A single-use recovery code
+//!   is the only fallback, and its use is audited.
+//! * **Passkeys ignore the lockout.** They cannot be guessed, so there is
+//!   nothing for a lockout to protect, and an attacker who locks an account
+//!   by guessing passwords cannot keep its passkey holder out. Nor does a
+//!   passwordless sign-in reset the password failure count, which would hand
+//!   a password guesser a fresh budget each time the owner signs in.
+
+use iams_audit::{Event, Outcome};
+use iams_core::model::{LoginStage, MAX_PASSKEYS, Passkey, PendingAuthorization, User};
+use iams_core::{StoreError, UserId, validate};
+use iams_crypto::b64;
+use iams_mfa::recovery;
+use iams_webauthn::{ALGORITHMS, Assertion, RelyingParty, StoredCredential};
+use serde::{Deserialize, Serialize};
+
+use crate::login::{Expect, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED};
+use crate::{PasskeyPolicy, Provider, ProviderError};
+
+/// Passkey sign-in failed. Deliberately says nothing about why, or whether
+/// the passkey is known.
+pub const MSG_BAD_PASSKEY: &str = "That passkey could not be used to sign in. Try again.";
+/// Registration failed.
+pub const MSG_SETUP_FAILED: &str = "The passkey could not be registered. Try again.";
+/// Tried to skip a mandatory registration.
+pub const MSG_SETUP_REQUIRED: &str = "Your organisation requires a passkey to sign in.";
+
+/// "Not now" lasts this long.
+const OFFER_SNOOZE_SECS: u64 = 30 * 24 * 60 * 60;
+/// Registering a passkey replaces the recovery codes when fewer are left.
+const MIN_RECOVERY_CODES: usize = 3;
+
+/// Input for `navigator.credentials.get()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRequest {
+    /// Base64url challenge.
+    pub challenge: String,
+    /// RP ID.
+    pub rp_id: String,
+    /// Credential IDs to choose from; empty lets the user pick an account.
+    pub allow_credentials: Vec<String>,
+}
+
+/// Input for `navigator.credentials.create()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyCreation {
+    /// Base64url challenge.
+    pub challenge: String,
+    /// RP ID.
+    pub rp_id: String,
+    /// Organisation shown by the authenticator.
+    pub rp_name: String,
+    /// User handle (base64url of the random user ID, no personal data).
+    pub user_id: String,
+    /// Username shown by the authenticator.
+    pub user_name: String,
+    /// Display name shown by the authenticator.
+    pub user_display_name: String,
+    /// COSE algorithms in preference order.
+    pub algorithms: Vec<i64>,
+    /// Credentials the user already has, so one device isn't added twice.
+    pub exclude_credentials: Vec<String>,
+}
+
+/// Passkey sign-in form. Binary fields are base64url.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PasskeyForm {
+    /// Flow handle.
+    pub pending: String,
+    /// `credential.rawId`
+    pub credential_id: String,
+    /// `response.clientDataJSON`
+    pub client_data: String,
+    /// `response.authenticatorData`
+    pub authenticator_data: String,
+    /// `response.signature`
+    pub signature: String,
+    /// `response.userHandle`; may be empty after a password.
+    #[serde(default)]
+    pub user_handle: String,
+}
+
+/// Passkey registration form. Binary fields are base64url.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PasskeySetupForm {
+    /// Flow handle.
+    pub pending: String,
+    /// `response.clientDataJSON`
+    pub client_data: String,
+    /// `response.attestationObject`
+    pub attestation_object: String,
+    /// Label for the passkey.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// "Not now" / "Continue" form.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContinueForm {
+    /// Flow handle.
+    pub pending: String,
+}
+
+/// A passkey that did not check out.
+struct Refused {
+    reason: &'static str,
+    /// The account it was claimed for, if that account exists here.
+    user: Option<UserId>,
+}
+
+impl Provider {
+    /// This server as a WebAuthn relying party; `None` if the issuer URL
+    /// can't have passkeys (an IP address, or plain HTTP).
+    pub fn relying_party(&self) -> Option<RelyingParty> {
+        RelyingParty::from_issuer(&self.config.issuer)
+    }
+
+    /// Request for the first page (any account), if passkeys are in use.
+    pub(crate) fn passwordless_request(
+        &self,
+        flow: &PendingAuthorization,
+    ) -> Option<PasskeyRequest> {
+        (self.config.passkeys != PasskeyPolicy::Off)
+            .then(|| self.passkey_request(flow, Vec::new()))
+            .flatten()
+    }
+
+    /// Request for the second-factor page, if `user` has a passkey.
+    pub(crate) fn second_factor_request(
+        &self,
+        flow: &PendingAuthorization,
+        user: &User,
+    ) -> Option<PasskeyRequest> {
+        let ids: Vec<String> = credential_ids(user);
+        (!ids.is_empty())
+            .then(|| self.passkey_request(flow, ids))
+            .flatten()
+    }
+
+    fn passkey_request(
+        &self,
+        flow: &PendingAuthorization,
+        allow_credentials: Vec<String>,
+    ) -> Option<PasskeyRequest> {
+        Some(PasskeyRequest {
+            challenge: flow.webauthn_challenge.clone(),
+            rp_id: self.relying_party()?.id().to_string(),
+            allow_credentials,
+        })
+    }
+
+    /// Whether to show the registration page after this sign-in, and if so
+    /// whether it is mandatory.
+    pub(crate) fn passkey_offer(&self, user: &User, used_recovery_code: bool) -> Option<bool> {
+        let mfa = &user.mfa;
+        if self.config.passkeys == PasskeyPolicy::Off
+            || mfa.passkeys.len() >= MAX_PASSKEYS
+            || self.relying_party().is_none()
+        {
+            return None;
+        }
+        if !mfa.has_passkey() && self.config.passkeys == PasskeyPolicy::Require {
+            return Some(true);
+        }
+        let offer = if mfa.has_passkey() {
+            // Someone signing in with a recovery code has probably lost the
+            // device their passkey was on.
+            mfa.passkey_requested || used_recovery_code
+        } else {
+            mfa.passkey_requested || self.now() >= mfa.passkey_offer_after
+        };
+        offer.then_some(false)
+    }
+
+    /// The registration page for a flow in [`LoginStage::PasskeySetup`].
+    pub(crate) async fn passkey_setup_page(
+        &self,
+        flow: &PendingAuthorization,
+        user: &User,
+        required: bool,
+        error: Option<&'static str>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let (Some(rp), Some(tenant)) = (
+            self.relying_party(),
+            self.store.tenant(flow.tenant_id).await?,
+        ) else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        Ok(LoginOutcome::PasskeySetup {
+            pending_id: flow.id.clone(),
+            client_name: self.client_name(&flow.client_id).await?,
+            required,
+            error,
+            creation: Box::new(PasskeyCreation {
+                challenge: flow.webauthn_challenge.clone(),
+                rp_id: rp.id().to_string(),
+                rp_name: tenant.name,
+                user_id: b64::encode(user.id.as_bytes()),
+                user_name: user.username.clone(),
+                user_display_name: user
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| user.username.clone()),
+                algorithms: ALGORITHMS.to_vec(),
+                exclude_credentials: credential_ids(user),
+            }),
+        })
+    }
+
+    /// Handle a passkey, either on its own or as a second factor.
+    pub async fn submit_passkey(
+        &self,
+        form: PasskeyForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let started = std::time::Instant::now();
+        let out = self.passkey_step(form, flow_cookie, ip).await;
+        self.pad_response(started).await;
+        out
+    }
+
+    async fn passkey_step(
+        &self,
+        form: PasskeyForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let attempt = match self
+            .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Passkey)
+            .await?
+        {
+            Ok(a) => a,
+            Err(msg) => return Ok(LoginOutcome::Failed(msg)),
+        };
+        let flow = attempt.flow;
+        // Set when a password was already accepted for this account.
+        let after_password = match flow.stage {
+            LoginStage::SecondFactor { user_id } => Some(user_id),
+            _ => None,
+        };
+        let client_name = self.client_name(&flow.client_id).await?;
+        let event = |actor: String, outcome| {
+            Event::new(actor, "auth.passkey", outcome)
+                .tenant(flow.tenant_id)
+                .ip(ip.clone())
+                .detail("client_id", &flow.client_id)
+        };
+
+        let (user, passkey) = match self
+            .accept_passkey(&form, &attempt.challenge, &flow, after_password)
+            .await?
+        {
+            Ok(accepted) => accepted,
+            Err(refused) => {
+                let actor = refused
+                    .user
+                    .map_or_else(|| "unknown".to_string(), |u| u.to_string());
+                self.record(event(actor, Outcome::Failure).detail("reason", refused.reason))?;
+                let page = match after_password {
+                    Some(id) => match self.store.user(id).await? {
+                        Some(u) => {
+                            self.second_factor_form(&flow, client_name, &u, Some(MSG_BAD_PASSKEY))
+                        }
+                        None => LoginOutcome::Failed(MSG_EXPIRED),
+                    },
+                    None => self.password_form(&flow, client_name, Some(MSG_BAD_PASSKEY)),
+                };
+                return self.after_failure(&flow, page).await;
+            }
+        };
+        self.record(event(user.id.to_string(), Outcome::Success).detail("name", &passkey.name))?;
+
+        // RFC 8176: software- or hardware-secured key, plus user verification.
+        let key = if passkey.synced { "swk" } else { "hwk" };
+        let amr: &[&str] = if after_password.is_some() {
+            &["pwd", key, "user", "mfa"]
+        } else {
+            &[key, "user", "mfa"]
+        };
+        self.finish_sign_in(&flow, &user, amr, false, ip).await
+    }
+
+    /// Verify a passkey and record its use. The write is version-checked, so
+    /// this also decides races between sign-ins with the same passkey and
+    /// notices if the account was disabled or the passkey removed meanwhile.
+    async fn accept_passkey(
+        &self,
+        form: &PasskeyForm,
+        challenge: &str,
+        flow: &PendingAuthorization,
+        after_password: Option<UserId>,
+    ) -> Result<Result<(User, Passkey), Refused>, ProviderError> {
+        let refuse = |reason, user| Ok(Err(Refused { reason, user }));
+        let Some(rp) = self.relying_party() else {
+            return refuse("unavailable", None);
+        };
+        if after_password.is_none() && self.config.passkeys == PasskeyPolicy::Off {
+            return refuse("passwordless_disabled", None);
+        }
+        let (Some(client_data), Some(authenticator_data), Some(signature)) = (
+            b64::decode(&form.client_data),
+            b64::decode(&form.authenticator_data),
+            b64::decode(&form.signature),
+        ) else {
+            return refuse("malformed", None);
+        };
+        // The user handle is not signed. It only says whose key to check the
+        // signature with; that key is what proves the claim.
+        let claimed = b64::decode(&form.user_handle).and_then(|h| UserId::from_slice(&h));
+        let user_id = match (after_password, claimed) {
+            (Some(u), Some(c)) if u != c => return refuse("other_account", Some(u)),
+            (Some(u), _) => u,
+            (None, Some(c)) => c,
+            (None, None) => return refuse("no_user_handle", None),
+        };
+
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut user) = self
+                .store
+                .user(user_id)
+                .await?
+                .filter(|u| u.tenant_id == flow.tenant_id)
+            else {
+                return refuse("unknown_user", None);
+            };
+            if !user.is_active() {
+                return refuse("disabled", Some(user_id));
+            }
+            let Some(passkey) = user
+                .mfa
+                .passkeys
+                .iter_mut()
+                .find(|p| p.credential_id == form.credential_id)
+            else {
+                return refuse("unknown_passkey", Some(user_id));
+            };
+            let public_key = b64::decode(&passkey.public_key).unwrap_or_default();
+            match rp.verify_assertion(
+                challenge,
+                StoredCredential {
+                    public_key: &public_key,
+                    sign_count: passkey.sign_count,
+                    backup_eligible: passkey.synced,
+                },
+                Assertion {
+                    client_data: &client_data,
+                    authenticator_data: &authenticator_data,
+                    signature: &signature,
+                },
+            ) {
+                Ok(count) => passkey.sign_count = count,
+                Err(e) => return refuse(e.code(), Some(user_id)),
+            }
+            passkey.last_used_at = Some(self.now());
+            let passkey = passkey.clone();
+            if after_password.is_some() {
+                user.forgive_failures();
+            }
+            match self.store.update_user(user.clone()).await {
+                Ok(()) => return Ok(Ok((user, passkey))),
+                Err(StoreError::Conflict(_)) => continue,
+                Err(StoreError::NotFound) => return refuse("unknown_user", None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        refuse("contention", Some(user_id))
+    }
+
+    /// Reload the user of a finished sign-in, unless something since then
+    /// (disabled, password changed, signed out everywhere) has undone it.
+    async fn still_signed_in(
+        &self,
+        user_id: UserId,
+        auth_time: u64,
+    ) -> Result<Option<User>, ProviderError> {
+        Ok(self
+            .store
+            .user(user_id)
+            .await?
+            .filter(|u| u.is_active() && u.accepts_token_issued_at(auth_time)))
+    }
+
+    /// Register the passkey the browser just created.
+    pub async fn register_passkey(
+        &self,
+        form: PasskeySetupForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let attempt = match self
+            .reserve_flow_attempt(&form.pending, flow_cookie, Expect::PasskeySetup)
+            .await?
+        {
+            Ok(a) => a,
+            Err(msg) => return Ok(LoginOutcome::Failed(msg)),
+        };
+        let flow = attempt.flow;
+        let LoginStage::PasskeySetup {
+            user_id,
+            amr,
+            auth_time,
+            required,
+        } = flow.stage.clone()
+        else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let event = |outcome| {
+            Event::new(user_id.to_string(), "mfa.passkey_registered", outcome)
+                .tenant(flow.tenant_id)
+                .ip(ip.clone())
+        };
+
+        let registered = match (
+            self.relying_party(),
+            b64::decode(&form.client_data),
+            b64::decode(&form.attestation_object),
+        ) {
+            (Some(rp), Some(client_data), Some(object)) => rp
+                .verify_registration(&attempt.challenge, &client_data, &object)
+                .map_err(iams_webauthn::Error::code),
+            _ => Err("malformed"),
+        };
+        let now = self.now();
+        let name = validate::display_text("name", &form.name).unwrap_or_else(|_| "Passkey".into());
+
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut user) = self.still_signed_in(user_id, auth_time).await? else {
+                self.store.take_pending(&flow.id).await?;
+                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+            };
+            let new = registered.as_ref().map_err(|e| *e).and_then(|r| {
+                let id = b64::encode(&r.credential_id);
+                if user.mfa.passkeys.iter().any(|p| p.credential_id == id) {
+                    Err("already_registered")
+                } else if user.mfa.passkeys.len() >= MAX_PASSKEYS {
+                    Err("too_many")
+                } else {
+                    Ok((id, r))
+                }
+            });
+            let (credential_id, r) = match new {
+                Ok(v) => v,
+                Err(reason) => {
+                    self.record(event(Outcome::Failure).detail("reason", reason))?;
+                    let page = self
+                        .passkey_setup_page(&flow, &user, required, Some(MSG_SETUP_FAILED))
+                        .await?;
+                    return self.after_failure(&flow, page).await;
+                }
+            };
+            user.mfa.passkeys.push(Passkey {
+                credential_id,
+                public_key: b64::encode(&r.public_key),
+                name: name.clone(),
+                sign_count: r.sign_count,
+                synced: r.backup_eligible,
+                created_at: now,
+                last_used_at: None,
+            });
+            user.mfa.passkey_requested = false;
+            let codes = (user.mfa.recovery_hashes.len() < MIN_RECOVERY_CODES).then(|| {
+                let codes = recovery::generate(recovery::COUNT);
+                user.mfa.recovery_hashes = codes.hashes;
+                codes.plaintext
+            });
+            user.updated_at = now;
+            match self.store.update_user(user.clone()).await {
+                Ok(()) => {}
+                Err(StoreError::Conflict(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
+            self.record(
+                event(Outcome::Success)
+                    .detail("name", &name)
+                    .detail("synced", r.backup_eligible)
+                    .detail("new_recovery_codes", codes.is_some()),
+            )?;
+
+            let Some(codes) = codes else {
+                return self.complete_setup(&flow.id, &user, ip).await;
+            };
+            // Show the codes once, then let the user continue.
+            let done = LoginStage::PasskeySetup {
+                user_id,
+                amr,
+                auth_time,
+                required: false,
+            };
+            return Ok(match self.advance(&flow.id, &flow.stage, done).await? {
+                Some(flow) => LoginOutcome::RecoveryCodes {
+                    client_name: self.client_name(&flow.client_id).await?,
+                    pending_id: flow.id,
+                    codes,
+                },
+                None => LoginOutcome::Failed(MSG_EXPIRED),
+            });
+        }
+        Ok(LoginOutcome::Failed(MSG_EXPIRED))
+    }
+
+    /// "Not now" on the registration page, or "Continue" after it.
+    pub async fn continue_after_setup(
+        &self,
+        form: ContinueForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let Some(flow) = self.load_flow(&form.pending, flow_cookie).await? else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let LoginStage::PasskeySetup {
+            user_id,
+            auth_time,
+            required,
+            ..
+        } = flow.stage
+        else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let Some(mut user) = self.still_signed_in(user_id, auth_time).await? else {
+            self.store.take_pending(&flow.id).await?;
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        if required {
+            return self
+                .passkey_setup_page(&flow, &user, required, Some(MSG_SETUP_REQUIRED))
+                .await;
+        }
+        if !user.mfa.has_passkey() || user.mfa.passkey_requested {
+            user.mfa.passkey_requested = false;
+            user.mfa.passkey_offer_after = self.now().saturating_add(OFFER_SNOOZE_SECS);
+            match self.store.update_user(user.clone()).await {
+                // Best effort: losing a race only means being asked again.
+                Ok(()) | Err(StoreError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.complete_setup(&flow.id, &user, ip).await
+    }
+
+    /// Take a flow whose passkey page is done and issue the code. Everything
+    /// that matters is read from the record actually taken, so of several
+    /// parallel requests one gets a code, and none can skip a mandatory
+    /// registration.
+    async fn complete_setup(
+        &self,
+        id: &str,
+        user: &User,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let Some(taken) = self.store.take_pending(id).await? else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        match taken.stage.clone() {
+            LoginStage::PasskeySetup {
+                user_id,
+                amr,
+                auth_time,
+                required,
+            } if user_id == user.id && (!required || user.mfa.has_passkey()) => Ok(
+                LoginOutcome::Redirect(self.complete(taken, user, amr, auth_time, ip).await?),
+            ),
+            _ => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
+        }
+    }
+}
+
+fn credential_ids(user: &User) -> Vec<String> {
+    user.mfa
+        .passkeys
+        .iter()
+        .map(|p| p.credential_id.clone())
+        .collect()
+}

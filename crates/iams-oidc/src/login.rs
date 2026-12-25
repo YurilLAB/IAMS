@@ -1,4 +1,5 @@
 //! Browser sign-in: password step, then (if enrolled) a second factor.
+//! Passkeys, which can replace either, are in [`crate::passkey`].
 //!
 //! Concurrency rules (each closes a race found by adversarial testing):
 //!
@@ -18,6 +19,7 @@ use iams_crypto::{hash, random};
 use iams_mfa::{recovery, totp};
 use serde::Deserialize;
 
+use crate::passkey::{PasskeyCreation, PasskeyRequest};
 use crate::{Provider, ProviderError, redirect_with};
 
 /// Shown when a flow is unknown, expired, or bound to another browser.
@@ -31,9 +33,12 @@ pub const MSG_TOO_MANY: &str =
 pub const MSG_BAD_CREDENTIALS: &str = "Incorrect username or password.";
 /// Wrong second factor.
 pub const MSG_BAD_CODE: &str = "That code is not valid. Try again.";
+/// An authenticator-app code on an account that has moved on to passkeys.
+pub const MSG_USE_PASSKEY: &str =
+    "This account is protected by a passkey. Use your passkey or a recovery code.";
 
 /// Retries for optimistic-concurrency conflicts on a single flow.
-const FLOW_RETRIES: usize = 8;
+pub(crate) const FLOW_RETRIES: usize = 8;
 
 /// Password form submission.
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +73,8 @@ pub enum LoginOutcome {
         client_name: String,
         /// Error to display.
         error: Option<&'static str>,
+        /// Set when passwordless sign-in should be offered.
+        passkey: Option<PasskeyRequest>,
     },
     /// Show the second-factor form.
     SecondFactorForm {
@@ -77,20 +84,71 @@ pub enum LoginOutcome {
         client_name: String,
         /// Error to display.
         error: Option<&'static str>,
+        /// Set when the account has a passkey: ask for that (or a recovery
+        /// code) rather than an authenticator-app code.
+        passkey: Option<PasskeyRequest>,
+        /// Authenticator-app codes are accepted.
+        totp: bool,
+    },
+    /// Signed in; show the passkey registration page.
+    PasskeySetup {
+        /// Flow handle.
+        pending_id: String,
+        /// Client display name.
+        client_name: String,
+        /// The user can't decline.
+        required: bool,
+        /// Error to display.
+        error: Option<&'static str>,
+        /// Input for the browser.
+        creation: Box<PasskeyCreation>,
+    },
+    /// Passkey registered; show new recovery codes (once), then continue.
+    RecoveryCodes {
+        /// Flow handle.
+        pending_id: String,
+        /// Client display name.
+        client_name: String,
+        /// Plaintext codes.
+        codes: Vec<String>,
     },
     /// The flow is over; show this message.
     Failed(&'static str),
 }
 
-/// Which stage a submission is for.
+/// What was submitted, which decides the stages it is valid in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Expect {
+pub(crate) enum Expect {
     Password,
     SecondFactor,
+    Passkey,
+    PasskeySetup,
+}
+
+impl Expect {
+    fn valid_in(self, stage: &LoginStage) -> bool {
+        matches!(
+            (self, stage),
+            (Self::Password | Self::Passkey, LoginStage::Password)
+                | (
+                    Self::SecondFactor | Self::Passkey,
+                    LoginStage::SecondFactor { .. }
+                )
+                | (Self::PasskeySetup, LoginStage::PasskeySetup { .. })
+        )
+    }
+}
+
+/// An attempt taken from a flow's budget.
+pub(crate) struct Attempt {
+    /// The flow, already carrying the challenge for the *next* page.
+    pub flow: PendingAuthorization,
+    /// The challenge this submission has to answer.
+    pub challenge: String,
 }
 
 impl Provider {
-    async fn load_flow(
+    pub(crate) async fn load_flow(
         &self,
         id: &str,
         flow_cookie: Option<&str>,
@@ -110,7 +168,7 @@ impl Provider {
         Ok(Some(p))
     }
 
-    async fn client_name(&self, client_id: &str) -> Result<String, ProviderError> {
+    pub(crate) async fn client_name(&self, client_id: &str) -> Result<String, ProviderError> {
         Ok(self
             .store
             .client(client_id)
@@ -118,23 +176,19 @@ impl Provider {
             .map_or_else(|| client_id.to_string(), |c| c.name))
     }
 
-    /// Atomically spend one attempt from the flow's budget.
-    async fn reserve_flow_attempt(
+    /// Atomically spend one attempt from the flow's budget, and with it the
+    /// WebAuthn challenge the browser was given.
+    pub(crate) async fn reserve_flow_attempt(
         &self,
         id: &str,
         flow_cookie: Option<&str>,
         expect: Expect,
-    ) -> Result<Result<PendingAuthorization, &'static str>, ProviderError> {
+    ) -> Result<Result<Attempt, &'static str>, ProviderError> {
         for _ in 0..FLOW_RETRIES {
             let Some(mut p) = self.load_flow(id, flow_cookie).await? else {
                 return Ok(Err(MSG_EXPIRED));
             };
-            let stage_ok = matches!(
-                (expect, &p.stage),
-                (Expect::Password, LoginStage::Password)
-                    | (Expect::SecondFactor, LoginStage::SecondFactor { .. })
-            );
-            if !stage_ok {
+            if !expect.valid_in(&p.stage) {
                 return Ok(Err(MSG_EXPIRED));
             }
             if p.attempts >= self.config.max_attempts_per_login {
@@ -142,10 +196,11 @@ impl Provider {
                 return Ok(Err(MSG_TOO_MANY));
             }
             p.attempts += 1;
+            let challenge = std::mem::replace(&mut p.webauthn_challenge, random::token());
             match self.store.update_pending(p.clone()).await {
                 Ok(()) => {
                     p.version += 1;
-                    return Ok(Ok(p));
+                    return Ok(Ok(Attempt { flow: p, challenge }));
                 }
                 Err(StoreError::Conflict(_)) => continue,
                 Err(StoreError::NotFound) => return Ok(Err(MSG_EXPIRED)),
@@ -156,48 +211,89 @@ impl Provider {
         Ok(Err(MSG_EXPIRED))
     }
 
-    /// After a failed attempt: re-show the form, or end the flow if its
+    /// After a failed attempt: show `page` again, or end the flow if its
     /// budget is spent.
-    async fn after_failure(
+    pub(crate) async fn after_failure(
         &self,
         pending: &PendingAuthorization,
-        rerender: impl FnOnce(String) -> LoginOutcome,
+        page: LoginOutcome,
     ) -> Result<LoginOutcome, ProviderError> {
         if pending.attempts >= self.config.max_attempts_per_login {
             self.store.take_pending(&pending.id).await?;
             return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
         }
-        Ok(rerender(pending.id.clone()))
+        Ok(page)
     }
 
-    /// Move a flow to the second-factor stage (version-checked, retried).
-    async fn advance_to_second_factor(
+    /// The first page.
+    pub(crate) fn password_form(
+        &self,
+        flow: &PendingAuthorization,
+        client_name: String,
+        error: Option<&'static str>,
+    ) -> LoginOutcome {
+        LoginOutcome::PasswordForm {
+            pending_id: flow.id.clone(),
+            client_name,
+            error,
+            passkey: self.passwordless_request(flow),
+        }
+    }
+
+    /// The second-factor page, for the factors `user` has.
+    pub(crate) fn second_factor_form(
+        &self,
+        flow: &PendingAuthorization,
+        client_name: String,
+        user: &User,
+        error: Option<&'static str>,
+    ) -> LoginOutcome {
+        LoginOutcome::SecondFactorForm {
+            pending_id: flow.id.clone(),
+            client_name,
+            error,
+            passkey: self.second_factor_request(flow, user),
+            totp: user.mfa.totp_enabled() && !user.mfa.has_passkey(),
+        }
+    }
+
+    /// Move a flow from one stage to the next (version-checked, retried).
+    /// Returns the updated flow, or `None` if it is no longer in `from`.
+    pub(crate) async fn advance(
         &self,
         id: &str,
-        user_id: UserId,
-    ) -> Result<bool, ProviderError> {
+        from: &LoginStage,
+        to: LoginStage,
+    ) -> Result<Option<PendingAuthorization>, ProviderError> {
         for _ in 0..FLOW_RETRIES {
             let Some(mut p) = self.store.pending(id).await? else {
-                return Ok(false);
+                return Ok(None);
             };
-            match p.stage {
-                LoginStage::SecondFactor { user_id: u } => return Ok(u == user_id),
-                LoginStage::Password => {}
+            if p.stage == to {
+                // A parallel identical submission got here first.
+                return Ok(Some(p));
             }
-            p.stage = LoginStage::SecondFactor { user_id };
+            if p.stage != *from {
+                return Ok(None);
+            }
+            p.stage = to.clone();
             p.attempts = 0;
-            match self.store.update_pending(p).await {
-                Ok(()) => return Ok(true),
+            p.webauthn_challenge = random::token();
+            match self.store.update_pending(p.clone()).await {
+                Ok(()) => {
+                    p.version += 1;
+                    return Ok(Some(p));
+                }
                 Err(StoreError::Conflict(_)) => continue,
-                Err(StoreError::NotFound) => return Ok(false),
+                Err(StoreError::NotFound) => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Sleep until `started + login_min_response`.
-    async fn pad_response(&self, started: std::time::Instant) {
+    pub(crate) async fn pad_response(&self, started: std::time::Instant) {
         let floor = self.config.login_min_response;
         if let Some(rest) = floor.checked_sub(started.elapsed()) {
             tokio::time::sleep(rest).await;
@@ -227,6 +323,29 @@ impl Provider {
             Ok(()) | Err(StoreError::Conflict(_)) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Audit a correct password that attackers also know, so administrators
+    /// can act on it. A leak can happen after the password was chosen, and
+    /// this is the only moment it can be checked. It does not block sign-in,
+    /// and neither does an unreadable list: that is audited instead.
+    async fn flag_breached_password(
+        &self,
+        user: &User,
+        password: &str,
+        ip: Option<String>,
+    ) -> Result<(), ProviderError> {
+        let outcome = match self.is_breached(password).await {
+            Ok(false) => return Ok(()),
+            Ok(true) => Outcome::Success,
+            Err(_) => Outcome::Failure,
+        };
+        self.record(
+            Event::new(user.id.to_string(), "auth.breached_password", outcome)
+                .tenant(user.tenant_id)
+                .ip(ip)
+                .detail("mfa_enabled", user.mfa.enabled()),
+        )
     }
 
     /// Handle the username + password step.
@@ -266,7 +385,7 @@ impl Provider {
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Password)
             .await?
         {
-            Ok(p) => p,
+            Ok(a) => a.flow,
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
         let client_name = self.client_name(&pending.client_id).await?;
@@ -337,16 +456,13 @@ impl Provider {
                     )?;
                 }
             }
-            return self
-                .after_failure(&pending, |pending_id| LoginOutcome::PasswordForm {
-                    pending_id,
-                    client_name,
-                    error: Some(MSG_BAD_CREDENTIALS),
-                })
-                .await;
+            let page = self.password_form(&pending, client_name, Some(MSG_BAD_CREDENTIALS));
+            return self.after_failure(&pending, page).await;
         };
 
         self.record(event(user.id.to_string(), Outcome::Success))?;
+        self.flag_breached_password(&user, &form.password, ip.clone())
+            .await?;
         self.upgrade_hash_if_needed(user.id, user.password_hash.as_deref(), &form.password)
             .await?;
         if user.mfa.enabled() {
@@ -354,22 +470,17 @@ impl Provider {
             // only reset once *all* factors pass, so a password holder cannot
             // reset them between TOTP guesses.
             self.store.release_login_attempt(user.id).await?;
-            if !self.advance_to_second_factor(&pending.id, user.id).await? {
-                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-            }
-            return Ok(LoginOutcome::SecondFactorForm {
-                pending_id: pending.id,
-                client_name,
-                error: None,
-            });
+            let next = LoginStage::SecondFactor { user_id: user.id };
+            return Ok(
+                match self.advance(&pending.id, &pending.stage, next).await? {
+                    Some(flow) => self.second_factor_form(&flow, client_name, &user, None),
+                    None => LoginOutcome::Failed(MSG_EXPIRED),
+                },
+            );
         }
         self.store.record_login_success(user.id, now).await?;
-        let Some(taken) = self.store.take_pending(&pending.id).await? else {
-            // Another request completed this flow first.
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-        };
-        let url = self.complete(taken, &user, &["pwd"], ip).await?;
-        Ok(LoginOutcome::Redirect(url))
+        self.finish_sign_in(&pending, &user, &["pwd"], false, ip)
+            .await
     }
 
     async fn second_factor_step(
@@ -383,7 +494,7 @@ impl Provider {
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::SecondFactor)
             .await?
         {
-            Ok(p) => p,
+            Ok(a) => a.flow,
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
         let LoginStage::SecondFactor { user_id } = pending.stage else {
@@ -418,6 +529,10 @@ impl Provider {
                 recovery::consume(&mut user.mfa.recovery_hashes, &form.code),
                 "recovery_code",
             )
+        } else if user.mfa.has_passkey() {
+            // No downgrade: a phished authenticator-app code must not get
+            // around the passkey, whether or not the code is right.
+            (false, "totp")
         } else {
             let enrollment = user.mfa.totp.as_mut().ok_or(ProviderError::Seal)?;
             let secret = self
@@ -448,7 +563,13 @@ impl Provider {
         };
 
         if !ok {
-            self.record(event(Outcome::Failure))?;
+            let refused_for_passkey = method == "totp" && user.mfa.has_passkey();
+            let (reason, message) = if refused_for_passkey {
+                ("passkey_required", MSG_USE_PASSKEY)
+            } else {
+                ("bad_code", MSG_BAD_CODE)
+            };
+            self.record(event(Outcome::Failure).detail("reason", reason))?;
             let locked = self
                 .store
                 .fail_login_attempt(user_id, now, &policy)
@@ -463,13 +584,8 @@ impl Provider {
                 self.store.take_pending(&pending.id).await?;
                 return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
             }
-            return self
-                .after_failure(&pending, |pending_id| LoginOutcome::SecondFactorForm {
-                    pending_id,
-                    client_name,
-                    error: Some(MSG_BAD_CODE),
-                })
-                .await;
+            let page = self.second_factor_form(&pending, client_name, &user, Some(message));
+            return self.after_failure(&pending, page).await;
         }
 
         // Version-checked write of the consumed factor (TOTP step or
@@ -498,30 +614,59 @@ impl Provider {
                 .detail("remaining", user.mfa.recovery_hashes.len()),
             )?;
         }
-        let Some(taken) = self.store.take_pending(&pending.id).await? else {
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-        };
         let amr: &[&str] = if method == "totp" {
             &["pwd", "otp", "mfa"]
         } else {
             &["pwd", "mfa"]
         };
-        let url = self.complete(taken, &user, amr, ip).await?;
+        self.finish_sign_in(&pending, &user, amr, method == "recovery_code", ip)
+            .await
+    }
+
+    /// Every factor has passed. Either go on to the passkey page, or issue a
+    /// code: only the request that takes the flow gets one.
+    pub(crate) async fn finish_sign_in(
+        &self,
+        flow: &PendingAuthorization,
+        user: &User,
+        amr: &[&str],
+        used_recovery_code: bool,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let amr: Vec<String> = amr.iter().map(|s| (*s).to_string()).collect();
+        let auth_time = self.now();
+        if let Some(required) = self.passkey_offer(user, used_recovery_code) {
+            let next = LoginStage::PasskeySetup {
+                user_id: user.id,
+                amr,
+                auth_time,
+                required,
+            };
+            return match self.advance(&flow.id, &flow.stage, next).await? {
+                Some(flow) => self.passkey_setup_page(&flow, user, required, None).await,
+                None => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
+            };
+        }
+        let Some(taken) = self.store.take_pending(&flow.id).await? else {
+            // Another request completed this flow first.
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let url = self.complete(taken, user, amr, auth_time, ip).await?;
         Ok(LoginOutcome::Redirect(url))
     }
 
     /// Issue an authorization code for a flow the caller has taken, and build
     /// the client redirect.
-    async fn complete(
+    pub(crate) async fn complete(
         &self,
         pending: PendingAuthorization,
         user: &User,
-        amr: &[&str],
+        amr: Vec<String>,
+        auth_time: u64,
         ip: Option<String>,
     ) -> Result<String, ProviderError> {
         let now = self.now();
         let code = random::token();
-        let amr: Vec<String> = amr.iter().map(|s| (*s).to_string()).collect();
         self.store
             .put_code(AuthCode {
                 code_hash: hash::fingerprint(&code),
@@ -532,7 +677,7 @@ impl Provider {
                 scopes: pending.scopes.clone(),
                 nonce: pending.nonce.clone(),
                 code_challenge: pending.code_challenge.clone(),
-                auth_time: now,
+                auth_time,
                 amr: amr.clone(),
                 expires_at: now + self.config.code_ttl,
                 used: false,

@@ -19,6 +19,16 @@ macro_rules! uuid_id {
             pub fn generate() -> Self {
                 Self(Uuid::new_v4())
             }
+
+            /// The 16 raw bytes.
+            pub fn as_bytes(&self) -> &[u8; 16] {
+                self.0.as_bytes()
+            }
+
+            /// From exactly 16 raw bytes.
+            pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+                Uuid::from_slice(bytes).ok().map(Self)
+            }
         }
 
         impl fmt::Display for $name {

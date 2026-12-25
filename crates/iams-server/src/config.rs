@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use iams_crypto::Algorithm;
+use iams_oidc::PasskeyPolicy;
 use serde::Deserialize;
 
 /// Whole configuration file.
@@ -75,8 +76,13 @@ pub struct SecurityConfig {
     pub lockout_max_failures: u32,
     /// Lock duration.
     pub lockout_secs: u64,
+    /// Whether users are offered, or must have, a passkey.
+    pub passkeys: PasskeyPolicy,
     /// Minimum password length.
     pub password_min_length: usize,
+    /// Breached-password list: a Have I Been Pwned SHA-1 file, or the output
+    /// of `iams import-breached-passwords`.
+    pub breached_passwords_file: Option<PathBuf>,
     /// Argon2id memory in KiB.
     pub argon2_memory_kib: u32,
     /// Argon2id iterations.
@@ -100,7 +106,9 @@ impl Default for SecurityConfig {
             max_attempts_per_login: 5,
             lockout_max_failures: 5,
             lockout_secs: 900,
+            passkeys: PasskeyPolicy::Offer,
             password_min_length: 12,
+            breached_passwords_file: None,
             argon2_memory_kib: 19 * 1024,
             argon2_iterations: 2,
             argon2_parallelism: 1,
@@ -275,6 +283,11 @@ impl Config {
         self.server.issuer.starts_with("https://")
     }
 
+    /// Whether browsers can use passkeys with this issuer URL.
+    pub fn supports_passkeys(&self) -> bool {
+        iams_webauthn::RelyingParty::from_issuer(&self.server.issuer).is_some()
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_string()));
         let iss = &self.server.issuer;
@@ -302,6 +315,11 @@ impl Config {
         let s = &self.security;
         if s.rate_limit_per_minute > 0 && s.rate_limit_burst == 0 {
             return bad("security.rate_limit_burst must be at least 1");
+        }
+        if s.passkeys == PasskeyPolicy::Require && !self.supports_passkeys() {
+            return bad(
+                "security.passkeys = \"require\" needs an issuer with a domain name, not an IP address",
+            );
         }
         if s.password_min_length < 8 {
             return bad("security.password_min_length must be at least 8");
@@ -383,6 +401,29 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn passkey_policy() {
+        let parse = |issuer: &str, policy: &str| {
+            Config::parse(&format!(
+                "[server]\nissuer = \"{issuer}\"\n[security]\npasskeys = \"{policy}\""
+            ))
+        };
+        assert_eq!(
+            Config::parse(MIN).unwrap().security.passkeys,
+            PasskeyPolicy::Offer
+        );
+        let c = parse("https://id.example.com", "require").unwrap();
+        assert_eq!(c.security.passkeys, PasskeyPolicy::Require);
+        assert!(parse("https://id.example.com", "required").is_err());
+        // Nobody could ever sign in.
+        assert!(parse("https://192.0.2.1", "require").is_err());
+        assert!(
+            !parse("https://192.0.2.1", "offer")
+                .unwrap()
+                .supports_passkeys()
+        );
     }
 
     #[test]

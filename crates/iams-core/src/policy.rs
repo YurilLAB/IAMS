@@ -35,14 +35,17 @@ pub enum PasswordProblem {
     /// On the block-list or trivially guessable.
     #[error("password is too common or too predictable")]
     Common,
+    /// Known to attackers.
+    #[error("password has appeared in a data breach; choose one you have not used anywhere else")]
+    Breached,
     /// Contains the username.
     #[error("password must not contain the username")]
     ContainsUsername,
 }
 
 /// A small built-in block-list of common passwords that satisfy a 12+
-/// character rule. Deployments should add a breached-password check
-/// (see ROADMAP: HIBP k-anonymity).
+/// character rule. Deployments should also configure
+/// [`crate::breached::BreachedPasswords`].
 const BLOCKLIST: &[&str] = &[
     "123456789012",
     "1234567890123",

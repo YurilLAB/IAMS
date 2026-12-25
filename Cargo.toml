@@ -5,6 +5,7 @@ members = [
     "crates/iams-crypto",
     "crates/iams-mfa",
     "crates/iams-audit",
+    "crates/iams-webauthn",
     "crates/iams-oidc",
     "crates/iams-server",
     "crates/iams-store-postgres",
@@ -26,6 +27,7 @@ iams-core = { path = "crates/iams-core", version = "0.2.0" }
 iams-crypto = { path = "crates/iams-crypto", version = "0.2.0" }
 iams-mfa = { path = "crates/iams-mfa", version = "0.2.0" }
 iams-audit = { path = "crates/iams-audit", version = "0.2.0" }
+iams-webauthn = { path = "crates/iams-webauthn", version = "0.2.0" }
 iams-oidc = { path = "crates/iams-oidc", version = "0.2.0" }
 iams-store-postgres = { path = "crates/iams-store-postgres", version = "0.2.0" }
 
@@ -43,6 +45,9 @@ http-body-util = "0.1"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 parking_lot = "0.12"
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Already in the graph through rustls. Used only to verify RS256 passkeys
+# (Windows Hello); the `rsa` crate has an open advisory (RUSTSEC-2023-0071).
+ring = "0.17.14"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

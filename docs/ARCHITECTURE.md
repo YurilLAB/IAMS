@@ -8,6 +8,7 @@ flowchart TD
     oidc["iams-oidc<br/>OAuth 2.0 / OIDC protocol logic"]
     core["iams-core<br/>model, RBAC, Argon2id,<br/>policies, Store trait"]
     mfa["iams-mfa<br/>TOTP, recovery codes"]
+    webauthn["iams-webauthn<br/>passkey verification"]
     audit["iams-audit<br/>hash-chained audit log"]
     crypto["iams-crypto<br/>JWT, keys, JWKS, sealing"]
 
@@ -16,9 +17,11 @@ flowchart TD
     server --> audit
     oidc --> core
     oidc --> mfa
+    oidc --> webauthn
     oidc --> audit
     oidc --> crypto
     mfa --> crypto
+    webauthn --> crypto
     audit --> crypto
 ```
 
@@ -54,6 +57,34 @@ sequenceDiagram
     I->>I: atomic redeem, check client, expiry, redirect_uri, PKCE
     I->>A: access token (at+jwt), ID token, rotating refresh token
 ```
+
+## Passkeys
+
+```text
+Password ──password ok──► SecondFactor ──passkey / recovery code──►┐
+   │  └──password ok, no second factor────────────────────────────►├─► PasskeySetup? ──► code
+   └──passkey (nothing typed)─────────────────────────────────────►┘
+```
+
+A sign-in flow moves through these stages with version-checked updates.
+`PasskeySetup` appears when a passkey should be offered or is required. It is
+part of the same flow, bound to the same browser by the same cookie, so
+registering a passkey always follows a complete sign-in and needs no other
+session. The account is loaded again before a passkey or code is issued, so
+disabling the user or revoking their sessions takes effect on an open page.
+
+- Every page carries a fresh challenge, stored with the flow and replaced
+  before a submission is checked. It can therefore never be answered twice.
+- The user is looked up by the user handle (the random user ID) and the key by
+  credential ID *within that user*; the signature then has to match that key.
+- User verification is always required, so a passkey counts as two factors.
+- `amr` is `hwk` for a device-bound key or `swk` for a synced one, plus `user`
+  and `mfa` (and `pwd` when a password came first). Without attestation this
+  is what the authenticator says about itself.
+- Browsers offer passkeys only to JavaScript. The one script
+  (`iams-server/src/passkey.js`) is a constant allowed by hash; page data
+  reaches it through an escaped attribute. Password, TOTP and recovery-code
+  sign-in work without it.
 
 ## Storage
 

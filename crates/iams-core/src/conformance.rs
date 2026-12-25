@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    AuthCode, ClientKind, LoginStage, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, TotpEnrollment, User, UserStatus,
+    AuthCode, ClientKind, LoginStage, OAuthClient, Passkey, PendingAuthorization, RefreshToken,
+    Role, Tenant, TotpEnrollment, User, UserStatus,
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
@@ -107,6 +107,7 @@ fn flow(id: &str, tenant: TenantId, expires_at: u64) -> PendingAuthorization {
         code_challenge: "x".repeat(43),
         stage: LoginStage::Password,
         attempts: 0,
+        webauthn_challenge: String::new(),
         expires_at,
         version: 0,
     }
@@ -208,6 +209,16 @@ async fn user_round_trip(s: S) {
         enrolled_at: 9,
     });
     u.mfa.recovery_hashes = vec!["h1".into(), "h2".into()];
+    u.mfa.passkeys = vec![Passkey {
+        credential_id: "Y3JlZA".into(),
+        public_key: "a2V5".into(),
+        name: "Älice's phone".into(),
+        sign_count: u32::MAX,
+        synced: true,
+        created_at: 10,
+        last_used_at: Some(11),
+    }];
+    u.mfa.passkey_offer_after = 12;
     u.tokens_valid_after = 99;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);

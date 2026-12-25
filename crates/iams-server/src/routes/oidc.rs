@@ -9,6 +9,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
+use iams_oidc::passkey::{ContinueForm, PasskeyForm, PasskeySetupForm};
 use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, parse_basic};
 use serde_json::json;
 
@@ -72,8 +73,10 @@ pub async fn authorize(
             pending,
             flow_secret,
             client_name,
+            passkey,
         }) => {
-            let mut res = Html(html::login(&client_name, &pending.id, None)).into_response();
+            let page = html::login(&client_name, &pending.id, None, passkey.as_ref());
+            let mut res = Html(page).into_response();
             res.headers_mut().insert(
                 header::SET_COOKIE,
                 flow_cookie(&s, &flow_secret, s.provider.config.login_ttl),
@@ -98,15 +101,23 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
             pending_id,
             client_name,
             error,
+            passkey,
         } => (
             StatusCode::UNAUTHORIZED,
-            Html(html::login(&client_name, &pending_id, error)),
+            Html(html::login(
+                &client_name,
+                &pending_id,
+                error,
+                passkey.as_ref(),
+            )),
         )
             .into_response(),
         LoginOutcome::SecondFactorForm {
             pending_id,
             client_name,
             error,
+            passkey,
+            totp,
         } => {
             let status = if error.is_some() {
                 StatusCode::UNAUTHORIZED
@@ -115,10 +126,45 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
             };
             (
                 status,
-                Html(html::second_factor(&client_name, &pending_id, error)),
+                Html(html::second_factor(
+                    &client_name,
+                    &pending_id,
+                    error,
+                    passkey.as_ref(),
+                    totp,
+                )),
             )
                 .into_response()
         }
+        LoginOutcome::PasskeySetup {
+            pending_id,
+            client_name,
+            required,
+            error,
+            creation,
+        } => {
+            let status = if error.is_some() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Html(html::passkey_setup(
+                    &client_name,
+                    &pending_id,
+                    error,
+                    &creation,
+                    required,
+                )),
+            )
+                .into_response()
+        }
+        LoginOutcome::RecoveryCodes {
+            pending_id,
+            client_name,
+            codes,
+        } => Html(html::recovery_codes(&client_name, &pending_id, &codes)).into_response(),
         LoginOutcome::Failed(msg) => error_page(StatusCode::BAD_REQUEST, msg),
     }
 }
@@ -158,6 +204,64 @@ pub async fn login_second_factor(
     match s
         .provider
         .submit_second_factor(form, flow.as_deref(), ip)
+        .await
+    {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+/// `POST /login/passkey`
+pub async fn login_passkey(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<PasskeyForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The passkey form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s.provider.submit_passkey(form, flow.as_deref(), ip).await {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+/// `POST /login/passkey/register`
+pub async fn register_passkey(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<PasskeySetupForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The passkey form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s.provider.register_passkey(form, flow.as_deref(), ip).await {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+/// `POST /login/passkey/continue`
+pub async fn continue_after_passkey(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<ContinueForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s
+        .provider
+        .continue_after_setup(form, flow.as_deref(), ip)
         .await
     {
         Ok(outcome) => login_response(&s, outcome),

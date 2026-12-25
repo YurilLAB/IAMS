@@ -989,6 +989,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1008,6 +1009,7 @@ dependencies = [
  "p256",
  "proptest",
  "rand_core 0.6.4",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1040,6 +1042,7 @@ dependencies = [
  "iams-crypto",
  "iams-mfa",
  "iams-store-postgres",
+ "iams-webauthn",
  "proptest",
  "serde",
  "serde_json",
@@ -1062,6 +1065,7 @@ dependencies = [
  "iams-mfa",
  "iams-oidc",
  "iams-store-postgres",
+ "iams-webauthn",
  "parking_lot",
  "proptest",
  "serde",
@@ -1092,6 +1096,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "iams-webauthn"
+version = "0.2.0"
+dependencies = [
+ "iams-crypto",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "url",
 ]
 
 [[package]]

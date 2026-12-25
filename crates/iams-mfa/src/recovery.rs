@@ -7,6 +7,9 @@
 use iams_crypto::{b64, hash};
 use subtle::ConstantTimeEq;
 
+/// How many codes a user gets at a time.
+pub const COUNT: usize = 10;
+
 /// Freshly generated codes: show `plaintext` once, persist `hashes`.
 #[derive(Debug)]
 pub struct RecoveryCodes {

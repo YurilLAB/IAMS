@@ -46,6 +46,13 @@ max_attempts_per_login = 5
 lockout_max_failures = 5
 lockout_secs = 900
 password_min_length = 12
+# Passkeys can't be phished. "offer": suggest one after sign-in (default);
+# "require": nobody finishes signing in without one; "off": don't suggest.
+# They are tied to the issuer's host name: changing it later invalidates them.
+passkeys = "offer"
+# Refuse passwords known from data breaches. Either a Have I Been Pwned SHA-1
+# download, or a plain list converted with `iams import-breached-passwords`.
+# breached_passwords_file = "/var/lib/iams/pwnedpasswords.txt"
 # OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
 argon2_memory_kib = 19456
 argon2_iterations = 2

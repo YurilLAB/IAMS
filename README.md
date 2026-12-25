@@ -15,13 +15,14 @@ another kitchen-sink IdP with every legacy protocol switched on.
 
 ## What you get
 
-| Area | Included in v0.1 |
+| Area | Included |
 | --- | --- |
 | **OAuth 2.0 / OIDC** | Authorization code flow with **mandatory PKCE (S256)**, ID tokens, JWT access tokens (RFC 9068), UserInfo, discovery, JWKS, token revocation (RFC 7009), `iss` in authorization responses (RFC 9207) |
 | **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
-| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
+| **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
+| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **offline breached-password screening** (Have I Been Pwned list, nothing leaves your server), race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
@@ -52,6 +53,11 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
 - **MFA can't be brute-forced around.** TOTP failures count toward account
   lockout, lockout counters only reset after *all* factors pass, and changing
   MFA needs a recent sign-in (a stolen or refreshed token isn't enough).
+- **Passkeys can't be phished.** The browser signs the site's real
+  origin, so a look-alike page or relay proxy gets nothing usable. Each
+  challenge works once. Accounts with a passkey refuse authenticator-app codes
+  (they can be phished) and can't be locked out by someone guessing passwords.
+  Password plus a single-use recovery code is the one fallback, and is audited.
 - **No lost updates.** User records use optimistic concurrency, so a slow request
   can never overwrite a newer change (for example, quietly re-enabling a
   disabled account).
@@ -96,6 +102,44 @@ iams serve -c iams.toml     # applies schema migrations on start
 Run several instances against one database by giving them the same `data_dir`
 key material (`master.key` and `signing/`); each instance keeps its own audit log.
 
+### Passkeys
+
+On by default: after signing in, people without a passkey are offered one and
+can decline. To make them mandatory:
+
+```toml
+[security]
+passkeys = "require"     # "off" | "offer" (default) | "require"
+```
+
+Passkeys belong to the issuer's domain name. They need HTTPS and a real host
+name (or `localhost`), and **changing the issuer's host name later makes every
+registered passkey stop working**, so settle on it first. IAMS shows ten
+single-use recovery codes when someone registers their first passkey.
+
+**Upgrading from v0.2 with several instances:** stop all of them before
+starting the new version. An older instance doesn't know about passkeys and
+would drop them from any user record it saves.
+
+### Refuse leaked passwords
+
+Most account takeovers use passwords that have already leaked elsewhere. Give
+IAMS a list and it refuses them for new passwords, and writes
+`auth.breached_password` to the audit log when somebody signs in with one.
+Lookups happen on your own disk; nothing is sent anywhere.
+
+```sh
+# The full Have I Been Pwned list (tens of gigabytes), with its official tool:
+haveibeenpwned-downloader pwnedpasswords --single
+# ...or any plain list of leaked passwords, one per line:
+iams import-breached-passwords leaked.txt breached.txt
+```
+
+```toml
+[security]
+breached_passwords_file = "/var/lib/iams/pwnedpasswords.txt"
+```
+
 ### Connect an application
 
 Point any standard OIDC client library at the issuer. It discovers everything
@@ -135,7 +179,9 @@ account's permissions, and nobody can grant a permission they don't hold.
 
 `GET /me` · `POST /password` · `POST /mfa/totp/enroll` ·
 `POST /mfa/totp/confirm` (returns 10 recovery codes) · `POST /mfa/totp/disable` ·
-`POST /mfa/recovery-codes` · `POST /sessions/revoke` (sign out everywhere).
+`POST /mfa/recovery-codes` · `POST /sessions/revoke` (sign out everywhere) ·
+`GET /mfa/passkeys` · `POST /mfa/passkeys` (offers to add one at the next
+sign-in) · `DELETE /mfa/passkeys/{id}`.
 MFA changes need a sign-in within the last 10 minutes.
 
 ### CLI
@@ -145,6 +191,7 @@ iams serve            -c iams.toml   run the server
 iams check-config     -c iams.toml   validate configuration
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
+iams import-breached-passwords IN OUT   convert a plain password list for screening
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
 ```
@@ -155,6 +202,7 @@ iams audit verify     -c iams.toml   verify the audit hash chain
 crates/
   iams-crypto   JWT sign/verify, key rings + JWKS, sealing, HKDF, constant-time helpers
   iams-mfa      RFC 6238 TOTP, recovery codes
+  iams-webauthn passkey (WebAuthn) verification
   iams-audit    HMAC hash-chained audit log + verifier
   iams-core     tenants, users, roles, RBAC, Argon2id, policies, storage trait + backend
   iams-oidc     OAuth 2.0 / OIDC provider logic (framework-independent)
@@ -181,12 +229,14 @@ IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-
 
 The suite has four layers:
 
-- **RFC test vectors** (RFC 4226, 6238, 7636, 8037, 4231).
+- **Published test vectors** (RFC 4226, 6238, 7636, 8037, 4231, and the W3C
+  WebAuthn Level 3 vectors).
 - **Attack tests** for every class of bypass found in review: parallel brute
   force against the lockout, timing-based account enumeration, code replay,
   refresh-token reuse, login CSRF, double code issuance, PKCE downgrade, open
   redirects, algorithm confusion, privilege escalation and lateral action
-  against superiors, stale-token MFA takeover, cross-tenant access.
+  against superiors, stale-token MFA takeover, cross-tenant access, passkey
+  phishing, replay, cloning and downgrade.
 - **Property tests** (proptest) for every parser and security invariant.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).

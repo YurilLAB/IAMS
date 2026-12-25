@@ -11,11 +11,12 @@ property ships with a test proving it.
   introspection, per-client rate limiting, trusted proxies, readiness probe,
   admin unlock / MFA reset / role removal / client-secret rotation, recovery
   code regeneration, sign out everywhere, automatic Argon2 upgrades.
+- **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
+  required; no downgrade to TOTP) and offline breached-password screening.
 
 ## v0.3: stronger authentication
 
-- WebAuthn / passkeys (platform and roaming authenticators) as a second or only factor.
-- Breached-password screening (k-anonymity range queries) and a configurable block-list.
+- E-mail notice when a passkey is added or a recovery code is used.
 - Password reset by e-mail with single-use, short-lived tokens.
 - Progressive delays and risk signals instead of hard lockout.
 - Container image (distroless, non-root), systemd unit, Prometheus metrics.

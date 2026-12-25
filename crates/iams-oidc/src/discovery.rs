@@ -10,6 +10,12 @@ pub const AUTHORIZE_PATH: &str = "/authorize";
 pub const LOGIN_PATH: &str = "/login";
 /// Second-factor form target.
 pub const LOGIN_MFA_PATH: &str = "/login/mfa";
+/// Passkey sign-in form target.
+pub const LOGIN_PASSKEY_PATH: &str = "/login/passkey";
+/// Passkey registration form target.
+pub const PASSKEY_REGISTER_PATH: &str = "/login/passkey/register";
+/// "Not now" / "Continue" on the passkey registration pages.
+pub const PASSKEY_CONTINUE_PATH: &str = "/login/passkey/continue";
 /// Token endpoint path.
 pub const TOKEN_PATH: &str = "/token";
 /// Revocation endpoint path.

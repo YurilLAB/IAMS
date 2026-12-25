@@ -22,8 +22,10 @@ pub struct UserView {
     pub status: UserStatus,
     /// Role IDs.
     pub roles: Vec<String>,
-    /// TOTP enrolled.
+    /// A password alone is not enough to sign in.
     pub mfa_enabled: bool,
+    /// Registered passkeys.
+    pub passkeys: usize,
     /// Unused recovery codes left.
     pub recovery_codes_remaining: usize,
     /// Currently locked out.
@@ -43,6 +45,7 @@ impl UserView {
             status: u.status,
             roles: u.roles.iter().map(ToString::to_string).collect(),
             mfa_enabled: u.mfa.enabled(),
+            passkeys: u.mfa.passkeys.len(),
             recovery_codes_remaining: u.mfa.recovery_hashes.len(),
             locked: u.is_locked(now),
             created_at: u.created_at,

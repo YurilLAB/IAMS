@@ -22,6 +22,7 @@ iams-crypto.workspace = true
 iams-mfa.workspace = true
 iams-oidc.workspace = true
 iams-store-postgres.workspace = true
+iams-webauthn.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +39,7 @@ iams-store-postgres.workspace = true
 proptest.workspace = true
 http-body-util.workspace = true
 iams-core = { workspace = true, features = ["test-util"] }
+iams-webauthn = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tower.workspace = true
 url.workspace = true

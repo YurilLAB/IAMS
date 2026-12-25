@@ -1,0 +1,26 @@
+[package]
+name = "iams-webauthn"
+description = "Strict server-side WebAuthn (passkey) verification for IAMS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# A software authenticator for test suites. Never enable in production builds.
+test-util = []
+
+[dependencies]
+iams-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

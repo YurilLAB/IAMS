@@ -4,6 +4,7 @@ use iams_core::model::{LoginStage, PendingAuthorization};
 use iams_crypto::{hash, random};
 use serde::Deserialize;
 
+use crate::passkey::PasskeyRequest;
 use crate::{Provider, ProviderError, parse_scopes, redirect_with};
 
 /// Query parameters of an authorization request.
@@ -47,6 +48,8 @@ pub enum AuthorizeOutcome {
         flow_secret: String,
         /// Client display name.
         client_name: String,
+        /// Set when passwordless sign-in should be offered.
+        passkey: Option<PasskeyRequest>,
     },
     /// The client or redirect URI is invalid: show an error page and
     /// **never** redirect (RFC 6749 §4.1.2.1).
@@ -158,11 +161,13 @@ impl Provider {
             code_challenge: challenge.to_string(),
             stage: LoginStage::Password,
             attempts: 0,
+            webauthn_challenge: random::token(),
             expires_at: self.now() + self.config.login_ttl,
             version: 0,
         };
         self.store.create_pending(pending.clone()).await?;
         Ok(AuthorizeOutcome::Login {
+            passkey: self.passwordless_request(&pending),
             pending: Box::new(pending),
             flow_secret,
             client_name: client.name,

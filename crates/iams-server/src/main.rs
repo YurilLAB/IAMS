@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use iams_core::Clock;
+use iams_core::breached;
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_crypto::random;
@@ -45,6 +46,15 @@ enum Command {
     HashPassword,
     /// Generate a client secret and its Argon2id hash.
     NewClientSecret,
+    /// Convert a plain list of leaked passwords (one per line) for
+    /// `security.breached_passwords_file`. Not needed for a Have I Been
+    /// Pwned download, which can be used as it is.
+    ImportBreachedPasswords {
+        /// Plain-text list.
+        input: PathBuf,
+        /// File to create.
+        output: PathBuf,
+    },
     /// Signing key management.
     Keys {
         #[command(subcommand)]
@@ -114,6 +124,15 @@ fn run(cli: Cli) -> Result<(), String> {
             if !cfg.is_https() {
                 println!("warning: issuer is not HTTPS - development use only");
             }
+            if !cfg.supports_passkeys() {
+                println!("warning: passkeys need an issuer with a domain name, not an IP address");
+            }
+            runtime::open_breached_passwords(&cfg).map_err(|e| e.to_string())?;
+            if cfg.security.breached_passwords_file.is_none() {
+                println!(
+                    "note: no security.breached_passwords_file; leaked passwords are not refused"
+                );
+            }
             Ok(())
         }
         Command::HashPassword => {
@@ -134,6 +153,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("client_secret = {secret}   # give this to the application, then discard");
             println!("secret_hash   = \"{hash}\"   # put this in iams.toml");
+            Ok(())
+        }
+        Command::ImportBreachedPasswords { input, output } => {
+            let describe = |p: &PathBuf, e: std::io::Error| format!("{}: {e}", p.display());
+            let from = std::fs::File::open(&input).map_err(|e| describe(&input, e))?;
+            // Never overwrite: `output` may be a list already in use.
+            let to = std::fs::File::create_new(&output).map_err(|e| describe(&output, e))?;
+            let done = breached::import(from, to).map_err(|e| describe(&output, e))?;
+            println!(
+                "ok: {} passwords; set security.breached_passwords_file = {:?}",
+                done.passwords, output
+            );
             Ok(())
         }
         Command::Keys {

@@ -8,14 +8,16 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
-use iams_core::policy::PasswordPolicy;
+use iams_core::policy::{PasswordPolicy, PasswordProblem};
 use iams_oidc::Provider;
 use iams_oidc::discovery::{
-    AUTHORIZE_PATH, DISCOVERY_PATH, INTROSPECT_PATH, JWKS_PATH, LOGIN_MFA_PATH, LOGIN_PATH,
-    REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
+    AUTHORIZE_PATH, DISCOVERY_PATH, INTROSPECT_PATH, JWKS_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
+    LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH,
+    USERINFO_PATH,
 };
 use tower_http::timeout::TimeoutLayer;
 
+use crate::http::ApiError;
 use crate::limits::{Cidr, RateLimiter};
 use crate::routes::{account, admin, oidc};
 use crate::{html, http};
@@ -63,6 +65,17 @@ impl AppState {
         self
     }
 
+    /// Every rule a new password has to pass.
+    pub async fn check_new_password(&self, password: &str, username: &str) -> Result<(), ApiError> {
+        self.password_policy
+            .check(password, username)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        if self.provider.is_breached(password).await? {
+            return Err(ApiError::bad_request(PasswordProblem::Breached.to_string()));
+        }
+        Ok(())
+    }
+
     /// Name of the cookie binding a sign-in flow to one browser.
     pub fn flow_cookie_name(&self) -> &'static str {
         if self.secure_cookies {
@@ -87,6 +100,9 @@ pub fn router(state: Shared) -> Router {
         .route(AUTHORIZE_PATH, get(oidc::authorize))
         .route(LOGIN_PATH, post(oidc::login))
         .route(LOGIN_MFA_PATH, post(oidc::login_second_factor))
+        .route(LOGIN_PASSKEY_PATH, post(oidc::login_passkey))
+        .route(PASSKEY_REGISTER_PATH, post(oidc::register_passkey))
+        .route(PASSKEY_CONTINUE_PATH, post(oidc::continue_after_passkey))
         .route(TOKEN_PATH, post(oidc::token))
         .route(REVOKE_PATH, post(oidc::revoke))
         .route(INTROSPECT_PATH, post(oidc::introspect))

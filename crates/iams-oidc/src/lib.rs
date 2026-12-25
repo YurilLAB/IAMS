@@ -9,6 +9,7 @@
 //! * rotating refresh tokens with reuse detection (family revocation);
 //! * JWT access tokens (RFC 9068) and ID tokens, signed EdDSA or ES256;
 //! * password + TOTP / recovery-code sign-in with lockout;
+//! * passkeys (WebAuthn), alone or after a password, resistant to phishing;
 //! * token revocation (RFC 7009) and UserInfo.
 //!
 //! Not supported on purpose: implicit and password grants, `plain` PKCE,
@@ -17,6 +18,7 @@
 use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
+use iams_core::breached::BreachedPasswords;
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, Store, StoreError};
@@ -29,6 +31,7 @@ pub mod claims;
 pub mod discovery;
 pub mod introspect;
 pub mod login;
+pub mod passkey;
 pub mod token;
 
 /// Standard OIDC scope.
@@ -43,6 +46,23 @@ pub const SCOPE_OFFLINE_ACCESS: &str = "offline_access";
 pub const SCOPE_ADMIN: &str = "iams:admin";
 /// Required to call the IAMS self-service account API.
 pub const SCOPE_ACCOUNT: &str = "iams:account";
+
+/// Whether users are asked to register a passkey.
+///
+/// Whatever the setting, an account that *has* a passkey cannot be signed in
+/// to with only a password: switching passkeys off must not quietly weaken
+/// accounts that already rely on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PasskeyPolicy {
+    /// Never ask, and don't show passwordless sign-in.
+    Off,
+    /// Suggest one after signing in; the user can decline.
+    #[default]
+    Offer,
+    /// Nobody finishes signing in without having one.
+    Require,
+}
 
 /// Tunables. Defaults are conservative.
 #[derive(Debug, Clone)]
@@ -75,6 +95,8 @@ pub struct ProviderConfig {
     pub lockout: LockoutPolicy,
     /// TOTP parameters.
     pub totp: TotpConfig,
+    /// Passkey enrolment.
+    pub passkeys: PasskeyPolicy,
 }
 
 impl ProviderConfig {
@@ -93,6 +115,7 @@ impl ProviderConfig {
             login_min_response: std::time::Duration::from_millis(400),
             lockout: LockoutPolicy::default(),
             totp: TotpConfig::default(),
+            passkeys: PasskeyPolicy::default(),
         }
     }
 }
@@ -129,6 +152,8 @@ pub struct Provider {
     pub seal: Arc<SealKey>,
     /// Tamper-evident audit log.
     pub audit: Arc<AuditLog>,
+    /// Passwords known to attackers, if a list is configured.
+    pub breached: Option<BreachedPasswords>,
     /// Settings.
     pub config: ProviderConfig,
 }
@@ -162,6 +187,19 @@ impl Provider {
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// Whether a password is on the configured breach list (`false` without
+    /// one). Failing to read the list is an error, never "not breached".
+    pub async fn is_breached(&self, password: &str) -> Result<bool, ProviderError> {
+        let Some(list) = self.breached.clone() else {
+            return Ok(false);
+        };
+        let password = password.to_string();
+        tokio::task::spawn_blocking(move || list.contains(&password))
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?
+            .map_err(|e| ProviderError::Internal(format!("breached-password list: {e}")))
     }
 
     /// Hash a secret off the async runtime.
