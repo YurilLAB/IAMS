@@ -124,6 +124,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         seal: Arc::new(SealKey::new(&[5; 32])),
         audit: Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None)),
         breached: None,
+        screened: Arc::default(),
         alerts: None,
         config: ProviderConfig {
             login_min_response: std::time::Duration::ZERO,

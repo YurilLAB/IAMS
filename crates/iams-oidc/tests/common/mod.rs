@@ -100,6 +100,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> 
         seal: Arc::new(SealKey::new(&[9; 32])),
         audit: Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None)),
         breached: None,
+        screened: Arc::default(),
         alerts: None,
         config: ProviderConfig {
             login_min_response: std::time::Duration::ZERO,

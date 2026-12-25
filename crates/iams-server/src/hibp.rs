@@ -2,26 +2,26 @@
 //!
 //! **Lookups** use its range API, which never learns the password: IAMS sends
 //! the first five hex digits of the password's SHA-1 hash, gets back every
-//! leaked hash starting with them (many hundreds), and compares here. Padding
+//! leaked hash starting with them (about two thousand), and compares here. Padding
 //! hides even how many there were from anyone watching the connection.
 //!
-//! **Downloads** fetch all 1,048,576 ranges into one file that
+//! **Downloads** fetch all 1,048,576 ranges into one compact file that
 //! [`iams_core::breached::BreachedPasswords`] can search offline.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use iams_core::breached::{PasswordScreen, Screening, resume_point, sha1_hex};
+use iams_core::breached::{ListWriter, PasswordScreen, Screening, sha1_hex};
 use parking_lot::Mutex;
 use ureq::tls::{RootCerts, TlsConfig};
 
 /// The public service.
 pub const DEFAULT_URL: &str = "https://api.pwnedpasswords.com/range/";
 
-/// Real answers are around 40 KB (80 KB with padding).
+/// Real answers are around 80 KB, and compressed on the way.
 const MAX_BODY: u64 = 1024 * 1024;
 /// People wait for this while signing in or changing a password.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -140,6 +140,12 @@ impl PwnedPasswords {
 }
 
 impl PasswordScreen for PwnedPasswords {
+    /// New leaks are added all the time, so ask again every day.
+    fn edition(&self) -> io::Result<Option<String>> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        Ok(now.ok().map(|t| format!("day {}", t.as_secs() / 86400)))
+    }
+
     fn screen(&self, password: &str) -> io::Result<Screening> {
         let paused = self.health.lock().paused_until;
         if paused.is_some_and(|until| Instant::now() < until) {
@@ -186,7 +192,8 @@ pub fn partial_path(output: &Path) -> PathBuf {
     p.into()
 }
 
-fn fetch(api: &PwnedPasswords, n: u32, opts: &DownloadOptions) -> io::Result<String> {
+/// The entries of one range, in the form a compact list wants.
+fn fetch(api: &PwnedPasswords, n: u32, opts: &DownloadOptions) -> io::Result<Vec<u32>> {
     let prefix = format!("{n:05X}");
     let mut wait = Duration::from_millis(500);
     let mut attempt = 1;
@@ -203,29 +210,22 @@ fn fetch(api: &PwnedPasswords, n: u32, opts: &DownloadOptions) -> io::Result<Str
             }
         }
     };
-    let mut lines: Vec<(&str, u64)> = body
-        .lines()
+    body.lines()
         .filter_map(parse)
         .filter(|(_, count)| *count >= opts.min_count.max(1))
-        .collect();
-    // Lookups are a binary search, so never rely on the order it came in.
-    lines.sort_unstable();
-    lines.dedup_by_key(|(suffix, _)| *suffix);
-    let mut out = String::with_capacity(body.len() + lines.len() * 5);
-    for (suffix, count) in lines {
-        use std::fmt::Write as _;
-        let _ = writeln!(out, "{prefix}{}:{count}", suffix.to_ascii_uppercase());
-    }
-    Ok(out)
+        // `parse` has made sure that these are 35 hex digits.
+        .map(|(suffix, _)| u32::from_str_radix(&suffix[..8], 16).map_err(io::Error::other))
+        .collect()
 }
 
-/// Download the list to `output`. An interrupted download carries on where it
-/// stopped. `progress` is told how many ranges are done.
+/// Download the list to `output`, in compact form. An interrupted download
+/// carries on where it stopped. `progress` is told how many ranges are done.
+/// Returns the number of passwords.
 pub fn download(
     output: &Path,
     opts: &DownloadOptions,
     mut progress: impl FnMut(u32),
-) -> io::Result<()> {
+) -> io::Result<u64> {
     if output.exists() {
         // It may be the list in use.
         return Err(io::Error::new(
@@ -234,16 +234,14 @@ pub fn download(
         ));
     }
     let partial = partial_path(output);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&partial)?;
-    let (mut next, keep) = resume_point(&mut file)?;
-    file.set_len(keep)?;
-    file.seek(SeekFrom::Start(keep))?;
-    let mut out = BufWriter::with_capacity(1 << 20, file);
+    let mut list = ListWriter::resume(file, opts.min_count.max(1))?;
+    let mut next = list.next_block();
 
     let workers = opts.workers.clamp(1, 256);
     let api = PwnedPasswords::with_agent(&opts.url, agent(Duration::from_secs(30), workers));
@@ -252,7 +250,7 @@ pub fn download(
             .ranges
             .min(next.saturating_add(u32::try_from(workers * 16).unwrap_or(u32::MAX)));
         let todo = Mutex::new(next..end);
-        let done: Vec<Mutex<String>> = (next..end).map(|_| Mutex::default()).collect();
+        let done: Vec<Mutex<Vec<u32>>> = (next..end).map(|_| Mutex::default()).collect();
         let failed: Mutex<Option<io::Error>> = Mutex::default();
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -260,7 +258,7 @@ pub fn download(
                     while failed.lock().is_none() {
                         let Some(n) = todo.lock().next() else { return };
                         match fetch(&api, n, opts) {
-                            Ok(text) => *done[(n - next) as usize].lock() = text,
+                            Ok(entries) => *done[(n - next) as usize].lock() = entries,
                             Err(e) => *failed.lock() = Some(e),
                         }
                     }
@@ -268,26 +266,27 @@ pub fn download(
             }
         });
         if let Some(e) = failed.into_inner() {
-            out.flush()?;
+            list.flush()?;
             return Err(e);
         }
-        for text in done {
-            out.write_all(text.into_inner().as_bytes())?;
+        for entries in done {
+            list.push(entries.into_inner())?;
         }
-        out.flush()?;
+        list.flush()?;
         next = end;
         progress(next);
     }
-    let file: File = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-    file.sync_all()?;
-    fs::rename(&partial, output)
+    let passwords = list.passwords();
+    list.finish()?.get_ref().sync_all()?;
+    fs::rename(&partial, output)?;
+    Ok(passwords)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use iams_core::breached::BreachedPasswords;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -402,7 +401,7 @@ mod tests {
         let n = u32::from_str_radix(path.strip_prefix("/range/").unwrap(), 16).unwrap();
         (0..3)
             .rev()
-            .map(|i| format!("{:035X}:{}\r\n", u64::from(n) * 7 + i * 1000, i * 50 + 1))
+            .map(|i| format!("{:08X}{n:027X}:{}\r\n", n * 7 + i * 1000, i * 50 + 1))
             .collect()
     }
 
@@ -415,25 +414,55 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("list.txt");
         let mut seen = Vec::new();
-        download(&out, &options(url.clone(), 300), |n| seen.push(n)).unwrap();
-        assert_eq!(seen, [128, 256, 300]);
-        let text = fs::read_to_string(&out).unwrap();
-        assert_eq!(text.lines().count(), 900);
-        assert!(text.lines().is_sorted());
-        assert!(text.starts_with("00000"));
-        BreachedPasswords::open(&out).unwrap();
+        let n = download(&out, &options(url.clone(), 300), |n| seen.push(n)).unwrap();
+        assert_eq!((n, &seen[..]), (900, &[128, 256, 300][..]));
+        let b = BreachedPasswords::open(&out).unwrap();
+        assert_eq!(b.describe().unwrap(), "900 passwords");
         assert!(!partial_path(&out).exists());
         // Never overwritten: it may be in use.
+        let before = fs::read(&out).unwrap();
         assert!(download(&out, &options(url.clone(), 300), |_| {}).is_err());
-        assert_eq!(fs::read_to_string(&out).unwrap(), text);
+        assert!(fs::read(&out).unwrap() == before);
 
         let common = dir.path().join("common.txt");
         let opts = DownloadOptions {
             min_count: 50,
             ..options(url, 300)
         };
-        download(&common, &opts, |_| {}).unwrap();
-        assert_eq!(fs::read_to_string(&common).unwrap().lines().count(), 600);
+        assert_eq!(download(&common, &opts, |_| {}).unwrap(), 600);
+    }
+
+    /// What the service says and what the finished list finds must agree,
+    /// whichever way the digits are cut up in between.
+    #[test]
+    fn downloaded_passwords_are_found() {
+        // SHA-1 of these starts with 00000 to 00100.
+        let leaked: Vec<String> = (0..150_000)
+            .map(|i| format!("pw{i}"))
+            .filter(|p| sha1_hex(p).as_str() < "00100")
+            .collect();
+        assert!(leaked.len() > 20, "{}", leaked.len());
+        let known: Vec<String> = leaked.iter().step_by(2).map(|p| sha1_hex(p)).collect();
+        let (url, _) = serve(move |path, _| {
+            let prefix = path.strip_prefix("/range/").unwrap();
+            let lines = known.iter().filter_map(|h| h.strip_prefix(prefix));
+            let lines: String = lines.map(|rest| format!("{rest}:3\r\n")).collect();
+            (
+                200,
+                if lines.is_empty() {
+                    OTHER.into()
+                } else {
+                    lines
+                },
+            )
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("list");
+        download(&out, &options(url, 0x100), |_| {}).unwrap();
+        let b = BreachedPasswords::open(&out).unwrap();
+        for (i, p) in leaked.iter().enumerate() {
+            assert_eq!(b.contains(p).unwrap(), i % 2 == 0, "{p}");
+        }
     }
 
     #[test]
@@ -451,7 +480,7 @@ mod tests {
         let e = download(&out, &options(url.clone(), 300), |_| {}).unwrap_err();
         assert!(e.to_string().contains("range 000C8"), "{e}");
         assert!(!out.exists(), "an incomplete list must not look finished");
-        // A crash can also leave half a line behind.
+        // A crash can also leave half a block behind.
         let partial = partial_path(&out);
         let len = fs::metadata(&partial).unwrap().len();
         OpenOptions::new()

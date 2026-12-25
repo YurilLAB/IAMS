@@ -228,7 +228,6 @@ async fn user_round_trip(s: S) {
         true,
     );
     u.alert_links_after = 15;
-    u.breach_alert_after = 16;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
 }

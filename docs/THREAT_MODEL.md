@@ -37,7 +37,8 @@ This document lists what IAMS defends against, how, and what it currently does
 | Passkey response captured or replayed | 256-bit challenge bound to one flow and browser, replaced before every check; empty or short challenges never match | yes (concurrency tests) |
 | Cloned authenticator | Signature counters must increase when the authenticator keeps one | yes |
 | Skipping a mandatory passkey, or registering one before all factors have passed | Registration and "continue" are valid only in the stage reached after a complete sign-in, and are re-checked on the flow record actually taken | yes |
-| Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable or wrongly sorted local list is an error, never a pass | yes |
+| Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable, damaged or wrongly sorted local list is an error, never a pass. Answers are reused only for the same password hash and the same list | yes |
+| Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
 | Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, a second-factor lockout after a correct password, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
 | Intruder staying in after the owner reacts | "This wasn't me" ends access and refresh tokens, unredeemed codes, refreshes in flight and half-finished sign-ins; the browser is forgotten; new passkeys and authenticator apps are listed and removed; used or replaced recovery codes are voided as a set | yes |
@@ -129,6 +130,8 @@ Tracked in the roadmap:
   be reached, passwords are accepted without the check (and a warning logged),
   or an outage there would stop every sign-in here. A local list has no such
   gap. A leaked password noticed at sign-in is reported but not blocked.
+- **A local list can be wrong about a password that has not leaked**, about once in
+  two million. The user has to choose another one.
 - **First passkey on a password-only account.** Whoever signs in first with the
   password can register a passkey, the owner or somebody who stole the
   password. The owner is e-mailed and can undo it for as long as the link works;

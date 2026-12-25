@@ -184,30 +184,38 @@ refuses them for new passwords, and when somebody signs in with one it writes
 `auth.breached_password` to the audit log and tells them. It uses the free
 [Have I Been Pwned](https://haveibeenpwned.com/Passwords) list, in one of three ways:
 
-| | What leaves your server |
+| Setting | What leaves your server |
 | --- | --- |
-| `breached_passwords = "online"` (default) | The first five of the 40 digits of the password's SHA-1 hash, which about two thousand leaked passwords share. Never the password, its hash or who it belongs to. If the service can't be reached, sign-in carries on without the check |
+| `breached_passwords = "online"` (default) | The first five of the 40 digits of the password's SHA-1 hash, which about two thousand leaked passwords share. Asked when a password is chosen, and at sign-in about once a day per account. Never the password, its hash or who it belongs to. If the service can't be reached, sign-in carries on without the check |
 | `breached_passwords_file = "..."` | Nothing: lookups happen in a local copy |
 | `breached_passwords = "off"` | Nothing: only a small built-in list applies |
 
 ```sh
-# A local copy of the full list: 2 billion passwords, about 90 GB at the end of
-# 2026. If it is interrupted, run it again to carry on.
-iams download-breached-passwords /var/lib/iams/pwnedpasswords.txt
-# Only those seen at least 100 times, which attackers try first: about 3 GB
-# (--min-count 10: about 20 GB).
-iams download-breached-passwords --min-count 100 /var/lib/iams/pwnedpasswords.txt
-# ...or any plain list of leaked passwords, one per line:
-iams import-breached-passwords leaked.txt breached.txt
+# A local copy of the full list: 2 billion passwords in about 8 GB (as text it
+# would be 90 GB). If it is interrupted, run it again to carry on.
+iams download-breached-passwords /var/lib/iams/pwned.list
+# Only those seen at least 100 times, which attackers try first: about 300 MB.
+iams download-breached-passwords --min-count 100 /var/lib/iams/pwned.list
+# ...or convert a list you have: plain passwords, one per line, or the text file
+# of Have I Been Pwned's own downloader.
+iams import-breached-passwords leaked.txt /var/lib/iams/pwned.list
 ```
 
 ```toml
 [security]
-breached_passwords_file = "/var/lib/iams/pwnedpasswords.txt"
+breached_passwords_file = "/var/lib/iams/pwned.list"
 ```
 
-The list grows over time. Now and then, download it under a new name, point the
-setting at it and restart.
+**Lookups are fast and never write anything.** IAMS keeps a small index (8 MB) in
+memory that says where in the file a password would be, so each lookup is one read
+of a few kilobytes, however long the list is. The answer is then remembered, in
+memory only, until the password or the list changes: signing in again with the
+same password reads nothing at all.
+
+The list grows over time. Now and then, download it under a new name and move it
+over the old one; IAMS notices without a restart. To save space, the file keeps 52
+of the 160 bits of each hash. Every leaked password is still found, and about one
+in two million others is taken for a leaked one.
 
 ### Keep the parts of IAMS apart
 
@@ -314,7 +322,7 @@ iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
 iams test-email       -c iams.toml --to ADDRESS   check the [email] settings
 iams download-breached-passwords OUT    fetch the Have I Been Pwned list
-iams import-breached-passwords IN OUT   convert a plain password list for screening
+iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP text file
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
 ```

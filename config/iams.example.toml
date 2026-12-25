@@ -61,8 +61,9 @@ passkeys = "offer"
 # hash, never the password; "off" sends nothing.
 breached_passwords = "online"
 # A local copy, used instead: nothing leaves this server. Create it with
-# `iams download-breached-passwords` or `iams import-breached-passwords`.
-# breached_passwords_file = "/var/lib/iams/pwnedpasswords.txt"
+# `iams download-breached-passwords` (about 8 GB, or 300 MB with
+# `--min-count 100`) or `iams import-breached-passwords`.
+# breached_passwords_file = "/var/lib/iams/pwned.list"
 # OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
 argon2_memory_kib = 19456
 argon2_iterations = 2

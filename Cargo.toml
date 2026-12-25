@@ -74,7 +74,7 @@ tower-http = { version = "0.6", features = ["limit", "timeout", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # HTTPS client for Have I Been Pwned lookups. No redirects, cookies or gzip.
-ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["derive"] }

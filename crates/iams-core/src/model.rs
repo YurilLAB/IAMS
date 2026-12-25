@@ -213,10 +213,6 @@ pub struct User {
     /// Passwords tried through such links.
     #[serde(default)]
     pub link_proofs: LinkProofs,
-    /// The user was told that their password has leaked: don't tell them
-    /// again before this Unix time.
-    #[serde(default)]
-    pub breach_alert_after: u64,
     /// Unix time.
     pub created_at: u64,
     /// Unix time.
@@ -250,7 +246,6 @@ impl User {
             previous_password: None,
             alert_links_after: 0,
             link_proofs: LinkProofs::default(),
-            breach_alert_after: 0,
             created_at: now,
             updated_at: now,
             version: 0,

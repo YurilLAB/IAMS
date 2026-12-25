@@ -674,6 +674,14 @@ async fn a_leaked_password_is_reported_once_a_month() {
         sign_in(&h, PASSWORD, browser("home")).await;
     }
     assert_eq!(inbox.kinds(), [AlertKind::BreachedPassword]);
+    // Whoever steals the user records must not learn whose password is on a
+    // list and so worth cracking.
+    let mut known = h.user.clone();
+    let now = load(&h.p, &h).await;
+    known.version = now.version;
+    known.updated_at = now.updated_at;
+    known.known_devices = now.known_devices.clone();
+    assert_eq!(format!("{now:?}"), format!("{known:?}"));
     h.clock.advance(30 * 24 * 3600);
     sign_in(&h, PASSWORD, browser("home")).await;
     assert_eq!(inbox.kinds().len(), 2);

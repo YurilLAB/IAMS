@@ -198,6 +198,7 @@ pub async fn build(cfg: &Config) -> Result<Running, StartupError> {
     };
     let provider = Provider {
         breached: password_screen(cfg)?,
+        screened: Arc::default(),
         alerts: mailer
             .clone()
             .map(|m| Arc::new(m) as Arc<dyn iams_oidc::alert::AlertSink>),

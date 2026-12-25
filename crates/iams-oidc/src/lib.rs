@@ -34,6 +34,7 @@ pub mod discovery;
 pub mod introspect;
 pub mod login;
 pub mod passkey;
+pub mod screened;
 pub mod token;
 
 /// Standard OIDC scope.
@@ -196,6 +197,8 @@ pub struct Provider {
     pub audit: Arc<AuditLog>,
     /// Passwords known to attackers, if a list is configured.
     pub breached: Option<Arc<dyn PasswordScreen>>,
+    /// Answers from `breached` that are still good.
+    pub screened: Arc<screened::Screened>,
     /// Where security alerts go, if anywhere.
     pub alerts: Option<Arc<dyn alert::AlertSink>>,
     /// Settings.
@@ -245,6 +248,37 @@ impl Provider {
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?
             .map_err(|e| ProviderError::Internal(format!("breached-password list: {e}")))
+    }
+
+    /// [`Self::screen_password`] for the password `user` has just signed in
+    /// with, which usually has been looked up before.
+    pub(crate) async fn screen_current_password(
+        &self,
+        user: &iams_core::model::User,
+        password: &str,
+    ) -> Result<Screening, ProviderError> {
+        let (Some(list), Some(hash)) = (self.breached.clone(), user.password_hash.clone()) else {
+            return Ok(Screening::NotFound);
+        };
+        let (known, id, password) = (self.screened.clone(), user.id, password.to_string());
+        tokio::task::spawn_blocking(move || {
+            // Asked first: if the list is replaced during the lookup, the
+            // answer is filed under the old one and never used.
+            let Some(edition) = list.edition()? else {
+                return list.screen(&password);
+            };
+            if let Some(answer) = known.get(id, &hash, &edition) {
+                return Ok(answer);
+            }
+            let answer = list.screen(&password)?;
+            known.put(id, &hash, &edition, answer);
+            Ok(answer)
+        })
+        .await
+        .map_err(|e| ProviderError::Internal(e.to_string()))?
+        .map_err(|e: std::io::Error| {
+            ProviderError::Internal(format!("breached-password list: {e}"))
+        })
     }
 
     /// Hash a secret off the async runtime.

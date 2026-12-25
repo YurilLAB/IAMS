@@ -18,7 +18,8 @@ async fn setup_screening(extra: &str) -> (T, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("breached.txt");
     let list = format!("{LEAKED}\n{extra}\n");
-    import(list.as_bytes(), std::fs::File::create(&path).unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    import(list.as_bytes(), list.len() as u64, file).unwrap();
     let t = setup_with(|mut s| {
         s.provider.breached = Some(Arc::new(BreachedPasswords::open(&path).unwrap()));
         s

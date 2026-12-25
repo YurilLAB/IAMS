@@ -343,32 +343,11 @@ impl Provider {
     }
 
     /// Tell the owner, now and then, that attackers know their password.
-    pub(crate) async fn alert_breached_password(
-        &self,
-        user: UserId,
-        visitor: &Visitor,
-    ) -> Result<(), ProviderError> {
-        if self.alerts.is_none() {
-            return Ok(());
+    pub(crate) async fn alert_breached_password(&self, user: &User, visitor: &Visitor) {
+        let again_at = self.now().saturating_add(BREACH_REMINDER_SECS);
+        if self.alerts.is_some() && self.screened.remind(user.id, self.now(), again_at) {
+            self.alert(user, AlertKind::BreachedPassword, visitor).await;
         }
-        let now = self.now();
-        let Some(mut user) = self.store.user(user).await? else {
-            return Ok(());
-        };
-        if now < user.breach_alert_after {
-            return Ok(());
-        }
-        user.breach_alert_after = now.saturating_add(BREACH_REMINDER_SECS);
-        match self.store.update_user(user.clone()).await {
-            Ok(()) => {
-                self.alert(&user, AlertKind::BreachedPassword, visitor)
-                    .await
-            }
-            // Someone else wrote first; the next sign-in will do.
-            Err(StoreError::Conflict(_) | StoreError::NotFound) => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
     }
 
     /// Check a link. Changes nothing: mail scanners open links on their own.

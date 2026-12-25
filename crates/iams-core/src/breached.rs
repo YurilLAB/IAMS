@@ -4,17 +4,27 @@
 //! leaked. This looks a password up in a local file, so neither it nor any
 //! part of its hash is ever sent to a third party.
 //!
-//! The file is the one the official Have I Been Pwned downloader writes
-//! (`haveibeenpwned-downloader pwnedpasswords --single`): one `SHA1:COUNT`
-//! per line, sorted by hash. It is far too big to load, so lookups are a
-//! binary search on disk, a few dozen small reads. The hash is only a lookup
-//! key; stored passwords are always Argon2id.
+//! The file is best a compact list (see `compact.rs`), which takes one read
+//! per lookup. The text file that the official Have I Been Pwned downloader
+//! writes (`haveibeenpwned-downloader pwnedpasswords --single`), with one
+//! `SHA1:COUNT` per line, sorted by hash, works as it is, but it is eleven times
+//! as big and takes a few dozen reads to search. [`import`] turns one into the
+//! other. Either way the hash is only a lookup key; stored passwords are always
+//! Argon2id.
 
-use std::fs::File;
+mod compact;
+
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
+use parking_lot::Mutex;
 use sha1::{Digest, Sha1};
+
+pub use compact::ListWriter;
+use compact::{CompactList, Sorted, bits_for};
 
 type Hash = [u8; 20];
 
@@ -42,6 +52,13 @@ pub enum Screening {
 pub trait PasswordScreen: Send + Sync + std::fmt::Debug {
     /// Look up one password.
     fn screen(&self, password: &str) -> io::Result<Screening>;
+
+    /// Names what answers are based on right now. An answer about the same
+    /// password can be reused for as long as this stays the same; `None`
+    /// means never.
+    fn edition(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 impl PasswordScreen for BreachedPasswords {
@@ -52,19 +69,56 @@ impl PasswordScreen for BreachedPasswords {
             Screening::NotFound
         })
     }
+
+    fn edition(&self) -> io::Result<Option<String>> {
+        Ok(Some(format!("{:?}", self.current()?.version)))
+    }
 }
 
 /// A breached-password file.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BreachedPasswords {
     path: PathBuf,
+    loaded: Mutex<Loaded>,
 }
 
-/// Outcome of [`import`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Imported {
-    /// Distinct passwords written.
-    pub passwords: usize,
+/// What was at the path when it was last opened.
+#[derive(Debug, Clone)]
+struct Loaded {
+    version: Version,
+    list: Arc<List>,
+}
+
+#[derive(Debug)]
+enum List {
+    Compact(CompactList),
+    Text,
+}
+
+/// Tells one file from another that replaced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device and inode, where there are such things.
+    id: (u64, u64),
+}
+
+impl Version {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let id = (0, 0);
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            id,
+        }
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -89,42 +143,6 @@ pub fn sha1_hex(password: &str) -> String {
 /// Number of five-digit hash prefixes, the unit in which Have I Been Pwned
 /// serves its list.
 pub const PREFIXES: u32 = 1 << 20;
-
-/// Where to carry on with an interrupted download into `file`, whose lines
-/// were written in hash order: the first prefix that may be incomplete, and
-/// the length to cut the file to before writing that prefix again.
-pub fn resume_point<R: Read + Seek>(file: &mut R) -> io::Result<(u32, u64)> {
-    let len = file.seek(SeekFrom::End(0))?;
-    // The last line may have been cut short, so go by the last whole one.
-    let mut tail = Vec::new();
-    let from = len.saturating_sub(4 * MAX_LINE);
-    file.seek(SeekFrom::Start(from))?;
-    file.read_to_end(&mut tail)?;
-    let mut whole: Vec<&[u8]> = tail.split_inclusive(|b| *b == b'\n').collect();
-    if whole.last().is_some_and(|l| !l.ends_with(b"\n")) {
-        whole.pop();
-    }
-    if from > 0 && !whole.is_empty() {
-        whole.remove(0);
-    }
-    let Some(last) = whole.last() else {
-        return Ok((0, 0));
-    };
-    let hash = parse_line(last)?;
-    let prefix = u32::from_be_bytes([0, hash[0], hash[1], hash[2]]) >> 4;
-    // First line of that prefix.
-    let mut first = [0; 20];
-    first[..3].copy_from_slice(&(prefix << 4).to_be_bytes()[1..]);
-    let (mut lo, mut hi) = (0, len);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match line_from(file, mid) {
-            Ok(Some((start, end, hash))) if start < hi && hash < first => lo = end,
-            _ => hi = mid,
-        }
-    }
-    Ok((prefix, lo))
-}
 
 fn parse_line(line: &[u8]) -> io::Result<Hash> {
     let bad = || invalid("expected lines of the form SHA1:COUNT (is this an NTLM list?)");
@@ -199,74 +217,154 @@ fn search<R: Read + Seek>(file: &mut R, len: u64, wanted: &Hash) -> io::Result<b
     Ok(false)
 }
 
-impl BreachedPasswords {
-    /// Use the file at `path`, after checking its format and spot-checking
-    /// that it is sorted by hash. In a list sorted any other way (such as
-    /// HIBP's "by prevalence") lookups would quietly find nothing.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let mut previous: Option<(u64, Hash)> = None;
-        for i in 0..ORDER_SAMPLES {
-            let offset = u64::try_from(u128::from(len) * u128::from(i) / u128::from(ORDER_SAMPLES))
-                .unwrap_or(u64::MAX);
-            let Some((start, _, hash)) = line_from(&mut file, offset)? else {
-                break;
-            };
-            if previous.is_some_and(|(at, h)| at != start && h >= hash) {
-                return Err(invalid("the list is not sorted by hash"));
-            }
-            previous = Some((start, hash));
+/// Check that a text list has the right format, and spot-check that it is sorted
+/// by hash. In a list sorted any other way (such as HIBP's "by prevalence")
+/// lookups would quietly find nothing.
+fn check_text(file: &mut File, len: u64) -> io::Result<()> {
+    let mut previous: Option<(u64, Hash)> = None;
+    for i in 0..ORDER_SAMPLES {
+        let offset = u64::try_from(u128::from(len) * u128::from(i) / u128::from(ORDER_SAMPLES))
+            .unwrap_or(u64::MAX);
+        let Some((start, _, hash)) = line_from(file, offset)? else {
+            break;
+        };
+        if previous.is_some_and(|(at, h)| at != start && h >= hash) {
+            return Err(invalid("the list is not sorted by hash"));
         }
-        if previous.is_none() {
+        previous = Some((start, hash));
+    }
+    if previous.is_none() {
+        return Err(invalid("the list is empty"));
+    }
+    Ok(())
+}
+
+fn load(path: &Path) -> io::Result<Loaded> {
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let mut start = Vec::new();
+    (&mut file)
+        .take(compact::MAGIC.len() as u64)
+        .read_to_end(&mut start)?;
+    let list = if start == compact::MAGIC {
+        let list = CompactList::open(file)?;
+        if list.passwords() == 0 {
             return Err(invalid("the list is empty"));
         }
+        List::Compact(list)
+    } else {
+        check_text(&mut file, meta.len())?;
+        List::Text
+    };
+    Ok(Loaded {
+        version: Version::of(&meta),
+        list: Arc::new(list),
+    })
+}
+
+impl BreachedPasswords {
+    /// Use the file at `path`, compact or text, after checking it.
+    pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             path: path.to_path_buf(),
+            loaded: Mutex::new(load(path)?),
         })
     }
 
+    /// The list as it is now. The path is looked at every time (which takes no
+    /// disk access), so an updated list can be moved into place without a
+    /// restart, and one that disappears is an error.
+    fn current(&self) -> io::Result<Loaded> {
+        let mut loaded = self.loaded.lock();
+        if loaded.version != Version::of(&fs::metadata(&self.path)?) {
+            *loaded = load(&self.path)?;
+        }
+        Ok(loaded.clone())
+    }
+
     /// Whether `password` is on the list. Reads the disk: call it off the
-    /// async runtime. The file is reopened every time, so an updated list can
-    /// be moved into place without a restart.
+    /// async runtime.
     pub fn contains(&self, password: &str) -> io::Result<bool> {
-        let mut file = File::open(&self.path)?;
-        let len = file.metadata()?.len();
-        search(&mut file, len, &sha1(password.as_bytes()))
+        let hash = sha1(password.as_bytes());
+        let current = self.current()?;
+        match &*current.list {
+            List::Compact(list) => list.contains(&hash),
+            List::Text => {
+                let mut file = File::open(&self.path)?;
+                let len = file.metadata()?.len();
+                search(&mut file, len, &hash)
+            }
+        }
+    }
+
+    /// For people: what kind of list this is.
+    pub fn describe(&self) -> io::Result<String> {
+        Ok(match &*self.current()?.list {
+            List::Compact(l) if l.min_count() > 1 => format!(
+                "{} passwords seen at least {} times",
+                l.passwords(),
+                l.min_count()
+            ),
+            List::Compact(l) => format!("{} passwords", l.passwords()),
+            List::Text => "text list, slow to search: `iams import-breached-passwords` makes a \
+                           faster and much smaller copy"
+                .into(),
+        })
     }
 }
 
-/// Turn a plain list of passwords, one per line, into a file that
-/// [`BreachedPasswords::open`] accepts.
-pub fn import(input: impl Read, output: impl Write) -> io::Result<Imported> {
-    let mut hashes: Vec<Hash> = Vec::new();
-    let mut input = BufReader::new(input);
+/// Turn a list into the compact form. `input` holds `len` bytes: either one
+/// plain password per line, or `SHA1:COUNT` lines sorted by hash. Returns the
+/// number of distinct passwords.
+pub fn import(input: impl Read, len: u64, output: impl Write) -> io::Result<u64> {
+    let mut input = BufReader::with_capacity(1 << 20, input);
+    let output = BufWriter::with_capacity(1 << 20, output);
     let mut line = Vec::new();
-    // Bytes, not strings: real lists contain passwords in assorted encodings.
-    while {
-        line.clear();
-        input.read_until(b'\n', &mut line)? != 0
-    } {
-        // Only the line ending is dropped; spaces can be part of a password.
-        let password = line.strip_suffix(b"\n").unwrap_or(&line);
-        let password = password.strip_suffix(b"\r").unwrap_or(password);
-        if !password.is_empty() {
-            hashes.push(sha1(password));
+    input.read_until(b'\n', &mut line)?;
+    // A password list could conceivably start with something that looks like
+    // this; its other lines will not, which is an error below.
+    let hashed = line.get(40) == Some(&b':') && parse_line(&line).is_ok();
+    let done = if hashed {
+        // About how many there are decides nothing but the size of blocks.
+        let bits = bits_for(len / line.len() as u64);
+        let mut sorted = Sorted::new(ListWriter::new(output, bits, 1)?);
+        while !line.trim_ascii().is_empty() {
+            sorted.add(parse_line(&line)?)?;
+            line.clear();
+            input.read_until(b'\n', &mut line)?;
         }
-    }
-    hashes.sort_unstable();
-    hashes.dedup();
-    let mut output = BufWriter::new(output);
-    for h in &hashes {
-        for b in h {
-            write!(output, "{b:02X}")?;
+        if input.read(&mut [0])? != 0 {
+            return Err(invalid("empty line in the middle of the list"));
         }
-        output.write_all(b":1\n")?;
+        sorted.finish()?.0
+    } else {
+        let mut hashes: Vec<Hash> = Vec::new();
+        // Bytes, not strings: real lists contain passwords in assorted
+        // encodings.
+        while !line.is_empty() {
+            // Only the line ending is dropped; spaces can be part of a
+            // password.
+            let password = line.strip_suffix(b"\n").unwrap_or(&line);
+            let password = password.strip_suffix(b"\r").unwrap_or(password);
+            if !password.is_empty() {
+                hashes.push(sha1(password));
+            }
+            line.clear();
+            input.read_until(b'\n', &mut line)?;
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        let bits = bits_for(hashes.len() as u64);
+        let mut sorted = Sorted::new(ListWriter::new(output, bits, 1)?);
+        for h in hashes {
+            sorted.add(h)?;
+        }
+        sorted.finish()?.0
+    };
+    if done == 0 {
+        return Err(invalid("the list is empty"));
     }
-    output.flush()?;
-    Ok(Imported {
-        passwords: hashes.len(),
-    })
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -284,11 +382,7 @@ mod tests {
     fn reads_the_hibp_format() {
         // Known SHA-1 values, counts of different widths, CRLF line endings.
         let dir = tempfile::tempdir().unwrap();
-        let list = "0000000A1D4B746FAA3FD526FF6D5BC8052FDB38:16\r\n\
-                    5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:52256179\r\n\
-                    7C4A8D09CA3762AF61E59520943DC26494F8941B:209972844\r\n\
-                    F7C3BC1D808E04732ADF679965CCC34CA7AE3441:3\r\n";
-        let b = BreachedPasswords::open(&write(&dir, list.as_bytes())).unwrap();
+        let b = BreachedPasswords::open(&write(&dir, HIBP.as_bytes())).unwrap();
         assert!(b.contains("password").unwrap());
         assert!(b.contains("123456").unwrap());
         assert!(b.contains("123456789").unwrap());
@@ -320,16 +414,20 @@ mod tests {
     fn a_file_that_disappears_is_an_error_not_a_pass() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(&dir, b"5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:5\n");
-        let b = BreachedPasswords::open(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert!(b.contains("password").is_err());
+        for list in [HIBP.as_bytes(), &imported(b"password").unwrap().1] {
+            fs::write(&path, list).unwrap();
+            let b = BreachedPasswords::open(&path).unwrap();
+            assert!(b.contains("password").unwrap());
+            fs::remove_file(&path).unwrap();
+            assert!(b.contains("password").is_err() && b.edition().is_err());
+        }
     }
 
     #[test]
     fn import_keeps_passwords_exactly() {
-        let mut out = Vec::new();
         let list = b" leading space\r\ntab\t\nhunter2\nhunter2\n\ncaf\xe9\nlast";
-        assert_eq!(import(&list[..], &mut out).unwrap().passwords, 5);
+        let (n, out) = imported(list).unwrap();
+        assert_eq!(n, 5);
         let dir = tempfile::tempdir().unwrap();
         let b = BreachedPasswords::open(&write(&dir, &out)).unwrap();
         for p in [" leading space", "tab\t", "hunter2", "last"] {
@@ -348,35 +446,64 @@ mod tests {
         );
     }
 
+    const HIBP: &str = "0000000A1D4B746FAA3FD526FF6D5BC8052FDB38:16\r\n\
+                        5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:52256179\r\n\
+                        7C4A8D09CA3762AF61E59520943DC26494F8941B:209972844\r\n\
+                        F7C3BC1D808E04732ADF679965CCC34CA7AE3441:3\r\n";
+
+    fn imported(list: &[u8]) -> io::Result<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        Ok((import(list, list.len() as u64, &mut out)?, out))
+    }
+
     #[test]
-    fn an_interrupted_download_resumes_at_the_right_place() {
-        // Prefixes 00000, 00001, 00001, 0000F, FFFFF, with counts of
-        // different lengths.
-        let line = |prefix: &str, rest: char, n: u32| {
-            format!("{prefix}{}:{n}\n", rest.to_string().repeat(35))
-        };
-        let lines = [
-            line("00000", '1', 7),
-            line("00001", '0', 1),
-            line("00001", 'A', 123_456),
-            line("0000F", '3', 12),
-            line("FFFFF", 'F', 9_999_999),
-        ];
-        let full = lines.concat();
-        let at = |n: usize| lines[..n].concat().len() as u64;
-        // Whatever the cut, writing resumes at the start of the last prefix
-        // that has a whole line.
-        for cut in 0..=full.len() as u64 {
-            let mut c = io::Cursor::new(&full.as_bytes()[..cut as usize]);
-            let expected = match cut {
-                c if c < at(1) => (0, 0),
-                c if c < at(2) => (0, 0),
-                c if c < at(4) => (1, at(1)),
-                c if c < at(5) => (0xF, at(3)),
-                _ => (0xF_FFFF, at(4)),
-            };
-            assert_eq!(resume_point(&mut c).unwrap(), expected, "cut at {cut}");
+    fn a_text_list_can_be_made_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        for list in [HIBP, HIBP.trim_end()] {
+            let (n, out) = imported(list.as_bytes()).unwrap();
+            assert_eq!(n, 4);
+            let b = BreachedPasswords::open(&write(&dir, &out)).unwrap();
+            for p in ["password", "123456", "123456789"] {
+                assert!(b.contains(p).unwrap(), "{p}");
+            }
+            assert!(!b.contains("Password").unwrap());
+            assert_eq!(b.describe().unwrap(), "4 passwords");
         }
+        // Losing part of a list must not go unnoticed.
+        let lines: Vec<&str> = HIBP.split_inclusive('\n').collect();
+        for bad in [
+            [lines[1], lines[0]].concat(),
+            [lines[0], "hunter2\n"].concat(),
+            [lines[0], "\n", lines[1]].concat(),
+            [lines[0], &lines[1][..30]].concat(),
+            String::new(),
+            "\n\n".into(),
+        ] {
+            assert!(imported(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_can_be_replaced_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, &imported(b"hunter2\n").unwrap().1);
+        let b = BreachedPasswords::open(&path).unwrap();
+        let first = b.edition().unwrap();
+        assert!(b.contains("hunter2").unwrap() && !b.contains("password").unwrap());
+        assert_eq!(b.edition().unwrap(), first);
+        for new in [&imported(b"password\n").unwrap().1[..], HIBP.as_bytes()] {
+            let other = dir.path().join("new");
+            fs::write(&other, new).unwrap();
+            fs::rename(&other, &path).unwrap();
+            assert!(!b.contains("hunter2").unwrap() && b.contains("password").unwrap());
+            assert_ne!(b.edition().unwrap(), first);
+        }
+        // Half a list, as while copying over it.
+        let new = imported(b"password\n").unwrap().1;
+        fs::write(&path, &new[..new.len() / 2]).unwrap();
+        assert!(b.contains("password").is_err() && b.edition().is_err());
+        fs::write(&path, &new).unwrap();
+        assert!(b.contains("password").unwrap());
     }
 
     proptest! {
@@ -404,6 +531,11 @@ mod tests {
                 text.truncate(text.len() - end.len());
             }
             let dir = tempfile::tempdir().unwrap();
+            let compact = imported(text.as_bytes()).unwrap().1;
+            let c = BreachedPasswords::open(&write(&dir, &compact)).unwrap();
+            for p in listed.keys().chain(&others) {
+                prop_assert_eq!(c.contains(p).unwrap(), listed.contains_key(p), "{}", p);
+            }
             let b = BreachedPasswords::open(&write(&dir, text.as_bytes())).unwrap();
             for p in listed.keys().chain(&others) {
                 prop_assert_eq!(b.contains(p).unwrap(), listed.contains_key(p), "{}", p);

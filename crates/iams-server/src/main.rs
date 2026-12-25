@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use iams_core::Clock;
-use iams_core::breached;
+use iams_core::breached::{self, BreachedPasswords};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_crypto::random;
@@ -50,7 +50,7 @@ enum Command {
     /// Generate a client secret and its Argon2id hash.
     NewClientSecret,
     /// Download the whole Have I Been Pwned password list, free, for
-    /// `security.breached_passwords_file`: about 90 GB, or 3 GB with
+    /// `security.breached_passwords_file`: about 8 GB, or 300 MB with
     /// `--min-count 100`. If it is interrupted, run it again to carry on.
     DownloadBreachedPasswords {
         /// File to create.
@@ -75,11 +75,12 @@ enum Command {
         #[arg(long)]
         to: String,
     },
-    /// Convert a plain list of leaked passwords (one per line) for
-    /// `security.breached_passwords_file`. Not needed for a Have I Been
-    /// Pwned download, which can be used as it is.
+    /// Convert a list of leaked passwords for
+    /// `security.breached_passwords_file`: either plain passwords, one per
+    /// line, or the text file of Have I Been Pwned's own downloader, which
+    /// becomes eleven times smaller and much faster to search.
     ImportBreachedPasswords {
-        /// Plain-text list.
+        /// Text list.
         input: PathBuf,
         /// File to create.
         output: PathBuf,
@@ -161,7 +162,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 &cfg.security.breached_passwords_file,
                 cfg.security.breached_passwords,
             ) {
-                (Some(path), _) => println!("leaked passwords: refused, using {}", path.display()),
+                (Some(path), _) => {
+                    let about = BreachedPasswords::open(path)
+                        .and_then(|list| list.describe())
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    println!(
+                        "leaked passwords: refused, using {} ({about})",
+                        path.display()
+                    );
+                }
                 (None, BreachedPasswordsMode::Online) => println!(
                     "leaked passwords: refused, asking {} (it is never told the password)",
                     cfg.security.breached_passwords_url
@@ -251,10 +260,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let from = std::fs::File::open(&input).map_err(|e| describe(&input, e))?;
             // Never overwrite: `output` may be a list already in use.
             let to = std::fs::File::create_new(&output).map_err(|e| describe(&output, e))?;
-            let done = breached::import(from, to).map_err(|e| describe(&output, e))?;
+            let len = from.metadata().map_err(|e| describe(&input, e))?.len();
+            let passwords = breached::import(from, len, to).map_err(|e| {
+                // Only what was created here, and it is of no use.
+                let _ = std::fs::remove_file(&output);
+                describe(&input, e)
+            })?;
             println!(
-                "ok: {} passwords; set security.breached_passwords_file = {:?}",
-                done.passwords, output
+                "ok: {passwords} passwords; set security.breached_passwords_file = {output:?}"
             );
             Ok(())
         }
@@ -300,7 +313,7 @@ fn download_list(output: &Path, opts: &DownloadOptions) -> Result<(), String> {
     let started = Instant::now();
     let mut first = None;
     let mut reported = 0;
-    hibp::download(output, opts, |done| {
+    let passwords = hibp::download(output, opts, |done| {
         // Speed is measured from here, so resuming does not look fast.
         let first = *first.get_or_insert((done, started.elapsed()));
         let percent = u64::from(done) * 100 / u64::from(opts.ranges);
@@ -312,14 +325,20 @@ fn download_list(output: &Path, opts: &DownloadOptions) -> Result<(), String> {
             eprintln!("{percent}% done, about {left:.0} min left");
         }
     })
-    .map_err(|e| {
-        let hint = match e.kind() {
-            std::io::ErrorKind::AlreadyExists => "Choose another name to download it afresh",
-            _ => "Run the same command again to carry on",
-        };
-        format!("{}: {e}. {hint}", output.display())
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
+            "{}: {e}. Choose another name to download it afresh",
+            output.display()
+        ),
+        std::io::ErrorKind::InvalidInput => {
+            format!("{}: {e}", hibp::partial_path(output).display())
+        }
+        _ => format!(
+            "{}: {e}. Run the same command again to carry on",
+            output.display()
+        ),
     })?;
-    println!("ok: set security.breached_passwords_file = {output:?}");
+    println!("ok: {passwords} passwords; set security.breached_passwords_file = {output:?}");
     Ok(())
 }
 

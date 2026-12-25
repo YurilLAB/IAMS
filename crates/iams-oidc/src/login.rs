@@ -337,7 +337,7 @@ impl Provider {
         password: &str,
         visitor: &Visitor,
     ) -> Result<(), ProviderError> {
-        let outcome = match self.screen_password(password).await {
+        let outcome = match self.screen_current_password(user, password).await {
             // An online list being unreachable is logged where it happens; it
             // would only drown out this log.
             Ok(Screening::NotFound | Screening::Unavailable) => return Ok(()),
@@ -351,7 +351,7 @@ impl Provider {
                 .detail("mfa_enabled", user.mfa.enabled()),
         )?;
         if outcome == Outcome::Success {
-            self.alert_breached_password(user.id, visitor).await?;
+            self.alert_breached_password(user, visitor).await;
         }
         Ok(())
     }

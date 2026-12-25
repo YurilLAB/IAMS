@@ -105,6 +105,31 @@ owner opens link ─► question ─POST► everyone signed out ─POST + passwo
   browser. The cookie proves nothing and grants nothing: it only decides
   whether a sign-in is worth a message.
 
+## Leaked passwords
+
+```text
+password + its hash ─► answer remembered? ─yes─► done, nothing read
+                              │ no
+                              ▼
+              first 20 bits ─► index in memory ─► read one block ─► checksum, search
+```
+
+SHA-1 values are evenly spread, so the first bits of one say where it is in a
+sorted list. A compact list (`iams-core/src/breached/compact.rs`) divides the hashes
+into 2^20 blocks of about 2,000, stores 32 more bits of each, and ends with the
+length of every block. The lengths are loaded at start-up; a lookup is one read of
+about 8 KB.
+
+- Each block has a checksum that covers its number, and the index has one too. A
+  damaged or half-copied file is an error, not "not leaked".
+- Blocks can be read back without the index, so a download that was cut off carries
+  on after the last whole block.
+- The path is checked (not read) on every use, so a new list can be moved into place
+  while IAMS runs.
+- Answers about current passwords are remembered in memory, tied to the stored
+  Argon2id hash and the list they came from (or the day, for the online service).
+  Neither is ever written down.
+
 ## Storage
 
 `iams_core::Store` is an async trait. Its security-relevant guarantees are
