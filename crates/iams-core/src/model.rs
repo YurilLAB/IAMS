@@ -52,6 +52,46 @@ pub struct TotpEnrollment {
 /// Most passkeys one account can hold.
 pub const MAX_PASSKEYS: usize = 20;
 
+/// Most browsers remembered per account; the least recently used goes first.
+pub const MAX_KNOWN_DEVICES: usize = 10;
+
+/// How long a replaced password can still be used as proof, together with an
+/// emailed link, to take an account back (see [`User::change_password`]).
+pub const PREVIOUS_PASSWORD_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// A browser the user has completed a sign-in with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownDevice {
+    /// Fingerprint of the browser's device cookie, specific to this account.
+    pub fingerprint: String,
+    /// Unix time.
+    pub last_seen: u64,
+}
+
+/// Wrong passwords allowed per hour on the page a security alert links to.
+pub const MAX_LINK_PROOFS: u32 = 5;
+const LINK_PROOF_WINDOW: u64 = 60 * 60;
+
+/// Attempts to prove ownership through an alert link. Counted apart from the
+/// sign-in lockout: an intruder can trigger that one at will, and must not be
+/// able to keep the owner from taking the account back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkProofs {
+    /// Attempts in the current window.
+    pub count: u32,
+    /// When the window started.
+    pub since: u64,
+}
+
+/// The password an account had before it was changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousPassword {
+    /// Argon2id PHC string.
+    pub hash: String,
+    /// Not accepted from this Unix time on.
+    pub until: u64,
+}
+
 /// A registered WebAuthn credential. Nothing here is secret: the private key
 /// never leaves the user's device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +107,10 @@ pub struct Passkey {
     /// The passkey can be synced between devices (a password manager or
     /// platform account) rather than being bound to one piece of hardware.
     pub synced: bool,
+    /// How browsers can reach it (`internal`, `hybrid`, `usb`, ...). Only a
+    /// hint: it lets a computer offer "use your phone" straight away.
+    #[serde(default)]
+    pub transports: Vec<String>,
     /// Unix time.
     pub created_at: u64,
     /// Unix time.
@@ -157,6 +201,22 @@ pub struct User {
     /// everywhere", which makes JWT access tokens revocable in practice.
     #[serde(default)]
     pub tokens_valid_after: u64,
+    /// Browsers this user has signed in with; any other one raises an alert.
+    #[serde(default)]
+    pub known_devices: Vec<KnownDevice>,
+    /// The last password, for a few days after it was changed.
+    #[serde(default)]
+    pub previous_password: Option<PreviousPassword>,
+    /// Links in security alerts sent before this Unix time no longer work.
+    #[serde(default)]
+    pub alert_links_after: u64,
+    /// Passwords tried through such links.
+    #[serde(default)]
+    pub link_proofs: LinkProofs,
+    /// The user was told that their password has leaked: don't tell them
+    /// again before this Unix time.
+    #[serde(default)]
+    pub breach_alert_after: u64,
     /// Unix time.
     pub created_at: u64,
     /// Unix time.
@@ -186,6 +246,11 @@ impl User {
             pending_since: None,
             locked_until: None,
             tokens_valid_after: 0,
+            known_devices: Vec::new(),
+            previous_password: None,
+            alert_links_after: 0,
+            link_proofs: LinkProofs::default(),
+            breach_alert_after: 0,
             created_at: now,
             updated_at: now,
             version: 0,
@@ -206,6 +271,78 @@ impl User {
     pub fn revoke_access_tokens(&mut self, now: u64) {
         self.tokens_valid_after = self.tokens_valid_after.max(now);
         self.updated_at = now;
+    }
+
+    /// Set a new password. With `keep_previous`, the old one stays usable for
+    /// [`PREVIOUS_PASSWORD_SECS`] as *proof of ownership* (never to sign in),
+    /// so that someone who breaks in and changes the password does not leave
+    /// the real owner with nothing to prove who they are. Changing it several
+    /// times keeps the oldest, or an intruder could push it out.
+    pub fn change_password(&mut self, hash: String, now: u64, keep_previous: bool) {
+        let old = self.password_hash.replace(hash);
+        self.expire_previous_password(now);
+        if keep_previous && self.previous_password.is_none() {
+            self.previous_password = old.map(|hash| PreviousPassword {
+                hash,
+                until: now.saturating_add(PREVIOUS_PASSWORD_SECS),
+            });
+        }
+        self.updated_at = now;
+    }
+
+    /// Forget the previous password once its time is up.
+    pub fn expire_previous_password(&mut self, now: u64) {
+        if self
+            .previous_password
+            .as_ref()
+            .is_some_and(|p| now >= p.until)
+        {
+            self.previous_password = None;
+        }
+    }
+
+    /// Spend one attempt at proving ownership through an alert link, before
+    /// the password is checked. `false` when there are none left.
+    pub fn reserve_link_proof(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.link_proofs.since) >= LINK_PROOF_WINDOW {
+            self.link_proofs = LinkProofs {
+                count: 0,
+                since: now,
+            };
+        }
+        let left = self.link_proofs.count < MAX_LINK_PROOFS;
+        if left {
+            self.link_proofs.count += 1;
+        }
+        left
+    }
+
+    /// Note a completed sign-in from a browser. Returns whether it was
+    /// already known, and whether the record changed and needs saving.
+    pub fn remember_device(&mut self, fingerprint: &str, now: u64) -> (bool, bool) {
+        const DAY: u64 = 24 * 60 * 60;
+        if let Some(d) = self
+            .known_devices
+            .iter_mut()
+            .find(|d| d.fingerprint == fingerprint)
+        {
+            let stale = now.saturating_sub(d.last_seen) >= DAY;
+            if stale {
+                d.last_seen = now;
+            }
+            return (true, stale);
+        }
+        if self.known_devices.len() >= MAX_KNOWN_DEVICES
+            && let Some(oldest) =
+                (0..self.known_devices.len()).min_by_key(|i| self.known_devices[*i].last_seen)
+        {
+            self.known_devices.swap_remove(oldest);
+        }
+        self.known_devices.push(KnownDevice {
+            fingerprint: fingerprint.to_string(),
+            last_seen: now,
+        });
+        (false, true)
     }
 
     /// Clear lockout state (administrative unlock).
@@ -360,6 +497,12 @@ impl OAuthClient {
     pub fn is_public(&self) -> bool {
         matches!(self.kind, ClientKind::Public)
     }
+
+    /// Whether the client can call IAMS's own APIs (it may request an
+    /// `iams:` scope), and is therefore worth far more to an attacker.
+    pub fn is_trusted(&self) -> bool {
+        self.allowed_scopes.iter().any(|s| s.starts_with("iams:"))
+    }
 }
 
 /// Where a browser sign-in currently stands.
@@ -372,6 +515,10 @@ pub enum LoginStage {
     SecondFactor {
         /// The authenticated user.
         user_id: UserId,
+        /// When the password was accepted. Changing it or signing out
+        /// everywhere ends sign-ins that are only half done, too.
+        #[serde(default)]
+        password_at: u64,
     },
     /// Fully signed in; the browser is being offered (or told) to register a
     /// passkey before returning to the application.
@@ -385,6 +532,19 @@ pub enum LoginStage {
         /// The sign-in cannot be finished without registering.
         required: bool,
     },
+}
+
+impl LoginStage {
+    /// Whether both are the same step for the same user, reached at whatever
+    /// time.
+    pub fn same_step(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SecondFactor { user_id: a, .. }, Self::SecondFactor { user_id: b, .. }) => {
+                a == b
+            }
+            _ => self == other,
+        }
+    }
 }
 
 /// A validated `/authorize` request waiting for the user to sign in.
@@ -574,5 +734,38 @@ mod tests {
         // A crashed request must not shrink the budget forever.
         assert!(u.reserve_attempt(11 + PENDING_ATTEMPT_TTL, &policy));
         assert!(!u.is_locked(11 + PENDING_ATTEMPT_TTL));
+    }
+
+    #[test]
+    fn devices_are_remembered_up_to_a_limit() {
+        let mut u = User::new(TenantId::generate(), "a".into(), 0);
+        assert_eq!(u.remember_device("a", 100), (false, true));
+        assert_eq!(u.remember_device("a", 200), (true, false), "no write");
+        assert_eq!(u.remember_device("a", 100 + 86_400), (true, true));
+        for i in 0..MAX_KNOWN_DEVICES as u64 {
+            u.remember_device(&format!("d{i}"), 200_000 + i);
+        }
+        assert_eq!(u.known_devices.len(), MAX_KNOWN_DEVICES);
+        assert!(!u.remember_device("a", 300_000).0, "oldest was dropped");
+        assert!(u.remember_device("d9", 300_000).0);
+    }
+
+    #[test]
+    fn the_previous_password_cannot_be_pushed_out() {
+        let mut u = User::new(TenantId::generate(), "a".into(), 0);
+        u.change_password("owner".into(), 100, true);
+        assert!(u.previous_password.is_none(), "there was none before");
+        u.change_password("intruder 1".into(), 200, true);
+        u.change_password("intruder 2".into(), 300, true);
+        let p = u.previous_password.clone().unwrap();
+        assert_eq!(p.hash, "owner");
+        assert_eq!(u.password_hash.as_deref(), Some("intruder 2"));
+        // Time's up.
+        u.change_password("later".into(), p.until, true);
+        assert_eq!(u.previous_password.unwrap().hash, "intruder 2");
+        let mut u = User::new(TenantId::generate(), "a".into(), 0);
+        u.change_password("a".into(), 1, false);
+        u.change_password("b".into(), 2, false);
+        assert!(u.previous_password.is_none());
     }
 }

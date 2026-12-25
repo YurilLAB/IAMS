@@ -17,13 +17,14 @@ use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
 use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
 use iams_mfa::{recovery, totp};
+use iams_oidc::alert::AlertKind;
 use iams_oidc::bearer::Authenticated;
 use iams_oidc::{PasskeyPolicy, Provider, SCOPE_ACCOUNT};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::Shared;
-use crate::http::{ApiError, ClientIp, authorization};
+use crate::http::{ApiError, ClientIp, Who, authorization};
 use crate::routes::UserView;
 
 /// Account routes.
@@ -147,10 +148,11 @@ struct ChangePassword {
 
 async fn change_password(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<ChangePassword>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let ip = visitor.ip.clone();
     let caller = caller(&s, &headers).await?.user;
     let req = body(json)?;
     let mut user = reserve_proof(&s, &caller).await?;
@@ -171,7 +173,9 @@ async fn change_password(
     }
     let now = s.provider.now();
     user.release_attempt();
-    user.password_hash = Some(s.provider.hash_secret(&req.new_password).await?);
+    let hash = s.provider.hash_secret(&req.new_password).await?;
+    // The old one only matters to someone with an alert's link.
+    user.change_password(hash, now, s.provider.alerts.is_some());
     user.revoke_access_tokens(now);
     s.provider.store.update_user(user.clone()).await?;
     // Sign out every other session.
@@ -180,6 +184,9 @@ async fn change_password(
         event(&user, "account.password_change", Outcome::Success, ip)
             .detail("revoked_refresh_tokens", revoked),
     )?;
+    s.provider
+        .alert(&user, AlertKind::PasswordChanged, &visitor)
+        .await;
     Ok(
         Json(json!({ "status": "password changed", "revoked_refresh_tokens": revoked }))
             .into_response(),
@@ -238,10 +245,11 @@ struct CodeBody {
 
 async fn totp_confirm(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let ip = visitor.ip.clone();
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
@@ -277,6 +285,9 @@ async fn totp_confirm(
     s.provider.store.update_user(user.clone()).await?;
     s.provider
         .record(event(&user, "mfa.totp_enrolled", Outcome::Success, ip))?;
+    s.provider
+        .alert(&user, AlertKind::TotpEnabled, &visitor)
+        .await;
     Ok(Json(json!({
         "status": "TOTP enabled",
         "recovery_codes": codes.plaintext,
@@ -287,10 +298,11 @@ async fn totp_confirm(
 
 async fn totp_disable(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let ip = visitor.ip.clone();
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
@@ -310,15 +322,19 @@ async fn totp_disable(
     s.provider.store.update_user(user.clone()).await?;
     s.provider
         .record(event(&user, "mfa.totp_disabled", Outcome::Success, ip))?;
+    s.provider
+        .alert(&user, AlertKind::TotpDisabled, &visitor)
+        .await;
     Ok(Json(json!({ "status": "TOTP disabled" })).into_response())
 }
 
 async fn regenerate_recovery_codes(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let ip = visitor.ip.clone();
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
@@ -345,6 +361,9 @@ async fn regenerate_recovery_codes(
         Outcome::Success,
         ip,
     ))?;
+    s.provider
+        .alert(&user, AlertKind::RecoveryCodesReplaced, &visitor)
+        .await;
     Ok(Json(json!({
         "recovery_codes": codes.plaintext,
         "note": "all previous recovery codes are now invalid",
@@ -404,10 +423,11 @@ async fn request_passkey(
 
 async fn remove_passkey(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    let ip = visitor.ip.clone();
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
     let mut user = auth.user;
@@ -428,6 +448,15 @@ async fn remove_passkey(
             .detail("name", &removed.name)
             .detail("remaining", user.mfa.passkeys.len()),
     )?;
+    s.provider
+        .alert(
+            &user,
+            AlertKind::PasskeyRemoved {
+                name: removed.name.clone(),
+            },
+            &visitor,
+        )
+        .await;
     Ok(
         Json(json!({ "status": "passkey removed", "remaining": user.mfa.passkeys.len() }))
             .into_response(),

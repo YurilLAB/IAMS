@@ -1,8 +1,29 @@
 //! Tenant administration API (`/admin/v1`).
 //!
-//! Every call needs an access token with the `iams:admin` scope *and* the
-//! caller must hold the specific permission, evaluated live against their
-//! current roles. Admins can never hand out permissions they do not hold.
+//! The API is split into areas that a break-in has to get through one by one:
+//!
+//! | Area | Scope | Opens |
+//! | --- | --- | --- |
+//! | users | `iams:admin:users` | accounts: create, disable, unlock, e-mail |
+//! | recovery | `iams:admin:recovery` | resetting someone's second factors |
+//! | roles | `iams:admin:roles` | defining and assigning roles |
+//! | clients | `iams:admin:clients` | registering applications |
+//!
+//! Every call has to pass all of these:
+//!
+//! 1. a token for **this area**; no token opens two;
+//! 2. a sign-in with a **second factor**, no more than a few hours ago;
+//! 3. the specific **permission**, checked live against the caller's roles.
+//!
+//! and every change, in addition:
+//!
+//! 4. a **recent** sign-in, so a stolen or refreshed token can only read;
+//! 5. room in the administrator's hourly **budget** of changes;
+//! 6. authority: nobody hands out permissions they don't hold, or touches an
+//!    account that holds more than they do.
+//!
+//! Changes that could be a foothold are also reported to the administrator
+//! whose account made them.
 
 use std::collections::BTreeSet;
 
@@ -10,20 +31,21 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::model::{ClientKind, OAuthClient, Role, User, UserStatus};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::{b64, random};
-use iams_oidc::SCOPE_ADMIN;
+use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::bearer::Authenticated;
+use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::app::Shared;
-use crate::http::{ApiError, ClientIp, authorization};
+use crate::http::{ApiError, Who, authorization};
 use crate::routes::UserView;
 
 /// Admin routes.
@@ -34,6 +56,7 @@ pub fn router() -> Router<Shared> {
         .route("/users/{id}/disable", post(disable_user))
         .route("/users/{id}/enable", post(enable_user))
         .route("/users/{id}/unlock", post(unlock_user))
+        .route("/users/{id}/email", put(set_email))
         .route("/users/{id}/mfa/reset", post(reset_mfa))
         .route("/users/{id}/roles", post(assign_role))
         .route("/users/{id}/roles/{role}", delete(remove_role))
@@ -45,18 +68,39 @@ pub fn router() -> Router<Shared> {
 struct Admin {
     auth: Authenticated,
     roles: Vec<Role>,
-    ip: Option<String>,
+    visitor: Visitor,
 }
 
 impl Admin {
-    async fn load(s: &Shared, headers: &HeaderMap, ip: Option<String>) -> Result<Self, ApiError> {
+    /// Authenticate a call to the area opened by `scope`.
+    async fn load(
+        s: &Shared,
+        headers: &HeaderMap,
+        visitor: Visitor,
+        scope: &'static str,
+    ) -> Result<Self, ApiError> {
         let auth = s
             .provider
-            .authenticate_bearer(authorization(headers), SCOPE_ADMIN)
+            .authenticate_bearer(authorization(headers), scope)
             .await?
             .map_err(ApiError::bearer)?;
+        let config = &s.provider.config;
+        if config.admin_requires_mfa && !auth.used_mfa() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "mfa_required",
+                "sign in with a passkey, or with a second factor, to use the admin API",
+            ));
+        }
+        if !auth.signed_in_recently(s.provider.now(), config.admin_session_max_age) {
+            return Err(login_required());
+        }
         let roles = s.provider.store.list_roles(auth.user.tenant_id).await?;
-        Ok(Self { auth, roles, ip })
+        Ok(Self {
+            auth,
+            roles,
+            visitor,
+        })
     }
 
     fn tenant(&self) -> iams_core::TenantId {
@@ -66,7 +110,7 @@ impl Admin {
     fn event(&self, action: &str, outcome: Outcome) -> Event {
         Event::new(self.auth.user.id.to_string(), action, outcome)
             .tenant(self.tenant())
-            .ip(self.ip.clone())
+            .ip(self.visitor.ip.clone())
             .detail("client_id", &self.auth.claims.client_id)
     }
 
@@ -84,6 +128,48 @@ impl Admin {
                 Err(ApiError::forbidden())
             }
         }
+    }
+
+    /// Everything a change needs on top of reading: the permission, a recent
+    /// sign-in, and room in the hourly budget.
+    fn require_change(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
+        self.require(s, permission)?;
+        let p = &s.provider;
+        if !self
+            .auth
+            .signed_in_recently(p.now(), p.config.step_up_max_age)
+        {
+            return Err(login_required());
+        }
+        if let Some(budget) = &s.admin_budget
+            && let Err(wait) = budget.spend(self.auth.user.id)
+        {
+            p.record(
+                self.event("authz.change_budget_spent", Outcome::Denied)
+                    .detail("permission", permission),
+            )?;
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_changes",
+                format!(
+                    "this account has made too many changes; try again in {} s",
+                    wait.as_secs().max(1)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Tell the administrator what their account just did. If it wasn't them,
+    /// the link in the message throws the intruder out.
+    async fn report(&self, s: &Shared, what: String) {
+        s.provider
+            .alert(
+                &self.auth.user,
+                AlertKind::AdminAction { what },
+                &self.visitor,
+            )
+            .await;
     }
 
     /// Escalation guard: the caller must already hold everything in `wanted`.
@@ -143,6 +229,14 @@ impl Admin {
     }
 }
 
+fn login_required() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "login_required",
+        "sign in again to do this (recent authentication required)",
+    )
+}
+
 fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     json.map(|Json(v)| v)
         .map_err(|e| ApiError::bad_request(e.body_text()))
@@ -150,10 +244,10 @@ fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
 
 async fn list_users(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
     let now = s.provider.now();
     let users: Vec<UserView> = s
@@ -180,13 +274,20 @@ struct CreateUser {
 
 async fn create_user(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<CreateUser>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::USERS_WRITE)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
     let req = body(json)?;
+    if !req.roles.is_empty() {
+        // Would let a token for one area reach into another.
+        return Err(ApiError::bad_request(
+            "create the user first, then assign roles with POST /users/{id}/roles and an \
+             iams:admin:roles token",
+        ));
+    }
     let now = s.provider.now();
 
     let username =
@@ -208,18 +309,6 @@ async fn create_user(
         s.check_new_password(pw, &user.username).await?;
         user.password_hash = Some(s.provider.hash_secret(pw).await?);
     }
-    if !req.roles.is_empty() {
-        admin.require(&s, builtin::ROLES_ASSIGN)?;
-        for name in &req.roles {
-            let role = admin
-                .roles
-                .iter()
-                .find(|r| &r.name == name)
-                .ok_or_else(|| ApiError::not_found("role"))?;
-            admin.require_covers(&s, role.permissions.iter())?;
-            user.roles.insert(role.id);
-        }
-    }
     s.provider.store.create_user(user.clone()).await?;
     s.provider.record(
         admin
@@ -231,13 +320,13 @@ async fn create_user(
 
 async fn set_status(
     s: Shared,
-    ip: Option<String>,
+    visitor: Visitor,
     headers: HeaderMap,
     id: String,
     status: UserStatus,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::USERS_WRITE)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
     let mut user = admin.user_in_tenant(&s, &id).await?;
     if user.id == admin.auth.user.id && status == UserStatus::Disabled {
         return Err(ApiError::bad_request("you cannot disable your own account"));
@@ -263,6 +352,12 @@ async fn set_status(
             .target(user.id)
             .detail("revoked_refresh_tokens", revoked),
     )?;
+    if status == UserStatus::Disabled {
+        // Also a way to lock out whoever could stop an intruder.
+        admin
+            .report(&s, format!("disabled the account {}", user.username))
+            .await;
+    }
     let user = s
         .provider
         .store
@@ -274,20 +369,20 @@ async fn set_status(
 
 async fn disable_user(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    set_status(s, ip, headers, id, UserStatus::Disabled).await
+    set_status(s, visitor, headers, id, UserStatus::Disabled).await
 }
 
 async fn enable_user(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    set_status(s, ip, headers, id, UserStatus::Active).await
+    set_status(s, visitor, headers, id, UserStatus::Active).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,13 +393,13 @@ struct AssignRole {
 
 async fn assign_role(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
     json: Result<Json<AssignRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::ROLES_ASSIGN)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    admin.require_change(&s, builtin::ROLES_ASSIGN)?;
     let req = body(json)?;
     let role = admin
         .roles
@@ -322,6 +417,9 @@ async fn assign_role(
             .target(user.id)
             .detail("role", &role.name),
     )?;
+    admin
+        .report(&s, format!("gave {} the role {}", user.username, role.name))
+        .await;
     Ok(Json(UserView::new(&user, s.provider.now())).into_response())
 }
 
@@ -346,10 +444,10 @@ impl From<&Role> for RoleView {
 
 async fn list_roles(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
     admin.require(&s, builtin::ROLES_READ)?;
     let roles: Vec<RoleView> = admin.roles.iter().map(RoleView::from).collect();
     Ok(Json(roles).into_response())
@@ -365,12 +463,12 @@ struct CreateRole {
 
 async fn create_role(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<CreateRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::ROLES_WRITE)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    admin.require_change(&s, builtin::ROLES_WRITE)?;
     let req = body(json)?;
     let name = validate::slug(&req.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let permissions = req
@@ -399,6 +497,9 @@ async fn create_role(
             .target(role.id)
             .detail("name", &role.name),
     )?;
+    admin
+        .report(&s, format!("created the role {}", role.name))
+        .await;
     Ok((StatusCode::CREATED, Json(RoleView::from(&role))).into_response())
 }
 
@@ -414,12 +515,12 @@ struct CreateClient {
 
 async fn create_client(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     json: Result<Json<CreateClient>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::CLIENTS_WRITE)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
     let req = body(json)?;
     let bad = |e: validate::InvalidInput| ApiError::bad_request(e.to_string());
     if req.redirect_uris.is_empty() || req.redirect_uris.len() > 20 {
@@ -439,6 +540,22 @@ async fn create_client(
         .map(|sc| validate::scope(sc))
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(bad)?;
+    if allowed_scopes.iter().any(|sc| sc.starts_with("iams:")) {
+        // Such an application collects tokens for IAMS itself from whoever
+        // can be talked into signing in to it. Creating one takes access to
+        // the server, whatever permissions the caller holds.
+        s.provider.record(
+            admin
+                .event("authz.trusted_client_blocked", Outcome::Denied)
+                .detail("name", req.name.chars().take(128).collect::<String>()),
+        )?;
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "applications with iams: scopes can only be added in the server's configuration file",
+        ));
+    }
+    let name = validate::display_text("name", &req.name).map_err(bad)?;
     let client_id = format!("c_{}", b64::encode(*random::bytes::<16>()));
     let (kind, secret) = if req.public {
         (ClientKind::Public, None)
@@ -456,7 +573,7 @@ async fn create_client(
         .create_client(OAuthClient {
             client_id: client_id.clone(),
             tenant_id: admin.tenant(),
-            name: validate::display_text("name", &req.name).map_err(bad)?,
+            name: name.clone(),
             kind,
             redirect_uris,
             allowed_scopes,
@@ -469,6 +586,9 @@ async fn create_client(
             .target(&client_id)
             .detail("public", req.public),
     )?;
+    admin
+        .report(&s, format!("registered the application {name}"))
+        .await;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -482,11 +602,11 @@ async fn create_client(
 
 async fn get_user(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
     let user = admin.user_in_tenant(&s, &id).await?;
     Ok(Json(UserView::new(&user, s.provider.now())).into_response())
@@ -494,12 +614,12 @@ async fn get_user(
 
 async fn unlock_user(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::USERS_WRITE)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
     let mut user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user)?;
     user.unlock(s.provider.now());
@@ -518,28 +638,65 @@ async fn unlock_user(
     Ok(Json(UserView::new(&user, s.provider.now())).into_response())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetEmail {
+    email: String,
+}
+
+/// Change where a user's alerts go. The old address is told, because whoever
+/// controls the address controls who gets warned.
+async fn set_email(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    json: Result<Json<SetEmail>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
+    let req = body(json)?;
+    let email = validate::email(&req.email).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let mut user = admin.user_in_tenant(&s, &id).await?;
+    admin.require_authority_over(&s, &user)?;
+    let now = s.provider.now();
+    if user.email.as_ref() != Some(&email) {
+        let before = user.clone();
+        user.email = Some(email);
+        // The old mailbox may be the problem: its earlier links stop working.
+        user.alert_links_after = now;
+        user.updated_at = now;
+        s.provider.store.update_user(user.clone()).await?;
+        s.provider.record(
+            admin
+                .event("admin.email_changed", Outcome::Success)
+                .target(user.id),
+        )?;
+        s.provider
+            .alert(&before, AlertKind::EmailChanged, &admin.visitor)
+            .await;
+        admin
+            .report(
+                &s,
+                format!("changed the e-mail address of {}", user.username),
+            )
+            .await;
+    }
+    Ok(Json(UserView::new(&user, now)).into_response())
+}
+
 /// Helpdesk MFA reset. Sensitive (a classic social-engineering target), so it
-/// needs its own permission, authority over the target, a recent sign-in by
-/// the admin, and it is never allowed on yourself (use the account API).
+/// has an area and a permission of its own, needs authority over the target,
+/// and is never allowed on yourself (use the account API).
 async fn reset_mfa(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::USERS_MFA_RESET)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_RECOVERY).await?;
+    admin.require_change(&s, builtin::USERS_MFA_RESET)?;
     let now = s.provider.now();
-    if !admin
-        .auth
-        .signed_in_recently(now, s.provider.config.step_up_max_age)
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "login_required",
-            "sign in again to reset another user's MFA (recent authentication required)",
-        ));
-    }
     let mut user = admin.user_in_tenant(&s, &id).await?;
     if user.id == admin.auth.user.id {
         return Err(ApiError::bad_request(
@@ -557,6 +714,15 @@ async fn reset_mfa(
             .target(user.id)
             .detail("revoked_refresh_tokens", revoked),
     )?;
+    s.provider
+        .alert(&user, AlertKind::MfaReset, &admin.visitor)
+        .await;
+    admin
+        .report(
+            &s,
+            format!("reset two-step verification for {}", user.username),
+        )
+        .await;
     let user = s
         .provider
         .store
@@ -568,12 +734,12 @@ async fn reset_mfa(
 
 async fn remove_role(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path((id, role_name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::ROLES_ASSIGN)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    admin.require_change(&s, builtin::ROLES_ASSIGN)?;
     let role = admin
         .roles
         .iter()
@@ -593,6 +759,12 @@ async fn remove_role(
             .target(user.id)
             .detail("role", &role.name),
     )?;
+    admin
+        .report(
+            &s,
+            format!("removed the role {} from {}", role.name, user.username),
+        )
+        .await;
     Ok(Json(UserView::new(&user, s.provider.now())).into_response())
 }
 
@@ -608,10 +780,10 @@ struct ClientView {
 
 async fn list_clients(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_CLIENTS).await?;
     admin.require(&s, builtin::CLIENTS_READ)?;
     let clients: Vec<ClientView> = s
         .provider
@@ -633,12 +805,12 @@ async fn list_clients(
 
 async fn rotate_client_secret(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, ip).await?;
-    admin.require(&s, builtin::CLIENTS_WRITE)?;
+    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
     let mut client = s
         .provider
         .store
@@ -648,6 +820,9 @@ async fn rotate_client_secret(
         .ok_or_else(|| ApiError::not_found("client"))?;
     if client.is_public() {
         return Err(ApiError::bad_request("public clients have no secret"));
+    }
+    if client.is_trusted() {
+        admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
     let secret = random::token();
     client.kind = ClientKind::Confidential {
@@ -659,6 +834,12 @@ async fn rotate_client_secret(
             .event("admin.client_secret_rotated", Outcome::Success)
             .target(&client.client_id),
     )?;
+    admin
+        .report(
+            &s,
+            format!("replaced the secret of the application {}", client.name),
+        )
+        .await;
     Ok(Json(json!({
         "client_id": client.client_id,
         "client_secret": secret,

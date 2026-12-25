@@ -1,11 +1,12 @@
 //! `iams` command-line entry point.
 
+use std::future::IntoFuture;
 use std::io::BufRead;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use iams_core::Clock;
@@ -13,8 +14,10 @@ use iams_core::breached;
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_crypto::random;
-use iams_server::config::Config;
-use iams_server::{keystore, router, runtime};
+use iams_server::config::{BreachedPasswordsMode, Config};
+use iams_server::hibp::{self, DownloadOptions};
+use iams_server::mail::Mailer;
+use iams_server::{admin_router, keystore, router, runtime};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -46,6 +49,32 @@ enum Command {
     HashPassword,
     /// Generate a client secret and its Argon2id hash.
     NewClientSecret,
+    /// Download the whole Have I Been Pwned password list, free, for
+    /// `security.breached_passwords_file`: about 90 GB, or 3 GB with
+    /// `--min-count 100`. If it is interrupted, run it again to carry on.
+    DownloadBreachedPasswords {
+        /// File to create.
+        output: PathBuf,
+        /// Leave out passwords seen fewer times than this. 100 makes a much
+        /// smaller file that still has the ones attackers try first.
+        #[arg(long, default_value_t = 1)]
+        min_count: u64,
+        /// Downloads at the same time.
+        #[arg(long, default_value_t = 64)]
+        workers: usize,
+        /// Where to download from.
+        #[arg(long, default_value = hibp::DEFAULT_URL)]
+        url: String,
+    },
+    /// Send a test message using the `[email]` settings.
+    TestEmail {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// Recipient.
+        #[arg(long)]
+        to: String,
+    },
     /// Convert a plain list of leaked passwords (one per line) for
     /// `security.breached_passwords_file`. Not needed for a Have I Been
     /// Pwned download, which can be used as it is.
@@ -127,10 +156,35 @@ fn run(cli: Cli) -> Result<(), String> {
             if !cfg.supports_passkeys() {
                 println!("warning: passkeys need an issuer with a domain name, not an IP address");
             }
-            runtime::open_breached_passwords(&cfg).map_err(|e| e.to_string())?;
-            if cfg.security.breached_passwords_file.is_none() {
+            runtime::password_screen(&cfg).map_err(|e| e.to_string())?;
+            match (
+                &cfg.security.breached_passwords_file,
+                cfg.security.breached_passwords,
+            ) {
+                (Some(path), _) => println!("leaked passwords: refused, using {}", path.display()),
+                (None, BreachedPasswordsMode::Online) => println!(
+                    "leaked passwords: refused, asking {} (it is never told the password)",
+                    cfg.security.breached_passwords_url
+                ),
+                (None, BreachedPasswordsMode::Off) => {
+                    println!("warning: leaked passwords are not refused");
+                }
+            }
+            match &cfg.email {
+                Some(e) => println!(
+                    "alerts: by e-mail through {}:{} (try it: iams test-email --to you@example.com)",
+                    e.smtp_host,
+                    e.port()
+                ),
+                None => println!("warning: no [email] section; nobody is told about break-ins"),
+            }
+            if !cfg.security.admin_require_mfa {
+                println!("warning: the admin API accepts sign-ins with only a password");
+            }
+            for (role, users) in cfg.all_powerful_roles() {
                 println!(
-                    "note: no security.breached_passwords_file; leaked passwords are not refused"
+                    "note: role {role} ({users} user(s)) reaches every area of the admin API; \
+                     keep it for emergencies and give everyday administrators narrower roles"
                 );
             }
             Ok(())
@@ -153,6 +207,43 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("client_secret = {secret}   # give this to the application, then discard");
             println!("secret_hash   = \"{hash}\"   # put this in iams.toml");
+            Ok(())
+        }
+        Command::DownloadBreachedPasswords {
+            output,
+            min_count,
+            workers,
+            url,
+        } => download_list(
+            &output,
+            &DownloadOptions {
+                url,
+                workers,
+                min_count,
+                ranges: breached::PREFIXES,
+                attempts: 8,
+            },
+        ),
+        Command::TestEmail { config, to } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let email = cfg.email.as_ref().ok_or("there is no [email] section")?;
+            let unused = Arc::new(iams_audit::AuditLog::new(
+                [0; 32],
+                Box::new(Arc::new(iams_audit::MemorySink::default())),
+                None,
+            ));
+            let clock = Arc::new(iams_core::SystemClock);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async {
+                    Mailer::new(email, &cfg.server.issuer, unused, clock)?
+                        .send_test(&to)
+                        .await
+                })
+                .map_err(|e| e.to_string())?;
+            println!("ok: the mail server accepted the message; check that it arrived");
             Ok(())
         }
         Command::ImportBreachedPasswords { input, output } => {
@@ -205,6 +296,33 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+fn download_list(output: &Path, opts: &DownloadOptions) -> Result<(), String> {
+    let started = Instant::now();
+    let mut first = None;
+    let mut reported = 0;
+    hibp::download(output, opts, |done| {
+        // Speed is measured from here, so resuming does not look fast.
+        let first = *first.get_or_insert((done, started.elapsed()));
+        let percent = u64::from(done) * 100 / u64::from(opts.ranges);
+        if percent > reported {
+            reported = percent;
+            let ran = (started.elapsed() - first.1).as_secs_f64();
+            let rate = f64::from(done - first.0) / ran.max(0.001);
+            let left = f64::from(opts.ranges - done) / rate.max(0.001) / 60.0;
+            eprintln!("{percent}% done, about {left:.0} min left");
+        }
+    })
+    .map_err(|e| {
+        let hint = match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "Choose another name to download it afresh",
+            _ => "Run the same command again to carry on",
+        };
+        format!("{}: {e}. {hint}", output.display())
+    })?;
+    println!("ok: set security.breached_passwords_file = {output:?}");
+    Ok(())
+}
+
 fn read_secret_line() -> Result<String, String> {
     eprintln!("Enter the password and press Enter (input is read from stdin):");
     let mut line = String::new();
@@ -219,11 +337,26 @@ fn read_secret_line() -> Result<String, String> {
     Ok(line)
 }
 
+/// Ctrl-C, or the signal service managers and containers send.
+async fn shutdown_requested() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn serve(cfg: Config) -> Result<(), String> {
     if !cfg.is_https() {
         tracing::warn!("issuer is not HTTPS: development mode only (cookies are not Secure)");
     }
-    let state = Arc::new(runtime::build(&cfg).await.map_err(|e| e.to_string())?);
+    let running = runtime::build(&cfg).await.map_err(|e| e.to_string())?;
+    let state = Arc::new(running.state);
 
     let purge_state = state.clone();
     tokio::spawn(async move {
@@ -239,18 +372,48 @@ async fn serve(cfg: Config) -> Result<(), String> {
         }
     });
 
-    let listener = tokio::net::TcpListener::bind(cfg.server.bind)
-        .await
-        .map_err(|e| format!("cannot bind {}: {e}", cfg.server.bind))?;
-    tracing::info!(issuer = %cfg.server.issuer, bind = %cfg.server.bind, "IAMS listening");
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    let bind = async |addr: SocketAddr| {
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("cannot bind {addr}: {e}"))
+    };
+    let public = bind(cfg.server.bind).await?;
+    let admin = match cfg.server.admin_bind {
+        Some(addr) => Some(bind(addr).await?),
+        None => None,
+    };
+    tracing::info!(
+        issuer = %cfg.server.issuer,
+        bind = %cfg.server.bind,
+        admin_bind = ?cfg.server.admin_bind,
+        "IAMS listening"
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = |listener, app: axum::Router| {
+        let mut stopped = stopped.clone();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stopped.wait_for(|s| *s).await;
+        })
+    };
+    tokio::spawn(async move {
+        shutdown_requested().await;
         tracing::info!("shutting down");
-    })
-    .await
-    .map_err(|e| e.to_string())
+        let _ = stop.send(true);
+    });
+    let served = match admin {
+        Some(listener) => tokio::try_join!(
+            run(public, router(state.clone())).into_future(),
+            run(listener, admin_router(state)).into_future(),
+        )
+        .map(|_| ()),
+        None => run(public, router(state)).await,
+    };
+    if let Some(mailer) = running.mailer {
+        mailer.drain(Duration::from_secs(10)).await;
+    }
+    served.map_err(|e| e.to_string())
 }

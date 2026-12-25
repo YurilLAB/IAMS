@@ -1,0 +1,529 @@
+//! Alerts from end to end: a sign-in, the message a mail server receives,
+//! and the pages its link leads to.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use common::*;
+use iams_audit::{AuditLog, MemorySink, Outcome};
+use iams_core::{ManualClock, TenantId, UserId};
+use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_server::config::{EmailConfig, SmtpSecurity};
+use iams_server::mail::Mailer;
+use parking_lot::Mutex;
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+/// A mail server that keeps what it is sent. `refuse` answers RCPT.
+struct MailServer {
+    port: u16,
+    received: Arc<Mutex<Vec<String>>>,
+    commands: Arc<Mutex<Vec<String>>>,
+}
+
+async fn mail_server(refuse: Option<&'static str>) -> MailServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = MailServer {
+        port: listener.local_addr().unwrap().port(),
+        received: Arc::default(),
+        commands: Arc::default(),
+    };
+    let (received, commands) = (server.received.clone(), server.commands.clone());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (received, commands) = (received.clone(), commands.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 test\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    commands.lock().push(line.clone());
+                    let reply = match line.split([' ', ':']).next().unwrap() {
+                        "EHLO" => "250-test\r\n250 8BITMIME",
+                        "RCPT" => refuse.unwrap_or("250 ok"),
+                        "DATA" => {
+                            write.write_all(b"354 go\r\n").await.unwrap();
+                            let mut mail = String::new();
+                            while let Ok(Some(l)) = lines.next_line().await {
+                                if l == "." {
+                                    break;
+                                }
+                                mail += &l;
+                                mail += "\r\n";
+                            }
+                            received.lock().push(mail);
+                            "250 stored"
+                        }
+                        "QUIT" => "221 bye",
+                        _ => "250 ok",
+                    };
+                    if write
+                        .write_all(format!("{reply}\r\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    server
+}
+
+fn email_config(port: u16) -> EmailConfig {
+    EmailConfig {
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: Some(port),
+        security: SmtpSecurity::None,
+        username: None,
+        password_env: "IAMS_SMTP_PASSWORD".into(),
+        from: "Acme Security <security@acme.example>".into(),
+        sign_in_alerts: iams_oidc::SignInAlerts::NewDevice,
+        time_zone: "Australia/Sydney".into(),
+    }
+}
+
+/// Undo quoted-printable. Anything else, such as a MIME boundary, stays.
+fn decode(mail: &str) -> String {
+    let mail = mail.replace("=\r\n", "");
+    let mut out = Vec::new();
+    let mut rest = mail.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let escaped = tail
+            .first_chunk::<2>()
+            .filter(|_| *first == b'=')
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        (out, rest) = match escaped {
+            Some(b) => ([out, vec![b]].concat(), &tail[2..]),
+            None => ([out, vec![*first]].concat(), tail),
+        };
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A server whose alerts go to `mail`.
+async fn setup_mail(mail: &MailServer) -> (T, Mailer) {
+    let cfg = email_config(mail.port);
+    let mut mailer = None;
+    let t = setup_with(|mut s| {
+        let (audit, clock) = (s.provider.audit.clone(), s.provider.clock.clone());
+        let m = Mailer::new(&cfg, ISSUER, audit, clock).unwrap();
+        s.provider.alerts = Some(Arc::new(m.clone()));
+        mailer = Some(m);
+        s
+    })
+    .await;
+    (t, mailer.unwrap())
+}
+
+async fn page(t: &T, uri: &str) -> Resp {
+    send(t, Request::get(uri).body(Body::empty()).unwrap()).await
+}
+
+fn link_in(mail: &str) -> String {
+    let start = mail
+        .find("http://localhost:8080/security/alert?t=")
+        .unwrap();
+    let url: String = mail[start..].split_whitespace().next().unwrap().into();
+    url.strip_prefix(ISSUER).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn from_a_strange_sign_in_to_a_secured_account() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let thief = sign_in(&t, "bob", "openid iams:account offline_access").await;
+    mailer.drain(Duration::from_secs(5)).await;
+
+    // The message.
+    let received = mail.received.lock().clone();
+    assert_eq!(received.len(), 1);
+    let raw = &received[0];
+    for header in [
+        "To: bob@acme.example",
+        "From: \"Acme Security\" <security@acme.example>",
+        "Subject: New sign-in to your Acme account",
+        "Auto-Submitted: auto-generated",
+    ] {
+        assert!(raw.contains(header), "{header}\n{raw}");
+    }
+    assert!(
+        raw.lines().all(|l| l.len() <= 998),
+        "over-long lines get cut"
+    );
+    let text = decode(raw);
+    assert!(text.contains("15 January 2027 at 7:00 pm AEDT"), "{text}");
+    let link = link_in(&text);
+    let commands = mail.commands.lock().clone();
+    assert!(
+        commands.contains(&"EHLO localhost".to_string()),
+        "{commands:?}"
+    );
+
+    // Looking at the link, as mail scanners do, changes nothing.
+    t.clock.advance(60);
+    let bearer = access(&thief);
+    for _ in 0..3 {
+        let r = page(&t, &link).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains("Was this you?"));
+        assert!(!r.body.contains("<script"));
+        assert_eq!(r.header(header::REFERRER_POLICY), "no-referrer");
+        assert_eq!(r.header(header::CACHE_CONTROL), "no-store");
+    }
+    let me = || api(Method::GET, "/account/v1/me", &bearer, None);
+    assert_eq!(send(&t, me()).await.status, StatusCode::OK);
+
+    // One button throws everyone out.
+    let token = link.split_once("?t=").unwrap().1.to_string();
+    let body = form(&[("t", &token)]);
+    let r = send(&t, post_form("/security/alert/sign-out", body, &[])).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Everyone is signed out"));
+    assert_eq!(send(&t, me()).await.status, StatusCode::UNAUTHORIZED);
+
+    // Then a new password, which has to follow the rules.
+    let change = |old: &str, new: &str| {
+        let body = form(&[("t", &token), ("password", old), ("new_password", new)]);
+        post_form("/security/alert/secure", body, &[])
+    };
+    for (old, new, status, says) in [
+        (
+            PASSWORD,
+            "short",
+            StatusCode::BAD_REQUEST,
+            "Password must be at least 12",
+        ),
+        (PASSWORD, PASSWORD, StatusCode::BAD_REQUEST, "been using"),
+        (
+            "not it at all",
+            "a brand new passphrase",
+            StatusCode::UNAUTHORIZED,
+            "not your password",
+        ),
+    ] {
+        let r = send(&t, change(old, new)).await;
+        assert_eq!(r.status, status, "{}", r.body);
+        assert!(r.body.contains(says), "{says}: {}", r.body);
+        assert!(r.body.contains("name=\"new_password\""), "can try again");
+        assert!(!r.body.contains(old), "never echo a password");
+    }
+    let r = send(&t, change(PASSWORD, "a brand new passphrase")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Your account is secure"));
+    let f = start_flow(&t, "openid").await;
+    let r = submit_password(&t, &f, "bob", "a brand new passphrase").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+
+    // The link is spent, and the change was reported too.
+    assert_eq!(page(&t, &link).await.status, StatusCode::GONE);
+    mailer.drain(Duration::from_secs(5)).await;
+    let subjects = mail.received.lock().join("");
+    assert!(subjects.contains("Subject: The password was changed on your Acme account"));
+
+    let records = t.audit.records();
+    let count = |a: &str| records.iter().filter(|r| r.action == a).count();
+    assert_eq!(count("account.alert_sign_out"), 1);
+    assert_eq!(count("account.secured"), 2, "one refused, one done");
+    assert_eq!(count("alert.email"), 3);
+    let log = format!("{records:?}");
+    assert!(!log.contains(&token), "links must not reach the audit log");
+    assert!(!log.contains("bob@acme.example"));
+    assert!(iams_audit::verify(&AUDIT_KEY, &records).is_ok());
+}
+
+#[tokio::test]
+async fn the_page_offers_to_remove_what_was_added() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let tok = access(&sign_in(&t, "bob", "openid iams:account").await);
+    mailer.drain(Duration::from_secs(5)).await;
+    let link = link_in(&decode(&mail.received.lock()[0]));
+    let token = link.split_once("?t=").unwrap().1;
+
+    let e = send(
+        &t,
+        api(Method::POST, "/account/v1/mfa/totp/enroll", &tok, None),
+    )
+    .await;
+    let secret = iams_mfa::totp::decode_secret(e.json()["secret"].as_str().unwrap()).unwrap();
+    let code = iams_mfa::totp::code_at(&secret, START, &iams_mfa::TotpConfig::default());
+    let body = Some(json!({ "code": code }));
+    send(
+        &t,
+        api(Method::POST, "/account/v1/mfa/totp/confirm", &tok, body),
+    )
+    .await;
+    t.clock.advance(5);
+
+    let body = form(&[("t", token)]);
+    let r = send(&t, post_form("/security/alert/sign-out", body, &[])).await;
+    assert!(
+        r.body
+            .contains("name=\"remove_added\" value=\"yes\" checked")
+    );
+    assert!(r.body.contains("Authenticator app"));
+    let body = form(&[
+        ("t", token),
+        ("password", PASSWORD),
+        ("new_password", "a brand new passphrase"),
+        ("remove_added", "yes"),
+    ]);
+    let r = send(&t, post_form("/security/alert/secure", body, &[])).await;
+    assert!(
+        r.body
+            .contains("Removed: Authenticator app (added 15 January 2027"),
+        "{}",
+        r.body
+    );
+    let bob = t
+        .store
+        .user_by_username(t.tenant, "bob")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!bob.mfa.enabled() && bob.mfa.recovery_hashes.is_empty());
+}
+
+#[tokio::test]
+async fn alert_pages_refuse_rubbish_and_are_rate_limited() {
+    let t = setup_with(|s| s.with_rate_limit(60, 100)).await;
+    for (path, body) in [
+        ("/security/alert/sign-out", form(&[("t", "x")])),
+        ("/security/alert/sign-out", String::new()),
+        ("/security/alert/secure", form(&[("t", "x")])),
+        (
+            "/security/alert/secure",
+            form(&[("t", "x"), ("password", "a"), ("new_password", "b")]),
+        ),
+    ] {
+        let r = send(&t, post_form(path, body, &[])).await;
+        assert_eq!(r.status, StatusCode::GONE, "{path}");
+    }
+    for uri in [
+        "/security/alert",
+        "/security/alert?t=",
+        "/security/alert?t=v1.AAAA",
+    ] {
+        assert_eq!(page(&t, uri).await.status, StatusCode::GONE, "{uri}");
+    }
+    for (method, path) in [
+        (Method::GET, "/security/alert"),
+        (Method::POST, "/security/alert/sign-out"),
+        (Method::POST, "/security/alert/secure"),
+    ] {
+        let t = setup_with(|s| s.with_rate_limit(60, 3)).await;
+        let mut last = StatusCode::OK;
+        for _ in 0..4 {
+            let req = Request::builder().method(method.clone()).uri(path);
+            let req = from_peer(req.body(Body::empty()).unwrap(), "203.0.113.5");
+            last = send(&t, req).await.status;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_browser_is_recognised_the_second_time() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let authorize = async |cookies: &str| {
+        let query = form(&[
+            ("response_type", "code"),
+            ("client_id", "portal"),
+            ("redirect_uri", REDIRECT),
+            ("scope", "openid"),
+            ("code_challenge", &iams_crypto::hash::pkce_s256("v")),
+            ("code_challenge_method", "S256"),
+        ]);
+        let req = Request::get(format!("/authorize?{query}")).header(header::COOKIE, cookies);
+        send(&t, req.body(Body::empty()).unwrap()).await
+    };
+    let set_cookies = |r: &Resp| -> Vec<String> {
+        let all = r.headers.get_all(header::SET_COOKIE).iter();
+        all.map(|v| v.to_str().unwrap().to_string()).collect()
+    };
+    let first = authorize("").await;
+    let device = set_cookies(&first)[1].clone();
+    // Lax: it has to survive the trip from an application on another site.
+    assert!(
+        device.starts_with("iams_device=") && device.contains("SameSite=Lax"),
+        "{device}"
+    );
+    assert!(device.contains("HttpOnly") && device.contains("Max-Age=34560000"));
+    let device = device.split(';').next().unwrap().to_string();
+
+    let mut page = first;
+    for _ in 0..3 {
+        let cookies = format!("{}; {device}", flow_cookie(&page));
+        let body = form(&[
+            ("pending", &hidden_pending(&page.body)),
+            ("username", "bob"),
+            ("password", PASSWORD),
+        ]);
+        let r = send(&t, post_form("/login", body, &[(header::COOKIE, cookies)])).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        page = authorize(&device).await;
+        assert!(
+            set_cookies(&page)[1].starts_with(&format!("{device};")),
+            "renewed, not replaced"
+        );
+    }
+    mailer.drain(Duration::from_secs(5)).await;
+    assert_eq!(mail.received.lock().len(), 1);
+    // A cookie IAMS never handed out is replaced.
+    let r = authorize("iams_device=<oops>").await;
+    assert!(!set_cookies(&r)[1].contains("oops"));
+
+    let off = setup().await;
+    let req = Request::get("/authorize?client_id=portal")
+        .body(Body::empty())
+        .unwrap();
+    assert!(!format!("{:?}", send(&off, req).await.headers).contains("iams_device"));
+}
+
+#[tokio::test]
+async fn account_changes_are_reported() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let tok = access(&sign_in(&t, "bob", "openid iams:account").await);
+    let call = async |path: &str, body| {
+        let r = send(
+            &t,
+            api(Method::POST, &format!("/account/v1{path}"), &tok, body),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+        r.json()
+    };
+    let e = call("/mfa/totp/enroll", None).await;
+    let secret = iams_mfa::totp::decode_secret(e["secret"].as_str().unwrap()).unwrap();
+    let cfg = iams_mfa::TotpConfig::default();
+    for (i, path) in [
+        "/mfa/totp/confirm",
+        "/mfa/recovery-codes",
+        "/mfa/totp/disable",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let code = iams_mfa::totp::code_at(&secret, START + 30 * i as u64, &cfg);
+        call(path, Some(json!({ "code": code }))).await;
+        t.clock.advance(30);
+    }
+    let new = "a brand new passphrase";
+    call(
+        "/password",
+        Some(json!({"current_password": PASSWORD, "new_password": new})),
+    )
+    .await;
+    mailer.drain(Duration::from_secs(5)).await;
+    let all = mail.received.lock().join("");
+    for subject in [
+        "An authenticator app was added to your Acme account",
+        "New recovery codes for your Acme account",
+        "The authenticator app was removed from your Acme account",
+        "The password was changed on your Acme account",
+    ] {
+        assert!(all.contains(subject), "{subject}");
+    }
+    // Kept as proof for the owner, in case that wasn't them.
+    let bob = t
+        .store
+        .user_by_username(t.tenant, "bob")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(bob.previous_password.is_some());
+}
+
+fn lone_mailer(cfg: &EmailConfig) -> (Mailer, Arc<MemorySink>, Arc<ManualClock>) {
+    let (sink, clock) = (
+        Arc::new(MemorySink::default()),
+        Arc::new(ManualClock::new(START)),
+    );
+    let audit = Arc::new(AuditLog::new(AUDIT_KEY, Box::new(sink.clone()), None));
+    (
+        Mailer::new(cfg, ISSUER, audit, clock.clone()).unwrap(),
+        sink,
+        clock,
+    )
+}
+
+fn some_alert(user: UserId, kind: AlertKind) -> Alert {
+    Alert {
+        to: "bob@acme.example".into(),
+        user,
+        tenant: TenantId::generate(),
+        username: "bob".into(),
+        organisation: "Acme".into(),
+        kind,
+        at: START,
+        ip: None,
+        user_agent: None,
+        link: format!("{ISSUER}/security/alert?t=v1.x"),
+    }
+}
+
+#[tokio::test]
+async fn mail_that_cannot_be_delivered_is_audited() {
+    let mail = mail_server(Some("550 no such mailbox")).await;
+    let (mailer, audit, _) = lone_mailer(&email_config(mail.port));
+    mailer.deliver(some_alert(UserId::generate(), AlertKind::PasswordChanged));
+    mailer.drain(Duration::from_secs(5)).await;
+    let r = audit.records();
+    assert_eq!((r.len(), r[0].outcome), (1, Outcome::Failure));
+    let detail = format!("{:?}", r[0]);
+    assert!(detail.contains("no such mailbox"), "{detail}");
+    assert!(mailer.send_test("bob@acme.example").await.is_err());
+}
+
+#[tokio::test]
+async fn links_are_never_sent_in_the_clear() {
+    // This server does not offer STARTTLS.
+    let mail = mail_server(None).await;
+    let cfg = EmailConfig {
+        security: SmtpSecurity::StartTls,
+        ..email_config(mail.port)
+    };
+    let (mailer, ..) = lone_mailer(&cfg);
+    assert!(mailer.send_test("bob@acme.example").await.is_err());
+    assert!(mail.received.lock().is_empty());
+    assert!(!mail.commands.lock().iter().any(|c| c.starts_with("MAIL")));
+}
+
+#[tokio::test]
+async fn repeated_sign_ins_cannot_flood_a_mailbox_or_hide_what_matters() {
+    let mail = mail_server(None).await;
+    let (mailer, audit, clock) = lone_mailer(&email_config(mail.port));
+    let bob = UserId::generate();
+    for _ in 0..30 {
+        mailer.deliver(some_alert(bob, AlertKind::NewSignIn));
+    }
+    mailer.deliver(some_alert(bob, AlertKind::PasswordChanged));
+    let what = "gave mallory the role iam-admin".into();
+    mailer.deliver(some_alert(bob, AlertKind::AdminAction { what }));
+    mailer.deliver(some_alert(UserId::generate(), AlertKind::NewSignIn));
+    mailer.drain(Duration::from_secs(10)).await;
+    assert_eq!(mail.received.lock().len(), 23);
+    let skipped = audit
+        .records()
+        .iter()
+        .filter(|r| r.outcome == Outcome::Denied)
+        .count();
+    assert_eq!(skipped, 10, "every one that was held back is on record");
+    clock.advance(3600);
+    mailer.deliver(some_alert(bob, AlertKind::NewSignIn));
+    mailer.drain(Duration::from_secs(5)).await;
+    assert_eq!(mail.received.lock().len(), 24);
+}

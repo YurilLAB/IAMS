@@ -13,12 +13,14 @@
 //!   takes it from the store, so one authorization request yields one code.
 
 use iams_audit::{Event, Outcome};
+use iams_core::breached::Screening;
 use iams_core::model::{AuthCode, LoginStage, PendingAuthorization, User};
 use iams_core::{LoginGate, StoreError, UserId, validate};
 use iams_crypto::{hash, random};
 use iams_mfa::{recovery, totp};
 use serde::Deserialize;
 
+use crate::alert::{AlertKind, Visitor};
 use crate::passkey::{PasskeyCreation, PasskeyRequest};
 use crate::{Provider, ProviderError, redirect_with};
 
@@ -269,7 +271,7 @@ impl Provider {
             let Some(mut p) = self.store.pending(id).await? else {
                 return Ok(None);
             };
-            if p.stage == to {
+            if p.stage.same_step(&to) {
                 // A parallel identical submission got here first.
                 return Ok(Some(p));
             }
@@ -326,26 +328,32 @@ impl Provider {
     }
 
     /// Audit a correct password that attackers also know, so administrators
-    /// can act on it. A leak can happen after the password was chosen, and
+    /// can act on it, and tell the user. A leak can happen after the password was chosen, and
     /// this is the only moment it can be checked. It does not block sign-in,
     /// and neither does an unreadable list: that is audited instead.
     async fn flag_breached_password(
         &self,
         user: &User,
         password: &str,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<(), ProviderError> {
-        let outcome = match self.is_breached(password).await {
-            Ok(false) => return Ok(()),
-            Ok(true) => Outcome::Success,
+        let outcome = match self.screen_password(password).await {
+            // An online list being unreachable is logged where it happens; it
+            // would only drown out this log.
+            Ok(Screening::NotFound | Screening::Unavailable) => return Ok(()),
+            Ok(Screening::Breached) => Outcome::Success,
             Err(_) => Outcome::Failure,
         };
         self.record(
             Event::new(user.id.to_string(), "auth.breached_password", outcome)
                 .tenant(user.tenant_id)
-                .ip(ip)
+                .ip(visitor.ip.clone())
                 .detail("mfa_enabled", user.mfa.enabled()),
-        )
+        )?;
+        if outcome == Outcome::Success {
+            self.alert_breached_password(user.id, visitor).await?;
+        }
+        Ok(())
     }
 
     /// Handle the username + password step.
@@ -353,10 +361,10 @@ impl Provider {
         &self,
         form: PasswordForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
         let started = std::time::Instant::now();
-        let out = self.password_step(form, flow_cookie, ip).await;
+        let out = self.password_step(form, flow_cookie, &visitor.into()).await;
         self.pad_response(started).await;
         out
     }
@@ -366,10 +374,12 @@ impl Provider {
         &self,
         form: SecondFactorForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
         let started = std::time::Instant::now();
-        let out = self.second_factor_step(form, flow_cookie, ip).await;
+        let out = self
+            .second_factor_step(form, flow_cookie, &visitor.into())
+            .await;
         self.pad_response(started).await;
         out
     }
@@ -378,8 +388,9 @@ impl Provider {
         &self,
         form: PasswordForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
+        let ip = visitor.ip.clone();
         let now = self.now();
         let pending = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Password)
@@ -461,7 +472,7 @@ impl Provider {
         };
 
         self.record(event(user.id.to_string(), Outcome::Success))?;
-        self.flag_breached_password(&user, &form.password, ip.clone())
+        self.flag_breached_password(&user, &form.password, visitor)
             .await?;
         self.upgrade_hash_if_needed(user.id, user.password_hash.as_deref(), &form.password)
             .await?;
@@ -470,7 +481,10 @@ impl Provider {
             // only reset once *all* factors pass, so a password holder cannot
             // reset them between TOTP guesses.
             self.store.release_login_attempt(user.id).await?;
-            let next = LoginStage::SecondFactor { user_id: user.id };
+            let next = LoginStage::SecondFactor {
+                user_id: user.id,
+                password_at: now,
+            };
             return Ok(
                 match self.advance(&pending.id, &pending.stage, next).await? {
                     Some(flow) => self.second_factor_form(&flow, client_name, &user, None),
@@ -479,7 +493,7 @@ impl Provider {
             );
         }
         self.store.record_login_success(user.id, now).await?;
-        self.finish_sign_in(&pending, &user, &["pwd"], false, ip)
+        self.finish_sign_in(&pending, &user, &["pwd"], None, visitor)
             .await
     }
 
@@ -487,8 +501,9 @@ impl Provider {
         &self,
         form: SecondFactorForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
+        let ip = visitor.ip.clone();
         let now = self.now();
         let pending = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::SecondFactor)
@@ -497,7 +512,11 @@ impl Provider {
             Ok(a) => a.flow,
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
-        let LoginStage::SecondFactor { user_id } = pending.stage else {
+        let LoginStage::SecondFactor {
+            user_id,
+            password_at,
+        } = pending.stage
+        else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
         let policy = self.config.lockout;
@@ -518,7 +537,9 @@ impl Provider {
         }
         // Load *after* reserving so the version is current for the write below.
         let user = self.store.user(user_id).await?;
-        let Some(mut user) = user.filter(|u| u.is_active() && u.mfa.enabled()) else {
+        let Some(mut user) = user
+            .filter(|u| u.is_active() && u.mfa.enabled() && u.accepts_token_issued_at(password_at))
+        else {
             self.store.take_pending(&pending.id).await?;
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
@@ -581,6 +602,8 @@ impl Provider {
                         .tenant(pending.tenant_id)
                         .ip(ip.clone()),
                 )?;
+                self.alert(&user, AlertKind::SecondFactorLockout, visitor)
+                    .await;
                 self.store.take_pending(&pending.id).await?;
                 return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
             }
@@ -619,23 +642,28 @@ impl Provider {
         } else {
             &["pwd", "mfa"]
         };
-        self.finish_sign_in(&pending, &user, amr, method == "recovery_code", ip)
+        let codes_left = (method == "recovery_code").then_some(user.mfa.recovery_hashes.len());
+        self.finish_sign_in(&pending, &user, amr, codes_left, visitor)
             .await
     }
 
     /// Every factor has passed. Either go on to the passkey page, or issue a
-    /// code: only the request that takes the flow gets one.
+    /// code: only the request that takes the flow gets one. If a recovery
+    /// code was used, `recovery_codes_left` says how many remain.
     pub(crate) async fn finish_sign_in(
         &self,
         flow: &PendingAuthorization,
         user: &User,
         amr: &[&str],
-        used_recovery_code: bool,
-        ip: Option<String>,
+        recovery_codes_left: Option<usize>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
+        // Before anything else: an intruder may stop at the passkey page.
+        self.alert_sign_in(user, recovery_codes_left, visitor)
+            .await?;
         let amr: Vec<String> = amr.iter().map(|s| (*s).to_string()).collect();
         let auth_time = self.now();
-        if let Some(required) = self.passkey_offer(user, used_recovery_code) {
+        if let Some(required) = self.passkey_offer(user, recovery_codes_left.is_some()) {
             let next = LoginStage::PasskeySetup {
                 user_id: user.id,
                 amr,
@@ -651,7 +679,9 @@ impl Provider {
             // Another request completed this flow first.
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
-        let url = self.complete(taken, user, amr, auth_time, ip).await?;
+        let url = self
+            .complete(taken, user, amr, auth_time, visitor.ip.clone())
+            .await?;
         Ok(LoginOutcome::Redirect(url))
     }
 

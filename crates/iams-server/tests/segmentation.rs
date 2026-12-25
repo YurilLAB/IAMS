@@ -1,0 +1,547 @@
+//! The walls inside IAMS: what someone who gets hold of one part (a token, a
+//! password, an administrator's account) can and cannot reach.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use common::*;
+use iams_core::model::{ClientKind, OAuthClient, Role};
+use iams_core::{Permission, RoleId};
+use iams_crypto::{hash, random};
+use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_server::limits::ChangeBudget;
+use serde_json::{Value, json};
+
+const AREAS: [&str; 4] = ["users", "recovery", "roles", "clients"];
+
+/// Every admin endpoint with the area it belongs to.
+fn endpoints(id: &str) -> Vec<(&'static str, Method, String, Option<Value>)> {
+    let u = |rest: &str| format!("/admin/v1/users/{id}{rest}");
+    let post = Method::POST;
+    vec![
+        ("users", Method::GET, "/admin/v1/users".into(), None),
+        ("users", Method::GET, u(""), None),
+        (
+            "users",
+            post.clone(),
+            "/admin/v1/users".into(),
+            Some(json!({"username": "eve"})),
+        ),
+        ("users", post.clone(), u("/unlock"), None),
+        (
+            "users",
+            Method::PUT,
+            u("/email"),
+            Some(json!({"email": "x@acme.example"})),
+        ),
+        ("recovery", post.clone(), u("/mfa/reset"), None),
+        ("roles", Method::GET, "/admin/v1/roles".into(), None),
+        (
+            "roles",
+            post.clone(),
+            "/admin/v1/roles".into(),
+            Some(json!({"name": "r", "permissions": []})),
+        ),
+        (
+            "roles",
+            post.clone(),
+            u("/roles"),
+            Some(json!({"role": "helpdesk"})),
+        ),
+        ("roles", Method::DELETE, u("/roles/helpdesk"), None),
+        ("clients", Method::GET, "/admin/v1/clients".into(), None),
+        (
+            "clients",
+            post.clone(),
+            "/admin/v1/clients".into(),
+            Some(
+                json!({"name": "x", "redirect_uris": ["https://x.example/cb"], "scopes": ["openid"]}),
+            ),
+        ),
+        (
+            "clients",
+            post.clone(),
+            "/admin/v1/clients/portal/rotate-secret".into(),
+            None,
+        ),
+        ("users", post.clone(), u("/disable"), None),
+        ("users", post, u("/enable"), None),
+    ]
+}
+
+async fn token(t: &T, user: &str, area: &str) -> String {
+    access(&sign_in(t, user, &format!("openid iams:admin:{area}")).await)
+}
+
+#[tokio::test]
+async fn a_token_opens_one_area_and_nothing_else() {
+    let t = setup().await;
+    let bob = user_id(&t, "bob").await;
+    for area in AREAS {
+        let tok = token(&t, "admin", area).await;
+        for (belongs_to, method, path, body) in endpoints(&bob) {
+            let r = send(&t, api(method.clone(), &path, &tok, body)).await;
+            if belongs_to == area {
+                assert!(r.status.is_success(), "{area}: {method} {path}: {}", r.body);
+            } else {
+                assert_eq!(r.status, StatusCode::FORBIDDEN, "{area}: {method} {path}");
+                assert_eq!(r.json()["error"], "insufficient_scope");
+            }
+            if path.contains("rotate-secret") && r.status.is_success() {
+                // Later sign-ins go through the same client.
+                restore_secret(&t).await;
+            }
+        }
+        let r = send(&t, api(Method::GET, "/account/v1/me", &tok, None)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{area}: account API");
+    }
+    let own = access(&sign_in(&t, "admin", "openid iams:account").await);
+    for (_, method, path, body) in endpoints(&bob) {
+        let r = send(&t, api(method, &path, &own, body)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "account token: {path}");
+    }
+}
+
+async fn restore_secret(t: &T) {
+    let mut c = t.store.client("portal").await.unwrap().unwrap();
+    c.kind = ClientKind::Confidential {
+        secret_hash: iams_core::password::PasswordHasher::insecure_fast_for_tests()
+            .hash(&t.secret)
+            .unwrap(),
+    };
+    t.store.update_client(c).await.unwrap();
+}
+
+async fn authorize(t: &T, client: &str, scope: &str) -> Resp {
+    let query = form(&[
+        ("response_type", "code"),
+        ("client_id", client),
+        ("redirect_uri", REDIRECT),
+        ("scope", scope),
+        ("code_challenge", &hash::pkce_s256(&random::token())),
+        ("code_challenge_method", "S256"),
+    ]);
+    let req = Request::get(format!("/authorize?{query}")).body(Body::empty());
+    send(t, req.unwrap()).await
+}
+
+#[tokio::test]
+async fn no_token_can_hold_two_areas() {
+    let t = setup().await;
+    for scope in [
+        "openid iams:admin",
+        "iams:admin:users iams:admin:roles",
+        "iams:account iams:admin:users",
+        "openid iams:admin:users iams:admin:recovery iams:admin:clients",
+    ] {
+        let r = authorize(&t, "portal", scope).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{scope}");
+        assert!(
+            r.header(header::LOCATION).contains("error=invalid_scope"),
+            "{scope}"
+        );
+    }
+    // Refreshing cannot switch areas either.
+    let tokens = sign_in(&t, "admin", "openid iams:admin:users offline_access").await;
+    let body = form(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+        ("scope", "iams:admin:roles"),
+    ]);
+    let r = send(
+        &t,
+        post_form("/token", body, &[(header::AUTHORIZATION, basic(&t))]),
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_scope");
+}
+
+#[tokio::test]
+async fn applications_only_get_the_areas_they_were_registered_for() {
+    let t = setup().await;
+    let client = |id: &str, scopes: &[&str]| OAuthClient {
+        client_id: id.into(),
+        tenant_id: t.tenant,
+        name: id.into(),
+        kind: ClientKind::Public,
+        redirect_uris: vec![REDIRECT.into()],
+        allowed_scopes: scopes.iter().map(ToString::to_string).collect(),
+        created_at: START,
+    };
+    for c in [
+        client("helpdesk-app", &["iams:admin:users"]),
+        client("wiki", &["openid"]),
+    ] {
+        t.store.create_client(c).await.unwrap();
+    }
+    assert_eq!(
+        authorize(&t, "helpdesk-app", "iams:admin:users")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for (id, scope) in [
+        ("helpdesk-app", "iams:admin:roles"),
+        ("helpdesk-app", "iams:admin"),
+        ("wiki", "iams:admin:users"),
+        ("wiki", "iams:account"),
+        ("portal", "iams:admin:everything"),
+    ] {
+        let r = authorize(&t, id, scope).await;
+        assert!(
+            r.header(header::LOCATION).contains("error=invalid_scope"),
+            "{id} {scope}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_password_alone_does_not_open_the_admin_api() {
+    let t = setup_with(|mut s| {
+        s.provider.config.admin_requires_mfa = true;
+        s
+    })
+    .await;
+    let bob = user_id(&t, "bob").await;
+    for area in AREAS {
+        let tok = token(&t, "admin", area).await;
+        for (_, method, path, body) in endpoints(&bob).into_iter().filter(|e| e.0 == area) {
+            let r = send(&t, api(method, &path, &tok, body)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(r.json()["error"], "mfa_required", "{path}");
+        }
+    }
+    // The way in: set up an authenticator app, then sign in with it.
+    let own = access(&sign_in(&t, "admin", "openid iams:account").await);
+    let e = send(
+        &t,
+        api(Method::POST, "/account/v1/mfa/totp/enroll", &own, None),
+    )
+    .await;
+    let secret = iams_mfa::totp::decode_secret(e.json()["secret"].as_str().unwrap()).unwrap();
+    let code = |at| iams_mfa::totp::code_at(&secret, at, &iams_mfa::TotpConfig::default());
+    let body = json!({ "code": code(START) });
+    let r = send(
+        &t,
+        api(
+            Method::POST,
+            "/account/v1/mfa/totp/confirm",
+            &own,
+            Some(body),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    t.clock.advance(30);
+    let f = start_flow(&t, "iams:admin:users").await;
+    submit_password(&t, &f, "admin", PASSWORD).await;
+    let body = form(&[("pending", &f.pending), ("code", &code(START + 30))]);
+    let r = send(
+        &t,
+        post_form("/login/mfa", body, &[(header::COOKIE, f.cookie.clone())]),
+    )
+    .await;
+    let tok = access(&exchange(&t, &f, r.header(header::LOCATION)).await);
+    let r = send(&t, api(Method::GET, "/admin/v1/users", &tok, None)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn an_old_sign_in_can_look_but_not_touch_and_later_not_even_look() {
+    let t = setup().await;
+    let bob = user_id(&t, "bob").await;
+    for area in AREAS {
+        let scope = format!("openid offline_access iams:admin:{area}");
+        let stolen = sign_in(&t, "admin", &scope).await;
+        t.clock.advance(601);
+        let stolen = refresh(&t, stolen["refresh_token"].as_str().unwrap()).await;
+        for (_, method, path, body) in endpoints(&bob).into_iter().filter(|e| e.0 == area) {
+            let read = method == Method::GET;
+            let r = send(&t, api(method, &path, &access(&stolen), body)).await;
+            if read {
+                assert_eq!(r.status, StatusCode::OK, "{path}");
+            } else {
+                assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+                assert_eq!(r.json()["error"], "login_required", "{path}");
+            }
+        }
+        t.clock.advance(8 * 3600);
+        let stolen = refresh(&t, stolen["refresh_token"].as_str().unwrap()).await;
+        for (_, method, path, body) in endpoints(&bob).into_iter().filter(|e| e.0 == area) {
+            let r = send(&t, api(method, &path, &access(&stolen), body)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hijacked_administrator_cannot_do_much_in_a_hurry() {
+    let t = setup_with(|mut s| {
+        s.admin_budget = Some(ChangeBudget::new(4));
+        s
+    })
+    .await;
+    let tok = token(&t, "admin", "users").await;
+    let create = |n: u32| {
+        let body = json!({ "username": format!("user{n}") });
+        api(Method::POST, "/admin/v1/users", &tok, Some(body))
+    };
+    for n in 0..4 {
+        assert_eq!(send(&t, create(n)).await.status, StatusCode::CREATED);
+    }
+    let r = send(&t, create(9)).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.json()["error"], "too_many_changes");
+    // The budget belongs to the account, not to a token or an area.
+    let roles = token(&t, "admin", "roles").await;
+    let body = json!({"name": "r", "permissions": []});
+    let r = send(&t, api(Method::POST, "/admin/v1/roles", &roles, Some(body))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // Looking is free, and other administrators are unaffected.
+    let r = send(&t, api(Method::GET, "/admin/v1/users", &tok, None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let helen = token(&t, "helen", "users").await;
+    let body = json!({ "username": "zoe" });
+    let r = send(&t, api(Method::POST, "/admin/v1/users", &helen, Some(body))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert!(
+        t.audit
+            .records()
+            .iter()
+            .any(|r| r.action == "authz.change_budget_spent")
+    );
+}
+
+#[tokio::test]
+async fn managing_applications_is_no_way_into_iams_itself() {
+    let t = setup().await;
+    // Someone who only runs applications.
+    let role = Role {
+        id: RoleId::generate(),
+        tenant_id: t.tenant,
+        name: "app-admin".into(),
+        description: None,
+        permissions: [Permission::parse("iams:clients:*").unwrap()].into(),
+        created_at: START,
+    };
+    t.store.create_role(role.clone()).await.unwrap();
+    let mut bob = t
+        .store
+        .user_by_username(t.tenant, "bob")
+        .await
+        .unwrap()
+        .unwrap();
+    bob.roles.insert(role.id);
+    t.store.update_user(bob).await.unwrap();
+
+    // Nobody, not even a full administrator, can register an application that
+    // collects tokens for IAMS.
+    for user in ["bob", "admin"] {
+        let tok = token(&t, user, "clients").await;
+        for scope in ["iams:admin", "iams:admin:roles", "iams:account"] {
+            let body = json!({"name": "x", "redirect_uris": ["https://evil.example/cb"], "scopes": ["openid", scope]});
+            let r = send(&t, api(Method::POST, "/admin/v1/clients", &tok, Some(body))).await;
+            assert_eq!(
+                r.status,
+                StatusCode::FORBIDDEN,
+                "{user} {scope}: {}",
+                r.body
+            );
+        }
+    }
+    assert_eq!(t.store.list_clients(t.tenant).await.unwrap().len(), 1);
+
+    // Nor can Bob take over one that exists: "portal" may call the admin API.
+    let bob = token(&t, "bob", "clients").await;
+    let rotate = |id: &str, tok: &str| {
+        api(
+            Method::POST,
+            &format!("/admin/v1/clients/{id}/rotate-secret"),
+            tok,
+            None,
+        )
+    };
+    let r = send(&t, rotate("portal", &bob)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let body =
+        json!({"name": "Wiki", "redirect_uris": ["https://wiki.example/cb"], "scopes": ["openid"]});
+    let r = send(&t, api(Method::POST, "/admin/v1/clients", &bob, Some(body))).await;
+    let wiki = r.json()["client_id"].as_str().unwrap().to_string();
+    assert_eq!(send(&t, rotate(&wiki, &bob)).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn creating_a_user_cannot_hand_out_roles() {
+    let t = setup().await;
+    let tok = token(&t, "admin", "users").await;
+    let body = json!({"username": "mallory", "roles": ["iam-admin"]});
+    let r = send(&t, api(Method::POST, "/admin/v1/users", &tok, Some(body))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("iams:admin:roles"), "{}", r.body);
+    assert!(
+        t.store
+            .user_by_username(t.tenant, "mallory")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_admin_api_can_have_a_door_of_its_own() {
+    let t = setup_with(|mut s| {
+        s.separate_admin = true;
+        s
+    })
+    .await;
+    let tok = token(&t, "admin", "users").await;
+    let list = || api(Method::GET, "/admin/v1/users", &tok, None);
+    // Not refused: not there at all.
+    let r = send(&t, list()).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let inside = T {
+        app: t.admin_app.clone(),
+        ..t
+    };
+    let r = send(&inside, list()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    // And that door leads nowhere else.
+    for path in [
+        "/authorize",
+        "/account/v1/me",
+        "/jwks.json",
+        "/security/alert",
+    ] {
+        let r = send(&inside, api(Method::GET, path, &tok, None)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inbox(Mutex<Vec<Alert>>);
+
+impl AlertSink for Inbox {
+    fn deliver(&self, alert: Alert) {
+        self.0.lock().unwrap().push(alert);
+    }
+}
+
+impl Inbox {
+    /// Alerts other than sign-ins: recipient and kind.
+    fn take(&self) -> Vec<(String, AlertKind)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+            .into_iter()
+            .filter(|a| a.kind != AlertKind::NewSignIn)
+            .map(|a| (a.to, a.kind))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn administrators_hear_about_what_their_account_does() {
+    let inbox = Arc::new(Inbox::default());
+    let sink = inbox.clone();
+    let t = setup_with(|mut s| {
+        s.provider.alerts = Some(sink);
+        s
+    })
+    .await;
+    let bob = user_id(&t, "bob").await;
+    let admin = "admin@acme.example".to_string();
+    let did = |what: &str| (admin.clone(), AlertKind::AdminAction { what: what.into() });
+
+    let tok = token(&t, "admin", "roles").await;
+    let body = json!({"role": "helpdesk"});
+    let path = format!("/admin/v1/users/{bob}/roles");
+    send(&t, api(Method::POST, &path, &tok, Some(body))).await;
+    assert_eq!(inbox.take(), [did("gave bob the role helpdesk")]);
+    let path = format!("{path}/helpdesk");
+    send(&t, api(Method::DELETE, &path, &tok, None)).await;
+    assert_eq!(inbox.take(), [did("removed the role helpdesk from bob")]);
+    let tok = token(&t, "admin", "users").await;
+    for action in ["disable", "enable"] {
+        let path = format!("/admin/v1/users/{bob}/{action}");
+        assert!(
+            send(&t, api(Method::POST, &path, &tok, None))
+                .await
+                .status
+                .is_success()
+        );
+    }
+    assert_eq!(inbox.take(), [did("disabled the account bob")]);
+
+    let tok = token(&t, "admin", "recovery").await;
+    send(
+        &t,
+        api(
+            Method::POST,
+            &format!("/admin/v1/users/{bob}/mfa/reset"),
+            &tok,
+            None,
+        ),
+    )
+    .await;
+    let bob_mail = "bob@acme.example".to_string();
+    assert_eq!(
+        inbox.take(),
+        [
+            (bob_mail.clone(), AlertKind::MfaReset),
+            did("reset two-step verification for bob")
+        ]
+    );
+
+    // Redirecting someone's alerts tells the old address.
+    let link = |i: usize| {
+        let all = inbox.0.lock().unwrap();
+        all[all.len() - i]
+            .link
+            .split_once("?t=")
+            .unwrap()
+            .1
+            .to_string()
+    };
+    sign_in(&t, "bob", "openid").await;
+    let earlier = link(1);
+    t.clock.advance(5);
+    let opens = async |link: &str| {
+        let page = format!("/security/alert?t={link}");
+        let req = Request::get(page).body(Body::empty()).unwrap();
+        send(&t, req).await.status
+    };
+    assert_eq!(opens(&earlier).await, StatusCode::OK);
+    let tok = token(&t, "admin", "users").await;
+    let path = format!("/admin/v1/users/{bob}/email");
+    let set = |to: &str| api(Method::PUT, &path, &tok, Some(json!({ "email": to })));
+    let r = send(&t, set("bob@evil.example")).await;
+    assert_eq!(r.json()["email"], "bob@evil.example");
+    // Links already in that mailbox stop working; the notice's own does not.
+    assert_eq!(opens(&earlier).await, StatusCode::GONE);
+    assert_eq!(opens(&link(2)).await, StatusCode::OK);
+    assert_eq!(
+        inbox.take(),
+        [
+            (bob_mail, AlertKind::EmailChanged),
+            did("changed the e-mail address of bob")
+        ]
+    );
+    assert_eq!(
+        send(&t, set("nonsense")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    send(&t, set("bob@evil.example")).await;
+    assert!(inbox.take().is_empty(), "nothing changed");
+
+    // Someone below cannot redirect an administrator's alerts.
+    let helen = token(&t, "helen", "users").await;
+    let path = format!("/admin/v1/users/{}/email", user_id(&t, "admin").await);
+    let body = Some(json!({"email": "helen@acme.example"}));
+    let r = send(&t, api(Method::PUT, &path, &helen, body)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}

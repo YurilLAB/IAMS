@@ -8,36 +8,46 @@
 use base64::Engine;
 use iams_crypto::hash::sha256;
 use iams_oidc::discovery::{
-    LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
+    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
+    PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
 
 const SCRIPT: &str = include_str!("passkey.js");
 
+// Inputs are 16px because iPhones zoom in on anything smaller, and everything
+// that can be tapped is at least 44px high.
 const STYLE: &str = "\
 *{box-sizing:border-box}\
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}\
+body{margin:0;padding:16px;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;\
 font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#0f172a}\
-main{background:#fff;width:100%;max-width:380px;padding:32px;border-radius:12px;\
+main{background:#fff;width:100%;max-width:380px;padding:32px;border-radius:12px;overflow-wrap:anywhere;\
 box-shadow:0 10px 30px rgba(0,0,0,.35)}\
+@media(max-width:400px){main{padding:24px 20px}}\
 h1{font-size:20px;margin:0 0 4px}\
 p.sub{margin:0 0 24px;color:#475569;font-size:14px}\
 label{display:block;font-size:14px;font-weight:600;margin:16px 0 6px}\
-input{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px}\
+input{width:100%;min-height:46px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px}\
 input:focus{outline:2px solid #2563eb;border-color:#2563eb}\
-button{margin-top:24px;width:100%;padding:11px;border:0;border-radius:8px;background:#2563eb;\
-color:#fff;font-size:16px;font-weight:600;cursor:pointer}\
+label.check{display:flex;gap:10px;align-items:flex-start;padding:10px 0;font-weight:400}\
+label.check input{flex:none;width:24px;height:24px;min-height:0;margin:0}\
+button{margin-top:24px;width:100%;min-height:48px;padding:11px;border:0;border-radius:8px;background:#2563eb;\
+color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}\
 button:hover{background:#1d4ed8}\
 button:disabled{opacity:.6;cursor:default}\
 button.alt{background:#fff;color:#1d4ed8;border:1px solid #cbd5e1}\
 button.alt:hover{background:#f1f5f9}\
-p.note{color:#475569;font-size:14px}\
+button.stop{background:#b91c1c}\
+button.stop:hover{background:#991b1b}\
+summary{margin-top:16px;padding:11px 0;color:#1d4ed8;font-size:14px;cursor:pointer}\
+p.note,li.note{color:#475569;font-size:14px}\
 ul.codes{list-style:none;margin:16px 0;padding:12px;background:#f1f5f9;border-radius:8px;\
 font:15px/1.8 ui-monospace,Menlo,Consolas,monospace;text-align:center}\
 [hidden]{display:none!important}\
 .err{background:#fef2f2;color:#991b1b;border:1px solid #fecaca;padding:10px 12px;border-radius:8px;font-size:14px}\
-footer{margin-top:24px;font-size:12px;color:#94a3b8;text-align:center}";
+footer{margin-top:24px;font-size:12px;color:#64748b;text-align:center}";
 
 /// Content-Security-Policy for every response.
 ///
@@ -128,8 +138,10 @@ fn passkey_sign_in(pending_id: &str, request: &PasskeyRequest, class: &str) -> S
     )
 }
 
+// Apps that show web pages in a window of their own often leave passkeys out.
 const PASSKEY_UNSUPPORTED: &str = "<p id=\"passkey-unsupported\" class=\"err\">\
-    Passkeys need JavaScript and an up-to-date browser.</p>";
+    Passkeys don't work here. If this page opened inside another app, open it in your phone's \
+    browser instead. Otherwise update your browser, and check that JavaScript is on.</p>";
 
 /// Username and password form, with passwordless sign-in if `passkey` is set.
 pub fn login(
@@ -145,12 +157,18 @@ pub fn login(
              <form method=\"post\" action=\"{LOGIN_PATH}\">\
              <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
              <label for=\"username\">Username</label>\
-             <input id=\"username\" name=\"username\" autocomplete=\"username\" required autofocus \
-             autocapitalize=\"none\" spellcheck=\"false\" maxlength=\"64\">\
+             <input id=\"username\" name=\"username\" autocomplete=\"{autocomplete}\" required autofocus \
+             autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" enterkeyhint=\"next\" maxlength=\"64\">\
              <label for=\"password\">Password</label>\
              <input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" \
-             required maxlength=\"1024\">\
+             enterkeyhint=\"go\" required maxlength=\"1024\">\
              <button type=\"submit\">Sign in</button></form>{passkey}",
+            // "webauthn" lets the browser suggest a passkey in this field.
+            autocomplete = if passkey.is_some() {
+                "username webauthn"
+            } else {
+                "username"
+            },
             client = esc(client_name),
             err = error_block(error),
             pending = esc(pending_id),
@@ -171,45 +189,55 @@ pub fn second_factor(
     totp: bool,
 ) -> String {
     let client = esc(client_name);
-    let (intro, label, attributes, class) = if totp {
-        (
-            format!(
-                "<p class=\"sub\">Enter the 6-digit code from your authenticator app to continue to \
-                 <strong>{client}</strong>. You can also use a recovery code.</p>"
-            ),
-            "Code",
-            "autocomplete=\"one-time-code\" autofocus",
-            "",
-        )
-    } else {
-        (
-            format!(
-                "<p class=\"sub\">Use your passkey to continue to <strong>{client}</strong>.</p>"
-            ),
-            "No passkey with you? Enter a recovery code",
-            "autocomplete=\"off\"",
-            "alt",
-        )
-    };
-    page(
-        "Verify it's you",
-        &format!(
-            "<h1>Two-step verification</h1>{intro}{err}{passkey}\
-             <form method=\"post\" action=\"{LOGIN_MFA_PATH}\">\
+    let form = |id: &str, label: &str, attributes: &str, class: &str| {
+        format!(
+            "<form method=\"post\" action=\"{LOGIN_MFA_PATH}\">\
              <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
-             <label for=\"code\">{label}</label>\
-             <input id=\"code\" name=\"code\" {attributes} required \
+             <label for=\"{id}\">{label}</label>\
+             <input id=\"{id}\" name=\"code\" {attributes} enterkeyhint=\"go\" required \
              maxlength=\"32\" spellcheck=\"false\">\
              <button class=\"{class}\" type=\"submit\">Verify</button></form>",
-            err = error_block(error),
             pending = esc(pending_id),
+        )
+    };
+    const RECOVERY: &str = "autocomplete=\"off\" autocapitalize=\"characters\" autocorrect=\"off\"";
+    let body = if totp {
+        // Two forms, because phones show digits only for the first one.
+        format!(
+            "<p class=\"sub\">Enter the code from your authenticator app to continue to \
+             <strong>{client}</strong>.</p>{err}{code}\
+             <details><summary>Use a recovery code instead</summary>{recovery}</details>",
+            err = error_block(error),
+            code = form(
+                "code",
+                "Code",
+                "inputmode=\"numeric\" autocomplete=\"one-time-code\" autofocus",
+                "",
+            ),
+            recovery = form("recovery", "Recovery code", RECOVERY, "alt"),
+        )
+    } else {
+        format!(
+            "<p class=\"sub\">Use your passkey to continue to <strong>{client}</strong>. If it is \
+             on your phone, you can scan a code with that.</p>{err}{passkey}{recovery}",
+            err = error_block(error),
             passkey = passkey
                 .map(|p| format!(
                     "{PASSKEY_UNSUPPORTED}{}",
                     passkey_sign_in(pending_id, p, "")
                 ))
                 .unwrap_or_default(),
-        ),
+            recovery = form(
+                "recovery",
+                "No passkey with you? Enter a recovery code",
+                RECOVERY,
+                "alt",
+            ),
+        )
+    };
+    page(
+        "Verify it's you",
+        &format!("<h1>Two-step verification</h1>{body}"),
     )
 }
 
@@ -243,6 +271,8 @@ pub fn passkey_setup(
              <p class=\"sub\">You're signed in to <strong>{client}</strong>.</p>\
              <p class=\"note\">A passkey signs you in with your fingerprint, face or device PIN. \
              It only works on this site, so a fake sign-in page can't steal it.</p>\
+             <p class=\"note\">On a computer you can also use your phone: choose \u{201c}phone or \
+             tablet\u{201d} when asked, and scan the code with it.</p>\
              {err}{PASSKEY_UNSUPPORTED}{form}{skip}",
             client = esc(client_name),
             err = error_block(error),
@@ -250,7 +280,7 @@ pub fn passkey_setup(
                 PASSKEY_REGISTER_PATH,
                 pending_id,
                 creation,
-                &["client_data", "attestation_object"],
+                &["client_data", "attestation_object", "transports"],
                 "<label for=\"name\">Name this passkey</label>\
                  <input id=\"name\" name=\"name\" value=\"My passkey\" maxlength=\"64\" autocomplete=\"off\">\
                  <button id=\"passkey-button\" type=\"submit\">Create a passkey</button>",
@@ -278,6 +308,149 @@ pub fn recovery_codes(client_name: &str, pending_id: &str, codes: &[String]) -> 
              <button type=\"submit\">I've saved them, continue to {client}</button></form>",
             pending = esc(pending_id),
             client = esc(client_name),
+        ),
+    )
+}
+
+/// Which alert a "this wasn't me" page is about.
+#[derive(Debug, Clone, Copy)]
+pub struct AlertContext<'a> {
+    /// The link's secret.
+    pub token: &'a str,
+    /// Account.
+    pub username: &'a str,
+    /// When the event happened, in words.
+    pub when: &'a str,
+}
+
+/// Where the link in an alert leads. Deliberately only a question: mail
+/// scanners open links too.
+pub fn alert_question(c: AlertContext<'_>) -> String {
+    page(
+        "Secure your account",
+        &format!(
+            "<h1>Was this you?</h1>\
+             <p class=\"sub\">Account <strong>{user}</strong>, {when}</p>\
+             <p>If you don't recognise what the e-mail describes, sign everyone out now. That \
+             includes you: you can sign in again straight away.</p>\
+             <form method=\"post\" action=\"{ALERT_SIGN_OUT_PATH}\">\
+             <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <button class=\"stop\" type=\"submit\">It wasn't me. Sign everyone out</button></form>\
+             <p class=\"note\">If it was you, just close this page. Nothing has been changed.</p>",
+            user = esc(c.username),
+            when = esc(c.when),
+            token = esc(c.token),
+        ),
+    )
+}
+
+/// Everyone is signed out; offer to change the password. `added` are the
+/// sign-in methods that an intruder may have added.
+pub fn alert_secure(
+    c: AlertContext<'_>,
+    error: Option<&str>,
+    has_password: bool,
+    added: &[String],
+) -> String {
+    let names = |tag: &str| -> String {
+        added
+            .iter()
+            .map(|m| format!("<{tag}>{}</{tag}>", esc(m)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let next = if has_password {
+        let remove = if added.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<label class=\"check\"><input type=\"checkbox\" name=\"remove_added\" value=\"yes\" checked>\
+                 <span>Also remove what was added recently: {}. Leave this ticked unless you \
+                 added all of it yourself.</span></label>",
+                names("strong")
+            )
+        };
+        format!(
+            "<p>Now change your password, so that they can't come back.</p>{err}\
+             <form method=\"post\" action=\"{ALERT_SECURE_PATH}\">\
+             <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\
+             <label for=\"password\">Your password</label>\
+             <input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" \
+             enterkeyhint=\"next\" required maxlength=\"1024\">\
+             <p class=\"note\">Has someone else changed it? Enter the one you had before.</p>\
+             <label for=\"new_password\">New password</label>\
+             <input id=\"new_password\" name=\"new_password\" type=\"password\" autocomplete=\"new-password\" \
+             enterkeyhint=\"go\" required maxlength=\"1024\">{remove}\
+             <button type=\"submit\">Change my password</button></form>",
+            err = error_block(error),
+            token = esc(c.token),
+            user = esc(c.username),
+        )
+    } else {
+        let what = if added.is_empty() {
+            String::new()
+        } else {
+            format!(" Tell them this was added recently: {}.", names("strong"))
+        };
+        format!(
+            "<p>Your account has no password to change. If you didn't add a passkey yourself, \
+             ask your administrator to reset your sign-in methods.{what}</p>"
+        )
+    };
+    page(
+        "Secure your account",
+        &format!(
+            "<h1>Everyone is signed out</h1>\
+             <p class=\"sub\">Account <strong>{}</strong></p>{next}",
+            esc(c.username)
+        ),
+    )
+}
+
+/// The account is back in its owner's hands.
+pub fn alert_done(
+    username: &str,
+    removed: &[String],
+    kept: &[String],
+    recovery_codes_voided: bool,
+) -> String {
+    let mut done = vec![
+        "Your new password works from now on.".to_string(),
+        "Everyone who was signed in has been signed out.".into(),
+    ];
+    done.extend(removed.iter().map(|m| format!("Removed: {m}.")));
+    if recovery_codes_voided {
+        done.push(
+            "Your recovery codes no longer work. You can get new ones by adding a passkey when \
+             you next sign in."
+                .into(),
+        );
+    }
+    if kept.is_empty() {
+        done.push(
+            "Your account is protected by a password alone. Add a passkey when you next sign in."
+                .into(),
+        );
+    } else {
+        done.push(format!(
+            "Still used to sign in: {}. If you don't recognise something, ask your administrator \
+             to reset your sign-in methods.",
+            kept.join(", ")
+        ));
+    }
+    let items: String = done
+        .iter()
+        .map(|d| format!("<li>{}</li>", esc(d)))
+        .collect();
+    page(
+        "Your account is secure",
+        &format!(
+            "<h1>Your account is secure</h1><p class=\"sub\">Account <strong>{}</strong></p>\
+             <ul>{items}</ul>\
+             <p class=\"note\">Did you use the old password anywhere else? Change it there too. \
+             You can close this page and sign in as usual.</p>",
+            esc(username)
         ),
     )
 }
@@ -350,6 +523,26 @@ mod tests {
         assert_eq!(html.matches("<script>").count(), 1);
         assert!(html.contains(&format!("<script>{SCRIPT}</script>")));
         assert!(!html.contains("alert(1)</script>"));
+    }
+
+    #[test]
+    fn alert_pages_escape_everything() {
+        let evil = "\"><script>alert(1)</script>";
+        let c = AlertContext {
+            token: evil,
+            username: evil,
+            when: evil,
+        };
+        let added = [evil.to_string()];
+        for html in [
+            alert_question(c),
+            alert_secure(c, Some(evil), true, &added),
+            alert_secure(c, Some(evil), false, &added),
+            alert_done(evil, &added, &added, true),
+        ] {
+            assert!(!html.contains("<script"), "{html}");
+            assert!(html.contains("&lt;script&gt;"));
+        }
     }
 
     #[test]

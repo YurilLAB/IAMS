@@ -216,7 +216,7 @@ async fn admin_unlocks_a_locked_out_user() {
         StatusCode::UNAUTHORIZED
     );
 
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
     let bob = user_id(&t, "bob").await;
     let detail = send(
         &t,
@@ -280,7 +280,7 @@ async fn helpdesk_mfa_reset_is_guarded() {
             .contains("Two-step verification")
     );
 
-    let admin_tokens = sign_in(&t, "admin", "openid iams:admin offline_access").await;
+    let admin_tokens = sign_in(&t, "admin", "openid iams:admin:recovery offline_access").await;
     let admin = access(&admin_tokens);
     let bob = user_id(&t, "bob").await;
     let admin_id = user_id(&t, "admin").await;
@@ -299,7 +299,7 @@ async fn helpdesk_mfa_reset_is_guarded() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // Helen holds iams:users:* (which covers mfa-reset) but not the admin's
     // permissions: she may not reset the admin's MFA.
-    let helen = access(&sign_in(&t, "helen", "openid iams:admin").await);
+    let helen = access(&sign_in(&t, "helen", "openid iams:admin:recovery").await);
     let r = send(
         &t,
         api(
@@ -327,7 +327,7 @@ async fn helpdesk_mfa_reset_is_guarded() {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(r.json()["error"], "login_required");
     // A fresh admin sign-in may reset Bob's MFA...
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:recovery").await);
     let r = send(
         &t,
         api(
@@ -357,14 +357,14 @@ async fn helpdesk_mfa_reset_is_guarded() {
 #[tokio::test]
 async fn roles_can_be_removed_and_take_effect_immediately() {
     let t = setup().await;
-    let helen = access(&sign_in(&t, "helen", "openid iams:admin").await);
+    let helen = access(&sign_in(&t, "helen", "openid iams:admin:users").await);
     assert_eq!(
         send(&t, api(Method::GET, "/admin/v1/users", &helen, None))
             .await
             .status,
         StatusCode::OK
     );
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:roles").await);
     let helen_id = user_id(&t, "helen").await;
     let r = send(
         &t,
@@ -399,7 +399,7 @@ async fn roles_can_be_removed_and_take_effect_immediately() {
 #[tokio::test]
 async fn client_secret_rotation_retires_the_old_secret_immediately() {
     let t = setup().await;
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
     let list = send(&t, api(Method::GET, "/admin/v1/clients", &admin, None)).await;
     assert_eq!(list.status, StatusCode::OK);
     assert!(

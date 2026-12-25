@@ -14,7 +14,7 @@ async fn lower_privileged_admins_cannot_disable_or_enable_their_superiors() {
     let t = setup().await;
     // Helen holds iams:users:* but not iams:* - she must not be able to lock out
     // the tenant administrator, nor re-enable one a superior disabled.
-    let helen = access(&sign_in(&t, "helen", "openid iams:admin").await);
+    let helen = access(&sign_in(&t, "helen", "openid iams:admin:users").await);
     let admin_id = user_id(&t, "admin").await;
     let r = send(
         &t,
@@ -29,7 +29,7 @@ async fn lower_privileged_admins_cannot_disable_or_enable_their_superiors() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     assert!(!r.body.contains("disabled"));
 
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
     let helen_id = user_id(&t, "helen").await;
     // The administrator can disable Helen (they cover all her permissions)...
     let r = send(
@@ -88,7 +88,7 @@ async fn mfa_changes_need_a_recent_sign_in_not_just_a_valid_token() {
 #[tokio::test]
 async fn redirect_uris_must_be_registered_in_canonical_form() {
     let t = setup().await;
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
     for uri in [
         "https://wiki.acme.example/a/../b",
         "https://WIKI.acme.example/cb",
@@ -117,7 +117,7 @@ async fn redirect_uris_must_be_registered_in_canonical_form() {
 #[tokio::test]
 async fn redirect_uris_cannot_smuggle_response_parameters() {
     let t = setup().await;
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
     for uri in [
         "https://wiki.acme.example/cb?code=attacker",
         "https://wiki.acme.example/cb?state=x",

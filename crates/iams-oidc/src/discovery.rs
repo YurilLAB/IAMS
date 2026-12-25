@@ -16,6 +16,12 @@ pub const LOGIN_PASSKEY_PATH: &str = "/login/passkey";
 pub const PASSKEY_REGISTER_PATH: &str = "/login/passkey/register";
 /// "Not now" / "Continue" on the passkey registration pages.
 pub const PASSKEY_CONTINUE_PATH: &str = "/login/passkey/continue";
+/// The page a security alert links to.
+pub const ALERT_PATH: &str = "/security/alert";
+/// "This wasn't me: sign everyone out" form target.
+pub const ALERT_SIGN_OUT_PATH: &str = "/security/alert/sign-out";
+/// "Change my password" form target.
+pub const ALERT_SECURE_PATH: &str = "/security/alert/secure";
 /// Token endpoint path.
 pub const TOKEN_PATH: &str = "/token";
 /// Revocation endpoint path.
@@ -51,7 +57,7 @@ impl Provider {
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
             "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-            "scopes_supported": ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin"],
+            "scopes_supported": ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin:users", "iams:admin:recovery", "iams:admin:roles", "iams:admin:clients"],
             "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "tid", "preferred_username", "name", "email"],
             "prompt_values_supported": ["login", "none"],
             "authorization_response_iss_parameter_supported": true,

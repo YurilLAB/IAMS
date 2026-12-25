@@ -12,12 +12,17 @@ property ships with a test proving it.
   admin unlock / MFA reset / role removal / client-secret rotation, recovery
   code regeneration, sign out everywhere, automatic Argon2 upgrades.
 - **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
-  required; no downgrade to TOTP) and offline breached-password screening.
+  required; no downgrade to TOTP; one-tap sign-in on phones and by QR code),
+  breached-password screening online or from a local copy, security alerts by
+  e-mail with a "This wasn't me" page, and a segmented admin API (one area per
+  token, mandatory MFA, change budget, optional listener of its own).
 
 ## v0.3: stronger authentication
 
-- E-mail notice when a passkey is added or a recovery code is used.
+- Approval by a second administrator for the riskiest changes.
 - Password reset by e-mail with single-use, short-lived tokens.
+- Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
+  stop offering it.
 - Progressive delays and risk signals instead of hard lockout.
 - Container image (distroless, non-root), systemd unit, Prometheus metrics.
 

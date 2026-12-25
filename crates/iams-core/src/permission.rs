@@ -113,6 +113,10 @@ pub mod builtin {
     pub const CLIENTS_READ: &str = "iams:clients:read";
     /// Register OAuth clients and rotate their secrets.
     pub const CLIENTS_WRITE: &str = "iams:clients:write";
+    /// Rotate the secret of a client that can call IAMS's own APIs. Outside
+    /// `iams:clients:*` on purpose: running ordinary applications must not
+    /// come with a way into the identity system.
+    pub const TRUSTED_CLIENTS_WRITE: &str = "iams:trusted-clients:write";
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use iams_crypto::random;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
@@ -15,7 +16,7 @@ use serde_json::json;
 
 use crate::app::Shared;
 use crate::html;
-use crate::http::{ApiError, ClientIp, authorization, cookie};
+use crate::http::{ApiError, ClientIp, Who, authorization, cookie};
 
 fn cacheable_json(value: serde_json::Value) -> Response {
     let mut res = Json(value).into_response();
@@ -36,11 +37,11 @@ pub async fn jwks(State(s): State<Shared>) -> Response {
     cacheable_json(s.provider.jwks())
 }
 
-fn error_page(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error_page(status: StatusCode, message: &str) -> Response {
     (status, Html(html::error(message))).into_response()
 }
 
-fn internal_page(e: &dyn std::fmt::Display) -> Response {
+pub(crate) fn internal_page(e: &dyn std::fmt::Display) -> Response {
     tracing::error!(error = %e, "internal error");
     error_page(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -57,9 +58,31 @@ fn flow_cookie(s: &Shared, value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
+/// Remembers this browser, so that only sign-ins from new ones raise an
+/// alert. `Lax`, unlike the flow cookie: applications on other sites send
+/// people here, and the cookie has to come along. 400 days is the most that
+/// browsers allow; it is renewed at every sign-in.
+fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
+    let value = current
+        .filter(|c| {
+            c.len() == 43
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+        .unwrap_or_else(random::token);
+    let secure = if s.secure_cookies { "; Secure" } else { "" };
+    let max_age = 400 * 24 * 60 * 60;
+    HeaderValue::from_str(&format!(
+        "{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
+        s.device_cookie_name()
+    ))
+    .ok()
+}
+
 /// `GET /authorize`
 pub async fn authorize(
     State(s): State<Shared>,
+    headers: HeaderMap,
     query: Result<Query<AuthorizeParams>, QueryRejection>,
 ) -> Response {
     let Ok(Query(params)) = query else {
@@ -81,6 +104,11 @@ pub async fn authorize(
                 header::SET_COOKIE,
                 flow_cookie(&s, &flow_secret, s.provider.config.login_ttl),
             );
+            if s.provider.alerts.is_some()
+                && let Some(c) = device_cookie(&s, cookie(&headers, s.device_cookie_name()))
+            {
+                res.headers_mut().append(header::SET_COOKIE, c);
+            }
             res
         }
         Ok(AuthorizeOutcome::Reject(msg)) => error_page(StatusCode::BAD_REQUEST, msg),
@@ -172,7 +200,7 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
 /// `POST /login`
 pub async fn login(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     form: Result<Form<PasswordForm>, FormRejection>,
 ) -> Response {
@@ -181,7 +209,11 @@ pub async fn login(
         Err(rejection) => return bad_page_form(&rejection, "The sign-in form is incomplete."),
     };
     let flow = cookie(&headers, s.flow_cookie_name());
-    match s.provider.submit_password(form, flow.as_deref(), ip).await {
+    match s
+        .provider
+        .submit_password(form, flow.as_deref(), visitor)
+        .await
+    {
         Ok(outcome) => login_response(&s, outcome),
         Err(e) => internal_page(&e),
     }
@@ -190,7 +222,7 @@ pub async fn login(
 /// `POST /login/mfa`
 pub async fn login_second_factor(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     form: Result<Form<SecondFactorForm>, FormRejection>,
 ) -> Response {
@@ -203,7 +235,7 @@ pub async fn login_second_factor(
     let flow = cookie(&headers, s.flow_cookie_name());
     match s
         .provider
-        .submit_second_factor(form, flow.as_deref(), ip)
+        .submit_second_factor(form, flow.as_deref(), visitor)
         .await
     {
         Ok(outcome) => login_response(&s, outcome),
@@ -214,7 +246,7 @@ pub async fn login_second_factor(
 /// `POST /login/passkey`
 pub async fn login_passkey(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     form: Result<Form<PasskeyForm>, FormRejection>,
 ) -> Response {
@@ -223,7 +255,11 @@ pub async fn login_passkey(
         Err(rejection) => return bad_page_form(&rejection, "The passkey form is incomplete."),
     };
     let flow = cookie(&headers, s.flow_cookie_name());
-    match s.provider.submit_passkey(form, flow.as_deref(), ip).await {
+    match s
+        .provider
+        .submit_passkey(form, flow.as_deref(), visitor)
+        .await
+    {
         Ok(outcome) => login_response(&s, outcome),
         Err(e) => internal_page(&e),
     }
@@ -232,7 +268,7 @@ pub async fn login_passkey(
 /// `POST /login/passkey/register`
 pub async fn register_passkey(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     form: Result<Form<PasskeySetupForm>, FormRejection>,
 ) -> Response {
@@ -241,7 +277,11 @@ pub async fn register_passkey(
         Err(rejection) => return bad_page_form(&rejection, "The passkey form is incomplete."),
     };
     let flow = cookie(&headers, s.flow_cookie_name());
-    match s.provider.register_passkey(form, flow.as_deref(), ip).await {
+    match s
+        .provider
+        .register_passkey(form, flow.as_deref(), visitor)
+        .await
+    {
         Ok(outcome) => login_response(&s, outcome),
         Err(e) => internal_page(&e),
     }

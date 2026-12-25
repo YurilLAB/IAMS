@@ -172,7 +172,7 @@ async fn oversized_bodies_are_refused() {
 #[tokio::test]
 async fn admin_api_requires_scope_and_permission() {
     let t = setup().await;
-    // Admin token without the iams:admin scope.
+    // Admin token without the iams:admin:users scope.
     let plain = sign_in(&t, "admin", "openid").await;
     let r = send(
         &t,
@@ -186,13 +186,13 @@ async fn admin_api_requires_scope_and_permission() {
     );
 
     // Right scope, no permission.
-    let bob = sign_in(&t, "bob", "openid iams:admin").await;
+    let bob = sign_in(&t, "bob", "openid iams:admin:users").await;
     let r = send(&t, api(Method::GET, "/admin/v1/users", &access(&bob), None)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(r.json()["error"], "forbidden");
 
     // Right scope and permission.
-    let admin = sign_in(&t, "admin", "openid iams:admin").await;
+    let admin = sign_in(&t, "admin", "openid iams:admin:users").await;
     let r = send(
         &t,
         api(Method::GET, "/admin/v1/users", &access(&admin), None),
@@ -212,7 +212,8 @@ async fn admin_api_requires_scope_and_permission() {
 #[tokio::test]
 async fn admins_cannot_escalate_beyond_their_own_permissions() {
     let t = setup().await;
-    let helen = access(&sign_in(&t, "helen", "openid iams:admin").await);
+    let helen = access(&sign_in(&t, "helen", "openid iams:admin:roles").await);
+    let helen_users = access(&sign_in(&t, "helen", "openid iams:admin:users").await);
 
     let r = send(
         &t,
@@ -226,7 +227,7 @@ async fn admins_cannot_escalate_beyond_their_own_permissions() {
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
 
-    let users = send(&t, api(Method::GET, "/admin/v1/users", &helen, None))
+    let users = send(&t, api(Method::GET, "/admin/v1/users", &helen_users, None))
         .await
         .json();
     let bob_id = users
@@ -275,7 +276,7 @@ async fn admins_cannot_escalate_beyond_their_own_permissions() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 
     // Bob can now list users (permissions are evaluated live, no new token needed).
-    let bob = access(&sign_in(&t, "bob", "openid iams:admin").await);
+    let bob = access(&sign_in(&t, "bob", "openid iams:admin:users").await);
     let r = send(&t, api(Method::GET, "/admin/v1/users", &bob, None)).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(
@@ -289,7 +290,8 @@ async fn admins_cannot_escalate_beyond_their_own_permissions() {
 #[tokio::test]
 async fn admin_creates_users_and_clients_with_validation() {
     let t = setup().await;
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
+    let clients = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
     let weak = send(
         &t,
         api(
@@ -332,7 +334,7 @@ async fn admin_creates_users_and_clients_with_validation() {
         api(
             Method::POST,
             "/admin/v1/clients",
-            &admin,
+            &clients,
             Some(json!({"name": "x", "redirect_uris": ["http://evil.example/cb"], "scopes": ["openid"]})),
         ),
     )
@@ -343,7 +345,7 @@ async fn admin_creates_users_and_clients_with_validation() {
         api(
             Method::POST,
             "/admin/v1/clients",
-            &admin,
+            &clients,
             Some(json!({"name": "Wiki", "redirect_uris": ["https://wiki.acme.example/oidc"], "scopes": ["openid"]})),
         ),
     )
@@ -358,7 +360,7 @@ async fn admin_creates_users_and_clients_with_validation() {
 async fn disabling_a_user_cuts_off_their_sessions() {
     let t = setup().await;
     let bob = sign_in(&t, "bob", "openid offline_access").await;
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
     let bob_id = t
         .store
         .user_by_username(t.tenant, "bob")

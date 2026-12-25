@@ -1,0 +1,575 @@
+//! Security alerts, and the "this wasn't me" link they carry.
+//!
+//! An alert goes to the account's e-mail address when something happens that
+//! an intruder would do: a sign-in from a new browser, a recovery code being
+//! used, a password or sign-in method changing.
+//!
+//! What the link can do is split by how much proof there is:
+//!
+//! * **The link alone signs everyone out.** Being wrong about that costs the
+//!   owner one sign-in, so it must be easy.
+//! * **Changing the password also takes the account's password**: the current
+//!   one, or the one from before a recent change, in case the intruder has
+//!   already replaced it. Someone who can only read the victim's mail
+//!   therefore can't use an alert to take the account over.
+//!
+//! Neither one skips the second factor: the owner still signs in normally
+//! afterwards. Links are sealed, not stored. They expire after
+//! [`LINK_TTL_SECS`], and securing the account kills all earlier ones.
+
+use iams_audit::{Event, Outcome};
+use iams_core::model::{LinkProofs, User};
+use iams_core::{StoreError, TenantId, UserId};
+use iams_crypto::hash;
+use serde::{Deserialize, Serialize};
+
+use crate::discovery::ALERT_PATH;
+use crate::login::FLOW_RETRIES;
+use crate::{Provider, ProviderError, SignInAlerts};
+
+/// How long the link in an alert works.
+pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// How long before an alert something can have been added and still be the
+/// work of whoever caused it.
+const SUSPECT_SECS: u64 = 24 * 3600;
+/// Someone whose password has leaked is reminded this often.
+const BREACH_REMINDER_SECS: u64 = 30 * 24 * 60 * 60;
+const LINK_CONTEXT: &[u8] = b"iams/alert-link/v1";
+
+/// Who is making a request, as far as the server can tell.
+#[derive(Debug, Clone, Default)]
+pub struct Visitor {
+    /// Client address.
+    pub ip: Option<String>,
+    /// `User-Agent` header. Untrusted: never show it as it is.
+    pub user_agent: Option<String>,
+    /// Value of the device cookie.
+    pub device: Option<String>,
+}
+
+impl From<Option<String>> for Visitor {
+    fn from(ip: Option<String>) -> Self {
+        Self {
+            ip,
+            ..Self::default()
+        }
+    }
+}
+
+/// What happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertKind {
+    /// A complete sign-in from a browser not seen before.
+    NewSignIn,
+    /// A complete sign-in with a recovery code.
+    RecoveryCodeUsed {
+        /// Codes left.
+        remaining: usize,
+    },
+    /// The right password, then too many wrong second factors.
+    SecondFactorLockout,
+    /// The password is on a list of leaked passwords.
+    BreachedPassword,
+    /// The password was changed.
+    PasswordChanged,
+    /// A passkey was added.
+    PasskeyAdded {
+        /// Its label (chosen by whoever added it).
+        name: String,
+    },
+    /// A passkey was removed.
+    PasskeyRemoved {
+        /// Its label.
+        name: String,
+    },
+    /// An authenticator app was added.
+    TotpEnabled,
+    /// The authenticator app was removed.
+    TotpDisabled,
+    /// New recovery codes replaced the old ones.
+    RecoveryCodesReplaced,
+    /// An administrator removed every second factor.
+    MfaReset,
+    /// An administrator changed the e-mail address. Sent to the old one.
+    EmailChanged,
+    /// This account, an administrator's, did something with lasting effect.
+    AdminAction {
+        /// What, in words.
+        what: String,
+    },
+}
+
+impl AlertKind {
+    /// Stable identifier, for links and the audit log.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NewSignIn => "new_sign_in",
+            Self::RecoveryCodeUsed { .. } => RECOVERY_CODE_USED,
+            Self::SecondFactorLockout => "second_factor_lockout",
+            Self::BreachedPassword => "breached_password",
+            Self::PasswordChanged => "password_changed",
+            Self::PasskeyAdded { .. } => "passkey_added",
+            Self::PasskeyRemoved { .. } => "passkey_removed",
+            Self::TotpEnabled => "totp_enabled",
+            Self::TotpDisabled => "totp_disabled",
+            Self::RecoveryCodesReplaced => RECOVERY_CODES_REPLACED,
+            Self::MfaReset => "mfa_reset",
+            Self::EmailChanged => "email_changed",
+            Self::AdminAction { .. } => "admin_action",
+        }
+    }
+}
+
+const RECOVERY_CODE_USED: &str = "recovery_code_used";
+const RECOVERY_CODES_REPLACED: &str = "recovery_codes_replaced";
+
+/// An alert ready to be delivered.
+#[derive(Clone)]
+pub struct Alert {
+    /// Address to send it to.
+    pub to: String,
+    /// Account.
+    pub user: UserId,
+    /// Tenant.
+    pub tenant: TenantId,
+    /// Username of the account.
+    pub username: String,
+    /// The tenant's display name.
+    pub organisation: String,
+    /// What happened.
+    pub kind: AlertKind,
+    /// When.
+    pub at: u64,
+    /// From where.
+    pub ip: Option<String>,
+    /// With what. Untrusted.
+    pub user_agent: Option<String>,
+    /// The "this wasn't me" link. A secret: never log it.
+    pub link: String,
+}
+
+impl std::fmt::Debug for Alert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Alert")
+            .field("user", &self.user)
+            .field("kind", &self.kind)
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Delivers alerts. Must not block: sign-in waits for this call.
+pub trait AlertSink: Send + Sync + std::fmt::Debug {
+    /// Take an alert for delivery.
+    fn deliver(&self, alert: Alert);
+}
+
+#[derive(Serialize, Deserialize)]
+struct LinkClaims {
+    /// User.
+    u: UserId,
+    /// [`AlertKind::code`]
+    k: String,
+    /// When the event happened.
+    t: u64,
+}
+
+/// A link that checked out.
+#[derive(Debug, Clone)]
+pub struct AlertLink {
+    /// The account, freshly loaded.
+    pub user: User,
+    /// When the event happened.
+    pub at: u64,
+    code: String,
+}
+
+impl AlertLink {
+    /// What it is about ([`AlertKind::code`]).
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Sign-in methods an intruder may have added.
+    pub fn added_methods(&self) -> Vec<SignInMethod> {
+        methods(&self.user)
+            .into_iter()
+            .filter(|m| m.is_suspect(self.at))
+            .collect()
+    }
+
+    /// Whether the account has a password that can prove who the owner is.
+    pub fn has_password(&self) -> bool {
+        self.user.password_hash.is_some()
+    }
+}
+
+/// A second factor on an account, as its owner would recognise it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInMethod {
+    /// What it is, with the name it was given.
+    pub name: String,
+    /// When it was added.
+    pub added_at: u64,
+}
+
+impl SignInMethod {
+    /// Whether whoever caused an alert at `at` could have added this. Looks
+    /// back a while: people open the latest of several alerts, and the first
+    /// thing an intruder added must not go unmentioned.
+    fn is_suspect(&self, at: u64) -> bool {
+        is_suspect(self.added_at, at)
+    }
+}
+
+fn is_suspect(added_at: u64, alert_at: u64) -> bool {
+    added_at >= alert_at.saturating_sub(SUSPECT_SECS)
+}
+
+fn methods(user: &User) -> Vec<SignInMethod> {
+    let passkeys = user.mfa.passkeys.iter().map(|p| SignInMethod {
+        name: format!("Passkey \u{201c}{}\u{201d}", p.name),
+        added_at: p.created_at,
+    });
+    let totp = user.mfa.totp.iter().map(|t| SignInMethod {
+        name: "Authenticator app".into(),
+        added_at: t.enrolled_at,
+    });
+    passkeys.chain(totp).collect()
+}
+
+/// Result of trying to secure an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Secured {
+    /// Password changed, everyone signed out.
+    Done {
+        /// Sign-in methods that were removed.
+        removed: Vec<SignInMethod>,
+        /// Those that still work.
+        kept: Vec<SignInMethod>,
+        /// The recovery codes stopped working.
+        recovery_codes_voided: bool,
+    },
+    /// The password given as proof was wrong.
+    WrongPassword,
+    /// Too many wrong passwords.
+    Locked,
+    /// The link no longer works.
+    Expired,
+}
+
+impl Provider {
+    /// Tell the account's owner that something happened. Never fails: the
+    /// event itself is already done and audited.
+    pub async fn alert(&self, user: &User, kind: AlertKind, visitor: &Visitor) {
+        let (Some(sink), Some(to)) = (&self.alerts, &user.email) else {
+            return;
+        };
+        let organisation = match self.store.tenant(user.tenant_id).await {
+            Ok(Some(t)) => t.name,
+            _ => "IAMS".into(),
+        };
+        let at = self.now();
+        let claims = LinkClaims {
+            u: user.id,
+            k: kind.code().into(),
+            t: at,
+        };
+        let token = self.seal.seal(
+            LINK_CONTEXT,
+            &serde_json::to_vec(&claims).unwrap_or_default(),
+        );
+        sink.deliver(Alert {
+            to: to.clone(),
+            user: user.id,
+            tenant: user.tenant_id,
+            username: user.username.clone(),
+            organisation,
+            kind,
+            at,
+            ip: visitor.ip.clone(),
+            user_agent: visitor.user_agent.clone(),
+            link: format!("{}{ALERT_PATH}?t={token}", self.config.issuer),
+        });
+    }
+
+    /// Every factor has passed: alert the owner if that is news.
+    pub(crate) async fn alert_sign_in(
+        &self,
+        user: &User,
+        recovery_codes_left: Option<usize>,
+        visitor: &Visitor,
+    ) -> Result<(), ProviderError> {
+        if self.alerts.is_none() {
+            return Ok(());
+        }
+        let known = match &visitor.device {
+            Some(cookie) => self.remember_device(user.id, cookie).await?,
+            None => false,
+        };
+        let kind = match (recovery_codes_left, self.config.sign_in_alerts) {
+            (Some(remaining), _) => AlertKind::RecoveryCodeUsed { remaining },
+            (None, SignInAlerts::Every) => AlertKind::NewSignIn,
+            (None, SignInAlerts::NewDevice) if !known => AlertKind::NewSignIn,
+            _ => return Ok(()),
+        };
+        self.alert(user, kind, visitor).await;
+        Ok(())
+    }
+
+    /// Whether this user has signed in with this browser before; remembers it
+    /// if not. Losing every race counts as "not known": one alert too many.
+    async fn remember_device(&self, user: UserId, cookie: &str) -> Result<bool, ProviderError> {
+        // Per account, so the store does not link accounts sharing a browser.
+        let fingerprint = hash::fingerprint(&format!("iams-device:{user}:{cookie}"));
+        let now = self.now();
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut user) = self.store.user(user).await? else {
+                return Ok(false);
+            };
+            let (known, changed) = user.remember_device(&fingerprint, now);
+            if !changed {
+                return Ok(known);
+            }
+            user.expire_previous_password(now);
+            match self.store.update_user(user).await {
+                Ok(()) => return Ok(known),
+                Err(StoreError::Conflict(_)) => {}
+                Err(StoreError::NotFound) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Tell the owner, now and then, that attackers know their password.
+    pub(crate) async fn alert_breached_password(
+        &self,
+        user: UserId,
+        visitor: &Visitor,
+    ) -> Result<(), ProviderError> {
+        if self.alerts.is_none() {
+            return Ok(());
+        }
+        let now = self.now();
+        let Some(mut user) = self.store.user(user).await? else {
+            return Ok(());
+        };
+        if now < user.breach_alert_after {
+            return Ok(());
+        }
+        user.breach_alert_after = now.saturating_add(BREACH_REMINDER_SECS);
+        match self.store.update_user(user.clone()).await {
+            Ok(()) => {
+                self.alert(&user, AlertKind::BreachedPassword, visitor)
+                    .await
+            }
+            // Someone else wrote first; the next sign-in will do.
+            Err(StoreError::Conflict(_) | StoreError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    /// Check a link. Changes nothing: mail scanners open links on their own.
+    pub async fn open_alert_link(&self, token: &str) -> Result<Option<AlertLink>, ProviderError> {
+        let Some(claims) = self
+            .seal
+            .open(LINK_CONTEXT, token)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<LinkClaims>(&raw).ok())
+        else {
+            return Ok(None);
+        };
+        if self.now() >= claims.t.saturating_add(LINK_TTL_SECS) {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .user(claims.u)
+            .await?
+            .filter(|u| u.is_active() && claims.t >= u.alert_links_after)
+            .map(|user| AlertLink {
+                user,
+                at: claims.t,
+                code: claims.k,
+            }))
+    }
+
+    /// "This wasn't me": end every session the account has. Returns the link
+    /// again, for the next page, or `None` if it no longer works.
+    pub async fn sign_out_from_alert(
+        &self,
+        token: &str,
+        visitor: impl Into<Visitor>,
+    ) -> Result<Option<AlertLink>, ProviderError> {
+        let visitor = visitor.into();
+        for _ in 0..FLOW_RETRIES {
+            let Some(link) = self.open_alert_link(token).await? else {
+                return Ok(None);
+            };
+            let mut user = link.user.clone();
+            // Includes tokens issued within this very second.
+            user.revoke_access_tokens(self.now().saturating_add(1));
+            // The intruder's browser may be among them.
+            user.known_devices.clear();
+            match self.store.update_user(user.clone()).await {
+                Ok(()) => {}
+                Err(StoreError::Conflict(_)) => continue,
+                Err(StoreError::NotFound) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+            let revoked = self.store.revoke_user_tokens(user.id).await?;
+            self.record(
+                Event::new(
+                    user.id.to_string(),
+                    "account.alert_sign_out",
+                    Outcome::Success,
+                )
+                .tenant(user.tenant_id)
+                .ip(visitor.ip.clone())
+                .detail("alert", &link.code)
+                .detail("alert_at", link.at)
+                .detail("revoked_refresh_tokens", revoked),
+            )?;
+            return Ok(Some(AlertLink { user, ..link }));
+        }
+        Err(StoreError::Conflict("user".into()).into())
+    }
+
+    /// Take the account back: check `password` (current, or the one before a
+    /// recent change), then replace it and end every session. With
+    /// `remove_added`, sign-in methods added since the alert go too.
+    ///
+    /// The caller has already checked `new_password` against its rules.
+    pub async fn secure_account(
+        &self,
+        token: &str,
+        password: &str,
+        new_password: &str,
+        remove_added: bool,
+        visitor: impl Into<Visitor>,
+    ) -> Result<Secured, ProviderError> {
+        let visitor = visitor.into();
+        let Some(link) = self.open_alert_link(token).await? else {
+            return Ok(Secured::Expired);
+        };
+        if !link.has_password() {
+            return Ok(Secured::Expired);
+        }
+        let (id, now) = (link.user.id, self.now());
+        let event = |action: &str, outcome| {
+            Event::new(id.to_string(), action, outcome)
+                .tenant(link.user.tenant_id)
+                .ip(visitor.ip.clone())
+                .detail("alert", &link.code)
+                .detail("alert_at", link.at)
+        };
+        let Some(user) = self.reserve_link_proof(id).await? else {
+            self.record(event("account.secured", Outcome::Denied).detail("reason", "too_many"))?;
+            return Ok(Secured::Locked);
+        };
+        let previous = user
+            .previous_password
+            .as_ref()
+            .filter(|p| now < p.until)
+            .map(|p| p.hash.as_str());
+        let proven = self
+            .verify_secret(password, user.password_hash.as_deref())
+            .await
+            || (previous.is_some() && self.verify_secret(password, previous).await);
+        if !proven {
+            self.record(
+                event("account.secured", Outcome::Failure).detail("reason", "bad_password"),
+            )?;
+            return Ok(Secured::WrongPassword);
+        }
+        let hash = self.hash_secret(new_password).await?;
+        let proof = (user.password_hash.clone(), user.previous_password.clone());
+
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut user) = self.store.user(id).await? else {
+                return Ok(Secured::Expired);
+            };
+            if (&user.password_hash, &user.previous_password) != (&proof.0, &proof.1)
+                || link.at < user.alert_links_after
+            {
+                // Secured or changed by someone else while we were hashing.
+                return Ok(Secured::Expired);
+            }
+            user.password_hash = Some(hash.clone());
+            user.previous_password = None;
+            user.known_devices.clear();
+            user.alert_links_after = now;
+            user.link_proofs = LinkProofs::default();
+            // An intruder guessing passwords must not keep the owner out.
+            user.unlock(now);
+            user.revoke_access_tokens(now.saturating_add(1));
+            let removed = if remove_added {
+                let mut removed = methods(&user);
+                removed.retain(|m| m.is_suspect(link.at));
+                let keep = |added_at| !is_suspect(added_at, link.at);
+                user.mfa.passkeys.retain(|p| keep(p.created_at));
+                user.mfa.totp = user.mfa.totp.take().filter(|t| keep(t.enrolled_at));
+                user.mfa.pending_totp = None;
+                removed
+            } else {
+                Vec::new()
+            };
+            // Whoever used or replaced a recovery code has the others too,
+            // and adding a passkey can hand out new ones.
+            let voided = !user.mfa.recovery_hashes.is_empty()
+                && (!removed.is_empty()
+                    || matches!(
+                        link.code.as_str(),
+                        RECOVERY_CODE_USED | RECOVERY_CODES_REPLACED
+                    ));
+            if voided {
+                user.mfa.recovery_hashes.clear();
+            }
+            // Offered at the next sign-in, with new recovery codes.
+            user.mfa.passkey_requested = voided && user.mfa.enabled();
+            user.mfa.passkey_offer_after = 0;
+            match self.store.update_user(user.clone()).await {
+                Ok(()) => {}
+                Err(StoreError::Conflict(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
+            let revoked = self.store.revoke_user_tokens(id).await?;
+            self.record(
+                event("account.secured", Outcome::Success)
+                    .detail("revoked_refresh_tokens", revoked)
+                    .detail("removed_methods", removed.len())
+                    .detail("recovery_codes_voided", voided),
+            )?;
+            self.alert(&user, AlertKind::PasswordChanged, &visitor)
+                .await;
+            return Ok(Secured::Done {
+                removed,
+                kept: methods(&user),
+                recovery_codes_voided: voided,
+            });
+        }
+        Err(StoreError::Conflict("user".into()).into())
+    }
+
+    /// Spend one attempt before checking a password. Returns the user as
+    /// loaded with it, or `None` if there are no attempts left.
+    async fn reserve_link_proof(&self, id: UserId) -> Result<Option<User>, ProviderError> {
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut user) = self.store.user(id).await? else {
+                return Ok(None);
+            };
+            if !user.reserve_link_proof(self.now()) {
+                return Ok(None);
+            }
+            match self.store.update_user(user.clone()).await {
+                Ok(()) => return Ok(Some(user)),
+                Err(StoreError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Many at once is what guessing looks like.
+        Ok(None)
+    }
+}

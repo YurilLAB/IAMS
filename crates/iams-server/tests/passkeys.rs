@@ -46,6 +46,7 @@ async fn register(t: &T, f: &Flow, page: &Resp, a: &Authenticator) -> Resp {
             ("client_data", &b64::encode(c.client_data)),
             ("attestation_object", &b64::encode(c.attestation_object)),
             ("name", "Bob's phone"),
+            ("transports", "internal,hybrid"),
         ],
     )
     .await
@@ -76,11 +77,11 @@ async fn load(t: &T, name: &str) -> User {
         .unwrap()
 }
 
-const SCOPE: &str = "openid iams:account iams:admin offline_access";
+const SCOPE: &str = "openid iams:account offline_access";
 
 /// Sign in with a password, declining a passkey if one is offered.
-async fn sign_in_declining(t: &T, user: &str) -> String {
-    let f = start_flow(t, SCOPE).await;
+async fn sign_in_declining(t: &T, user: &str, scope: &str) -> String {
+    let f = start_flow(t, scope).await;
     let mut r = submit_password(t, &f, user, PASSWORD).await;
     if r.status == StatusCode::OK {
         assert!(r.body.contains("Not now"), "{}", r.body);
@@ -162,7 +163,11 @@ async fn register_and_sign_in_over_http() {
     // A stranger's key gets the same page a wrong password would.
     let r = sign_in_with(&t, "bob", &Authenticator::new(ISSUER)).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert!(r.body.contains("could not be used"), "{}", r.body);
+    assert!(
+        r.body.contains("That passkey didn&#x27;t work"),
+        "{}",
+        r.body
+    );
     assert!(options(&r.body)["challenge"].is_string(), "can try again");
     assert!(iams_audit::verify(&AUDIT_KEY, &t.audit.records()).is_ok());
 }
@@ -213,7 +218,7 @@ async fn removing_a_passkey() {
     let token = access(&exchange(&t, &f, r.header(header::LOCATION)).await);
 
     // Someone else's passkey ID is simply not found.
-    let admin = sign_in_declining(&t, "admin").await;
+    let admin = sign_in_declining(&t, "admin", SCOPE).await;
     let r = send(&t, api(Method::DELETE, &path, &admin, None)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
@@ -268,7 +273,7 @@ async fn requesting_another_passkey() {
     let o = options(&page.body);
     assert_eq!(
         o["excludeCredentials"],
-        json!([b64::encode(&a.credential_id)])
+        json!([{ "id": b64::encode(&a.credential_id), "transports": ["hybrid", "internal"] }])
     );
 
     let off = setup_passkeys(PasskeyPolicy::Off).await;
@@ -312,7 +317,7 @@ async fn an_admin_mfa_reset_removes_passkeys() {
     let t = setup_passkeys(PasskeyPolicy::Offer).await;
     let a = Authenticator::new(ISSUER);
     enrol(&t, "bob", &a).await;
-    let admin = sign_in_declining(&t, "admin").await;
+    let admin = sign_in_declining(&t, "admin", "openid iams:admin:recovery").await;
     let path = format!("/admin/v1/users/{}/mfa/reset", user_id(&t, "bob").await);
     let r = send(&t, api(Method::POST, &path, &admin, None)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);

@@ -197,6 +197,17 @@ fn valid_verifier(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
+/// Whether a sign-in made at `auth_time` can still be turned into tokens.
+///
+/// Signing a user out revokes the refresh tokens that exist at that moment.
+/// A code not yet redeemed, or a refresh racing with the sign-out, would slip
+/// through, so the time of the sign-in itself is checked as well.
+fn still_valid(user: &User, client: &OAuthClient, auth_time: u64) -> bool {
+    user.is_active()
+        && user.tenant_id == client.tenant_id
+        && user.accepts_token_issued_at(auth_time)
+}
+
 /// Everything needed to mint a token set.
 struct Grant<'a> {
     client: &'a OAuthClient,
@@ -360,8 +371,8 @@ impl Provider {
             .store
             .user(issued.user_id)
             .await?
-            .filter(|u| u.is_active() && u.tenant_id == client.tenant_id)
-            .ok_or(OAuthError::invalid_grant("user is no longer active"))?;
+            .filter(|u| still_valid(u, client, issued.auth_time))
+            .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
         let response = self
             .issue(Grant {
@@ -454,8 +465,8 @@ impl Provider {
             .store
             .user(rt.user_id)
             .await?
-            .filter(|u| u.is_active() && u.tenant_id == client.tenant_id)
-            .ok_or(OAuthError::invalid_grant("user is no longer active"))?;
+            .filter(|u| still_valid(u, client, rt.auth_time))
+            .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
         let response = self
             .issue(Grant {
@@ -500,6 +511,7 @@ impl Provider {
                 scope: scope.clone(),
                 tid: g.user.tenant_id,
                 auth_time: g.auth_time,
+                amr: g.amr.clone(),
             },
         );
 

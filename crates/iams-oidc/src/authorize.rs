@@ -5,7 +5,7 @@ use iams_crypto::{hash, random};
 use serde::Deserialize;
 
 use crate::passkey::PasskeyRequest;
-use crate::{Provider, ProviderError, parse_scopes, redirect_with};
+use crate::{ADMIN_SCOPES, Provider, ProviderError, SCOPE_ADMIN, parse_scopes, redirect_with};
 
 /// Query parameters of an authorization request.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -119,10 +119,28 @@ impl Provider {
         if scopes.is_empty() {
             return fail("invalid_scope", "scope is required");
         }
-        if scopes.iter().any(|s| !client.allowed_scopes.contains(s)) {
+        let any_area = client.allowed_scopes.contains(SCOPE_ADMIN);
+        let allowed = |s: &String| {
+            client.allowed_scopes.contains(s) || (any_area && ADMIN_SCOPES.contains(&s.as_str()))
+        };
+        if !scopes.iter().all(allowed) {
             return fail(
                 "invalid_scope",
                 "a requested scope is not allowed for this client",
+            );
+        }
+        if scopes.iter().any(|s| s == SCOPE_ADMIN) {
+            return fail(
+                "invalid_scope",
+                "iams:admin is split into areas: request iams:admin:users, iams:admin:recovery, \
+                 iams:admin:roles or iams:admin:clients",
+            );
+        }
+        // One token, one part of IAMS: whoever steals it gets no further.
+        if scopes.iter().filter(|s| s.starts_with("iams:")).count() > 1 {
+            return fail(
+                "invalid_scope",
+                "request one iams: scope at a time; each token opens one part of IAMS",
             );
         }
         let Some(challenge) = p.code_challenge.as_deref() else {

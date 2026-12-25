@@ -10,7 +10,8 @@
 //! * JWT access tokens (RFC 9068) and ID tokens, signed EdDSA or ES256;
 //! * password + TOTP / recovery-code sign-in with lockout;
 //! * passkeys (WebAuthn), alone or after a password, resistant to phishing;
-//! * token revocation (RFC 7009) and UserInfo.
+//! * token revocation (RFC 7009) and UserInfo;
+//! * security alerts with a "this wasn't me" link.
 //!
 //! Not supported on purpose: implicit and password grants, `plain` PKCE,
 //! wildcard redirect URIs, `alg` negotiation.
@@ -18,13 +19,14 @@
 use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
-use iams_core::breached::BreachedPasswords;
+use iams_core::breached::{PasswordScreen, Screening};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, Store, StoreError};
 use iams_crypto::{KeyRing, SealKey};
 use iams_mfa::TotpConfig;
 
+pub mod alert;
 pub mod authorize;
 pub mod bearer;
 pub mod claims;
@@ -42,8 +44,24 @@ pub const SCOPE_PROFILE: &str = "profile";
 pub const SCOPE_EMAIL: &str = "email";
 /// Request a refresh token.
 pub const SCOPE_OFFLINE_ACCESS: &str = "offline_access";
-/// Required to call the IAMS admin API.
+/// On a client's list of allowed scopes: it may ask for any one of
+/// [`ADMIN_SCOPES`]. It opens nothing itself and cannot be requested.
 pub const SCOPE_ADMIN: &str = "iams:admin";
+/// Admin API, user area: create, disable, unlock.
+pub const SCOPE_ADMIN_USERS: &str = "iams:admin:users";
+/// Admin API, recovery area: reset someone's second factors.
+pub const SCOPE_ADMIN_RECOVERY: &str = "iams:admin:recovery";
+/// Admin API, role area: define and assign roles.
+pub const SCOPE_ADMIN_ROLES: &str = "iams:admin:roles";
+/// Admin API, client area: register applications.
+pub const SCOPE_ADMIN_CLIENTS: &str = "iams:admin:clients";
+/// The admin API is split into areas. A token opens exactly one.
+pub const ADMIN_SCOPES: [&str; 4] = [
+    SCOPE_ADMIN_USERS,
+    SCOPE_ADMIN_RECOVERY,
+    SCOPE_ADMIN_ROLES,
+    SCOPE_ADMIN_CLIENTS,
+];
 /// Required to call the IAMS self-service account API.
 pub const SCOPE_ACCOUNT: &str = "iams:account";
 
@@ -62,6 +80,20 @@ pub enum PasskeyPolicy {
     Offer,
     /// Nobody finishes signing in without having one.
     Require,
+}
+
+/// Which completed sign-ins raise an alert. Recovery codes and changes to the
+/// account always do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignInAlerts {
+    /// None.
+    Off,
+    /// Sign-ins from a browser the user has not signed in with before.
+    #[default]
+    NewDevice,
+    /// All of them.
+    Every,
 }
 
 /// Tunables. Defaults are conservative.
@@ -97,6 +129,13 @@ pub struct ProviderConfig {
     pub totp: TotpConfig,
     /// Passkey enrolment.
     pub passkeys: PasskeyPolicy,
+    /// Which sign-ins raise an alert (if alerts can be delivered at all).
+    pub sign_in_alerts: SignInAlerts,
+    /// The admin API only accepts sign-ins with a second factor.
+    pub admin_requires_mfa: bool,
+    /// The admin API stops accepting a sign-in after this many seconds, even
+    /// if its tokens are refreshed. Changes need `step_up_max_age`.
+    pub admin_session_max_age: u64,
 }
 
 impl ProviderConfig {
@@ -116,6 +155,9 @@ impl ProviderConfig {
             lockout: LockoutPolicy::default(),
             totp: TotpConfig::default(),
             passkeys: PasskeyPolicy::default(),
+            sign_in_alerts: SignInAlerts::default(),
+            admin_requires_mfa: true,
+            admin_session_max_age: 8 * 60 * 60,
         }
     }
 }
@@ -153,7 +195,9 @@ pub struct Provider {
     /// Tamper-evident audit log.
     pub audit: Arc<AuditLog>,
     /// Passwords known to attackers, if a list is configured.
-    pub breached: Option<BreachedPasswords>,
+    pub breached: Option<Arc<dyn PasswordScreen>>,
+    /// Where security alerts go, if anywhere.
+    pub alerts: Option<Arc<dyn alert::AlertSink>>,
     /// Settings.
     pub config: ProviderConfig,
 }
@@ -189,14 +233,15 @@ impl Provider {
         .unwrap_or(false)
     }
 
-    /// Whether a password is on the configured breach list (`false` without
-    /// one). Failing to read the list is an error, never "not breached".
-    pub async fn is_breached(&self, password: &str) -> Result<bool, ProviderError> {
+    /// Look a password up in the configured breach list ([`Screening::NotFound`]
+    /// without one). Failing to read a local list is an error, never "not
+    /// breached".
+    pub async fn screen_password(&self, password: &str) -> Result<Screening, ProviderError> {
         let Some(list) = self.breached.clone() else {
-            return Ok(false);
+            return Ok(Screening::NotFound);
         };
         let password = password.to_string();
-        tokio::task::spawn_blocking(move || list.contains(&password))
+        tokio::task::spawn_blocking(move || list.screen(&password))
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?
             .map_err(|e| ProviderError::Internal(format!("breached-password list: {e}")))

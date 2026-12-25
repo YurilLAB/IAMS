@@ -1,0 +1,646 @@
+//! Security alerts by e-mail.
+//!
+//! Sending happens in the background with retries, so a slow mail server
+//! never holds up a sign-in, and whether each alert got through is audited.
+//! Alerts waiting to be sent are kept in memory only: a crash loses them, but
+//! never the audit record of the event itself.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use iams_audit::{AuditLog, Event, Outcome};
+use iams_core::{Clock, UserId};
+use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use jiff::tz::TimeZone;
+use lettre::message::{Mailbox, MultiPart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use parking_lot::Mutex;
+use tokio::sync::Semaphore;
+
+use crate::config::{EmailConfig, SmtpSecurity};
+use crate::html::esc;
+use crate::when;
+
+type Smtp = AsyncSmtpTransport<Tokio1Executor>;
+
+/// Waits between attempts. Gives up after about 40 minutes.
+const RETRIES: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+    Duration::from_secs(1800),
+];
+/// Connections to the mail server at once.
+const CONNECTIONS: usize = 4;
+/// Alerts waiting to be sent, retries included.
+const MAX_WAITING: usize = 1000;
+/// Most messages of a kind that can be repeated at will, per account and hour.
+/// By then the owner has plenty of links to choose from.
+const MAX_REPEATS: u32 = 20;
+
+/// Mail set-up problem.
+#[derive(Debug, thiserror::Error)]
+#[error("email: {0}")]
+pub struct MailError(String);
+
+/// Repeatable alerts sent this hour, by account and kind.
+#[derive(Debug, Default)]
+struct Repeats {
+    hour: u64,
+    sent: HashMap<(UserId, &'static str), u32>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    smtp: Smtp,
+    from: Mailbox,
+    zone: TimeZone,
+    issuer: String,
+    audit: Arc<AuditLog>,
+    clock: Arc<dyn Clock>,
+    slots: Semaphore,
+    waiting: AtomicUsize,
+    /// Repeatable alerts sent to each account in the current hour.
+    repeats: Mutex<Repeats>,
+}
+
+/// Sends alerts over SMTP.
+#[derive(Debug, Clone)]
+pub struct Mailer(Arc<Inner>);
+
+fn transport(cfg: &EmailConfig, issuer: &str) -> Result<Smtp, MailError> {
+    let fail = |e: lettre::transport::smtp::Error| MailError(e.to_string());
+    let tls = match cfg.security {
+        SmtpSecurity::None => Tls::None,
+        mode => {
+            let params = TlsParameters::new_rustls(cfg.smtp_host.clone()).map_err(fail)?;
+            if mode == SmtpSecurity::Tls {
+                Tls::Wrapper(params)
+            } else {
+                Tls::Required(params)
+            }
+        }
+    };
+    let mut builder = Smtp::builder_dangerous(&cfg.smtp_host)
+        .port(cfg.port())
+        .tls(tls)
+        .timeout(Some(Duration::from_secs(20)));
+    if let Some(host) = url::Url::parse(issuer).ok().and_then(|u| {
+        // Mail servers distrust clients that introduce themselves as localhost.
+        u.host_str().map(str::to_string)
+    }) {
+        builder = builder.hello_name(ClientId::Domain(host));
+    }
+    if let Some(user) = &cfg.username {
+        let password = std::env::var(&cfg.password_env)
+            .map_err(|_| MailError(format!("username is set but ${} is not", cfg.password_env)))?;
+        builder = builder.credentials(Credentials::new(user.clone(), password));
+    }
+    Ok(builder.build())
+}
+
+impl Mailer {
+    /// Set up from configuration. Must be called on the async runtime.
+    pub fn new(
+        cfg: &EmailConfig,
+        issuer: &str,
+        audit: Arc<AuditLog>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, MailError> {
+        Ok(Self(Arc::new(Inner {
+            smtp: transport(cfg, issuer)?,
+            from: cfg
+                .from
+                .parse()
+                .map_err(|_| MailError("from is not a valid address".into()))?,
+            zone: when::time_zone(&cfg.time_zone)
+                .ok_or_else(|| MailError(format!("unknown time zone {}", cfg.time_zone)))?,
+            issuer: issuer.to_string(),
+            audit,
+            clock,
+            slots: Semaphore::new(CONNECTIONS),
+            waiting: AtomicUsize::new(0),
+            repeats: Mutex::default(),
+        })))
+    }
+
+    /// Wait for alerts in flight, up to `limit`. Used at shutdown.
+    pub async fn drain(&self, limit: Duration) {
+        let finished = async {
+            while self.0.waiting.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if tokio::time::timeout(limit, finished).await.is_err() {
+            tracing::warn!(
+                lost = self.0.waiting.load(Ordering::SeqCst),
+                "shutting down with alert e-mails unsent"
+            );
+        }
+    }
+
+    /// Send a test message once, reporting any problem.
+    pub async fn send_test(&self, to: &str) -> Result<(), MailError> {
+        let text = format!(
+            "This is a test from IAMS at {}.\n\nSecurity alerts can reach this address.\n",
+            self.0.issuer
+        );
+        let message = Message::builder()
+            .from(self.0.from.clone())
+            .to(to
+                .parse()
+                .map_err(|_| MailError("not a valid address".into()))?)
+            .subject("IAMS can send security alerts")
+            .body(text)
+            .map_err(|e| MailError(e.to_string()))?;
+        self.0
+            .smtp
+            .send(message)
+            .await
+            .map(|_| ())
+            .map_err(|e| MailError(describe_error(&e)))
+    }
+}
+
+/// lettre's messages hide the interesting part in the source chain.
+fn describe_error(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let s_text = s.to_string();
+        if !out.contains(&s_text) {
+            out = format!("{out}: {s_text}");
+        }
+        source = s.source();
+    }
+    out.chars().filter(|c| !c.is_control()).take(300).collect()
+}
+
+impl Inner {
+    fn record(&self, alert: &Alert, outcome: Outcome, attempts: usize, problem: Option<String>) {
+        let mut event = Event::new("system", "alert.email", outcome)
+            .tenant(alert.tenant)
+            .target(alert.user)
+            .detail("alert", alert.kind.code())
+            .detail("attempts", attempts);
+        if let Some(p) = problem {
+            event = event.detail("problem", p);
+        }
+        if let Err(e) = self.audit.record(self.clock.now(), event) {
+            tracing::error!(error = %e, "cannot audit an alert e-mail");
+        }
+    }
+
+    /// Whether an account already got its fill of an alert that someone can
+    /// trigger over and over.
+    fn too_many_repeats(&self, alert: &Alert) -> bool {
+        if !matches!(
+            alert.kind,
+            AlertKind::NewSignIn | AlertKind::AdminAction { .. }
+        ) {
+            return false;
+        }
+        let hour = self.clock.now() / 3600;
+        let mut repeats = self.repeats.lock();
+        if repeats.hour != hour {
+            *repeats = Repeats {
+                hour,
+                sent: HashMap::new(),
+            };
+        }
+        // Counted by kind: signing in over and over must not hide what the
+        // intruder does next.
+        let n = repeats
+            .sent
+            .entry((alert.user, alert.kind.code()))
+            .or_default();
+        *n += 1;
+        *n > MAX_REPEATS
+    }
+
+    fn message(&self, alert: &Alert) -> Result<Message, String> {
+        let mail = render(alert, &self.issuer, &self.zone);
+        Message::builder()
+            .from(self.from.clone())
+            .to(Mailbox::new(
+                None,
+                alert.to.parse().map_err(|_| "unusable address")?,
+            ))
+            .subject(mail.subject)
+            // Nobody wants an out-of-office reply to this.
+            .header(AutoSubmitted)
+            .multipart(MultiPart::alternative_plain_html(mail.text, mail.html))
+            .map_err(|e| e.to_string())
+    }
+
+    async fn send(&self, alert: &Alert) {
+        let message = match self.message(alert) {
+            Ok(m) => m,
+            Err(problem) => return self.record(alert, Outcome::Failure, 0, Some(problem)),
+        };
+        let mut attempt = 0;
+        loop {
+            let result = {
+                let _slot = self.slots.acquire().await;
+                self.smtp.send(message.clone()).await
+            };
+            let Err(e) = result else {
+                return self.record(alert, Outcome::Success, attempt + 1, None);
+            };
+            let problem = describe_error(&e);
+            tracing::warn!(%problem, alert = alert.kind.code(), "cannot send an alert e-mail");
+            match RETRIES.get(attempt) {
+                Some(wait) if !e.is_permanent() => tokio::time::sleep(*wait).await,
+                _ => return self.record(alert, Outcome::Failure, attempt + 1, Some(problem)),
+            }
+            attempt += 1;
+        }
+    }
+}
+
+impl AlertSink for Mailer {
+    fn deliver(&self, alert: Alert) {
+        let inner = self.0.clone();
+        let problem = if inner.too_many_repeats(&alert) {
+            "too many alerts like this one"
+        } else if inner.waiting.load(Ordering::SeqCst) >= MAX_WAITING {
+            "too many alerts waiting"
+        } else {
+            inner.waiting.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                inner.send(&alert).await;
+                inner.waiting.fetch_sub(1, Ordering::SeqCst);
+            });
+            return;
+        };
+        inner.record(&alert, Outcome::Denied, 0, Some(problem.into()));
+    }
+}
+
+/// `Auto-Submitted: auto-generated` (RFC 3834).
+#[derive(Debug, Clone, Copy)]
+struct AutoSubmitted;
+
+impl lettre::message::header::Header for AutoSubmitted {
+    fn name() -> lettre::message::header::HeaderName {
+        lettre::message::header::HeaderName::new_from_ascii_str("Auto-Submitted")
+    }
+    fn parse(_: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self)
+    }
+    fn display(&self) -> lettre::message::header::HeaderValue {
+        lettre::message::header::HeaderValue::new(Self::name(), "auto-generated".into())
+    }
+}
+
+/// Browser and system in words, from a fixed vocabulary. The header itself is
+/// whatever the visitor wants it to be, so it is never quoted.
+fn device_name(user_agent: Option<&str>) -> String {
+    let ua = user_agent.unwrap_or_default();
+    let pick = |options: &[(&str, &'static str)]| {
+        options
+            .iter()
+            .find(|(needle, _)| ua.contains(needle))
+            .map(|(_, name)| *name)
+    };
+    // Most specific first: nearly every browser also claims to be Safari.
+    let browser = pick(&[
+        ("SamsungBrowser/", "Samsung Internet"),
+        ("Edg", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("CriOS/", "Chrome"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]);
+    let system = pick(&[
+        ("iPhone", "an iPhone"),
+        ("iPad", "an iPad"),
+        ("Android", "Android"),
+        ("CrOS", "a Chromebook"),
+        ("Windows", "Windows"),
+        ("Mac OS X", "a Mac"),
+        ("Linux", "Linux"),
+    ]);
+    match (browser, system) {
+        (Some(b), Some(s)) => format!("{b} on {s}"),
+        (Some(b), None) => b.into(),
+        (None, Some(s)) => format!("Unknown browser on {s}"),
+        (None, None) => "Unknown".into(),
+    }
+}
+
+struct Rendered {
+    subject: String,
+    text: String,
+    html: String,
+}
+
+/// Subject, what happened, and whether where it came from means anything to
+/// the reader (it doesn't when an administrator did it).
+fn wording(alert: &Alert) -> (String, String, bool) {
+    let org = &alert.organisation;
+    let about = |s: &str| format!("{s} your {org} account");
+    match &alert.kind {
+        AlertKind::NewSignIn => (
+            about("New sign-in to"),
+            "Your account was just signed in to.".into(),
+            true,
+        ),
+        AlertKind::RecoveryCodeUsed { remaining } => (
+            about("A recovery code was used on"),
+            format!(
+                "Someone signed in to your account with one of your recovery codes. \
+                 That code has stopped working; {remaining} of your codes are left."
+            ),
+            true,
+        ),
+        AlertKind::SecondFactorLockout => (
+            format!("Someone may know your {org} password"),
+            "Someone entered your correct password, then failed the second step too many \
+             times. They did not get in, but they know your password."
+                .into(),
+            true,
+        ),
+        AlertKind::BreachedPassword => (
+            format!("Your {org} password has been leaked"),
+            "The password you use here is on a public list of leaked passwords, so attackers \
+             will try it. It may have leaked from another website. Change it here, and \
+             everywhere else you use it."
+                .into(),
+            false,
+        ),
+        AlertKind::PasswordChanged => (
+            about("The password was changed on"),
+            "The password of your account was just changed.".into(),
+            true,
+        ),
+        AlertKind::PasskeyAdded { name } => (
+            about("A passkey was added to"),
+            format!(
+                "A passkey named \u{201c}{name}\u{201d} was just added. It can sign in to your \
+                 account without a password."
+            ),
+            true,
+        ),
+        AlertKind::PasskeyRemoved { name } => (
+            about("A passkey was removed from"),
+            format!("The passkey named \u{201c}{name}\u{201d} was just removed."),
+            true,
+        ),
+        AlertKind::TotpEnabled => (
+            about("An authenticator app was added to"),
+            "Signing in to your account now takes a code from an authenticator app.".into(),
+            true,
+        ),
+        AlertKind::TotpDisabled => (
+            about("The authenticator app was removed from"),
+            "Signing in to your account no longer takes a code from an authenticator app.".into(),
+            true,
+        ),
+        AlertKind::RecoveryCodesReplaced => (
+            about("New recovery codes for"),
+            "New recovery codes were just created. The old ones have stopped working.".into(),
+            true,
+        ),
+        AlertKind::MfaReset => (
+            about("Two-step verification was reset on"),
+            "An administrator removed the passkeys, authenticator app and recovery codes from \
+             your account. This is normal if you asked for help signing in. Set up a passkey \
+             the next time you do."
+                .into(),
+            false,
+        ),
+        AlertKind::EmailChanged => (
+            about("The e-mail address was changed on"),
+            "An administrator changed the e-mail address of your account. Alerts will go to the \
+             new address from now on; this is the last one sent here."
+                .into(),
+            false,
+        ),
+        AlertKind::AdminAction { what } => (
+            format!("Your {org} administrator account made a change"),
+            format!("Your account was just used to do this: {what}."),
+            true,
+        ),
+    }
+}
+
+fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
+    let (subject, what, show_origin) = wording(alert);
+    let breached = alert.kind == AlertKind::BreachedPassword;
+    let mut rows = vec![
+        ("Account", alert.username.clone()),
+        ("When", when::describe(alert.at, zone)),
+    ];
+    if show_origin {
+        rows.push(("Device", device_name(alert.user_agent.as_deref())));
+        if let Some(ip) = &alert.ip {
+            rows.push(("IP address", ip.clone()));
+        }
+    }
+    let (if_you, if_not, button) = if breached {
+        (
+            "",
+            "Change it now. Everyone signed in to your account, including you, will be signed out.",
+            "Change my password",
+        )
+    } else {
+        (
+            "If this was you, there is nothing to do.",
+            "If it wasn't you, sign everyone out of your account now. You can then change your \
+             password and remove anything that was added.",
+            "This wasn't me",
+        )
+    };
+    let safety = format!(
+        "The link works for 7 days and only ever opens {issuer}. Check that address before you \
+         type your password. Nobody from support will ask for your password or a recovery code."
+    );
+
+    let list: String = rows.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+    let first = if if_you.is_empty() {
+        String::new()
+    } else {
+        format!("{if_you}\n\n")
+    };
+    let text = format!(
+        "{what}\n\n{list}\n{first}{if_not}\n\n{button}:\n{}\n\n{safety}\n",
+        alert.link
+    );
+
+    let cells: String = rows
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "<tr><td style=\"padding:4px 16px 4px 0;color:#475569;white-space:nowrap;vertical-align:top\">{}</td>\
+                 <td style=\"padding:4px 0;word-break:break-word\">{}</td></tr>",
+                esc(k),
+                esc(v)
+            )
+        })
+        .collect();
+    let first = if if_you.is_empty() {
+        String::new()
+    } else {
+        format!("<p style=\"margin:0 0 8px\">{if_you}</p>")
+    };
+    // Inline styles and tables: what mail apps on phones and desktops agree on.
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{subject}</title></head>\
+         <body style=\"margin:0;padding:0;background:#f1f5f9\">\
+         <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"background:#f1f5f9\">\
+         <tr><td align=\"center\" style=\"padding:24px 12px\">\
+         <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" \
+         style=\"max-width:480px;background:#ffffff;border-radius:12px\">\
+         <tr><td style=\"padding:28px 24px;font:16px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#0f172a\">\
+         <h1 style=\"margin:0 0 12px;font-size:20px;line-height:1.3\">{subject}</h1>\
+         <p style=\"margin:0 0 16px\">{what}</p>\
+         <table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:0 0 16px;font-size:15px\">{cells}</table>\
+         {first}<p style=\"margin:0 0 20px\">{if_not}</p>\
+         <a href=\"{link}\" style=\"display:block;padding:14px 16px;border-radius:8px;background:#b91c1c;\
+         color:#ffffff;font-weight:600;text-align:center;text-decoration:none\">{button}</a>\
+         <p style=\"margin:20px 0 0;font-size:13px;color:#475569\">{safety}</p>\
+         </td></tr></table></td></tr></table></body></html>",
+        subject = esc(&subject),
+        what = esc(&what),
+        if_not = esc(if_not),
+        link = esc(&alert.link),
+        button = esc(button),
+        safety = esc(&safety),
+    );
+    Rendered {
+        subject,
+        text,
+        html,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iams_core::TenantId;
+
+    fn alert(kind: AlertKind) -> Alert {
+        Alert {
+            to: "bob@acme.example".into(),
+            user: UserId::generate(),
+            tenant: TenantId::generate(),
+            username: "bob".into(),
+            organisation: "Acme <b>".into(),
+            kind,
+            at: 1_800_000_000,
+            ip: Some("203.0.113.7".into()),
+            user_agent: Some("Mozilla/5.0 (iPhone; <script>) Version/17 Safari/604".into()),
+            link: "https://id.example.com/security/alert?t=v1.abc".into(),
+        }
+    }
+
+    fn all_kinds() -> Vec<AlertKind> {
+        let evil = "\"><a href=//evil>x".to_string();
+        vec![
+            AlertKind::NewSignIn,
+            AlertKind::RecoveryCodeUsed { remaining: 9 },
+            AlertKind::SecondFactorLockout,
+            AlertKind::BreachedPassword,
+            AlertKind::PasswordChanged,
+            AlertKind::PasskeyAdded { name: evil.clone() },
+            AlertKind::PasskeyRemoved { name: evil.clone() },
+            AlertKind::TotpEnabled,
+            AlertKind::TotpDisabled,
+            AlertKind::RecoveryCodesReplaced,
+            AlertKind::MfaReset,
+            AlertKind::EmailChanged,
+            AlertKind::AdminAction { what: evil },
+        ]
+    }
+
+    #[test]
+    fn every_alert_has_the_facts_and_exactly_one_link() {
+        for kind in all_kinds() {
+            let a = alert(kind.clone());
+            let m = render(&a, "https://id.example.com", &TimeZone::UTC);
+            assert!(m.subject.contains("Acme"), "{kind:?}");
+            for part in [&m.text, &m.html] {
+                assert!(part.contains("15 January 2027 at 8:00 am UTC"), "{kind:?}");
+                assert!(part.contains("bob"), "{kind:?}");
+                assert_eq!(part.matches(&a.link).count(), 1, "{kind:?}");
+            }
+            // Names and headers are other people's input.
+            assert_eq!(m.html.matches("<a ").count(), 1, "{kind:?}");
+            assert_eq!(
+                m.html.matches("href=").count(),
+                1 + usize::from(m.html.contains("href=//evil"))
+            );
+            assert!(!m.html.contains("<b>") && !m.html.contains("<script"));
+            assert!(!m.text.contains("Mozilla"), "never quote the header");
+        }
+        let m = render(&alert(AlertKind::NewSignIn), "i", &TimeZone::UTC);
+        assert!(m.text.contains("Safari on an iPhone"));
+        assert!(m.text.contains("203.0.113.7"));
+        assert!(m.text.contains("This wasn't me:\nhttps://"));
+        // The administrator's address is none of the user's business.
+        let m = render(&alert(AlertKind::MfaReset), "i", &TimeZone::UTC);
+        assert!(!m.text.contains("203.0.113.7"));
+    }
+
+    #[test]
+    fn devices() {
+        for (ua, name) in [
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+                "Safari on an iPhone",
+            ),
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0 Mobile/15E148 Safari/604.1",
+                "Chrome on an iPhone",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                "Chrome on Android",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14; SM-S921B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36",
+                "Samsung Internet on Android",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+                "Edge on Windows",
+            ),
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:132.0) Gecko/20100101 Firefox/132.0",
+                "Firefox on a Mac",
+            ),
+            ("curl/8.5.0", "Unknown"),
+        ] {
+            assert_eq!(device_name(Some(ua)), name);
+        }
+        assert_eq!(device_name(None), "Unknown");
+    }
+
+    #[test]
+    fn a_line_break_cannot_add_a_header() {
+        let mut a = alert(AlertKind::NewSignIn);
+        a.organisation = "Acme\r\nBcc: evil@example.com".into();
+        let m = render(&a, "i", &TimeZone::UTC);
+        let message = Message::builder()
+            .from("IAMS <iams@example.com>".parse().unwrap())
+            .to("bob@acme.example".parse().unwrap())
+            .subject(m.subject)
+            .multipart(MultiPart::alternative_plain_html(m.text, m.html))
+            .unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let headers = raw.split("\r\n\r\n").next().unwrap();
+        assert!(!headers.lines().any(|l| l.starts_with("Bcc")), "{headers}");
+        assert_eq!(message.envelope().to().len(), 1);
+    }
+}

@@ -3,6 +3,7 @@
 pub mod account;
 pub mod admin;
 pub mod oidc;
+pub mod security;
 
 use iams_core::model::{User, UserStatus};
 use serde::Serialize;

@@ -16,7 +16,7 @@ use iams_core::policy::PasswordPolicy;
 use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
-use iams_server::{AppState, router};
+use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -28,6 +28,8 @@ pub const AUDIT_KEY: [u8; 32] = [3; 32];
 
 pub struct T {
     pub app: Router,
+    /// The separate admin listener.
+    pub admin_app: Router,
     pub clock: Arc<ManualClock>,
     pub audit: Arc<MemorySink>,
     pub secret: String,
@@ -122,11 +124,15 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         seal: Arc::new(SealKey::new(&[5; 32])),
         audit: Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None)),
         breached: None,
+        alerts: None,
         config: ProviderConfig {
             login_min_response: std::time::Duration::ZERO,
             // The passkey page would come before every redirect; its own
             // tests switch it on.
             passkeys: PasskeyPolicy::Off,
+            // Most tests sign in with a password alone; `segmentation.rs`
+            // switches this on.
+            admin_requires_mfa: false,
             ..ProviderConfig::new(ISSUER)
         },
     };
@@ -135,7 +141,8 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         PasswordPolicy::default(),
     )));
     T {
-        app: router(state),
+        app: router(state.clone()),
+        admin_app: admin_router(state),
         clock,
         audit,
         secret,

@@ -11,6 +11,9 @@
 # http:// is accepted only for localhost during development.
 issuer = "http://localhost:8080"
 bind = "127.0.0.1:8080"
+# Serve the admin API on this address and nowhere else, so that a firewall or
+# VPN can keep everyone but administrators away from it.
+# admin_bind = "127.0.0.1:8081"
 # Holds master.key, signing keys, store.json and audit.jsonl. Back it up and
 # keep it private (IAMS creates it with mode 0700).
 data_dir = "./data"
@@ -38,7 +41,10 @@ id_token_ttl_secs = 600
 refresh_token_ttl_secs = 2592000    # 30 days, absolute (not extended by rotation)
 code_ttl_secs = 60
 login_ttl_secs = 600
-step_up_max_age_secs = 600          # MFA changes need a sign-in this recent
+step_up_max_age_secs = 600          # MFA changes and admin changes need a sign-in this recent
+admin_require_mfa = true            # the admin API refuses sign-ins with only a password
+admin_session_max_age_secs = 28800  # 8 hours, then administrators sign in again
+admin_changes_per_hour = 60         # per administrator, so a hijacked account can't do much at once; 0 disables
 login_min_response_ms = 400         # every sign-in submission takes at least this long (anti-enumeration)
 rate_limit_per_minute = 60          # per client IP (per /64 for IPv6) on sign-in/token endpoints; 0 disables
 rate_limit_burst = 20
@@ -50,13 +56,30 @@ password_min_length = 12
 # "require": nobody finishes signing in without one; "off": don't suggest.
 # They are tied to the issuer's host name: changing it later invalidates them.
 passkeys = "offer"
-# Refuse passwords known from data breaches. Either a Have I Been Pwned SHA-1
-# download, or a plain list converted with `iams import-breached-passwords`.
+# Refuse passwords known from data breaches, using the free Have I Been Pwned
+# list. "online" (default) sends the first five digits of a password's SHA-1
+# hash, never the password; "off" sends nothing.
+breached_passwords = "online"
+# A local copy, used instead: nothing leaves this server. Create it with
+# `iams download-breached-passwords` or `iams import-breached-passwords`.
 # breached_passwords_file = "/var/lib/iams/pwnedpasswords.txt"
 # OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
 argon2_memory_kib = 19456
 argon2_iterations = 2
 argon2_parallelism = 1
+
+# Security alerts: new sign-ins, recovery codes used, passwords and passkeys
+# changed, each with a "This wasn't me" button. Without this section nobody is
+# told. Check the settings with `iams test-email --to you@example.com`.
+# [email]
+# smtp_host = "smtp.example.com"
+# security = "starttls"             # port 587; "tls" for port 465; "none" only for localhost
+# smtp_port = 587
+# username = "iams"
+# password_env = "IAMS_SMTP_PASSWORD" # the password is read from this environment variable
+# from = "Acme Security <security@acme.example>"
+# sign_in_alerts = "new-device"     # "every" or "off"
+# time_zone = "Australia/Sydney"    # for the times in messages
 
 # --- Bootstrap -------------------------------------------------------------
 # Created on first start if missing. Existing records are never overwritten,
@@ -66,15 +89,32 @@ argon2_parallelism = 1
 slug = "acme"
 name = "Acme Pty Ltd"
 
+# One role per job, so that no single account opens everything.
+
 [[tenants.roles]]
 name = "iam-admin"
-description = "Full control of this tenant's identities"
+description = "Full control. For one or two people, with passkeys; day to day use the roles below"
 permissions = ["iams:*"]
 
 [[tenants.roles]]
 name = "helpdesk"
-description = "Create and manage users, but not roles or clients"
-permissions = ["iams:users:*", "iams:roles:read"]
+description = "Create, unlock and disable users"
+permissions = ["iams:users:read", "iams:users:write"]
+
+[[tenants.roles]]
+name = "account-recovery"
+description = "Reset two-step verification for people who lost their devices"
+permissions = ["iams:users:read", "iams:users:mfa-reset"]
+
+[[tenants.roles]]
+name = "app-admin"
+description = "Register applications and replace their secrets"
+permissions = ["iams:clients:*"]
+
+[[tenants.roles]]
+name = "auditor"
+description = "Look at everything, change nothing"
+permissions = ["iams:users:read", "iams:roles:read", "iams:clients:read"]
 
 [[tenants.users]]
 username = "admin"
@@ -90,4 +130,15 @@ name = "Acme Portal"
 # Generate with:  iams new-client-secret   (omit for public clients such as SPAs)
 secret_hash = "REPLACE_WITH_OUTPUT_OF_iams_new-client-secret"
 redirect_uris = ["http://localhost:9000/callback"]
-scopes = ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin"]
+scopes = ["openid", "profile", "email", "offline_access", "iams:account"]
+
+# Applications that use the admin API are added here and only here. Give each
+# one the area it needs: iams:admin:users, iams:admin:recovery,
+# iams:admin:roles or iams:admin:clients ("iams:admin" allows all four, one
+# per sign-in).
+# [[tenants.clients]]
+# client_id = "acme-helpdesk"
+# name = "Acme Helpdesk"
+# secret_hash = "REPLACE_WITH_OUTPUT_OF_iams_new-client-secret"
+# redirect_uris = ["http://localhost:9001/callback"]
+# scopes = ["openid", "iams:admin:users"]

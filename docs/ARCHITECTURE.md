@@ -86,6 +86,25 @@ disabling the user or revoking their sessions takes effect on an open page.
   reaches it through an escaped attribute. Password, TOTP and recovery-code
   sign-in work without it.
 
+## Security alerts
+
+```text
+sign-in / account change ─► Provider::alert ─► AlertSink ─► Mailer (queue, retries) ─► SMTP
+                                 │ sealed link {user, what, when}
+owner opens link ─► question ─POST► everyone signed out ─POST + password► account secured
+```
+
+- `iams-oidc` decides *what* is worth an alert and what the link may do;
+  `AlertSink` is a trait, and `iams-server` implements it with e-mail. Delivery
+  never blocks or fails a sign-in.
+- Nothing is stored per link. It is sealed with a key derived from `master.key`
+  under a purpose of its own, and `alert_links_after` on the user ends all
+  earlier ones at once.
+- A browser is recognised by a random cookie (`HttpOnly`, `SameSite=Lax`). The
+  store keeps a hash of it per user, so it can't tell which accounts share a
+  browser. The cookie proves nothing and grants nothing: it only decides
+  whether a sign-in is worth a message.
+
 ## Storage
 
 `iams_core::Store` is an async trait. Its security-relevant guarantees are
@@ -139,10 +158,18 @@ itself.
   ignores roles from other tenants or not assigned to the user.
 - `rbac::first_uncovered` powers the escalation guard: to create or assign a
   role, the caller must already hold every permission in it.
-- Admin calls also need the `iams:admin` **scope** in the token, so a token
-  issued to an ordinary app can't drive the admin API even for an admin user.
+- Admin calls also need a **scope** in the token, so a token issued to an
+  ordinary app can't drive the admin API even for an admin user. There is one
+  scope per area (`iams:admin:users`, `:recovery`, `:roles`, `:clients`), and
+  `/authorize` refuses a request with more than one `iams:` scope, so no token
+  opens two. `iams:admin` in a client's allowed scopes means "any one of them".
+- `Admin::load` also requires a second factor (from the token's `amr`) and a
+  sign-in within the admin session limit. `Admin::require_change` adds a recent
+  sign-in and the hourly budget; every handler that changes something calls it.
+- With `server.admin_bind`, the admin API is served by a router and listener of
+  its own and is absent from the public one.
 - Actions on another account (disable, enable, unlock, MFA reset, role
-  removal) also require the caller to hold every permission the target holds.
+  removal, a new e-mail address) also require the caller to hold every permission the target holds.
 
 ## Token revocation
 

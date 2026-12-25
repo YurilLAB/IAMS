@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
+use iams_core::UserId;
 use parking_lot::Mutex;
 
 /// An IP network in CIDR notation, e.g. `10.0.0.0/8` or `fd00::/8`.
@@ -118,6 +119,27 @@ struct Bucket {
     last: Instant,
 }
 
+/// Changes an administrator may still make. Bounds the damage a hijacked
+/// administrator account (or a runaway script) does before someone notices.
+#[derive(Debug)]
+pub struct ChangeBudget(RateLimiter);
+
+impl ChangeBudget {
+    /// `per_hour` changes at once, regained evenly over an hour.
+    pub fn new(per_hour: u32) -> Self {
+        let mut buckets = RateLimiter::new(1, per_hour);
+        buckets.per_sec = f64::from(per_hour.max(1)) / 3600.0;
+        Self(buckets)
+    }
+
+    /// Spend one change. On refusal, returns how long to wait.
+    pub fn spend(&self, admin: UserId) -> Result<(), Duration> {
+        // User IDs are random 128-bit numbers, as wide as an IPv6 address.
+        let key = IpAddr::V6(Ipv6Addr::from(*admin.as_bytes()));
+        self.0.take(key, Instant::now())
+    }
+}
+
 /// Token-bucket rate limiter keyed by client network.
 #[derive(Debug)]
 pub struct RateLimiter {
@@ -144,6 +166,10 @@ impl RateLimiter {
     }
 
     fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        self.take(bucket_key(ip), now)
+    }
+
+    fn take(&self, key: IpAddr, now: Instant) -> Result<(), Duration> {
         let mut buckets = self.buckets.lock();
         if buckets.len() >= self.max_entries {
             // Forget clients whose bucket would be full again anyway.
@@ -153,7 +179,7 @@ impl RateLimiter {
                 buckets.clear();
             }
         }
-        let b = buckets.entry(bucket_key(ip)).or_insert(Bucket {
+        let b = buckets.entry(key).or_insert(Bucket {
             tokens: self.burst,
             last: now,
         });
@@ -176,6 +202,22 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn change_budgets_are_per_administrator() {
+        let b = ChangeBudget::new(3);
+        // Same first 64 bits: an IPv6 rate limit would lump them together.
+        let mut id = [7; 16];
+        let one = UserId::from_slice(&id).unwrap();
+        id[15] = 8;
+        let two = UserId::from_slice(&id).unwrap();
+        for _ in 0..3 {
+            assert!(b.spend(one).is_ok());
+        }
+        let wait = b.spend(one).unwrap_err();
+        assert!(wait > Duration::from_secs(1190) && wait <= Duration::from_secs(1200));
+        assert!(b.spend(two).is_ok());
     }
 
     #[test]

@@ -27,12 +27,17 @@ use iams_mfa::recovery;
 use iams_webauthn::{ALGORITHMS, Assertion, RelyingParty, StoredCredential};
 use serde::{Deserialize, Serialize};
 
+use crate::alert::{AlertKind, Visitor};
 use crate::login::{Expect, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED};
 use crate::{PasskeyPolicy, Provider, ProviderError};
 
 /// Passkey sign-in failed. Deliberately says nothing about why, or whether
 /// the passkey is known.
-pub const MSG_BAD_PASSKEY: &str = "That passkey could not be used to sign in. Try again.";
+///
+/// Deliberately the same for every reason. Phones keep offering a passkey that
+/// was removed from the account, so it has to say what to do then.
+pub const MSG_BAD_PASSKEY: &str = "That passkey didn't work. If it was removed from your account, \
+    delete it from this device too and sign in another way.";
 /// Registration failed.
 pub const MSG_SETUP_FAILED: &str = "The passkey could not be registered. Try again.";
 /// Tried to skip a mandatory registration.
@@ -51,8 +56,8 @@ pub struct PasskeyRequest {
     pub challenge: String,
     /// RP ID.
     pub rp_id: String,
-    /// Credential IDs to choose from; empty lets the user pick an account.
-    pub allow_credentials: Vec<String>,
+    /// Credentials to choose from; empty lets the user pick an account.
+    pub allow_credentials: Vec<CredentialRef>,
 }
 
 /// Input for `navigator.credentials.create()`.
@@ -74,7 +79,31 @@ pub struct PasskeyCreation {
     /// COSE algorithms in preference order.
     pub algorithms: Vec<i64>,
     /// Credentials the user already has, so one device isn't added twice.
-    pub exclude_credentials: Vec<String>,
+    pub exclude_credentials: Vec<CredentialRef>,
+}
+
+/// A registered credential, as the browser needs to know it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CredentialRef {
+    /// Base64url credential ID.
+    pub id: String,
+    /// How it can be reached; tells a computer that the passkey is on a
+    /// phone, so it can show a QR code instead of asking for a USB key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<String>,
+}
+
+/// Transports defined by WebAuthn Level 3.
+const TRANSPORTS: [&str; 6] = ["usb", "nfc", "ble", "smart-card", "hybrid", "internal"];
+
+/// The transports a browser reported (comma-separated), known ones only.
+/// They are unsigned, but only ever go back to browsers as a hint.
+fn parse_transports(reported: &str) -> Vec<String> {
+    TRANSPORTS
+        .iter()
+        .filter(|t| reported.split(',').any(|r| r == **t))
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// Passkey sign-in form. Binary fields are base64url.
@@ -107,6 +136,9 @@ pub struct PasskeySetupForm {
     /// Label for the passkey.
     #[serde(default)]
     pub name: String,
+    /// `response.getTransports()`, comma-separated.
+    #[serde(default)]
+    pub transports: String,
 }
 
 /// "Not now" / "Continue" form.
@@ -146,7 +178,7 @@ impl Provider {
         flow: &PendingAuthorization,
         user: &User,
     ) -> Option<PasskeyRequest> {
-        let ids: Vec<String> = credential_ids(user);
+        let ids = credential_refs(user);
         (!ids.is_empty())
             .then(|| self.passkey_request(flow, ids))
             .flatten()
@@ -155,7 +187,7 @@ impl Provider {
     fn passkey_request(
         &self,
         flow: &PendingAuthorization,
-        allow_credentials: Vec<String>,
+        allow_credentials: Vec<CredentialRef>,
     ) -> Option<PasskeyRequest> {
         Some(PasskeyRequest {
             challenge: flow.webauthn_challenge.clone(),
@@ -217,7 +249,7 @@ impl Provider {
                     .clone()
                     .unwrap_or_else(|| user.username.clone()),
                 algorithms: ALGORITHMS.to_vec(),
-                exclude_credentials: credential_ids(user),
+                exclude_credentials: credential_refs(user),
             }),
         })
     }
@@ -227,10 +259,10 @@ impl Provider {
         &self,
         form: PasskeyForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
         let started = std::time::Instant::now();
-        let out = self.passkey_step(form, flow_cookie, ip).await;
+        let out = self.passkey_step(form, flow_cookie, &visitor.into()).await;
         self.pad_response(started).await;
         out
     }
@@ -239,8 +271,9 @@ impl Provider {
         &self,
         form: PasskeyForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
+        let ip = visitor.ip.clone();
         let attempt = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Passkey)
             .await?
@@ -251,7 +284,7 @@ impl Provider {
         let flow = attempt.flow;
         // Set when a password was already accepted for this account.
         let after_password = match flow.stage {
-            LoginStage::SecondFactor { user_id } => Some(user_id),
+            LoginStage::SecondFactor { user_id, .. } => Some(user_id),
             _ => None,
         };
         let client_name = self.client_name(&flow.client_id).await?;
@@ -293,7 +326,7 @@ impl Provider {
         } else {
             &[key, "user", "mfa"]
         };
-        self.finish_sign_in(&flow, &user, amr, false, ip).await
+        self.finish_sign_in(&flow, &user, amr, None, visitor).await
     }
 
     /// Verify a passkey and record its use. The write is version-checked, so
@@ -401,8 +434,10 @@ impl Provider {
         &self,
         form: PasskeySetupForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
+        let visitor = visitor.into();
+        let ip = visitor.ip.clone();
         let attempt = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::PasskeySetup)
             .await?
@@ -470,6 +505,7 @@ impl Provider {
                 name: name.clone(),
                 sign_count: r.sign_count,
                 synced: r.backup_eligible,
+                transports: parse_transports(&form.transports),
                 created_at: now,
                 last_used_at: None,
             });
@@ -491,6 +527,8 @@ impl Provider {
                     .detail("synced", r.backup_eligible)
                     .detail("new_recovery_codes", codes.is_some()),
             )?;
+            let added = AlertKind::PasskeyAdded { name: name.clone() };
+            self.alert(&user, added, &visitor).await;
 
             let Some(codes) = codes else {
                 return self.complete_setup(&flow.id, &user, ip).await;
@@ -581,10 +619,13 @@ impl Provider {
     }
 }
 
-fn credential_ids(user: &User) -> Vec<String> {
+fn credential_refs(user: &User) -> Vec<CredentialRef> {
     user.mfa
         .passkeys
         .iter()
-        .map(|p| p.credential_id.clone())
+        .map(|p| CredentialRef {
+            id: p.credential_id.clone(),
+            transports: p.transports.clone(),
+        })
         .collect()
 }

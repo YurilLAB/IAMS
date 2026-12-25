@@ -215,11 +215,20 @@ async fn user_round_trip(s: S) {
         name: "Älice's phone".into(),
         sign_count: u32::MAX,
         synced: true,
+        transports: vec!["internal".into(), "hybrid".into()],
         created_at: 10,
         last_used_at: Some(11),
     }];
     u.mfa.passkey_offer_after = 12;
     u.tokens_valid_after = 99;
+    u.remember_device("browser", 13);
+    u.change_password(
+        "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$bmV3".into(),
+        14,
+        true,
+    );
+    u.alert_links_after = 15;
+    u.breach_alert_after = 16;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
 }
@@ -388,6 +397,7 @@ async fn pending(s: S) {
     let mut stale = p.clone();
     stale.stage = LoginStage::SecondFactor {
         user_id: UserId::generate(),
+        password_at: 5,
     };
     assert!(matches!(
         s.update_pending(stale).await,
@@ -395,10 +405,19 @@ async fn pending(s: S) {
     ));
     let mut adv = now.clone();
     let uid = UserId::generate();
-    adv.stage = LoginStage::SecondFactor { user_id: uid };
+    adv.stage = LoginStage::SecondFactor {
+        user_id: uid,
+        password_at: 5,
+    };
     s.update_pending(adv).await.unwrap();
     let taken = s.take_pending("p").await.unwrap().unwrap();
-    assert_eq!(taken.stage, LoginStage::SecondFactor { user_id: uid });
+    assert_eq!(
+        taken.stage,
+        LoginStage::SecondFactor {
+            user_id: uid,
+            password_at: 5
+        }
+    );
     assert_eq!(taken.version, 2);
     assert!(s.take_pending("p").await.unwrap().is_none());
     assert!(s.pending("p").await.unwrap().is_none());

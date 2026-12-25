@@ -21,8 +21,10 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
-| **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
-| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **offline breached-password screening** (Have I Been Pwned list, nothing leaves your server), race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
+| **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. The admin API can have a network address of its own |
+| **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
+| **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
+| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
@@ -61,6 +63,14 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
 - **No lost updates.** User records use optimistic concurrency, so a slow request
   can never overwrite a newer change (for example, quietly re-enabling a
   disabled account).
+- **One break-in is not the whole house.** A stolen admin token opens one of
+  four areas, can't change anything once its sign-in is ten minutes old, and
+  can't be traded for another area. No permission in the admin API is enough to
+  register an application that collects tokens for IAMS itself.
+- **Owners can throw intruders out.** The button in an alert ends every session,
+  including sign-ins that are half done. Reading the mail is not enough to take
+  the account over: a new password also needs the current one, or the one before
+  the intruder changed it.
 - **Fail closed.** If the audit log can't be written, the action is refused.
 
 The full analysis is in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
@@ -112,25 +122,81 @@ can decline. To make them mandatory:
 passkeys = "require"     # "off" | "offer" (default) | "require"
 ```
 
+**On phones**, tapping the username field suggests the passkey, and a
+fingerprint, face or PIN finishes the sign-in with nothing typed. iPhones and
+Android phones sync passkeys to the owner's other devices. To sign in on a
+computer with the passkey on a phone, choose "phone or tablet" there and scan the
+code. Apps should open IAMS in the phone's browser (`ASWebAuthenticationSession`
+on iOS, Custom Tabs on Android): passkeys usually don't work in embedded web views,
+and IAMS says so when that happens.
+
 Passkeys belong to the issuer's domain name. They need HTTPS and a real host
 name (or `localhost`), and **changing the issuer's host name later makes every
 registered passkey stop working**, so settle on it first. IAMS shows ten
 single-use recovery codes when someone registers their first passkey.
 
-**Upgrading from v0.2 with several instances:** stop all of them before
-starting the new version. An older instance doesn't know about passkeys and
-would drop them from any user record it saves.
+### Security alerts by e-mail
+
+Tell people when something happens to their account that an intruder would do:
+
+```toml
+[email]
+smtp_host = "smtp.example.com"
+username = "iams"                        # password: IAMS_SMTP_PASSWORD
+from = "Acme Security <security@acme.example>"
+time_zone = "Australia/Sydney"
+```
+
+```sh
+export IAMS_SMTP_PASSWORD='...'
+iams test-email -c iams.toml --to you@acme.example
+```
+
+| Alert | Sent when |
+| --- | --- |
+| New sign-in | Someone signs in from a browser this account hasn't used before (`sign_in_alerts = "every"` for all sign-ins, `"off"` for none) |
+| Recovery code used | Always, with how many are left |
+| Wrong codes after the right password | Someone who knows the password got stuck at the second step |
+| Password, passkey, authenticator app or recovery codes changed | Always |
+| MFA reset or address changed by an administrator | Always; a new address is announced to the *old* one |
+| Password found in a data breach | At sign-in, at most once a month |
+| Something done with your administrator account | Creating, assigning or removing a role, disabling an account, resetting someone's MFA, changing an address, adding an application or replacing its secret |
+
+Every alert has a **This wasn't me** button. It opens a page on your own IAMS
+server; opening it changes nothing, because mail scanners open links too. One
+more press signs everyone out of the account. The owner can then set a new
+password, which takes the current one, or the previous one if an intruder changed
+it in the last week. That page also offers to remove passkeys and authenticator
+apps added from a day before the alert onwards, and lists what still works.
+
+- Links work for 7 days and die when the account is secured.
+- Alerts go to the `email` of the user, so accounts without one get none.
+  `iams check-config` warns when `[email]` is missing.
+- Messages always travel over TLS. `security = "none"` is accepted only for a
+  mail server on the same machine.
+- Delivery problems are retried for about 45 minutes, then audited as
+  `alert.email`. A restart drops alerts that are still waiting.
 
 ### Refuse leaked passwords
 
-Most account takeovers use passwords that have already leaked elsewhere. Give
-IAMS a list and it refuses them for new passwords, and writes
-`auth.breached_password` to the audit log when somebody signs in with one.
-Lookups happen on your own disk; nothing is sent anywhere.
+Most account takeovers use passwords that have already leaked elsewhere. IAMS
+refuses them for new passwords, and when somebody signs in with one it writes
+`auth.breached_password` to the audit log and tells them. It uses the free
+[Have I Been Pwned](https://haveibeenpwned.com/Passwords) list, in one of three ways:
+
+| | What leaves your server |
+| --- | --- |
+| `breached_passwords = "online"` (default) | The first five of the 40 digits of the password's SHA-1 hash, which about two thousand leaked passwords share. Never the password, its hash or who it belongs to. If the service can't be reached, sign-in carries on without the check |
+| `breached_passwords_file = "..."` | Nothing: lookups happen in a local copy |
+| `breached_passwords = "off"` | Nothing: only a small built-in list applies |
 
 ```sh
-# The full Have I Been Pwned list (tens of gigabytes), with its official tool:
-haveibeenpwned-downloader pwnedpasswords --single
+# A local copy of the full list: 2 billion passwords, about 90 GB at the end of
+# 2026. If it is interrupted, run it again to carry on.
+iams download-breached-passwords /var/lib/iams/pwnedpasswords.txt
+# Only those seen at least 100 times, which attackers try first: about 3 GB
+# (--min-count 10: about 20 GB).
+iams download-breached-passwords --min-count 100 /var/lib/iams/pwnedpasswords.txt
 # ...or any plain list of leaked passwords, one per line:
 iams import-breached-passwords leaked.txt breached.txt
 ```
@@ -139,6 +205,54 @@ iams import-breached-passwords leaked.txt breached.txt
 [security]
 breached_passwords_file = "/var/lib/iams/pwnedpasswords.txt"
 ```
+
+The list grows over time. Now and then, download it under a new name, point the
+setting at it and restart.
+
+### Keep the parts of IAMS apart
+
+Whoever takes over an account should get as little as possible with it.
+
+- **Give people narrow roles.** The example configuration has one for each job.
+  Only a role with `iams:*` reaches everywhere; `iams check-config` counts how
+  many accounts have one. Keep it to one or two, with passkeys.
+- **Give each admin tool one area.** An application with only
+  `iams:admin:users` in its `scopes` can never obtain a token that touches roles,
+  even when a full administrator signs in to it.
+- **Put the admin API behind your firewall or VPN:**
+
+  ```toml
+  [server]
+  bind = "0.0.0.0:8080"          # sign-in, tokens, account API
+  admin_bind = "10.0.0.5:8081"   # admin API, and nothing else
+  ```
+
+These limits apply to everybody, including full administrators:
+
+| Setting in `[security]` | Default | Meaning |
+| --- | --- | --- |
+| `admin_require_mfa` | `true` | The admin API refuses sign-ins with only a password |
+| `admin_session_max_age_secs` | 8 hours | Then sign in again, even to look |
+| `step_up_max_age_secs` | 10 minutes | Changes need a sign-in this recent |
+| `admin_changes_per_hour` | 60 | Per administrator; raise it for bulk imports |
+
+### Upgrading from v0.2
+
+1. **Stop every v0.2 instance before starting the new version.** An older one
+   doesn't know about passkeys and alerts and would drop them from any user
+   record it saves.
+2. **Administrators need a passkey or an authenticator app** to use the admin
+   API. They can add one at the next sign-in.
+3. **Admin tools ask for one area at a time**: `iams:admin:users`,
+   `iams:admin:recovery`, `iams:admin:roles` or `iams:admin:clients` in place of
+   `iams:admin`, and not together with `iams:account`. In a client's `scopes`,
+   `iams:admin` still works and allows all four.
+4. **Roles are assigned after creating a user**, with
+   `POST /users/{id}/roles`; `roles` in `POST /users` is refused.
+5. **Applications that may use IAMS's own APIs** (any `iams:` scope) are added in
+   the configuration file, no longer through the admin API.
+6. IAMS now contacts `api.pwnedpasswords.com`, unless you use a local list or
+   turn it off.
 
 ### Connect an application
 
@@ -157,20 +271,27 @@ from `/.well-known/openid-configuration`.
 | Health / readiness | `GET /healthz`, `GET /readyz` |
 
 Scopes: `openid`, `profile`, `email`, `offline_access` (refresh token),
-`iams:account` (self-service API), `iams:admin` (admin API).
+`iams:account` (self-service API), and one for each area of the admin API:
+`iams:admin:users`, `iams:admin:recovery`, `iams:admin:roles` and
+`iams:admin:clients`. A request can include only one `iams:` scope.
 
-### Admin API (`/admin/v1`, needs the `iams:admin` scope and a permission)
+### Admin API (`/admin/v1`)
 
-| Method & path | Permission |
-| --- | --- |
-| `GET /users` · `GET /users/{id}` | `iams:users:read` |
-| `POST /users` | `iams:users:write` (+ `iams:roles:assign` to set roles) |
-| `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:users:write` (disabling revokes every token) |
-| `POST /users/{id}/mfa/reset` | `iams:users:mfa-reset` + recent sign-in; never on yourself |
-| `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:roles:assign` |
-| `GET /roles` · `POST /roles` | `iams:roles:read` · `iams:roles:write` |
-| `GET /clients` | `iams:clients:read` |
-| `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:clients:write` (secrets are returned once) |
+Every call needs the area's scope in the token **and** the permission.
+
+| Method & path | Scope | Permission |
+| --- | --- | --- |
+| `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read` |
+| `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write` |
+| `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
+| `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |
+| `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign` |
+| `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
+| `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+
+Refusals say what to do: `mfa_required` and `login_required` mean sign in again,
+`too_many_changes` means wait.
 
 Every action *on* another account also requires the caller to hold all of that
 account's permissions, and nobody can grant a permission they don't hold.
@@ -191,6 +312,8 @@ iams serve            -c iams.toml   run the server
 iams check-config     -c iams.toml   validate configuration
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
+iams test-email       -c iams.toml --to ADDRESS   check the [email] settings
+iams download-breached-passwords OUT    fetch the Have I Been Pwned list
 iams import-breached-passwords IN OUT   convert a plain password list for screening
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
@@ -236,7 +359,8 @@ The suite has four layers:
   refresh-token reuse, login CSRF, double code issuance, PKCE downgrade, open
   redirects, algorithm confusion, privilege escalation and lateral action
   against superiors, stale-token MFA takeover, cross-tenant access, passkey
-  phishing, replay, cloning and downgrade.
+  phishing, replay, cloning and downgrade, crossing between admin areas, and
+  account takeover through an alert link.
 - **Property tests** (proptest) for every parser and security invariant.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).

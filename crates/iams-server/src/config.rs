@@ -4,8 +4,10 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use iams_core::Permission;
+use iams_core::permission::builtin;
 use iams_crypto::Algorithm;
-use iams_oidc::PasskeyPolicy;
+use iams_oidc::{PasskeyPolicy, SignInAlerts};
 use serde::Deserialize;
 
 /// Whole configuration file.
@@ -20,9 +22,74 @@ pub struct Config {
     /// Where identities and tokens are stored.
     #[serde(default)]
     pub storage: StorageConfig,
+    /// Security alerts by e-mail. Without this section none are sent.
+    #[serde(default)]
+    pub email: Option<EmailConfig>,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
+}
+
+/// How to talk to the mail server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpSecurity {
+    /// Connect in the clear, then refuse to go on without TLS (port 587).
+    #[default]
+    StartTls,
+    /// TLS from the start (port 465).
+    Tls,
+    /// No encryption. Only for a relay on this machine.
+    None,
+}
+
+/// `[email]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailConfig {
+    /// Mail server.
+    pub smtp_host: String,
+    /// Port; the default depends on `security`.
+    pub smtp_port: Option<u16>,
+    /// Encryption.
+    #[serde(default)]
+    pub security: SmtpSecurity,
+    /// Log in as this user.
+    pub username: Option<String>,
+    /// Environment variable holding the password, which is never read from
+    /// the config file.
+    #[serde(default = "default_password_env")]
+    pub password_env: String,
+    /// Sender, e.g. `Acme Security <security@acme.example>`.
+    pub from: String,
+    /// Which sign-ins to report.
+    #[serde(default)]
+    pub sign_in_alerts: SignInAlerts,
+    /// Time zone for the times in messages, e.g. `Australia/Sydney`.
+    #[serde(default = "default_time_zone")]
+    pub time_zone: String,
+}
+
+impl EmailConfig {
+    /// Port to connect to.
+    pub fn port(&self) -> u16 {
+        self.smtp_port.unwrap_or(match self.security {
+            SmtpSecurity::StartTls => 587,
+            SmtpSecurity::Tls => 465,
+            SmtpSecurity::None => 25,
+        })
+    }
+}
+
+/// Where to look passwords up when there is no local list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BreachedPasswordsMode {
+    /// Have I Been Pwned's range API, which never learns the password.
+    #[default]
+    Online,
+    /// Nowhere: nothing about any password leaves the server.
+    Off,
 }
 
 /// `[server]`
@@ -34,6 +101,9 @@ pub struct ServerConfig {
     /// Listen address.
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
+    /// Serve the admin API here, and only here, so that a firewall can keep
+    /// everyone but administrators away from it. By default it shares `bind`.
+    pub admin_bind: Option<SocketAddr>,
     /// Where keys, the store snapshot and the audit log live.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
@@ -62,8 +132,15 @@ pub struct SecurityConfig {
     pub code_ttl_secs: u64,
     /// Time allowed to complete sign-in.
     pub login_ttl_secs: u64,
-    /// How recent a sign-in must be for MFA changes.
+    /// How recent a sign-in must be for MFA changes and changes through the
+    /// admin API.
     pub step_up_max_age_secs: u64,
+    /// The admin API only accepts sign-ins with a second factor.
+    pub admin_require_mfa: bool,
+    /// How recent a sign-in must be to use the admin API at all.
+    pub admin_session_max_age_secs: u64,
+    /// Changes one administrator can make per hour (0 disables the limit).
+    pub admin_changes_per_hour: u32,
     /// Minimum duration of every sign-in form submission (timing-attack floor).
     pub login_min_response_ms: u64,
     /// Sustained requests per minute per client to sign-in/token endpoints (0 disables).
@@ -80,8 +157,13 @@ pub struct SecurityConfig {
     pub passkeys: PasskeyPolicy,
     /// Minimum password length.
     pub password_min_length: usize,
-    /// Breached-password list: a Have I Been Pwned SHA-1 file, or the output
-    /// of `iams import-breached-passwords`.
+    /// Where to look passwords up when there is no local list.
+    pub breached_passwords: BreachedPasswordsMode,
+    /// Have I Been Pwned's range API, or a mirror of it.
+    pub breached_passwords_url: String,
+    /// Local breached-password list: from `iams download-breached-passwords`,
+    /// Have I Been Pwned's own downloader, or `iams
+    /// import-breached-passwords`. Used instead of the online service.
     pub breached_passwords_file: Option<PathBuf>,
     /// Argon2id memory in KiB.
     pub argon2_memory_kib: u32,
@@ -100,6 +182,9 @@ impl Default for SecurityConfig {
             code_ttl_secs: 60,
             login_ttl_secs: 600,
             step_up_max_age_secs: 600,
+            admin_require_mfa: true,
+            admin_session_max_age_secs: 8 * 3600,
+            admin_changes_per_hour: 60,
             login_min_response_ms: 400,
             rate_limit_per_minute: 60,
             rate_limit_burst: 20,
@@ -108,6 +193,8 @@ impl Default for SecurityConfig {
             lockout_secs: 900,
             passkeys: PasskeyPolicy::Offer,
             password_min_length: 12,
+            breached_passwords: BreachedPasswordsMode::Online,
+            breached_passwords_url: crate::hibp::DEFAULT_URL.into(),
             breached_passwords_file: None,
             argon2_memory_kib: 19 * 1024,
             argon2_iterations: 2,
@@ -219,6 +306,12 @@ pub struct ClientSeed {
 fn default_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8080))
 }
+fn default_password_env() -> String {
+    "IAMS_SMTP_PASSWORD".into()
+}
+fn default_time_zone() -> String {
+    "UTC".into()
+}
 fn default_data_dir() -> PathBuf {
     PathBuf::from("./data")
 }
@@ -288,6 +381,36 @@ impl Config {
         iams_webauthn::RelyingParty::from_issuer(&self.server.issuer).is_some()
     }
 
+    /// Roles in this file that reach into every area of the admin API, with
+    /// how many users in this file have them. Losing one such account means
+    /// losing the lot.
+    pub fn all_powerful_roles(&self) -> Vec<(String, usize)> {
+        let areas = [
+            builtin::USERS_WRITE,
+            builtin::USERS_MFA_RESET,
+            builtin::ROLES_ASSIGN,
+            builtin::CLIENTS_WRITE,
+        ];
+        let mut out = Vec::new();
+        for t in &self.tenants {
+            for r in &t.roles {
+                let held: Vec<Permission> = r
+                    .permissions
+                    .iter()
+                    .filter_map(|p| Permission::parse(p).ok())
+                    .collect();
+                let reaches = |area: &str| {
+                    Permission::parse(area).is_ok_and(|a| held.iter().any(|h| h.grants(&a)))
+                };
+                if areas.iter().all(|a| reaches(a)) {
+                    let users = t.users.iter().filter(|u| u.roles.contains(&r.name)).count();
+                    out.push((format!("{}/{}", t.slug, r.name), users));
+                }
+            }
+        }
+        out
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_string()));
         let iss = &self.server.issuer;
@@ -307,6 +430,27 @@ impl Config {
             }
         }
         self.trusted_proxies()?;
+        if self.server.admin_bind == Some(self.server.bind) {
+            return bad("server.admin_bind must differ from server.bind");
+        }
+        if let Some(e) = &self.email {
+            let loopback = matches!(e.smtp_host.as_str(), "localhost" | "127.0.0.1" | "::1");
+            if e.smtp_host.is_empty() {
+                return bad("email.smtp_host is required");
+            }
+            if e.security == SmtpSecurity::None && !loopback {
+                return bad(
+                    "email.security = \"none\" is only allowed for a mail server on this machine: \
+                     alerts contain links that must not be read on the way",
+                );
+            }
+            if e.from.parse::<lettre::message::Mailbox>().is_err() {
+                return bad("email.from must look like: Acme Security <security@acme.example>");
+            }
+            if crate::when::time_zone(&e.time_zone).is_none() {
+                return bad("email.time_zone must be a name like Australia/Sydney or UTC");
+            }
+        }
         if self.storage.backend == Backend::Postgres
             && (self.storage.database_url_env.is_empty() || self.storage.max_connections == 0)
         {
@@ -338,6 +482,18 @@ impl Config {
         }
         if s.step_up_max_age_secs == 0 || s.step_up_max_age_secs > 3600 {
             return bad("security.step_up_max_age_secs must be between 1 and 3600");
+        }
+        if s.admin_session_max_age_secs < s.step_up_max_age_secs {
+            return bad(
+                "security.admin_session_max_age_secs must be at least step_up_max_age_secs",
+            );
+        }
+        let url = &s.breached_passwords_url;
+        if !(url.starts_with("https://")
+            || url.starts_with("http://127.0.0.1:")
+            || url.starts_with("http://localhost:"))
+        {
+            return bad("security.breached_passwords_url must be an https:// URL");
         }
         if s.lockout_max_failures == 0 || s.max_attempts_per_login == 0 {
             return bad("lockout and attempt limits must be at least 1");
@@ -401,6 +557,59 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn segmentation_defaults_and_limits() {
+        let c = Config::parse(MIN).unwrap();
+        assert!(c.security.admin_require_mfa);
+        assert_eq!(c.security.admin_changes_per_hour, 60);
+        assert_eq!(c.server.admin_bind, None);
+        let with = |server: &str, security: &str| {
+            Config::parse(&format!("{MIN}\n{server}\n[security]\n{security}"))
+        };
+        assert!(with("admin_bind = \"127.0.0.1:8081\"", "").is_ok());
+        assert!(with("admin_bind = \"127.0.0.1:8080\"", "").is_err());
+        assert!(with("", "admin_session_max_age_secs = 60").is_err());
+        assert!(with("", "breached_passwords = \"off\"").is_ok());
+        assert!(with("", "breached_passwords_url = \"http://example.com/range/\"").is_err());
+    }
+
+    #[test]
+    fn roles_that_can_do_everything_are_pointed_out() {
+        let c = Config::parse(&format!(
+            "{MIN}\n[[tenants]]\nslug = \"a\"\nname = \"A\"\n\
+             [[tenants.roles]]\nname = \"boss\"\npermissions = [\"iams:*\"]\n\
+             [[tenants.roles]]\nname = \"people\"\npermissions = [\"iams:users:*\", \"iams:roles:read\"]\n\
+             [[tenants.users]]\nusername = \"x\"\nroles = [\"boss\"]"
+        ))
+        .unwrap();
+        assert_eq!(c.all_powerful_roles(), [("a/boss".to_string(), 1)]);
+    }
+
+    #[test]
+    fn email_settings() {
+        let parse = |lines: &str| Config::parse(&format!("{MIN}\n[email]\n{lines}"));
+        let ok = "smtp_host = \"smtp.example.com\"\nfrom = \"Acme <security@acme.example>\"";
+        let e = parse(ok).unwrap().email.unwrap();
+        assert_eq!((e.security, e.port()), (SmtpSecurity::StartTls, 587));
+        assert_eq!(e.sign_in_alerts, SignInAlerts::NewDevice);
+        assert_eq!(e.password_env, "IAMS_SMTP_PASSWORD");
+        let e = parse(&format!("{ok}\nsecurity = \"tls\"")).unwrap().email;
+        assert_eq!(e.unwrap().port(), 465);
+        for bad in [
+            // Alerts carry links that must not be readable on the way.
+            format!("{ok}\nsecurity = \"none\""),
+            format!("{ok}\npassword = \"hunter2\""),
+            format!("{ok}\ntime_zone = \"Sydney\""),
+            format!("{ok}\nsign_in_alerts = \"sometimes\""),
+            "smtp_host = \"smtp.example.com\"\nfrom = \"nobody\"".into(),
+            "from = \"a@b.example\"".into(),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+        let local = "smtp_host = \"localhost\"\nfrom = \"a@b.example\"\nsecurity = \"none\"";
+        assert!(parse(local).is_ok());
     }
 
     #[test]

@@ -4,9 +4,11 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use axum::http::{Method, StatusCode};
 use common::*;
-use iams_core::breached::{BreachedPasswords, import};
+use iams_core::breached::{BreachedPasswords, PasswordScreen, Screening, import};
 use serde_json::json;
 
 const LEAKED: &str = "sunshine and lollipops";
@@ -18,7 +20,7 @@ async fn setup_screening(extra: &str) -> (T, tempfile::TempDir) {
     let list = format!("{LEAKED}\n{extra}\n");
     import(list.as_bytes(), std::fs::File::create(&path).unwrap()).unwrap();
     let t = setup_with(|mut s| {
-        s.provider.breached = Some(BreachedPasswords::open(&path).unwrap());
+        s.provider.breached = Some(Arc::new(BreachedPasswords::open(&path).unwrap()));
         s
     })
     .await;
@@ -55,7 +57,7 @@ async fn leaked_passwords_cannot_be_chosen() {
     let bob = bob.unwrap();
     assert_eq!((bob.failed_logins, bob.pending_attempts), (0, 0));
 
-    let admin = access(&sign_in(&t, "admin", "openid iams:admin").await);
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
     let create = |pw: &str| {
         let body = json!({"username": "carol", "password": pw});
         api(Method::POST, "/admin/v1/users", &admin, Some(body))
@@ -92,4 +94,30 @@ async fn an_unreadable_list_blocks_changes_but_not_sign_in() {
     let r = change(&t, &token, "a phrase nobody has leaked").await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!r.body.contains("breached.txt"), "no paths: {}", r.body);
+}
+
+/// An online list that is down.
+#[derive(Debug)]
+struct Down;
+
+impl PasswordScreen for Down {
+    fn screen(&self, _: &str) -> std::io::Result<Screening> {
+        Ok(Screening::Unavailable)
+    }
+}
+
+#[tokio::test]
+async fn an_outage_of_the_online_list_stops_nobody() {
+    let t = setup_with(|mut s| {
+        s.provider.breached = Some(Arc::new(Down));
+        s
+    })
+    .await;
+    let token = access(&sign_in(&t, "bob", "openid iams:account").await);
+    let r = change(&t, &token, "a phrase nobody has leaked").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // The built-in rules still apply.
+    let r = change(&t, &token, "password1234").await;
+    assert_ne!(r.status, StatusCode::OK);
+    assert!(events(&t, "auth.breached_password").is_empty());
 }

@@ -100,6 +100,7 @@ async fn register(h: &H, f: &Flow, a: &Authenticator, challenge: &str) -> LoginO
             client_data: b64::encode(c.client_data),
             attestation_object: b64::encode(c.attestation_object),
             name: "Work laptop".into(),
+            transports: "internal,hybrid,carrier-pigeon".into(),
         },
         Some(&f.cookie),
         Some(IP.into()),
@@ -168,6 +169,7 @@ async fn give_passkey(h: &H, a: &Authenticator) {
         synced: a.flags & 0x08 != 0,
         created_at: START,
         last_used_at: None,
+        transports: vec![],
     });
     h.p.store.update_user(u).await.unwrap();
 }
@@ -263,7 +265,14 @@ async fn register_at_sign_in_then_sign_in_without_a_password() {
     match &page {
         LoginOutcome::SecondFactorForm {
             passkey: Some(p), ..
-        } => assert_eq!(p.allow_credentials, [b64::encode(&a.credential_id)]),
+        } => {
+            let [c] = p.allow_credentials.as_slice() else {
+                panic!("{p:?}")
+            };
+            assert_eq!(c.id, b64::encode(&a.credential_id));
+            // Lets a computer offer "use your phone". Only known values.
+            assert_eq!(c.transports, ["hybrid", "internal"]);
+        }
         other => panic!("{other:?}"),
     }
     let done = use_passkey(&h, &f, &a, &factor_challenge(&page)).await;
@@ -613,6 +622,7 @@ async fn someone_elses_passkey_is_no_use() {
         synced: false,
         created_at: START,
         last_used_at: None,
+        transports: vec![],
     });
     h.p.store.create_user(mallory.clone()).await.unwrap();
 
@@ -663,6 +673,7 @@ async fn passkeys_do_not_cross_tenants() {
         synced: false,
         created_at: START,
         last_used_at: None,
+        transports: vec![],
     });
     h.p.store.create_user(eve.clone()).await.unwrap();
     // A perfectly valid passkey, for a client of another tenant.

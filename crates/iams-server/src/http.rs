@@ -11,6 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use iams_core::StoreError;
 use iams_oidc::ProviderError;
+use iams_oidc::alert::Visitor;
 use iams_oidc::bearer::BearerError;
 use serde_json::json;
 
@@ -41,6 +42,27 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
                     .map(|ConnectInfo(addr)| addr.ip())
             });
         Ok(Self(ip.map(|i| i.to_string())))
+    }
+}
+
+/// Everything known about who is making a request.
+#[derive(Debug, Clone)]
+pub struct Who(pub Visitor);
+
+impl FromRequestParts<Shared> for Who {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, s: &Shared) -> Result<Self, Self::Rejection> {
+        let ClientIp(ip) = ClientIp::from_request_parts(parts, s).await?;
+        Ok(Self(Visitor {
+            ip,
+            user_agent: parts
+                .headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.chars().take(512).collect()),
+            device: cookie(&parts.headers, s.device_cookie_name()),
+        }))
     }
 }
 
@@ -186,6 +208,13 @@ impl ApiError {
             "server_error",
             "internal error",
         )
+    }
+
+    /// What went wrong, if it was the caller's doing.
+    pub fn client_message(&self) -> Option<&str> {
+        self.status
+            .is_client_error()
+            .then_some(self.message.as_str())
     }
 
     /// From a bearer authentication failure.

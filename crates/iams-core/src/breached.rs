@@ -23,6 +23,37 @@ const MAX_LINE: u64 = 64;
 /// Positions compared at start-up to make sure the file really is sorted.
 const ORDER_SAMPLES: u64 = 512;
 
+/// What screening a password found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screening {
+    /// Not on the list.
+    NotFound,
+    /// Attackers have it.
+    Breached,
+    /// An online list could not be reached just now. Unlike a local file that
+    /// can't be read, which is a fault to fix and is reported as an error,
+    /// this happens in normal operation and must not stop people changing a
+    /// password.
+    Unavailable,
+}
+
+/// Somewhere to look passwords up. Implementations may block: call them off
+/// the async runtime.
+pub trait PasswordScreen: Send + Sync + std::fmt::Debug {
+    /// Look up one password.
+    fn screen(&self, password: &str) -> io::Result<Screening>;
+}
+
+impl PasswordScreen for BreachedPasswords {
+    fn screen(&self, password: &str) -> io::Result<Screening> {
+        Ok(if self.contains(password)? {
+            Screening::Breached
+        } else {
+            Screening::NotFound
+        })
+    }
+}
+
 /// A breached-password file.
 #[derive(Debug, Clone)]
 pub struct BreachedPasswords {
@@ -42,6 +73,57 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn sha1(password: &[u8]) -> Hash {
     Sha1::digest(password).into()
+}
+
+/// Upper-case hex SHA-1, the form every breached-password list uses.
+pub fn sha1_hex(password: &str) -> String {
+    use std::fmt::Write as _;
+    sha1(password.as_bytes())
+        .iter()
+        .fold(String::with_capacity(40), |mut out, b| {
+            let _ = write!(out, "{b:02X}");
+            out
+        })
+}
+
+/// Number of five-digit hash prefixes, the unit in which Have I Been Pwned
+/// serves its list.
+pub const PREFIXES: u32 = 1 << 20;
+
+/// Where to carry on with an interrupted download into `file`, whose lines
+/// were written in hash order: the first prefix that may be incomplete, and
+/// the length to cut the file to before writing that prefix again.
+pub fn resume_point<R: Read + Seek>(file: &mut R) -> io::Result<(u32, u64)> {
+    let len = file.seek(SeekFrom::End(0))?;
+    // The last line may have been cut short, so go by the last whole one.
+    let mut tail = Vec::new();
+    let from = len.saturating_sub(4 * MAX_LINE);
+    file.seek(SeekFrom::Start(from))?;
+    file.read_to_end(&mut tail)?;
+    let mut whole: Vec<&[u8]> = tail.split_inclusive(|b| *b == b'\n').collect();
+    if whole.last().is_some_and(|l| !l.ends_with(b"\n")) {
+        whole.pop();
+    }
+    if from > 0 && !whole.is_empty() {
+        whole.remove(0);
+    }
+    let Some(last) = whole.last() else {
+        return Ok((0, 0));
+    };
+    let hash = parse_line(last)?;
+    let prefix = u32::from_be_bytes([0, hash[0], hash[1], hash[2]]) >> 4;
+    // First line of that prefix.
+    let mut first = [0; 20];
+    first[..3].copy_from_slice(&(prefix << 4).to_be_bytes()[1..]);
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match line_from(file, mid) {
+            Ok(Some((start, end, hash))) if start < hi && hash < first => lo = end,
+            _ => hi = mid,
+        }
+    }
+    Ok((prefix, lo))
 }
 
 fn parse_line(line: &[u8]) -> io::Result<Hash> {
@@ -255,6 +337,45 @@ mod tests {
         }
         for p in ["leading space", "tab", "", "last\n"] {
             assert!(!b.contains(p).unwrap(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn hashes_are_in_list_form() {
+        assert_eq!(
+            sha1_hex("password"),
+            "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_download_resumes_at_the_right_place() {
+        // Prefixes 00000, 00001, 00001, 0000F, FFFFF, with counts of
+        // different lengths.
+        let line = |prefix: &str, rest: char, n: u32| {
+            format!("{prefix}{}:{n}\n", rest.to_string().repeat(35))
+        };
+        let lines = [
+            line("00000", '1', 7),
+            line("00001", '0', 1),
+            line("00001", 'A', 123_456),
+            line("0000F", '3', 12),
+            line("FFFFF", 'F', 9_999_999),
+        ];
+        let full = lines.concat();
+        let at = |n: usize| lines[..n].concat().len() as u64;
+        // Whatever the cut, writing resumes at the start of the last prefix
+        // that has a whole line.
+        for cut in 0..=full.len() as u64 {
+            let mut c = io::Cursor::new(&full.as_bytes()[..cut as usize]);
+            let expected = match cut {
+                c if c < at(1) => (0, 0),
+                c if c < at(2) => (0, 0),
+                c if c < at(4) => (1, at(1)),
+                c if c < at(5) => (0xF, at(3)),
+                _ => (0xF_FFFF, at(4)),
+            };
+            assert_eq!(resume_point(&mut c).unwrap(), expected, "cut at {cut}");
         }
     }
 

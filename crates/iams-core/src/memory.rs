@@ -672,6 +672,7 @@ mod tests {
         let mut stale = p.clone();
         stale.stage = LoginStage::SecondFactor {
             user_id: UserId::generate(),
+            password_at: 5,
         };
         assert!(matches!(
             s.update_pending(stale).await,

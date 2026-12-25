@@ -42,12 +42,19 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 hkdf = "0.12"
 hmac = "0.12"
 http-body-util = "0.1"
+# Writes times in alert e-mails in the reader's time zone; the zone database is
+# built in, so minimal containers work.
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# SMTP. TLS through rustls + ring, which the PostgreSQL driver already uses,
+# trusting the operating system's CAs so internal mail relays work.
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 parking_lot = "0.12"
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Already in the graph through rustls. Used only to verify RS256 passkeys
 # (Windows Hello); the `rsa` crate has an open advisory (RUSTSEC-2023-0071).
 ring = "0.17.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -66,6 +73,8 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["limit", "timeout", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# HTTPS client for Have I Been Pwned lookups. No redirects, cookies or gzip.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["derive"] }

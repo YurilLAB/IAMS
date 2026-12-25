@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome};
-use iams_core::breached::BreachedPasswords;
+use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
@@ -12,7 +12,10 @@ use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 
 use crate::app::AppState;
-use crate::config::{Backend, Config};
+use crate::config::{Backend, BreachedPasswordsMode, Config};
+use crate::hibp::PwnedPasswords;
+use crate::limits::ChangeBudget;
+use crate::mail::Mailer;
 use crate::{bootstrap, keystore};
 
 /// Startup failure.
@@ -71,22 +74,36 @@ pub fn verify_audit_log(
     iams_audit::verify(audit_key, &iams_audit::read_jsonl(path)?)
 }
 
-/// Open the configured breached-password list, if any.
-pub fn open_breached_passwords(cfg: &Config) -> Result<Option<BreachedPasswords>, StartupError> {
-    cfg.security
-        .breached_passwords_file
-        .as_ref()
-        .map(|path| {
-            BreachedPasswords::open(path).map_err(|source| StartupError::Breached {
-                path: path.clone(),
-                source,
-            })
-        })
-        .transpose()
+/// Where passwords are looked up: the local list if there is one, otherwise
+/// the online service, unless that is switched off.
+pub fn password_screen(cfg: &Config) -> Result<Option<Arc<dyn PasswordScreen>>, StartupError> {
+    let sec = &cfg.security;
+    if let Some(path) = &sec.breached_passwords_file {
+        let list = BreachedPasswords::open(path).map_err(|source| StartupError::Breached {
+            path: path.clone(),
+            source,
+        })?;
+        return Ok(Some(Arc::new(list)));
+    }
+    Ok(match sec.breached_passwords {
+        BreachedPasswordsMode::Off => None,
+        BreachedPasswordsMode::Online => {
+            Some(Arc::new(PwnedPasswords::new(&sec.breached_passwords_url)))
+        }
+    })
+}
+
+/// A running configuration.
+#[derive(Debug)]
+pub struct Running {
+    /// For the routers.
+    pub state: AppState,
+    /// Alert e-mail, if configured; drain it before exiting.
+    pub mailer: Option<Mailer>,
 }
 
 /// Build the application state from configuration.
-pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
+pub async fn build(cfg: &Config) -> Result<Running, StartupError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
     let data = &cfg.server.data_dir;
@@ -154,6 +171,8 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
     pc.login_min_response = std::time::Duration::from_millis(sec.login_min_response_ms);
     pc.max_attempts_per_login = sec.max_attempts_per_login;
     pc.passkeys = sec.passkeys;
+    pc.admin_requires_mfa = sec.admin_require_mfa;
+    pc.admin_session_max_age = sec.admin_session_max_age_secs;
     if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
         tracing::warn!(
             "passkeys are unavailable: the issuer needs a domain name, not an IP address"
@@ -164,9 +183,24 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
         lock_secs: sec.lockout_secs,
     };
 
-    let breached = open_breached_passwords(cfg)?;
+    let mailer = match &cfg.email {
+        Some(email) => {
+            pc.sign_in_alerts = email.sign_in_alerts;
+            Some(
+                Mailer::new(email, &pc.issuer, audit.clone(), clock.clone())
+                    .map_err(|e| StartupError::Other(e.to_string()))?,
+            )
+        }
+        None => {
+            tracing::warn!("no [email] section: users are not told about suspicious sign-ins");
+            None
+        }
+    };
     let provider = Provider {
-        breached,
+        breached: password_screen(cfg)?,
+        alerts: mailer
+            .clone()
+            .map(|m| Arc::new(m) as Arc<dyn iams_oidc::alert::AlertSink>),
         store,
         keys: Arc::new(keys),
         clock,
@@ -194,5 +228,16 @@ pub async fn build(cfg: &Config) -> Result<AppState, StartupError> {
     if sec.rate_limit_per_minute > 0 {
         state = state.with_rate_limit(sec.rate_limit_per_minute, sec.rate_limit_burst);
     }
-    Ok(state)
+    if sec.admin_changes_per_hour > 0 {
+        state.admin_budget = Some(ChangeBudget::new(sec.admin_changes_per_hour));
+    }
+    state.separate_admin = cfg.server.admin_bind.is_some();
+    if let Some(zone) = cfg
+        .email
+        .as_ref()
+        .and_then(|e| crate::when::time_zone(&e.time_zone))
+    {
+        state.time_zone = zone;
+    }
+    Ok(Running { state, mailer })
 }

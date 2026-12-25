@@ -26,6 +26,9 @@ pub struct AccessClaims {
     pub tid: TenantId,
     /// When the user authenticated.
     pub auth_time: u64,
+    /// Authentication methods used (RFC 8176).
+    #[serde(default)]
+    pub amr: Vec<String>,
 }
 
 impl AccessClaims {

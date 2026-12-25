@@ -8,18 +8,20 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
+use iams_core::breached::Screening;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
 use iams_oidc::Provider;
 use iams_oidc::discovery::{
-    AUTHORIZE_PATH, DISCOVERY_PATH, INTROSPECT_PATH, JWKS_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
-    LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH,
-    USERINFO_PATH,
+    ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
+    INTROSPECT_PATH, JWKS_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
+    PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
 };
+use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
 
 use crate::http::ApiError;
-use crate::limits::{Cidr, RateLimiter};
-use crate::routes::{account, admin, oidc};
+use crate::limits::{ChangeBudget, Cidr, RateLimiter};
+use crate::routes::{account, admin, oidc, security};
 use crate::{html, http};
 
 /// Everything handlers need.
@@ -37,6 +39,13 @@ pub struct AppState {
     pub limiter: Option<RateLimiter>,
     /// Reverse proxies allowed to set `X-Forwarded-For`.
     pub trusted_proxies: Vec<Cidr>,
+    /// Limit on changes per administrator (`None` disables).
+    pub admin_budget: Option<ChangeBudget>,
+    /// The admin API has a listener of its own ([`admin_router`]) and is not
+    /// part of [`router`].
+    pub separate_admin: bool,
+    /// Time zone for times shown to people.
+    pub time_zone: TimeZone,
 }
 
 impl AppState {
@@ -50,6 +59,9 @@ impl AppState {
             csp: html::csp(),
             limiter: None,
             trusted_proxies: Vec::new(),
+            admin_budget: None,
+            separate_admin: false,
+            time_zone: TimeZone::UTC,
         }
     }
 
@@ -70,10 +82,14 @@ impl AppState {
         self.password_policy
             .check(password, username)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        if self.provider.is_breached(password).await? {
-            return Err(ApiError::bad_request(PasswordProblem::Breached.to_string()));
+        match self.provider.screen_password(password).await? {
+            Screening::Breached => {
+                Err(ApiError::bad_request(PasswordProblem::Breached.to_string()))
+            }
+            // An outage elsewhere must not stop anyone replacing a password
+            // that may be in the wrong hands.
+            Screening::NotFound | Screening::Unavailable => Ok(()),
         }
-        Ok(())
     }
 
     /// Name of the cookie binding a sign-in flow to one browser.
@@ -84,6 +100,16 @@ impl AppState {
             "iams_flow"
         }
     }
+
+    /// Name of the cookie by which a browser is recognised at the next
+    /// sign-in, so that only new ones raise an alert. It grants nothing.
+    pub fn device_cookie_name(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Host-iams_device"
+        } else {
+            "iams_device"
+        }
+    }
 }
 
 /// Shared state handle.
@@ -92,7 +118,8 @@ pub type Shared = Arc<AppState>;
 /// Maximum request body.
 pub const BODY_LIMIT: usize = 64 * 1024;
 
-/// Build the router.
+/// Build the public router. Includes the admin API unless that has a
+/// listener of its own.
 pub fn router(state: Shared) -> Router {
     // Endpoints that verify secrets or create server-side state get a
     // per-client rate limit.
@@ -103,6 +130,9 @@ pub fn router(state: Shared) -> Router {
         .route(LOGIN_PASSKEY_PATH, post(oidc::login_passkey))
         .route(PASSKEY_REGISTER_PATH, post(oidc::register_passkey))
         .route(PASSKEY_CONTINUE_PATH, post(oidc::continue_after_passkey))
+        .route(ALERT_PATH, get(security::alert))
+        .route(ALERT_SIGN_OUT_PATH, post(security::sign_out))
+        .route(ALERT_SECURE_PATH, post(security::secure))
         .route(TOKEN_PATH, post(oidc::token))
         .route(REVOKE_PATH, post(oidc::revoke))
         .route(INTROSPECT_PATH, post(oidc::introspect))
@@ -110,15 +140,28 @@ pub fn router(state: Shared) -> Router {
             state.clone(),
             http::rate_limit,
         ));
-    Router::new()
+    let mut routes = Router::new()
         .route(DISCOVERY_PATH, get(oidc::discovery))
         .route(JWKS_PATH, get(oidc::jwks))
         .route(USERINFO_PATH, get(oidc::userinfo).post(oidc::userinfo))
+        .merge(limited)
+        .nest("/account/v1", account::router());
+    if !state.separate_admin {
+        routes = routes.nest("/admin/v1", admin::router());
+    }
+    finish(routes, state)
+}
+
+/// Router for a listener that serves the admin API and nothing else.
+pub fn admin_router(state: Shared) -> Router {
+    finish(Router::new().nest("/admin/v1", admin::router()), state)
+}
+
+/// Health checks and the layers every listener has.
+fn finish(routes: Router<Shared>, state: Shared) -> Router {
+    routes
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(oidc::readyz))
-        .merge(limited)
-        .nest("/admin/v1", admin::router())
-        .nest("/account/v1", account::router())
         .layer(middleware::map_response_with_state(
             state.clone(),
             http::security_headers,

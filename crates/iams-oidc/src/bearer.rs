@@ -59,6 +59,11 @@ impl Authenticated {
     pub fn signed_in_recently(&self, now: u64, max_age: u64) -> bool {
         now.saturating_sub(self.claims.auth_time) <= max_age
     }
+
+    /// Whether the sign-in included a second factor (a passkey counts).
+    pub fn used_mfa(&self) -> bool {
+        self.claims.amr.iter().any(|m| m == "mfa")
+    }
 }
 
 /// Extract the token from an `Authorization` header value.
@@ -162,11 +167,14 @@ mod tests {
     #[test]
     fn challenges() {
         assert_eq!(BearerError::Missing.status(), 401);
-        assert_eq!(BearerError::InsufficientScope("iams:admin").status(), 403);
+        assert_eq!(
+            BearerError::InsufficientScope("iams:admin:users").status(),
+            403
+        );
         assert!(
-            BearerError::InsufficientScope("iams:admin")
+            BearerError::InsufficientScope("iams:admin:users")
                 .challenge()
-                .contains(r#"scope="iams:admin""#)
+                .contains(r#"scope="iams:admin:users""#)
         );
     }
 }

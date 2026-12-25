@@ -17,6 +17,14 @@ This document lists what IAMS defends against, how, and what it currently does
 - **Relying party ↔ IAMS**: semi-trusted; confidential clients authenticate,
   public clients only prove possession via PKCE.
 - **Admin/account API callers**: authenticated by bearer token + scope + live RBAC.
+  The admin API is divided into four areas (users, recovery, roles,
+  applications), and each is a boundary of its own: a token for one is worthless
+  in the others.
+- **Mailbox ↔ IAMS**: a mailbox is *not* trusted to prove who somebody is. What
+  an alert link can do on its own is limited to signing the account out.
+- **IAMS ↔ Have I Been Pwned** (unless a local list is used): sees the first five
+  digits of SHA-1 hashes and IAMS's address; its answers are checked for shape
+  and never fail open into an error message or a sign-in decision.
 - **Host / data directory**: trusted. Anyone who can read `data/master.key` can
   decrypt sealed secrets and forge audit records.
 
@@ -29,7 +37,15 @@ This document lists what IAMS defends against, how, and what it currently does
 | Passkey response captured or replayed | 256-bit challenge bound to one flow and browser, replaced before every check; empty or short challenges never match | yes (concurrency tests) |
 | Cloned authenticator | Signature counters must increase when the authenticator keeps one | yes |
 | Skipping a mandatory passkey, or registering one before all factors have passed | Registration and "continue" are valid only in the stage reached after a complete sign-in, and are re-checked on the flow record actually taken | yes |
-| Leaked passwords (credential stuffing with a correct password) | Optional offline breached-password list: refused for new passwords, audited at sign-in; an unreadable or wrongly sorted list is an error, never a pass | yes |
+| Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable or wrongly sorted local list is an error, never a pass | yes |
+| Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
+| Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, a second-factor lockout after a correct password, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
+| Intruder staying in after the owner reacts | "This wasn't me" ends access and refresh tokens, unredeemed codes, refreshes in flight and half-finished sign-ins; the browser is forgotten; new passkeys and authenticator apps are listed and removed; used or replaced recovery codes are voided as a set | yes |
+| Intruder changing the password first | The password from before the change proves ownership on that page for 7 days, however often the intruder changes it. It never signs anybody in | yes |
+| Alert link stolen, guessed or leaked | Sealed, bound to its purpose, 7-day life, dead once the account is secured. On its own it can only sign the account out. Setting a password needs a password too, with 5 tries an hour, reserved before checking | yes |
+| Mail scanners and link previews | Opening the link changes nothing; actions are POST forms | yes |
+| Keeping the owner out by triggering lockouts | Tries on the alert page have their own budget, and securing the account lifts the lockout | yes |
+| Alerts read or altered on the way | TLS to the mail server is mandatory (plaintext only to localhost); no link or address in logs or the audit trail | yes |
 | Authorization code interception | Mandatory PKCE S256; `plain` refused; code bound to client and redirect URI; 60 s lifetime | yes |
 | Code replay | Atomic single-use redemption; replay revokes every refresh token issued from that code | yes |
 | Refresh token theft | Rotation on every use; reuse of an old token revokes the whole family; client binding; absolute lifetime | yes |
@@ -47,10 +63,16 @@ This document lists what IAMS defends against, how, and what it currently does
 | Token type confusion | `typ` enforced (`at+jwt` vs `JWT`); `aud` and `iss` checked | yes |
 | Cross-tenant access | Tenant ID in every record; RBAC denies cross-tenant; roles from other tenants ignored | yes |
 | Privilege escalation by admins | Escalation guard on role creation and assignment | yes |
+| Stolen admin token used elsewhere in IAMS | One token opens one admin area; a request for two `iams:` scopes is refused, and refreshing can't switch | yes |
+| Stolen administrator password | The admin API refuses sign-ins without a second factor | yes |
+| Stolen long-lived admin session | Changes need a sign-in within `step_up_max_age_secs`, reading within `admin_session_max_age_secs`; refreshing doesn't extend either | yes |
+| Hijacked administrator doing damage quickly or quietly | Hourly change budget per administrator, across areas and tokens; the administrator is e-mailed about risky actions; an address change is announced to the old address | yes |
+| Rogue application collecting IAMS tokens | Applications with `iams:` scopes can only be added in the configuration file; replacing the secret of one takes a permission of its own | yes |
+| Reaching the admin API from the internet | Optional separate listener; on the public one the admin paths don't exist | yes |
 | Lateral action against superiors | Disabling/enabling (and other actions *on* an account) require the caller to hold every permission the target holds | yes |
-| Stolen or refreshed token used to take over MFA | Enrolling, confirming, disabling TOTP and regenerating recovery codes require a sign-in within `step_up_max_age_secs`; refreshed tokens keep the original `auth_time` | yes |
+| Stolen or refreshed token used to take over MFA | Enrolling, confirming, disabling TOTP, regenerating recovery codes and every change through the admin API require a sign-in within `step_up_max_age_secs`; refreshed tokens keep the original `auth_time` | yes |
 | Guessing secrets with a stolen token | Current-password and TOTP proofs in the account API use the same reserve-then-verify lockout | yes |
-| Confused deputy (app token used on admin API) | Admin API requires the `iams:admin` scope as well as permissions | yes |
+| Confused deputy (app token used on admin API) | Admin API requires the scope of the area as well as permissions | yes |
 | Stale permissions in tokens | Permissions are not in tokens; RBAC evaluated live on every call; disabled users rejected immediately | yes |
 | Lost updates (e.g. re-enabling a disabled user) | Optimistic concurrency on users; atomic counter operations | yes |
 | Partial writes | Snapshot writes are all-or-nothing: a change is applied to a copy, fsynced (file and directory) and only then made visible | yes |
@@ -79,7 +101,10 @@ This document lists what IAMS defends against, how, and what it currently does
   of a passkey response, breached-list search against a set, audit-chain edit/drop/swap detection,
   Basic-auth round trips.
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
-  single use, tenant isolation, every passkey rule) are deliberately broken to confirm the suite fails.
+  single use, tenant isolation, every passkey rule, the alert link, every wall
+  between admin areas) are deliberately broken to confirm the suite fails.
+- **Real browser runs** on emulated phones, a tablet and a desktop: passkeys,
+  the alert e-mail, and taking an account back.
 
 ## Known gaps
 
@@ -100,15 +125,30 @@ Tracked in the roadmap:
   are planned.
 - **No SSO session.** Every authorization requests a fresh sign-in
   (`prompt=none` returns `login_required`).
-- **Breached-password screening is opt-in.** Without a configured list, only a
-  small built-in one applies. A leaked password noticed at sign-in is audited
-  but not blocked.
+- **Breached-password screening fails open online.** If Have I Been Pwned can't
+  be reached, passwords are accepted without the check (and a warning logged),
+  or an outage there would stop every sign-in here. A local list has no such
+  gap. A leaked password noticed at sign-in is reported but not blocked.
 - **First passkey on a password-only account.** Whoever signs in first with the
   password can register a passkey, the owner or somebody who stole the
-  password. Registration is audited (`mfa.passkey_registered`), and an
-  administrator can reset MFA. Notifying the user by e-mail is planned.
-- **Recovery codes can be phished**, unlike passkeys. Each works once and its
-  use is audited.
+  password. The owner is e-mailed and can undo it for as long as the link works;
+  after that, an administrator can reset MFA.
+- **Recovery codes can be phished**, unlike passkeys. Each works once, and the
+  owner is told every time.
+- **Alerts need e-mail to work.** They are off until `[email]` is configured,
+  reach only accounts with an address, and those waiting for a retry are lost
+  on restart (sending is audited as `alert.email`, so a gap can be seen).
+- **Alert mail names the account, the time, the IP address and the device.** That is
+  visible to whoever runs the recipient's mailbox.
+- **Someone with both the mailbox and a password** of an account can take it
+  over through an alert link. A second factor doesn't stop that person setting a
+  new password, but signing in afterwards still needs it, unless it was added within
+  a day before the alert.
+- **A full administrator** (`iams:*`) can still reach every area, by signing in
+  for each. Use narrow roles, and keep these accounts few.
+- **The change budget is per instance** and starts afresh when IAMS restarts.
+- **No post-quantum key exchange** on connections to the mail server and Have I
+  Been Pwned. Neither carries anything worth decrypting years later.
 - **Passkey attestation is not evaluated**, so IAMS can't enforce particular
   authenticator models.
 - **Rate limits are per instance.** Behind a load balancer, the effective
