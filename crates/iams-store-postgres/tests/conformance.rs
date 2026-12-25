@@ -52,20 +52,29 @@ async fn migrations_are_idempotent_and_safe_to_run_concurrently() {
         eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
         return;
     };
-    let schema = format!("t_mig_{}", std::process::id());
-    let opts = PostgresOptions {
-        schema: Some(schema),
-        ..PostgresOptions::default()
-    };
-    let mut tasks = Vec::new();
-    for _ in 0..4 {
-        let (url, opts) = (url.clone(), opts.clone());
-        tasks.push(tokio::spawn(async move {
-            PostgresStore::connect(&url, opts).await.unwrap()
-        }));
-    }
-    for t in tasks {
-        t.await.unwrap().ping().await.unwrap();
+    // Creating the schema itself used to race (it ran before the migration
+    // lock), so instances starting together could crash. One round only hits
+    // that window about half the time, hence several.
+    for round in 0..8 {
+        let opts = PostgresOptions {
+            max_connections: 1,
+            schema: Some(format!("t_mig_{}_{round}", std::process::id())),
+            ..PostgresOptions::default()
+        };
+        let start = Arc::new(tokio::sync::Barrier::new(4));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let (url, opts, start) = (url.clone(), opts.clone(), start.clone());
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                PostgresStore::connect(&url, opts).await.unwrap()
+            }));
+        }
+        for t in tasks {
+            let store = t.await.unwrap();
+            store.ping().await.unwrap();
+            store.close().await;
+        }
     }
 }
 

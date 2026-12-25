@@ -135,8 +135,14 @@ impl PostgresStore {
                 .connect(url)
                 .await
                 .map_err(db)?;
+            // `IF NOT EXISTS` alone is not enough: two instances starting
+            // together can both see the schema missing, and the loser fails
+            // on a unique index. The migration lock serialises them.
+            let mut tx = bootstrap.begin().await.map_err(db)?;
+            lock_schema_changes(&mut tx).await?;
             let create = format!("CREATE SCHEMA IF NOT EXISTS {schema}");
-            query(&create).execute(&bootstrap).await.map_err(db)?;
+            query(&create).execute(&mut *tx).await.map_err(db)?;
+            tx.commit().await.map_err(db)?;
             bootstrap.close().await;
         }
         let schema = opts.schema.clone();
@@ -166,10 +172,7 @@ impl PostgresStore {
     pub async fn migrate(&self) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let conn: &mut PgConnection = &mut tx;
-        query("SELECT pg_advisory_xact_lock(hashtext('iams-schema-migrations'))")
-            .execute(&mut *conn)
-            .await
-            .map_err(db)?;
+        lock_schema_changes(conn).await?;
         query(
             "CREATE TABLE IF NOT EXISTS iams_schema_migrations (
                  version BIGINT PRIMARY KEY,
@@ -254,6 +257,16 @@ impl PostgresStore {
         }
         Ok(Some((user, out)))
     }
+}
+
+/// Serialise schema changes across every instance sharing the database.
+/// Held until the surrounding transaction ends.
+async fn lock_schema_changes(conn: &mut PgConnection) -> Result<(), StoreError> {
+    query("SELECT pg_advisory_xact_lock(hashtext('iams-schema-migrations'))")
+        .execute(conn)
+        .await
+        .map_err(db)?;
+    Ok(())
 }
 
 async fn write_user(conn: &mut PgConnection, user: &User) -> Result<(), StoreError> {
