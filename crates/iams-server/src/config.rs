@@ -192,6 +192,10 @@ pub struct SecurityConfig {
     /// Tokens for the admin API only go to applications that use DPoP, and are
     /// no good without the application's key.
     pub admin_require_dpop: bool,
+    /// Resetting somebody's second factor, changing their e-mail address, giving
+    /// them a role and enabling a disabled account take two administrators: one
+    /// who asks and another one who approves.
+    pub admin_require_approval: bool,
     /// Tokens for the admin API only work in the network where the
     /// administrator got them. With `admin_bind`, which is reached another way,
     /// they are only *renewed* there.
@@ -269,6 +273,7 @@ impl Default for SecurityConfig {
             admin_session_max_age_secs: 8 * 3600,
             admin_require_passkey: false,
             admin_require_dpop: false,
+            admin_require_approval: false,
             admin_same_network: true,
             admin_idle_max_secs: 15 * 60,
             admin_changes_per_hour: 60,

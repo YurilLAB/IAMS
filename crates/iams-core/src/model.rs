@@ -527,6 +527,91 @@ pub struct Role {
     pub card: Card,
 }
 
+/// A change to an account that opens a door: whoever gets an administrator to
+/// make one of these can go on from there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Opening {
+    /// Remove every second factor.
+    MfaReset,
+    /// Send codes and alerts somewhere else.
+    Email {
+        /// The new address.
+        email: String,
+    },
+    /// Give the account a role.
+    Role {
+        /// Which.
+        role: RoleId,
+    },
+    /// Let a disabled account sign in again.
+    Enable,
+}
+
+impl Opening {
+    /// Whether this makes any difference to `user`.
+    pub fn matters_to(&self, user: &User) -> bool {
+        match self {
+            Self::MfaReset => user.mfa != MfaState::default(),
+            Self::Email { email } => user.email.as_ref() != Some(email),
+            Self::Role { role } => !user.roles.contains(role),
+            Self::Enable => !user.is_active(),
+        }
+    }
+
+    /// Make the change.
+    pub fn apply(&self, user: &mut User, now: u64) {
+        match self {
+            Self::MfaReset => {
+                user.mfa = MfaState::default();
+                user.revoke_access_tokens(now);
+            }
+            Self::Email { email } => {
+                user.email = Some(email.clone());
+                // The old mailbox may be the problem: its earlier links stop
+                // working.
+                user.alert_links_after = now;
+            }
+            Self::Role { role } => {
+                user.roles.insert(*role);
+            }
+            Self::Enable => user.status = UserStatus::Active,
+        }
+        user.updated_at = now;
+    }
+}
+
+/// An administrator has asked for a change, and another one has to approve it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRequest {
+    /// Random.
+    pub id: String,
+    /// Tenant.
+    pub tenant_id: TenantId,
+    /// Whose account is to be changed.
+    pub user_id: UserId,
+    /// How.
+    pub change: Opening,
+    /// Who asked for it.
+    pub asked_by: UserId,
+    /// Unix time.
+    pub asked_at: u64,
+    /// Good until then.
+    pub expires_at: u64,
+    /// [`Card::serial`] of the account, and of that of whoever asked.
+    pub serials: (u64, u64),
+    /// The same, sealed by the authority. This is what counts; the rest is for
+    /// people to read.
+    pub sealed: String,
+}
+
+impl ChangeRequest {
+    /// Whether the two accounts are as they were when this was asked for.
+    pub fn is_up_to_date(&self, user: &User, asked_by: &User) -> bool {
+        self.serials == (user.card.serial, asked_by.card.serial)
+    }
+}
+
 /// How an OAuth client authenticates at the token endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

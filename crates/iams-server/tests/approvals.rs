@@ -1,0 +1,545 @@
+//! Changes that take two administrators: somebody who can imitate a voice, or
+//! has the account of one of them, doesn't get far.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use common::*;
+use iams_audit::Record;
+use iams_core::model::{ChangeRequest, Opening, Tenant, TotpEnrollment, User};
+use iams_core::{Clock, TenantId, UserId};
+use iams_crypto::Algorithm;
+use iams_crypto::dpop::testing::App;
+use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+
+#[derive(Debug, Default)]
+struct Inbox(Mutex<Vec<Alert>>);
+
+impl AlertSink for Inbox {
+    fn deliver(&self, alert: Alert) {
+        self.0.lock().push(alert);
+    }
+}
+
+impl Inbox {
+    /// Who has got what since the last time, without mail about sign-ins.
+    fn take(&self) -> Vec<(String, AlertKind)> {
+        let all = std::mem::take(&mut *self.0.lock()).into_iter();
+        all.filter(|a| a.kind != AlertKind::NewSignIn)
+            .map(|a| (a.username, a.kind))
+            .collect()
+    }
+}
+
+/// Bob has an authenticator app. `helen` is from the help desk, `admin` may do
+/// everything.
+async fn site() -> (T, Arc<Inbox>) {
+    let inbox = Arc::new(Inbox::default());
+    let sink = inbox.clone();
+    let t = setup_with(|mut s| {
+        s.provider.config.admin_requires_approval = true;
+        s.provider.alerts = Some(sink);
+        s
+    })
+    .await;
+    let mut bob = user(&t, "bob").await;
+    bob.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: "seed".into(),
+        last_used_step: None,
+        enrolled_at: START,
+    });
+    t.put_user(bob).await;
+    (t, inbox)
+}
+
+async fn user(t: &T, name: &str) -> User {
+    let found = t.store.user_by_username(t.tenant, name).await;
+    found.unwrap().unwrap()
+}
+
+async fn token(t: &T, user: &str, area: &str) -> String {
+    access(&sign_in(t, user, &format!("openid iams:admin:{area}")).await)
+}
+
+async fn call(t: &T, method: Method, path: &str, token: &str, body: Option<Value>) -> Resp {
+    send(t, api(method, &format!("/admin/v1{path}"), token, body)).await
+}
+
+async fn list(t: &T, token: &str) -> Vec<Value> {
+    let r = call(t, Method::GET, "/approvals", token, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.json().as_array().unwrap().clone()
+}
+
+async fn decide(t: &T, id: &str, what: &str, token: &str) -> Resp {
+    let path = format!("/approvals/{id}/{what}");
+    call(t, Method::POST, &path, token, None).await
+}
+
+/// Ask for a change. Returns the ID of the request.
+async fn ask(t: &T, method: Method, path: &str, token: &str, body: Option<Value>) -> String {
+    let r = call(t, method, path, token, body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{path}: {}", r.body);
+    assert_eq!(r.json()["approval_required"], true);
+    r.json()["request"]["id"].as_str().unwrap().to_string()
+}
+
+async fn ask_for_reset(t: &T, name: &str, token: &str) -> String {
+    let path = format!("/users/{}/mfa/reset", user_id(t, name).await);
+    ask(t, Method::POST, &path, token, None).await
+}
+
+fn recorded(t: &T, action: &str) -> Vec<Record> {
+    let all = t.audit.records().into_iter();
+    all.filter(|r| r.action == action).collect()
+}
+
+fn did(what: &str) -> AlertKind {
+    AlertKind::AdminAction { what: what.into() }
+}
+
+#[tokio::test]
+async fn a_reset_takes_somebody_who_asks_and_somebody_who_approves() {
+    let (t, inbox) = site().await;
+    let (helen, admin) = (
+        token(&t, "helen", "recovery").await,
+        token(&t, "admin", "recovery").await,
+    );
+    inbox.take();
+    let id = ask_for_reset(&t, "bob", &helen).await;
+    let bob = user(&t, "bob").await;
+    assert!(bob.mfa.totp_enabled(), "nothing has happened yet");
+    assert!(recorded(&t, "admin.mfa_reset").is_empty());
+    let what = "reset two-step verification for bob";
+    let day = START + 24 * 3600;
+    assert_eq!(
+        inbox.take(),
+        [
+            ("bob".into(), AlertKind::MfaResetAsked),
+            ("helen".into(), did(&format!("asked to {what}"))),
+            (
+                "admin".into(),
+                AlertKind::ApprovalWanted {
+                    what: what.into(),
+                    by: "helen".into(),
+                    until: day
+                }
+            ),
+        ]
+    );
+
+    // Both see it, and only one can approve it.
+    for (tok, yours) in [(&helen, true), (&admin, false)] {
+        let all = list(&t, tok).await;
+        assert_eq!(all.len(), 1);
+        let r = &all[0];
+        assert_eq!(r["id"], id);
+        assert_eq!(
+            (&r["type"], &r["description"]),
+            (&json!("mfa_reset"), &json!(what))
+        );
+        assert_eq!(
+            (&r["username"], &r["asked_by"]),
+            (&json!("bob"), &json!("helen"))
+        );
+        assert_eq!(
+            (&r["yours"], &r["expires_at"]),
+            (&json!(yours), &json!(day))
+        );
+        assert!(r.get("sealed").is_none());
+    }
+    let r = decide(&t, &id, "approve", &helen).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "another_administrator_required");
+    let r = decide(&t, &id, "approve", &admin).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["mfa_enabled"], false);
+    assert!(!user(&t, "bob").await.mfa.enabled());
+    assert_eq!(
+        inbox.take(),
+        [
+            ("bob".into(), AlertKind::MfaReset),
+            (
+                "helen".into(),
+                did(&format!("asked to {what}, which admin has approved"))
+            ),
+            (
+                "admin".into(),
+                did(&format!("{what}, which helen had asked for"))
+            ),
+        ]
+    );
+    let done = recorded(&t, "admin.mfa_reset");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].actor, user_id(&t, "admin").await);
+    assert_eq!(done[0].details["asked_by"], user_id(&t, "helen").await);
+
+    // Once.
+    assert!(list(&t, &admin).await.is_empty());
+    let r = decide(&t, &id, "approve", &admin).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(recorded(&t, "system.keeper_alarm").len(), 0);
+}
+
+#[tokio::test]
+async fn every_door_takes_two() {
+    let (t, inbox) = site().await;
+    let mut tokens = Vec::new();
+    for area in ["users", "roles", "recovery"] {
+        tokens.push((
+            token(&t, "helen", area).await,
+            token(&t, "admin", area).await,
+        ));
+    }
+    let [users, roles, recovery] = &tokens[..] else {
+        unreachable!()
+    };
+    let path = format!("/users/{}", user_id(&t, "bob").await);
+    let r = call(&t, Method::POST, &format!("{path}/disable"), &users.0, None).await;
+    assert_eq!(r.status, StatusCode::OK, "closing one doesn't");
+    inbox.take();
+
+    let mail = Some(json!({"email": "bob@evil.example"}));
+    let role = Some(json!({"role": "helpdesk"}));
+    let before = user(&t, "bob").await;
+    let enable = ask(&t, Method::POST, &format!("{path}/enable"), &users.0, None).await;
+    let email = ask(&t, Method::PUT, &format!("{path}/email"), &users.0, mail).await;
+    let role = ask(&t, Method::POST, &format!("{path}/roles"), &roles.0, role).await;
+    assert_eq!(user(&t, "bob").await, before);
+    let told = inbox.take();
+    let to = "bob@evil.example".to_string();
+    assert!(told.contains(&("bob".into(), AlertKind::EmailChangeAsked { to })));
+
+    // Each belongs to one area.
+    let ids = |all: Vec<Value>| -> Vec<Value> { all.iter().map(|r| r["id"].clone()).collect() };
+    let in_users = ids(list(&t, &users.1).await);
+    assert_eq!(in_users.len(), 2);
+    assert!(in_users.contains(&json!(enable)) && in_users.contains(&json!(email)));
+    assert_eq!(ids(list(&t, &roles.1).await), [role.as_str()]);
+    assert!(list(&t, &recovery.1).await.is_empty());
+    for what in ["approve", "refuse"] {
+        for (id, wrong) in [
+            (&enable, &roles.1),
+            (&email, &recovery.1),
+            (&role, &users.1),
+        ] {
+            let r = decide(&t, id, what, wrong).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN);
+            assert_eq!(r.json()["error"], "insufficient_scope");
+        }
+    }
+
+    // One change, and what was asked for before it is about another account.
+    let r = decide(&t, &role, "approve", &roles.1).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(user(&t, "bob").await.roles.len(), 1);
+    let r = decide(&t, &email, "approve", &users.1).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["error"], "outdated");
+    assert!(list(&t, &users.1).await.is_empty());
+
+    for (what, method, body) in [
+        ("enable", Method::POST, None),
+        (
+            "email",
+            Method::PUT,
+            Some(json!({"email": "robert@acme.example"})),
+        ),
+    ] {
+        let id = ask(&t, method, &format!("{path}/{what}"), &users.1, body).await;
+        // Either of them can be the first one.
+        let r = decide(&t, &id, "approve", &users.0).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let bob = user(&t, "bob").await;
+    assert!(bob.is_active());
+    assert_eq!(bob.email.as_deref(), Some("robert@acme.example"));
+
+    // What makes no difference needs no approval, and taking a role away
+    // doesn't either.
+    let r = call(&t, Method::POST, &format!("{path}/enable"), &users.0, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let path = format!("{path}/roles/helpdesk");
+    let r = call(&t, Method::DELETE, &path, &roles.0, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(recorded(&t, "system.keeper_alarm").len(), 0);
+}
+
+#[tokio::test]
+async fn the_owner_can_stop_it_with_one_button() {
+    let (t, inbox) = site().await;
+    let helen = token(&t, "helen", "recovery").await;
+    let admin = token(&t, "admin", "recovery").await;
+    let id = ask_for_reset(&t, "bob", &helen).await;
+    let link = {
+        let all = inbox.0.lock();
+        let asked = all.iter().find(|a| a.kind == AlertKind::MfaResetAsked);
+        asked.unwrap().link.split_once("?t=").unwrap().1.to_string()
+    };
+    t.clock.advance(5);
+    // Mail scanners look at it, too.
+    let page = Request::get(format!("/security/alert?t={link}"));
+    let r = send(&t, page.body(Body::empty()).unwrap()).await;
+    assert!(r.body.contains("Did you ask for this?"), "{}", r.body);
+    assert_eq!(list(&t, &admin).await.len(), 1);
+    let stop = post_form("/security/alert/sign-out", form(&[("t", &link)]), &[]);
+    let r = send(&t, stop).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("won't happen"), "{}", r.body);
+
+    let r = decide(&t, &id, "approve", &admin).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert!(user(&t, "bob").await.mfa.totp_enabled());
+    assert!(list(&t, &admin).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_request_can_be_refused_or_withdrawn() {
+    let (t, _) = site().await;
+    let helen = token(&t, "helen", "recovery").await;
+    let admin = token(&t, "admin", "recovery").await;
+    for (who, action) in [
+        (&admin, "admin.approval_refused"),
+        (&helen, "admin.approval_withdrawn"),
+    ] {
+        let id = ask_for_reset(&t, "bob", &helen).await;
+        let r = decide(&t, &id, "refuse", who).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(recorded(&t, action).len(), 1);
+        for what in ["approve", "refuse"] {
+            let r = decide(&t, &id, what, &admin).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND);
+        }
+    }
+    assert!(user(&t, "bob").await.mfa.totp_enabled());
+
+    // Nobody decides in time.
+    ask_for_reset(&t, "bob", &helen).await;
+    t.clock.advance(24 * 3600);
+    let admin = token(&t, "admin", "recovery").await;
+    assert!(list(&t, &admin).await.is_empty());
+    assert!(
+        t.store
+            .list_change_requests(t.tenant)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn approving_takes_as_much_as_doing_it() {
+    let (t, inbox) = site().await;
+    let admin = token(&t, "admin", "roles").await;
+    let path = format!("/users/{}/roles", user_id(&t, "bob").await);
+    let body = Some(json!({"role": "iam-admin"}));
+    let r = call(&t, Method::POST, &path, &admin, body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    // Nobody but the administrator could do that, and so nobody is asked.
+    assert_eq!(r.json()["approvers"], 0);
+    let wanted = |(_, k): &(String, AlertKind)| matches!(k, AlertKind::ApprovalWanted { .. });
+    assert!(!inbox.take().iter().any(wanted));
+    let id = r.json()["request"]["id"].as_str().unwrap().to_string();
+    let helen = token(&t, "helen", "roles").await;
+    let r = decide(&t, &id, "approve", &helen).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(recorded(&t, "authz.escalation_blocked").len(), 1);
+
+    // Nor does the help desk decide about its superiors.
+    let mut second = user(&t, "bob").await;
+    second.roles = user(&t, "admin").await.roles;
+    t.put_user(second).await;
+    let mut superior = user(&t, "admin").await;
+    superior.mfa.recovery_hashes = vec!["code".into()];
+    t.put_user(superior).await;
+    let bob = {
+        // Without the app, which nobody has the seed of.
+        let mut bob = user(&t, "bob").await;
+        bob.mfa = Default::default();
+        t.put_user(bob).await;
+        token(&t, "bob", "recovery").await
+    };
+    let id = ask_for_reset(&t, "admin", &bob).await;
+    let recovery = token(&t, "helen", "recovery").await;
+    let r = decide(&t, &id, "approve", &recovery).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(recorded(&t, "authz.target_out_of_reach").len(), 1);
+
+    for nobody in ["", "nonsense", &recovery[..recovery.len() - 2]] {
+        for (method, path) in [
+            (Method::GET, "/approvals".to_string()),
+            (Method::POST, format!("/approvals/{id}/approve")),
+            (Method::POST, format!("/approvals/{id}/refuse")),
+        ] {
+            let r = call(&t, method, &path, nobody, None).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    // An earlier sign-in can look, and has to be renewed to approve.
+    let scope = "openid offline_access iams:admin:recovery";
+    let tokens = sign_in(&t, "admin", scope).await;
+    let tokens = access(&keep_using(&t, tokens, 1200).await);
+    let id = {
+        let bob = token(&t, "bob", "recovery").await;
+        ask_for_reset(&t, "admin", &bob).await
+    };
+    assert_eq!(list(&t, &tokens).await.len(), 2);
+    let r = decide(&t, &id, "approve", &tokens).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "login_required");
+    // Not even now: nobody resets their own second factor, or has it reset with
+    // their own approval.
+    let own = token(&t, "admin", "recovery").await;
+    let r = decide(&t, &id, "approve", &own).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+}
+
+/// Nobody has a reason to ask for anything about an account that is a decoy.
+#[tokio::test]
+async fn asking_about_a_decoy_raises_the_alarm() {
+    let (t, _) = site().await;
+    let users = token(&t, "helen", "users").await;
+    let body = json!({"username": "backup-admin", "email": "b@acme.example", "decoy": true});
+    let r = call(&t, Method::POST, "/users", &users, Some(body)).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let body = Some(json!({"email": "mallory@evil.example"}));
+    let path = format!("/users/{id}/email");
+    ask(&t, Method::PUT, &path, &users, body).await;
+    let used = recorded(&t, "decoy.used");
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].details["changed_by"], user_id(&t, "helen").await);
+}
+
+/// An application with a key signs the address, which names the request.
+#[tokio::test]
+async fn an_approval_can_be_signed() {
+    let (t, _) = site().await;
+    let app = App::new(Algorithm::ES256);
+    let signed = |method: Method, path: &str, token: Option<&str>, mut request: Request<Body>| {
+        let url = format!("{ISSUER}{path}");
+        let proof = app.proof(method.as_str(), &url, token, t.clock.now());
+        let headers = request.headers_mut();
+        headers.insert("dpop", proof.parse().unwrap());
+        if let Some(token) = token {
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("DPoP {token}").parse().unwrap(),
+            );
+        }
+        request
+    };
+    let helen = token(&t, "helen", "recovery").await;
+    let id = ask_for_reset(&t, "bob", &helen).await;
+    let f = start_flow(&t, "openid iams:admin:recovery").await;
+    let r = submit_password(&t, &f, "admin", PASSWORD).await;
+    let request = exchange_request(&t, &f, r.header(header::LOCATION));
+    let r = send(&t, signed(Method::POST, "/token", None, request)).await;
+    let admin = access(&r.json());
+    let send_signed = async |method: Method, path: &str| {
+        let request = api(method.clone(), path, &admin, None);
+        send(&t, signed(method, path, Some(&admin), request)).await
+    };
+    let r = send_signed(Method::GET, "/admin/v1/approvals").await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1, "{}", r.body);
+    let path = format!("/admin/v1/approvals/{id}/approve");
+    // Without a proof for exactly this.
+    let r = send(&t, api(Method::POST, &path, &admin, None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = send_signed(Method::POST, &path).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(recorded(&t, "system.keeper_alarm").len(), 0);
+}
+
+#[tokio::test]
+async fn a_request_stays_in_its_organisation() {
+    let (t, _) = site().await;
+    let other = Tenant {
+        id: TenantId::generate(),
+        slug: "other".into(),
+        name: "Other".into(),
+        created_at: START,
+    };
+    t.store.create_tenant(other.clone()).await.unwrap();
+    let theirs = ChangeRequest {
+        id: "theirs".into(),
+        tenant_id: other.id,
+        user_id: UserId::generate(),
+        change: Opening::MfaReset,
+        asked_by: UserId::generate(),
+        asked_at: START,
+        expires_at: START + 1000,
+        serials: (1, 1),
+        sealed: "v1.x".into(),
+    };
+    t.store.create_change_request(theirs).await.unwrap();
+    let admin = token(&t, "admin", "recovery").await;
+    assert!(list(&t, &admin).await.is_empty());
+    for what in ["approve", "refuse"] {
+        let r = decide(&t, "theirs", what, &admin).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+    assert!(t.store.change_request("theirs").await.unwrap().is_some());
+}
+
+/// Somebody who can write to the database makes it look harmless.
+#[tokio::test]
+async fn a_request_that_was_changed_in_the_store_does_nothing() {
+    let (t, _) = site().await;
+    let (helen, admin) = (
+        token(&t, "helen", "roles").await,
+        token(&t, "admin", "roles").await,
+    );
+    let mallory = {
+        let path = "/users";
+        let users = token(&t, "helen", "users").await;
+        let body = Some(json!({"username": "mallory"}));
+        let r = call(&t, Method::POST, path, &users, body).await;
+        r.json()["id"].as_str().unwrap().to_string()
+    };
+    let body = Some(json!({"role": "helpdesk"}));
+    let path = format!("/users/{}/roles", user_id(&t, "bob").await);
+    let id = ask(&t, Method::POST, &path, &helen, body).await;
+    let mut request = t.store.change_request(&id).await.unwrap().unwrap();
+    t.store.delete_change_request(&id).await.unwrap();
+    let account = t
+        .store
+        .user(mallory.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    request.user_id = account.id;
+    request.serials.0 = account.card.serial;
+    t.store.create_change_request(request).await.unwrap();
+    let r = decide(&t, &id, "approve", &admin).await;
+    assert!(!r.status.is_success(), "{}", r.body);
+    assert!(user(&t, "mallory").await.roles.is_empty());
+    assert!(user(&t, "bob").await.roles.is_empty());
+    assert_eq!(recorded(&t, "system.keeper_alarm").len(), 1);
+}
+
+#[tokio::test]
+async fn two_who_approve_at_once_change_it_once() {
+    let (t, _) = site().await;
+    let helen = token(&t, "helen", "recovery").await;
+    let admin = token(&t, "admin", "recovery").await;
+    let again = token(&t, "admin", "recovery").await;
+    let id = ask_for_reset(&t, "bob", &helen).await;
+    let (a, b) = tokio::join!(
+        decide(&t, &id, "approve", &admin),
+        decide(&t, &id, "approve", &again)
+    );
+    let ok = [&a, &b]
+        .iter()
+        .filter(|r| r.status == StatusCode::OK)
+        .count();
+    assert_eq!(ok, 1, "{} {}", a.body, b.body);
+    assert_eq!(recorded(&t, "admin.mfa_reset").len(), 1);
+}

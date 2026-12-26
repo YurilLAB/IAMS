@@ -50,6 +50,8 @@ struct Site {
     /// Lines for `[server]`, and further sections.
     server: String,
     sections: String,
+    /// More people, roles and applications.
+    more: String,
     env: BTreeMap<String, String>,
     as_root: bool,
     /// Start everything as if this kernel had no Landlock.
@@ -95,6 +97,7 @@ impl Site {
             dir,
             server: server.into(),
             sections: sections.into(),
+            more: String::new(),
             env: BTreeMap::new(),
             as_root: false,
             old_kernel: false,
@@ -172,10 +175,12 @@ impl Site {
             name = "App"
             redirect_uris = ["http://localhost:9/cb"]
             scopes = ["openid", "iams:account"]
+            {more}
             "#,
             port = self.port,
             server = self.server,
             sections = self.sections,
+            more = self.more,
             hash = hash.unwrap(),
         );
         let config = self.file("iams.toml", config);
@@ -275,15 +280,30 @@ impl Site {
         }
     }
 
+    /// Alice signs in.
+    fn sign_in(&self, password: &str, seed: Option<&[u8]>) -> Result<String, String> {
+        self.sign_in_to("app", "iams:account", "alice", password, seed)
+    }
+
     /// Sign in as a browser does, with an authenticator-app code if there is a
     /// seed. Returns an access token, or the page that says what is wrong.
-    fn sign_in(&self, password: &str, seed: Option<&[u8]>) -> Result<String, String> {
+    fn sign_in_to(
+        &self,
+        client: &str,
+        scope: &str,
+        user: &str,
+        password: &str,
+        seed: Option<&[u8]>,
+    ) -> Result<String, String> {
         let form = "content-type: application/x-www-form-urlencoded\r\n";
         let page = self.send(
             "GET",
-            "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
-             &scope=openid%20iams:account&code_challenge_method=S256\
-             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            &format!(
+                "/authorize?response_type=code&client_id={client}\
+                 &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+                 &scope=openid%20{scope}&code_challenge_method=S256\
+                 &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            ),
             "",
             "",
         );
@@ -295,7 +315,7 @@ impl Site {
         let text = json!({ "password": password }).to_string();
         let sealed = seal(&key, TYPED_PASSWORD, challenge.as_bytes(), text.as_bytes());
         let sealed = b64::encode(sealed);
-        let login = format!("pending={flow}&username=alice&sealed={sealed}");
+        let login = format!("pending={flow}&username={user}&sealed={sealed}");
         let codes = || {
             let inbox = self.inbox.lock().unwrap().clone();
             let inbox = inbox.lock().unwrap();
@@ -326,7 +346,7 @@ impl Site {
         };
         let code = between(&to, "code=", "&");
         let exchange = format!(
-            "grant_type=authorization_code&client_id=app&code={code}\
+            "grant_type=authorization_code&client_id={client}&code={code}\
              &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
              &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
         );
@@ -1391,6 +1411,91 @@ fn an_attack_is_noticed_and_reported() {
     assert_eq!(site.count("decoy.used", "denied"), 1);
     let (ok, said) = site.run(&["audit", "verify"]);
     assert!(ok, "{said}");
+}
+
+/// Somebody calls the help desk with Alice's voice. The whole way with the real
+/// program, where the key keeper decides whether two have agreed.
+#[test]
+fn a_change_that_takes_two_administrators() {
+    let (smtp, inbox) = mail_server();
+    let mut site = Site::new(
+        "",
+        &format!(
+            "{QUICK}\nadmin_require_approval = true\nadmin_require_mfa = false\n\
+             new_browser_code = \"never\"\n{}",
+            email(smtp)
+        ),
+    );
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    let hash = hash.unwrap();
+    site.more = "[[tenants.roles]]\nname = \"recovery\"\n\
+                 permissions = [\"iams:users:mfa-reset\"]\n\
+                 [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+                 redirect_uris = [\"http://localhost:9/cb\"]\n\
+                 scopes = [\"openid\", \"iams:admin\"]\n"
+        .into();
+    for name in ["helen", "greg"] {
+        site.more += &format!(
+            "[[tenants.users]]\nusername = \"{name}\"\nemail = \"{name}@acme.example\"\n\
+             password_hash = \"{hash}\"\nroles = [\"recovery\"]\n"
+        );
+    }
+    let running = site.start();
+    let own = site.sign_in(PASSWORD, None).unwrap();
+    let enrol = site.account("/mfa/totp/enroll", &own, &json!({})).json();
+    let seed = totp::decode_secret(enrol["secret"].as_str().unwrap()).unwrap();
+    let code = totp::code_at(&seed, now(), &TotpConfig::default());
+    let confirmed = site.account("/mfa/totp/confirm", &own, &json!({ "code": code }));
+    assert!(confirmed.ok(), "{}", confirmed.body);
+    let me = {
+        let headers = format!("authorization: Bearer {own}\r\n");
+        site.send("GET", "/account/v1/me", &headers, "").json()
+    };
+    let alice = me["id"].as_str().unwrap();
+
+    let admin = |name: &str| {
+        let token = site.sign_in_to("console", "iams:admin:recovery", name, PASSWORD, None);
+        format!("authorization: Bearer {}\r\n", token.unwrap())
+    };
+    let (helen, greg) = (admin("helen"), admin("greg"));
+    let reset = format!("/admin/v1/users/{alice}/mfa/reset");
+    let asked = site.send("POST", &reset, &helen, "");
+    assert!(asked.head.starts_with("http/1.1 202"), "{}", asked.body);
+    let request = asked.json()["request"]["id"].as_str().unwrap().to_string();
+    let mail = |to: &str, subject: &str| {
+        let about = |m: &&String| m.contains(&format!("To: {to}@")) && m.contains(subject);
+        let mail = wait_for(subject, || {
+            inbox.lock().unwrap().iter().find(about).cloned()
+        });
+        mail.replace("=\n", "").replace("=3D", "=")
+    };
+    let to_alice = mail("alice", "Subject: Did you ask for help signing in to Acme?");
+    assert!(to_alice.contains("/security/alert?t="), "{to_alice}");
+    let to_greg = mail("greg", "Subject: helen needs your approval at Acme");
+    assert!(to_greg.contains("reset two-step verification for alice"));
+    assert!(!to_greg.contains("href"), "{to_greg}");
+
+    let approve = format!("/admin/v1/approvals/{request}/approve");
+    let own_request = site.send("POST", &approve, &helen, "");
+    assert!(own_request.head.starts_with("http/1.1 403"));
+    let page = site.sign_in(PASSWORD, None).unwrap_err();
+    assert!(page.contains("/login/mfa"), "nothing has changed: {page}");
+    // It survives a restart of both processes.
+    running.stop();
+    let running = site.start();
+    let approved = site.send("POST", &approve, &greg, "");
+    assert!(approved.ok(), "{}", approved.body);
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+
+    let events = site.events();
+    let signed = events
+        .iter()
+        .find(|e| e["action"] == "record.signed" && e["details"]["asked_by"].is_string());
+    let signed = signed.expect("the key keeper's own record");
+    assert_eq!(signed["target"], alice);
+    assert_ne!(signed["actor"], signed["details"]["asked_by"]);
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
 }
 
 /// After a break-in, one line signs everybody out.

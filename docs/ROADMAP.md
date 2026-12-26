@@ -42,10 +42,11 @@ property ships with a test proving it.
   addresses and reacts by itself, codes by e-mail for new browsers, separate tries for
   known browsers instead of a lockout that strangers can trigger, decoy accounts and
   secrets, mail to security contacts, and a setting that signs everybody out.
+- **v0.3, two administrators** for what opens a door to an account, with a say for its
+  owner, enforced by the key keeper.
 
 ## v0.3: stronger authentication
 
-- Approval by a second administrator for the riskiest changes.
 - Accounts that nobody has used for 45 days are switched off, except for those kept
   for emergencies.
 - Applications that sign in with a key instead of a secret (`private_key_jwt`), so

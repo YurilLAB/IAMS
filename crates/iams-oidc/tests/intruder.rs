@@ -12,8 +12,8 @@ use common::*;
 use std::collections::BTreeSet;
 
 use iams_core::model::{
-    ClientKind, OAuthClient, Passkey, PreviousPassword, Role, Tenant, TotpEnrollment, User,
-    UserStatus,
+    ClientKind, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant, TotpEnrollment,
+    User, UserStatus,
 };
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
 use iams_crypto::dpop::testing::App;
@@ -1085,6 +1085,312 @@ async fn the_authority_insists_on_passkeys_and_keys() {
     assert_eq!(tokens.unwrap_err(), Refusal::Wrong("no key".into()));
     // Everyone else can go on as before.
     s.token(&s.admin, "iams:account");
+}
+
+/// The intruder has the token of one administrator, and then that of a second
+/// one who thought that it was about something else.
+#[tokio::test]
+async fn doors_take_two_administrators() {
+    let mut s = site().await;
+    s.h.p.config.admin_requires_approval = true;
+    s.h.apply_settings();
+    let (alice, _) = s.with_totp().await;
+    let roles = [&s.admin_role, &s.helpdesk_role];
+    let area = |user: &User, area: &str| s.caller(user, &format!("iams:admin:{area}"), &roles);
+    let role = |role: &Role| Opening::Role { role: role.id };
+    let to = |email: &str| Opening::Email {
+        email: email.into(),
+    };
+    let mut disabled = s.mallory.clone();
+    disabled.status = UserStatus::Disabled;
+    let disabled = s.signed(disabled);
+    let ask = |by: Caller, user: &User, change: Opening| {
+        s.asks()
+            .ask_for_change(Box::new(user.clone()), change, proof(by))
+    };
+    let approve = |request: &str, asked_by: &User, by: Caller, user: &User, change: &Opening| {
+        let proof = Proof::Approval {
+            request: request.into(),
+            asked_by: Box::new(asked_by.clone()),
+            approved_by: Box::new(by),
+        };
+        let now = s.clock.now();
+        s.change(user, proof, |u| change.apply(u, now))
+    };
+
+    for (name, user, change) in [
+        ("recovery", &alice, Opening::MfaReset),
+        ("users", &alice, to("mallory@evil.example")),
+        ("users", &disabled, Opening::Enable),
+        ("roles", &alice, role(&s.helpdesk_role)),
+    ] {
+        let now = s.clock.now();
+        let alone = s.change(user, proof(area(&s.admin, name)), |u| change.apply(u, now));
+        assert_eq!(
+            forbidden(alone),
+            "do without a second administrator",
+            "{change:?}"
+        );
+        let request = ask(area(&s.admin, name), user, change.clone()).unwrap();
+        assert_eq!((request.user_id, request.asked_by), (user.id, s.admin.id));
+        assert!(request.is_up_to_date(user, &s.admin));
+        let yes = |asked_by: &User, by: Caller, user: &User, change: &Opening| {
+            approve(&request.sealed, asked_by, by, user, change)
+        };
+
+        // Whoever asked is not a second one, whatever the server says.
+        let same = yes(&s.admin, area(&s.admin, name), user, &change);
+        assert_eq!(forbidden(same), "have only one administrator");
+        let second = || area(&s.helpdesk, name);
+        let something_else = "have one change approved and make another";
+        let lie = yes(&s.helpdesk, area(&s.admin, name), user, &change);
+        assert_eq!(forbidden(lie), "have only one administrator");
+        let lie = yes(&s.mallory, second(), user, &change);
+        assert_eq!(forbidden(lie), something_else);
+        // Nor does it take somebody who may not do it, or is there for
+        // something else.
+        let nobody = yes(&s.admin, area(&s.mallory, name), user, &change);
+        assert_eq!(forbidden(nobody), "do what an administrator may not do");
+        let elsewhere = yes(&s.admin, area(&s.helpdesk, "clients"), user, &change);
+        forbidden(elsewhere);
+
+        // It is good for this account and this change.
+        for other in [
+            Opening::MfaReset,
+            to("mallory@evil.example"),
+            to("someone@evil.example"),
+            Opening::Enable,
+            role(&s.helpdesk_role),
+            role(&s.admin_role),
+        ] {
+            if other != change && other.matters_to(user) {
+                forbidden(yes(&s.admin, second(), user, &other));
+            }
+        }
+        if change.matters_to(&s.admin) {
+            forbidden(yes(&s.admin, second(), &s.admin, &change));
+        }
+        yes(&s.admin, second(), user, &change).unwrap();
+    }
+    let records = s.h.audit.records();
+    let signed = records.iter().filter(|r| r.action == "record.signed");
+    let approved: Vec<_> = signed
+        .filter(|r| r.details.get("asked_by") == Some(&s.admin.id.to_string()))
+        .collect();
+    assert_eq!(approved.len(), 4);
+    assert!(
+        approved
+            .iter()
+            .all(|r| r.actor == s.helpdesk.id.to_string())
+    );
+
+    // One e-mail address is not as good as another.
+    let request = ask(area(&s.admin, "users"), &alice, to("new@acme.example")).unwrap();
+    let evil = to("mallory@evil.example");
+    let by = area(&s.helpdesk, "users");
+    let changed = approve(&request.sealed, &s.admin, by, &alice, &evil);
+    assert_eq!(
+        forbidden(changed),
+        "have one change approved and make another"
+    );
+    // One role is not as good as another.
+    let request = ask(area(&s.helpdesk, "roles"), &alice, role(&s.helpdesk_role)).unwrap();
+    let (by, more) = (area(&s.admin, "roles"), role(&s.admin_role));
+    let changed = approve(&request.sealed, &s.helpdesk, by, &alice, &more);
+    assert_eq!(
+        forbidden(changed),
+        "have one change approved and make another"
+    );
+
+    // Requests can't be made up, or asked for by somebody who may not do it.
+    let other = SealKey::new(&[1; 32]);
+    let link = s.asks().alert_link(alice.id, "x".into()).unwrap();
+    for made_up in ["", "v1.", &other.seal(b"iams/approval/v1", b"{}"), &link] {
+        let by = area(&s.helpdesk, "recovery");
+        let changed = approve(made_up, &s.admin, by, &alice, &Opening::MfaReset);
+        assert_eq!(forbidden(changed), "make up a request");
+    }
+    let asked = ask(area(&s.mallory, "recovery"), &alice, Opening::MfaReset);
+    assert_eq!(forbidden(asked), "do what an administrator may not do");
+    let asked = ask(area(&s.helpdesk, "roles"), &alice, role(&s.admin_role));
+    assert_eq!(forbidden(asked), "reach further than an administrator may");
+    let asked = ask(area(&s.helpdesk, "recovery"), &s.admin, Opening::MfaReset);
+    assert_eq!(forbidden(asked), "reach further than an administrator may");
+    for nothing in [
+        Proof::Nothing,
+        Proof::Setup,
+        Proof::Ticket(s.password(&alice, FLOW)),
+    ] {
+        let change = Opening::MfaReset;
+        let asked = s
+            .asks()
+            .ask_for_change(Box::new(alice.clone()), change, nothing);
+        assert_eq!(forbidden(asked), "do without an administrator");
+    }
+
+    // What closes doors takes one, and so do people's own accounts.
+    let disable = |u: &mut User| u.status = UserStatus::Disabled;
+    s.change(&alice, proof(area(&s.admin, "users")), disable)
+        .unwrap();
+    let mut own = s.caller(&s.mallory, "iams:account", &[]);
+    own.user.mfa.passkeys.push(passkey("old phone"));
+    own.user = s.signed(own.user);
+    let mallory = own.user.clone();
+    s.change(&mallory, proof(own), |u| u.mfa.passkeys.clear())
+        .unwrap();
+}
+
+/// Something happens between asking and approving.
+#[tokio::test]
+async fn a_request_does_not_survive_a_change() {
+    let mut s = site().await;
+    s.h.p.config.admin_requires_approval = true;
+    s.h.apply_settings();
+    let (alice, _) = s.with_totp().await;
+    let ask = |s: &Site| {
+        let by = s.caller(&s.admin, "iams:admin:recovery", &[&s.admin_role]);
+        s.asks()
+            .ask_for_change(Box::new(alice.clone()), Opening::MfaReset, proof(by))
+            .unwrap()
+            .sealed
+    };
+    let approve = |s: &Site, request: &str, asked_by: &User, user: &User| {
+        let roles = [&s.helpdesk_role];
+        let proof = Proof::Approval {
+            request: request.into(),
+            asked_by: Box::new(asked_by.clone()),
+            approved_by: Box::new(s.caller(&s.helpdesk, "iams:admin:recovery", &roles)),
+        };
+        let now = s.clock.now();
+        s.change(user, proof, |u| Opening::MfaReset.apply(u, now))
+    };
+    let request = ask(&s);
+    approve(&s, &request, &s.admin, &alice).unwrap();
+
+    // Alice says that it wasn't her.
+    s.clock.advance(5);
+    let link = Proof::Link {
+        token: s.asks().alert_link(alice.id, "x".into()).unwrap(),
+        ticket: None,
+    };
+    let now = s.clock.now();
+    let safe = s.change(&alice, link, |u| u.revoke_access_tokens(now));
+    let safe = safe.unwrap();
+    let late = approve(&s, &request, &s.admin, &safe);
+    assert_eq!(late.unwrap_err(), Refusal::Outdated);
+    // The server shows an older record once she is saved.
+    approve(&s, &request, &s.admin, &alice).unwrap();
+    s.p.store.update_user((*safe).clone()).await.unwrap();
+    s.asks().saved(safe).unwrap();
+    let late = approve(&s, &request, &s.admin, &alice);
+    assert_eq!(late.unwrap_err(), Refusal::Outdated);
+
+    // The administrator who asked says the same.
+    let mut s = site().await;
+    s.h.p.config.admin_requires_approval = true;
+    s.h.apply_settings();
+    let (alice, _) = s.with_totp().await;
+    let ask = |s: &Site| {
+        let by = s.caller(&s.admin, "iams:admin:recovery", &[&s.admin_role]);
+        s.asks()
+            .ask_for_change(Box::new(alice.clone()), Opening::MfaReset, proof(by))
+            .unwrap()
+            .sealed
+    };
+    let request = ask(&s);
+    s.clock.advance(5);
+    let mut signed_out = s.admin.clone();
+    signed_out.revoke_access_tokens(s.clock.now());
+    let signed_out = s.signed(signed_out);
+    let late = approve(&s, &request, &signed_out, &alice);
+    assert_eq!(late.unwrap_err(), Refusal::Outdated);
+    let mut made_up = s.admin.clone();
+    made_up.email = None;
+    let late = approve(&s, &request, &made_up, &alice);
+    assert_eq!(forbidden(late), "use an account it made up");
+
+    // A day passes.
+    s.clock.advance(24 * 3600 - 6);
+    approve(&s, &request, &s.admin, &alice).unwrap();
+    s.clock.advance(1);
+    let late = approve(&s, &request, &s.admin, &alice);
+    assert_eq!(late.unwrap_err(), Refusal::Outdated);
+
+    // Everybody is signed out.
+    let request = ask(&s);
+    s.clock.advance(1);
+    s.h.p.config.sign_ins_since = s.clock.now();
+    s.h.apply_settings();
+    let late = approve(&s, &request, &s.admin, &alice);
+    assert_eq!(late.unwrap_err(), Refusal::Outdated);
+}
+
+/// With a key of their own, administrators sign the address. That names the
+/// request, and says yes.
+#[tokio::test]
+async fn a_signed_approval_is_good_for_one_request() {
+    let mut s = site().await;
+    s.h.p.config.admin_requires_approval = true;
+    s.h.apply_settings();
+    let (alice, _) = s.with_totp().await;
+    let app = App::new(Algorithm::ES256);
+    let sent = |path: &str, token: Option<&str>| {
+        let url = format!("{ISSUER}{path}");
+        Some(Possession {
+            proof: app.proof("POST", &url, token, s.clock.now()),
+            method: "POST".into(),
+            path: path.into(),
+        })
+    };
+    let code = s.code(&s.helpdesk, &["openid", "iams:admin:recovery"]);
+    let tokens = s.asks().redeem_code(
+        code.grant,
+        code.code,
+        code.verifier,
+        CONSOLE_REDIRECT.into(),
+        Box::new(s.helpdesk.clone()),
+        s.console.clone(),
+        Sender {
+            ip: None,
+            possession: sent("/token", None),
+        },
+    );
+    let token = tokens.unwrap().access_token.to_string();
+    let ask = |user: &User| {
+        let by = s.caller(&s.admin, "iams:admin:recovery", &[&s.admin_role]);
+        s.asks()
+            .ask_for_change(Box::new(user.clone()), Opening::MfaReset, proof(by))
+            .unwrap()
+    };
+    let (request, other) = (ask(&alice), ask(&s.mallory));
+    let approve = |path: &str| {
+        let proof = Proof::Approval {
+            request: request.sealed.clone(),
+            asked_by: Box::new(s.admin.clone()),
+            approved_by: Box::new(Caller {
+                token: token.clone(),
+                user: s.helpdesk.clone(),
+                roles: vec![s.helpdesk_role.clone()],
+                ticket: None,
+                possession: sent(path, Some(&token)),
+            }),
+        };
+        let now = s.clock.now();
+        s.change(&alice, proof, |u| Opening::MfaReset.apply(u, now))
+    };
+    for elsewhere in [
+        format!("/admin/v1/approvals/{}/approve", other.id),
+        format!("/admin/v1/approvals/{}/refuse", request.id),
+        "/admin/v1/approvals".into(),
+        format!("/admin/v1/users/{}/mfa/reset", alice.id),
+    ] {
+        assert_eq!(
+            forbidden(approve(&elsewhere)),
+            "make something else of a request",
+            "{elsewhere}"
+        );
+    }
+    approve(&format!("/admin/v1/approvals/{}/approve", request.id)).unwrap();
 }
 
 /// Someone has Alice's token for the account API, perhaps from an unlocked

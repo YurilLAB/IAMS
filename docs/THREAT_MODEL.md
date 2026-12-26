@@ -90,6 +90,8 @@ This document lists what IAMS defends against, how, and what it currently does
 | Secrets of IAMS lying around in files and logs | They have a prefix and a checksum, so that scanners find them without false alarms; `iams find-secrets` looks for them and for well-known API keys | yes |
 | Stolen long-lived admin session | Changes need a sign-in within `step_up_max_age_secs`, reading within `admin_session_max_age_secs`; refreshing doesn't extend either | yes |
 | Hijacked administrator doing damage quickly or quietly | Hourly change budget per administrator, across areas and tokens; the administrator is e-mailed about risky actions; an address change is announced to the old address | yes |
+| A cloned voice or a made-up story talks an administrator into resetting a second factor or changing an address | With `admin_require_approval`, a second one has to approve it, and the owner hears of it first and can stop it | yes (also with the real program) |
+| One hijacked administrator letting others in: roles, revived accounts, redirected mail | The same. The key keeper refuses, whatever the server says | yes (every such change, with requests of others, made-up, changed and outdated ones) |
 | Rogue application collecting IAMS tokens | Applications with `iams:` scopes can only be added in the configuration file; replacing the secret of one takes a permission of its own | yes |
 | Reaching the admin API from the internet | Optional separate listener; on the public one the admin paths don't exist | yes |
 | Lateral action against superiors | Disabling/enabling (and other actions *on* an account) require the caller to hold every permission the target holds | yes |
@@ -162,6 +164,9 @@ causes one, so treat it as a break-in.
   requests are signed, so the intruder can't turn one into a change to another
   account, another kind of record, or a second one a minute later. They can still
   change the contents of a request, such as the address in it.
+  With `admin_require_approval`, the sign-in of one administrator isn't enough to open
+  a door. That of two is, if both sign in for the same area meanwhile, or if the second
+  one approves a request that the intruder describes to them as something else.
 - **What the store says.** They can read names, addresses, roles and sessions,
   and they can delete or break things: put back an older record, or drop one.
   They get the password of the database and, with `[email]`, of the mail
@@ -320,6 +325,11 @@ Tracked in the roadmap:
   a day before the alert.
 - **A full administrator** (`iams:*`) can still reach every area, by signing in
   for each. Use narrow roles, and keep these accounts few.
+- **Two administrators are off by default**, because many small organisations have one.
+  Without `admin_require_approval`, one who believes the wrong caller is enough.
+  With it, both can still be fooled, and nobody can tell two accounts of one person
+  from two people. New applications, new secrets for them, new accounts and new roles
+  still take one.
 - **The change budget is per instance** and starts afresh when IAMS restarts.
 - **No post-quantum key exchange** on connections to the mail server and Have I
   Been Pwned. Neither carries anything worth decrypting years later.

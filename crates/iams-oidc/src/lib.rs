@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
 use iams_core::breached::{PasswordScreen, Screening};
-use iams_core::model::{OAuthClient, User};
+use iams_core::model::{ChangeRequest, OAuthClient, Opening, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy, PasswordProblem};
 use iams_core::{Clock, Store, StoreError};
@@ -176,6 +176,8 @@ pub struct ProviderConfig {
     /// Only applications with a key of their own (RFC 9449) get tokens for the
     /// admin API.
     pub admin_requires_dpop: bool,
+    /// Changes that open a door (see [`Opening`]) take two administrators.
+    pub admin_requires_approval: bool,
     /// Whether tokens for the admin API are tied to a network.
     pub admin_same_network: SameNetwork,
     /// A refresh token for the admin API that isn't used for this many seconds
@@ -212,6 +214,7 @@ impl ProviderConfig {
             admin_session_max_age: 8 * 60 * 60,
             admin_requires_passkey: false,
             admin_requires_dpop: false,
+            admin_requires_approval: false,
             admin_same_network: SameNetwork::Always,
             admin_idle_max: 15 * 60,
             admin_url: None,
@@ -410,6 +413,20 @@ impl Provider {
         let (before, after) = (Box::new(before.clone()), Box::new(after));
         let signed = self.authority.change_user(Some(before), after, proof)?;
         self.save_signed_user(*signed).await
+    }
+
+    /// Have a change to an account sealed that another administrator has to
+    /// approve, and keep it until then.
+    pub async fn ask_for_change(
+        &self,
+        user: &User,
+        change: Opening,
+        proof: Proof,
+    ) -> Result<ChangeRequest, ProviderError> {
+        let user = Box::new(user.clone());
+        let request = self.authority.ask_for_change(user, change, proof)?;
+        self.store.create_change_request(request.clone()).await?;
+        Ok(request)
     }
 
     /// Save an account that has just been signed.

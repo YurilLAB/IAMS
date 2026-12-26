@@ -6,7 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::model::{
-    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    Tenant, User,
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
@@ -207,6 +208,23 @@ impl Store for GuardedStore {
     }
     async fn take_pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
         self.inner.take_pending(id).await
+    }
+
+    // Whoever asks and approves shows the sealed part to the authority.
+    async fn create_change_request(&self, request: ChangeRequest) -> Result<(), StoreError> {
+        self.inner.create_change_request(request).await
+    }
+    async fn change_request(&self, id: &str) -> Result<Option<ChangeRequest>, StoreError> {
+        self.inner.change_request(id).await
+    }
+    async fn list_change_requests(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Vec<ChangeRequest>, StoreError> {
+        self.inner.list_change_requests(tenant).await
+    }
+    async fn delete_change_request(&self, id: &str) -> Result<bool, StoreError> {
+        self.inner.delete_change_request(id).await
     }
 
     async fn put_code(&self, code: AuthCode) -> Result<(), StoreError> {

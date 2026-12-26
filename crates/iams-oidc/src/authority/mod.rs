@@ -28,7 +28,7 @@ use std::net::IpAddr;
 use iams_audit::Record;
 use iams_core::UserId;
 use iams_core::breached::Near;
-use iams_core::model::{OAuthClient, Role, User};
+use iams_core::model::{ChangeRequest, OAuthClient, Opening, Role, User};
 use iams_core::policy::PasswordProblem;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,15 @@ pub enum Proof {
     Ticket(String),
     /// An access token for one of the APIs of IAMS.
     Token(Box<Caller>),
+    /// One administrator has asked for this, and another one approves it.
+    Approval {
+        /// [`ChangeRequest::sealed`].
+        request: String,
+        /// Who asked.
+        asked_by: Box<User>,
+        /// Who approves.
+        approved_by: Box<Caller>,
+    },
     /// The link from an alert, and a ticket for the password if there is one.
     Link {
         /// From the link.
@@ -519,6 +528,13 @@ questions! {
         after: Box<User>,
         proof: Proof,
     ) -> Box<User>;
+
+    /// An administrator asks for a change that another one has to approve.
+    AskForChange = ask_for_change(
+        user: Box<User>,
+        change: Opening,
+        proof: Proof,
+    ) -> ChangeRequest;
 
     /// An account has been saved: from now on, nothing older counts.
     Saved = saved(user: Box<User>) -> ();

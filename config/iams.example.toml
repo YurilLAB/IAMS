@@ -64,6 +64,7 @@ admin_require_passkey = false       # turn on once every administrator has a pas
 admin_same_network = true           # a copied administrator token doesn't work in another network
 admin_idle_max_secs = 900           # an admin tool nobody uses for this long needs a new sign-in
 admin_require_dpop = false          # only admin tools that sign their requests with a key of their own
+admin_require_approval = false      # turn on with two or more administrators: see "Two administrators for what opens doors" in the README
 admin_changes_per_hour = 60         # per administrator, so a hijacked account can't do much at once; 0 disables
 login_min_response_ms = 400         # every sign-in submission takes at least this long (anti-enumeration)
 rate_limit_per_minute = 60          # per client IP (per /64 for IPv6) on sign-in/token endpoints; 0 disables

@@ -354,22 +354,40 @@ pub struct AlertContext<'a> {
     pub username: &'a str,
     /// When the event happened, in words.
     pub when: &'a str,
+    /// It hasn't happened yet: an administrator was asked for it.
+    pub is_request: bool,
 }
 
 /// Where the link in an alert leads. Deliberately only a question: mail
 /// scanners open links too.
 pub fn alert_question(c: AlertContext<'_>) -> String {
+    let (question, what, button, note) = if c.is_request {
+        (
+            "Did you ask for this?",
+            "If you didn't ask for what the e-mail describes, stop it now. That also signs \
+             everyone out of your account, including you: you can sign in again straight away.",
+            "I didn't ask for it. Stop it",
+            "If you did, just close this page. Nothing has been changed.",
+        )
+    } else {
+        (
+            "Was this you?",
+            "If you don't recognise what the e-mail describes, sign everyone out now. That \
+             includes you: you can sign in again straight away.",
+            "It wasn't me. Sign everyone out",
+            "If it was you, just close this page. Nothing has been changed.",
+        )
+    };
     page(
         "Secure your account",
         &format!(
-            "<h1>Was this you?</h1>\
+            "<h1>{question}</h1>\
              <p class=\"sub\">Account <strong>{user}</strong>, {when}</p>\
-             <p>If you don't recognise what the e-mail describes, sign everyone out now. That \
-             includes you: you can sign in again straight away.</p>\
+             <p>{what}</p>\
              <form method=\"post\" action=\"{ALERT_SIGN_OUT_PATH}\">\
              <input type=\"hidden\" name=\"t\" value=\"{token}\">\
-             <button class=\"stop\" type=\"submit\">It wasn't me. Sign everyone out</button></form>\
-             <p class=\"note\">If it was you, just close this page. Nothing has been changed.</p>",
+             <button class=\"stop\" type=\"submit\">{button}</button></form>\
+             <p class=\"note\">{note}</p>",
             user = esc(c.username),
             when = esc(c.when),
             token = esc(c.token),
@@ -393,6 +411,12 @@ pub fn alert_secure(
             .map(|m| format!("<{tag}>{}</{tag}>", esc(m)))
             .collect::<Vec<_>>()
             .join(", ")
+    };
+    let stopped = if c.is_request {
+        "<p>Unless it was already approved, what the e-mail describes won't happen. Whoever asked \
+         for it pretends to be you, so tell your administrators.</p>"
+    } else {
+        ""
     };
     let next = if let Some(typing) = typing {
         let remove = if added.is_empty() {
@@ -442,7 +466,7 @@ pub fn alert_secure(
         "Secure your account",
         &format!(
             "<h1>Everyone is signed out</h1>\
-             <p class=\"sub\">Account <strong>{}</strong></p>{next}",
+             <p class=\"sub\">Account <strong>{}</strong></p>{stopped}{next}",
             esc(c.username)
         ),
     )
@@ -584,21 +608,24 @@ mod tests {
     #[test]
     fn alert_pages_escape_everything() {
         let evil = "\"><script>alert(1)</script>";
-        let c = AlertContext {
-            token: evil,
-            username: evil,
-            when: evil,
-        };
-        let added = [evil.to_string()];
-        for html in [
-            alert_question(c),
-            alert_secure(c, Some(evil), Some(&typing(evil)), &added),
-            alert_secure(c, Some(evil), None, &added),
-            alert_done(evil, &added, &added, true),
-        ] {
-            let html = html.replace(&format!("<script>{PASSWORD_SCRIPT}</script>"), "");
-            assert!(!html.contains("<script"), "{html}");
-            assert!(html.contains("&lt;script&gt;"));
+        for is_request in [false, true] {
+            let c = AlertContext {
+                token: evil,
+                username: evil,
+                when: evil,
+                is_request,
+            };
+            let added = [evil.to_string()];
+            for html in [
+                alert_question(c),
+                alert_secure(c, Some(evil), Some(&typing(evil)), &added),
+                alert_secure(c, Some(evil), None, &added),
+                alert_done(evil, &added, &added, true),
+            ] {
+                let html = html.replace(&format!("<script>{PASSWORD_SCRIPT}</script>"), "");
+                assert!(!html.contains("<script"), "{html}");
+                assert!(html.contains("&lt;script&gt;"));
+            }
         }
     }
 

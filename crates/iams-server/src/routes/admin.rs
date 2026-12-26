@@ -22,7 +22,9 @@
 //! 4. a **recent** sign-in, so a stolen or refreshed token can only read;
 //! 5. room in the administrator's hourly **budget** of changes;
 //! 6. authority: nobody hands out permissions they don't hold, or touches an
-//!    account that holds more than they do.
+//!    account that holds more than they do;
+//! 7. if so configured, the **approval** of a second administrator for changes
+//!    that open a door (see [`approvals`](super::approvals)).
 //!
 //! Changes that could be a foothold are also reported to the administrator
 //! whose account made them.
@@ -36,7 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
-use iams_core::model::{Card, ClientKind, OAuthClient, Role, User, UserStatus};
+use iams_core::model::{Card, ClientKind, OAuthClient, Opening, Role, User, UserStatus};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::issued::Kind;
@@ -69,15 +71,30 @@ pub fn router() -> Router<Shared> {
         .route("/roles", get(list_roles).post(create_role))
         .route("/clients", get(list_clients).post(create_client))
         .route("/clients/{id}/rotate-secret", post(rotate_client_secret))
+        .merge(super::approvals::router())
 }
 
-struct Admin {
-    auth: Authenticated,
-    roles: Vec<Role>,
-    visitor: Visitor,
+pub(super) struct Admin {
+    pub(super) auth: Authenticated,
+    pub(super) roles: Vec<Role>,
+    pub(super) visitor: Visitor,
 }
 
 impl Admin {
+    /// Authenticate a call with a token for any area, and say which one it is.
+    pub(super) async fn load_any(
+        s: &Shared,
+        credentials: &Credentials,
+        visitor: Visitor,
+    ) -> Result<(Self, &'static str), ApiError> {
+        let area = s
+            .provider
+            .admin_area(credentials.presented().authorization)
+            .unwrap_or(SCOPE_ADMIN_USERS);
+        let admin = Self::load(s, credentials, visitor, area).await?;
+        Ok((admin, area))
+    }
+
     /// Authenticate a call to the area opened by `scope`.
     async fn load(
         s: &Shared,
@@ -123,11 +140,11 @@ impl Admin {
         })
     }
 
-    fn tenant(&self) -> iams_core::TenantId {
+    pub(super) fn tenant(&self) -> iams_core::TenantId {
         self.auth.user.tenant_id
     }
 
-    fn event(&self, action: &str, outcome: Outcome) -> Event {
+    pub(super) fn event(&self, action: &str, outcome: Outcome) -> Event {
         Event::new(self.auth.user.id.to_string(), action, outcome)
             .tenant(self.tenant())
             .ip(self.visitor.ip.clone())
@@ -135,7 +152,7 @@ impl Admin {
     }
 
     /// Require a built-in permission; audit denials.
-    fn require(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
+    pub(super) fn require(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
         let p = Permission::parse(permission).map_err(|e| ApiError::internal(&e))?;
         match rbac::authorize(&self.auth.user, &self.roles, self.tenant(), &p) {
             rbac::Decision::Allow(_) => Ok(()),
@@ -152,7 +169,7 @@ impl Admin {
 
     /// Everything a change needs on top of reading: the permission, a recent
     /// sign-in, and room in the hourly budget.
-    fn require_change(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
+    pub(super) fn require_change(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
         self.require(s, permission)?;
         let p = &s.provider;
         if !self
@@ -182,7 +199,7 @@ impl Admin {
 
     /// For the authority, which decides by the same rules once more. It wants
     /// to know what the roles of an account stand for before that is touched.
-    fn proof(&self, target: Option<&User>, given: Option<RoleId>) -> Proof {
+    pub(super) fn proof(&self, target: Option<&User>, given: Option<RoleId>) -> Proof {
         let theirs = target.iter().flat_map(|t| &t.roles).copied().chain(given);
         let matter: BTreeSet<RoleId> = theirs.chain(self.auth.user.roles.clone()).collect();
         let roles = self.roles.iter().filter(|r| matter.contains(&r.id));
@@ -191,7 +208,7 @@ impl Admin {
 
     /// Tell the administrator what their account just did. If it wasn't them,
     /// the link in the message throws the intruder out.
-    async fn report(&self, s: &Shared, what: String) {
+    pub(super) async fn report(&self, s: &Shared, what: String) {
         s.provider
             .alert(
                 &self.auth.user,
@@ -202,7 +219,7 @@ impl Admin {
     }
 
     /// Escalation guard: the caller must already hold everything in `wanted`.
-    fn require_covers<'a>(
+    pub(super) fn require_covers<'a>(
         &self,
         s: &Shared,
         wanted: impl IntoIterator<Item = &'a Permission>,
@@ -225,7 +242,7 @@ impl Admin {
     /// Privilege boundary for actions *on* another account (disable, enable,
     /// MFA reset): the caller must already hold every permission the target
     /// holds, so a helpdesk role cannot lock out or re-enable its superiors.
-    fn require_authority_over(&self, s: &Shared, target: &User) -> Result<(), ApiError> {
+    pub(super) fn require_authority_over(&self, s: &Shared, target: &User) -> Result<(), ApiError> {
         let target_perms: Vec<&Permission> =
             rbac::effective_roles(target, &self.roles, self.tenant())
                 .flat_map(|r| r.permissions.iter())
@@ -352,64 +369,36 @@ async fn create_user(
     Ok((StatusCode::CREATED, Json(UserView::new(&user, now))).into_response())
 }
 
-async fn set_status(
-    s: Shared,
-    visitor: Visitor,
-    credentials: Credentials,
-    id: String,
-    status: UserStatus,
-) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
-    let mut user = admin.user_in_tenant(&s, &id).await?;
-    if user.id == admin.auth.user.id && status == UserStatus::Disabled {
-        return Err(ApiError::bad_request("you cannot disable your own account"));
-    }
-    admin.require_authority_over(&s, &user)?;
-    let before = user.clone();
-    user.status = status;
-    user.updated_at = s.provider.now();
-    if status == UserStatus::Disabled {
-        user.revoke_access_tokens(s.provider.now());
-    }
-    let proof = admin.proof(Some(&before), None);
-    let user = s.provider.save_user(&before, user, proof).await?;
-    let mut revoked = 0;
-    if status == UserStatus::Disabled {
-        revoked = s.provider.store.revoke_user_tokens(user.id).await?;
-    }
-    let action = match status {
-        UserStatus::Disabled => "admin.user_disabled",
-        UserStatus::Active => "admin.user_enabled",
-    };
-    s.provider.record(
-        admin
-            .event(action, Outcome::Success)
-            .target(user.id)
-            .detail("revoked_refresh_tokens", revoked),
-    )?;
-    if status == UserStatus::Disabled {
-        // Also a way to lock out whoever could stop an intruder.
-        admin
-            .report(&s, format!("disabled the account {}", user.username))
-            .await;
-    }
-    let user = s
-        .provider
-        .store
-        .user(user.id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("user"))?;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
-}
-
 async fn disable_user(
     State(s): State<Shared>,
     Who(visitor): Who,
     credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    set_status(s, visitor, credentials, id, UserStatus::Disabled).await
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
+    let before = admin.user_in_tenant(&s, &id).await?;
+    if before.id == admin.auth.user.id {
+        return Err(ApiError::bad_request("you cannot disable your own account"));
+    }
+    admin.require_authority_over(&s, &before)?;
+    let mut user = before.clone();
+    user.status = UserStatus::Disabled;
+    user.revoke_access_tokens(s.provider.now());
+    let proof = admin.proof(Some(&before), None);
+    let user = s.provider.save_user(&before, user, proof).await?;
+    let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
+    s.provider.record(
+        admin
+            .event("admin.user_disabled", Outcome::Success)
+            .target(user.id)
+            .detail("revoked_refresh_tokens", revoked),
+    )?;
+    // Also a way to lock out whoever could stop an intruder.
+    admin
+        .report(&s, format!("disabled the account {}", user.username))
+        .await;
+    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
 }
 
 async fn enable_user(
@@ -418,7 +407,11 @@ async fn enable_user(
     credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    set_status(s, visitor, credentials, id, UserStatus::Active).await
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
+    let user = admin.user_in_tenant(&s, &id).await?;
+    admin.require_authority_over(&s, &user)?;
+    admin.open_door(&s, &user, Opening::Enable).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -443,22 +436,10 @@ async fn assign_role(
         .find(|r| r.name == req.role)
         .ok_or_else(|| ApiError::not_found("role"))?;
     admin.require_covers(&s, role.permissions.iter())?;
-    let before = admin.user_in_tenant(&s, &id).await?;
-    let mut user = before.clone();
-    user.roles.insert(role.id);
-    user.updated_at = s.provider.now();
-    let proof = admin.proof(Some(&before), Some(role.id));
-    let user = s.provider.save_user(&before, user, proof).await?;
-    s.provider.record(
-        admin
-            .event("admin.role_assigned", Outcome::Success)
-            .target(user.id)
-            .detail("role", &role.name),
-    )?;
+    let user = admin.user_in_tenant(&s, &id).await?;
     admin
-        .report(&s, format!("gave {} the role {}", user.username, role.name))
-        .await;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+        .open_door(&s, &user, Opening::Role { role: role.id })
+        .await
 }
 
 #[derive(Debug, Serialize)]
@@ -692,7 +673,7 @@ struct SetEmail {
     email: String,
 }
 
-/// Change where a user's alerts go. The old address is told, because whoever
+/// Change where a user's alerts and codes go. The old address is told, because whoever
 /// controls the address controls who gets warned.
 async fn set_email(
     State(s): State<Shared>,
@@ -705,33 +686,13 @@ async fn set_email(
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let req = body(json)?;
     let email = validate::email(&req.email).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let mut user = admin.user_in_tenant(&s, &id).await?;
+    let user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user)?;
-    let now = s.provider.now();
-    if user.email.as_ref() != Some(&email) {
-        let before = user.clone();
-        user.email = Some(email);
-        // The old mailbox may be the problem: its earlier links stop working.
-        user.alert_links_after = now;
-        user.updated_at = now;
-        let proof = admin.proof(Some(&before), None);
-        user = s.provider.save_user(&before, user, proof).await?;
-        s.provider.record(
-            admin
-                .event("admin.email_changed", Outcome::Success)
-                .target(user.id),
-        )?;
-        s.provider
-            .alert(&before, AlertKind::EmailChanged, &admin.visitor)
-            .await;
-        admin
-            .report(
-                &s,
-                format!("changed the e-mail address of {}", user.username),
-            )
-            .await;
+    let change = Opening::Email { email };
+    if !change.matters_to(&user) {
+        return Ok(Json(UserView::new(&user, s.provider.now())).into_response());
     }
-    Ok(Json(UserView::new(&user, now)).into_response())
+    admin.open_door(&s, &user, change).await
 }
 
 /// Helpdesk MFA reset. Sensitive (a classic social-engineering target), so it
@@ -745,42 +706,14 @@ async fn reset_mfa(
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_RECOVERY).await?;
     admin.require_change(&s, builtin::USERS_MFA_RESET)?;
-    let now = s.provider.now();
-    let mut user = admin.user_in_tenant(&s, &id).await?;
+    let user = admin.user_in_tenant(&s, &id).await?;
     if user.id == admin.auth.user.id {
         return Err(ApiError::bad_request(
             "use the account API to change your own MFA",
         ));
     }
     admin.require_authority_over(&s, &user)?;
-    let before = user.clone();
-    user.mfa = iams_core::model::MfaState::default();
-    user.revoke_access_tokens(now);
-    let proof = admin.proof(Some(&before), None);
-    let user = s.provider.save_user(&before, user, proof).await?;
-    let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
-    s.provider.record(
-        admin
-            .event("admin.mfa_reset", Outcome::Success)
-            .target(user.id)
-            .detail("revoked_refresh_tokens", revoked),
-    )?;
-    s.provider
-        .alert(&user, AlertKind::MfaReset, &admin.visitor)
-        .await;
-    admin
-        .report(
-            &s,
-            format!("reset two-step verification for {}", user.username),
-        )
-        .await;
-    let user = s
-        .provider
-        .store
-        .user(user.id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("user"))?;
-    Ok(Json(UserView::new(&user, now)).into_response())
+    admin.open_door(&s, &user, Opening::MfaReset).await
 }
 
 async fn remove_role(

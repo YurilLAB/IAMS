@@ -106,6 +106,23 @@ pub enum AlertKind {
     },
     /// Somebody else used the tokens of this account, an administrator's.
     TokenElsewhere,
+    /// An administrator has asked for a reset of every second factor, and
+    /// another one has to approve it.
+    MfaResetAsked,
+    /// The same for another e-mail address.
+    EmailChangeAsked {
+        /// The new one.
+        to: String,
+    },
+    /// To an administrator: somebody needs their approval.
+    ApprovalWanted {
+        /// For what, in words.
+        what: String,
+        /// Who asks.
+        by: String,
+        /// Unix time.
+        until: u64,
+    },
 }
 
 impl AlertKind {
@@ -127,12 +144,17 @@ impl AlertKind {
             Self::EmailChanged => "email_changed",
             Self::AdminAction { .. } => "admin_action",
             Self::TokenElsewhere => "token_elsewhere",
+            Self::MfaResetAsked => MFA_RESET_ASKED,
+            Self::EmailChangeAsked { .. } => EMAIL_CHANGE_ASKED,
+            Self::ApprovalWanted { .. } => "approval_wanted",
         }
     }
 }
 
 const RECOVERY_CODE_USED: &str = "recovery_code_used";
 const RECOVERY_CODES_REPLACED: &str = "recovery_codes_replaced";
+const MFA_RESET_ASKED: &str = "mfa_reset_asked";
+const EMAIL_CHANGE_ASKED: &str = "email_change_asked";
 
 /// An alert ready to be delivered.
 #[derive(Clone)]
@@ -189,6 +211,12 @@ impl AlertLink {
     /// What it is about ([`AlertKind::code`]).
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    /// Whether it is about something that hasn't happened yet, and won't if the
+    /// owner objects.
+    pub fn is_about_a_request(&self) -> bool {
+        [MFA_RESET_ASKED, EMAIL_CHANGE_ASKED].contains(&self.code())
     }
 
     /// Sign-in methods an intruder may have added.

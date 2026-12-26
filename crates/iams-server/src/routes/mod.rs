@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod admin;
+mod approvals;
 pub mod decoys;
 pub mod oidc;
 pub mod security;

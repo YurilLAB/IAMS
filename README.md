@@ -21,7 +21,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
-| **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. The admin API can have a network address of its own |
+| **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
 | **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, and reacts within seconds by itself: new browsers then need more than a password, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
@@ -54,6 +54,8 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
   *before* a credential is checked, so a burst of parallel guesses gets no more
   verdicts than the lockout budget. Every sign-in submission also takes a
   minimum time, so latency can't reveal which accounts exist.
+- **Strangers can't lock anybody out.** Browsers that an account has used before
+  have tries of their own. A browser that is new to it needs more than a password.
 - **MFA can't be brute-forced around.** TOTP failures count toward account
   lockout, lockout counters only reset after *all* factors pass, and changing
   MFA needs a recent sign-in (a stolen or refreshed token isn't enough).
@@ -68,7 +70,9 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
 - **One break-in is not the whole house.** A stolen admin token opens one of
   four areas, can't change anything once its sign-in is ten minutes old, and
   can't be traded for another area. No permission in the admin API is enough to
-  register an application that collects tokens for IAMS itself.
+  register an application that collects tokens for IAMS itself. With
+  `admin_require_approval`, one administrator alone can't reset a second factor,
+  redirect somebody's mail, hand out a role or revive an account.
 - **Owners can throw intruders out.** The button in an alert ends every session,
   including sign-ins that are half done. Reading the mail is not enough to take
   the account over: a new password also needs the current one, or the one before
@@ -163,7 +167,8 @@ iams test-email -c iams.toml --to you@acme.example
 | Password, passkey, authenticator app or recovery codes changed | Always |
 | MFA reset or address changed by an administrator | Always; a new address is announced to the *old* one |
 | Password found in a data breach | At sign-in, at most once a month |
-| Something done with your administrator account | Creating, assigning or removing a role, disabling an account, resetting someone's MFA, changing an address, adding an application or replacing its secret |
+| Someone asked an administrator to change your account | With [two administrators](#two-administrators-for-what-opens-doors): before a reset of your second factor or a new address for you is approved. **I didn't ask for this** stops it |
+| Something done with your administrator account | Creating, assigning or removing a role, disabling or enabling an account, resetting someone's MFA, changing an address, adding an application or replacing its secret |
 
 Every alert has a **This wasn't me** button. It opens a page on your own IAMS
 server; opening it changes nothing, because mail scanners open links too. One
@@ -389,6 +394,7 @@ These limits apply to everybody, including full administrators:
 | `admin_idle_max_secs` | 15 minutes | Then an admin tool can't get another token without a new sign-in |
 | `admin_require_passkey` | `false` | The admin API only accepts sign-ins with a passkey |
 | `admin_require_dpop` | `false` | Admin tokens only go to applications with a key of their own |
+| `admin_require_approval` | `false` | What opens a door takes [two administrators](#two-administrators-for-what-opens-doors) |
 
 ### Make stolen administrator sign-ins useless
 
@@ -414,6 +420,41 @@ will happen to an administrator:
   not even an intruder inside the server can turn a request about one account
   into a change to another. If administrators reach the admin API at an address
   of its own, set `admin_url` to it.
+
+### Two administrators for what opens doors
+
+The shortest way into an organisation is often a call to its help desk: "I lost my
+phone, can you reset my second factor?" Software can imitate the voice of a colleague
+now. Another way is the account of a single administrator. If you have two or more of
+them, turn this on:
+
+```toml
+[security]
+admin_require_approval = true
+```
+
+From then on, these take one administrator who asks and another one who approves:
+**resetting a second factor, changing an e-mail address, giving somebody a role,
+enabling a disabled account**. Whatever closes a door, such as disabling an account or
+taking a role away, still takes one, so that nobody has to wait when it matters.
+
+1. The first administrator does what they always do. The answer is `202`, with a
+   request, and nothing changes.
+2. **The owner of the account gets an e-mail** ("Did you ask for help signing in?").
+   One button ends the request and signs everybody out of the account.
+3. Administrators who could make this change get one, too, with the advice to ask the
+   person on a number they already had. One of them approves or refuses:
+   `POST /admin/v1/approvals/{id}/approve` or `/refuse`.
+4. A request ends after 24 hours, and as soon as anything changes about the account or
+   that of the administrator who asked.
+
+It takes the same permissions to approve something as to do it. The key keeper checks
+all this by itself: not even an intruder in the server gets around it with the sign-in
+of one administrator.
+
+Don't lock yourself out: if the second administrator is gone, switch the setting off in
+the configuration file and restart IAMS. That takes access to the server, and so
+can't be done over the phone.
 
 ### Find secrets before somebody else does
 
@@ -631,6 +672,8 @@ process at a time writes to the audit log.
     every browser that IAMS doesn't know from an earlier alert. Check that mail arrives
     (`iams test-email`), or set `new_browser_code = "during-attacks"`.
 18. IAMS now sets the cookie `iams_device` in any case, not only with `[email]`.
+19. There is a new table for PostgreSQL. With a role of few rights, run
+    `iams prepare-database` again, also if you come from an earlier build of v0.3.
 
 ### Connect an application
 
@@ -664,9 +707,15 @@ Every call needs the area's scope in the token **and** the permission.
 | `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
 | `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |
 | `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign` |
+| `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
 | `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+
+With `admin_require_approval`, resetting MFA, changing an address, giving a role and
+enabling an account answer `202` with `{"approval_required": true, "request": {"id",
+"description", "expires_at", ...}, "approvers": 2}`. `approvers` is how many others
+could approve it.
 
 Refusals say what to do: `mfa_required`, `passkey_required` and `login_required`
 mean sign in again, `too_many_changes` means wait, and `invalid_dpop_proof` that

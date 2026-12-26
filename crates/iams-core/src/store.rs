@@ -9,7 +9,8 @@ use async_trait::async_trait;
 
 use crate::ids::{TenantId, UserId};
 use crate::model::{
-    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    Tenant, User,
 };
 use crate::policy::LockoutPolicy;
 
@@ -165,8 +166,21 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Revoke every refresh token of a user. Returns how many were active.
     async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError>;
 
+    // ---- changes that wait for approval --------------------------------
+    /// Insert a request.
+    async fn create_change_request(&self, request: ChangeRequest) -> Result<(), StoreError>;
+    /// Fetch by ID.
+    async fn change_request(&self, id: &str) -> Result<Option<ChangeRequest>, StoreError>;
+    /// All requests of a tenant, the oldest first.
+    async fn list_change_requests(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Vec<ChangeRequest>, StoreError>;
+    /// Remove a request. Only the caller that gets `true` has removed it.
+    async fn delete_change_request(&self, id: &str) -> Result<bool, StoreError>;
+
     // ---- housekeeping --------------------------------------------------
-    /// Drop expired flows, codes and tokens. Returns how many were removed.
+    /// Drop expired flows, codes, tokens and requests. Returns how many were removed.
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError>;
     /// Cheap liveness check of the backend (for readiness probes).
     async fn ping(&self) -> Result<(), StoreError>;

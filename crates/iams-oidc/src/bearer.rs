@@ -191,6 +191,14 @@ impl Provider {
         }))
     }
 
+    /// The area of the admin API that a token is for, if it is a genuine one.
+    /// [`Self::authenticate_bearer`] has the rest of the checks.
+    pub fn admin_area(&self, authorization: Option<&str>) -> Option<&'static str> {
+        let (token, _) = access_token(authorization)?;
+        let claims = self.verify_access_token(token).ok()?;
+        ADMIN_SCOPES.into_iter().find(|s| claims.has_scope(s))
+    }
+
     fn belongs_to(
         &self,
         claims: &AccessClaims,

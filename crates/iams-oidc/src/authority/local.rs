@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::breached::{LookupHash, Near};
-use iams_core::model::{ClientKind, OAuthClient, Role, User};
+use iams_core::model::{ChangeRequest, ClientKind, OAuthClient, Opening, Role, User};
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
@@ -62,6 +62,7 @@ pub struct Rules {
     admin_session_max_age: u64,
     admin_requires_passkey: bool,
     admin_requires_dpop: bool,
+    admin_requires_approval: bool,
     admin_same_network: SameNetwork,
     admin_idle_max: u64,
     admin_url: Option<String>,
@@ -97,6 +98,7 @@ impl Rules {
             admin_session_max_age: config.admin_session_max_age,
             admin_requires_passkey: config.admin_requires_passkey,
             admin_requires_dpop: config.admin_requires_dpop,
+            admin_requires_approval: config.admin_requires_approval,
             admin_same_network: config.admin_same_network,
             admin_idle_max: config.admin_idle_max,
             admin_url: config.admin_url.clone(),
@@ -119,6 +121,9 @@ const TICKET: &[u8] = b"iams/ticket/v1";
 const CODE: &[u8] = b"iams/code/v1";
 const REFRESH: &[u8] = b"iams/refresh/v1";
 const LINK: &[u8] = b"iams/alert-link/v1";
+const APPROVAL: &[u8] = b"iams/approval/v1";
+/// Until then, somebody has to approve a change or it won't be made.
+const APPROVAL_TTL_SECS: u64 = 24 * 60 * 60;
 /// Why a password is wrong that could not be read at all.
 pub const UNREADABLE: &str = "unreadable";
 /// Sealed text starts with this, which isn't base64url.
@@ -198,6 +203,21 @@ impl Grant {
     }
 }
 
+/// What an administrator has asked for, and what everything looked like then.
+#[derive(Serialize, Deserialize)]
+struct Asked {
+    id: String,
+    user: UserId,
+    /// Of the account, as it was. Whatever has happened to it since, its owner
+    /// saying "this wasn't me" for example, makes the request worthless.
+    serial: u64,
+    change: Opening,
+    by: UserId,
+    /// The same for the account of whoever asked.
+    by_serial: u64,
+    at: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct CodeGrant {
     redirect_uri: String,
@@ -215,6 +235,8 @@ enum About<'a> {
     Account(UserId, &'a BTreeSet<Change>, &'a [Role]),
     /// The secret of an application.
     Client(&'a str),
+    /// Saying yes to a request.
+    Approval(&'a str),
 }
 
 impl About<'_> {
@@ -233,6 +255,7 @@ impl About<'_> {
                     })
             }
             Self::Client(id) => path == format!("/admin/v1/clients/{id}/rotate-secret"),
+            Self::Approval(id) => path == format!("/admin/v1/approvals/{id}/approve"),
         }
     }
 
@@ -261,6 +284,7 @@ impl About<'_> {
             Self::New(kind, id) => format!("new {kind}: {id}"),
             Self::Account(id, changes, _) => format!("{id}: {changes:?}"),
             Self::Client(id) => format!("secret of {id}"),
+            Self::Approval(id) => format!("approval of {id}"),
         }
     }
 }
@@ -1375,12 +1399,39 @@ impl LocalAuthority {
     // ---- records -------------------------------------------------------
 
     fn log_change(&self, by: String, record: &impl Record, what: &str) -> Result<(), Refusal> {
+        self.log_change_for(by, None, record, what)
+    }
+
+    fn log_change_for(
+        &self,
+        by: String,
+        asked_by: Option<UserId>,
+        record: &impl Record,
+        what: &str,
+    ) -> Result<(), Refusal> {
         let (kind, id) = record.describe();
+        let mut event = Event::new(by, "record.signed", Outcome::Success)
+            .target(id)
+            .detail("kind", kind)
+            .detail("changes", what);
+        if let Some(id) = asked_by {
+            event = event.detail("asked_by", id);
+        }
+        self.log(event)
+    }
+
+    /// Nobody has a reason to touch an account that is a decoy, administrators
+    /// included.
+    fn look_out_for_decoys(&self, user: &User, by: &str) -> Result<(), Refusal> {
+        if !self.decoys.is_account(user.id) {
+            return Ok(());
+        }
         self.log(
-            Event::new(by, "record.signed", Outcome::Success)
-                .target(id)
-                .detail("kind", kind)
-                .detail("changes", what),
+            Self::decoy_used("account", None)
+                .tenant(user.tenant_id)
+                .target(user.id)
+                .detail("username", &user.username)
+                .detail("changed_by", by),
         )
     }
 
@@ -1644,10 +1695,67 @@ impl LocalAuthority {
                     let about = About::Account(user.id, changes, &caller.roles);
                     self.check_possession(caller, &claims, &about)?;
                     self.may_administrate(user, changes, caller, &claims)?;
+                    if self.rules.read().admin_requires_approval
+                        && changes.iter().any(Change::opens_a_door)
+                    {
+                        return Err(Refusal::forbidden("do without a second administrator"));
+                    }
                 }
                 Ok(claims.sub.to_string())
             }
+            Proof::Approval {
+                request,
+                asked_by,
+                approved_by: caller,
+            } => {
+                let claims = self.check_caller(caller)?;
+                let request: Asked = self
+                    .open(APPROVAL, request)
+                    .ok_or_else(|| Refusal::forbidden("make up a request"))?;
+                self.check_possession(caller, &claims, &About::Approval(&request.id))?;
+                self.may_administrate(user, changes, caller, &claims)?;
+                if request.by == claims.sub {
+                    return Err(Refusal::forbidden("have only one administrator"));
+                }
+                self.check_request(&request, asked_by, user, after, changes)?;
+                Ok(claims.sub.to_string())
+            }
         }
+    }
+
+    /// Whether this is what was asked for, and nothing has happened since that
+    /// speaks against it.
+    fn check_request(
+        &self,
+        request: &Asked,
+        asked_by: &User,
+        user: &User,
+        after: &User,
+        changes: &BTreeSet<Change>,
+    ) -> Result<(), Refusal> {
+        let something_else = || Refusal::forbidden("have one change approved and make another");
+        if (request.user, request.by) != (user.id, asked_by.id) {
+            return Err(something_else());
+        }
+        self.current(asked_by)?;
+        let now = self.now();
+        if now.saturating_sub(request.at) >= APPROVAL_TTL_SECS
+            || request.at < self.rules.read().sign_ins_since
+            || (request.serial, request.by_serial) != (user.card.serial, asked_by.card.serial)
+        {
+            return Err(Refusal::Outdated);
+        }
+        let mut wanted = user.clone();
+        request.change.apply(&mut wanted, now);
+        let doors = |changes: &BTreeSet<Change>| -> BTreeSet<Change> {
+            let all = changes.iter().copied();
+            all.filter(Change::opens_a_door).collect()
+        };
+        let asked_for = records::changes(user, &wanted, now).map_err(Refusal::forbidden)?;
+        if doors(&asked_for) != doors(changes) || wanted.email != after.email {
+            return Err(something_else());
+        }
+        Ok(())
     }
 
     /// The account API.
@@ -1776,6 +1884,7 @@ impl LocalAuthority {
         proof: Proof,
     ) -> Result<Box<User>, Refusal> {
         let (now, mut after) = (self.now(), after);
+        let mut asked_by = None;
         let (by, what) = if let Some(before) = before {
             self.current(&before)?;
             let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
@@ -1784,13 +1893,15 @@ impl LocalAuthority {
                 return Ok(after);
             }
             let by = self.may_change(&before, &after, &changes, &proof)?;
-            if self.decoys.is_account(before.id) && matches!(proof, Proof::Token(_)) {
-                let event = Self::decoy_used("account", None)
-                    .tenant(before.tenant_id)
-                    .target(before.id)
-                    .detail("username", &before.username)
-                    .detail("changed_by", &by);
-                self.log(event)?;
+            match &proof {
+                Proof::Token(_) => self.look_out_for_decoys(&before, &by)?,
+                Proof::Approval {
+                    asked_by: first, ..
+                } => {
+                    asked_by = Some(first.id);
+                    self.look_out_for_decoys(&before, &by)?;
+                }
+                _ => {}
             }
             let names: Vec<_> = changes.iter().map(ToString::to_string).collect();
             (by, names.join(", "))
@@ -1817,9 +1928,49 @@ impl LocalAuthority {
         }
         records::sign(&self.records, &mut *after, now);
         if !matches!(proof, Proof::Setup) {
-            self.log_change(by, &*after, &what)?;
+            self.log_change_for(by, asked_by, &*after, &what)?;
         }
         Ok(after)
+    }
+
+    pub(super) fn ask_for_change(
+        &self,
+        user: Box<User>,
+        change: Opening,
+        proof: Proof,
+    ) -> Result<ChangeRequest, Refusal> {
+        let Proof::Token(caller) = proof else {
+            return Err(Refusal::forbidden("do without an administrator"));
+        };
+        self.current(&user)?;
+        let (now, mut after) = (self.now(), user.clone());
+        change.apply(&mut after, now);
+        let changes = records::changes(&user, &after, now).map_err(Refusal::forbidden)?;
+        let claims = self.check_caller(&caller)?;
+        let about = About::Account(user.id, &changes, &caller.roles);
+        self.check_possession(&caller, &claims, &about)?;
+        self.may_administrate(&user, &changes, &caller, &claims)?;
+        self.look_out_for_decoys(&user, &claims.sub.to_string())?;
+        let asked = Asked {
+            id: b64::encode(*random::bytes::<16>()),
+            user: user.id,
+            serial: user.card.serial,
+            change: change.clone(),
+            by: claims.sub,
+            by_serial: caller.user.card.serial,
+            at: now,
+        };
+        Ok(ChangeRequest {
+            id: asked.id.clone(),
+            tenant_id: user.tenant_id,
+            user_id: user.id,
+            change,
+            asked_by: asked.by,
+            asked_at: now,
+            expires_at: now + APPROVAL_TTL_SECS,
+            serials: (asked.serial, asked.by_serial),
+            sealed: self.seal(APPROVAL, &asked),
+        })
     }
 
     pub(super) fn saved(&self, user: Box<User>) -> Result<(), Refusal> {

@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    Tenant, User,
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{LoginGate, Redemption, Store, StoreError};
@@ -35,6 +36,8 @@ struct Durable {
     roles: HashMap<RoleId, Role>,
     clients: HashMap<String, OAuthClient>,
     refresh: HashMap<String, RefreshToken>,
+    #[serde(default)]
+    requests: HashMap<String, ChangeRequest>,
 }
 
 #[derive(Debug, Default)]
@@ -496,6 +499,38 @@ impl Store for MemoryStore {
         })
     }
 
+    async fn create_change_request(&self, request: ChangeRequest) -> Result<(), StoreError> {
+        self.mutate(|d| {
+            if d.requests.contains_key(&request.id) {
+                return Err(StoreError::Conflict("change request".into()));
+            }
+            d.requests.insert(request.id.clone(), request);
+            Ok(())
+        })
+    }
+
+    async fn change_request(&self, id: &str) -> Result<Option<ChangeRequest>, StoreError> {
+        Ok(self.durable.read().requests.get(id).cloned())
+    }
+
+    async fn list_change_requests(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Vec<ChangeRequest>, StoreError> {
+        let d = self.durable.read();
+        let theirs = d.requests.values().filter(|r| r.tenant_id == tenant);
+        let mut all: Vec<_> = theirs.cloned().collect();
+        all.sort_by(|a, b| (a.asked_at, &a.id).cmp(&(b.asked_at, &b.id)));
+        Ok(all)
+    }
+
+    async fn delete_change_request(&self, id: &str) -> Result<bool, StoreError> {
+        if !self.durable.read().requests.contains_key(id) {
+            return Ok(false);
+        }
+        self.mutate(|d| Ok(d.requests.remove(id).is_some()))
+    }
+
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let mut removed = 0;
         {
@@ -507,9 +542,10 @@ impl Store for MemoryStore {
             removed += before - (e.pending.len() + e.codes.len());
         }
         removed += self.mutate(|d| {
-            let before = d.refresh.len();
+            let before = d.refresh.len() + d.requests.len();
             d.refresh.retain(|_, t| t.expires_at > now);
-            Ok(before - d.refresh.len())
+            d.requests.retain(|_, r| r.expires_at > now);
+            Ok(before - (d.refresh.len() + d.requests.len()))
         })?;
         Ok(removed)
     }

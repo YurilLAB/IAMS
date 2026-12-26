@@ -434,6 +434,7 @@ pub(crate) enum Beyond {
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
+    "admin.approval_refused",
     "attack.started",
     "attack.ended",
     "auth.held_back",

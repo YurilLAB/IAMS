@@ -531,7 +531,13 @@ async fn administrators_hear_about_what_their_account_does() {
                 .is_success()
         );
     }
-    assert_eq!(inbox.take(), [did("disabled the account bob")]);
+    assert_eq!(
+        inbox.take(),
+        [
+            did("disabled the account bob"),
+            did("enabled the account bob")
+        ]
+    );
 
     let tok = token(&t, "admin", "recovery").await;
     send(

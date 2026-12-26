@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    Attempts, AuthCode, Browser, ClientKind, LoginStage, OAuthClient, Passkey,
-    PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User, UserStatus,
+    Attempts, AuthCode, Browser, ChangeRequest, ClientKind, LoginStage, OAuthClient, Opening,
+    Passkey, PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User, UserStatus,
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
@@ -38,6 +38,7 @@ where
     pending(make().await).await;
     codes(make().await).await;
     refresh(make().await).await;
+    change_requests(make().await).await;
     purge(make().await).await;
     concurrent_single_use(make().await).await;
     concurrent_reservations(make().await).await;
@@ -403,6 +404,46 @@ async fn clients(s: S) {
         s.update_client(mk("ghost", t.id)).await,
         Err(StoreError::NotFound)
     );
+}
+
+async fn change_requests(s: S) {
+    let (t, other) = (with_tenant(&s, "acme").await, with_tenant(&s, "beta").await);
+    let mk = |id: &str, tenant: &Tenant, asked_at, change| ChangeRequest {
+        id: id.into(),
+        tenant_id: tenant.id,
+        user_id: UserId::generate(),
+        change,
+        asked_by: UserId::generate(),
+        asked_at,
+        expires_at: asked_at + 100,
+        serials: (3, 4),
+        sealed: format!("sealed {id}"),
+    };
+    let role = RoleId::generate();
+    let email = "new@acme.example".to_string();
+    let later = mk("a", &t, 20, Opening::Role { role });
+    let first = mk("b", &t, 10, Opening::Email { email });
+    let theirs = mk("c", &other, 5, Opening::MfaReset);
+    let enable = mk("d", &t, 20, Opening::Enable);
+    for r in [&later, &first, &theirs, &enable] {
+        s.create_change_request(r.clone()).await.unwrap();
+        assert_eq!(s.change_request(&r.id).await.unwrap().as_ref(), Some(r));
+    }
+    let again = s.create_change_request(mk("a", &t, 30, Opening::Enable));
+    assert!(matches!(again.await, Err(StoreError::Conflict(_))));
+    let all = s.list_change_requests(t.id).await.unwrap();
+    assert_eq!(all, [first, later, enable]);
+
+    // Two at once: one of them has removed it.
+    let (x, y) = tokio::join!(s.delete_change_request("a"), s.delete_change_request("a"));
+    assert_ne!(x.unwrap(), y.unwrap());
+    assert!(!s.delete_change_request("a").await.unwrap());
+    assert_eq!(s.change_request("a").await.unwrap(), None);
+
+    assert_eq!(s.purge_expired(110).await.unwrap(), 2);
+    let all = s.list_change_requests(t.id).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, "d");
 }
 
 async fn pending(s: S) {

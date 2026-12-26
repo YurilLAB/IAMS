@@ -84,6 +84,7 @@ fn weight(record: &Record) -> usize {
     [
         "attack.ended",
         "auth.held_back",
+        "admin.approval_refused",
         "attack.started",
         "authz.escalation_blocked",
         "oauth.code_replay",
@@ -105,6 +106,7 @@ fn subject(records: &[Record]) -> String {
         Some("decoy.used") => "somebody has used a decoy",
         Some("oauth.refresh_reuse" | "oauth.code_replay") => "a sign-in may have been stolen",
         Some("authz.escalation_blocked") => "an administrator wanted more than they may have",
+        Some("admin.approval_refused") => "an administrator has refused a change",
         Some("attack.ended") => "the attack is over",
         _ => "somebody is trying passwords",
     };
@@ -162,6 +164,18 @@ fn describe(record: &Record) -> String {
             "A sign-in of account {account} to application {} was used a second time{from}. Two \
              have it, and one of them has stolen it. It was ended.",
             record.actor,
+        ),
+        "admin.approval_refused" => format!(
+            "Administrator {} has refused what administrator {} asked for: {} for account \
+             {account}. If they had a reason not to trust it, find out who wanted it.",
+            record.actor,
+            detail("asked_by"),
+            match detail("action").as_str() {
+                "mfa_reset" => "a reset of two-step verification",
+                "email" => "another e-mail address",
+                "role" => "another role",
+                _ => "enabling it again",
+            },
         ),
         "authz.escalation_blocked" => format!(
             "Administrator {} tried{from} to give somebody the permission {}, which they don't \

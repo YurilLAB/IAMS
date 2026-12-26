@@ -233,6 +233,22 @@ pub(super) enum Change {
     LinksCut,
 }
 
+impl Change {
+    /// Whether an administrator can be made to do this for somebody else, who
+    /// then goes on from there. See [`Opening`](iams_core::model::Opening).
+    pub(super) fn opens_a_door(&self) -> bool {
+        matches!(
+            self,
+            Self::TotpRemoved
+                | Self::PasskeyRemoved
+                | Self::RecoveryCodesCleared
+                | Self::Email
+                | Self::RoleGiven(_)
+                | Self::Enabled
+        )
+    }
+}
+
 impl fmt::Display for Change {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

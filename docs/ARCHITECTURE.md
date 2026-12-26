@@ -396,6 +396,30 @@ itself.
 - Actions on another account (disable, enable, unlock, MFA reset, role
   removal, a new e-mail address) also require the caller to hold every permission the target holds.
 
+## Changes that take two administrators
+
+```text
+first administrator ─► POST .../mfa/reset ─► authority: may they? ─► sealed request ─► store
+                                                                        ├─► mail to the owner
+                                                                        └─► mail to the others
+second administrator ─► POST /approvals/{id}/approve ─► authority: request + token ─► signed account
+```
+
+With `admin_require_approval`, the authority signs none of the changes in
+`Change::opens_a_door` for one administrator alone. `ask_for_change` checks the first
+one by the usual rules and seals what they want (`Opening`), who they are, and the
+serial numbers of both accounts. `Proof::Approval` is that together with the token of
+somebody else, who has to pass the same rules. The account has to come out exactly as
+asked for.
+
+The serial numbers make a request worthless as soon as one of the accounts is signed
+again: the owner has pressed the button in the e-mail, the administrator has been
+signed out, disabled or relieved of a role, or it has been carried out. Nothing has to
+be remembered for that.
+
+In the store, a request is also there in the clear (`ChangeRequest`), for the list.
+That part decides nothing.
+
 ## Tokens that go with something
 
 A bearer token works for whoever has it. Two things tie a token to its owner:

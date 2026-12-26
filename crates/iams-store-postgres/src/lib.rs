@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use iams_core::model::{
-    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    Tenant, User,
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{LoginGate, Redemption, Store, StoreError, TenantId, UserId};
@@ -30,7 +31,10 @@ use sqlx_core::types::Json;
 use sqlx_postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
 
 /// Ordered, append-only schema migrations.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_change_requests.sql")),
+];
 
 /// What a running server does with each table.
 const RIGHTS: &[(&str, &str)] = &[
@@ -43,6 +47,7 @@ const RIGHTS: &[(&str, &str)] = &[
     ("pending_authorizations", "SELECT, INSERT, UPDATE, DELETE"),
     ("auth_codes", "SELECT, INSERT, UPDATE, DELETE"),
     ("refresh_tokens", "SELECT, INSERT, UPDATE, DELETE"),
+    ("change_requests", "SELECT, INSERT, DELETE"),
 ];
 
 /// Authorization codes are kept this long past expiry so a late replay is
@@ -908,6 +913,56 @@ impl Store for PostgresStore {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
+    // ---- changes that wait for approval --------------------------------
+    async fn create_change_request(&self, request: ChangeRequest) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO change_requests (id, tenant_id, asked_at, expires_at, data)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&request.id)
+        .bind(request.tenant_id.0)
+        .bind(ts(request.asked_at))
+        .bind(ts(request.expires_at))
+        .bind(json(&request))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn change_request(&self, id: &str) -> Result<Option<ChangeRequest>, StoreError> {
+        query("SELECT data FROM change_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?
+            .map(|r| decode(&r))
+            .transpose()
+    }
+
+    async fn list_change_requests(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Vec<ChangeRequest>, StoreError> {
+        query("SELECT data FROM change_requests WHERE tenant_id = $1 ORDER BY asked_at, id")
+            .bind(tenant.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    async fn delete_change_request(&self, id: &str) -> Result<bool, StoreError> {
+        let done = query("DELETE FROM change_requests WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
     // ---- housekeeping --------------------------------------------------
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let now = ts(now);
@@ -923,6 +978,7 @@ impl Store for PostgresStore {
                 now - CODE_REPLAY_WINDOW,
             ),
             ("DELETE FROM refresh_tokens WHERE expires_at <= $1", now),
+            ("DELETE FROM change_requests WHERE expires_at <= $1", now),
         ] {
             removed += query(sql)
                 .bind(cutoff)

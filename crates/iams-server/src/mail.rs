@@ -260,6 +260,9 @@ impl Inner {
                 | AlertKind::SignInCode { .. }
                 | AlertKind::AdminAction { .. }
                 | AlertKind::TokenElsewhere
+                | AlertKind::MfaResetAsked
+                | AlertKind::EmailChangeAsked { .. }
+                | AlertKind::ApprovalWanted { .. }
         ) {
             return false;
         }
@@ -513,6 +516,27 @@ fn wording(alert: &Alert) -> (String, String, bool) {
                 .into(),
             true,
         ),
+        AlertKind::MfaResetAsked => (
+            format!("Did you ask for help signing in to {org}?"),
+            "An administrator has been asked to remove the passkeys, authenticator app and \
+             recovery codes from your account. Another one has to approve it before anything \
+             happens."
+                .into(),
+            false,
+        ),
+        AlertKind::EmailChangeAsked { to } => (
+            format!("Did you ask for another e-mail address at {org}?"),
+            format!(
+                "An administrator has been asked to change the e-mail address of your account to \
+                 {to}. Another one has to approve it before anything happens."
+            ),
+            false,
+        ),
+        AlertKind::ApprovalWanted { what, by, .. } => (
+            format!("{by} needs your approval at {org}"),
+            format!("{by} asks to {what}. That takes a second administrator, and you can be one."),
+            false,
+        ),
     }
 }
 
@@ -532,11 +556,34 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
             rows.push(("IP address", ip.clone()));
         }
     }
+    if let AlertKind::ApprovalWanted { until, .. } = &alert.kind {
+        rows[0].0 = "Your account";
+        rows.push(("Decide before", when::describe(*until, zone)));
+    }
     let (if_you, if_not, button) = if breached {
         (
             "",
             "Change it now. Everyone signed in to your account, including you, will be signed out.",
-            "Change my password",
+            Some("Change my password"),
+        )
+    } else if matches!(alert.kind, AlertKind::ApprovalWanted { .. }) {
+        (
+            "Before you approve it, ask the person whose account it is, face to face or on a \
+             number you already had. Don't go by a call or message that you got: voices, faces \
+             and ways of writing can be imitated.",
+            "Approve or refuse it with the tool you use to manage accounts. If you do nothing, \
+             nothing will change.",
+            None,
+        )
+    } else if matches!(
+        alert.kind,
+        AlertKind::MfaResetAsked | AlertKind::EmailChangeAsked { .. }
+    ) {
+        (
+            "If you did, there is nothing to do.",
+            "If you didn't, somebody pretends to be you. Press the button, and it won't happen: \
+             that ends the request and signs everyone out of your account.",
+            Some("I didn't ask for this"),
         )
     } else if matches!(alert.kind, AlertKind::SignInCode { .. }) {
         (
@@ -544,20 +591,26 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
              even if they say they are from support, is trying to break in.",
             "If it wasn't you, somebody knows your password. They can't get in without the code. \
              Change your password now, here and everywhere else you use it.",
-            "This wasn't me",
+            Some("This wasn't me"),
         )
     } else {
         (
             "If this was you, there is nothing to do.",
             "If it wasn't you, sign everyone out of your account now. You can then change your \
              password and remove anything that was added.",
-            "This wasn't me",
+            Some("This wasn't me"),
         )
     };
-    let safety = format!(
-        "The link works for 7 days and only ever opens {issuer}. Check that address before you \
-         type your password. Nobody from support will ask for your password or a recovery code."
-    );
+    let safety = match button {
+        Some(_) => format!(
+            "The link works for 7 days and only ever opens {issuer}. Check that address before \
+             you type your password. Nobody from support will ask for your password or a recovery \
+             code."
+        ),
+        None => {
+            "There is nothing to click in this message, on purpose: open the tool yourself.".into()
+        }
+    };
 
     let list: String = rows.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
     let first = if if_you.is_empty() {
@@ -565,9 +618,10 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     } else {
         format!("{if_you}\n\n")
     };
+    let link = button.map(|b| format!("{b}:\n{}\n\n", alert.link));
     let text = format!(
-        "{what}\n\n{list}\n{first}{if_not}\n\n{button}:\n{}\n\n{safety}\n",
-        alert.link
+        "{what}\n\n{list}\n{first}{if_not}\n\n{}{safety}\n",
+        link.unwrap_or_default()
     );
 
     let cells: String = rows
@@ -590,6 +644,14 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     } else {
         format!("<p style=\"margin:0 0 8px\">{if_you}</p>")
     };
+    let button = button.map(|b| {
+        format!(
+            "<a href=\"{}\" style=\"display:block;padding:14px 16px;border-radius:8px;background:#b91c1c;\
+             color:#ffffff;font-weight:600;text-align:center;text-decoration:none\">{}</a>",
+            esc(&alert.link),
+            esc(b)
+        )
+    });
     // Inline styles and tables: what mail apps on phones and desktops agree on.
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -605,15 +667,13 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
          <p style=\"margin:0 0 16px\">{what}</p>\
          <table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:0 0 16px;font-size:15px\">{cells}</table>\
          {first}<p style=\"margin:0 0 20px\">{if_not}</p>\
-         <a href=\"{link}\" style=\"display:block;padding:14px 16px;border-radius:8px;background:#b91c1c;\
-         color:#ffffff;font-weight:600;text-align:center;text-decoration:none\">{button}</a>\
+         {button}\
          <p style=\"margin:20px 0 0;font-size:13px;color:#475569\">{safety}</p>\
          </td></tr></table></td></tr></table></body></html>",
         subject = esc(&subject),
         what = esc(&what),
         if_not = esc(if_not),
-        link = esc(&alert.link),
-        button = esc(button),
+        button = button.unwrap_or_default(),
         safety = esc(&safety),
     );
     Rendered {
@@ -661,28 +721,34 @@ mod tests {
             AlertKind::RecoveryCodesReplaced,
             AlertKind::MfaReset,
             AlertKind::EmailChanged,
-            AlertKind::AdminAction { what: evil },
+            AlertKind::AdminAction { what: evil.clone() },
             AlertKind::TokenElsewhere,
+            AlertKind::MfaResetAsked,
+            AlertKind::EmailChangeAsked { to: evil.clone() },
+            AlertKind::ApprovalWanted {
+                what: evil.clone(),
+                by: evil,
+                until: 1_800_086_400,
+            },
         ]
     }
 
     #[test]
-    fn every_alert_has_the_facts_and_exactly_one_link() {
+    fn every_alert_has_the_facts_and_no_more_than_one_link() {
         for kind in all_kinds() {
             let a = alert(kind.clone());
             let m = render(&a, "https://id.example.com", &TimeZone::UTC);
+            // An approval is the last thing to give by clicking on something.
+            let links = usize::from(!matches!(kind, AlertKind::ApprovalWanted { .. }));
             assert!(m.subject.contains("Acme"), "{kind:?}");
             for part in [&m.text, &m.html] {
                 assert!(part.contains("15 January 2027 at 8:00 am UTC"), "{kind:?}");
                 assert!(part.contains("bob"), "{kind:?}");
-                assert_eq!(part.matches(&a.link).count(), 1, "{kind:?}");
+                assert_eq!(part.matches(&a.link).count(), links, "{kind:?}");
             }
             // Names and headers are other people's input.
-            assert_eq!(m.html.matches("<a ").count(), 1, "{kind:?}");
-            assert_eq!(
-                m.html.matches("href=").count(),
-                1 + usize::from(m.html.contains("href=//evil"))
-            );
+            assert_eq!(m.html.matches("<a ").count(), links, "{kind:?}");
+            assert_eq!(m.html.matches("href=\"").count(), links, "{kind:?}");
             assert!(!m.html.contains("<b>") && !m.html.contains("<script"));
             assert!(!m.text.contains("Mozilla"), "never quote the header");
         }

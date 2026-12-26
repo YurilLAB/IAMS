@@ -63,6 +63,7 @@ fn with_context<R>(
         token,
         username: &link.user.username,
         when: &when::describe(link.at, &s.time_zone),
+        is_request: link.is_about_a_request(),
     })
 }
 
