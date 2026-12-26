@@ -25,6 +25,10 @@ use serde_json::{Value, json};
 
 #[path = "common/old_kernel.rs"]
 mod old_kernel;
+#[path = "common/ports.rs"]
+mod ports;
+
+use ports::free_port;
 
 const PASSWORD: &str = "correct-horse-7f3a91c2e8";
 const NEW: &str = "replacement-phrase-c61e90d7";
@@ -78,9 +82,8 @@ fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
 impl Site {
     fn new(server: &str, sections: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let any = TcpListener::bind("127.0.0.1:0").unwrap();
         let site = Self {
-            port: any.local_addr().unwrap().port(),
+            port: free_port(),
             dir,
             server: server.into(),
             sections: sections.into(),
@@ -952,9 +955,7 @@ fn only_one_server_uses_a_data_folder() {
     let mut site = Site::new("", "");
     let first = site.start();
     let port = site.port;
-    let any = TcpListener::bind("127.0.0.1:0").unwrap();
-    site.port = any.local_addr().unwrap().port();
-    drop(any);
+    site.port = free_port();
     let mut second = site.launch();
     let started = Instant::now();
     assert!(!second.ended().success());

@@ -8,12 +8,15 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use iams_core::password::PasswordHasher;
+
+#[path = "common/ports.rs"]
+mod ports;
 
 const PASSWORD: &str = "correct-horse-7f3a91c2e8";
 const WRONG: &str = "mistyped-other-site-5d0b44aa";
@@ -126,10 +129,7 @@ fn search(memory: &File, pid: u32, secrets: &[&str]) -> Vec<usize> {
 #[test]
 fn passwords_do_not_stay_in_memory() {
     let dir = tempfile::tempdir().unwrap();
-    let port = {
-        let any = TcpListener::bind("127.0.0.1:0").unwrap();
-        any.local_addr().unwrap().port()
-    };
+    let port = ports::free_port();
     let list = dir.path().join("list.txt");
     std::fs::write(&list, format!("{}:3\n", "0".repeat(40))).unwrap();
     let config = dir.path().join("iams.toml");
