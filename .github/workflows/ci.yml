@@ -63,6 +63,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
+      # Some of it only root can look at, or only happens to root.
+      - run: cargo test -p iams-server --test isolation --locked
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+
+  service:
+    name: systemd service
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p iams-server
+      - name: install it as described in the file
+        run: |
+          cat > iams.toml <<'END'
+          [server]
+          issuer = "http://localhost:8080"
+          bind = "127.0.0.1:8080"
+          data_dir = "/var/lib/iams/data"
+          isolation = "require"
+          [[tenants]]
+          slug = "acme"
+          name = "Acme"
+          END
+          sed -n 's/^#   sudo /sudo /p' deploy/iams.service > install.sh
+          bash -ex install.sh
+      - name: try it
+        run: bash -ex deploy/test-service.sh
+      - if: always()
+        run: sudo journalctl -u iams --no-pager -o cat
 
   audit:
     name: dependency audit
