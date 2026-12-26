@@ -28,7 +28,7 @@ use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
 use iams_server::records::Unsigned;
-use iams_server::runtime::{Held, StartupError};
+use iams_server::runtime::{Held, KeySettings, StartupError};
 use iams_server::{admin_router, files, find, isolation, keystore, router, runtime, when};
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
@@ -191,16 +191,9 @@ enum AuditCommand {
 
 /// `iams sign-records`
 async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
-    let server = &cfg.server;
     let master_key = master_key_credential(cfg)?;
-    let (held, _) = runtime::open_keys(
-        &server.data_dir,
-        master_key.as_deref(),
-        server.signing_alg,
-        server.audit_fsync,
-        runtime::rules(cfg),
-    )
-    .map_err(|e| e.to_string())?;
+    let settings = KeySettings::new(cfg, master_key, NonZeroUsize::MIN);
+    let (held, _) = runtime::open_keys(settings).map_err(|e| e.to_string())?;
     let store = runtime::open_store(cfg, None).await;
     let store = store.map_err(|e| e.to_string())?;
     let (unsigned, genuine) = Unsigned::find(store.as_ref(), &held.records)
@@ -839,7 +832,8 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     }
     let machine = Machine::look();
     let listeners = bind(&cfg)?;
-    let mut opened = isolation::open(&cfg).map_err(|e| e.to_string())?;
+    let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
+    let mut opened = isolation::open(&cfg, at_once).map_err(|e| e.to_string())?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         // The runtime would work this out from files it can't read any more.
@@ -847,7 +841,6 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     }
     isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
-    let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
     let server = run_server(cfg, opened.held, opened.file_store, listeners, at_once);
     let result = runtime.block_on(server);
     // In this order: whatever is still going on may have to be recorded.

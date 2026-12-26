@@ -19,7 +19,7 @@ use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
 use iams_crypto::{Secret, b64};
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::AlertKind;
-use iams_oidc::authority::{Proof, Refusal, TotpAccepted, Which};
+use iams_oidc::authority::{Checked, Proof, Refusal, TotpAccepted, Typed, Which};
 use iams_oidc::bearer::Authenticated;
 use iams_oidc::{PasskeyPolicy, ProviderError, SCOPE_ACCOUNT};
 use serde::Deserialize;
@@ -156,9 +156,14 @@ async fn change_password(
     let mut user = before.clone();
     let checked = s
         .provider
-        .check_password(&user, Which::Current, &req.current_password, FLOW)
+        .check_password(
+            Some(&user),
+            Which::Current,
+            Typed::Readable(req.current_password),
+            FLOW,
+        )
         .await?;
-    let Ok(ticket) = checked else {
+    let Ok(Checked { ticket, .. }) = checked else {
         failed_proof(&s, &user, "account.password_change", ip).await?;
         return Err(ApiError::bad_request("current password is incorrect"));
     };

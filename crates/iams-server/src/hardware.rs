@@ -43,11 +43,12 @@ impl Machine {
     }
 
     /// How many passwords to check at the same time. More than there are cores
-    /// would take more memory without being any faster, and a quarter of the
-    /// memory is enough for this.
+    /// would take more memory without being any faster. A quarter of the memory
+    /// is enough for this: half of it for the key keeper, which checks
+    /// passwords, and half for the server, which checks applications.
     pub fn hashes_at_once(&self, memory_kib: u32) -> NonZeroUsize {
         let each = u64::from(memory_kib.max(1)) * 1024;
-        let fits = self.memory.map_or(u64::MAX, |all| all / 4 / each);
+        let fits = self.memory.map_or(u64::MAX, |all| all / 8 / each);
         let fits = usize::try_from(fits).unwrap_or(usize::MAX);
         NonZeroUsize::new(fits.min(self.cores.get())).unwrap_or(NonZeroUsize::MIN)
     }
@@ -207,8 +208,8 @@ mod tests {
         assert_eq!(at_once(4, 16 * 1024, 19 * 1024), 4);
         assert_eq!(at_once(2, 1024, 19 * 1024), 2);
         // Many cores, but a container with little memory.
-        assert_eq!(at_once(64, 1024, 19 * 1024), 13);
-        assert_eq!(at_once(64, 1024, 46 * 1024), 5);
+        assert_eq!(at_once(64, 1024, 19 * 1024), 6);
+        assert_eq!(at_once(64, 1024, 46 * 1024), 2);
         assert_eq!(at_once(4, 64, 19 * 1024), 1, "slowly is better than never");
         let unknown = Machine {
             memory: None,
@@ -229,7 +230,8 @@ mod tests {
         let all: Vec<_> = all.into_iter().map(|(s, ms)| timing(s, ms)).collect();
         let memory = |cores, mib| suggest(&machine(cores, mib), &all).unwrap().memory_kib;
         assert_eq!(memory(4, 4096), 46 * 1024);
-        assert_eq!(memory(4, 512), 19 * 1024);
+        assert_eq!(memory(4, 1024), 19 * 1024);
+        assert_eq!(memory(4, 512), 12 * 1024);
         assert_eq!(memory(4, 128), 7 * 1024);
         assert_eq!(memory(64, 128), 7 * 1024);
         assert_eq!(suggest(&machine(1, 1024), &[]), None);

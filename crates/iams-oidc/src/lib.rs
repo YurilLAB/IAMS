@@ -28,7 +28,7 @@ use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
 use serde::{Deserialize, Serialize};
 
-use authority::{Authority, Proof, Refusal, Which};
+use authority::{Authority, Checked, Leak, Proof, Refusal, Typed, Which};
 
 pub mod alert;
 pub mod authority;
@@ -281,44 +281,25 @@ impl Provider {
         Ok(())
     }
 
-    /// Check a password, off the async runtime. Returns a ticket for it, or
-    /// what is wrong.
+    /// Have a password checked, off the async runtime. Returns what follows from
+    /// it, or what is wrong. Without a user it is wrong, and takes as long to
+    /// find out.
     pub async fn check_password(
         &self,
-        user: &User,
+        user: Option<&User>,
         which: Which,
-        password: &str,
+        typed: Typed,
         flow: &str,
-    ) -> Result<Result<String, String>, ProviderError> {
-        let stored = match which {
-            Which::Current => user.password_hash.clone(),
-            Which::Previous => user.previous_password.as_ref().map(|p| p.hash.clone()),
-        };
-        let Some(stored) = stored else {
-            self.burn_password(password).await;
-            return Ok(Err("no_password".into()));
-        };
-        let (hasher, authority) = (self.hasher.clone(), self.authority.clone());
-        let (user, flow) = (Box::new(user.clone()), flow.to_string());
-        let password = Secret::from(password);
-        let answer = tokio::task::spawn_blocking(move || {
-            // The hard work is done here; only the authority can compare.
-            let derived = hasher.derive(&password, &stored);
-            let derived = derived.map(|d| b64::encode(&*d)).unwrap_or_default();
-            authority.check_password(user, which, derived, flow)
-        });
+    ) -> Result<Result<Checked, String>, ProviderError> {
+        let authority = self.authority.clone();
+        let (user, flow) = (user.cloned().map(Box::new), flow.to_string());
+        let answer =
+            tokio::task::spawn_blocking(move || authority.check_password(user, which, typed, flow));
         wrong_or(
             answer
                 .await
                 .map_err(|e| ProviderError::Internal(e.to_string()))?,
         )
-    }
-
-    /// Take as long as checking a password does.
-    pub async fn burn_password(&self, password: &str) {
-        let hasher = self.hasher.clone();
-        let password = Secret::from(password);
-        let _ = tokio::task::spawn_blocking(move || hasher.verify_dummy(&password)).await;
     }
 
     /// Check the secret of an application, off the async runtime.
@@ -376,28 +357,39 @@ impl Provider {
     }
 
     /// [`Self::screen_password`] for the password `user` has just signed in
-    /// with, which usually has been looked up before.
+    /// with, which usually has been looked up before. Only the authority knows
+    /// it.
     pub(crate) async fn screen_current_password(
         &self,
         user: &User,
-        password: &str,
+        leak: Option<Leak>,
     ) -> Result<Screening, ProviderError> {
-        let (Some(list), Some(hash)) = (self.breached.clone(), user.password_hash.clone()) else {
+        let (Some(list), Some(hash), Some(leak)) =
+            (self.breached.clone(), user.password_hash.clone(), leak)
+        else {
             return Ok(Screening::NotFound);
         };
         let (known, id, now) = (self.screened.clone(), user.id, self.now());
-        let password = Secret::from(password);
+        let authority = self.authority.clone();
         tokio::task::spawn_blocking(move || {
             // Asked first: if the list is replaced during the lookup, the
             // answer is filed under the old one and never used.
-            let Some(edition) = list.edition()? else {
-                return list.screen(&password);
-            };
-            if let Some(answer) = known.get(id, &hash, &edition, now) {
+            let edition = list.edition()?;
+            let known_for = |e: &String| known.get(id, &hash, e, now);
+            if let Some(answer) = edition.as_ref().and_then(known_for) {
                 return Ok(answer);
             }
-            let answer = list.screen(&password)?;
-            known.put(id, &hash, &edition, answer, now);
+            let answer = match list.near(leak.prefix)? {
+                None => Screening::Unavailable,
+                Some(near) => match authority.is_leaked(leak.id, near) {
+                    Ok(true) => Screening::Breached,
+                    Ok(false) => Screening::NotFound,
+                    Err(e) => return Err(std::io::Error::other(e)),
+                },
+            };
+            if let Some(edition) = edition {
+                known.put(id, &hash, &edition, answer, now);
+            }
             Ok(answer)
         })
         .await

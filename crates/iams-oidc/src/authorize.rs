@@ -4,6 +4,7 @@ use iams_core::model::{LoginStage, OAuthClient, PendingAuthorization};
 use iams_crypto::{hash, random};
 use serde::Deserialize;
 
+use crate::authority::Typing;
 use crate::passkey::PasskeyRequest;
 use crate::{ADMIN_SCOPES, Provider, ProviderError, SCOPE_ADMIN, parse_scopes, redirect_with};
 
@@ -50,6 +51,8 @@ pub enum AuthorizeOutcome {
         client_name: String,
         /// Set when passwordless sign-in should be offered.
         passkey: Option<PasskeyRequest>,
+        /// To encrypt the password with.
+        typing: Typing,
     },
     /// The client or redirect URI is invalid: show an error page and
     /// **never** redirect (RFC 6749 §4.1.2.1).
@@ -197,6 +200,7 @@ impl Provider {
         self.store.create_pending(pending.clone()).await?;
         Ok(AuthorizeOutcome::Login {
             passkey: self.passwordless_request(&pending),
+            typing: self.typing(&pending)?,
             pending: Box::new(pending),
             flow_secret,
             client_name: client.name,

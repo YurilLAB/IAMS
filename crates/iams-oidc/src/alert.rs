@@ -22,7 +22,7 @@ use iams_core::model::{LinkProofs, User};
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::hash;
 
-use crate::authority::{Proof, Refusal, Which};
+use crate::authority::{Checked, Proof, Refusal, Which};
 use crate::discovery::ALERT_PATH;
 use crate::login::FLOW_RETRIES;
 use crate::{Provider, ProviderError, SignInAlerts};
@@ -438,14 +438,14 @@ impl Provider {
             return Ok(Secured::Locked);
         };
         let mut proven = self
-            .check_password(&user, Which::Current, password, LINK_FLOW)
+            .check_password(Some(&user), Which::Current, password.into(), LINK_FLOW)
             .await?;
         if proven.is_err() && user.previous_password.is_some() {
             proven = self
-                .check_password(&user, Which::Previous, password, LINK_FLOW)
+                .check_password(Some(&user), Which::Previous, password.into(), LINK_FLOW)
                 .await?;
         }
-        let Ok(ticket) = proven else {
+        let Ok(Checked { ticket, .. }) = proven else {
             self.record(
                 event("account.secured", Outcome::Failure).detail("reason", "bad_password"),
             )?;

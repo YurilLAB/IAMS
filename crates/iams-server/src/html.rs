@@ -1,12 +1,14 @@
 //! Server-rendered sign-in pages. Every dynamic value is HTML-escaped.
 //!
-//! Browsers only expose passkeys to JavaScript, so there is exactly one
-//! script. It is a constant: allowed by its hash in the CSP, never containing
-//! request data (that travels in an escaped `data-` attribute), and only on
-//! pages that use a passkey. Everything else works without it.
+//! There are two scripts: browsers only expose passkeys to JavaScript, and
+//! passwords are encrypted for the key keeper before they are sent. They are
+//! constants: allowed by their hash in the CSP, never containing request data
+//! (that travels in escaped `data-` attributes), and only on pages that use
+//! them. Everything but passkeys works without them.
 
 use base64::Engine;
 use iams_crypto::hash::sha256;
+use iams_oidc::authority::Typing;
 use iams_oidc::discovery::{
     ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
     PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
@@ -15,6 +17,7 @@ use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
 
 const SCRIPT: &str = include_str!("passkey.js");
+const PASSWORD_SCRIPT: &str = include_str!("password.js");
 
 // Inputs are 16px because iPhones zoom in on anything smaller, and everything
 // that can be tapped is at least 44px high.
@@ -56,10 +59,11 @@ footer{margin-top:24px;font-size:12px;color:#64748b;text-align:center}";
 pub fn csp() -> String {
     let hash = |s: &str| base64::engine::general_purpose::STANDARD.encode(sha256(s));
     format!(
-        "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}'; img-src 'none'; \
-         frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}' 'sha256-{}'; \
+         img-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         hash(STYLE),
-        hash(SCRIPT)
+        hash(SCRIPT),
+        hash(PASSWORD_SCRIPT)
     )
 }
 
@@ -149,20 +153,24 @@ pub fn login(
     pending_id: &str,
     error: Option<&str>,
     passkey: Option<&PasskeyRequest>,
+    typing: &Typing,
 ) -> String {
     page(
         "Sign in",
         &format!(
             "<h1>Sign in</h1><p class=\"sub\">to continue to <strong>{client}</strong></p>{err}\
-             <form method=\"post\" action=\"{LOGIN_PATH}\">\
+             <form method=\"post\" action=\"{LOGIN_PATH}\" data-key=\"{key}\" data-for=\"{challenge}\">\
              <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
+             <input type=\"hidden\" name=\"sealed\">\
              <label for=\"username\">Username</label>\
              <input id=\"username\" name=\"username\" autocomplete=\"{autocomplete}\" required autofocus \
              autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" enterkeyhint=\"next\" maxlength=\"64\">\
              <label for=\"password\">Password</label>\
              <input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" \
              enterkeyhint=\"go\" required maxlength=\"1024\">\
-             <button type=\"submit\">Sign in</button></form>{passkey}",
+             <button type=\"submit\">Sign in</button></form><script>{PASSWORD_SCRIPT}</script>{passkey}",
+            key = esc(&typing.key),
+            challenge = esc(&typing.challenge),
             // "webauthn" lets the browser suggest a passkey in this field.
             autocomplete = if passkey.is_some() {
                 "username webauthn"
@@ -478,9 +486,17 @@ mod tests {
         );
     }
 
+    fn typing(text: &str) -> Typing {
+        Typing {
+            key: text.into(),
+            challenge: text.into(),
+        }
+    }
+
     #[test]
     fn pages_escape_client_names() {
-        let html = login("<img src=x onerror=alert(1)>", "p\"id", Some("<b>"), None);
+        let (name, evil) = ("<img src=x onerror=alert(1)>", typing("\"><b>"));
+        let html = login(name, "p\"id", Some("<b>"), None, &evil);
         assert!(!html.contains("<img"));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("value=\"p&quot;id\""));
@@ -491,7 +507,8 @@ mod tests {
     fn csp_hash_matches_inline_style() {
         let expected = base64::engine::general_purpose::STANDARD.encode(sha256(STYLE));
         assert!(csp().contains(&expected));
-        assert!(login("a", "b", None, None).contains(&format!("<style>{STYLE}</style>")));
+        let html = login("a", "b", None, None, &typing("k"));
+        assert!(html.contains(&format!("<style>{STYLE}</style>")));
         assert!(!csp().contains("unsafe-inline"));
     }
 
@@ -509,12 +526,19 @@ mod tests {
     }
 
     #[test]
-    fn the_only_script_is_the_hashed_constant() {
-        let expected = base64::engine::general_purpose::STANDARD.encode(sha256(SCRIPT));
-        assert!(csp().contains(&format!("script-src 'sha256-{expected}'")));
+    fn the_only_scripts_are_the_hashed_constants() {
+        let hash = |s| base64::engine::general_purpose::STANDARD.encode(sha256(s));
+        let (one, other) = (hash(SCRIPT), hash(PASSWORD_SCRIPT));
+        let allowed = format!("script-src 'sha256-{one}' 'sha256-{other}';");
+        assert!(csp().contains(&allowed));
         // The HTML parser would end the script here and the hash would differ.
-        assert!(!SCRIPT.contains("</"));
-        assert!(!login("a", "b", None, None).contains("<script"));
+        assert!(!SCRIPT.contains("</") && !PASSWORD_SCRIPT.contains("</"));
+        let html = login("a", "b", None, None, &typing("k"));
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(html.contains(&format!("<script>{PASSWORD_SCRIPT}</script>")));
+        // Both sides have to mean the same.
+        let purpose = std::str::from_utf8(iams_oidc::authority::TYPED_PASSWORD).unwrap();
+        assert!(PASSWORD_SCRIPT.contains(&format!("\"{purpose}\"")));
 
         // Names chosen by tenants and users reach the page only as escaped
         // attribute data, never inside the script or as markup.

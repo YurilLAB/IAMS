@@ -145,18 +145,20 @@ impl Site {
         records.iter().filter(|r| r.action == action).count()
     }
 
-    fn derived(&self, user: &User, password: &str) -> String {
-        let stored = user.password_hash.as_ref().unwrap();
-        b64::encode(&*self.h.p.hasher.derive(password, stored).unwrap())
+    fn check(&self, user: &User, which: Which, password: &str) -> Result<String, Refusal> {
+        let user = Some(Box::new(user.clone()));
+        let checked = self
+            .asks()
+            .check_password(user, which, password.into(), FLOW.into());
+        checked.map(|c| c.ticket)
     }
 
     fn password(&self, user: &User, flow: &str) -> String {
-        let derived = self.derived(user, PASSWORD);
-        let user = Box::new(user.clone());
-        let ticket = self
-            .asks()
-            .check_password(user, Which::Current, derived, flow.into());
-        ticket.unwrap()
+        let user = Some(Box::new(user.clone()));
+        let checked =
+            self.asks()
+                .check_password(user, Which::Current, PASSWORD.into(), flow.into());
+        checked.unwrap().ticket
     }
 
     /// What an application asks for, and the verifier for its code.
@@ -339,12 +341,7 @@ async fn proofs_do_not_keep() {
     let hash = s.p.hasher.hash("something new entirely").unwrap();
     changed.change_password(hash, s.clock.now(), true);
     let changed = s.signed(changed);
-    let old = &changed.previous_password.as_ref().unwrap().hash;
-    let derived = b64::encode(&*s.p.hasher.derive(PASSWORD, old).unwrap());
-    let user = Box::new(changed.clone());
-    let previous = s
-        .asks()
-        .check_password(user, Which::Previous, derived, FLOW.into());
+    let previous = s.check(&changed, Which::Previous, PASSWORD);
     let finished = finish(&previous.unwrap(), &changed);
     assert_eq!(forbidden(finished), "skip the second factor");
 }
@@ -513,11 +510,7 @@ async fn records_changed_in_the_store_count_for_nothing() {
             assert_eq!(all.len(), 3, "{what}");
         }
         // Nor is it of any use to show it to the authority.
-        let derived = s.derived(alice, PASSWORD);
-        let user = Box::new(changed.clone());
-        let checked = s
-            .asks()
-            .check_password(user, Which::Current, derived, FLOW.into());
+        let checked = s.check(&changed, Which::Current, PASSWORD);
         assert_eq!(forbidden(checked), "use an account it made up", "{what}");
         let signed = s.change(&changed, Proof::Nothing, |_| {});
         assert_eq!(forbidden(signed), "use an account it made up", "{what}");
@@ -595,11 +588,7 @@ async fn older_versions_of_an_account_do_not_come_back() {
 
     // Its signature is still fine. The store may well give it out again.
     assert!(is_genuine(s.authority.records_key(), &old));
-    let derived = s.derived(&old, PASSWORD);
-    let user = Box::new(old.clone());
-    let checked = s
-        .asks()
-        .check_password(user, Which::Current, derived, FLOW.into());
+    let checked = s.check(&old, Which::Current, PASSWORD);
     assert_eq!(checked, Err(Refusal::Outdated));
     let (request, _) = s.request(&["openid"]);
     let code = hash::fingerprint("mine");
@@ -617,15 +606,7 @@ async fn older_versions_of_an_account_do_not_come_back() {
 async fn passwords_and_codes_cannot_be_tried_without_end() {
     let s = site().await;
     let (alice, seed) = s.with_totp().await;
-    let guess = |password: &str| {
-        let derived = s.derived(&alice, password);
-        s.asks().check_password(
-            Box::new(alice.clone()),
-            Which::Current,
-            derived,
-            FLOW.into(),
-        )
-    };
+    let guess = |password: &str| s.check(&alice, Which::Current, password);
     // An honest server locks the account after five.
     let limit = 20;
     for n in 0..limit {
@@ -696,12 +677,7 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
     let hash = s.p.hasher.hash("something new entirely").unwrap();
     changed.change_password(hash, s.clock.now(), true);
     let changed = s.signed(changed);
-    let old = &changed.previous_password.as_ref().unwrap().hash;
-    let derived = b64::encode(&*s.p.hasher.derive(PASSWORD, old).unwrap());
-    let user = Box::new(changed.clone());
-    let previous = s
-        .asks()
-        .check_password(user, Which::Previous, derived, FLOW.into());
+    let previous = s.check(&changed, Which::Previous, PASSWORD);
     let next = check(Some(previous.unwrap()), FLOW, &changed);
     assert_eq!(forbidden(next), "skip the password");
     // Whoever has a passkey can't be asked for a code instead: codes can be

@@ -24,7 +24,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
-| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
+| **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
 | **Isolation** | On Linux, the process that talks to the internet can't start programs, read the keys, change the audit log or open other files. The keys are held by **a second process** that signs only ordinary, short-lived tokens. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
@@ -231,7 +231,29 @@ To save space, the file keeps 68 of the 160 bits of each hash. Every leaked pass
 is still found. The price is that about one in 140 billion others would be refused
 as well.
 
-### Passwords in memory
+### Who gets to see a password
+
+Usually everything between the browser and the password check does: the reverse
+proxy or load balancer that ends TLS, its log if somebody switches on too much of
+it, and the web server itself. Facebook and Twitter have both found passwords in
+their own logs, and holes in proxies have let strangers read pieces of their memory
+(Cloudbleed in 2017, CitrixBleed 2 in 2025).
+
+So the sign-in page encrypts the password in the browser, for the [key
+keeper](#limit-what-a-break-in-gets) alone. A copy of a sign-in is worth nothing: each page can be
+sent once, and all messages have the same length for ordinary passwords. This needs
+no set-up. Instances behind one load balancer need the same master key, as before.
+
+- Browsers without JavaScript, and scripts that fill in the form, still send the
+  password as it is, inside TLS. The audit log has the difference: `auth.password`
+  says `"sent": "encrypted"` or `"sent": "readable"`. If all your people use
+  ordinary browsers, look into readable ones.
+- It is no replacement for HTTPS. Whoever can change the page on its way can also
+  make it send the password to them. Passkeys are safe from that, too.
+- Changing a password (`/account/v1/password`, and the page behind an alert e-mail)
+  does not work this way yet.
+
+#### In memory
 
 A password has to be in memory while it is checked. IAMS makes sure that it doesn't
 stay there or get anywhere else:
@@ -333,7 +355,8 @@ library. On Linux, IAMS gives up in advance what an intruder would want to use:
   audit log. It has no network and can't open files. It checks passwords, codes
   and passkeys itself, and makes tokens only for people who have passed. So
   whoever takes over the server can't sign in as somebody who isn't signing in
-  at that time. A question that IAMS itself never asks is recorded as
+  at that time. Browsers encrypt passwords for this process, so reading along in
+  the server doesn't show them either. A question that IAMS itself never asks is recorded as
   `system.keeper_alarm`: treat it as a break-in.
 - **Writing to the store gives nobody any rights.** Accounts, roles and
   applications are signed by the key keeper. It signs changes only for their

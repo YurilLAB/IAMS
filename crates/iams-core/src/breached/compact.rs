@@ -33,7 +33,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 use sha1::{Digest, Sha1};
 
-use super::{Hash, invalid};
+use super::{Hash, Near, PREFIX_BITS, invalid};
 
 /// What every version starts with; the version is the digit that follows.
 pub(super) const MAGIC: [u8; 7] = *b"IAMSPWL";
@@ -200,23 +200,32 @@ impl CompactList {
         self.entry_len == OLD_ENTRY_LEN
     }
 
-    /// One read, however long the list is.
-    pub(super) fn contains(&self, hash: &Hash) -> io::Result<bool> {
-        let (number, entry) = split(hash, self.bits);
-        let (start, end) = (self.starts[number], self.starts[number + 1]);
+    /// Everything that begins with `prefix`. One read, however long the list is.
+    pub(super) fn near(&self, prefix: u32) -> io::Result<Near> {
+        // Fewer blocks than prefixes: some entries begin with the rest of it.
+        let rest = PREFIX_BITS - self.bits;
+        let number = (prefix >> rest) as usize;
+        let range = self.starts.get(number..number + 2);
+        let &[start, end] = range.ok_or_else(|| invalid("no such prefix"))? else {
+            unreachable!("two were asked for");
+        };
+        let (start, end) = (start, end);
         let mut block = vec![0; usize::try_from(end - start).map_err(io::Error::other)?];
         read_at(&self.file, &mut block, start)?;
         let (head, entries) = block.split_at(BLOCK_HEAD_LEN);
         if head[4..] != checksum(number, entries) {
             return Err(invalid("a block of the list is damaged; create it again"));
         }
-        Ok(if self.is_old() {
-            let entry: &[u8] = &entry[..OLD_ENTRY_LEN];
-            let entries = entries.as_chunks::<OLD_ENTRY_LEN>().0;
-            entries.binary_search_by(|e| e[..].cmp(entry)).is_ok()
-        } else {
-            let entries = entries.as_chunks::<ENTRY_LEN>().0;
-            entries.binary_search(&entry).is_ok()
+        let bits = self.entry_len as u32 * 8 - rest;
+        let wanted = u64::from(prefix) & ((1 << rest) - 1);
+        let entries = entries.chunks_exact(self.entry_len);
+        let entries = entries.map(|e| e.iter().fold(0, |n, b| n << 8 | u64::from(*b)));
+        let values = entries
+            .filter(|e| e >> bits == wanted)
+            .map(|e| e & ((1 << bits) - 1));
+        Ok(Near {
+            bits,
+            values: values.collect(),
         })
     }
 }
@@ -396,7 +405,15 @@ impl<W: Write> Sorted<W> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::LookupHash;
     use super::*;
+
+    impl CompactList {
+        fn contains(&self, hash: &Hash) -> io::Result<bool> {
+            let hash = LookupHash(zeroize::Zeroizing::new(*hash));
+            Ok(hash.is_in(&self.near(hash.prefix())?))
+        }
+    }
     use proptest::prelude::*;
 
     fn hash(first: [u8; 8]) -> Hash {

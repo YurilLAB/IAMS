@@ -315,7 +315,7 @@ impl Provider {
                         }
                         None => LoginOutcome::Failed(MSG_EXPIRED),
                     },
-                    None => self.password_form(&flow, client_name, Some(MSG_BAD_PASSKEY)),
+                    None => self.password_form(&flow, client_name, Some(MSG_BAD_PASSKEY))?,
                 };
                 return self.after_failure(&flow, page).await;
             }

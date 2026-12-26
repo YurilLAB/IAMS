@@ -14,13 +14,16 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 use iams_core::password::PasswordHasher;
+use iams_crypto::{b64, hpke};
+use iams_oidc::authority::TYPED_PASSWORD;
 
 #[path = "common/ports.rs"]
 mod ports;
 
-const PASSWORD: &str = "correct-horse-7f3a91c2e8";
-const WRONG: &str = "mistyped-other-site-5d0b44aa";
-const NEW: &str = "replacement-phrase-c61e90d7";
+const PASSWORD: &str = r#"correct"horse\7f3a91c2e8"#;
+const WRONG: &str = r#"mistyped"other\site-5d0b44aa"#;
+const SEALED: &str = r#"mistyped"but\encrypted-93fe07c1"#;
+const NEW: &str = r#"replacement"phrase\c61e90d7"#;
 
 struct Server(Child);
 
@@ -37,6 +40,7 @@ struct Browser {
     port: u16,
     stream: Option<BufReader<TcpStream>>,
     cookies: String,
+    pending: String,
 }
 
 impl Browser {
@@ -76,8 +80,25 @@ impl Browser {
         (head, String::from_utf8(body).unwrap())
     }
 
-    /// Submit the sign-in form; returns the headers of the answer.
+    /// Submit the sign-in form as a browser without JavaScript would; returns
+    /// the headers of the answer.
     fn sign_in(&mut self, password: &str) -> String {
+        self.open_page();
+        self.submit(&readable(password))
+    }
+
+    /// Open the sign-in form, and do what it asks a browser to do with the
+    /// password.
+    fn open_page_and_encrypt(&mut self, password: &str) -> String {
+        let page = self.open_page();
+        let key = b64::decode(between(&page, "data-key=\"", "\"")).unwrap();
+        let challenge = between(&page, "data-for=\"", "\"").as_bytes();
+        let text = serde_json::json!({ "password": password }).to_string();
+        let sealed = hpke::testing::seal(&key, TYPED_PASSWORD, challenge, text.as_bytes());
+        format!("password=&sealed={}", b64::encode(sealed))
+    }
+
+    fn open_page(&mut self) -> String {
         let (_, page) = self.send(
             "GET",
             "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
@@ -86,14 +107,14 @@ impl Browser {
             "",
             "",
         );
-        let pending = between(&page, "name=\"pending\" value=\"", "\"");
-        self.send(
-            "POST",
-            "/login",
-            "content-type: application/x-www-form-urlencoded\r\n",
-            &format!("pending={pending}&username=alice&password={password}"),
-        )
-        .0
+        self.pending = between(&page, "name=\"pending\" value=\"", "\"").into();
+        page
+    }
+
+    fn submit(&mut self, password: &str) -> String {
+        let form = format!("pending={}&username=alice&{password}", self.pending);
+        let form_type = "content-type: application/x-www-form-urlencoded\r\n";
+        self.send("POST", "/login", form_type, &form).0
     }
 }
 
@@ -102,10 +123,9 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
     rest.split_once(end).unwrap().0
 }
 
-/// How often each secret, or the end of it, is in the memory of a process.
-/// The start of a freed block is overwritten soon, so the end tells more.
-fn search(memory: &File, pid: u32, secrets: &[&str]) -> Vec<usize> {
-    let mut found = vec![0; secrets.len()];
+/// Everything that a process has written to its memory.
+fn copy(memory: &File, pid: u32) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     for line in maps.lines().filter(|l| !l.contains("[v")) {
         let mut parts = line.split(' ');
@@ -115,15 +135,41 @@ fn search(memory: &File, pid: u32, secrets: &[&str]) -> Vec<usize> {
             continue;
         }
         let mut bytes = vec![0; usize::try_from(to - from).unwrap()];
-        if memory.read_exact_at(&mut bytes, from).is_err() {
-            continue;
-        }
-        for (n, secret) in found.iter_mut().zip(secrets) {
-            let end = &secret.as_bytes()[secret.len() - 10..];
-            *n += bytes.windows(end.len()).filter(|w| *w == end).count();
+        if memory.read_exact_at(&mut bytes, from).is_ok() {
+            all.push(bytes);
         }
     }
-    found
+    all
+}
+
+/// How often each secret, or the end of it, is in there. The start of a freed
+/// block is overwritten soon, so the end tells more.
+fn count(memory: &[Vec<u8>], secrets: &[&str]) -> Vec<usize> {
+    let ends = secrets.iter().map(|s| &s.as_bytes()[s.len() - 10..]);
+    let in_block = |b: &Vec<u8>, end: &[u8]| b.windows(end.len()).filter(|w| *w == end).count();
+    ends.map(|end| memory.iter().map(|b| in_block(b, end)).sum())
+        .collect()
+}
+
+fn search(memory: &File, pid: u32, secrets: &[&str]) -> Vec<usize> {
+    count(&copy(memory, pid), secrets)
+}
+
+/// As in a form. What has to be written differently there takes other ways
+/// through the memory.
+fn readable(password: &str) -> String {
+    let encoded = password.replace('"', "%22").replace('\\', "%5C");
+    format!("password={encoded}")
+}
+
+fn child_of(parent: u32) -> u32 {
+    let processes = std::fs::read_dir("/proc").unwrap().flatten();
+    let mut numbers = processes.filter_map(|p| p.file_name().to_str()?.parse().ok());
+    let found = numbers.find(|p| {
+        let status = std::fs::read_to_string(format!("/proc/{p}/status"));
+        status.is_ok_and(|s| s.contains(&format!("\nPPid:\t{parent}\n")))
+    });
+    found.expect("the key keeper")
 }
 
 #[test]
@@ -144,7 +190,7 @@ fn passwords_do_not_stay_in_memory() {
         data_dir = {data:?}
         [security]
         passkeys = "off"
-        login_min_response_ms = 0
+        login_min_response_ms = 1500
         breached_passwords_file = {list:?}
         [[tenants]]
         slug = "acme"
@@ -214,6 +260,7 @@ fn passwords_do_not_stay_in_memory() {
         port,
         stream: None,
         cookies: String::new(),
+        pending: String::new(),
     };
     let done = b.sign_in(PASSWORD);
     let code = between(&done, "code=", "&").trim_end();
@@ -229,7 +276,7 @@ fn passwords_do_not_stay_in_memory() {
         "POST",
         "/account/v1/password",
         &format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n"),
-        &format!(r#"{{"current_password":"{PASSWORD}","new_password":"{NEW}"}}"#),
+        &serde_json::json!({ "current_password": PASSWORD, "new_password": NEW }).to_string(),
     );
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     // The last thing sent, so nothing has overwritten it. People mistype by
@@ -240,6 +287,41 @@ fn passwords_do_not_stay_in_memory() {
     let marker = "marker-of-a-client-4b7e2d";
     let found = search(&memory, pid, &[PASSWORD, NEW, WRONG, marker]);
     assert!(found[3] > 0, "the search doesn't work: {found:?}");
-    assert_eq!(found[..3], [0, 0, 0], "copies of each password");
+    assert_eq!(found[..3], [0, 0, 0], "copies of each password, server");
+
+    // What the page encrypts is not even there while the server works on it.
+    let [readable, sealed] = [WRONG, SEALED].map(|typed| {
+        let form = if typed == WRONG {
+            b.open_page();
+            readable(typed)
+        } else {
+            b.open_page_and_encrypt(typed)
+        };
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| b.submit(&form));
+            let mut meanwhile = Vec::new();
+            // Searching them takes much longer than that.
+            while !answer.is_finished() && meanwhile.len() < 5 {
+                std::thread::sleep(Duration::from_millis(100));
+                meanwhile.push(copy(&memory, pid));
+            }
+            let answer = answer.join().unwrap();
+            assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+            meanwhile
+                .iter()
+                .map(|m| count(m, &[typed])[0])
+                .sum::<usize>()
+        })
+    });
+    assert!(readable > 0, "the search comes too late");
+    assert_eq!(sealed, 0, "copies of a password that was encrypted");
+
+    // The key keeper has read all of them.
+    let keeper = child_of(pid);
+    let memory = File::open(format!("/proc/{keeper}/mem")).unwrap();
+    let issuer = format!("http://localhost:{port}");
+    let found = search(&memory, keeper, &[PASSWORD, WRONG, SEALED, &issuer]);
+    assert!(found[3] > 0, "the search doesn't work: {found:?}");
+    assert_eq!(found[..3], [0, 0, 0], "copies of each password, keeper");
     drop(server);
 }

@@ -1,12 +1,14 @@
 //! Start-up in the order that isolation needs: hand the keys to the keeper,
 //! open what has to be opened, and only then give up the right to open more.
 
+use std::num::NonZeroUsize;
+
 use iams_core::MemoryStore;
 
 use crate::config::{Backend, Config, Isolation, MasterKey};
 use crate::confine::{self, Confinement, Needs};
 use crate::keystore;
-use crate::runtime::{self, Held, StartupError};
+use crate::runtime::{self, Held, KeySettings, StartupError};
 
 #[cfg(target_os = "linux")]
 use crate::keeper;
@@ -42,12 +44,14 @@ impl Drop for Farewell {
 
 /// Open keys, audit log and file store. Unless isolation is off, a process of
 /// its own keeps the first two.
-pub fn open(cfg: &Config) -> Result<Opened, StartupError> {
+/// Checks so many `passwords_at_once`.
+pub fn open(cfg: &Config, passwords_at_once: NonZeroUsize) -> Result<Opened, StartupError> {
     let mut gaps = Vec::new();
     let credential = keystore::credential(cfg.server.master_key == MasterKey::Credential)?;
+    let settings = KeySettings::new(cfg, credential, passwords_at_once);
     #[cfg(target_os = "linux")]
     if cfg.server.isolation != Isolation::Off {
-        match keeper::hire(cfg, credential.clone()) {
+        match keeper::hire(&settings) {
             Ok(hired) => {
                 let client = hired.client;
                 return Ok(Opened {
@@ -63,14 +67,7 @@ pub fn open(cfg: &Config) -> Result<Opened, StartupError> {
             Err(e) => gaps.push(format!("copy its keys and change the audit log ({e})")),
         }
     }
-    let server = &cfg.server;
-    let (held, _) = runtime::open_keys(
-        &server.data_dir,
-        credential.as_deref(),
-        server.signing_alg,
-        server.audit_fsync,
-        runtime::rules(cfg),
-    )?;
+    let (held, _) = runtime::open_keys(settings)?;
     Ok(Opened {
         held,
         farewell: Farewell(

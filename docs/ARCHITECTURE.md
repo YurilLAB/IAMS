@@ -48,8 +48,9 @@ internet ──► │ server                 │  tokens for this code │ key 
               Have I Been Pwned                               beyond the open log
 ```
 
-They talk over two socket pairs that nobody else can reach: one for questions,
-one for the log. `iams-oidc` doesn't know about any of this. It uses the traits
+They talk over socket pairs that nobody else can reach: one for questions, one for
+the log, and one for each password that can be checked at the same time, because
+that takes long and nothing else should wait for it. `iams-oidc` doesn't know about any of this. It uses the traits
 `Authority` and `Recorder`, which are implemented by the connection to the
 keeper or, with `isolation = "off"`, by a `LocalAuthority` in the same process.
 
@@ -101,10 +102,18 @@ server asks                         authority answers
 - **Nothing can be asked for in somebody's name.** A ticket is for a factor that
   the authority has checked, a grant is bound to the code or refresh token that
   only the application has, and tokens are made nowhere else.
-- **It sees no more than it needs.** The server runs Argon2id, which takes
-  megabytes of memory, and sends the result. What is stored is that result,
-  encrypted for this one account (`$iams$32$argon2id$...`). NIST SP 800-63B-4
-  (section 3.1.1.2) recommends such a step with a key kept elsewhere.
+- **The server doesn't see passwords** that are typed into the sign-in page. See
+  [below](#passwords-on-their-way).
+- **Hashes are of no use elsewhere.** The authority runs Argon2id itself. What is
+  stored is the result, encrypted for this one account (`$iams$32$argon2id$...`).
+  NIST SP 800-63B-4 (section 3.1.1.2) recommends such a step with a key kept
+  elsewhere.
+- **Nor does it tell more than it has to.** To look a password up in a list of
+  leaked ones, the server gets the first 20 bits of its SHA-1 hash, fetches
+  everything on the list that starts with them, and hands it over. The answer is yes
+  or no, once, and only for something that looks like part of a real list. With the
+  whole hash, or by asking for it bit by bit, an intruder could guess the password at
+  home.
 - **Accounts, roles and applications are signed** (`records.rs`). The signature
   covers everything that decides who somebody is and what they may do, and not
   counters or times of use, which change all the time. `GuardedStore` hides
@@ -123,6 +132,37 @@ A refusal that an honest server never causes (`Refusal::Forbidden`) is an alarm.
 One caused by time passing (`Expired`) or by two changes at once (`Outdated`)
 isn't.
 
+## Passwords on their way
+
+```text
+page        key of the day, challenge of this page
+browser     HPKE(key, info = "iams/typed-password/v1", aad = challenge,
+                 {"password": "..."} filled up with spaces to 256 bytes) ──► sealed
+server      passes `sealed` on, with the challenge from its own record of the flow
+authority   uses up the challenge, opens, runs Argon2id, compares
+```
+
+- **HPKE** (RFC 9180) with P-256, HKDF-SHA256 and AES-256-GCM: what every browser
+  can do with the built-in WebCrypto, so `password.js` brings no cryptography of its
+  own. From what others have found out, Facebook and Instagram do something similar.
+  The key keeper's side is tested with the vectors of the RFC, and `password.js`
+  against the key keeper's side (`tests/password_js.rs`).
+- **The challenge** is the one that a passkey would sign. It is bound to one flow and
+  browser, replaced after every attempt, and counts once. So a copy can't be sent
+  again, not even by an intruder who asks the authority directly.
+- **The key** is derived from the master key and the day on which the challenge ends.
+  All instances with the same master key have the same one, and there is nothing to
+  store or to rotate.
+- **What can't be read is not a wrong password.** The page is shown again and asks
+  for the password once more, and it doesn't count towards the lockout. That happens
+  to a page that has been open for too long.
+- **Without JavaScript**, or if encrypting fails, the form is sent as it is. The
+  audit log says so (`sent`).
+
+OPAQUE (RFC 9807) would go further: not even the key keeper would see the password.
+But then nobody could look it up in the lists of leaked passwords, and those are what
+attackers try every day. Browsers have nothing built in for it, either.
+
 ## Request flow: authorization code + PKCE
 
 ```mermaid
@@ -134,7 +174,7 @@ sequenceDiagram
     B->>I: GET /authorize
     I->>I: validate client + exact redirect_uri, scopes, PKCE
     I->>B: login page + HttpOnly flow cookie
-    B->>I: POST /login (pending, username, password) + cookie
+    B->>I: POST /login (pending, username, encrypted password) + cookie
     alt TOTP enrolled
         I->>B: second-factor page
         B->>I: POST /login/mfa (code) + cookie
@@ -234,8 +274,9 @@ with an entry of its block in all 48 bits: 2,000 in 2^48, or one in 140 billion.
   therefore ends it after every request that isn't a plain read.
 - `harden.rs` keeps memory out of crash dumps, swap space and other processes.
 - `tests/memory.rs` signs in to the running program, changes a password, mistypes
-  one, and then searches the program's memory. Searching takes root; as another user
-  it checks that this is refused.
+  one, and then searches the memory of both processes. It also looks while a sign-in is
+  being worked on: an encrypted password is never in the server's memory. Searching
+  takes root; as another user it checks that this is refused.
 
 ## Storage
 
@@ -275,6 +316,7 @@ client ─► body limit / timeout ─► resolve client IP ─► rate limit* �
 master.key  ──HKDF──►  seal key     (XChaCha20-Poly1305: password hashes, TOTP seeds,
              │                       signing keys, tickets, grants, alert links)
              ├─HKDF──►  records key  (Ed25519: accounts, roles, applications)
+             ├─HKDF──►  typing seed  ──HKDF, day──► key that browsers encrypt for (P-256)
              └─HKDF──►  audit key    (HMAC-SHA256 audit chain)
 ```
 

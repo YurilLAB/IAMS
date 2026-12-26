@@ -22,11 +22,11 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,21 +34,26 @@ use std::time::Duration;
 
 use iams_audit::{AuditError, AuditLog, Event, Outcome, Record, Recorder};
 use iams_core::{Clock, SystemClock};
-use iams_crypto::{Algorithm, KeyRing, SigningKey, VerifyingKey};
-use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Rules, Signed};
-use parking_lot::Mutex;
+use iams_crypto::{KeyRing, SigningKey, VerifyingKey};
+use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Signed};
+use parking_lot::{Condvar, Mutex};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::config::Config;
 use crate::confine::{self, Confinement, Needs};
-use crate::runtime::{self, Held, StartupError};
+use crate::runtime::{self, Held, KeySettings, StartupError};
 
 /// More than any question or answer needs.
 const MAX_MESSAGE: u32 = 1024 * 1024;
 /// Writing to a busy disk can take a while, but not this long.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// Lines for hard questions at most. The kernel passes on no more than 253.
+const MOST_LINES: usize = 128;
 /// Events that the authority records itself, when they are true.
 const ITS_OWN: [&str; 4] = [
     "auth.login",
@@ -57,19 +62,10 @@ const ITS_OWN: [&str; 4] = [
     "system.keeper_alarm",
 ];
 
-/// What the server tells the keeper once, before it listens to anybody.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Settings {
-    data_dir: PathBuf,
-    master_key: Option<PathBuf>,
-    signing_alg: Algorithm,
-    audit_fsync: bool,
-    rules: Rules,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 enum Question {
-    Start(Box<Settings>),
+    /// Asked once, before the server listens to anybody.
+    Start(Box<KeySettings>),
     Ask(Box<Ask>),
     Record(Event),
     /// The server is about to end, as it should.
@@ -132,9 +128,54 @@ fn receive<T: for<'a> Deserialize<'a>>(stream: &mut UnixStream) -> io::Result<Op
     Ok(Some(serde_json::from_slice(&json)?))
 }
 
+/// Give the other side these connections, too.
+fn pass_on(stream: &UnixStream, lines: &[OwnedFd]) -> io::Result<()> {
+    let lines: Vec<_> = lines.iter().map(AsFd::as_fd).collect();
+    let message = SendAncillaryMessage::ScmRights(&lines);
+    let mut space = vec![MaybeUninit::uninit(); message.size()];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !control.push(message) {
+        return Err(io::Error::other("too many connections"));
+    }
+    // They have to come with something.
+    sendmsg(
+        stream,
+        &[IoSlice::new(&[0])],
+        &mut control,
+        SendFlags::empty(),
+    )?;
+    Ok(())
+}
+
+/// Get what the other side passes on.
+fn take_over(stream: &UnixStream) -> io::Result<Vec<UnixStream>> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_LINES))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut byte = [0];
+    let mut into = [IoSliceMut::new(&mut byte)];
+    recvmsg(stream, &mut into, &mut control, RecvFlags::CMSG_CLOEXEC)?;
+    let mut lines = Vec::new();
+    for message in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(received) = message {
+            lines.extend(received.map(UnixStream::from));
+        }
+    }
+    Ok(lines)
+}
+
 // ---------------------------------------------------------------------------
 // The server's side
 // ---------------------------------------------------------------------------
+
+fn ask(stream: &mut UnixStream, question: &Question) -> Answer {
+    match send(stream, question).and_then(|()| receive(stream)) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => lost("it has ended"),
+        // The question itself was impossible; the connection is fine.
+        Err(e) if e.kind() == ErrorKind::InvalidInput => Answer::Failed(e.to_string()),
+        Err(e) => lost(&e.to_string()),
+    }
+}
 
 /// One connection to the keeper. Questions wait for each other.
 #[derive(Debug)]
@@ -142,15 +183,40 @@ struct Line(Mutex<UnixStream>);
 
 impl Line {
     fn ask(&self, question: &Question) -> Answer {
-        let mut stream = self.0.lock();
-        let answer = send(&mut stream, question).and_then(|()| receive(&mut stream));
-        match answer {
-            Ok(Some(answer)) => answer,
-            Ok(None) => lost("it has ended"),
-            // The question itself was impossible; the connection is fine.
-            Err(e) if e.kind() == ErrorKind::InvalidInput => Answer::Failed(e.to_string()),
-            Err(e) => lost(&e.to_string()),
+        ask(&mut self.0.lock(), question)
+    }
+}
+
+/// Connections for hard questions, one for each that the keeper works on at the
+/// same time. The others wait.
+#[derive(Debug)]
+struct Lines {
+    free: Mutex<Vec<UnixStream>>,
+    one_is_free: Condvar,
+}
+
+impl Lines {
+    fn new(all: Vec<UnixStream>) -> Self {
+        Self {
+            free: Mutex::new(all),
+            one_is_free: Condvar::new(),
         }
+    }
+
+    fn ask(&self, question: &Question) -> Answer {
+        let mut line = {
+            let mut free = self.free.lock();
+            loop {
+                match free.pop() {
+                    Some(line) => break line,
+                    None => self.one_is_free.wait(&mut free),
+                }
+            }
+        };
+        let answer = ask(&mut line, question);
+        self.free.lock().push(line);
+        self.one_is_free.notify_one();
+        answer
     }
 }
 
@@ -169,11 +235,13 @@ fn no_answer(answer: Answer) -> String {
     }
 }
 
-/// The server's connections to the keeper: one for keys, one for the log, so
-/// that checking a password doesn't wait for the disk.
+/// The server's connections to the keeper: one for keys, some for passwords,
+/// which take long, and one for the log, so that nothing else waits for the
+/// disk.
 #[derive(Debug, Clone)]
 pub struct Client {
     keys: Arc<Line>,
+    passwords: Arc<Lines>,
     log: Arc<Line>,
     leaving: Arc<AtomicBool>,
 }
@@ -210,8 +278,7 @@ pub enum HireError {
 }
 
 /// Start the keeper of this program, and have it open the keys and the log.
-/// `master_key` is the credential with that key, if there is one.
-pub fn hire(cfg: &Config, master_key: Option<PathBuf>) -> Result<Hired, HireError> {
+pub fn hire(settings: &KeySettings) -> Result<Hired, HireError> {
     let pair = || -> io::Result<(UnixStream, Stdio)> {
         let (ours, theirs) = UnixStream::pair()?;
         Ok((ours, OwnedFd::from(theirs).into()))
@@ -234,26 +301,27 @@ pub fn hire(cfg: &Config, master_key: Option<PathBuf>) -> Result<Hired, HireErro
     // Closes our copies of its ends, or we would not notice when it is gone.
     drop(command);
 
-    let settings = Settings {
-        data_dir: cfg.server.data_dir.clone(),
-        master_key,
-        signing_alg: cfg.server.signing_alg,
-        audit_fsync: cfg.server.audit_fsync,
-        rules: runtime::rules(cfg),
-    };
-    send(&mut keys, &Question::Start(Box::new(settings)))?;
+    send(&mut keys, &Question::Start(Box::new(settings.clone())))?;
+    let at_once = settings.hashing.at_once.get().min(MOST_LINES);
+    let (passwords, theirs) = (0..at_once)
+        .map(|_| UnixStream::pair())
+        .collect::<io::Result<(Vec<_>, Vec<_>)>>()?;
+    let theirs: Vec<_> = theirs.into_iter().map(OwnedFd::from).collect();
+    pass_on(&keys, &theirs)?;
+    drop(theirs);
     // Checking a long audit log takes time, so there is no limit yet.
     let started = match receive(&mut keys)? {
         Some(Answer::Started(started)) => started,
         Some(Answer::Failed(why)) => return Err(HireError::Startup(why)),
         _ => return Err(io::Error::other("it ended early").into()),
     };
-    for stream in [&keys, &log] {
+    for stream in passwords.iter().chain([&keys, &log]) {
         stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
     }
     let client = Client {
         keys: Arc::new(Line(Mutex::new(keys))),
+        passwords: Arc::new(Lines::new(passwords)),
         log: Arc::new(Line(Mutex::new(log))),
         leaving: Arc::default(),
     };
@@ -307,7 +375,14 @@ impl Client {
 
 impl Authority for Client {
     fn ask(&self, question: Ask) -> Result<Reply, Refusal> {
-        let reply = match self.keys.ask(&Question::Ask(Box::new(question))) {
+        let hard = question.is_hard();
+        let question = Question::Ask(Box::new(question));
+        let answer = if hard {
+            self.passwords.ask(&question)
+        } else {
+            self.keys.ask(&question)
+        };
+        let reply = match answer {
             Answer::Reply(reply) => *reply,
             other => Err(Refusal::Failed(no_answer(other))),
         };
@@ -352,6 +427,7 @@ pub fn run() -> Result<(), String> {
         Ok(Some(Question::Start(settings))) => settings,
         _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
     };
+    let passwords = take_over(&keys).map_err(|e| e.to_string())?;
     // Service managers often send this to every process of a service. The
     // server still has events to record then, and ends the keeper by hanging up.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -388,6 +464,13 @@ pub fn run() -> Result<(), String> {
         .name("keeper-log".into())
         .spawn(move || for_log.serve(&mut log))
         .map_err(|e| e.to_string())?;
+    for mut line in passwords {
+        let keeper = keeper.clone();
+        std::thread::Builder::new()
+            .name("keeper-password".into())
+            .spawn(move || keeper.serve(&mut line))
+            .map_err(|e| e.to_string())?;
+    }
     keeper.serve(&mut keys);
     let _ = log.join();
     if keeper.closed.load(Ordering::SeqCst) {
@@ -402,14 +485,8 @@ pub fn run() -> Result<(), String> {
 }
 
 impl Keeper {
-    fn open(settings: Settings) -> Result<Self, StartupError> {
-        let (held, authority) = runtime::open_keys(
-            &settings.data_dir,
-            settings.master_key.as_deref(),
-            settings.signing_alg,
-            settings.audit_fsync,
-            settings.rules,
-        )?;
+    fn open(settings: KeySettings) -> Result<Self, StartupError> {
+        let (held, authority) = runtime::open_keys(settings)?;
         Ok(Self {
             held,
             authority,
@@ -487,10 +564,11 @@ mod tests {
     use iams_core::UserId;
     use iams_core::model::User;
     use iams_core::password::PasswordHasher;
-    use iams_crypto::{b64, jwt};
+    use iams_crypto::{Algorithm, jwt};
     use iams_oidc::ProviderConfig;
     use iams_oidc::authority::records::is_genuine;
-    use iams_oidc::authority::{Proof, Which};
+    use iams_oidc::authority::{Proof, Rules, Which};
+    use std::num::NonZeroUsize;
 
     const ISSUER: &str = "https://id.example.com";
 
@@ -500,13 +578,17 @@ mod tests {
         (Keeper::open(settings).unwrap(), dir)
     }
 
-    fn settings(dir: &tempfile::TempDir) -> Settings {
-        Settings {
+    fn settings(dir: &tempfile::TempDir) -> KeySettings {
+        KeySettings {
             data_dir: dir.path().join("data"),
             master_key: None,
             signing_alg: Algorithm::ES256,
             audit_fsync: false,
             rules: Rules::new(&ProviderConfig::new(ISSUER), false, None),
+            hashing: runtime::Hashing {
+                cost: (64, 1, 1),
+                at_once: NonZeroUsize::MIN,
+            },
         }
     }
 
@@ -571,14 +653,25 @@ mod tests {
     fn hired(k: Keeper) -> (Client, Vec<std::thread::JoinHandle<()>>) {
         let k = Arc::new(k);
         let mut threads = Vec::new();
-        let [keys, log] = [(); 2].map(|()| {
-            let (ours, mut theirs) = UnixStream::pair().unwrap();
+        // As in real life: they go from one side to the other.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (mine, passed) = (0..4)
+            .map(|_| UnixStream::pair().unwrap())
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        let passed: Vec<_> = passed.into_iter().map(OwnedFd::from).collect();
+        pass_on(&ours, &passed).unwrap();
+        drop(passed);
+        let received = take_over(&theirs).unwrap();
+        assert_eq!(received.len(), 4);
+        for mut line in received {
             let k = k.clone();
-            threads.push(std::thread::spawn(move || k.serve(&mut theirs)));
-            Arc::new(Line(Mutex::new(ours)))
-        });
+            threads.push(std::thread::spawn(move || k.serve(&mut line)));
+        }
+        let mut mine = mine;
+        let [keys, log] = [(); 2].map(|()| Arc::new(Line(Mutex::new(mine.pop().unwrap()))));
         let client = Client {
             keys,
+            passwords: Arc::new(Lines::new(mine)),
             log,
             leaving: Arc::default(),
         };
@@ -605,12 +698,31 @@ mod tests {
         let result = plain.rsplit('$').next().unwrap();
         assert!(!stored.contains(result), "{stored}");
         let check = |password: &str| {
-            let derived = hasher.derive(password, &stored).unwrap();
-            let derived = b64::encode(&*derived);
-            authority.check_password(user.clone(), Which::Current, derived, "f".into())
+            let user = Some(user.clone());
+            authority.check_password(user, Which::Current, password.into(), "f".into())
         };
         assert!(check("a password").is_ok());
-        assert_eq!(check("another"), Err(Refusal::Wrong("bad_password".into())));
+        let wrong = check("another").unwrap_err();
+        assert_eq!(wrong, Refusal::Wrong("bad_password".into()));
+        // More at the same time than there are lines for.
+        std::thread::scope(|s| {
+            for _ in 0..20 {
+                s.spawn(|| check("a password").unwrap());
+            }
+        });
+
+        // Neither kind of question waits for the other.
+        let (answered, answers) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let busy = client.keys.0.lock();
+            s.spawn(|| answered.send(check("a password").is_ok()));
+            let answer = answers.recv_timeout(Duration::from_secs(30));
+            drop(busy);
+            assert_eq!(answer, Ok(true));
+        });
+        let busy = std::mem::take(&mut *client.passwords.free.lock());
+        assert!(authority.challenge().is_ok());
+        *client.passwords.free.lock() = busy;
 
         // Records carry the time they were made, whatever the server says.
         let log = AuditLog::held_elsewhere(Box::new(client.clone()));
@@ -635,17 +747,35 @@ mod tests {
         assert_eq!(last.action, "system.stop");
         assert_eq!(last.outcome, Outcome::Success);
         // Whoever asks for more after that gets no answer on either line.
-        for line in [&client.keys, &client.log] {
-            let mut line = line.0.lock();
+        let mut others = std::mem::take(&mut *client.passwords.free.lock());
+        let (mut keys, mut log) = (client.keys.0.lock(), client.log.0.lock());
+        for line in others.iter_mut().chain([&mut *keys, &mut *log]) {
             let event = Event::new("a", "test", Outcome::Success);
-            send(&mut line, &Question::Record(event)).unwrap();
-            assert!(receive::<Answer>(&mut line).unwrap().is_none());
+            send(line, &Question::Record(event)).unwrap();
+            assert!(receive::<Answer>(line).unwrap().is_none());
         }
         for t in threads {
             t.join().unwrap();
         }
         let after = runtime::verify_audit_log(&path, &secrets.audit_key).unwrap();
         assert_eq!(after.count, 2);
+    }
+
+    /// A page may come from one of several servers, and go back to another.
+    #[test]
+    fn servers_with_the_same_master_key_can_read_what_was_typed() {
+        let (one, dir) = keeper();
+        let master = dir.path().join("data/master.key");
+        let folder = tempfile::tempdir().unwrap();
+        let mut second = settings(&folder);
+        second.master_key = Some(master);
+        let same = Keeper::open(second).unwrap();
+        let (stranger, _dir) = keeper();
+        let asks = |k: &Keeper| -> Arc<dyn Authority> { k.authority.clone() };
+        let challenge = asks(&one).challenge().unwrap();
+        let key = |k: &Keeper| asks(k).typing_key(challenge.clone());
+        assert_eq!(key(&one).unwrap(), key(&same).unwrap());
+        assert!(key(&stranger).is_err());
     }
 
     /// The keeper never signs a text that somebody hands to it, and its public

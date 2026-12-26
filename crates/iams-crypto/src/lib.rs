@@ -12,6 +12,7 @@ pub mod b64;
 pub mod credential;
 pub mod dpop;
 pub mod hash;
+pub mod hpke;
 pub mod issued;
 pub mod jwt;
 pub mod keys;

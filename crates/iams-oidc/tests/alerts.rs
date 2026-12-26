@@ -9,7 +9,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use iams_core::breached::{PasswordScreen, Screening};
+use iams_core::breached::{Near, PasswordScreen};
 use iams_core::model::{Passkey, TotpEnrollment, User};
 use iams_crypto::hash;
 use iams_mfa::{recovery, totp};
@@ -98,6 +98,7 @@ async fn enter_password(h: &H, f: &Flow, pw: &str, who: Visitor) -> LoginOutcome
         pending: f.id.clone(),
         username: "alice".into(),
         password: pw.into(),
+        sealed: String::new(),
     };
     h.p.submit_password(form, Some(&f.cookie), who)
         .await
@@ -146,7 +147,9 @@ async fn secure(h: &H, token: &str, proof: &str, remove: bool) -> Secured {
 
 async fn password_is(h: &H, pw: &str) -> bool {
     let u = load(&h.p, h).await;
-    let checked = h.p.check_password(&u, Which::Current, pw, "test").await;
+    let checked =
+        h.p.check_password(Some(&u), Which::Current, pw.into(), "test")
+            .await;
     checked.unwrap().is_ok()
 }
 
@@ -658,11 +661,11 @@ async fn someone_stuck_at_the_second_step_is_reported() {
 }
 
 #[derive(Debug)]
-struct EverythingLeaked;
+struct ItLeaked;
 
-impl PasswordScreen for EverythingLeaked {
-    fn screen(&self, _: &str) -> std::io::Result<Screening> {
-        Ok(Screening::Breached)
+impl PasswordScreen for ItLeaked {
+    fn near(&self, prefix: u32) -> std::io::Result<Option<Near>> {
+        Ok(Some(Near::of(&[PASSWORD], prefix)))
     }
 }
 
@@ -670,7 +673,7 @@ impl PasswordScreen for EverythingLeaked {
 async fn a_leaked_password_is_reported_once_a_month() {
     let (mut h, inbox) = setup().await;
     h.p.config.sign_in_alerts = SignInAlerts::Off;
-    h.p.breached = Some(Arc::new(EverythingLeaked));
+    h.p.breached = Some(Arc::new(ItLeaked));
     h.apply_settings();
     for _ in 0..3 {
         sign_in(&h, PASSWORD, browser("home")).await;

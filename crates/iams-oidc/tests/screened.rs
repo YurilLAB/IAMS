@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use iams_audit::Outcome;
-use iams_core::breached::{PasswordScreen, Screening};
+use iams_core::breached::{Near, PasswordScreen};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use iams_oidc::token::{TokenError, TokenRequest, TokenResponse};
 
@@ -23,7 +23,7 @@ struct Counted(Mutex<State>);
 
 #[derive(Debug)]
 struct State {
-    lookups: Vec<String>,
+    lookups: Vec<u32>,
     edition: Option<&'static str>,
     leaked: Vec<&'static str>,
     down: bool,
@@ -31,14 +31,10 @@ struct State {
 }
 
 impl PasswordScreen for Counted {
-    fn screen(&self, password: &str) -> io::Result<Screening> {
+    fn near(&self, prefix: u32) -> io::Result<Option<Near>> {
         let mut s = self.0.lock().unwrap();
-        s.lookups.push(password.into());
-        Ok(match (s.down, s.leaked.contains(&password)) {
-            (true, _) => Screening::Unavailable,
-            (_, true) => Screening::Breached,
-            (_, false) => Screening::NotFound,
-        })
+        s.lookups.push(prefix);
+        Ok((!s.down).then(|| Near::of(&s.leaked, prefix)))
     }
     fn edition(&self) -> io::Result<Option<String>> {
         let s = self.0.lock().unwrap();
@@ -79,6 +75,7 @@ async fn enter(h: &H, password: &str) -> LoginOutcome {
         pending: id,
         username: "alice".into(),
         password: password.into(),
+        sealed: String::new(),
     };
     h.p.submit_password(form, Some(&cookie), None)
         .await

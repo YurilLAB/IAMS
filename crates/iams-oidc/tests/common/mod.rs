@@ -9,7 +9,7 @@ use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash};
-use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Proof, Rules};
+use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
@@ -97,9 +97,13 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
     let log = Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None));
     let authority = || {
         Arc::new(LocalAuthority::new(
-            keys.clone(),
-            SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),
-            SealKey::new(&[9; 32]),
+            Keys {
+                tokens: keys.clone(),
+                records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),
+                seal: SealKey::new(&[9; 32]),
+                typing: [4; 32].into(),
+            },
+            hasher.clone(),
             Rules::new(&config, false, None),
             clock.clone(),
             log.clone(),
@@ -245,6 +249,7 @@ pub async fn password(h: &H, pending: &str, cookie: &str, pw: &str) -> LoginOutc
             pending: pending.into(),
             username: "Alice".into(),
             password: pw.into(),
+            sealed: String::new(),
         },
         Some(cookie),
         Some("203.0.113.9".into()),

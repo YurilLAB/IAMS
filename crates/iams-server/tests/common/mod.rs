@@ -15,7 +15,7 @@ use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
-use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Proof, Rules};
+use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
@@ -82,11 +82,16 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
     let log = Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None));
+    let hasher = PasswordHasher::insecure_fast_for_tests();
     let authority = || {
         LocalAuthority::new(
-            keys.clone(),
-            SigningKey::from_secret_bytes(Algorithm::EdDSA, &[6; 32]).unwrap(),
-            SealKey::new(&[5; 32]),
+            Keys {
+                tokens: keys.clone(),
+                records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[6; 32]).unwrap(),
+                seal: SealKey::new(&[5; 32]),
+                typing: [4; 32].into(),
+            },
+            hasher.clone(),
             Rules::new(&config, false, None),
             clock.clone(),
             log.clone(),
@@ -99,7 +104,6 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         log.clone(),
         clock.clone(),
     ));
-    let hasher = PasswordHasher::insecure_fast_for_tests();
     let tenant = Tenant {
         id: TenantId::generate(),
         slug: "acme".into(),

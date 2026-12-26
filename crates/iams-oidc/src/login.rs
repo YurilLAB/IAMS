@@ -21,7 +21,7 @@ use iams_mfa::recovery;
 use serde::Deserialize;
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{Proof, Refusal, Which};
+use crate::authority::{Leak, Proof, Refusal, Typed, Typing, UNREADABLE, Which};
 use crate::passkey::{PasskeyCreation, PasskeyRequest};
 use crate::{Provider, ProviderError, redirect_with, wrong_or};
 
@@ -34,6 +34,8 @@ pub const MSG_TOO_MANY: &str =
 /// Deliberately identical for unknown users, wrong passwords, locked and
 /// disabled accounts, so the form cannot be used to enumerate accounts.
 pub const MSG_BAD_CREDENTIALS: &str = "Incorrect username or password.";
+/// The password was encrypted for another page, or this one was used before.
+pub const MSG_OLD_PAGE: &str = "This page was out of date. Enter your password again.";
 /// Wrong second factor.
 pub const MSG_BAD_CODE: &str = "That code is not valid. Try again.";
 /// An authenticator-app code on an account that has moved on to passkeys.
@@ -63,8 +65,12 @@ pub struct PasswordForm {
     pub pending: String,
     /// Username as typed.
     pub username: String,
-    /// Password.
+    /// Password, from a browser that has not encrypted it.
+    #[serde(default)]
     pub password: Secret,
+    /// From one that has, see [`Typed::Encrypted`].
+    #[serde(default)]
+    pub sealed: String,
 }
 
 /// Second-factor form submission.
@@ -91,6 +97,8 @@ pub enum LoginOutcome {
         error: Option<&'static str>,
         /// Set when passwordless sign-in should be offered.
         passkey: Option<PasskeyRequest>,
+        /// To encrypt the password with.
+        typing: Typing,
     },
     /// Show the second-factor form.
     SecondFactorForm {
@@ -243,19 +251,29 @@ impl Provider {
         Ok(page)
     }
 
+    /// What the browser needs to encrypt a password on the first page.
+    pub(crate) fn typing(&self, flow: &PendingAuthorization) -> Result<Typing, ProviderError> {
+        let challenge = flow.webauthn_challenge.clone();
+        Ok(Typing {
+            key: self.authority.typing_key(challenge.clone())?,
+            challenge,
+        })
+    }
+
     /// The first page.
     pub(crate) fn password_form(
         &self,
         flow: &PendingAuthorization,
         client_name: String,
         error: Option<&'static str>,
-    ) -> LoginOutcome {
-        LoginOutcome::PasswordForm {
+    ) -> Result<LoginOutcome, ProviderError> {
+        Ok(LoginOutcome::PasswordForm {
             pending_id: flow.id.clone(),
             client_name,
             error,
             passkey: self.passwordless_request(flow),
-        }
+            typing: self.typing(flow)?,
+        })
     }
 
     /// The second-factor page, for the factors `user` has.
@@ -318,26 +336,19 @@ impl Provider {
         }
     }
 
-    /// Re-hash a correct password whose stored hash uses outdated Argon2
-    /// parameters. Best effort: a concurrent update simply skips it.
-    async fn upgrade_hash_if_needed(
+    /// Replace a hash that was made with outdated Argon2 parameters by
+    /// `new_hash`, of the same password. Best effort: a concurrent update simply
+    /// skips it.
+    async fn upgrade_hash(
         &self,
         user: &User,
-        password: &str,
+        new_hash: String,
         ticket: &str,
     ) -> Result<(), ProviderError> {
-        let current = &user.password_hash;
-        if !current
-            .as_ref()
-            .is_some_and(|h| self.hasher.needs_rehash(h))
-        {
-            return Ok(());
-        }
-        let new_hash = self.hash_secret(password).await?;
         let Some(before) = self.store.user(user.id).await? else {
             return Ok(());
         };
-        if before.password_hash != *current {
+        if before.password_hash != user.password_hash {
             return Ok(());
         }
         let after = User {
@@ -358,10 +369,10 @@ impl Provider {
     async fn flag_breached_password(
         &self,
         user: &User,
-        password: &str,
+        leak: Option<Leak>,
         visitor: &Visitor,
     ) -> Result<(), ProviderError> {
-        let outcome = match self.screen_current_password(user, password).await {
+        let outcome = match self.screen_current_password(user, leak).await {
             // An online list being unreachable is logged where it happens; it
             // would only drown out this log.
             Ok(Screening::NotFound | Screening::Unavailable) => return Ok(()),
@@ -416,12 +427,18 @@ impl Provider {
     ) -> Result<LoginOutcome, ProviderError> {
         let ip = visitor.ip.clone();
         let now = self.now();
-        let pending = match self
+        let (pending, challenge) = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Password)
             .await?
         {
-            Ok(a) => a.flow,
+            Ok(a) => (a.flow, a.challenge),
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
+        };
+        let (sent, typed) = if form.sealed.is_empty() {
+            ("readable", Typed::Readable(form.password))
+        } else {
+            let message = form.sealed;
+            ("encrypted", Typed::Encrypted { challenge, message })
         };
         let client_name = self.client_name(&pending.client_id).await?;
         let policy = self.config.lockout;
@@ -430,40 +447,51 @@ impl Provider {
             Ok(u) => self.store.user_by_username(pending.tenant_id, &u).await?,
             Err(_) => None,
         };
-        // Every branch performs exactly one Argon2 verification so response
-        // timing does not reveal which branch was taken.
-        let refused = |reason: &str| Err(reason.to_string());
-        let (checked, user) = match user {
-            None => (refused("unknown_user"), None),
-            Some(u) if !u.is_active() => (refused("disabled"), Some(u)),
+        // Who can't sign in, whatever the password is.
+        let (hopeless, user) = match user {
+            None => (Some("unknown_user"), None),
+            Some(u) if !u.is_active() => (Some("disabled"), Some(u)),
             Some(u) => match self.store.reserve_login_attempt(u.id, now, &policy).await? {
-                LoginGate::Reserved => {
-                    let flow = &pending.flow_fingerprint;
-                    let checked = self
-                        .check_password(&u, Which::Current, &form.password, flow)
-                        .await?;
-                    (checked, Some(u))
-                }
-                LoginGate::Locked => (refused("locked"), Some(u)),
-                LoginGate::NoSuchUser => (refused("unknown_user"), None),
+                LoginGate::Reserved => (None, Some(u)),
+                LoginGate::Locked => (Some("locked"), Some(u)),
+                LoginGate::NoSuchUser => (Some("unknown_user"), None),
             },
         };
-        // The others have not been counted, nor has any time been spent.
-        let counted = !matches!(&checked, Err(r) if ["unknown_user", "disabled", "locked"]
-            .contains(&r.as_str()));
-        if !counted {
-            self.burn_password(&form.password).await;
-        }
+        let counted = hopeless.is_none();
+        // One Argon2 verification either way, so that response timing does not
+        // reveal which it was.
+        let subject = user.as_ref().filter(|_| counted);
+        let flow = &pending.flow_fingerprint;
+        let checked = self.check_password(subject, Which::Current, typed, flow);
+        let checked = checked.await?;
 
         let event = |actor: String, outcome| {
             Event::new(actor, "auth.password", outcome)
                 .tenant(pending.tenant_id)
                 .ip(ip.clone())
                 .detail("client_id", &pending.client_id)
+                // Readable without a reason may mean that somebody has changed
+                // the page on its way to the browser.
+                .detail("sent", sent)
         };
 
-        let (user, ticket) = match (user, checked) {
-            (Some(user), Ok(ticket)) => (user, ticket),
+        if matches!(&checked, Err(why) if why == UNREADABLE) {
+            // Nobody has guessed anything.
+            if let Some(user) = subject {
+                self.store.release_login_attempt(user.id).await?;
+            }
+            let actor = form.username.chars().take(64).collect();
+            self.record(event(actor, Outcome::Failure).detail("reason", UNREADABLE))?;
+            let page = self.password_form(&pending, client_name, Some(MSG_OLD_PAGE))?;
+            return self.after_failure(&pending, page).await;
+        }
+        let checked = match hopeless {
+            Some(reason) => Err(reason.to_string()),
+            None => checked,
+        };
+
+        let (user, checked) = match (user, checked) {
+            (Some(user), Ok(checked)) => (user, checked),
             (user, checked) => {
                 let actor = match &user {
                     Some(u) => u.id.to_string(),
@@ -481,16 +509,18 @@ impl Provider {
                         )?;
                     }
                 }
-                let page = self.password_form(&pending, client_name, Some(MSG_BAD_CREDENTIALS));
+                let page = self.password_form(&pending, client_name, Some(MSG_BAD_CREDENTIALS))?;
                 return self.after_failure(&pending, page).await;
             }
         };
 
         self.record(event(user.id.to_string(), Outcome::Success))?;
-        self.flag_breached_password(&user, &form.password, visitor)
+        let ticket = checked.ticket;
+        self.flag_breached_password(&user, checked.leak, visitor)
             .await?;
-        self.upgrade_hash_if_needed(&user, &form.password, &ticket)
-            .await?;
+        if let Some(new_hash) = checked.upgraded {
+            self.upgrade_hash(&user, new_hash, &ticket).await?;
+        }
         if user.mfa.enabled() {
             // Give the attempt back but keep earlier failures: counters are
             // only reset once *all* factors pass, so a password holder cannot

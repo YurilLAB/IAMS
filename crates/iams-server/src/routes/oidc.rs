@@ -97,8 +97,9 @@ pub async fn authorize(
             flow_secret,
             client_name,
             passkey,
+            typing,
         }) => {
-            let page = html::login(&client_name, &pending.id, None, passkey.as_ref());
+            let page = html::login(&client_name, &pending.id, None, passkey.as_ref(), &typing);
             let mut res = Html(page).into_response();
             res.headers_mut().insert(
                 header::SET_COOKIE,
@@ -130,6 +131,7 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
             client_name,
             error,
             passkey,
+            typing,
         } => (
             StatusCode::UNAUTHORIZED,
             Html(html::login(
@@ -137,6 +139,7 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
                 &pending_id,
                 error,
                 passkey.as_ref(),
+                &typing,
             )),
         )
             .into_response(),

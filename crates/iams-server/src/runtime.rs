@@ -11,10 +11,11 @@ use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
-use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Rules, Signed};
+use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Rules, Signed};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
@@ -145,21 +146,81 @@ pub struct Held {
     pub signed: Signed,
 }
 
-/// Load the keys in `data`, creating them on first run, and check and open the
-/// audit log. `credential` is a master key from [`keystore::credential`].
-pub fn open_keys(
-    data: &Path,
-    credential: Option<&Path>,
-    alg: Algorithm,
-    audit_fsync: bool,
-    rules: Rules,
-) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
-    let secrets = keystore::load_secrets(data, credential)?;
-    let keys = keystore::load_key_ring(data, &secrets, alg, SystemClock.now())?;
+/// How passwords are hashed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Hashing {
+    /// Argon2id: memory in KiB, iterations, lanes.
+    pub cost: (u32, u32, u32),
+    /// See [`crate::hardware::Machine::hashes_at_once`].
+    pub at_once: NonZeroUsize,
+}
+
+impl Hashing {
+    /// As configured.
+    pub fn new(cfg: &Config, at_once: NonZeroUsize) -> Self {
+        let sec = &cfg.security;
+        Self {
+            cost: (
+                sec.argon2_memory_kib,
+                sec.argon2_iterations,
+                sec.argon2_parallelism,
+            ),
+            at_once,
+        }
+    }
+
+    fn hasher(self) -> Result<PasswordHasher, StartupError> {
+        let (memory, iterations, lanes) = self.cost;
+        let hasher = PasswordHasher::new(memory, iterations, lanes);
+        let hasher = hasher.map_err(|e| StartupError::Other(e.to_string()))?;
+        Ok(hasher.at_once(self.at_once))
+    }
+}
+
+/// What whoever holds the keys has to know.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeySettings {
+    /// Where they are.
+    pub data_dir: PathBuf,
+    /// The master key, if it comes from [`keystore::credential`].
+    pub master_key: Option<PathBuf>,
+    /// For new signing keys.
+    pub signing_alg: Algorithm,
+    /// Whether each record waits for the disk.
+    pub audit_fsync: bool,
+    /// What the authority goes by.
+    pub rules: Rules,
+    /// How it checks passwords.
+    pub hashing: Hashing,
+}
+
+impl KeySettings {
+    /// As configured.
+    pub fn new(cfg: &Config, master_key: Option<PathBuf>, at_once: NonZeroUsize) -> Self {
+        Self {
+            data_dir: cfg.server.data_dir.clone(),
+            master_key,
+            signing_alg: cfg.server.signing_alg,
+            audit_fsync: cfg.server.audit_fsync,
+            rules: rules(cfg),
+            hashing: Hashing::new(cfg, at_once),
+        }
+    }
+}
+
+/// Load the keys, creating them on first run, and check and open the audit log.
+pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
+    let KeySettings {
+        data_dir: data,
+        audit_fsync,
+        ..
+    } = &settings;
+    let secrets = keystore::load_secrets(data, settings.master_key.as_deref())?;
+    let keys = keystore::load_key_ring(data, &secrets, settings.signing_alg, SystemClock.now())?;
 
     let path = audit_path(data);
     // First of all make sure that nobody else is writing to it.
-    let sink = JsonlFileSink::open(&path, audit_fsync)
+    let sink = JsonlFileSink::open(&path, *audit_fsync)
         .and_then(|sink| sink.reserve(OTHER_IAMS_ENDS_WITHIN).map(|()| sink))
         .map_err(|source| StartupError::AuditOpen {
             path: path.clone(),
@@ -175,10 +236,14 @@ pub fn open_keys(
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
     let authority = LocalAuthority::new(
-        keys.clone(),
-        secrets.records,
-        secrets.seal,
-        rules,
+        Keys {
+            tokens: keys.clone(),
+            records: secrets.records,
+            seal: secrets.seal,
+            typing: secrets.typing,
+        },
+        settings.hashing.hasher()?,
+        settings.rules,
         Arc::new(SystemClock),
         audit.clone(),
     )
@@ -359,8 +424,8 @@ pub async fn open_store(
 }
 
 /// Build the application state from configuration. `file_store` is only used
-/// if the configuration asks for one. Checks `passwords_at_once` and no more,
-/// see [`crate::hardware::Machine::hashes_at_once`].
+/// if the configuration asks for one. For `passwords_at_once`, see
+/// [`crate::hardware::Machine::hashes_at_once`].
 pub async fn build(
     cfg: &Config,
     held: Held,
@@ -388,13 +453,7 @@ pub async fn build(
     bootstrap::apply(target, cfg, now).await?;
 
     let sec = &cfg.security;
-    let hasher = PasswordHasher::new(
-        sec.argon2_memory_kib,
-        sec.argon2_iterations,
-        sec.argon2_parallelism,
-    )
-    .map_err(|e| StartupError::Other(e.to_string()))?
-    .at_once(passwords_at_once);
+    let hasher = Hashing::new(cfg, passwords_at_once).hasher()?;
 
     let pc = provider_config(cfg);
     if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
@@ -498,10 +557,9 @@ mod tests {
     async fn password_checks_follow_the_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
-        let server = &cfg.server;
-        let (alg, fsync) = (server.signing_alg, server.audit_fsync);
-        let (held, _) = open_keys(&server.data_dir, None, alg, fsync, rules(&cfg)).unwrap();
-        let running = build(&cfg, held, None, NonZeroUsize::MIN).await;
+        let one = NonZeroUsize::MIN;
+        let (held, _) = open_keys(KeySettings::new(&cfg, None, one)).unwrap();
+        let running = build(&cfg, held, None, one).await;
         let p = running.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);
         assert!(p.breached.is_some(), "online unless switched off");

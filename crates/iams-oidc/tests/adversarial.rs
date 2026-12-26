@@ -141,6 +141,7 @@ async fn median_login_time(h: &H, username: &str, n: usize) -> std::time::Durati
                 pending,
                 username: username.into(),
                 password: "wrong password guess".into(),
+                sealed: String::new(),
             },
             Some(&cookie),
             None,

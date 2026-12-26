@@ -7,25 +7,28 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, Outcome};
+use iams_core::breached::{LookupHash, Near};
 use iams_core::model::{ClientKind, OAuthClient, Role, User};
-use iams_core::password::Sealed;
+use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::{Clock, Permission, UserId, rbac};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
-use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, b64, hash, random};
+use iams_crypto::{KeyRing, SealKey, Secret, SigningKey, VerifyingKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_webauthn::{Assertion, RelyingParty, StoredCredential};
 use parking_lot::{Mutex, RwLock};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::records::{self, Change, Record, is_genuine};
+use super::typed::{Typed, TypingKeys};
 use super::{
-    Ask, Authority, Caller, CodeUsed, Finished, FreshRefreshToken, LinkClaims, PasskeyAccepted,
-    PasskeyProof, Possession, Proof, Refusal, Reply, Requested, Sender, Tokens, TotpAccepted,
-    Which, network_of, reason,
+    Ask, Authority, Caller, Checked, CodeUsed, Finished, FreshRefreshToken, Leak, LinkClaims,
+    PasskeyAccepted, PasskeyProof, Possession, Proof, Refusal, Reply, Requested, Sender, Tokens,
+    TotpAccepted, Which, network_of, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -108,6 +111,8 @@ const TICKET: &[u8] = b"iams/ticket/v1";
 const CODE: &[u8] = b"iams/code/v1";
 const REFRESH: &[u8] = b"iams/refresh/v1";
 const LINK: &[u8] = b"iams/alert-link/v1";
+/// Why a password is wrong that could not be read at all.
+pub(crate) const UNREADABLE: &str = "unreadable";
 /// Sealed text starts with this, which isn't base64url.
 const SEAL_VERSION: &str = "v1.";
 
@@ -298,6 +303,8 @@ struct Memory {
     recovery_codes: HashMap<String, String>,
     /// Used passkey challenges, with the time they expire anyway.
     challenges: HashMap<String, u64>,
+    /// Passwords that may be looked up, and until when.
+    leaks: HashMap<String, (u64, LookupHash)>,
     last_alarm: Option<u64>,
 }
 
@@ -360,12 +367,34 @@ impl Mark {
 /// the disk with them.
 const ALARM_EVERY_SECS: u64 = 60;
 
+/// Looking a password up takes a request to an online service at most.
+const LEAK_TTL_SECS: u64 = 120;
+/// More than there are sign-ins in that time.
+const MOST_LEAKS: usize = 10_000;
+/// More than a list has with the same prefix: about 2,000 of 2 billion.
+const MOST_NEAR: usize = 10_000;
+
+/// Everything that only the authority may have.
+#[derive(Debug)]
+pub struct Keys {
+    /// Sign tokens.
+    pub tokens: Arc<KeyRing>,
+    /// Signs everything in the store.
+    pub records: SigningKey,
+    /// Encrypts whatever others keep for it.
+    pub seal: SealKey,
+    /// The seed of the keys that browsers encrypt passwords for.
+    pub typing: Zeroizing<[u8; 32]>,
+}
+
 /// Decides on its own keys.
 #[derive(Debug)]
 pub struct LocalAuthority {
     tokens: Arc<KeyRing>,
     records: SigningKey,
     seal: SealKey,
+    typing: TypingKeys,
+    hasher: PasswordHasher,
     rules: RwLock<Rules>,
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
@@ -386,19 +415,20 @@ impl Authority for LocalAuthority {
 }
 
 impl LocalAuthority {
-    /// `tokens` signs tokens, `records` everything in the store.
+    /// `hasher` is for checking passwords.
     pub fn new(
-        tokens: Arc<KeyRing>,
-        records: SigningKey,
-        seal: SealKey,
+        keys: Keys,
+        hasher: PasswordHasher,
         rules: Rules,
         clock: Arc<dyn Clock>,
         audit: Arc<AuditLog>,
     ) -> Self {
         Self {
-            tokens,
-            records,
-            seal,
+            tokens: keys.tokens,
+            records: keys.records,
+            seal: keys.seal,
+            typing: TypingKeys::new(keys.typing),
+            hasher,
             rules: RwLock::new(rules),
             clock,
             audit,
@@ -548,12 +578,17 @@ impl LocalAuthority {
         Ok(challenge.expect("the current version").to_string())
     }
 
-    /// Fails unless this is a challenge from here that nobody has used.
-    fn use_challenge(&self, challenge: &str) -> Result<(), Refusal> {
+    /// When this challenge ends. Fails unless it is from here.
+    fn end_of(&self, challenge: &str) -> Result<u64, Refusal> {
         let sealed = format!("{SEAL_VERSION}{challenge}");
-        let expires: u64 = self
-            .open(CHALLENGE, &sealed)
-            .ok_or_else(|| Refusal::Wrong("challenge_mismatch".into()))?;
+        self.open(CHALLENGE, &sealed)
+            .ok_or_else(|| Refusal::Wrong("challenge_mismatch".into()))
+    }
+
+    /// Fails unless this is a challenge from here that nobody has used. Returns
+    /// when it would have ended.
+    fn use_challenge(&self, challenge: &str) -> Result<u64, Refusal> {
+        let expires = self.end_of(challenge)?;
         let now = self.now();
         if expires <= now {
             return Err(Refusal::Expired);
@@ -563,9 +598,25 @@ impl LocalAuthority {
             used.retain(|_, expires| *expires > now);
         }
         match used.insert(challenge.to_string(), expires) {
-            None => Ok(()),
+            None => Ok(expires),
             Some(_) => Err(Refusal::Wrong("challenge_mismatch".into())),
         }
+    }
+
+    pub(super) fn typing_key(&self, challenge: String) -> Result<String, Refusal> {
+        Ok(self.typing.public(self.end_of(&challenge)?))
+    }
+
+    fn read(&self, typed: Typed) -> Result<Secret, Refusal> {
+        let (challenge, message) = match typed {
+            Typed::Readable(password) => return Ok(password),
+            Typed::Encrypted { challenge, message } => (challenge, message),
+        };
+        // An old page, or a copy of something that was sent before.
+        let unreadable = || Refusal::Wrong(UNREADABLE.into());
+        let end = self.use_challenge(&challenge).map_err(|_| unreadable())?;
+        let password = self.typing.open(&challenge, end, &message);
+        password.ok_or_else(unreadable)
     }
 
     fn new_ticket(&self, user: UserId, flow: String) -> Ticket {
@@ -624,13 +675,23 @@ impl LocalAuthority {
         Ok(opened.ok_or_else(broken)?.to_vec())
     }
 
+    /// Take as long as checking a password does.
+    fn wrong_anyway(&self, password: &str, why: &str) -> Refusal {
+        self.hasher.verify_dummy(password);
+        Refusal::Wrong(why.into())
+    }
+
     pub(super) fn check_password(
         &self,
-        user: Box<User>,
+        user: Option<Box<User>>,
         which: Which,
-        derived: String,
+        typed: Typed,
         flow: String,
-    ) -> Result<String, Refusal> {
+    ) -> Result<Checked, Refusal> {
+        let password = self.read(typed)?;
+        let Some(user) = user else {
+            return Err(self.wrong_anyway(&password, "unknown_user"));
+        };
         self.current(&user)?;
         let now = self.now();
         let stored = match which {
@@ -640,20 +701,78 @@ impl LocalAuthority {
                 previous.filter(|p| now < p.until).map(|p| &p.hash)
             }
         };
-        let stored = stored.ok_or_else(|| Refusal::Wrong("no_password".into()))?;
-        let result = self.open_hash(&password_context(user.id), stored)?;
+        let Some(stored) = stored else {
+            return Err(self.wrong_anyway(&password, "no_password"));
+        };
+        let context = password_context(user.id);
+        let result = self.open_hash(&context, stored)?;
         self.guess(user.id, || {
-            let derived = b64::decode(&derived).unwrap_or_default();
+            let derived = self.hasher.derive(&password, stored).unwrap_or_default();
             hash::ct_eq(&derived, &result)
                 .then_some(())
                 .ok_or_else(|| Refusal::Wrong("bad_password".into()))
         })?;
+        let is_current = which == Which::Current;
+        let upgraded = if is_current && self.hasher.needs_rehash(stored) {
+            let new = self.hasher.hash(&password);
+            let mut new = new.map_err(|e| Refusal::Failed(e.to_string()))?;
+            self.seal_hash(&context, &mut new)?;
+            Some(new)
+        } else {
+            None
+        };
+        let has_list = self.rules.read().password_recheck.is_some();
+        let leak = (is_current && has_list).then(|| self.offer_lookup(&password));
         let ticket = Ticket {
             password: Some((which, hash::fingerprint(stored))),
             complete: which == Which::Current && !user.mfa.enabled(),
             ..self.new_ticket(user.id, flow)
         };
-        Ok(self.seal(TICKET, &ticket))
+        Ok(Checked {
+            ticket: self.seal(TICKET, &ticket),
+            leak,
+            upgraded,
+        })
+    }
+
+    /// Whoever has seen the hash of a password could guess it on their own, so
+    /// the server gets only the start, and an answer.
+    fn offer_lookup(&self, password: &str) -> Leak {
+        let hash = LookupHash::of(password);
+        let leak = Leak {
+            prefix: hash.prefix(),
+            id: random::token(),
+        };
+        let now = self.now();
+        let leaks = &mut self.memory.lock().leaks;
+        if leaks.len() >= MOST_LEAKS {
+            leaks.retain(|_, (until, _)| now < *until);
+        }
+        // It would be missed only by a lookup that has not been made yet.
+        if leaks.len() < MOST_LEAKS {
+            leaks.insert(leak.id.clone(), (now + LEAK_TTL_SECS, hash));
+        }
+        leak
+    }
+
+    pub(super) fn is_leaked(&self, id: String, near: Near) -> Result<bool, Refusal> {
+        // Taken out, or asking again and again would spell out the hash.
+        let offered = self.memory.lock().leaks.remove(&id);
+        let now = self.now();
+        let (_, hash) = offered
+            .filter(|(until, _)| now < *until)
+            .ok_or(Refusal::Expired)?;
+        let found = near.values.len();
+        if found > MOST_NEAR {
+            return Err(Refusal::Failed("the list is too long".into()));
+        }
+        // Real lists cover next to nothing of what a hash can be. The answer to
+        // one that covers half would be the next bit of this one.
+        let possible = 1_u64.checked_shl(near.bits).unwrap_or(u64::MAX);
+        if found as u64 * 1000 > possible {
+            return Err(Refusal::Forbidden("spell out a password".into()));
+        }
+        Ok(hash.is_in(&near))
     }
 
     pub(super) fn check_client_secret(

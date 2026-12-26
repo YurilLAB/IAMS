@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iams_core::breached::{Entry, ListWriter, PasswordScreen, Screening, sha1_hex};
+use iams_core::breached::{Entry, ListWriter, Near, PasswordScreen};
 use parking_lot::Mutex;
 use ureq::tls::{RootCerts, TlsConfig};
 
@@ -122,19 +122,16 @@ impl PwnedPasswords {
         Ok(body)
     }
 
-    fn lookup(&self, password: &str) -> io::Result<Screening> {
-        let hash = sha1_hex(password);
-        let (prefix, rest) = hash.split_at(5);
-        let found = self
-            .range(prefix, true)?
-            .lines()
-            .filter_map(parse)
-            // Padding looks like a result with a count of zero.
-            .any(|(suffix, count)| count > 0 && suffix.eq_ignore_ascii_case(rest));
-        Ok(if found {
-            Screening::Breached
-        } else {
-            Screening::NotFound
+    fn lookup(&self, prefix: u32) -> io::Result<Near> {
+        let answer = self.range(&format!("{prefix:05X}"), true)?;
+        let found = answer.lines().filter_map(parse);
+        // Padding looks like a result with a count of zero.
+        let found = found.filter(|(_, count)| *count > 0);
+        // `parse` has made sure that these are digits.
+        let start = |suffix: &str| u64::from_str_radix(&suffix[..16], 16).ok();
+        Ok(Near {
+            bits: u64::BITS,
+            values: found.filter_map(|(suffix, _)| start(suffix)).collect(),
         })
     }
 }
@@ -146,15 +143,15 @@ impl PasswordScreen for PwnedPasswords {
         Ok(Some("online".into()))
     }
 
-    fn screen(&self, password: &str) -> io::Result<Screening> {
+    fn near(&self, prefix: u32) -> io::Result<Option<Near>> {
         let paused = self.health.lock().paused_until;
         if paused.is_some_and(|until| Instant::now() < until) {
-            return Ok(Screening::Unavailable);
+            return Ok(None);
         }
-        match self.lookup(password) {
+        match self.lookup(prefix) {
             Ok(found) => {
                 *self.health.lock() = Health::default();
-                Ok(found)
+                Ok(Some(found))
             }
             Err(e) => {
                 let mut h = self.health.lock();
@@ -164,7 +161,7 @@ impl PasswordScreen for PwnedPasswords {
                 }
                 drop(h);
                 tracing::warn!(error = %e, "Have I Been Pwned is unreachable; password not screened");
-                Ok(Screening::Unavailable)
+                Ok(None)
             }
         }
     }
@@ -289,7 +286,7 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iams_core::breached::BreachedPasswords;
+    use iams_core::breached::{BreachedPasswords, Screening, sha1_hex};
     use std::io::{BufRead, BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU32, Ordering};

@@ -91,11 +91,13 @@ This document lists what IAMS defends against, how, and what it currently does
 | Stale permissions in tokens | Permissions are not in tokens; RBAC evaluated live on every call; disabled users rejected immediately | yes |
 | Lost updates (e.g. re-enabling a disabled user) | Optimistic concurrency on users; atomic counter operations | yes |
 | Partial writes | Snapshot writes are all-or-nothing: a change is applied to a copy, fsynced (file and directory) and only then made visible | yes |
-| XSS on sign-in pages | One constant script, allowed by hash (needed for passkeys); all output HTML-escaped; CSP `default-src 'none'` with a hashed stylesheet | yes |
+| XSS on sign-in pages | Two constant scripts (passkeys, encrypting passwords), allowed by hash; all output HTML-escaped; CSP `default-src 'none'` with a hashed stylesheet | yes |
 | Clickjacking | `frame-ancestors 'none'` + `X-Frame-Options: DENY` | yes |
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
 | Passwords, codes and keys left in memory | Freed memory is always wiped (by the allocator, so parser and network buffers too); a connection ends after a submission, which frees what it had buffered | yes (the memory of the running program is searched for them) |
 | Memory reaching the disk or other programs | On Linux: no crash dumps, no access for other processes of the same user, and no swapping where locking memory is allowed (otherwise a warning) | yes, except swapping |
+| Passwords seen by a proxy that ends TLS, in its log or in leaked memory, or by the server | The browser encrypts them for the key keeper (HPKE, RFC 9180), filled up so that the length says nothing. Browsers without JavaScript send them as they are, which the audit log shows | yes (real browsers through a proxy that records everything; the server's memory while it works on a sign-in) |
+| Recorded sign-in sent again | What the browser encrypts is tied to the challenge of one page, which counts once and is bound to one browser | yes |
 | Secrets in logs | Passwords, codes, tokens and client secrets in requests have a type that prints as `(secret)` | yes |
 | Audit tampering | HMAC hash chain; startup and CLI verification; server refuses to start on a broken chain | yes |
 | Request flooding (body) | 64 KiB body limit; 30 s request timeout | yes |
@@ -122,6 +124,7 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Try passwords or codes against the keeper | About 20 wrong ones per account in 15 minutes, for all of its passwords and codes together, then an alarm | yes |
 | Make themselves an administrator, or plant an account, a role, a passkey or an application | The keeper signs a change only for somebody who may make it: the owner, right after signing in, or an administrator with a fresh token for that area, a second factor and every permission involved | yes (every kind of change with every kind of proof) |
 | Take the password hashes and crack them | They are encrypted, and the key is with the keeper | yes |
+| Read along when people type their passwords | They are encrypted for the keeper, and what was sent can't be used again. The server learns 20 bits of the SHA-1 hash of a right one, to look it up in the list of leaked passwords, and whether it is on the list that it hands over. That one can't be made up to spell out the hash: it has to look like a real one, and gets one answer for each sign-in. Someone who comes back for many sign-ins could still find out which one of the passwords in a dictionary of theirs it is. To get any other, the intruder has to change the page (see below) | yes |
 | Copy authenticator-app seeds | The keeper checks codes, by its own clock, but gives out no seeds | yes |
 | Make alert-mail links that still work years later | The keeper seals none with a date to come, so they end a week after the break-in | yes |
 | Erase, rewrite or invent entries in the audit log | The keeper only adds to it, with its own time. It records sign-ins, tokens and changes itself, and nobody else can write such entries | yes |
@@ -137,9 +140,12 @@ causes one, so treat it as a break-in.
 **What they do get**, for as long as they are inside:
 
 - **The people who sign in during that time.** The intruder is between them and
-  the keeper: they see the passwords typed, can use that sign-in or a refresh
-  token that passes through, and can add a passkey to that account while they are
-  at it. If one of them is an administrator, that includes what this
+  the keeper: they can use that sign-in or a refresh token that passes through, and
+  can add a passkey to that account while they are at it. Reading along doesn't show
+  them the password. Sending people a page of their own does, one that doesn't
+  encrypt it or also sends it to them. The audit log shows the first
+  (`auth.password` with `"sent": "readable"`), not the second. They also see
+  passwords that are being changed. If one of them is an administrator, that includes what this
   administrator may do in the area they signed in for. Accounts that nobody uses
   meanwhile are out of reach. Passkeys keep the password out of it, because
   there is none.
@@ -196,6 +202,9 @@ only change the store, not against somebody inside the program.
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
   single use, tenant isolation, every passkey rule, the alert link, every wall
   between admin areas) are deliberately broken to confirm the suite fails.
+- **Passwords on their way** (`tests/typed.rs` in `iams-oidc`): copies, old pages,
+  changed messages and keys of other days, and what somebody with a direct line to
+  the authority could learn.
 - **An intruder in the server** (`tests/intruder.rs` in `iams-oidc`): has the
   store, every record and a direct line to the keeper's authority, and tries to
   get tokens, rights and changes from it that they shouldn't.
@@ -209,7 +218,8 @@ only change the store, not against somebody inside the program.
   `deploy/test-containers.sh` repeats the last part. Not tried: SELinux rules of
   one's own, and hardware that is really old.
 - **Real browser runs** on emulated phones, a tablet and a desktop: passkeys,
-  the alert e-mail, and taking an account back.
+  encrypted passwords (also with the back button, impatient clicks and without
+  JavaScript), the alert e-mail, and taking an account back.
 
 ## Known gaps
 
@@ -251,6 +261,16 @@ Tracked in the roadmap:
   gap. A leaked password noticed at sign-in is reported but not blocked.
 - **A local list can be wrong about a password that has not leaked**, about once in
   140 billion. The user has to choose another one.
+- **Encrypting in the browser is only as good as the page.** Whoever can change the
+  page, in a proxy that ends TLS or in the server, can also have the password sent to
+  them. Only passkeys help against that.
+- **Changing a password isn't encrypted this way yet**, neither in the account API
+  nor on the page behind an alert e-mail. Those passwords pass through proxies that
+  end TLS and through the server, as do codes from an authenticator app, which count
+  once.
+- **Recorded sign-ins and quantum computers.** The key exchange is P-256, the only kind that
+  every browser has built in. Somebody who records sign-ins behind the proxy that ends TLS
+  today, and has a quantum computer one day, could then read the passwords.
 - **Passwords are in memory while they are checked**, for a fraction of a second.
   Someone who controls the machine as root can catch them then, or change the
   program. The signing keys and the master key are there all the time.

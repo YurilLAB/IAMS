@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use iams_core::password::PasswordHasher;
+use iams_crypto::b64;
+use iams_crypto::hpke::testing::seal;
 use iams_mfa::{TotpConfig, totp};
+use iams_oidc::authority::TYPED_PASSWORD;
 use iams_server::keystore;
 use serde_json::{Value, json};
 
@@ -266,8 +269,8 @@ impl Site {
         }
     }
 
-    /// Sign in, with an authenticator-app code if there is a seed. Returns
-    /// an access token, or the page that says what is wrong.
+    /// Sign in as a browser does, with an authenticator-app code if there is a
+    /// seed. Returns an access token, or the page that says what is wrong.
     fn sign_in(&self, password: &str, seed: Option<&[u8]>) -> Result<String, String> {
         let form = "content-type: application/x-www-form-urlencoded\r\n";
         let page = self.send(
@@ -281,7 +284,12 @@ impl Site {
         let cookie = page.header("set-cookie").unwrap();
         let headers = format!("cookie: {}\r\n{form}", cookie.split(';').next().unwrap());
         let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
-        let login = format!("pending={flow}&username=alice&password={password}");
+        let key = b64::decode(between(&page.body, "data-key=\"", "\"")).unwrap();
+        let challenge = between(&page.body, "data-for=\"", "\"");
+        let text = json!({ "password": password }).to_string();
+        let sealed = seal(&key, TYPED_PASSWORD, challenge.as_bytes(), text.as_bytes());
+        let sealed = b64::encode(sealed);
+        let login = format!("pending={flow}&username=alice&sealed={sealed}");
         let mut done = self.send("POST", "/login", &headers, &login);
         if let Some(seed) = seed {
             assert!(done.body.contains("/login/mfa"), "{}", done.body);
@@ -537,6 +545,15 @@ fn a_day_at_work(site: &Site, inbox: &Mutex<Vec<String>>) {
 
     running.stop();
     assert_eq!(site.count("system.stop", "success"), 1);
+
+    // The server passed the passwords on, but could not read them.
+    let sent: Vec<_> = site
+        .events()
+        .into_iter()
+        .filter(|e| e["action"] == "auth.password")
+        .map(|e| e["details"]["sent"].clone())
+        .collect();
+    assert_eq!(sent, ["encrypted", "encrypted"]);
 
     // All of it was kept.
     let running = site.start();
@@ -1244,11 +1261,12 @@ fn the_server_does_not_have_the_keys() {
         signing.to_vec(),
         records.to_vec(),
         secrets.audit_key.to_vec(),
+        secrets.typing.to_vec(),
     ];
     let [server, keeper] = [running.child.id(), running.keeper()].map(|pid| search(pid, &keys));
     assert!(
         keeper.iter().all(|n| *n > 0),
         "the search doesn't work: {keeper:?}"
     );
-    assert_eq!(server, [0, 0, 0], "copies of the keys");
+    assert_eq!(server, [0; 4], "copies of the keys");
 }

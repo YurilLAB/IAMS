@@ -31,6 +31,8 @@ pub struct Secrets {
     pub seal: SealKey,
     /// Signs the records in the store.
     pub records: SigningKey,
+    /// Seed of the keys that browsers encrypt passwords for.
+    pub typing: Zeroizing<[u8; 32]>,
     /// Audit log MAC key.
     pub audit_key: [u8; 32],
 }
@@ -194,6 +196,7 @@ pub fn load_secrets(data_dir: &Path, credential: Option<&Path>) -> Result<Secret
         seal: SealKey::new(&derive_key(&master, "iams/seal/v1")),
         records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
             .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
+        typing: derive_key(&master, "iams/typing/v1"),
         audit_key: *derive_key(&master, "iams/audit/v1"),
     })
 }

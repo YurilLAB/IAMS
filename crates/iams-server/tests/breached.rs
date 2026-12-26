@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use common::*;
-use iams_core::breached::{BreachedPasswords, PasswordScreen, Screening, import};
+use iams_core::breached::{BreachedPasswords, Near, PasswordScreen, import};
 use serde_json::json;
 
 const LEAKED: &str = "sunshine and lollipops";
@@ -102,8 +102,8 @@ async fn an_unreadable_list_blocks_changes_but_not_sign_in() {
 struct Down;
 
 impl PasswordScreen for Down {
-    fn screen(&self, _: &str) -> std::io::Result<Screening> {
-        Ok(Screening::Unavailable)
+    fn near(&self, _: u32) -> std::io::Result<Option<Near>> {
+        Ok(None)
     }
 }
 

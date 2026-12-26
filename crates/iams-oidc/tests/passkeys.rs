@@ -899,6 +899,7 @@ async fn unknown_accounts_and_known_ones_look_the_same() {
                 pending: f.id.clone(),
                 username: "ghost".into(),
                 password: PASSWORD.into(),
+                sealed: String::new(),
             },
             Some(&f.cookie),
             None,
@@ -921,8 +922,9 @@ async fn only_passwords_are_due_for_a_check() {
     #[derive(Debug)]
     struct Nothing;
     impl iams_core::breached::PasswordScreen for Nothing {
-        fn screen(&self, _: &str) -> std::io::Result<iams_core::breached::Screening> {
-            Ok(iams_core::breached::Screening::NotFound)
+        fn near(&self, _: u32) -> std::io::Result<Option<iams_core::breached::Near>> {
+            let (bits, values) = (64, vec![]);
+            Ok(Some(iams_core::breached::Near { bits, values }))
         }
     }
     let (mut h, a) = with_passkey(PasskeyPolicy::Offer).await;

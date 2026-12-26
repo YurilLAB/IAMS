@@ -26,6 +26,7 @@
 use std::net::IpAddr;
 
 use iams_core::UserId;
+use iams_core::breached::Near;
 use iams_core::model::{OAuthClient, Role, User};
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,9 @@ use serde::{Deserialize, Serialize};
 mod guarded;
 mod local;
 pub mod records;
+mod typed;
+
+pub(crate) use local::UNREADABLE;
 
 /// Why an application doesn't get tokens. Also for the log.
 pub(crate) mod reason {
@@ -42,7 +46,8 @@ pub(crate) mod reason {
 }
 
 pub use guarded::GuardedStore;
-pub use local::{LocalAuthority, Mark, Rules, Signed};
+pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
+pub use typed::{TYPED_PASSWORD, Typed, Typing};
 
 /// Why the answer is no.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -207,6 +212,27 @@ pub struct Requested {
     pub challenge: String,
 }
 
+/// A password was right.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checked {
+    /// Proves it.
+    pub ticket: String,
+    /// To find out whether attackers have it too, if there is a list.
+    pub leak: Option<Leak>,
+    /// The hash of the same password with the settings of today, if it was
+    /// stored with others.
+    pub upgraded: Option<String>,
+}
+
+/// How to ask whether a password has leaked, without knowing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Leak {
+    /// Which part of the list is needed.
+    pub prefix: u32,
+    /// For the question. Good once, and only for a minute or two.
+    pub id: String,
+}
+
 /// An authenticator-app code was right.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TotpAccepted {
@@ -289,6 +315,13 @@ pub trait Authority: std::fmt::Debug + Send + Sync {
     fn ask(&self, question: Ask) -> Result<Reply, Refusal>;
 }
 
+impl Ask {
+    /// Whether the answer takes a while, because it takes Argon2id.
+    pub fn is_hard(&self) -> bool {
+        matches!(self, Self::Password { .. })
+    }
+}
+
 /// Every question is a variant of [`Ask`], the answer to it one of [`Reply`],
 /// a method of `dyn Authority` for those who ask, and a method of the same
 /// name of [`LocalAuthority`] that knows the answer.
@@ -354,15 +387,22 @@ questions! {
     /// A new challenge for a passkey, good for one answer.
     Challenge = challenge() -> String;
 
-    /// Is this the password? `derived` is what Argon2id makes of it (base64url).
-    Password = check_password(
-        user: Box<User>,
-        which: Which,
-        derived: String,
-        flow: String,
-    ) -> String;
+    /// The public key for passwords typed into a page with this challenge.
+    TypingKey = typing_key(challenge: String) -> String;
 
-    /// Is this the secret of an application? `derived` as for a password.
+    /// Is this the password? Without a user the answer is no, and takes as long.
+    Password = check_password(
+        user: Option<Box<User>>,
+        which: Which,
+        typed: Typed,
+        flow: String,
+    ) -> Checked;
+
+    /// Is the password that was just checked on this part of a list?
+    Leaked = is_leaked(id: String, near: Near) -> bool;
+
+    /// Is this the secret of an application? `derived` is what Argon2id makes of
+    /// it (base64url).
     ClientSecret = check_client_secret(client: OAuthClient, derived: String) -> bool;
 
     /// Check a code from the user's authenticator app. `ticket` is for the

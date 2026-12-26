@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use zeroize::Zeroizing;
 
 use compact::{CompactList, Sorted, bits_for};
 pub use compact::{Entry, ListWriter};
@@ -47,11 +49,84 @@ pub enum Screening {
     Unavailable,
 }
 
+/// What a password is looked up by.
+pub struct LookupHash(Zeroizing<Hash>);
+
+impl std::fmt::Debug for LookupHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LookupHash(..)")
+    }
+}
+
+impl LookupHash {
+    /// For this password.
+    pub fn of(password: &str) -> Self {
+        Self(Zeroizing::new(sha1(password.as_bytes())))
+    }
+
+    /// Its first 20 bits, or five hex digits. About one in a million passwords
+    /// has the same, so it says little about which one it is.
+    pub fn prefix(&self) -> u32 {
+        let [a, b, c, ..] = *self.0;
+        u32::from_be_bytes([0, a, b, c]) >> 4
+    }
+
+    /// Whether the list has it, of which `near` is the part with the same
+    /// prefix.
+    pub fn is_in(&self, near: &Near) -> bool {
+        near.bits <= u64::BITS && near.values.contains(&after_prefix(&self.0, near.bits))
+    }
+}
+
+/// The `bits` bits of a hash that follow the prefix.
+fn after_prefix(hash: &Hash, bits: u32) -> u64 {
+    let [start @ .., _, _, _, _] = *hash;
+    let rest = u128::from_be_bytes(start) << PREFIX_BITS;
+    // Shifting by all of them would be an error.
+    rest.checked_shr(u128::BITS - bits).unwrap_or(0) as u64
+}
+
+/// The hashes on a list that begin with the same prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Near {
+    /// How much of each the list has, not counting the prefix.
+    pub bits: u32,
+    /// That much of each.
+    pub values: Vec<u64>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Near {
+    /// What a list of just these passwords has.
+    pub fn of(passwords: &[&str], prefix: u32) -> Self {
+        let hashes = passwords.iter().map(|p| LookupHash::of(p));
+        let near = hashes.filter(|h| h.prefix() == prefix);
+        Self {
+            bits: u64::BITS,
+            values: near.map(|h| after_prefix(&h.0, u64::BITS)).collect(),
+        }
+    }
+}
+
 /// Somewhere to look passwords up. Implementations may block: call them off
 /// the async runtime.
+///
+/// They are only told a prefix ([`LookupHash::prefix`]). Whoever knows the
+/// password compares.
 pub trait PasswordScreen: Send + Sync + std::fmt::Debug {
+    /// Everything on the list with this prefix. `None` if an online list can't
+    /// be reached just now.
+    fn near(&self, prefix: u32) -> io::Result<Option<Near>>;
+
     /// Look up one password.
-    fn screen(&self, password: &str) -> io::Result<Screening>;
+    fn screen(&self, password: &str) -> io::Result<Screening> {
+        let hash = LookupHash::of(password);
+        Ok(match self.near(hash.prefix())? {
+            Some(near) if hash.is_in(&near) => Screening::Breached,
+            Some(_) => Screening::NotFound,
+            None => Screening::Unavailable,
+        })
+    }
 
     /// Names what answers are based on right now. An answer about the same
     /// password can be reused for as long as this stays the same; `None`
@@ -62,12 +137,13 @@ pub trait PasswordScreen: Send + Sync + std::fmt::Debug {
 }
 
 impl PasswordScreen for BreachedPasswords {
-    fn screen(&self, password: &str) -> io::Result<Screening> {
-        Ok(if self.contains(password)? {
-            Screening::Breached
-        } else {
-            Screening::NotFound
-        })
+    fn near(&self, prefix: u32) -> io::Result<Option<Near>> {
+        let current = self.current()?;
+        match &*current.list {
+            List::Compact(list) => list.near(prefix),
+            List::Text => near_in_text(&mut File::open(&self.path)?, prefix),
+        }
+        .map(Some)
     }
 
     fn edition(&self) -> io::Result<Option<String>> {
@@ -142,7 +218,8 @@ pub fn sha1_hex(password: &str) -> String {
 
 /// Number of five-digit hash prefixes, the unit in which Have I Been Pwned
 /// serves its list.
-pub const PREFIXES: u32 = 1 << 20;
+pub const PREFIXES: u32 = 1 << PREFIX_BITS;
+const PREFIX_BITS: u32 = 20;
 
 fn parse_line(line: &[u8]) -> io::Result<Hash> {
     let bad = || invalid("expected lines of the form SHA1:COUNT (is this an NTLM list?)");
@@ -198,23 +275,38 @@ fn line_from<R: Read + Seek>(file: &mut R, offset: u64) -> io::Result<Option<(u6
     )))
 }
 
-fn search<R: Read + Seek>(file: &mut R, len: u64, wanted: &Hash) -> io::Result<bool> {
-    // Invariant: if present, the line starts in [lo, hi).
-    let (mut lo, mut hi) = (0, len);
+fn near_in_text(file: &mut File, prefix: u32) -> io::Result<Near> {
+    let prefix_of = |hash: &Hash| LookupHash(Zeroizing::new(*hash)).prefix();
+    // Invariant: the first line with this prefix, if there is one, starts in
+    // [lo, hi].
+    let (mut lo, mut hi) = (0, file.metadata()?.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         match line_from(file, mid)? {
-            Some((start, end, hash)) if start < hi => match hash.cmp(wanted) {
-                std::cmp::Ordering::Equal => return Ok(true),
-                std::cmp::Ordering::Less => lo = end,
-                // Lines starting in [mid, start) don't exist.
-                std::cmp::Ordering::Greater => hi = mid,
-            },
-            // No line starts in [mid, hi).
+            Some((start, end, hash)) if start < hi && prefix_of(&hash) < prefix => lo = end,
+            // Lines starting in [mid, start) don't exist.
             _ => hi = mid,
         }
     }
-    Ok(false)
+    file.seek(SeekFrom::Start(lo))?;
+    let mut lines = BufReader::with_capacity(1 << 16, file);
+    let (mut line, mut values) = (Vec::new(), Vec::new());
+    loop {
+        line.clear();
+        (&mut lines).take(MAX_LINE).read_until(b'\n', &mut line)?;
+        if line.trim_ascii().is_empty() {
+            break;
+        }
+        let hash = parse_line(&line)?;
+        if prefix_of(&hash) != prefix {
+            break;
+        }
+        values.push(after_prefix(&hash, u64::BITS));
+    }
+    Ok(Near {
+        bits: u64::BITS,
+        values,
+    })
 }
 
 /// Check that a text list has the right format, and spot-check that it is sorted
@@ -285,16 +377,7 @@ impl BreachedPasswords {
     /// Whether `password` is on the list. Reads the disk: call it off the
     /// async runtime.
     pub fn contains(&self, password: &str) -> io::Result<bool> {
-        let hash = sha1(password.as_bytes());
-        let current = self.current()?;
-        match &*current.list {
-            List::Compact(list) => list.contains(&hash),
-            List::Text => {
-                let mut file = File::open(&self.path)?;
-                let len = file.metadata()?.len();
-                search(&mut file, len, &hash)
-            }
-        }
+        Ok(self.screen(password)? == Screening::Breached)
     }
 
     /// For people: what kind of list this is.
@@ -413,6 +496,53 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{why}");
         }
         assert!(BreachedPasswords::open(&dir.path().join("missing")).is_err());
+    }
+
+    /// All the lists say the same, some of them less precisely.
+    #[test]
+    fn only_what_is_near_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let passwords: Vec<String> = (0..3000).map(|n| format!("pw{n}")).collect();
+        let mut hashes: Vec<String> = passwords.iter().map(|p| sha1_hex(p)).collect();
+        hashes.sort_unstable();
+        // Three that differ only in what follows the prefix.
+        let start = hashes[1000][..5].to_string();
+        hashes.extend(["0", "7F", "FFF"].map(|s| format!("{:0<40}", start.clone() + s)));
+        hashes.sort_unstable();
+        let text = hashes.iter().map(|h| format!("{h}:1\n"));
+        let text = BreachedPasswords::open(&write(&dir, text.collect::<String>().as_bytes()));
+        let text = text.unwrap();
+        for prefix in (0..1 << PREFIX_BITS).step_by(4999) {
+            assert!(text.near(prefix).unwrap().unwrap().values.len() < 5);
+        }
+        let prefix = u32::from_str_radix(&start, 16).unwrap();
+        let near = text.near(prefix).unwrap().unwrap();
+        assert_eq!(near.values.len(), 4);
+        let same = hashes.iter().filter_map(|h| h.strip_prefix(&start));
+        let same: Vec<_> = same.map(|h| u64::from_str_radix(&h[..16], 16)).collect();
+        assert_eq!(
+            near.values,
+            same.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+        );
+
+        let compact = imported((passwords.join("\n") + "\n").as_bytes())
+            .unwrap()
+            .1;
+        let dir = tempfile::tempdir().unwrap();
+        let compact = BreachedPasswords::open(&write(&dir, &compact)).unwrap();
+        for password in &passwords[..200] {
+            let hash = LookupHash::of(password);
+            let near = compact.near(hash.prefix()).unwrap().unwrap();
+            assert!(
+                (28..=64).contains(&near.bits) && near.values.len() < 5,
+                "{near:?}"
+            );
+            assert!(hash.is_in(&near));
+            let prefix = hash.prefix() ^ 1;
+            assert!(!hash.is_in(&compact.near(prefix).unwrap().unwrap()));
+        }
+        let hash = LookupHash::of("a password");
+        assert_eq!(format!("{hash:?}"), "LookupHash(..)");
     }
 
     #[test]
@@ -550,8 +680,9 @@ mod tests {
         /// Arbitrary files are refused or searched, never a panic or a hang.
         #[test]
         fn arbitrary_files_are_safe(content in prop::collection::vec(any::<u8>(), 0..400)) {
-            let mut c = io::Cursor::new(&content);
-            let _ = search(&mut c, content.len() as u64, &sha1(b"x"));
+            let dir = tempfile::tempdir().unwrap();
+            let mut file = File::open(write(&dir, &content)).unwrap();
+            let _ = near_in_text(&mut file, 0x11F6A);
         }
     }
 }
