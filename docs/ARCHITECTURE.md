@@ -34,6 +34,55 @@ Two rules shape the layout:
 2. **Crypto is centralised.** Only `iams-crypto` touches signature, AEAD and
    KDF primitives. Everything else calls small, opinionated functions.
 
+## Processes
+
+`iams serve` is two processes on Linux:
+
+```text
+             ┌────────────────────────┐   sign this token    ┌───────────────────────┐
+internet ──► │ server                 │   check this code    │ key keeper            │
+             │ HTTP, sign-in, admin   │ ───────────────────► │ master key, signing   │
+             │ API, store, mail       │   record this event  │ keys, audit log       │
+             └────────────────────────┘                      └───────────────────────┘
+              database, mail server,                          no network, no files
+              Have I Been Pwned                               beyond the open log
+```
+
+They talk over two socket pairs that nobody else can reach: one for keys, one
+for the log, so that signing doesn't wait for the disk. `iams-oidc` doesn't know
+about any of this. It uses the traits `RemoteSigner`, `Vault` and `Recorder`,
+which are implemented by the connection to the keeper or, with `isolation =
+"off"`, by the keys themselves.
+
+The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
+
+- It signs only access and ID tokens of the configured issuer that expire within
+  the configured lifetimes.
+- It opens only the links in alert e-mails. Authenticator-app seeds go in and
+  never come out; the keeper checks the codes itself, by its own clock.
+- It stamps audit records with the time itself. The file is open for appending,
+  and the system calls that could change what is already there are not
+  available.
+- When the server says goodbye, the keeper records `system.stop` and answers no
+  more questions. If the server disappears without that, the record says so.
+
+If either process ends, so does the other. The service manager then starts both.
+
+At start-up the order matters (`iams-server/src/isolation.rs`): bind the ports,
+start the keeper, open the store, and then, while there is still only one
+thread, give up the rest (`iams-server/src/confine/`):
+
+| Means | What it does here |
+| --- | --- |
+| Capabilities | All dropped, except the one for locking memory if there is a limit on that, and the one for using files of other users if root runs IAMS on such a data folder |
+| Landlock | Server: read system folders (`/etc`, `/usr`, name service, certificates) and the folder of the leaked-password list; replace files in `data_dir/store/`, without reading them back; connect to the TCP ports the settings call for. Keeper: nothing. From Linux 6.12, neither can reach services on abstract sockets |
+| seccomp | A list of allowed system calls per process. Everything else looks as if the kernel didn't have it, so libraries fall back. About 45 that only an intruder would use, such as `execve` and `ptrace`, end the process. No memory can become executable, and no signal reaches another process |
+
+`iams check-isolation` makes ten attempts from inside each process on the
+machine it runs on. When a library starts to need another system call, the tests
+in `tests/isolation.rs` fail, and `strace -f` shows which call returned
+`ENOSYS`.
+
 ## Request flow: authorization code + PKCE
 
 ```mermaid
@@ -166,7 +215,7 @@ Two backends ship today:
 
 | Backend | Use | How the guarantees are met |
 | --- | --- | --- |
-| `MemoryStore` (`backend = "file"`) | single instance, home labs, tests | one lock; durable records written to `store.json` on a copy, fsynced (file + directory), then swapped in |
+| `MemoryStore` (`backend = "file"`) | single instance, home labs, tests | one lock; durable records written to `store/store.json` on a copy, fsynced (file + directory), then swapped in |
 | `PostgresStore` (`backend = "postgres"`) | production, several instances | conditional `UPDATE ... RETURNING` for single use, `WHERE version = $n` for optimistic updates, `SELECT ... FOR UPDATE` for counters; schema migrations under an advisory lock |
 
 The protocol, attack and HTTP test suites run against either backend
@@ -186,6 +235,8 @@ client ─► body limit / timeout ─► resolve client IP ─► rate limit* �
 master.key  ──HKDF──►  seal key   (XChaCha20-Poly1305: TOTP seeds, signing keys)
              └─HKDF──►  audit key  (HMAC-SHA256 audit chain)
 ```
+
+The key keeper holds all of these (see [Processes](#processes)).
 
 Signing keys live in `data/signing/*.json`, sealed. The newest is active; older
 ones are published in JWKS and accepted for verification until their files are
@@ -227,4 +278,5 @@ immediately; those that only verify signatures locally see it at `exp`.
 Every security-relevant event is recorded with actor, tenant, target, source
 IP and outcome. Records chain through their MACs. On startup the server
 verifies the whole log and refuses to run if it's broken. `iams audit verify`
-does the same offline.
+does the same offline. The file is locked while in use, so two servers can't mix up
+one chain.

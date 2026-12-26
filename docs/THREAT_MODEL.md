@@ -25,6 +25,9 @@ This document lists what IAMS defends against, how, and what it currently does
 - **IAMS ↔ Have I Been Pwned** (unless a local list is used): sees the first five
   digits of SHA-1 hashes and IAMS's address; its answers are checked for shape
   and never fail open into an error message or a sign-in decision.
+- **Server process ↔ key keeper** (Linux): the process that faces the internet
+  is *not* trusted by the one that holds the keys and the audit log. See
+  [below](#if-the-server-itself-is-taken-over).
 - **Host / data directory**: trusted. Anyone who can read `data/master.key` can
   decrypt sealed secrets and forge audit records.
 
@@ -92,6 +95,54 @@ This document lists what IAMS defends against, how, and what it currently does
 | Token probing by other tenants | Introspection requires a confidential client and only describes same-tenant tokens; refresh tokens only to their own client | yes |
 | Vulnerable dependencies | `cargo audit` in CI | CI |
 
+## If the server itself is taken over
+
+Suppose somebody finds a hole that lets them run code inside the process that
+faces the internet. This section says what they get, with `isolation` on and on
+a kernel that has everything it needs (Linux 6.7 or later with Landlock).
+
+| They try to | What happens | Tested |
+| --- | --- | --- |
+| Start a shell or another program | The process is ended | yes |
+| Run code of their own from memory or from a file they wrote | Memory can't become executable; what the server can write, it can't read or map | yes |
+| Copy the signing keys or the master key | They were never in this process, and their files can't be opened | yes (including a search of the memory of the running server) |
+| Plant a signing key of their own | The folder can't be written, and the keeper seals nothing for it | yes |
+| Make tokens that last, or for another issuer | The keeper refuses and records an alarm, also if a token only looks short-lived because it has two dates | yes |
+| Copy authenticator-app seeds | The keeper checks codes but gives out no seeds | yes |
+| Make alert-mail links that still work years later | The keeper seals none with a date to come, so they end a week after the break-in | yes |
+| Erase or rewrite the audit log | The keeper only adds to it, with its own time | yes |
+| Leave without a trace | The end of the server is recorded, and as a failure unless it was orderly | yes |
+| Attack other processes, or the kernel through rarely used parts of it | No signals, no debugging; most system calls and all unusual kinds of sockets are gone; from Linux 6.12, no services on abstract sockets either | yes |
+| Open a port to come back through, or go on to other machines | No new listeners; TCP only to the ports in use | yes |
+| Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
+
+**What they do get**, for as long as they are inside:
+
+- **They can act as IAMS.** They can sign in as anybody by asking for ordinary
+  tokens, each valid for minutes. They see the passwords people type at that
+  time, and the authenticator-app seeds and recovery codes that are created.
+  They can read and change the store, and so leave themselves an account, a
+  role, a passkey or a session for later. They get the password of the database
+  and, with `[email]`, of the mail account.
+- **They can add to the audit log** whatever they like, though not remove
+  anything, and they can pretend that a stop was orderly.
+- **They can send data out**, over UDP to anywhere and over TCP to any address
+  on a port in use, such as 443. The systemd unit has a setting for an address
+  list (`IPAddressAllow`).
+- **They can read** what the user of IAMS can in `/etc` and `/usr`.
+
+After a break-in, update or replace the program, change the database and mail
+passwords, and go back to a store from before it, or compare users, roles,
+applications and passkeys with one and sign everybody out. New signing keys
+aren't needed because of this alone.
+
+What the two processes still share: the machine and its kernel, the user ID and
+the program file. A hole in the kernel gets around all of this. The wall between
+them is Landlock and seccomp; without Landlock, the server can open the key
+files, as its user may. The admin API runs in the same process as sign-in. Its
+separate address (`admin_bind`) keeps outsiders away from it, but doesn't
+protect it from a server that has been taken over.
+
 ## How this is tested
 
 - **Attack tests** (`tests/adversarial.rs` in `iams-oidc` and `iams-server`):
@@ -108,6 +159,10 @@ This document lists what IAMS defends against, how, and what it currently does
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
   single use, tenant isolation, every passkey rule, the alert link, every wall
   between admin areas) are deliberately broken to confirm the suite fails.
+- **The real program under attack** (`tests/isolation.rs` in `iams-server`): the
+  isolated server does everything it is for, with files and with PostgreSQL,
+  while `iams check-isolation` tries what an intruder would. The same attempts
+  are made without isolation, where all of them have to succeed.
 - **Real browser runs** on emulated phones, a tablet and a desktop: passkeys,
   the alert e-mail, and taking an account back.
 
@@ -127,7 +182,13 @@ Tracked in the roadmap:
   audit chain.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets and
   re-MAC the audit log. KMS/HSM-backed keys and separate audit-signing keys
-  are planned.
+  are planned. A break-in through the server doesn't reach it, one through the host does.
+- **Isolation is for Linux.** On other systems, IAMS is one process with the
+  rights of its user, and says so when it starts.
+- **Killing a container leaves no last record.** When the first process of a
+  container is killed, the kernel ends the keeper with it, before it can record
+  that. It still shows: a `system.start` that follows no `system.stop` means
+  that the last run didn't end in order.
 - **No SSO session.** Every authorization requests a fresh sign-in
   (`prompt=none` returns `login_required`).
 - **Breached-password screening fails open online.** If Have I Been Pwned can't

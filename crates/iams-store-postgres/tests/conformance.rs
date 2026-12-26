@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iams_core::Store;
 use iams_store_postgres::{PostgresOptions, PostgresStore};
@@ -15,26 +14,21 @@ fn url() -> Option<String> {
     std::env::var("IAMS_TEST_DATABASE_URL").ok()
 }
 
-static N: AtomicUsize = AtomicUsize::new(0);
+/// A name that no earlier run used. Process IDs are given out again.
+fn unique(prefix: &str) -> String {
+    format!("{prefix}{}", iams_core::UserId::generate()).replace('-', "")
+}
+
+fn fresh_schema() -> PostgresOptions {
+    PostgresOptions {
+        max_connections: 16,
+        schema: Some(unique("t_")),
+        ..PostgresOptions::default()
+    }
+}
 
 async fn fresh(url: &str) -> Arc<dyn Store> {
-    let schema = format!(
-        "t_{}_{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    );
-    Arc::new(
-        PostgresStore::connect(
-            url,
-            PostgresOptions {
-                max_connections: 16,
-                schema: Some(schema),
-                ..PostgresOptions::default()
-            },
-        )
-        .await
-        .unwrap(),
-    )
+    Arc::new(PostgresStore::connect(url, fresh_schema()).await.unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -46,6 +40,47 @@ async fn postgres_passes_the_store_conformance_suite() {
     iams_core::conformance::run(|| fresh(&url)).await;
 }
 
+/// The rights that `grant` gives are few, but enough for everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_with_only_the_granted_rights_passes_it_too() {
+    use sqlx_core::connection::Connection;
+    use sqlx_core::executor::Executor;
+
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    let role = unique("t_role_");
+    let mut owner = sqlx_postgres::PgConnection::connect(&url).await.unwrap();
+    let create = format!("CREATE ROLE {role} LOGIN PASSWORD 'only-for-this-test'");
+    owner.execute(create.as_str()).await.unwrap();
+    let mut limited = url::Url::parse(&url).unwrap();
+    limited.set_username(&role).unwrap();
+    limited.set_password(Some("only-for-this-test")).unwrap();
+
+    // In a task of its own, so that the role goes away even if this fails.
+    let (to, limited) = (role.clone(), limited.to_string());
+    let suite = tokio::spawn(async move {
+        iams_core::conformance::run(|| async {
+            let options = fresh_schema();
+            let prepared = PostgresStore::connect(&url, options.clone()).await.unwrap();
+            assert!(prepared.owns_tables().await.unwrap());
+            prepared.grant(&to).await.unwrap();
+            prepared.close().await;
+            let store = PostgresStore::connect(&limited, options).await.unwrap();
+            assert!(!store.owns_tables().await.unwrap());
+            assert!(store.powers().await.unwrap().is_empty());
+            Arc::new(store) as Arc<dyn Store>
+        })
+        .await;
+    });
+    let result = suite.await;
+    for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+        owner.execute(sql.as_str()).await.unwrap();
+    }
+    result.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn migrations_are_idempotent_and_safe_to_run_concurrently() {
     let Some(url) = url() else {
@@ -55,10 +90,10 @@ async fn migrations_are_idempotent_and_safe_to_run_concurrently() {
     // Creating the schema itself used to race (it ran before the migration
     // lock), so instances starting together could crash. One round only hits
     // that window about half the time, hence several.
-    for round in 0..8 {
+    for _ in 0..8 {
         let opts = PostgresOptions {
             max_connections: 1,
-            schema: Some(format!("t_mig_{}_{round}", std::process::id())),
+            schema: Some(unique("t_mig_")),
             ..PostgresOptions::default()
         };
         let start = Arc::new(tokio::sync::Barrier::new(4));

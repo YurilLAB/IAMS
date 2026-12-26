@@ -1,0 +1,412 @@
+//! Takes away from a running process everything it has no more use for, so
+//! that whoever finds a hole in it is stuck inside.
+//!
+//! This happens once, after files are open and addresses bound, and before
+//! there is a second thread; every later thread inherits it, and nothing can
+//! undo it. Three parts of the operating system work together:
+//!
+//! * capabilities, the powers of root, are given up;
+//! * **Landlock** decides which files can be opened, and which TCP ports
+//!   connected to;
+//! * **seccomp** decides which system calls exist at all (see `syscalls`).
+
+use std::path::{Path, PathBuf};
+
+use crate::config::{Backend, BreachedPasswordsMode, Config};
+
+pub mod attempts;
+#[cfg(target_os = "linux")]
+mod syscalls;
+
+/// The processes IAMS consists of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Role {
+    /// Talks to the internet.
+    Server,
+    /// Holds the keys and the audit log (see [`crate::keeper`]).
+    Keeper,
+}
+
+/// What a process needs once it is running. It gets nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Needs {
+    /// Which process this is.
+    pub role: Role,
+    /// Files, and folders with everything in them, that it reads.
+    pub read: Vec<PathBuf>,
+    /// Folders in which it creates and replaces files. It can't read them
+    /// back: what can be written can't be read, and so not run.
+    pub write: Vec<PathBuf>,
+    /// TCP ports it connects to.
+    pub connect: Vec<u16>,
+}
+
+/// What the C library and TLS read while the server runs: name service
+/// settings and plug-ins, certificates. Folders, because these files are often
+/// replaced as a whole, for example by a DHCP client.
+const SYSTEM: &[&str] = &[
+    "/dev/null",
+    "/dev/urandom",
+    "/etc",
+    "/gnu/store",
+    "/lib",
+    "/lib64",
+    "/nix/store",
+    "/opt/etc/ssl",
+    "/run/NetworkManager",
+    "/run/connman",
+    "/run/netconfig",
+    "/run/resolvconf",
+    "/run/systemd/resolve",
+    "/usr",
+    "/var/lib/ca-certificates",
+];
+
+/// Name service settings that may be links to a place of their own. Under
+/// Windows (WSL), for example, the first one is in `/mnt/wsl`.
+const LINKS: &[&str] = &["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
+
+/// DNS, for answers that don't fit into a UDP packet.
+const DNS: u16 = 53;
+
+/// Where the file store lives, away from the keys and the audit log.
+pub fn store_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("store")
+}
+
+/// The folder that `path` is in.
+fn folder(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The folder that a link leads to, unless that is one of [`SYSTEM`] already.
+fn linked_folder(link: &Path) -> Option<PathBuf> {
+    let folder = link.canonicalize().ok()?.parent()?.to_path_buf();
+    let known = SYSTEM.iter().any(|s| folder.starts_with(s));
+    // Never the whole system.
+    (!known && folder.parent().is_some()).then_some(folder)
+}
+
+impl Needs {
+    /// The process that holds the keys needs nothing: it only answers over
+    /// connections it already has.
+    pub fn of_keeper() -> Self {
+        Self {
+            role: Role::Keeper,
+            read: Vec::new(),
+            write: Vec::new(),
+            connect: Vec::new(),
+        }
+    }
+
+    /// The process that talks to the internet.
+    pub fn of_server(cfg: &Config) -> Self {
+        let mut read: Vec<PathBuf> = SYSTEM.iter().map(PathBuf::from).collect();
+        read.extend(LINKS.iter().filter_map(|l| linked_folder(Path::new(l))));
+        read.extend(cfg.server.isolation_read.iter().cloned());
+        for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            if let Some(paths) = std::env::var_os(var) {
+                read.extend(std::env::split_paths(&paths));
+            }
+        }
+        let mut connect = vec![DNS];
+        let mut write = Vec::new();
+        let sec = &cfg.security;
+        if let Some(list) = &sec.breached_passwords_file {
+            // Its folder, so that a newer list can be moved into place. It may
+            // also be a link to somewhere else.
+            read.push(folder(list));
+            read.extend(list.canonicalize().map(|l| folder(&l)));
+        } else if sec.breached_passwords == BreachedPasswordsMode::Online {
+            let url = url::Url::parse(&sec.breached_passwords_url);
+            connect.extend(url.ok().and_then(|u| u.port_or_known_default()));
+            connect.extend(ureq::Proxy::try_from_env().map(|p| p.port()));
+        }
+        if let Some(email) = &cfg.email {
+            connect.push(email.port());
+        }
+        match cfg.storage.backend {
+            Backend::File => write.push(store_dir(&cfg.server.data_dir)),
+            Backend::Postgres => {
+                let url = std::env::var(&cfg.storage.database_url_env);
+                if let Ok(db) = iams_store_postgres::connection(&url.unwrap_or_default()) {
+                    connect.extend(db.port);
+                    read.extend(db.files);
+                }
+            }
+        }
+        connect.sort_unstable();
+        connect.dedup();
+        Self {
+            role: Role::Server,
+            read,
+            write,
+            connect,
+        }
+    }
+
+    /// Whether one of the folders it can read also holds `path`.
+    pub fn can_read(&self, path: &Path) -> bool {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let path = real(path);
+        self.read.iter().any(|r| path.starts_with(real(r)))
+    }
+}
+
+/// Which limits are in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, not a state"
+)]
+pub struct Confinement {
+    /// Every thread is covered.
+    pub whole: bool,
+    /// The powers of root are gone, except where they are needed.
+    pub powers: bool,
+    /// Files, by Landlock.
+    pub files: bool,
+    /// TCP connections, by Landlock.
+    pub connections: bool,
+    /// System calls, by seccomp.
+    pub calls: bool,
+}
+
+impl Confinement {
+    /// Nothing is limited.
+    pub const NONE: Self = Self {
+        whole: false,
+        powers: false,
+        files: false,
+        connections: false,
+        calls: false,
+    };
+
+    /// What someone inside the process could still do, and why.
+    pub fn gaps(&self) -> Vec<&'static str> {
+        [
+            (
+                self.files,
+                "read and change every file this user can (limiting that needs Linux 5.13 with \
+                 Landlock switched on)",
+            ),
+            (
+                self.connections,
+                "connect to every TCP port (limiting that needs Linux 6.7 with Landlock switched \
+                 on)",
+            ),
+            (
+                self.calls,
+                "start programs and use every system call (limiting that needs seccomp, on \
+                 x86-64, ARM64 or RISC-V)",
+            ),
+            (
+                self.powers,
+                "use the powers of root that it was started with",
+            ),
+            (
+                self.whole,
+                "use threads that were started before the limits were set",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(limited, gap)| (!limited).then_some(gap))
+        .collect()
+    }
+}
+
+/// Confine this process to `needs`, for good. Call it while there is only one
+/// thread. Limits this system doesn't have are left out; see the result.
+#[cfg(target_os = "linux")]
+pub fn confine(needs: &Needs) -> Result<Confinement, String> {
+    let threads = std::fs::read_dir("/proc/self/task").map(Iterator::count);
+    let whole = threads.is_ok_and(|n| n == 1);
+    Ok(Confinement {
+        whole,
+        ..confine_thread(needs)?
+    })
+}
+
+/// Confine the calling thread, and those it starts, to `needs`.
+#[cfg(target_os = "linux")]
+pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
+    // Each of these counts by itself, so one that fails doesn't stop the rest.
+    let powers = drop_capabilities(needs)
+        .inspect_err(|e| tracing::debug!("capabilities: {e}"))
+        .is_ok();
+    // Before seccomp, which takes away the calls this needs.
+    let (files, connections) =
+        limit_files_and_ports(needs).map_err(|e| format!("Landlock: {e}"))?;
+    let calls = syscalls::limit(needs.role).map_err(|e| format!("seccomp: {e}"))?;
+    Ok(Confinement {
+        whole: false,
+        powers,
+        files,
+        connections,
+        calls,
+    })
+}
+
+/// Confine this process to `needs`.
+#[cfg(not(target_os = "linux"))]
+pub fn confine(_: &Needs) -> Result<Confinement, String> {
+    Ok(Confinement::NONE)
+}
+
+/// Give up the special powers of root, which a server may have even when it
+/// runs as somebody else, for example to use port 443. Call it after
+/// [`crate::harden::protect_memory`].
+#[cfg(target_os = "linux")]
+fn drop_capabilities(needs: &Needs) -> rustix::io::Result<()> {
+    use rustix::process::{Resource, geteuid, getrlimit};
+    use rustix::thread::{
+        CapabilitySet, CapabilitySets, capabilities, clear_ambient_capability_set,
+        remove_capability_from_bounding_set, set_capabilities,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let have = capabilities(None)?;
+    let mut keep = CapabilitySet::empty();
+    // Root without powers can only use its own files. If the data belongs to
+    // somebody else, as it may in a container, that one power has to stay.
+    let ours = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0);
+    if geteuid().is_root() && !needs.write.iter().all(ours) {
+        keep |= have.effective & CapabilitySet::DAC_OVERRIDE;
+    }
+    // `harden` has locked all memory, future memory included. With a limit on
+    // that, only this power stands between the server and running out of it.
+    if getrlimit(Resource::Memlock).current.is_some() {
+        keep |= have.effective & CapabilitySet::IPC_LOCK;
+    }
+    if have.effective.contains(CapabilitySet::SETPCAP) {
+        for power in CapabilitySet::all().iter().filter(|p| !keep.contains(*p)) {
+            // Older systems don't know all of them.
+            let _ = remove_capability_from_bounding_set(power);
+        }
+    }
+    let _ = clear_ambient_capability_set();
+    let sets = CapabilitySets {
+        effective: keep,
+        permitted: keep,
+        inheritable: CapabilitySet::empty(),
+    };
+    // Often there is nothing to do, and a container may not even let us ask.
+    if [have.effective, have.permitted, have.inheritable]
+        == [sets.effective, sets.permitted, sets.inheritable]
+    {
+        return Ok(());
+    }
+    set_capabilities(None, sets)
+}
+
+/// Returns whether files are limited, and whether TCP connections are.
+#[cfg(target_os = "linux")]
+fn limit_files_and_ports(needs: &Needs) -> Result<(bool, bool), landlock::RulesetError> {
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, LandlockStatus, NetPort, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetError, RulesetStatus, Scope, path_beneath_rules,
+    };
+    // The newest version this has been tested with. Older systems enforce the
+    // part of it that they know.
+    let abi = ABI::V6;
+    let read = AccessFs::ReadFile | AccessFs::ReadDir;
+    // Listing the folder is part of writing a renamed file to disk for good.
+    let write = AccessFs::ReadDir
+        | AccessFs::WriteFile
+        | AccessFs::Truncate
+        | AccessFs::MakeReg
+        | AccessFs::RemoveFile;
+    let ports = needs.connect.iter();
+    let status = Ruleset::default()
+        .handle_access(AccessFs::from_all(abi))?
+        .handle_access(AccessNet::from_all(abi))?
+        .scope(Scope::from_all(abi))?
+        .create()?
+        // Folders that don't exist here are left out.
+        .add_rules(path_beneath_rules(&needs.read, read))?
+        .add_rules(path_beneath_rules(&needs.write, write))?
+        .add_rules(ports.map(|p| Ok::<_, RulesetError>(NetPort::new(*p, AccessNet::ConnectTcp))))?
+        .restrict_self()?;
+    let files = status.ruleset != RulesetStatus::NotEnforced;
+    let connections = matches!(
+        status.landlock,
+        LandlockStatus::Available { effective_abi, .. } if effective_abi >= ABI::V4
+    );
+    Ok((files, files && connections))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn needs(server: &str, rest: &str) -> Needs {
+        let cfg = format!("[server]\nissuer = \"https://id.example.com\"\n{server}\n{rest}");
+        Needs::of_server(&Config::parse(&cfg).unwrap())
+    }
+
+    #[test]
+    fn a_server_gets_what_its_settings_call_for() {
+        let n = needs(
+            "data_dir = \"/srv/iams\"\nisolation_read = [\"/srv/ca\"]",
+            "[email]\nsmtp_host = \"smtp.example.com\"\nfrom = \"a@b.example\"",
+        );
+        assert_eq!(n.write, [PathBuf::from("/srv/iams/store")]);
+        for port in [53, 443, 587] {
+            assert!(n.connect.contains(&port), "{port}: {n:?}");
+        }
+        assert!(n.read.contains(&"/srv/ca".into()));
+
+        // A list of its own: no need to talk to Have I Been Pwned.
+        let n = needs(
+            "",
+            "[security]\nbreached_passwords_file = \"/srv/lists/pwned.list\"\n\
+             [storage]\nbackend = \"postgres\"\ndatabase_url_env = \"IAMS_NO_SUCH_VARIABLE\"",
+        );
+        assert!(!n.connect.contains(&443), "{n:?}");
+        assert!(n.read.contains(&"/srv/lists".into()));
+        assert!(n.write.is_empty());
+
+        let n = needs("", "[security]\nbreached_passwords = \"off\"");
+        assert_eq!(n.connect, [DNS]);
+    }
+
+    #[test]
+    fn settings_may_be_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("wsl");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("resolv.conf"), "").unwrap();
+        let link = dir.path().join("link");
+        let points_to = |target: &Path| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            linked_folder(&link)
+        };
+        assert_eq!(points_to(&real.join("resolv.conf")), Some(real.clone()));
+        assert_eq!(points_to(Path::new("/etc/passwd")), None, "readable anyway");
+        assert_eq!(points_to(Path::new("/")), None);
+        assert_eq!(points_to(Path::new("/no/such/file")), None);
+    }
+
+    #[test]
+    fn folders_that_give_the_keys_away_are_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(dir.path().join("lists")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        let with = |list: PathBuf| {
+            let server = format!("data_dir = {data:?}");
+            let list = format!("[security]\nbreached_passwords_file = {list:?}");
+            needs(&server, &list).can_read(&data.join("master.key"))
+        };
+        assert!(!with(dir.path().join("lists/pwned.list")));
+        assert!(with(dir.path().join("pwned.list")));
+        assert!(with(data.join("pwned.list")));
+        assert!(with(link.join("pwned.list")));
+    }
+}

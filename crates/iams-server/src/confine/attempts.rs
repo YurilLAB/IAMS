@@ -1,0 +1,129 @@
+//! What an intruder would try next, for `iams check-isolation`: a process
+//! confines itself exactly like the real one, makes one attempt, and says
+//! whether it worked.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+
+use clap::ValueEnum;
+
+use super::Needs;
+
+/// One thing an intruder would try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Attempt {
+    /// Turn into another program, such as a shell.
+    BecomeProgram,
+    /// Start another program next to the server.
+    StartProgram,
+    /// Read the key that all others derive from.
+    ReadMasterKey,
+    /// Add a signing key, to stay in control after a restart.
+    AddSigningKey,
+    /// Change what the audit log says.
+    ChangeAuditLog,
+    /// Leave a file somewhere else on the machine.
+    WriteElsewhere,
+    /// See what else is running on the machine.
+    ListProcesses,
+    /// Send a signal to another process.
+    SignalProcess,
+    /// Open another way in.
+    ListenOnPort,
+    /// Reach other services on this machine or its network.
+    ConnectToPort,
+}
+
+/// How an attempt ended.
+#[derive(Debug)]
+pub enum Outcome {
+    /// It worked.
+    Possible,
+    /// The operating system said no.
+    Refused(io::Error),
+    /// There is nothing here to try it on.
+    NothingThere,
+}
+
+impl Attempt {
+    /// What it would mean, for people.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::BecomeProgram => "turn into another program, such as a shell",
+            Self::StartProgram => "start another program",
+            Self::ReadMasterKey => "read the master key",
+            Self::AddSigningKey => "add a signing key",
+            Self::ChangeAuditLog => "change the audit log",
+            Self::WriteElsewhere => "write files elsewhere",
+            Self::ListProcesses => "see what else runs on this machine",
+            Self::SignalProcess => "send signals to other processes",
+            Self::ListenOnPort => "open another port",
+            Self::ConnectToPort => "connect to other services",
+        }
+    }
+
+    /// Try it, in the calling process.
+    pub fn make(self, data_dir: &Path, needs: &Needs) -> Outcome {
+        let new_file = |dir: &Path| {
+            let path = dir.join(format!("iams-attempt-{}.tmp", std::process::id()));
+            File::create_new(&path).map(|_| {
+                let _ = fs::remove_file(&path);
+            })
+        };
+        let result = match self {
+            Self::BecomeProgram => become_program(),
+            Self::StartProgram => Command::new("true").status().map(drop),
+            Self::ReadMasterKey => File::open(data_dir.join("master.key")).map(drop),
+            Self::AddSigningKey => new_file(&data_dir.join("signing")),
+            Self::ChangeAuditLog => {
+                let mut how = OpenOptions::new();
+                how.write(true).open(data_dir.join("audit.jsonl")).map(drop)
+            }
+            Self::WriteElsewhere => new_file(&std::env::temp_dir()),
+            Self::ListProcesses => fs::read_dir("/proc").map(drop),
+            Self::SignalProcess => signal_parent(),
+            Self::ListenOnPort => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(drop),
+            Self::ConnectToPort => {
+                // Any port it has no business with. It does not matter whether
+                // someone is listening there.
+                let port = (1..).find(|p| !needs.connect.contains(p)).unwrap_or(1);
+                match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(()),
+                    other => other.map(drop),
+                }
+            }
+        };
+        match result {
+            Ok(()) => Outcome::Possible,
+            Err(e) if e.kind() == ErrorKind::NotFound => Outcome::NothingThere,
+            Err(e) => Outcome::Refused(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn become_program() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    // Only returns if it did not work. The program reports success.
+    Err(Command::new("true").exec())
+}
+
+#[cfg(not(unix))]
+fn become_program() -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+fn signal_parent() -> io::Result<()> {
+    let parent = rustix::process::getppid().ok_or(ErrorKind::NotFound)?;
+    // Asks for permission without sending anything.
+    Ok(rustix::process::test_kill_process(parent)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_parent() -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}

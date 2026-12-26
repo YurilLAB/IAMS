@@ -125,11 +125,14 @@ pub fn generate_signing_key(
     let dir = data_dir.join("signing");
     ensure_private_dir(&dir)?;
     let key = SigningKey::generate(alg);
+    let secret = key
+        .secret_bytes()
+        .ok_or_else(|| KeystoreError::Invalid("the new key has no secret".into()))?;
     let file = KeyFile {
         alg,
         kid: key.kid().to_string(),
         created_at: now,
-        sealed_secret: secrets.seal.seal(SIGNING_CONTEXT, &key.secret_bytes()),
+        sealed_secret: secrets.seal.seal(SIGNING_CONTEXT, &secret),
     };
     let name = format!("{now:012}-{}.json", &file.kid[..12]);
     let json =

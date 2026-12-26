@@ -1,0 +1,7 @@
+# Keys and passwords have no place in an image, not even in its build stage.
+/.git
+/data
+/iams.toml
+/target
+**/*.env
+**/*.key

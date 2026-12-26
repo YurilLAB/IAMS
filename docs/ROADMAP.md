@@ -11,6 +11,10 @@ property ships with a test proving it.
   introspection, per-client rate limiting, trusted proxies, readiness probe,
   admin unlock / MFA reset / role removal / client-secret rotation, recovery
   code regeneration, sign out everywhere, automatic Argon2 upgrades.
+- **v0.3, server isolation**: keys and audit log in a process of their own,
+  Landlock and seccomp limits on both processes, `iams check-isolation`, a
+  database role without the right to delete accounts or change tables, a systemd
+  unit and a container file.
 - **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
   required; no downgrade to TOTP; one-tap sign-in on phones and by QR code),
   breached-password screening online or from a local copy, security alerts by
@@ -24,7 +28,7 @@ property ships with a test proving it.
 - Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
   stop offering it.
 - Progressive delays and risk signals instead of hard lockout.
-- Container image (distroless, non-root), systemd unit, Prometheus metrics.
+- Published container images for x86-64 and ARM64. Prometheus metrics.
 
 ## v0.4: sessions and federation
 
@@ -42,6 +46,11 @@ property ships with a test proving it.
 - Audit log streaming (syslog / OTLP / SIEM), a database-backed audit chain
   for multi-instance deployments, and external MAC anchoring.
 - KMS / HSM-backed signing and sealing keys.
+- The admin API as a process of its own. This is only worth something if the
+  process that faces the internet can neither sign somebody in as an
+  administrator nor make somebody one. It takes an administrator sign-in with a
+  signing key of its own on the admin side, and a database that refuses changes
+  to roles and administrators from the public side.
 
 ## Ongoing
 

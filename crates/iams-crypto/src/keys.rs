@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,9 +61,17 @@ pub enum KeyError {
     UnsupportedAlgorithm,
 }
 
+/// Signs with a key that this process does not have.
+pub trait RemoteSigner: fmt::Debug + Send + Sync {
+    /// A signature over `msg`. Empty, which no one accepts, if whoever has the
+    /// key refuses to sign.
+    fn sign(&self, msg: &[u8]) -> Vec<u8>;
+}
+
 enum SecretKey {
     Ed25519(ed25519_dalek::SigningKey),
     P256(p256::ecdsa::SigningKey),
+    Elsewhere(Arc<dyn RemoteSigner>),
 }
 
 /// A private signing key together with its derived public key and `kid`.
@@ -104,22 +113,29 @@ impl SigningKey {
                 p256::ecdsa::SigningKey::from_slice(bytes).map_err(|_| KeyError::InvalidKey)?,
             ),
         };
-        Ok(Self::from_secret(secret))
-    }
-
-    fn from_secret(secret: SecretKey) -> Self {
         let public = match &secret {
             SecretKey::Ed25519(k) => VerifyingKey::new(PublicKey::Ed25519(k.verifying_key())),
             SecretKey::P256(k) => VerifyingKey::new(PublicKey::P256(*k.verifying_key())),
+            SecretKey::Elsewhere(_) => return Err(KeyError::InvalidKey),
         };
-        Self { secret, public }
+        Ok(Self { secret, public })
     }
 
-    /// Raw secret bytes for persistence. Handle with care.
-    pub fn secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+    /// The key that belongs to `public`, kept by `signer`.
+    pub fn held_elsewhere(public: VerifyingKey, signer: Arc<dyn RemoteSigner>) -> Self {
+        Self {
+            secret: SecretKey::Elsewhere(signer),
+            public,
+        }
+    }
+
+    /// Raw secret bytes for persistence, unless the key is held elsewhere.
+    /// Handle with care.
+    pub fn secret_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
         match &self.secret {
-            SecretKey::Ed25519(k) => Zeroizing::new(k.to_bytes().to_vec()),
-            SecretKey::P256(k) => Zeroizing::new(k.to_bytes().to_vec()),
+            SecretKey::Ed25519(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
+            SecretKey::P256(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
+            SecretKey::Elsewhere(_) => None,
         }
     }
 
@@ -146,6 +162,7 @@ impl SigningKey {
                 let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(k, msg);
                 sig.to_bytes().to_vec()
             }
+            SecretKey::Elsewhere(signer) => signer.sign(msg),
         }
     }
 }
@@ -193,6 +210,34 @@ impl VerifyingKey {
         jwk["alg"] = json!(alg.as_str());
         jwk["use"] = json!("sig");
         Self { alg, kid, key, jwk }
+    }
+
+    /// Read a public key from its JWK. Only the key itself is taken from it:
+    /// the `kid` and everything else are worked out again.
+    pub fn from_jwk(jwk: &Value) -> Result<Self, KeyError> {
+        let field = |name: &str| jwk.get(name).and_then(Value::as_str);
+        let point = |name: &str| -> Result<[u8; 32], KeyError> {
+            field(name)
+                .and_then(b64::decode)
+                .and_then(|b| b.try_into().ok())
+                .ok_or(KeyError::InvalidKey)
+        };
+        let key = match (field("kty"), field("crv")) {
+            (Some("OKP"), Some("Ed25519")) => PublicKey::Ed25519(
+                ed25519_dalek::VerifyingKey::from_bytes(&point("x")?)
+                    .map_err(|_| KeyError::InvalidKey)?,
+            ),
+            (Some("EC"), Some("P-256")) => {
+                // SEC 1: 4 stands for "not compressed".
+                let sec1 = [&[4][..], &point("x")?, &point("y")?].concat();
+                PublicKey::P256(
+                    p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                        .map_err(|_| KeyError::InvalidKey)?,
+                )
+            }
+            _ => return Err(KeyError::UnsupportedAlgorithm),
+        };
+        Ok(Self::new(key))
     }
 
     /// Algorithm this key is bound to.
@@ -261,6 +306,11 @@ impl KeyRing {
         self.retired.iter().find(|k| k.kid == kid)
     }
 
+    /// Public keys that are only used for verification.
+    pub fn retired(&self) -> &[VerifyingKey] {
+        &self.retired
+    }
+
     /// JWKS document (RFC 7517 §5) with every trusted public key.
     pub fn jwks(&self) -> Value {
         let mut keys = vec![self.active.verifying_key().jwk().clone()];
@@ -316,7 +366,8 @@ mod tests {
     fn secret_bytes_round_trip() {
         for alg in [Algorithm::EdDSA, Algorithm::ES256] {
             let key = SigningKey::generate(alg);
-            let again = SigningKey::from_secret_bytes(alg, &key.secret_bytes()).unwrap();
+            let bytes = key.secret_bytes().unwrap();
+            let again = SigningKey::from_secret_bytes(alg, &bytes).unwrap();
             assert_eq!(key.kid(), again.kid());
         }
         assert_eq!(
@@ -349,6 +400,46 @@ mod tests {
         assert!(ring.find(ring.active().kid()).is_some());
         assert!(ring.find("nope").is_none());
         assert_eq!(ring.jwks()["keys"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_key_can_be_held_elsewhere() {
+        #[derive(Debug)]
+        struct Holder(SigningKey);
+        impl RemoteSigner for Holder {
+            fn sign(&self, msg: &[u8]) -> Vec<u8> {
+                self.0.sign(msg)
+            }
+        }
+        for alg in [Algorithm::EdDSA, Algorithm::ES256] {
+            let real = SigningKey::generate(alg);
+            let public = VerifyingKey::from_jwk(real.verifying_key().jwk()).unwrap();
+            assert_eq!(public.jwk(), real.verifying_key().jwk());
+            let key = SigningKey::held_elsewhere(public.clone(), Arc::new(Holder(real)));
+            assert!(key.secret_bytes().is_none());
+            assert_eq!(key.alg(), alg);
+            assert!(public.verify(b"message", &key.sign(b"message")));
+        }
+    }
+
+    #[test]
+    fn unusable_jwks_are_refused() {
+        let good = SigningKey::generate(Algorithm::ES256);
+        let mut jwk = good.verifying_key().jwk().clone();
+        // Not a point on the curve.
+        jwk["y"] = jwk["x"].clone();
+        assert_eq!(
+            VerifyingKey::from_jwk(&jwk).unwrap_err(),
+            KeyError::InvalidKey
+        );
+        for bad in [
+            json!({}),
+            json!({"kty": "RSA", "n": "AQ", "e": "AQAB"}),
+            json!({"kty": "OKP", "crv": "Ed25519", "x": "AAAA"}),
+            json!({"kty": "OKP", "crv": "Ed25519"}),
+        ] {
+            assert!(VerifyingKey::from_jwk(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -34,7 +34,8 @@ pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const SUSPECT_SECS: u64 = 24 * 3600;
 /// Someone whose password has leaked is reminded this often.
 const BREACH_REMINDER_SECS: u64 = 30 * 24 * 60 * 60;
-const LINK_CONTEXT: &[u8] = b"iams/alert-link/v1";
+/// Associated data of the sealed links.
+pub const LINK_CONTEXT: &[u8] = b"iams/alert-link/v1";
 
 /// Who is making a request, as far as the server can tell.
 #[derive(Debug, Clone, Default)]
@@ -172,6 +173,12 @@ struct LinkClaims {
     k: String,
     /// When the event happened.
     t: u64,
+}
+
+/// The date in the contents of a sealed link.
+pub fn link_date(claims: &[u8]) -> Option<u64> {
+    let claims: LinkClaims = serde_json::from_slice(claims).ok()?;
+    Some(claims.t)
 }
 
 /// A link that checked out.

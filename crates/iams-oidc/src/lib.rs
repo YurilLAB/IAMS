@@ -23,7 +23,7 @@ use iams_core::breached::{PasswordScreen, Screening};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, Store, StoreError};
-use iams_crypto::{KeyRing, SealKey, Secret};
+use iams_crypto::{KeyRing, SealError, Secret};
 use iams_mfa::TotpConfig;
 
 pub mod alert;
@@ -36,6 +36,7 @@ pub mod login;
 pub mod passkey;
 pub mod screened;
 pub mod token;
+pub mod vault;
 
 /// Standard OIDC scope.
 pub const SCOPE_OPENID: &str = "openid";
@@ -185,6 +186,8 @@ pub enum ProviderError {
     Internal(String),
 }
 
+const TOTP_CONTEXT: &str = "iams/totp/";
+
 /// The identity provider.
 #[derive(Debug)]
 pub struct Provider {
@@ -197,7 +200,7 @@ pub struct Provider {
     /// Password / client secret hasher.
     pub hasher: PasswordHasher,
     /// Encrypts secrets at rest.
-    pub seal: Arc<SealKey>,
+    pub seal: Arc<dyn vault::Vault>,
     /// Tamper-evident audit log.
     pub audit: Arc<AuditLog>,
     /// Passwords known to attackers, if a list is configured.
@@ -224,7 +227,26 @@ impl Provider {
 
     /// Associated data binding a sealed TOTP seed to its user.
     pub fn totp_context(user: iams_core::UserId) -> Vec<u8> {
-        format!("iams/totp/{user}").into_bytes()
+        format!("{TOTP_CONTEXT}{user}").into_bytes()
+    }
+
+    /// Whether `context` belongs to somebody's TOTP seed.
+    pub fn is_totp_context(context: &[u8]) -> bool {
+        context.starts_with(TOTP_CONTEXT.as_bytes())
+    }
+
+    /// Check a code from the user's authenticator app. Returns the time step
+    /// to remember, so that no code works twice.
+    pub fn check_totp(
+        &self,
+        user: iams_core::UserId,
+        sealed_seed: &str,
+        code: &str,
+        last_used_step: Option<u64>,
+    ) -> Result<Option<u64>, SealError> {
+        let cfg = &self.config.totp;
+        self.seal
+            .check_totp(user, sealed_seed, code, last_used_step, self.now(), cfg)
     }
 
     /// Verify a secret against an Argon2id hash off the async runtime.

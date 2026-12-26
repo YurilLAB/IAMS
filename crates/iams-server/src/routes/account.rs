@@ -121,18 +121,14 @@ fn check_totp(s: &Shared, user: &User, code: &str) -> Result<Option<u64>, ApiErr
     let Some(enrollment) = &user.mfa.totp else {
         return Ok(None);
     };
-    let secret = s
-        .provider
-        .seal
-        .open(&Provider::totp_context(user.id), &enrollment.sealed_secret)
-        .map_err(|e| ApiError::internal(&e))?;
-    Ok(totp::verify(
-        &secret,
-        code,
-        s.provider.now(),
-        &s.provider.config.totp,
-        enrollment.last_used_step,
-    ))
+    s.provider
+        .check_totp(
+            user.id,
+            &enrollment.sealed_secret,
+            code,
+            enrollment.last_used_step,
+        )
+        .map_err(|e| ApiError::internal(&e))
 }
 
 async fn me(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -262,13 +258,12 @@ async fn totp_confirm(
         s.provider.store.release_login_attempt(user.id).await?;
         return Err(ApiError::bad_request("no TOTP enrolment in progress"));
     };
-    let secret = s
-        .provider
-        .seal
-        .open(&Provider::totp_context(user.id), &sealed)
-        .map_err(|e| ApiError::internal(&e))?;
     let now = s.provider.now();
-    let Some(step) = totp::verify(&secret, &req.code, now, &s.provider.config.totp, None) else {
+    let step = s
+        .provider
+        .check_totp(user.id, &sealed, &req.code, None)
+        .map_err(|e| ApiError::internal(&e))?;
+    let Some(step) = step else {
         failed_proof(&s, &user, "mfa.totp_enrollment_confirm", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };

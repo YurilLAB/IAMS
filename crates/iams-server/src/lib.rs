@@ -6,10 +6,14 @@
 pub mod app;
 pub mod bootstrap;
 pub mod config;
+pub mod confine;
+pub mod files;
 pub mod harden;
 pub mod hibp;
 pub mod html;
 pub mod http;
+pub mod isolation;
+pub mod keeper;
 pub mod keystore;
 pub mod limits;
 pub mod mail;

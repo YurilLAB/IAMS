@@ -45,10 +45,17 @@ http-body-util = "0.1"
 # Writes times in alert e-mails in the reader's time zone; the zone database is
 # built in, so minimal containers work.
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Confines the running server: Landlock (files, TCP ports) and seccomp (system
+# calls). `libc` is already everywhere in the graph and used for its numbers only.
+landlock = "0.4.8"
+libc = "0.2.192"
+seccompiler = "0.5"
 # SMTP. TLS through rustls + ring, which the PostgreSQL driver already uses,
 # trusting the operating system's CAs so internal mail relays work.
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+# Tests only: a safe way to ask for executable memory.
+memmap2 = "0.9"
 parking_lot = "0.12"
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Already in the graph through rustls. Used only to verify RS256 passkeys
@@ -57,10 +64,12 @@ ring = "0.17.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 # Safe wrappers around the system calls that keep memory out of crash dumps and
-# swap space.
+# swap space, and that give up capabilities.
 rustix = { version = "1.1", default-features = false, features = ["std", "mm", "process", "thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Tests only: sockets of every kind.
+socket2 = "0.6"
 sha1 = "0.10"
 sha2 = "0.10"
 # The Postgres driver is used directly (not the `sqlx` umbrella crate) so the

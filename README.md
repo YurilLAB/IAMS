@@ -27,6 +27,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
+| **Isolation** | On Linux, the process that talks to the internet can't start programs, read the keys, change the audit log or open other files. The keys are held by **a second process** that signs only ordinary, short-lived tokens. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -193,17 +194,17 @@ refuses them for new passwords, and when somebody signs in with one it writes
 ```sh
 # A local copy of the full list: 2 billion passwords in about 12 GB (as text
 # it would be 90 GB). If it is interrupted, run it again to carry on.
-iams download-breached-passwords /var/lib/iams/pwned.list
+iams download-breached-passwords /var/lib/iams/lists/pwned.list
 # Only those seen at least 100 times, which attackers try first: about 450 MB.
-iams download-breached-passwords --min-count 100 /var/lib/iams/pwned.list
+iams download-breached-passwords --min-count 100 /var/lib/iams/lists/pwned.list
 # ...or convert a list you have: plain passwords, one per line, or the text file
 # of Have I Been Pwned's own downloader.
-iams import-breached-passwords leaked.txt /var/lib/iams/pwned.list
+iams import-breached-passwords leaked.txt /var/lib/iams/lists/pwned.list
 ```
 
 ```toml
 [security]
-breached_passwords_file = "/var/lib/iams/pwned.list"
+breached_passwords_file = "/var/lib/iams/lists/pwned.list"
 ```
 
 **Lookups are fast and never write anything.** IAMS keeps a small index (8 MB) in
@@ -272,6 +273,74 @@ These limits apply to everybody, including full administrators:
 | `step_up_max_age_secs` | 10 minutes | Changes need a sign-in this recent |
 | `admin_changes_per_hour` | 60 | Per administrator; raise it for bulk imports |
 
+### Limit what a break-in gets
+
+Every program can have a hole that nobody has found yet, in its own code or in a
+library. On Linux, IAMS gives up in advance what an intruder would want to use:
+
+- **The keys are in another process.** `iams serve` starts a second process, the
+  key keeper, which holds the master key, the signing keys and the audit log. It
+  has no network and can't open files. It signs only tokens of your issuer that
+  expire within minutes, checks authenticator-app codes without giving out the
+  seeds, and only ever adds to the audit log. A question that IAMS itself never
+  asks is recorded as `system.keeper_alarm`.
+- **The process that faces the internet is locked in.** It can't start programs
+  or run code it brought along, open further ports, or connect to TCP ports
+  other than the ones your settings call for. Of the data folder, it can only
+  replace the file store. If it crashes or is killed, the audit log says so
+  (`system.stop` with the outcome `failure`).
+
+This is on by default and needs no set-up. See what holds on your machine, as
+the same user as the server:
+
+```sh
+iams check-isolation -c iams.toml    # tries 10 attacks on each process
+```
+
+| Setting in `[server]` | Meaning |
+| --- | --- |
+| `isolation = "on"` (default) | Use everything this system has, and warn about what is missing |
+| `isolation = "require"` | Refuse to start if anything is missing, or as root. Recommended once `check-isolation` is clean |
+| `isolation = "off"` | One process with all the rights of its user |
+| `isolation_read = ["/path"]` | More files or folders the server may read, for example certificates in an unusual place |
+
+Complete isolation needs Linux 6.7 or later with Landlock switched on, which
+most distributions do; from 5.13, files are covered but not TCP connections. Two
+things undo part of it, and IAMS warns about both: running as root, and a list
+of leaked passwords in the same folder as `data_dir`. Give the list a folder of
+its own.
+
+What a break-in still gets is in the [threat
+model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
+
+#### As a service or in a container
+
+[`deploy/iams.service`](deploy/iams.service) (systemd) and
+[`deploy/Containerfile`](deploy/Containerfile) run IAMS as a user of its own,
+with a read-only system, no capabilities, and no shell in the container. The
+commands to install them are at the top of each file.
+
+#### A database role with few rights
+
+By default IAMS creates and updates its own tables, so its database role may
+also drop them. To rule that out, use two roles: the owner of the tables for
+upgrades, and one that can only do the daily work.
+
+```sh
+psql -c "CREATE ROLE iams_app LOGIN PASSWORD '...'"
+# With the owner's URL, once and after every upgrade of IAMS:
+IAMS_DATABASE_URL='postgres://owner:...@db.internal/iams' \
+  iams prepare-database -c iams.toml --role iams_app
+# From then on:
+IAMS_DATABASE_URL='postgres://iams_app:...@db.internal/iams' iams serve -c iams.toml
+```
+
+`iams_app` can't delete users, roles, applications or tenants, change existing
+roles, or touch the tables themselves. It can still change users, including the
+roles they have, because IAMS does. Never use a PostgreSQL superuser: it can run
+programs on the database server. IAMS warns about that, and refuses with
+`isolation = "require"`.
+
 ### Upgrading from v0.2
 
 1. **Stop every v0.2 instance before starting the new version.** An older one
@@ -292,6 +361,14 @@ These limits apply to everybody, including full administrators:
 7. **Signing in with a password now lasts 14 days** instead of the 30 of the
    refresh token, unless leaked passwords aren't checked at all. See
    `password_recheck_secs`.
+8. **The file store moves** from `data/store.json` to `data/store/store.json` at
+   the first start. Backups that name the file need the new path. To go back to
+   v0.2, move it back.
+9. **One IAMS per `data_dir`.** A second one on the same folder now waits 15
+   seconds and gives up. Several instances need a folder each, as before, with
+   copies of the keys.
+10. IAMS now closes private files in `data_dir` that other users of the machine
+    could read, and says which.
 
 ### Connect an application
 
@@ -356,6 +433,8 @@ iams download-breached-passwords OUT    fetch the Have I Been Pwned list
 iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP text file
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
+iams check-isolation  -c iams.toml   try what an intruder in the server would try
+iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
 ```
 
 ## Project layout
@@ -372,6 +451,7 @@ crates/
   iams-store-postgres  PostgreSQL storage backend with migrations
 docs/           architecture, threat model, roadmap
 config/         example configuration
+deploy/         systemd unit with a test, container file
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how they fit together.

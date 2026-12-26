@@ -14,9 +14,17 @@ bind = "127.0.0.1:8080"
 # Serve the admin API on this address and nowhere else, so that a firewall or
 # VPN can keep everyone but administrators away from it.
 # admin_bind = "127.0.0.1:8081"
-# Holds master.key, signing keys, store.json and audit.jsonl. Back it up and
-# keep it private (IAMS creates it with mode 0700).
+# Holds master.key, signing keys, store/store.json and audit.jsonl. Back it up
+# and keep it private (IAMS creates it with mode 0700).
 data_dir = "./data"
+# On Linux, the process that faces the internet gives up everything it doesn't
+# need, and another one holds the keys. "on" (default) warns if this system
+# can't do all of it, "require" refuses to start, "off" switches it off.
+# `iams check-isolation` shows what holds here.
+isolation = "on"
+# More files or folders the isolated server may read, for example certificates
+# in an unusual place.
+# isolation_read = ["/srv/certificates"]
 # EdDSA (Ed25519, default) or ES256 (P-256) for newly generated signing keys.
 signing_alg = "EdDSA"
 # fsync the audit log after every record.
@@ -32,6 +40,7 @@ backend = "file"
 # For postgres, the connection URL is read from this environment variable so
 # credentials never appear in this file, e.g.
 #   IAMS_DATABASE_URL=postgres://iams:secret@db.internal/iams?sslmode=require
+# `iams prepare-database` sets up a role that can do no more than it has to.
 database_url_env = "IAMS_DATABASE_URL"
 max_connections = 10
 
@@ -63,9 +72,10 @@ passkeys = "offer"
 breached_passwords = "online"
 # A local copy, used instead: nothing leaves this server. Create it with
 # `iams download-breached-passwords` (about 12 GB, or 450 MB with
-# `--min-count 100`) or `iams import-breached-passwords`.
+# `--min-count 100`) or `iams import-breached-passwords`. Give it a folder of
+# its own, without data_dir in it: the server can read everything there.
 # Replace it every month or so: move a new one over it, without a restart.
-# breached_passwords_file = "/var/lib/iams/pwned.list"
+# breached_passwords_file = "/var/lib/iams/lists/pwned.list"
 # OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
 argon2_memory_kib = 19456
 argon2_iterations = 2

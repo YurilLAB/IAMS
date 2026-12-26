@@ -9,17 +9,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use clap::{Parser, Subcommand};
-use iams_core::Clock;
+use clap::builder::PossibleValue;
+use clap::{Parser, Subcommand, ValueEnum};
 use iams_core::breached::{self, BreachedPasswords};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
+use iams_core::{Clock, MemoryStore};
 use iams_crypto::random;
-use iams_server::config::{BreachedPasswordsMode, Config};
+use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation};
+use iams_server::confine::attempts::{Attempt, Outcome};
+use iams_server::confine::{self, Needs, Role};
 use iams_server::harden::{self, Protection};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
-use iams_server::{admin_router, keystore, router, runtime};
+use iams_server::runtime::{Held, StartupError};
+use iams_server::{admin_router, files, isolation, keystore, router, runtime};
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
 
@@ -98,6 +102,36 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Create or update the tables in PostgreSQL, and give the role that
+    /// `serve` will use only the rights it needs. Run it once, and again
+    /// after each upgrade, with the owner of the tables in the database URL.
+    PrepareDatabase {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// The role for `serve`, which must exist already. Create it with:
+        /// CREATE ROLE iams_app LOGIN PASSWORD '...'
+        #[arg(long)]
+        role: String,
+    },
+    /// Try what an intruder in the running server would try, and show what
+    /// this machine allows. Changes nothing. Run it as the same user as IAMS.
+    CheckIsolation {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+    },
+    /// One attempt, for `check-isolation`.
+    #[command(hide = true)]
+    Attempt {
+        #[arg(short, long)]
+        config: PathBuf,
+        role: Role,
+        attempt: Attempt,
+    },
+    /// The process that holds the keys, started by `serve`.
+    #[command(hide = true)]
+    Keeper,
 }
 
 #[derive(Debug, Subcommand)]
@@ -147,11 +181,54 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
     match cli.command {
         Command::Serve { config } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
-            tokio::runtime::Builder::new_multi_thread()
+            for problem in files::check(&config, &cfg.server.data_dir) {
+                tracing::warn!("{problem}");
+            }
+            serve(cfg, protection)
+        }
+        #[cfg(target_os = "linux")]
+        Command::Keeper => iams_server::keeper::run(),
+        #[cfg(not(target_os = "linux"))]
+        Command::Keeper => Err("only available on Linux".into()),
+        Command::PrepareDatabase { config, role } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            if cfg.storage.backend != Backend::Postgres {
+                return Err("storage.backend is not \"postgres\"".into());
+            }
+            tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
-                .block_on(serve(cfg, protection))
+                .block_on(async {
+                    let database = runtime::open_database(&cfg).await?;
+                    database.grant(&role).await?;
+                    database.close().await;
+                    Ok::<_, StartupError>(())
+                })
+                .map_err(|e| e.to_string())?;
+            println!(
+                "ok: the tables are up to date; now put role {role} in ${} and start the server",
+                cfg.storage.database_url_env
+            );
+            Ok(())
+        }
+        Command::CheckIsolation { config } => check_isolation(&config),
+        Command::Attempt {
+            config,
+            role,
+            attempt,
+        } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let needs = needs_of(role, &cfg);
+            if cfg.server.isolation != Isolation::Off {
+                confine::confine(&needs)?;
+            }
+            match attempt.make(&cfg.server.data_dir, &needs) {
+                Outcome::Possible => {}
+                Outcome::Refused(e) => println!("{e}"),
+                Outcome::NothingThere => println!("{NOTHING_THERE}"),
+            }
+            Ok(())
         }
         Command::CheckConfig { config } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
@@ -368,21 +445,122 @@ fn read_secret_line() -> Result<String, String> {
     Ok(line)
 }
 
-/// Ctrl-C, or the signal service managers and containers send.
-async fn shutdown_requested() {
+/// Ctrl-C, or the signal service managers and containers send. Listens from the
+/// moment this is called: until then, these signals end the process.
+fn shutdown_requested() -> impl Future<Output = ()> + Send {
     #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+    let signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        [SignalKind::terminate(), SignalKind::interrupt()].map(signal)
+    };
+    async move {
+        #[cfg(unix)]
+        if let [Ok(mut term), Ok(mut int)] = signals {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            return;
         }
-        return;
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
+const NOTHING_THERE: &str = "nothing there yet";
+
+fn needs_of(role: Role, cfg: &Config) -> Needs {
+    match role {
+        Role::Server => Needs::of_server(cfg),
+        Role::Keeper => Needs::of_keeper(),
+    }
+}
+
+/// Start a process for each attempt, because some of them are its end.
+fn check_isolation(config: &Path) -> Result<(), String> {
+    let cfg = Config::load(config).map_err(|e| e.to_string())?;
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut possible = 0;
+    for (role, name) in [
+        (Role::Server, "server, which faces the internet"),
+        (Role::Keeper, "key keeper"),
+    ] {
+        println!("{name}:");
+        for attempt in Attempt::value_variants() {
+            let to_arg = |v: Option<PossibleValue>| v.map(|v| v.get_name().to_string());
+            let run = std::process::Command::new(&program)
+                .arg("attempt")
+                .arg("--config")
+                .arg(config)
+                .args(to_arg(role.to_possible_value()))
+                .args(to_arg(attempt.to_possible_value()))
+                .stderr(std::process::Stdio::inherit())
+                .output()
+                .map_err(|e| e.to_string())?;
+            let why = String::from_utf8_lossy(&run.stdout);
+            let (verdict, why) = match (run.status.code(), why.trim()) {
+                (Some(0), "") => {
+                    possible += 1;
+                    ("POSSIBLE", "")
+                }
+                (Some(0), NOTHING_THERE) => ("-", NOTHING_THERE),
+                (Some(0), why) => ("refused", why),
+                // No exit code: it was killed.
+                (None, _) => ("refused", "and the process ended"),
+                (Some(_), _) => return Err("cannot make an attempt".into()),
+            };
+            let what = attempt.describe();
+            println!("  {verdict:<9} {what}{}", in_brackets(why));
+        }
+    }
+    let needs = Needs::of_server(&cfg);
+    let paths = |paths: &[PathBuf]| {
+        let there = paths.iter().filter(|p| p.exists());
+        let names: Vec<_> = there.map(|p| p.display().to_string()).collect();
+        names.join(", ")
+    };
+    println!("the server may still");
+    println!("  read      {}", paths(&needs.read));
+    println!("  replace   {}", paths(&needs.write));
+    println!("  connect   to TCP ports {:?}", needs.connect);
+    if possible > 0 {
+        return Err(format!("{possible} of these should not be possible"));
+    }
+    Ok(())
+}
+
+fn in_brackets(text: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(" ({text})")
+    }
+}
+
+/// Addresses to listen on.
+struct Listeners {
+    public: std::net::TcpListener,
+    admin: Option<std::net::TcpListener>,
+}
+
+/// Open the ports, which the server can't do any more once it is isolated.
+fn bind(cfg: &Config) -> Result<Listeners, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let bind = |addr: SocketAddr| {
+        runtime
+            .block_on(tokio::net::TcpListener::bind(addr))
+            .and_then(tokio::net::TcpListener::into_std)
+            .map_err(|e| format!("cannot bind {addr}: {e}"))
+    };
+    Ok(Listeners {
+        public: bind(cfg.server.bind)?,
+        admin: cfg.server.admin_bind.map(bind).transpose()?,
+    })
+}
+
+fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     if !cfg.is_https() {
         tracing::warn!("issuer is not HTTPS: development mode only (cookies are not Secure)");
     }
@@ -395,7 +573,38 @@ async fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
              allow iams to lock it (LimitMEMLOCK=infinity, or --ulimit memlock=-1)"
         );
     }
-    let running = runtime::build(&cfg).await.map_err(|e| e.to_string())?;
+    let listeners = bind(&cfg)?;
+    let mut opened = isolation::open(&cfg).map_err(|e| e.to_string())?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && let Ok(n) = std::thread::available_parallelism()
+    {
+        // The runtime would work this out from files it can't read any more.
+        builder.worker_threads(n.get());
+    }
+    isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
+    let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
+    let result = runtime.block_on(run_server(cfg, opened.held, opened.file_store, listeners));
+    // In this order: whatever is still going on may have to be recorded.
+    drop(runtime);
+    drop(opened.farewell);
+    result
+}
+
+async fn run_server(
+    cfg: Config,
+    held: Held,
+    file_store: Option<MemoryStore>,
+    listeners: Listeners,
+) -> Result<(), String> {
+    let mut asked_to_stop = Box::pin(shutdown_requested());
+    let running = tokio::select! {
+        built = runtime::build(&cfg, held, file_store) => built.map_err(|e| e.to_string())?,
+        () = &mut asked_to_stop => {
+            tracing::info!("asked to stop before the start was complete");
+            return Ok(());
+        }
+    };
     let state = Arc::new(running.state);
 
     let purge_state = state.clone();
@@ -420,16 +629,9 @@ async fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
         }
     });
 
-    let bind = async |addr: SocketAddr| {
-        tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("cannot bind {addr}: {e}"))
-    };
-    let public = bind(cfg.server.bind).await?;
-    let admin = match cfg.server.admin_bind {
-        Some(addr) => Some(bind(addr).await?),
-        None => None,
-    };
+    let listen = |l| tokio::net::TcpListener::from_std(l).map_err(|e| e.to_string());
+    let public = listen(listeners.public)?;
+    let admin = listeners.admin.map(listen).transpose()?;
     tracing::info!(
         issuer = %cfg.server.issuer,
         bind = %cfg.server.bind,
@@ -448,7 +650,7 @@ async fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
         })
     };
     tokio::spawn(async move {
-        shutdown_requested().await;
+        asked_to_stop.await;
         tracing::info!("shutting down");
         let _ = stop.send(true);
     });

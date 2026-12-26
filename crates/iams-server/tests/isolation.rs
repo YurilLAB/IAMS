@@ -1,0 +1,952 @@
+//! The real program, isolated as it is in real life: what an intruder in it
+//! can't do, and that everything it is there for still works.
+//!
+//! When run as root, the program is started as an ordinary user, because root
+//! gets away with things that would fail for everyone else.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{FileExt, MetadataExt, chown};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use iams_core::password::PasswordHasher;
+use iams_mfa::{TotpConfig, totp};
+use iams_server::keystore;
+use serde_json::{Value, json};
+
+const PASSWORD: &str = "correct-horse-7f3a91c2e8";
+const NEW: &str = "replacement-phrase-c61e90d7";
+const LEAKED: &str = "sunshine and lollipops";
+/// Nobody in particular.
+const ORDINARY_USER: u32 = 65534;
+
+fn root() -> bool {
+    fs::metadata("/proc/self").unwrap().uid() == 0
+}
+
+/// A folder with everything one installation of IAMS has.
+struct Site {
+    dir: tempfile::TempDir,
+    port: u16,
+    /// Lines for `[server]`, and further sections.
+    server: String,
+    sections: String,
+    env: BTreeMap<String, String>,
+    as_root: bool,
+}
+
+struct Running {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!("{}", self.log());
+        }
+    }
+}
+
+fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(t) = ready() {
+            return t;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "no {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Site {
+    fn new(server: &str, sections: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let any = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = Self {
+            port: any.local_addr().unwrap().port(),
+            dir,
+            server: server.into(),
+            sections: sections.into(),
+            env: BTreeMap::new(),
+            as_root: false,
+        };
+        site.folder("");
+        site
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.path("data")
+    }
+
+    fn give_away(path: &Path) {
+        if root() {
+            chown(path, Some(ORDINARY_USER), Some(ORDINARY_USER)).unwrap();
+        }
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        let path = self.path(name);
+        fs::create_dir_all(&path).unwrap();
+        Self::give_away(&path);
+        path
+    }
+
+    fn file(&self, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.path(name);
+        fs::write(&path, content).unwrap();
+        Self::give_away(&path);
+        path
+    }
+
+    /// A list of leaked passwords.
+    fn list(&self, name: &str, passwords: &[&str]) -> PathBuf {
+        let text = passwords.join("\n") + "\n";
+        let path = self.file(name, "");
+        let to = File::create(&path).unwrap();
+        iams_core::breached::import(text.as_bytes(), text.len() as u64, to).unwrap();
+        path
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+        let config = format!(
+            r#"
+            [server]
+            issuer = "http://localhost:{port}"
+            bind = "127.0.0.1:{port}"
+            data_dir = {data:?}
+            {server}
+            {sections}
+            [[tenants]]
+            slug = "acme"
+            name = "Acme"
+            [[tenants.users]]
+            username = "alice"
+            email = "alice@acme.example"
+            password_hash = "{hash}"
+            [[tenants.clients]]
+            client_id = "app"
+            name = "App"
+            redirect_uris = ["http://localhost:9/cb"]
+            scopes = ["openid", "iams:account"]
+            "#,
+            port = self.port,
+            data = self.data(),
+            server = self.server,
+            sections = self.sections,
+            hash = hash.unwrap(),
+        );
+        let config = self.file("iams.toml", config);
+        let program = Path::new(env!("CARGO_BIN_EXE_iams"));
+        let mut command = if root() && !self.as_root {
+            // It may be somewhere that only root can go. A link rather than a
+            // copy: a file that was just written can be "busy".
+            let here = self.path("iams");
+            if !here.exists() {
+                fs::hard_link(program, &here)
+                    .or_else(|_| fs::copy(program, &here).map(drop))
+                    .unwrap();
+            }
+            let mut c = Command::new(here);
+            c.uid(ORDINARY_USER).gid(ORDINARY_USER);
+            c
+        } else {
+            Command::new(program)
+        };
+        command.args(args).arg("-c").arg(config);
+        command.current_dir(self.dir.path()).envs(&self.env);
+        for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+            command.env_remove(name).env_remove(name.to_lowercase());
+        }
+        command
+    }
+
+    /// Run a subcommand to its end. Returns whether it succeeded, and what it
+    /// said.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let out = self.command(args).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    fn start(&self) -> Running {
+        let mut running = self.launch();
+        wait_for("server", || {
+            assert_eq!(running.child.try_wait().unwrap(), None, "{}", running.log());
+            running.log().contains("IAMS listening").then_some(())
+        });
+        running
+    }
+
+    fn launch(&self) -> Running {
+        let log = self.path("log");
+        let to = File::create(&log).unwrap();
+        let mut command = self.command(&["serve"]);
+        let child = command.stdout(Stdio::null()).stderr(to).spawn().unwrap();
+        Running { child, log }
+    }
+
+    fn events(&self) -> Vec<Value> {
+        let text = fs::read_to_string(self.data().join("audit.jsonl")).unwrap();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn count(&self, action: &str, outcome: &str) -> usize {
+        let events = self.events().into_iter();
+        events
+            .filter(|e| e["action"] == action && e["outcome"] == outcome)
+            .count()
+    }
+
+    fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> Reply {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{headers}\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").expect("an answer");
+        Reply {
+            head: head.to_lowercase(),
+            original_head: head.into(),
+            body: body.into(),
+        }
+    }
+
+    /// Sign in, with an authenticator-app code if there is a seed. Returns
+    /// an access token, or the page that says what is wrong.
+    fn sign_in(&self, password: &str, seed: Option<&[u8]>) -> Result<String, String> {
+        let form = "content-type: application/x-www-form-urlencoded\r\n";
+        let page = self.send(
+            "GET",
+            "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+             &scope=openid%20iams:account&code_challenge_method=S256\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            "",
+            "",
+        );
+        let cookie = page.header("set-cookie").unwrap();
+        let headers = format!("cookie: {}\r\n{form}", cookie.split(';').next().unwrap());
+        let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
+        let login = format!("pending={flow}&username=alice&password={password}");
+        let mut done = self.send("POST", "/login", &headers, &login);
+        if let Some(seed) = seed {
+            assert!(done.body.contains("/login/mfa"), "{}", done.body);
+            let flow = between(&done.body, "name=\"pending\" value=\"", "\"");
+            // The next code: the current one may have been used already.
+            let code = totp::code_at(seed, now() + 30, &TotpConfig::default());
+            let answer = format!("pending={flow}&code={code}");
+            done = self.send("POST", "/login/mfa", &headers, &answer);
+        }
+        let Some(to) = done.header("location") else {
+            return Err(done.body);
+        };
+        let code = between(&to, "code=", "&");
+        let exchange = format!(
+            "grant_type=authorization_code&client_id=app&code={code}\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+             &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        );
+        let tokens = self.send("POST", "/token", form, &exchange).json();
+        Ok(tokens["access_token"].as_str().unwrap().to_string())
+    }
+
+    fn account(&self, path: &str, token: &str, body: &Value) -> Reply {
+        let headers =
+            format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n");
+        let path = format!("/account/v1{path}");
+        self.send("POST", &path, &headers, &body.to_string())
+    }
+}
+
+struct Reply {
+    head: String,
+    original_head: String,
+    body: String,
+}
+
+impl Reply {
+    fn ok(&self) -> bool {
+        self.head.starts_with("http/1.1 200")
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        let mut lines = self.original_head.lines();
+        lines.find_map(|l| {
+            let (n, value) = l.split_once(": ")?;
+            n.eq_ignore_ascii_case(name).then(|| value.to_string())
+        })
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).expect(&self.body)
+    }
+}
+
+impl Running {
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn keeper(&self) -> u32 {
+        let me = self.child.id();
+        let children = fs::read_to_string(format!("/proc/{me}/task/{me}/children"));
+        if let Some(pid) = children.ok().and_then(|c| c.trim().parse().ok()) {
+            return pid;
+        }
+        // Not every kernel lists them there.
+        let all = fs::read_dir("/proc").unwrap().flatten();
+        let mut pids = all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        let parent = format!("PPid:\t{me}\n");
+        let is_child = |pid: &u32| {
+            fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| s.contains(&parent))
+        };
+        pids.find(is_child).expect("a keeper")
+    }
+
+    fn signal(&self, name: &str) {
+        let pid = self.child.id().to_string();
+        let sent = Command::new("kill").args([name, &pid]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    fn ended(&mut self) -> ExitStatus {
+        wait_for("end", || self.child.try_wait().unwrap())
+    }
+
+    fn stop(mut self) {
+        let keeper = self.keeper();
+        self.signal("-TERM");
+        assert!(self.ended().success(), "{}", self.log());
+        gone(keeper);
+    }
+}
+
+fn gone(pid: u32) {
+    let status = PathBuf::from(format!("/proc/{pid}/status"));
+    wait_for("end of the keeper", || {
+        // A process whose parent is gone may stay listed as a zombie.
+        let state = fs::read_to_string(&status).unwrap_or_default();
+        (state.is_empty() || state.contains("State:\tZ")).then_some(())
+    });
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since.unwrap().as_secs()
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let rest = text.split_once(start).expect(text).1;
+    rest.split_once(end).map_or(rest, |(found, _)| found)
+}
+
+/// Landlock's version in this kernel, asked without going through IAMS.
+fn have_landlock(needed: i64) -> bool {
+    use landlock::{ABI, Access, AccessFs, LandlockStatus, Ruleset, RulesetAttr};
+    let status = std::thread::spawn(|| {
+        let rules = Ruleset::default().handle_access(AccessFs::from_all(ABI::V1));
+        rules.unwrap().create().unwrap().restrict_self().unwrap()
+    });
+    let have = match status.join().unwrap().landlock {
+        LandlockStatus::Available { effective_abi, .. } => effective_abi as i64,
+        _ => 0,
+    };
+    if have < needed {
+        eprintln!("note: skipped, this kernel has Landlock version {have}, not {needed}");
+    }
+    have >= needed
+}
+
+/// A mail server that keeps the messages it is sent.
+fn mail_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let inbox = received.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut out = stream.try_clone().unwrap();
+            out.write_all(b"220 test\r\n").unwrap();
+            let mut lines = BufReader::new(stream).lines().map_while(Result::ok);
+            while let Some(line) = lines.next() {
+                let answer = match line.split([' ', ':']).next().unwrap() {
+                    "DATA" => {
+                        out.write_all(b"354 go on\r\n").unwrap();
+                        let text = lines.by_ref().take_while(|l| l != ".");
+                        let text: Vec<_> = text.collect();
+                        inbox.lock().unwrap().push(text.join("\n"));
+                        "250 ok"
+                    }
+                    "QUIT" => break,
+                    _ => "250 ok",
+                };
+                let _ = write!(out, "{answer}\r\n");
+            }
+        }
+    });
+    (port, received)
+}
+
+/// Have I Been Pwned, as far as IAMS uses it. It knows one leaked password.
+fn pwned_passwords(leaked: &str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hash = iams_core::breached::sha1_hex(leaked);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut first = String::new();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            lines.read_line(&mut first).unwrap();
+            while lines.read_line(&mut String::new()).is_ok_and(|n| n > 2) {}
+            let suffix = if first.contains(&hash[..5]) {
+                &hash[5..]
+            } else {
+                &"0".repeat(35)
+            };
+            let body = format!("{suffix}:7\r\n");
+            let len = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    port
+}
+
+/// Every thread of the server and of its keeper has given up what it should.
+fn assert_confined(running: &Running) {
+    for pid in [running.child.id(), running.keeper()] {
+        let threads: Vec<_> = fs::read_dir(format!("/proc/{pid}/task")).unwrap().collect();
+        assert!(threads.len() > 1);
+        for thread in threads {
+            let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+            for line in [
+                "NoNewPrivs:\t1",
+                "Seccomp:\t2",
+                "CapPrm:\t0000000000000000",
+                "CapEff:\t0000000000000000",
+                "CapInh:\t0000000000000000",
+                "CapAmb:\t0000000000000000",
+            ] {
+                assert!(status.contains(line), "{line}\n{status}");
+            }
+        }
+    }
+}
+
+/// Everything a server does all day, on an isolated one.
+fn a_day_at_work(site: &Site, inbox: &Mutex<Vec<String>>) {
+    let running = site.start();
+    assert_confined(&running);
+
+    // Signing keys, database, audit log.
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    // Leaked passwords.
+    let change = |token: &str, from: &str, to: &str| {
+        let body = json!({ "current_password": from, "new_password": to });
+        site.account("/password", token, &body)
+    };
+    let refused = change(&token, PASSWORD, LEAKED);
+    assert!(refused.body.contains("data breach"), "{}", refused.body);
+    let changed = change(&token, PASSWORD, NEW);
+    assert!(changed.ok(), "{}", changed.body);
+    // Sealing a seed, and checking codes without seeing it.
+    let token = site.sign_in(NEW, None).unwrap();
+    let enrol = site.account("/mfa/totp/enroll", &token, &json!({})).json();
+    let seed = totp::decode_secret(enrol["secret"].as_str().unwrap()).unwrap();
+    let confirm = |code: &str| {
+        let body = json!({ "code": code });
+        site.account("/mfa/totp/confirm", &token, &body)
+    };
+    let code = totp::code_at(&seed, now(), &TotpConfig::default());
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    assert!(!confirm(wrong).ok());
+    assert!(confirm(&code).ok());
+    // Mail, with a sealed link that works.
+    let mail = wait_for("mail", || {
+        let inbox = inbox.lock().unwrap();
+        inbox
+            .iter()
+            .find(|m| m.contains("/security/alert?t="))
+            .cloned()
+    });
+    let mail = mail.replace("=\n", "").replace("=3D", "=");
+    let link = between(&mail, "/security/alert?t=", "\n").trim();
+    let page = site.send("GET", &format!("/security/alert?t={link}"), "", "");
+    assert!(page.ok(), "{link} {}", page.head);
+
+    running.stop();
+    assert_eq!(site.count("system.stop", "success"), 1);
+
+    // All of it was kept.
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap_err();
+    site.sign_in(NEW, Some(&seed)).unwrap();
+    running.stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
+fn email(port: u16) -> String {
+    format!(
+        "[email]\nsmtp_host = \"localhost\"\nsmtp_port = {port}\nsecurity = \"none\"\n\
+         from = \"a@b.example\"\n"
+    )
+}
+
+#[test]
+fn everything_works_with_files_and_online_lookups() {
+    let (smtp, inbox) = mail_server();
+    let pwned = pwned_passwords(LEAKED);
+    let site = Site::new(
+        "",
+        &format!(
+            "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+             breached_passwords_url = \"http://localhost:{pwned}/range/\"\n{}",
+            email(smtp)
+        ),
+    );
+    a_day_at_work(&site, &inbox);
+    // Nothing that lets the server replace its keys.
+    assert!(site.data().join("store/store.json").exists());
+    assert!(!site.data().join("store.json").exists());
+}
+
+/// Part of a name that no earlier run used. Process IDs are given out again.
+fn unique() -> String {
+    iams_core::UserId::generate().to_string().replace('-', "")
+}
+
+#[test]
+fn everything_works_with_postgres_and_a_local_list() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let mut site = Site::new("", "");
+    site.folder("lists");
+    let list = site.list("lists/pwned.list", &[LEAKED]);
+    site.sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"iso{}\"\n\
+         [security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+         breached_passwords_file = {list:?}\n{}",
+        unique(),
+        email(smtp)
+    );
+    site.env.insert("DB".into(), url);
+    a_day_at_work(&site, &inbox);
+    assert!(!site.data().join("store").exists());
+}
+
+/// Run a statement with `psql`, or say why not.
+fn sql(url: &str, statement: &str) -> Result<String, String> {
+    let mut psql = Command::new("psql");
+    let out = psql
+        .args(["-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c"])
+        .args([statement, url])
+        .output()
+        .map_err(|e| format!("psql: {e}"))?;
+    let text = |bytes| String::from_utf8(bytes).unwrap().trim().to_string();
+    if out.status.success() {
+        Ok(text(out.stdout))
+    } else {
+        Err(text(out.stderr))
+    }
+}
+
+/// Cleans up, however a test ends.
+struct Afterwards<F: Fn()>(F);
+
+impl<F: Fn()> Drop for Afterwards<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+#[test]
+fn a_database_role_that_can_only_do_its_work() {
+    let Ok(owner) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    if let Err(e) = sql(&owner, "SELECT 1") {
+        eprintln!("note: skipped, {e}");
+        return;
+    }
+    let (smtp, inbox) = mail_server();
+    let pwned = pwned_passwords(LEAKED);
+    let name = format!("app{}", unique());
+    let mut site = Site::new(
+        "isolation = \"require\"",
+        &format!(
+            "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{name}\"\n\
+             [security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+             breached_passwords_url = \"http://localhost:{pwned}/range/\"\n{}",
+            email(smtp)
+        ),
+    );
+    let superuser = "SELECT rolsuper FROM pg_roles WHERE rolname = current_user";
+    assert_eq!(sql(&owner, superuser).unwrap(), "t", "for this test");
+    site.env.insert("DB".into(), owner.clone());
+    // With the powers of a superuser, isolation is worth little.
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    assert!(
+        running.log().contains("run programs on it"),
+        "{}",
+        running.log()
+    );
+
+    let password = "only-for-this-test";
+    let _clean = Afterwards(|| {
+        let _ = sql(
+            &owner,
+            &format!("DROP SCHEMA {name} CASCADE; DROP ROLE {name}"),
+        );
+    });
+    sql(
+        &owner,
+        &format!("CREATE ROLE {name} LOGIN PASSWORD '{password}'"),
+    )
+    .unwrap();
+    // Somebody was generous before.
+    let all = format!("GRANT ALL ON ALL TABLES IN SCHEMA {name} TO {name}");
+    sql(&owner, &all).unwrap();
+    let (ok, said) = site.run(&["prepare-database", "--role", &name]);
+    assert!(ok, "{said}");
+    let mut limited = url::Url::parse(&owner).unwrap();
+    limited.set_username(&name).unwrap();
+    limited.set_password(Some(password)).unwrap();
+    let limited = limited.to_string();
+    site.env.insert("DB".into(), limited.clone());
+    if have_landlock(4) {
+        a_day_at_work(&site, &inbox);
+    }
+
+    let mut possible = Vec::new();
+    for statement in [
+        "DELETE FROM users",
+        "DELETE FROM roles",
+        "DELETE FROM clients",
+        "DELETE FROM tenants WHERE slug = 'nobody'",
+        "UPDATE roles SET data = '{}'",
+        "TRUNCATE refresh_tokens",
+        "DROP TABLE users",
+        "ALTER TABLE users ADD COLUMN x TEXT",
+        "CREATE TABLE x (y TEXT)",
+        "CREATE SCHEMA x",
+        "INSERT INTO iams_schema_migrations (version) VALUES (99)",
+        "COPY users TO PROGRAM 'cat'",
+        "SELECT pg_read_file('/etc/passwd')",
+    ] {
+        let attempt = format!("SET search_path TO {name}; BEGIN; {statement}; ROLLBACK");
+        // All of it works for the owner, so none fails by accident.
+        sql(&owner, &attempt).unwrap();
+        match sql(&limited, &attempt) {
+            Err(e) if e.contains("permission denied") || e.contains("must be owner") => {}
+            other => possible.push((statement, other)),
+        }
+    }
+    assert!(possible.is_empty(), "{possible:?}");
+}
+
+#[test]
+fn a_newer_list_can_be_moved_into_place() {
+    let mut site = Site::new("", "");
+    for folder in ["lists", "elsewhere"] {
+        site.folder(folder);
+    }
+    let list = site.list("lists/pwned.list", &["something else entirely"]);
+    site.sections = format!(
+        "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\nlockout_max_failures = 50\n\
+         breached_passwords_file = {list:?}"
+    );
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    assert_eq!(site.count("auth.breached_password", "denied"), 0);
+    let before = site.events().len();
+    let newer = site.list("elsewhere/newer.list", &[PASSWORD]);
+    fs::rename(newer, &list).unwrap();
+    site.sign_in(PASSWORD, None).unwrap();
+    let new = &site.events()[before..];
+    let noticed = new.iter().any(|e| e["action"] == "auth.breached_password");
+    assert!(noticed, "{new:?}");
+
+    // Proof that the threads doing this are confined as well: they can't
+    // follow a link that somebody has put there.
+    if !have_landlock(1) {
+        return;
+    }
+    let other = site.list("elsewhere/other.list", &[LEAKED]);
+    fs::remove_file(&list).unwrap();
+    std::os::unix::fs::symlink(other, &list).unwrap();
+    let change = || {
+        let token = site.sign_in(PASSWORD, None).unwrap();
+        let body = json!({ "current_password": PASSWORD, "new_password": NEW });
+        site.account("/password", &token, &body).ok()
+    };
+    assert!(!change());
+    assert!(running.log().contains("Permission denied"));
+    running.stop();
+    // Folders are looked up when the server starts, so now it can.
+    let _running = site.start();
+    assert!(change());
+}
+
+#[test]
+fn an_intruder_gets_nowhere() {
+    let attempts = |said: &str, verdict: &str| {
+        let lines = said
+            .lines()
+            .filter(|l| l.starts_with(&format!("  {verdict} ")));
+        lines.count()
+    };
+    let mut site = Site::new("", "");
+    site.start().stop();
+
+    // Without isolation, every attempt succeeds, so none fails by accident.
+    site.server = "isolation = \"off\"".into();
+    let (ok, said) = site.run(&["check-isolation"]);
+    assert!(!ok);
+    assert_eq!(attempts(&said, "POSSIBLE "), 20, "{said}");
+
+    site.server = String::new();
+    let (ok, said) = site.run(&["check-isolation"]);
+    if have_landlock(4) {
+        assert!(ok, "{said}");
+        assert_eq!(attempts(&said, "refused  "), 20, "{said}");
+    }
+    for role in ["server", "keeper"] {
+        // Not only refused: whoever tries this does not get a second chance.
+        let mut attempt = site.command(&["attempt", role, "become-program"]);
+        let ended = attempt.output().unwrap().status;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&ended),
+            Some(31)
+        );
+    }
+    // Trying it left nothing behind.
+    assert!(site.start().log().contains("the server is isolated"));
+}
+
+#[test]
+fn the_end_of_one_process_is_noticed_by_the_other() {
+    let site = Site::new("", "");
+    // The server is gone from one moment to the next.
+    let mut running = site.start();
+    let keeper = running.keeper();
+    running.child.kill().unwrap();
+    running.ended();
+    gone(keeper);
+    assert_eq!(site.count("system.stop", "failure"), 1);
+
+    // Asked to stop while it is still starting: that is no crash.
+    let running = site.launch();
+    wait_for("runtime", || {
+        running.log().contains("no [email]").then_some(())
+    });
+    running.stop();
+    assert_eq!(site.count("system.stop", "failure"), 1);
+    let stops = site.count("system.stop", "success");
+
+    // Its keys are gone.
+    let mut running = site.start();
+    let keeper = running.keeper().to_string();
+    let killed = Command::new("kill").args(["-KILL", &keeper]).status();
+    assert!(killed.unwrap().success());
+    assert_eq!(running.ended().code(), Some(1));
+    assert!(running.log().contains("lost the key keeper"));
+
+    // Service managers send this to both. Only the server listens to it.
+    let mut running = site.start();
+    let keeper = running.keeper().to_string();
+    for signal in ["-TERM", "-INT", "-HUP"] {
+        let sent = Command::new("kill").args([signal, &keeper]).status();
+        assert!(sent.unwrap().success());
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(running.child.try_wait().unwrap(), None);
+    running.stop();
+    assert_eq!(site.count("system.stop", "success"), stops + 1);
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
+#[test]
+fn only_one_server_uses_a_data_folder() {
+    let mut site = Site::new("", "");
+    let first = site.start();
+    let port = site.port;
+    let any = TcpListener::bind("127.0.0.1:0").unwrap();
+    site.port = any.local_addr().unwrap().port();
+    drop(any);
+    let mut second = site.launch();
+    let started = Instant::now();
+    assert!(!second.ended().success());
+    assert!(started.elapsed() > Duration::from_secs(5), "waits a little");
+    assert!(second.log().contains("another IAMS is using it"));
+    site.port = port;
+    assert!(site.send("GET", "/readyz", "", "").ok());
+    first.stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
+#[test]
+fn require_means_all_or_nothing() {
+    let refused = |site: &Site, why: &str| {
+        let mut running = site.launch();
+        assert_eq!(running.ended().code(), Some(1));
+        assert!(running.log().contains(why), "{}", running.log());
+    };
+    let mut site = Site::new(
+        "isolation = \"require\"",
+        "[security]\npasskeys = \"off\"\nbreached_passwords = \"off\"",
+    );
+    if have_landlock(4) {
+        site.start().stop();
+    } else {
+        refused(&site, "can't be isolated completely");
+    }
+
+    // A list next to the keys: the folder has to be readable, and so are they.
+    let list = site.list("pwned.list", &[LEAKED]);
+    let sections = std::mem::replace(
+        &mut site.sections,
+        format!("[security]\nbreached_passwords_file = {list:?}"),
+    );
+    refused(&site, "and with it the keys");
+    // That is a reason to complain, but not to break an existing server.
+    site.server = String::new();
+    let running = site.start();
+    assert!(running.log().contains("and with it the keys"));
+    drop(running);
+
+    site.sections = sections;
+    if root() {
+        site.as_root = true;
+        let running = site.start();
+        assert!(running.log().contains("it runs as root"));
+        // It is not much of a root any more. What may be left is the power to
+        // use the data, which belongs to somebody else here, and to lock
+        // memory.
+        for pid in [running.child.id(), running.keeper()] {
+            for thread in fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+                let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+                for set in ["CapPrm:\t", "CapEff:\t", "CapBnd:\t"] {
+                    let powers = u64::from_str_radix(between(&status, set, "\n"), 16).unwrap();
+                    assert_eq!(powers & !(1 << 1 | 1 << 14), 0, "{status}");
+                }
+            }
+        }
+        site.sign_in(PASSWORD, None).unwrap();
+        drop(running);
+        site.server = "isolation = \"require\"".into();
+        refused(&site, "it runs as root");
+    } else {
+        eprintln!("note: run this as root to see how the server likes that");
+    }
+}
+
+#[test]
+fn the_store_of_an_older_version_is_found() {
+    let mut site = Site::new(
+        "",
+        "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0",
+    );
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    let body = json!({ "current_password": PASSWORD, "new_password": NEW });
+    site.sections += "\nbreached_passwords = \"off\"";
+    assert!(site.account("/password", &token, &body).ok());
+    running.stop();
+    // Up to v0.2 it was next to the keys.
+    let (old, new) = ("data/store.json", "data/store/store.json");
+    fs::rename(site.path(new), site.path(old)).unwrap();
+    fs::remove_dir(site.path("data/store")).unwrap();
+    let running = site.start();
+    site.sign_in(NEW, None).unwrap();
+    assert!(!site.path(old).exists());
+    running.stop();
+
+    // Which one is right? Only the administrator can know.
+    fs::copy(site.path(new), site.path(old)).unwrap();
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    assert!(running.log().contains("there are two stores"));
+}
+
+/// How often each of `needles` is in the memory of a process.
+fn search(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
+    let memory = File::open(format!("/proc/{pid}/mem")).unwrap();
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let mut found = vec![0; needles.len()];
+    for line in maps.lines().filter(|l| !l.contains("[v")) {
+        let mut parts = line.split(' ');
+        let (from, to) = parts.next().unwrap().split_once('-').unwrap();
+        let [from, to] = [from, to].map(|a| u64::from_str_radix(a, 16).unwrap());
+        if !parts.next().unwrap().starts_with("rw") {
+            continue;
+        }
+        let mut bytes = vec![0; usize::try_from(to - from).unwrap()];
+        if memory.read_exact_at(&mut bytes, from).is_err() {
+            continue;
+        }
+        for (n, needle) in found.iter_mut().zip(needles) {
+            *n += bytes.windows(needle.len()).filter(|w| w == needle).count();
+        }
+    }
+    found
+}
+
+#[test]
+fn the_server_does_not_have_the_keys() {
+    let site = Site::new(
+        "",
+        "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0",
+    );
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    if !root() {
+        eprintln!("note: skipped, only root can search the memory of the server");
+        return;
+    }
+    let secrets = keystore::load_secrets(&site.data()).unwrap();
+    let mut files = fs::read_dir(site.data().join("signing")).unwrap();
+    let file = fs::read(files.next().unwrap().unwrap().path()).unwrap();
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    let sealed = file["sealed_secret"].as_str().unwrap();
+    let signing = secrets.seal.open(b"iams/signing-key/v1", sealed).unwrap();
+    let keys = [signing.to_vec(), secrets.audit_key.to_vec()];
+    let [server, keeper] = [running.child.id(), running.keeper()].map(|pid| search(pid, &keys));
+    assert!(
+        keeper.iter().all(|n| *n > 0),
+        "the search doesn't work: {keeper:?}"
+    );
+    assert_eq!(server, [0, 0], "copies of the signing and audit keys");
+}

@@ -41,7 +41,10 @@ zeroize.workspace = true
 zeroizing-alloc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
 rustix.workspace = true
+seccompiler.workspace = true
 
 [dev-dependencies]
 iams-store-postgres.workspace = true
@@ -51,6 +54,12 @@ iams-core = { workspace = true, features = ["test-util"] }
 iams-webauthn = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tower.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+landlock.workspace = true
+memmap2.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+socket2.workspace = true
 
 [lints]
 workspace = true

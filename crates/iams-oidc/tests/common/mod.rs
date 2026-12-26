@@ -243,16 +243,11 @@ pub async fn sign_in_web(h: &H, scope: &str) -> TokenResponse {
 /// when `IAMS_TEST_STORE=postgres` (and `IAMS_TEST_DATABASE_URL`) are set, so
 /// every protocol and attack test can be run against both backends.
 pub async fn default_store() -> std::sync::Arc<dyn iams_core::Store> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static N: AtomicUsize = AtomicUsize::new(0);
     if std::env::var("IAMS_TEST_STORE").as_deref() == Ok("postgres") {
         let url = std::env::var("IAMS_TEST_DATABASE_URL")
             .expect("IAMS_TEST_STORE=postgres needs IAMS_TEST_DATABASE_URL");
-        let schema = format!(
-            "p{}_{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        );
+        // Not the process ID: the system gives those out again.
+        let schema = format!("p{}", iams_core::UserId::generate()).replace('-', "");
         let store = iams_store_postgres::PostgresStore::connect(
             &url,
             iams_store_postgres::PostgresOptions {

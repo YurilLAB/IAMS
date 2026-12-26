@@ -1,0 +1,30 @@
+# IAMS in a container without a shell, a package manager or root.
+#
+#   docker build -f deploy/Containerfile -t iams .
+#   docker run -d --name iams \
+#     --read-only --cap-drop ALL --security-opt no-new-privileges \
+#     --ulimit memlock=-1 --ulimit core=0 --pids-limit 256 \
+#     -v iams-data:/data -v "$PWD/iams.toml:/etc/iams/iams.toml:ro" \
+#     -p 127.0.0.1:8080:8080 iams
+#
+# In iams.toml, set bind = "0.0.0.0:8080" and data_dir = "/data". Everything
+# IAMS writes is in that volume; back it up. A folder you mount there yourself
+# has to belong to user 65532.
+#
+# Podman works the same way. See how far IAMS can isolate itself with:
+#   docker exec iams /usr/local/bin/iams check-isolation -c /etc/iams/iams.toml
+
+FROM docker.io/library/rust:1-slim-trixie AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p iams-server && mkdir /empty
+
+# The C library, certificates, time zones, and that is it.
+FROM gcr.io/distroless/cc-debian13:nonroot
+COPY --from=build /src/target/release/iams /usr/local/bin/iams
+COPY --from=build --chown=65532:65532 --chmod=700 /empty /data
+USER 65532:65532
+VOLUME /data
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/iams"]
+CMD ["serve", "-c", "/etc/iams/iams.toml"]

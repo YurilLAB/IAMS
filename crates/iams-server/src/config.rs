@@ -92,6 +92,20 @@ pub enum BreachedPasswordsMode {
     Off,
 }
 
+/// How far the running server is cut off from the rest of the machine, and its
+/// keys from the part that faces the internet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    /// As far as this system allows, with a warning about what is missing.
+    #[default]
+    On,
+    /// Completely, or IAMS does not start.
+    Require,
+    /// Not at all. For finding out whether isolation causes a problem.
+    Off,
+}
+
 /// `[server]`
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +130,13 @@ pub struct ServerConfig {
     /// Reverse proxies (CIDR) whose `X-Forwarded-For` is trusted.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Isolation of the running server.
+    #[serde(default)]
+    pub isolation: Isolation,
+    /// Further files or folders it may read while isolated, for example
+    /// certificates kept in an unusual place.
+    #[serde(default)]
+    pub isolation_read: Vec<PathBuf>,
 }
 
 /// `[security]`
@@ -565,6 +586,17 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn isolation_is_on_unless_told_otherwise() {
+        let with = |line: &str| Config::parse(&format!("{MIN}\n{line}"));
+        assert_eq!(with("").unwrap().server.isolation, Isolation::On);
+        let c = with("isolation = \"require\"\nisolation_read = [\"/srv/ca\"]").unwrap();
+        assert_eq!(c.server.isolation, Isolation::Require);
+        assert_eq!(c.server.isolation_read, [PathBuf::from("/srv/ca")]);
+        assert!(with("isolation = \"of\"").is_err());
+        assert!(with("isolation = false").is_err());
     }
 
     #[test]

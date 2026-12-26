@@ -9,11 +9,14 @@ use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
+use iams_crypto::{Algorithm, KeyRing};
+use iams_oidc::vault::Vault;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 
 use crate::app::AppState;
-use crate::config::{Backend, BreachedPasswordsMode, Config};
+use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
+use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::limits::ChangeBudget;
 use crate::mail::Mailer;
@@ -94,6 +97,9 @@ pub fn password_screen(cfg: &Config) -> Result<Option<Arc<dyn PasswordScreen>>, 
     })
 }
 
+/// How long a server that was told to stop can take to finish.
+const OTHER_IAMS_ENDS_WITHIN: Duration = Duration::from_secs(15);
+
 /// Checking passwords again and again is of little use against an old list.
 const LIST_IS_OLD_AFTER: Duration = Duration::from_secs(90 * 24 * 3600);
 
@@ -121,52 +127,120 @@ pub struct Running {
     pub mailer: Option<Mailer>,
 }
 
-/// Build the application state from configuration.
-pub async fn build(cfg: &Config) -> Result<Running, StartupError> {
+/// The keys and the audit log, or somebody who has them.
+#[derive(Debug)]
+pub struct Held {
+    /// Signs tokens.
+    pub keys: KeyRing,
+    /// Seals secrets.
+    pub vault: Arc<dyn Vault>,
+    /// Records what happens.
+    pub audit: AuditLog,
+}
+
+/// Load the keys in `data`, creating them on first run, and check and open the
+/// audit log.
+pub fn open_keys(data: &Path, alg: Algorithm, audit_fsync: bool) -> Result<Held, StartupError> {
+    let secrets = keystore::load_secrets(data)?;
+    let keys = keystore::load_key_ring(data, &secrets, alg, SystemClock.now())?;
+
+    let path = audit_path(data);
+    // First of all make sure that nobody else is writing to it.
+    let sink = JsonlFileSink::open(&path, audit_fsync)
+        .and_then(|sink| sink.reserve(OTHER_IAMS_ENDS_WITHIN).map(|()| sink))
+        .map_err(|source| StartupError::AuditOpen {
+            path: path.clone(),
+            source,
+        })?;
+    let verified = verify_audit_log(&path, &secrets.audit_key)
+        .map_err(|source| StartupError::AuditTampered { path, source })?;
+    tracing::info!(records = verified.count, "audit log verified");
+    let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref());
+    Ok(Held {
+        keys,
+        vault: Arc::new(secrets.seal),
+        audit,
+    })
+}
+
+/// Open the file store. It has a folder of its own, because a process that may
+/// replace one file in a folder may replace all of them.
+pub fn open_file_store(data: &Path) -> Result<MemoryStore, StartupError> {
+    let dir = store_dir(data);
+    keystore::ensure_private_dir(&dir)?;
+    let (before, now) = (data.join("store.json"), dir.join("store.json"));
+    if before.exists() {
+        // Up to v0.2 it was next to the keys.
+        if now.exists() {
+            return Err(StartupError::Other(format!(
+                "there are two stores, {} (where IAMS v0.2 keeps it) and {}: move the one that \
+                 is out of date somewhere else",
+                before.display(),
+                now.display()
+            )));
+        }
+        let moved = std::fs::rename(&before, &now);
+        moved.map_err(|e| StartupError::Other(format!("cannot move {}: {e}", before.display())))?;
+        tracing::info!(to = %now.display(), "moved the store to a folder of its own");
+    }
+    Ok(MemoryStore::open(&now)?)
+}
+
+/// Connect to the database, bringing its tables up to date if necessary.
+pub async fn open_database(cfg: &Config) -> Result<PostgresStore, StartupError> {
+    let var = &cfg.storage.database_url_env;
+    let url = std::env::var(var).map_err(|_| {
+        StartupError::Other(format!("storage.backend is postgres but ${var} is not set"))
+    })?;
+    let options = PostgresOptions {
+        max_connections: cfg.storage.max_connections,
+        schema: cfg.storage.schema.clone(),
+        ..PostgresOptions::default()
+    };
+    Ok(PostgresStore::connect(&url, options).await?)
+}
+
+/// What an intruder could do to the database server with our password.
+async fn check_database_role(pg: &PostgresStore, isolation: Isolation) -> Result<(), StartupError> {
+    let advice = "give IAMS a role of its own (see `iams prepare-database --help`)";
+    let powers = pg.powers().await?;
+    if !powers.is_empty() {
+        let problem = format!(
+            "the database role of IAMS has power over the whole database server: whoever takes \
+             over IAMS could {}; {advice}",
+            powers.join(", ")
+        );
+        if isolation == Isolation::Require {
+            return Err(StartupError::Other(problem));
+        }
+        tracing::warn!("{problem}");
+    } else if pg.owns_tables().await? {
+        tracing::info!("the database role of IAMS can drop its tables; to rule that out, {advice}");
+    }
+    Ok(())
+}
+
+/// Build the application state from configuration. `file_store` is only used
+/// if the configuration asks for one.
+pub async fn build(
+    cfg: &Config,
+    held: Held,
+    file_store: Option<MemoryStore>,
+) -> Result<Running, StartupError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
-    let data = &cfg.server.data_dir;
-
-    let secrets = keystore::load_secrets(data)?;
-    let keys = keystore::load_key_ring(data, &secrets, cfg.server.signing_alg, now)?;
-
-    let audit_file = audit_path(data);
-    let verified = verify_audit_log(&audit_file, &secrets.audit_key).map_err(|source| {
-        StartupError::AuditTampered {
-            path: audit_file.clone(),
-            source,
-        }
-    })?;
-    tracing::info!(records = verified.count, "audit log verified");
-    let sink = JsonlFileSink::open(&audit_file, cfg.server.audit_fsync).map_err(|source| {
-        StartupError::AuditOpen {
-            path: audit_file.clone(),
-            source,
-        }
-    })?;
-    let audit = Arc::new(AuditLog::new(
-        secrets.audit_key,
-        Box::new(sink),
-        verified.last.as_ref(),
-    ));
+    let Held { keys, vault, audit } = held;
+    let audit = Arc::new(audit);
 
     let store: Arc<dyn Store> = match cfg.storage.backend {
-        Backend::File => Arc::new(MemoryStore::open(&data.join("store.json"))?),
+        Backend::File => match file_store {
+            Some(store) => Arc::new(store),
+            None => Arc::new(open_file_store(&cfg.server.data_dir)?),
+        },
         Backend::Postgres => {
-            let var = &cfg.storage.database_url_env;
-            let url = std::env::var(var).map_err(|_| {
-                StartupError::Other(format!("storage.backend is postgres but ${var} is not set"))
-            })?;
-            let pg = PostgresStore::connect(
-                &url,
-                PostgresOptions {
-                    max_connections: cfg.storage.max_connections,
-                    schema: cfg.storage.schema.clone(),
-                    ..PostgresOptions::default()
-                },
-            )
-            .await?;
+            let pg = open_database(cfg).await?;
             tracing::info!("connected to PostgreSQL");
+            check_database_role(&pg, cfg.server.isolation).await?;
             Arc::new(pg)
         }
     };
@@ -226,7 +300,7 @@ pub async fn build(cfg: &Config) -> Result<Running, StartupError> {
         keys: Arc::new(keys),
         clock,
         hasher,
-        seal: Arc::new(secrets.seal),
+        seal: vault,
         audit,
         config: pc,
     };
@@ -295,7 +369,9 @@ mod tests {
     async fn password_checks_follow_the_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
-        let p = build(&cfg).await.unwrap().state.provider;
+        let server = &cfg.server;
+        let held = open_keys(&server.data_dir, server.signing_alg, server.audit_fsync).unwrap();
+        let p = build(&cfg, held, None).await.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);
         assert!(p.breached.is_some(), "online unless switched off");
         let p = ProviderConfig::new("https://id.acme.example");

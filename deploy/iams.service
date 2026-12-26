@@ -1,0 +1,91 @@
+# IAMS as a systemd service.
+#
+#   sudo useradd --system --home-dir /var/lib/iams --shell /usr/sbin/nologin iams
+#   sudo install -m 755 target/release/iams /usr/local/bin/
+#   sudo install -d /etc/iams
+#   sudo install -m 640 -g iams iams.toml /etc/iams/
+#   sudo install -m 600 /dev/null /etc/iams/iams.env   # IAMS_DATABASE_URL=..., IAMS_SMTP_PASSWORD=...
+#   sudo install -m 644 deploy/iams.service /etc/systemd/system/
+#   sudo systemctl enable --now iams
+#
+# In iams.toml, set data_dir = "/var/lib/iams/data". A local list of leaked
+# passwords belongs in a folder of its own, for example /var/lib/iams/lists/.
+#
+# IAMS isolates itself once it is running (`iams check-isolation` shows how
+# far). What is here also covers its start-up, and is a second fence of a
+# different make.
+
+[Unit]
+Description=IAMS identity provider
+Documentation=https://github.com/YurilLAB/IAMS
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/iams serve -c /etc/iams/iams.toml
+# Passwords for the database and the mail server.
+EnvironmentFile=-/etc/iams/iams.env
+Restart=on-failure
+RestartSec=5
+# KillMode stays at its default. "mixed" would kill the process that keeps the
+# audit log before it can record that the server has crashed.
+
+# A user of its own, and one folder it may write to.
+User=iams
+Group=iams
+UMask=0077
+StateDirectory=iams
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/iams
+
+# Passwords must not reach swap space or crash dumps.
+LimitMEMLOCK=infinity
+LimitCORE=0
+
+# No special powers, now or later. To listen on a port below 1024 without a
+# reverse proxy, set both of these to CAP_NET_BIND_SERVICE and remove
+# PrivateUsers; IAMS gives it up as soon as it is listening.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+
+# The rest of the machine is read-only or not there.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RemoveIPC=yes
+KeyringMode=private
+
+# Only what a network service needs from the kernel. @sandbox and capset are
+# for the limits IAMS puts on itself.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @sandbox
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=capset
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# If IAMS needs nothing on the internet (a local list of leaked passwords, a
+# database and a mail server of your own), nor does an intruder in it:
+#IPAddressDeny=any
+#IPAddressAllow=localhost 10.0.0.0/8
+
+[Install]
+WantedBy=multi-user.target

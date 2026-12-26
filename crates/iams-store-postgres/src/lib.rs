@@ -12,6 +12,7 @@
 //! record is stored as JSONB next to them. Column values are authoritative
 //! and are overlaid on the record when it is read.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,10 +27,22 @@ use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
 use sqlx_core::types::Json;
-use sqlx_postgres::{PgConnection, PgPool, PgPoolOptions, PgRow};
+use sqlx_postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
 
 /// Ordered, append-only schema migrations.
 const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+
+/// What a running server does with each table.
+const RIGHTS: &[(&str, &str)] = &[
+    ("iams_schema_migrations", "SELECT"),
+    ("tenants", "SELECT, INSERT"),
+    ("users", "SELECT, INSERT, UPDATE"),
+    ("roles", "SELECT, INSERT"),
+    ("clients", "SELECT, INSERT, UPDATE"),
+    ("pending_authorizations", "SELECT, INSERT, UPDATE, DELETE"),
+    ("auth_codes", "SELECT, INSERT, UPDATE, DELETE"),
+    ("refresh_tokens", "SELECT, INSERT, UPDATE, DELETE"),
+];
 
 /// Authorization codes are kept this long past expiry so a late replay is
 /// still detected (matches `MemoryStore`).
@@ -55,6 +68,40 @@ impl Default for PostgresOptions {
             schema: None,
         }
     }
+}
+
+/// What the driver needs to reach a database, apart from the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    /// TCP port, unless it is reached through a socket file.
+    pub port: Option<u16>,
+    /// Certificates, keys and password files, which are read again for every
+    /// new connection.
+    pub files: Vec<PathBuf>,
+}
+
+/// Work out what connecting to `url` takes. The driver also goes by the usual
+/// `PG...` environment variables.
+pub fn connection(url: &str) -> Result<Connection, StoreError> {
+    let options: PgConnectOptions = url.parse().map_err(db)?;
+    let mut files: Vec<PathBuf> = ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    files.extend(std::env::home_dir().map(|home| home.join(".pgpass")));
+    if let Ok(url) = url::Url::parse(url) {
+        // `sslrootcert` and the like, in several spellings.
+        files.extend(
+            url.query_pairs()
+                .filter(|(name, _)| name.starts_with("ssl"))
+                .map(|(_, value)| PathBuf::from(&*value)),
+        );
+    }
+    Ok(Connection {
+        port: options.get_socket().is_none().then(|| options.get_port()),
+        files,
+    })
 }
 
 /// PostgreSQL-backed store.
@@ -140,8 +187,17 @@ impl PostgresStore {
             // on a unique index. The migration lock serialises them.
             let mut tx = bootstrap.begin().await.map_err(db)?;
             lock_schema_changes(&mut tx).await?;
-            let create = format!("CREATE SCHEMA IF NOT EXISTS {schema}");
-            query(&create).execute(&mut *tx).await.map_err(db)?;
+            let exists: bool = query_scalar("SELECT to_regnamespace($1) IS NOT NULL")
+                .bind(schema)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+            // Not only to save time: a role that may not create schemas may
+            // not say "if not exists" either.
+            if !exists {
+                let create = format!("CREATE SCHEMA {schema}");
+                query(&create).execute(&mut *tx).await.map_err(db)?;
+            }
             tx.commit().await.map_err(db)?;
             bootstrap.close().await;
         }
@@ -173,15 +229,21 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let conn: &mut PgConnection = &mut tx;
         lock_schema_changes(conn).await?;
-        query(
-            "CREATE TABLE IF NOT EXISTS iams_schema_migrations (
-                 version BIGINT PRIMARY KEY,
-                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-             )",
-        )
-        .execute(&mut *conn)
-        .await
-        .map_err(db)?;
+        let exists: bool = query_scalar("SELECT to_regclass('iams_schema_migrations') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db)?;
+        if !exists {
+            query(
+                "CREATE TABLE iams_schema_migrations (
+                     version BIGINT PRIMARY KEY,
+                     applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                 )",
+            )
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        }
         let current: Option<i64> = query_scalar("SELECT max(version) FROM iams_schema_migrations")
             .fetch_one(&mut *conn)
             .await
@@ -201,6 +263,69 @@ impl PostgresStore {
             tracing::info!(version = v, "applied database migration");
         }
         tx.commit().await.map_err(db)
+    }
+
+    /// Give `role` the rights a running server uses, and take away any others
+    /// it has on these tables. In particular it can't delete users, roles,
+    /// applications or tenants, and can't change the tables themselves.
+    pub async fn grant(&self, role: &str) -> Result<(), StoreError> {
+        // Same rules as for schemas, so that it needs no quoting.
+        if !valid_schema(role) {
+            return Err(StoreError::Invalid(format!("invalid role name {role:?}")));
+        }
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let schema: String = query_scalar("SELECT quote_ident(current_schema())")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let mut changes = vec![
+            format!("REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {role}"),
+            format!("REVOKE ALL ON SCHEMA {schema} FROM {role}"),
+            format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
+        ];
+        changes.extend(
+            RIGHTS
+                .iter()
+                .map(|(table, rights)| format!("GRANT {rights} ON {table} TO {role}")),
+        );
+        for change in changes {
+            query(&change).execute(&mut *tx).await.map_err(db)?;
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    /// Powers of our role over the database server itself, which only a
+    /// superuser or a member of certain groups has.
+    pub async fn powers(&self) -> Result<Vec<&'static str>, StoreError> {
+        let mut found = Vec::new();
+        for (group, power) in [
+            ("pg_execute_server_program", "run programs on it"),
+            ("pg_read_server_files", "read its files"),
+            ("pg_write_server_files", "write its files"),
+        ] {
+            let has: Option<bool> = query_scalar(
+                "SELECT pg_has_role(current_user, oid, 'USAGE') FROM pg_roles WHERE rolname = $1",
+            )
+            .bind(group)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+            if has == Some(true) {
+                found.push(power);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether our role could change or drop the tables.
+    pub async fn owns_tables(&self) -> Result<bool, StoreError> {
+        query_scalar(
+            "SELECT pg_has_role(current_user, relowner, 'USAGE') FROM pg_class \
+             WHERE oid = 'users'::regclass",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)
     }
 
     /// Close the pool.
@@ -775,6 +900,18 @@ mod tests {
         assert!(parts.len() >= 8, "{parts:?}");
         assert!(parts.iter().all(|p| !p.contains(';') && !p.contains("--")));
         assert!(parts[0].starts_with("CREATE TABLE tenants"));
+    }
+
+    #[test]
+    fn what_a_connection_takes() {
+        let c = connection("postgres://u:p@db.internal/x?sslrootcert=/srv/ca.pem").unwrap();
+        assert_eq!(c.port, Some(5432));
+        assert!(c.files.contains(&"/srv/ca.pem".into()));
+        let c = connection("postgres://u@db.internal:6432/x").unwrap();
+        assert_eq!(c.port, Some(6432));
+        let c = connection("postgres://u@localhost/x?host=/run/postgresql").unwrap();
+        assert_eq!(c.port, None);
+        assert!(connection("not a url").is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use iams_core::breached::Screening;
 use iams_core::model::{AuthCode, LoginStage, PendingAuthorization, User};
 use iams_core::{LoginGate, StoreError, UserId, validate};
 use iams_crypto::{Secret, hash, random};
-use iams_mfa::{recovery, totp};
+use iams_mfa::recovery;
 use serde::Deserialize;
 
 use crate::alert::{AlertKind, Visitor};
@@ -556,17 +556,15 @@ impl Provider {
             (false, "totp")
         } else {
             let enrollment = user.mfa.totp.as_mut().ok_or(ProviderError::Seal)?;
-            let secret = self
-                .seal
-                .open(&Self::totp_context(user_id), &enrollment.sealed_secret)
+            let step = self
+                .check_totp(
+                    user_id,
+                    &enrollment.sealed_secret,
+                    &form.code,
+                    enrollment.last_used_step,
+                )
                 .map_err(|_| ProviderError::Seal)?;
-            match totp::verify(
-                &secret,
-                &form.code,
-                now,
-                &self.config.totp,
-                enrollment.last_used_step,
-            ) {
+            match step {
                 Some(step) => {
                     enrollment.last_used_step = Some(step);
                     (true, "totp")

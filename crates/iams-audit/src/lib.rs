@@ -11,9 +11,10 @@
 //! attacker who steals the audit key can forge a whole new chain.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use iams_crypto::hash::{ct_eq, hmac_sha256};
 use parking_lot::Mutex;
@@ -37,7 +38,7 @@ pub enum Outcome {
 }
 
 /// An event to record, before it is sequenced and MACed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     /// Tenant the event belongs to, if any.
     pub tenant: Option<String>,
@@ -215,6 +216,30 @@ impl JsonlFileSink {
             fsync,
         })
     }
+
+    /// Make sure that nobody else appends to this file, for as long as this
+    /// sink exists: two chains in one file look like tampering. Waits up to
+    /// `patience` for another program to finish with it.
+    pub fn reserve(&self, patience: Duration) -> io::Result<()> {
+        let started = Instant::now();
+        let file = self.file.lock();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "another IAMS is using it",
+                    ));
+                }
+                // Some network file systems don't have locks.
+                Err(TryLockError::Error(_)) => return Ok(()),
+            }
+        }
+    }
 }
 
 impl Sink for JsonlFileSink {
@@ -256,24 +281,37 @@ impl<S: Sink + ?Sized> Sink for std::sync::Arc<S> {
     }
 }
 
+/// Appends to an audit log that this process can't touch itself.
+pub trait Recorder: std::fmt::Debug + Send + Sync {
+    /// Append an event, or fail without having done so.
+    fn record(&self, event: Event) -> Result<Record, AuditError>;
+}
+
 struct ChainState {
     next_seq: u64,
     last_mac: String,
     sink: Box<dyn Sink>,
 }
 
-/// The audit log: sequences events, chains MACs and writes to a sink.
-pub struct AuditLog {
-    key: Zeroizing<[u8; 32]>,
-    state: Mutex<ChainState>,
+enum Log {
+    Here {
+        key: Zeroizing<[u8; 32]>,
+        state: Mutex<ChainState>,
+    },
+    Elsewhere(Box<dyn Recorder>),
 }
+
+/// The audit log: sequences events, chains MACs and writes to a sink.
+pub struct AuditLog(Log);
 
 impl std::fmt::Debug for AuditLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = self.state.lock();
-        f.debug_struct("AuditLog")
-            .field("next_seq", &s.next_seq)
-            .finish_non_exhaustive()
+        let mut out = f.debug_struct("AuditLog");
+        match &self.0 {
+            Log::Here { state, .. } => out.field("next_seq", &state.lock().next_seq),
+            Log::Elsewhere(recorder) => out.field("recorder", recorder),
+        };
+        out.finish_non_exhaustive()
     }
 }
 
@@ -285,19 +323,29 @@ impl AuditLog {
             Some(r) => (r.seq + 1, r.mac.clone()),
             None => (0, GENESIS.to_string()),
         };
-        Self {
+        Self(Log::Here {
             key: Zeroizing::new(key),
             state: Mutex::new(ChainState {
                 next_seq,
                 last_mac,
                 sink,
             }),
-        }
+        })
+    }
+
+    /// A log that another process writes. That process decides the time of
+    /// each record, so that events can't be dated back.
+    pub fn held_elsewhere(recorder: Box<dyn Recorder>) -> Self {
+        Self(Log::Elsewhere(recorder))
     }
 
     /// Append an event. The chain only advances if the sink accepted it.
     pub fn record(&self, ts: u64, event: Event) -> Result<Record, AuditError> {
-        let mut state = self.state.lock();
+        let (key, state) = match &self.0 {
+            Log::Here { key, state } => (key, state),
+            Log::Elsewhere(recorder) => return recorder.record(event),
+        };
+        let mut state = state.lock();
         let mut record = Record {
             seq: state.next_seq,
             ts,
@@ -311,7 +359,7 @@ impl AuditLog {
             prev: state.last_mac.clone(),
             mac: String::new(),
         };
-        record.mac = record.compute_mac(&*self.key);
+        record.mac = record.compute_mac(&**key);
         state.sink.write(&record)?;
         state.next_seq += 1;
         state.last_mac.clone_from(&record.mac);

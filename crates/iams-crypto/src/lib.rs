@@ -18,6 +18,6 @@ pub mod seal;
 pub mod secret;
 
 pub use credential::CredentialKey;
-pub use keys::{Algorithm, KeyError, KeyRing, SigningKey, VerifyingKey};
+pub use keys::{Algorithm, KeyError, KeyRing, RemoteSigner, SigningKey, VerifyingKey};
 pub use seal::{SealError, SealKey};
 pub use secret::Secret;
