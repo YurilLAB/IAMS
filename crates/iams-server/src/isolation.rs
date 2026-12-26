@@ -3,8 +3,9 @@
 
 use iams_core::MemoryStore;
 
-use crate::config::{Backend, Config, Isolation};
+use crate::config::{Backend, Config, Isolation, MasterKey};
 use crate::confine::{self, Confinement, Needs};
+use crate::keystore;
 use crate::runtime::{self, Held, StartupError};
 
 #[cfg(target_os = "linux")]
@@ -43,9 +44,10 @@ impl Drop for Farewell {
 /// its own keeps the first two.
 pub fn open(cfg: &Config) -> Result<Opened, StartupError> {
     let mut gaps = Vec::new();
+    let credential = keystore::credential(cfg.server.master_key == MasterKey::Credential)?;
     #[cfg(target_os = "linux")]
     if cfg.server.isolation != Isolation::Off {
-        match keeper::hire(cfg) {
+        match keeper::hire(cfg, credential.clone()) {
             Ok(hired) => {
                 let client = hired.client;
                 return Ok(Opened {
@@ -64,6 +66,7 @@ pub fn open(cfg: &Config) -> Result<Opened, StartupError> {
     let server = &cfg.server;
     let (held, _) = runtime::open_keys(
         &server.data_dir,
+        credential.as_deref(),
         server.signing_alg,
         server.audit_fsync,
         runtime::rules(cfg),

@@ -76,6 +76,8 @@ impl Default for PostgresOptions {
 pub struct Connection {
     /// TCP port, unless it is reached through a socket file.
     pub port: Option<u16>,
+    /// The folder that the socket file is in.
+    pub socket: Option<PathBuf>,
     /// Certificates, keys and password files, which are read again for every
     /// new connection.
     pub files: Vec<PathBuf>,
@@ -101,6 +103,7 @@ pub fn connection(url: &str) -> Result<Connection, StoreError> {
     }
     Ok(Connection {
         port: options.get_socket().is_none().then(|| options.get_port()),
+        socket: options.get_socket().cloned(),
         files,
     })
 }
@@ -951,7 +954,7 @@ mod tests {
         let c = connection("postgres://u@db.internal:6432/x").unwrap();
         assert_eq!(c.port, Some(6432));
         let c = connection("postgres://u@localhost/x?host=/run/postgresql").unwrap();
-        assert_eq!(c.port, None);
+        assert_eq!((c.port, c.socket), (None, Some("/run/postgresql".into())));
         assert!(connection("not a url").is_err());
     }
 

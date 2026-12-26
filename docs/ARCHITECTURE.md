@@ -73,6 +73,7 @@ thread, give up the rest (`iams-server/src/confine/`):
 | --- | --- |
 | Capabilities | All dropped, except the one for locking memory if there is a limit on that, and the one for using files of other users if root runs IAMS on such a data folder |
 | Landlock | Server: read system folders (`/etc`, `/usr`, name service, certificates) and the folder of the leaked-password list; replace files in `data_dir/store/`, without reading them back; connect to the TCP ports the settings call for. Keeper: nothing. From Linux 6.12, neither can reach services on abstract sockets |
+| Own root | Only without Landlock (`confine/own_root.rs`): the server moves into an empty file system of its own, made with user and mount namespaces like that of a container. What it may read appears there read-only; what it may replace can't be run |
 | seccomp | A list of allowed system calls per process. Everything else looks as if the kernel didn't have it, so libraries fall back. About 45 that only an intruder would use, such as `execve` and `ptrace`, end the process. No memory can become executable, and no signal reaches another process |
 
 `iams check-isolation` makes ten attempts from inside each process on the

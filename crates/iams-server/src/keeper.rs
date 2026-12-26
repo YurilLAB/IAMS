@@ -61,6 +61,7 @@ const ITS_OWN: [&str; 4] = [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
     data_dir: PathBuf,
+    master_key: Option<PathBuf>,
     signing_alg: Algorithm,
     audit_fsync: bool,
     rules: Rules,
@@ -209,7 +210,8 @@ pub enum HireError {
 }
 
 /// Start the keeper of this program, and have it open the keys and the log.
-pub fn hire(cfg: &Config) -> Result<Hired, HireError> {
+/// `master_key` is the credential with that key, if there is one.
+pub fn hire(cfg: &Config, master_key: Option<PathBuf>) -> Result<Hired, HireError> {
     let pair = || -> io::Result<(UnixStream, Stdio)> {
         let (ours, theirs) = UnixStream::pair()?;
         Ok((ours, OwnedFd::from(theirs).into()))
@@ -234,6 +236,7 @@ pub fn hire(cfg: &Config) -> Result<Hired, HireError> {
 
     let settings = Settings {
         data_dir: cfg.server.data_dir.clone(),
+        master_key,
         signing_alg: cfg.server.signing_alg,
         audit_fsync: cfg.server.audit_fsync,
         rules: runtime::rules(cfg),
@@ -402,6 +405,7 @@ impl Keeper {
     fn open(settings: Settings) -> Result<Self, StartupError> {
         let (held, authority) = runtime::open_keys(
             &settings.data_dir,
+            settings.master_key.as_deref(),
             settings.signing_alg,
             settings.audit_fsync,
             settings.rules,
@@ -499,6 +503,7 @@ mod tests {
     fn settings(dir: &tempfile::TempDir) -> Settings {
         Settings {
             data_dir: dir.path().join("data"),
+            master_key: None,
             signing_alg: Algorithm::ES256,
             audit_fsync: false,
             rules: Rules::new(&ProviderConfig::new(ISSUER), false, None),
@@ -622,7 +627,7 @@ mod tests {
         client.goodbye();
         // Already on record, while the server is still there.
         let data = dir.path().join("data");
-        let secrets = crate::keystore::load_secrets(&data).unwrap();
+        let secrets = crate::keystore::load_secrets(&data, None).unwrap();
         let path = runtime::audit_path(&data);
         let verified = runtime::verify_audit_log(&path, &secrets.audit_key).unwrap();
         assert_eq!(verified.count, 2);

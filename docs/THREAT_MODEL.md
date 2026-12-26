@@ -127,7 +127,8 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Erase, rewrite or invent entries in the audit log | The keeper only adds to it, with its own time. It records sign-ins, tokens and changes itself, and nobody else can write such entries | yes |
 | Leave without a trace | The end of the server is recorded, and as a failure unless it was orderly | yes |
 | Attack other processes, or the kernel through rarely used parts of it | No signals, no debugging; most system calls and all unusual kinds of sockets are gone; from Linux 6.12, no services on abstract sockets either | yes |
-| Open a port to come back through, or go on to other machines | No new listeners; TCP only to the ports in use | yes |
+| Open a port to come back through, or go on to other machines | No new listeners; TCP only to the ports in use (this one needs Linux 6.7) | yes |
+| Use up the memory with a flood of sign-ins | Only as many passwords are checked at once as there are cores and as fit in a quarter of the memory | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
 
 An alarm is an entry `system.keeper_alarm` in the audit log. Nothing in IAMS
@@ -167,8 +168,11 @@ out. New signing keys aren't needed because of this alone.
 
 What the two processes still share: the machine and its kernel, the user ID and
 the program file. A hole in the kernel gets around all of this. The wall between
-them is Landlock and seccomp; without Landlock, the server can open the key
-files, as its user may. The admin API runs in the same process as sign-in. Its
+them is Landlock and seccomp. Without Landlock, the server gets a file system of
+its own in which the key files don't exist, and can connect to every TCP port.
+Only where the system allows neither, which is common inside containers on older
+kernels, can the server open the key files, as its user may. IAMS warns about
+that when it starts, and `iams check-isolation` shows it. The admin API runs in the same process as sign-in. Its
 separate address (`admin_bind`) keeps outsiders away from it, but not an
 intruder in the server, who can use the tokens of administrators at work.
 
@@ -199,6 +203,11 @@ only change the store, not against somebody inside the program.
   isolated server does everything it is for, with files and with PostgreSQL,
   while `iams check-isolation` tries what an intruder would. The same attempts
   are made without isolation, where all of them have to succeed.
+- **Older systems**: the same static program on kernels 4.15, 4.18, 5.4 and 5.15
+  in virtual machines, on processors (emulated) without instructions for AES,
+  and as a service on RHEL-compatible systems 8 and 9.
+  `deploy/test-containers.sh` repeats the last part. Not tried: SELinux rules of
+  one's own, and hardware that is really old.
 - **Real browser runs** on emulated phones, a tablet and a desktop: passkeys,
   the alert e-mail, and taking an account back.
 
@@ -218,8 +227,10 @@ Tracked in the roadmap:
   audit chain.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
   accounts and re-MAC the audit log. Whoever loses it loses every password and
-  authenticator app with it. KMS/HSM-backed keys and separate audit-signing keys
-  are planned. A break-in through the server doesn't reach it, one through the host does.
+  authenticator app with it. A TPM chip keeps it from being copied with the disk or a backup, but root
+  on the running machine can still read it. KMS/HSM-backed keys and separate
+  audit-signing keys are planned. A break-in through the server doesn't reach it,
+  one through the host does.
 - **What the network check can't tell.** Somebody in the administrator's own
   network, or on their computer, passes it. That takes an application with a key,
   and against malicious software on the computer nothing here helps.

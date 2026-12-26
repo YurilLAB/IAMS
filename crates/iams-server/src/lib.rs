@@ -10,6 +10,7 @@ pub mod confine;
 pub mod files;
 pub mod find;
 pub mod harden;
+pub mod hardware;
 pub mod hibp;
 pub mod html;
 pub mod http;

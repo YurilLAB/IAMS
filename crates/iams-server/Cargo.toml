@@ -59,8 +59,11 @@ tower.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 landlock.workspace = true
 memmap2.workspace = true
-rustix = { workspace = true, features = ["fs"] }
 socket2.workspace = true
+
+[[test]]
+name = "own_root"
+harness = false
 
 [lints]
 workspace = true

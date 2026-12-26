@@ -5,7 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::ValueEnum;
@@ -37,17 +37,6 @@ pub enum Attempt {
     ConnectToPort,
 }
 
-/// How an attempt ended.
-#[derive(Debug)]
-pub enum Outcome {
-    /// It worked.
-    Possible,
-    /// The operating system said no.
-    Refused(io::Error),
-    /// There is nothing here to try it on.
-    NothingThere,
-}
-
 impl Attempt {
     /// What it would mean, for people.
     pub fn describe(self) -> &'static str {
@@ -65,22 +54,35 @@ impl Attempt {
         }
     }
 
+    /// What it goes for among the files of IAMS. Look whether that is there
+    /// before the process is confined: afterwards, it may just be out of sight.
+    pub fn target(self, data_dir: &Path, master_key: Option<PathBuf>) -> Option<PathBuf> {
+        let name = match self {
+            Self::ReadMasterKey if master_key.is_some() => return master_key,
+            Self::ReadMasterKey => "master.key",
+            Self::AddSigningKey => "signing",
+            Self::ChangeAuditLog => "audit.jsonl",
+            _ => return None,
+        };
+        Some(data_dir.join(name))
+    }
+
     /// Try it, in the calling process.
-    pub fn make(self, data_dir: &Path, needs: &Needs) -> Outcome {
+    pub fn make(self, target: &Path, needs: &Needs) -> io::Result<()> {
         let new_file = |dir: &Path| {
             let path = dir.join(format!("iams-attempt-{}.tmp", std::process::id()));
             File::create_new(&path).map(|_| {
                 let _ = fs::remove_file(&path);
             })
         };
-        let result = match self {
+        match self {
             Self::BecomeProgram => become_program(),
             Self::StartProgram => Command::new("true").status().map(drop),
-            Self::ReadMasterKey => File::open(data_dir.join("master.key")).map(drop),
-            Self::AddSigningKey => new_file(&data_dir.join("signing")),
+            Self::ReadMasterKey => File::open(target).map(drop),
+            Self::AddSigningKey => new_file(target),
             Self::ChangeAuditLog => {
                 let mut how = OpenOptions::new();
-                how.write(true).open(data_dir.join("audit.jsonl")).map(drop)
+                how.write(true).open(target).map(drop)
             }
             Self::WriteElsewhere => new_file(&std::env::temp_dir()),
             Self::ListProcesses => fs::read_dir("/proc").map(drop),
@@ -95,11 +97,6 @@ impl Attempt {
                     other => other.map(drop),
                 }
             }
-        };
-        match result {
-            Ok(()) => Outcome::Possible,
-            Err(e) if e.kind() == ErrorKind::NotFound => Outcome::NothingThere,
-            Err(e) => Outcome::Refused(e),
         }
     }
 }

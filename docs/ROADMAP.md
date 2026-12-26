@@ -23,6 +23,10 @@ property ships with a test proving it.
   administrator tokens tied to their network, an idle limit, passkeys as a
   condition for administrators, secrets that scanners recognise, and
   `iams find-secrets`.
+- **v0.3, older and small machines**: a file system of its own where there is no
+  Landlock, a static build that runs on every distribution, password checks that
+  can't use up the memory, `iams check-hardware`, and a master key that a TPM
+  chip can keep.
 - **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
   required; no downgrade to TOTP; one-tap sign-in on phones and by QR code),
   breached-password screening online or from a local copy, security alerts by

@@ -1,5 +1,6 @@
 //! Turn a [`Config`] into a running provider: keys, audit log, store, bootstrap.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -145,14 +146,15 @@ pub struct Held {
 }
 
 /// Load the keys in `data`, creating them on first run, and check and open the
-/// audit log.
+/// audit log. `credential` is a master key from [`keystore::credential`].
 pub fn open_keys(
     data: &Path,
+    credential: Option<&Path>,
     alg: Algorithm,
     audit_fsync: bool,
     rules: Rules,
 ) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
-    let secrets = keystore::load_secrets(data)?;
+    let secrets = keystore::load_secrets(data, credential)?;
     let keys = keystore::load_key_ring(data, &secrets, alg, SystemClock.now())?;
 
     let path = audit_path(data);
@@ -357,11 +359,13 @@ pub async fn open_store(
 }
 
 /// Build the application state from configuration. `file_store` is only used
-/// if the configuration asks for one.
+/// if the configuration asks for one. Checks `passwords_at_once` and no more,
+/// see [`crate::hardware::Machine::hashes_at_once`].
 pub async fn build(
     cfg: &Config,
     held: Held,
     file_store: Option<MemoryStore>,
+    passwords_at_once: NonZeroUsize,
 ) -> Result<Running, StartupError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
@@ -389,7 +393,8 @@ pub async fn build(
         sec.argon2_iterations,
         sec.argon2_parallelism,
     )
-    .map_err(|e| StartupError::Other(e.to_string()))?;
+    .map_err(|e| StartupError::Other(e.to_string()))?
+    .at_once(passwords_at_once);
 
     let pc = provider_config(cfg);
     if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
@@ -495,8 +500,9 @@ mod tests {
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
         let server = &cfg.server;
         let (alg, fsync) = (server.signing_alg, server.audit_fsync);
-        let (held, _) = open_keys(&server.data_dir, alg, fsync, rules(&cfg)).unwrap();
-        let p = build(&cfg, held, None).await.unwrap().state.provider;
+        let (held, _) = open_keys(&server.data_dir, None, alg, fsync, rules(&cfg)).unwrap();
+        let running = build(&cfg, held, None, NonZeroUsize::MIN).await;
+        let p = running.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);
         assert!(p.breached.is_some(), "online unless switched off");
         let p = ProviderConfig::new("https://id.acme.example");

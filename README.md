@@ -27,7 +27,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
-| **Isolation** | On Linux, the process that talks to the internet can't start programs, read the keys, change the audit log or open other files. The keys are held by **a second process** that signs only ordinary, short-lived tokens. Hardened systemd unit and container file included |
+| **Isolation** | On Linux, the process that talks to the internet can't start programs, read the keys, change the audit log or open other files. The keys are held by **a second process** that signs only ordinary, short-lived tokens. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -362,11 +362,18 @@ iams check-isolation -c iams.toml    # tries 10 attacks on each process
 | `isolation = "off"` | One process with all the rights of its user |
 | `isolation_read = ["/path"]` | More files or folders the server may read, for example certificates in an unusual place |
 
-Complete isolation needs Linux 6.7 or later with Landlock switched on, which
-most distributions do; from 5.13, files are covered but not TCP connections. Two
-things undo part of it, and IAMS warns about both: running as root, and a list
-of leaked passwords in the same folder as `data_dir`. Give the list a folder of
-its own.
+Complete isolation needs Linux 6.7 or later with Landlock switched on. Older
+systems, which many companies run for years to come, get everything but one
+thing: an intruder could connect to any TCP port. There, a firewall or
+`IPAddressAllow` in the systemd unit has to do that. Files are out of reach
+either way: without Landlock (before Linux 5.13, or where it is switched off, as
+on RHEL 8), the server gets a file system of its own with nothing in it but what
+it needs. `isolation = "require"` insists on all of it, so it refuses to start on
+those systems.
+
+Two things undo part of the isolation, and IAMS warns about both: running as
+root, and a list of leaked passwords in the same folder as `data_dir`. Give the
+list a folder of its own.
 
 What a break-in still gets is in the [threat
 model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
@@ -377,6 +384,32 @@ model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
 [`deploy/Containerfile`](deploy/Containerfile) run IAMS as a user of its own,
 with a read-only system, no capabilities, and no shell in the container. The
 commands to install them are at the top of each file.
+
+#### Older systems and small machines
+
+A program built on a new distribution usually doesn't start on an older one,
+because of its C library. A static build has none and runs on all of them:
+
+```sh
+rustup target add x86_64-unknown-linux-musl    # and the package musl-tools
+cargo build --release --target x86_64-unknown-linux-musl -p iams-server
+```
+
+The same file was tried on RHEL 8 and 9 (as AlmaLinux and Rocky Linux), Ubuntu
+18.04, Debian 11 and Amazon Linux 2, and on kernels 4.15, 4.18 (RHEL 8), 5.4 and
+5.15. It needs no special instructions of the processor; without those for AES and
+SHA-256 it is slower. For ARM64, use the target `aarch64-unknown-linux-musl`.
+
+See what a machine can do, and which settings fit it:
+
+```sh
+iams check-hardware
+```
+
+Checking a password takes memory on purpose, 19 MiB with the settings that come
+with IAMS. IAMS checks only as many at once as there are processor cores and as
+fit in a quarter of the memory; the others wait for their turn. So a flood of
+sign-ins makes a small machine slow, but doesn't bring it down.
 
 #### A database role with few rights
 
@@ -399,13 +432,32 @@ that it hasn't signed. Never use a PostgreSQL superuser: it can run programs on
 the database server. IAMS warns about that, and refuses with
 `isolation = "require"`.
 
+#### Keep the master key in the TPM chip
+
+Most PCs since 2016 and many servers have a TPM 2.0 chip, and virtual machines
+can be given one. With systemd 250 or later (RHEL 9, Debian 12, Ubuntu 24.04), it
+can encrypt the master key, so that a stolen disk or a backup of the whole system
+is no use without this one machine:
+
+```toml
+[server]
+master_key = "credential"   # only from the service manager, never from a file
+```
+
+[`deploy/iams.service`](deploy/iams.service) has the commands. Without such a
+chip, `--with-key=host` in the same place still keeps the key out of the data
+folder and its backups. Somebody who is root on the running machine gets at the
+key either way.
+
 #### Back up the master key
 
-Everything that is sealed or signed depends on `data/master.key`. Keep a copy
-offline, and not together with copies of the store. Without it, nobody can sign
-in with a password or an authenticator app any more. What remains are the
-accounts and their passkeys: move `data/signing` and `data/audit.jsonl` away, and
-have IAMS sign the accounts again with `iams sign-records --accept`.
+Everything that is sealed or signed depends on the master key,
+`data/master.key`. Keep a copy offline, and not together with copies of the
+store. Without it, nobody can sign in with a password or an authenticator app any
+more, and IAMS doesn't start: it never makes up a new key while something needs
+the old one. What remains are the accounts and their passkeys: move
+`data/signing` and `data/audit.jsonl` away, and have IAMS sign the accounts again
+with `iams sign-records --accept`.
 
 After restoring a store from before version 0.3, or one that belongs to another
 master key, IAMS ignores what is in it. `iams sign-records` lists those accounts,
@@ -453,6 +505,13 @@ process at a time writes to the audit log.
     everybody seems to come from the same network.
 14. New client secrets and refresh tokens are 57 characters long. Old client
     secrets go on working.
+15. **Password settings below what OWASP recommends are refused**
+    (`argon2_memory_kib` and `argon2_iterations`), for example 16384 with 2.
+    `iams check-hardware` lists the ones that are allowed. Hashes that were made
+    with weaker ones go on working and are replaced at the next sign-in.
+16. **Replace the installed `iams.service`** with the one from this version if you
+    took it from an earlier build. With systemd before 254, that one kept IAMS
+    from isolating itself. The log said so: `not completely isolated`.
 
 ### Connect an application
 
@@ -519,6 +578,7 @@ iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP te
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
+iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files
 iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
 iams sign-records     -c iams.toml   show what is in the store without a signature (--accept: sign it)
@@ -538,7 +598,7 @@ crates/
   iams-store-postgres  PostgreSQL storage backend with migrations
 docs/           architecture, threat model, roadmap
 config/         example configuration
-deploy/         systemd unit with a test, container file
+deploy/         systemd unit with tests for several distributions, container file
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how they fit together.

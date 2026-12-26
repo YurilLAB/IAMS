@@ -9,9 +9,13 @@
 //!
 //! The newest signing key is active; older ones stay trusted for verification
 //! until you delete their files (after the longest token lifetime has passed).
+//!
+//! The master key can also come from the service manager, as the systemd
+//! credential [`CREDENTIAL`]. On disk it is then encrypted with a key that never
+//! leaves the TPM chip of this machine, so a stolen disk or backup is no use.
 
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
@@ -89,30 +93,102 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KeystoreError> {
     Ok(())
 }
 
+/// Name of the systemd credential that holds the master key, in the same form
+/// as `master.key`.
+pub const CREDENTIAL: &str = "iams.master-key";
+
+/// Find the master key among the credentials that the service manager passed
+/// on, if any. `required` makes it an error if it isn't there.
+pub fn credential(required: bool) -> Result<Option<PathBuf>, KeystoreError> {
+    let folder = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    credential_in(folder.as_deref(), required)
+}
+
+fn credential_in(folder: Option<&Path>, required: bool) -> Result<Option<PathBuf>, KeystoreError> {
+    let mut path = folder.map(|f| f.join(CREDENTIAL));
+    // Being refused is something else than having none.
+    if let Some(p) = &path
+        && !p.try_exists().map_err(io(p))?
+    {
+        path = None;
+    }
+    if required && path.is_none() {
+        return Err(KeystoreError::Invalid(format!(
+            "server.master_key is \"credential\", but there is no credential {CREDENTIAL}. The \
+             service gets it with LoadCredentialEncrypted= (see deploy/iams.service); for a \
+             command, use systemd-run with the same option"
+        )));
+    }
+    Ok(path)
+}
+
+fn read_master_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+    let text = Zeroizing::new(fs::read_to_string(path).map_err(io(path))?);
+    b64::decode(text.trim())
+        .filter(|k| k.len() == 32)
+        .map(Zeroizing::new)
+        .ok_or_else(|| KeystoreError::Invalid(format!("{} is corrupt", path.display())))
+}
+
+/// What the master key has been used for, if anything. Without that key, all of
+/// it is lost.
+fn depends_on_master_key(data_dir: &Path) -> Option<PathBuf> {
+    let signing = fs::read_dir(data_dir.join("signing")).into_iter().flatten();
+    let mut used = signing.flatten().map(|e| e.path());
+    let log = data_dir.join("audit.jsonl");
+    used.find(|p| p.extension().is_some_and(|e| e == "json"))
+        .or_else(|| fs::metadata(&log).is_ok_and(|m| m.len() > 0).then_some(log))
+}
+
 /// Load the master key, creating it on first run.
-fn master_key(data_dir: &Path) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+fn master_key(
+    data_dir: &Path,
+    credential: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let path = data_dir.join("master.key");
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let key = b64::decode(text.trim())
-                .filter(|k| k.len() == 32)
-                .ok_or_else(|| KeystoreError::Invalid(format!("{} is corrupt", path.display())))?;
-            Ok(Zeroizing::new(key))
+    let on_disk = match read_master_key(&path) {
+        Err(KeystoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => None,
+        other => Some(other?),
+    };
+    match (credential.map(read_master_key).transpose()?, on_disk) {
+        (Some(key), None) => Ok(key),
+        (Some(key), Some(same)) if key == same => {
+            tracing::warn!(
+                "the master key comes from the service manager, but a copy is still in {}; keep \
+                 one somewhere safe that is not this machine, and delete this one",
+                path.display()
+            );
+            Ok(key)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        (Some(_), Some(_)) => Err(KeystoreError::Invalid(format!(
+            "the credential {CREDENTIAL} and {} are different keys; find out which one the data \
+             in this folder belongs to, and take the other one away",
+            path.display()
+        ))),
+        (None, Some(key)) => Ok(key),
+        (None, None) => {
+            // A new key would make a loss look like a fresh start.
+            if let Some(used) = depends_on_master_key(data_dir) {
+                return Err(KeystoreError::Invalid(format!(
+                    "the master key is missing, and {} needs it: restore {}, or pass the key on \
+                     as the credential {CREDENTIAL}",
+                    used.display(),
+                    path.display()
+                )));
+            }
             let key = random::bytes::<32>();
             write_private(&path, format!("{}\n", b64::encode(*key)).as_bytes())?;
             tracing::warn!(path = %path.display(), "generated a new master key - back it up securely");
             Ok(Zeroizing::new(key.to_vec()))
         }
-        Err(e) => Err(io(&path)(e)),
     }
 }
 
 /// Load (or create) the master key and derive the deployment's secrets.
-pub fn load_secrets(data_dir: &Path) -> Result<Secrets, KeystoreError> {
+/// `credential` is what [`credential`] has found.
+pub fn load_secrets(data_dir: &Path, credential: Option<&Path>) -> Result<Secrets, KeystoreError> {
     ensure_private_dir(data_dir)?;
-    let master = master_key(data_dir)?;
+    let master = master_key(data_dir, credential)?;
     let records = derive_key(&master, "iams/records/v1");
     Ok(Secrets {
         seal: SealKey::new(&derive_key(&master, "iams/seal/v1")),
@@ -225,12 +301,12 @@ mod tests {
     fn keys_persist_rotate_and_are_private() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let secrets = load_secrets(&data).unwrap();
+        let secrets = load_secrets(&data, None).unwrap();
         let ring1 = load_key_ring(&data, &secrets, Algorithm::EdDSA, 100).unwrap();
         let first = ring1.active().kid().to_string();
 
         // Reload with the same master key: same key.
-        let secrets = load_secrets(&data).unwrap();
+        let secrets = load_secrets(&data, None).unwrap();
         let ring2 = load_key_ring(&data, &secrets, Algorithm::EdDSA, 200).unwrap();
         assert_eq!(ring2.active().kid(), first);
 
@@ -262,13 +338,87 @@ mod tests {
     fn wrong_master_key_cannot_load_signing_keys() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let secrets = load_secrets(&data).unwrap();
+        let secrets = load_secrets(&data, None).unwrap();
         load_key_ring(&data, &secrets, Algorithm::EdDSA, 1).unwrap();
-        fs::remove_file(data.join("master.key")).unwrap();
-        let other = load_secrets(&data).unwrap();
+        let elsewhere = load_secrets(&dir.path().join("another"), None).unwrap();
         assert!(matches!(
-            load_key_ring(&data, &other, Algorithm::EdDSA, 2),
+            load_key_ring(&data, &elsewhere, Algorithm::EdDSA, 2),
             Err(KeystoreError::Invalid(_))
         ));
+    }
+
+    fn why(result: Result<Secrets, KeystoreError>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_lost_master_key_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, None).unwrap();
+        fs::remove_file(data.join("master.key")).unwrap();
+        // Nothing depends on it yet.
+        load_secrets(&data, None).unwrap();
+        fs::remove_file(data.join("master.key")).unwrap();
+        for used in ["audit.jsonl", "signing/1.json"] {
+            let used = data.join(used);
+            ensure_private_dir(used.parent().unwrap()).unwrap();
+            fs::write(&used, "{}\n").unwrap();
+            assert!(why(load_secrets(&data, None)).contains("the master key is missing"));
+            assert!(!data.join("master.key").exists());
+            fs::remove_file(used).unwrap();
+        }
+        load_key_ring(&data, &secrets, Algorithm::EdDSA, 1).unwrap();
+        assert!(why(load_secrets(&data, None)).contains("the master key is missing"));
+    }
+
+    #[test]
+    fn the_service_manager_can_keep_the_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, given) = (dir.path().join("data"), dir.path().join("credentials"));
+        fs::create_dir(&given).unwrap();
+        let passed_on = given.join(CREDENTIAL);
+        // Asked for and not there: never go on with another key.
+        assert_eq!(credential_in(None, false).unwrap(), None);
+        assert_eq!(credential_in(Some(&given), false).unwrap(), None);
+        for nothing in [None, Some(&*given)] {
+            let refused = credential_in(nothing, true).unwrap_err().to_string();
+            assert!(refused.contains("there is no credential"), "{refused}");
+        }
+        // Out of reach (here a link to itself) isn't the same as not there.
+        std::os::unix::fs::symlink(&passed_on, &passed_on).unwrap();
+        for required in [false, true] {
+            let refused = credential_in(Some(&given), required).unwrap_err();
+            assert!(matches!(refused, KeystoreError::Io { .. }), "{refused}");
+        }
+        fs::remove_file(&passed_on).unwrap();
+
+        // Moving there from a file.
+        let secrets = load_secrets(&data, None).unwrap();
+        let ring = load_key_ring(&data, &secrets, Algorithm::EdDSA, 1).unwrap();
+        let file = data.join("master.key");
+        fs::copy(&file, &passed_on).unwrap();
+        let found = credential_in(Some(&given), true).unwrap();
+        assert_eq!(found.as_ref(), Some(&passed_on));
+        for file_is_gone in [false, true] {
+            if file_is_gone {
+                fs::remove_file(&file).unwrap();
+            }
+            let secrets = load_secrets(&data, found.as_deref()).unwrap();
+            let same = load_key_ring(&data, &secrets, Algorithm::EdDSA, 2).unwrap();
+            assert_eq!(same.active().kid(), ring.active().kid());
+            assert_eq!(file.exists(), !file_is_gone);
+        }
+
+        // Two keys, a damaged one, or none any more.
+        load_secrets(&dir.path().join("another"), None).unwrap();
+        fs::copy(dir.path().join("another/master.key"), &file).unwrap();
+        assert!(why(load_secrets(&data, Some(&passed_on))).contains("different keys"));
+        fs::remove_file(&file).unwrap();
+        fs::write(&passed_on, "too short").unwrap();
+        assert!(why(load_secrets(&data, Some(&passed_on))).contains("is corrupt"));
+        fs::remove_file(&passed_on).unwrap();
+        assert!(load_secrets(&data, Some(&passed_on)).is_err());
+        assert!(!file.exists());
     }
 }

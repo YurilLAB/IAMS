@@ -5,6 +5,10 @@
 set -euo pipefail
 
 config=/etc/iams/iams.toml
+# Small systems do without sudo.
+if ! command -v sudo >/dev/null; then
+  sudo() { if [ "$1" = -u ]; then runuser -u "$2" -- "${@:3}"; else "$@"; fi; }
+fi
 as_iams() { sudo -u iams /usr/local/bin/iams "$@" -c "$config"; }
 server() { systemctl show -p MainPID --value iams; }
 ready() {

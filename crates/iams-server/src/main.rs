@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::io::BufRead;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,14 +14,17 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
 use iams_core::breached::{self, BreachedPasswords};
-use iams_core::password::PasswordHasher;
+use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, MemoryStore, SystemClock};
 use iams_crypto::issued::Kind;
-use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation};
-use iams_server::confine::attempts::{Attempt, Outcome};
+use iams_server::config::{
+    Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
+};
+use iams_server::confine::attempts::Attempt;
 use iams_server::confine::{self, Needs, Role};
 use iams_server::harden::{self, Protection};
+use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
 use iams_server::records::Unsigned;
@@ -144,6 +148,13 @@ enum Command {
         #[arg(short, long, default_value = "iams.toml")]
         config: PathBuf,
     },
+    /// Show what this machine has, how long checking a password takes on it,
+    /// and which of the equally strong settings for that suits it best.
+    CheckHardware {
+        /// Configuration file. Without one, the defaults are measured.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// One attempt, for `check-isolation`.
     #[command(hide = true)]
     Attempt {
@@ -181,8 +192,10 @@ enum AuditCommand {
 /// `iams sign-records`
 async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     let server = &cfg.server;
+    let master_key = master_key_credential(cfg)?;
     let (held, _) = runtime::open_keys(
         &server.data_dir,
+        master_key.as_deref(),
         server.signing_alg,
         server.audit_fsync,
         runtime::rules(cfg),
@@ -313,6 +326,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         }
         Command::FindSecrets { paths } => find_secrets(&paths),
         Command::CheckIsolation { config } => check_isolation(&config),
+        Command::CheckHardware { config } => {
+            let cfg = config.map(|c| Config::load(&c)).transpose();
+            let security = cfg.map_err(|e| e.to_string())?.map(|c| c.security);
+            check_hardware(&security.unwrap_or_default()).map_err(|e| e.to_string())
+        }
         Command::Attempt {
             config,
             role,
@@ -320,13 +338,18 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
             let needs = needs_of(role, &cfg);
+            let data_dir = &cfg.server.data_dir;
+            let master_key = master_key_credential(&cfg)?;
+            let target = attempt.target(data_dir, master_key);
+            if target.as_ref().is_some_and(|t| !t.exists()) {
+                println!("{NOTHING_THERE}");
+                return Ok(());
+            }
             if cfg.server.isolation != Isolation::Off {
                 confine::confine(&needs)?;
             }
-            match attempt.make(&cfg.server.data_dir, &needs) {
-                Outcome::Possible => {}
-                Outcome::Refused(e) => println!("{e}"),
-                Outcome::NothingThere => println!("{NOTHING_THERE}"),
+            if let Err(e) = attempt.make(&target.unwrap_or_default(), &needs) {
+                println!("{e}");
             }
             Ok(())
         }
@@ -469,8 +492,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             command: KeysCommand::Rotate { config },
         } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
-            let secrets =
-                keystore::load_secrets(&cfg.server.data_dir).map_err(|e| e.to_string())?;
+            let secrets = load_secrets(&cfg)?;
             let kid = keystore::generate_signing_key(
                 &cfg.server.data_dir,
                 &secrets,
@@ -488,8 +510,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             command: AuditCommand::Verify { config },
         } => {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
-            let secrets =
-                keystore::load_secrets(&cfg.server.data_dir).map_err(|e| e.to_string())?;
+            let secrets = load_secrets(&cfg)?;
             let path = runtime::audit_path(&cfg.server.data_dir);
             let v = runtime::verify_audit_log(&path, &secrets.audit_key)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -569,6 +590,16 @@ fn shutdown_requested() -> impl Future<Output = ()> + Send {
         }
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn master_key_credential(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    let required = cfg.server.master_key == MasterKey::Credential;
+    keystore::credential(required).map_err(|e| e.to_string())
+}
+
+fn load_secrets(cfg: &Config) -> Result<keystore::Secrets, String> {
+    let master_key = master_key_credential(cfg)?;
+    keystore::load_secrets(&cfg.server.data_dir, master_key.as_deref()).map_err(|e| e.to_string())
 }
 
 const NOTHING_THERE: &str = "nothing there yet";
@@ -678,6 +709,89 @@ fn check_isolation(config: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What a machine is worth, in words and numbers for people.
+fn check_hardware(settings: &SecurityConfig) -> Result<(), HashError> {
+    let machine = Machine::look();
+    let cores = machine.cores;
+    println!(
+        "processor  {}, {cores} core(s), with instructions for {}",
+        machine.processor.as_deref().unwrap_or("unknown"),
+        match machine.instructions.join(", ") {
+            none if none.is_empty() => "nothing special, which works but is slower".into(),
+            some => some,
+        }
+    );
+    let mib = |bytes: u64| bytes / 1024 / 1024;
+    match machine.memory {
+        Some(bytes) => println!("memory     {} MiB that IAMS may use", mib(bytes)),
+        None => println!("memory     unknown"),
+    }
+    let limits = match hardware::landlock_version() {
+        Some(n) if n >= 4 => format!("Landlock version {n} limits files and TCP connections"),
+        Some(n) => format!("Landlock version {n} limits files, but not TCP connections"),
+        None => "no Landlock; see what is there instead with iams check-isolation".into(),
+    };
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    println!("kernel     {}; {limits}", kernel.trim());
+    println!(
+        "TPM chip   {}",
+        match machine.tpm {
+            Some(2) => "version 2.0, which can protect the master key (see deploy/iams.service)",
+            Some(_) => "there is one, but not of version 2.0 as far as the kernel says",
+            None => "none that the kernel knows of",
+        }
+    );
+
+    println!("\nChecking passwords. All of these are equally hard to crack (OWASP):\n");
+    println!("argon2_memory_kib  argon2_iterations  one password  at once    memory  per second");
+    let show = |t: &Timing| {
+        let at_once = machine.hashes_at_once(t.memory_kib).get();
+        println!(
+            "{:>17}  {:>17}  {:>9.0} ms  {at_once:>7}  {:>4} MiB  {:>10.0}",
+            t.memory_kib,
+            t.iterations,
+            t.one.as_secs_f64() * 1000.0,
+            at_once as u64 * u64::from(t.memory_kib) / 1024,
+            at_once as f64 / t.one.as_secs_f64().max(1e-6),
+        );
+    };
+    let timings = hardware::time_equivalents()?;
+    timings.iter().for_each(show);
+    let (memory, iterations) = (settings.argon2_memory_kib, settings.argon2_iterations);
+    let is_mine = |t: &&Timing| (t.memory_kib, t.iterations) == (memory, iterations);
+    let mine = match timings.iter().find(is_mine) {
+        Some(t) if settings.argon2_parallelism == 1 => *t,
+        _ => {
+            println!("\nYour settings:");
+            let t = hardware::time(memory, iterations, settings.argon2_parallelism)?;
+            show(&t);
+            t
+        }
+    };
+    println!(
+        "\nMore sign-ins than \"at once\" wait for their turn, so that memory doesn't run out."
+    );
+    let Some(best) = hardware::suggest(&machine, &timings) else {
+        return Ok(());
+    };
+    // Everybody's password is hashed again after a change, so it has to be
+    // worth it.
+    let fits = machine.hashes_at_once(memory) == cores;
+    if fits && mine.one * 2 / 3 <= best.one
+        || (best.memory_kib, best.iterations) == (memory, iterations)
+    {
+        println!(
+            "Suggestion: keep argon2_memory_kib = {memory}, argon2_iterations = {iterations}."
+        );
+    } else {
+        println!(
+            "Suggestion: in [security], argon2_memory_kib = {}, argon2_iterations = {}.",
+            best.memory_kib, best.iterations
+        );
+    }
+    Ok(())
+}
+
 fn in_brackets(text: &str) -> String {
     if text.is_empty() {
         String::new()
@@ -723,18 +837,19 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
              allow iams to lock it (LimitMEMLOCK=infinity, or --ulimit memlock=-1)"
         );
     }
+    let machine = Machine::look();
     let listeners = bind(&cfg)?;
     let mut opened = isolation::open(&cfg).map_err(|e| e.to_string())?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
-        && let Ok(n) = std::thread::available_parallelism()
-    {
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         // The runtime would work this out from files it can't read any more.
-        builder.worker_threads(n.get());
+        builder.worker_threads(machine.cores.get());
     }
     isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
-    let result = runtime.block_on(run_server(cfg, opened.held, opened.file_store, listeners));
+    let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
+    let server = run_server(cfg, opened.held, opened.file_store, listeners, at_once);
+    let result = runtime.block_on(server);
     // In this order: whatever is still going on may have to be recorded.
     drop(runtime);
     drop(opened.farewell);
@@ -746,10 +861,11 @@ async fn run_server(
     held: Held,
     file_store: Option<MemoryStore>,
     listeners: Listeners,
+    passwords_at_once: NonZeroUsize,
 ) -> Result<(), String> {
     let mut asked_to_stop = Box::pin(shutdown_requested());
     let running = tokio::select! {
-        built = runtime::build(&cfg, held, file_store) => built.map_err(|e| e.to_string())?,
+        built = runtime::build(&cfg, held, file_store, passwords_at_once) => built.map_err(|e| e.to_string())?,
         () = &mut asked_to_stop => {
             tracing::info!("asked to stop before the start was complete");
             return Ok(());

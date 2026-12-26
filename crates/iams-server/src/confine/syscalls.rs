@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use seccompiler::{
-    BackendError, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-    SeccompRule, TargetArch, apply_filter,
+    BackendError, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+    SeccompFilter, SeccompRule, TargetArch, apply_filter,
 };
 
 use super::Role;
@@ -62,7 +62,8 @@ const BOTH: &[i64] = &[
     libc::SYS_writev,
 ];
 
-/// Opening files, which Landlock limits further, and handling connections.
+/// Opening files, which Landlock or `own_root` limits further, and handling
+/// connections.
 const SERVER: &[i64] = &[
     libc::SYS_accept,
     libc::SYS_accept4,
@@ -225,10 +226,11 @@ fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
     // Memory never becomes code, so nobody can bring code of their own.
     when(rules, libc::SYS_mmap, [c.masked(exec, 0)])?;
     when(rules, libc::SYS_mprotect, [c.masked(exec, 0)])?;
-    // Threads, not processes. `clone3` hides its flags from us; without it,
-    // the C library uses `clone`.
+    // Threads, not processes, and none with a view of the system of its own.
+    // `clone3` hides its flags from us; without it, the C library uses `clone`.
     let thread = libc::CLONE_THREAD;
-    when(rules, libc::SYS_clone, [a.masked(flag(thread), thread)])?;
+    let mask = flag(thread | libc::CLONE_NEWNS | libc::CLONE_NEWUSER | libc::CLONE_NEWNET);
+    when(rules, libc::SYS_clone, [a.masked(mask, thread)])?;
     // Signals to itself, for ending in a crash.
     let me = i64::from(std::process::id());
     when(rules, libc::SYS_kill, [a.is(me)])?;
@@ -259,8 +261,8 @@ fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
         return Ok(());
     }
 
-    // Name service plug-ins are loaded from files. Landlock sees to it that
-    // the server cannot read any file that it can write.
+    // Name service plug-ins are loaded from files. The limits on files see to
+    // it that the server can't load what it can write.
     when(
         rules,
         libc::SYS_mmap,
@@ -293,6 +295,7 @@ fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
     // any list, and `bind` only takes the 12 bytes of a netlink address, too
     // few for an internet one.
     when(rules, libc::SYS_bind, [c.is(12)])?;
+    pretended(rules)?;
     for (level, options) in [
         (
             libc::SOL_SOCKET,
@@ -345,6 +348,22 @@ fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Calls that do nothing and report success. musl's name lookups insist on
+/// binding their socket to "any address, any port", which it is anyway as soon
+/// as it is used. For somebody with a port in mind, it is of no use.
+fn pretended(rules: &mut Rules) -> Result<(), BackendError> {
+    if cfg!(target_env = "musl") {
+        for size in [
+            size_of::<libc::sockaddr_in>(),
+            size_of::<libc::sockaddr_in6>(),
+        ] {
+            let size = i64::try_from(size).unwrap_or_default();
+            when(rules, libc::SYS_bind, [Arg(2).is(size)])?;
+        }
+    }
+    Ok(())
+}
+
 /// Limit the calling thread, and the threads it starts, to the calls of
 /// `role`. Returns whether this system can do that.
 pub(super) fn limit(role: Role) -> Result<bool, String> {
@@ -358,6 +377,13 @@ pub(super) fn limit(role: Role) -> Result<bool, String> {
             SeccompAction::KillProcess,
             arch,
         )?;
+        let mut programs = vec![deadly.try_into()?];
+        let mut nothing = Rules::new();
+        pretended(&mut nothing)?;
+        if !nothing.is_empty() {
+            let (others, these) = (SeccompAction::Allow, SeccompAction::Errno(0));
+            programs.push(SeccompFilter::new(nothing, others, these, arch)?.try_into()?);
+        }
         let mut rules = Rules::new();
         conditional(&mut rules, role)?;
         let plain = match role {
@@ -371,11 +397,12 @@ pub(super) fn limit(role: Role) -> Result<bool, String> {
             SeccompAction::Allow,
             arch,
         )?;
-        Ok([deadly.try_into()?, allowed.try_into()?])
+        programs.push(allowed.try_into()?);
+        Ok(programs)
     };
-    let programs: [seccompiler::BpfProgram; 2] = build().map_err(|e| e.to_string())?;
+    let programs: Vec<BpfProgram> = build().map_err(|e| e.to_string())?;
     for program in &programs {
-        // The stricter answer wins. The second program rules out adding more.
+        // The strictest answer wins. The last program rules out adding more.
         if let Err(e) = apply_filter(program) {
             tracing::debug!(error = %e, "seccomp");
             return Ok(false);

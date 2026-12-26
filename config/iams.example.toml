@@ -19,6 +19,10 @@ bind = "127.0.0.1:8080"
 # Holds master.key, signing keys, store/store.json and audit.jsonl. Back it up
 # and keep it private (IAMS creates it with mode 0700).
 data_dir = "./data"
+# Where the master key comes from: "auto" takes it from systemd if it passes one
+# on, otherwise from master.key in data_dir, "credential" only from systemd,
+# which can keep it encrypted with a TPM chip. See deploy/iams.service.
+# master_key = "credential"
 # On Linux, the process that faces the internet gives up everything it doesn't
 # need, and another one holds the keys. "on" (default) warns if this system
 # can't do all of it, "require" refuses to start, "off" switches it off.
@@ -82,7 +86,9 @@ breached_passwords = "online"
 # its own, without data_dir in it: the server can read everything there.
 # Replace it every month or so: move a new one over it, without a restart.
 # breached_passwords_file = "/var/lib/iams/lists/pwned.list"
-# OWASP-recommended Argon2id parameters. Raise memory if your hardware allows.
+# How much work it takes to check, or guess, a password (Argon2id). Anything below
+# what OWASP recommends is refused. `iams check-hardware` lists what is allowed and
+# how fast it is on this machine.
 argon2_memory_kib = 19456
 argon2_iterations = 2
 argon2_parallelism = 1

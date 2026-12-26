@@ -7,16 +7,45 @@
 //!
 //! * capabilities, the powers of root, are given up;
 //! * **Landlock** decides which files can be opened, and which TCP ports
-//!   connected to;
+//!   connected to. Where the kernel is too old for it, the process gets a file
+//!   system of its own with nothing else in it (see `own_root`);
 //! * **seccomp** decides which system calls exist at all (see `syscalls`).
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+use rustix::thread::CapabilitySet;
 
 use crate::config::{Backend, BreachedPasswordsMode, Config};
 
 pub mod attempts;
 #[cfg(target_os = "linux")]
+mod own_root;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
 mod syscalls;
+/// 32-bit processors have a different set of calls, which nobody has gone
+/// through yet. IAMS runs there, and says that this limit is missing.
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))
+))]
+mod syscalls {
+    pub(super) fn limit(_: super::Role) -> Result<bool, String> {
+        Ok(false)
+    }
+}
 
 /// The processes IAMS consists of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -39,6 +68,9 @@ pub struct Needs {
     pub write: Vec<PathBuf>,
     /// TCP ports it connects to.
     pub connect: Vec<u16>,
+    /// Folders with the sockets of services on this machine. Landlock doesn't
+    /// limit those, so they matter only where it is missing.
+    pub services: Vec<PathBuf>,
 }
 
 /// What the C library and TLS read while the server runs: name service
@@ -65,6 +97,9 @@ const SYSTEM: &[&str] = &[
 /// Name service settings that may be links to a place of their own. Under
 /// Windows (WSL), for example, the first one is in `/mnt/wsl`.
 const LINKS: &[&str] = &["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
+
+/// Services that some C libraries ask for the addresses of names.
+const NAME_SERVICES: &[&str] = &["/run/avahi-daemon", "/run/nscd"];
 
 /// DNS, for answers that don't fit into a UDP packet.
 const DNS: u16 = 53;
@@ -99,6 +134,7 @@ impl Needs {
             read: Vec::new(),
             write: Vec::new(),
             connect: Vec::new(),
+            services: Vec::new(),
         }
     }
 
@@ -108,12 +144,11 @@ impl Needs {
         read.extend(LINKS.iter().filter_map(|l| linked_folder(Path::new(l))));
         read.extend(cfg.server.isolation_read.iter().cloned());
         for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
-            if let Some(paths) = std::env::var_os(var) {
-                read.extend(std::env::split_paths(&paths));
-            }
+            read.extend(std::env::var_os(var).iter().flat_map(|v| paths(v)));
         }
         let mut connect = vec![DNS];
         let mut write = Vec::new();
+        let mut services: Vec<PathBuf> = NAME_SERVICES.iter().map(PathBuf::from).collect();
         let sec = &cfg.security;
         if let Some(list) = &sec.breached_passwords_file {
             // Its folder, so that a newer list can be moved into place. It may
@@ -135,6 +170,7 @@ impl Needs {
                 if let Ok(db) = iams_store_postgres::connection(&url.unwrap_or_default()) {
                     connect.extend(db.port);
                     read.extend(db.files);
+                    services.extend(db.socket);
                 }
             }
         }
@@ -145,6 +181,7 @@ impl Needs {
             read,
             write,
             connect,
+            services,
         }
     }
 
@@ -154,6 +191,13 @@ impl Needs {
         let path = real(path);
         self.read.iter().any(|r| path.starts_with(real(r)))
     }
+}
+
+/// The paths in a variable. An empty one would stand for the current folder, and
+/// with that for everything if a service manager starts IAMS in `/`.
+fn paths(variable: &OsStr) -> Vec<PathBuf> {
+    let paths = std::env::split_paths(variable);
+    paths.filter(|p| !p.as_os_str().is_empty()).collect()
 }
 
 /// Which limits are in force.
@@ -167,7 +211,7 @@ pub struct Confinement {
     pub whole: bool,
     /// The powers of root are gone, except where they are needed.
     pub powers: bool,
-    /// Files, by Landlock.
+    /// Files, by Landlock or a file system of its own.
     pub files: bool,
     /// TCP connections, by Landlock.
     pub connections: bool,
@@ -191,7 +235,7 @@ impl Confinement {
             (
                 self.files,
                 "read and change every file this user can (limiting that needs Linux 5.13 with \
-                 Landlock switched on)",
+                 Landlock switched on or, on older ones, permission to use user namespaces)",
             ),
             (
                 self.connections,
@@ -233,14 +277,30 @@ pub fn confine(needs: &Needs) -> Result<Confinement, String> {
 /// Confine the calling thread, and those it starts, to `needs`.
 #[cfg(target_os = "linux")]
 pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
+    // Right after an old kernel has started, it may have no random numbers yet,
+    // and libraries turn to a file that is out of reach later. Wait for them.
+    let _ = iams_crypto::random::bytes::<1>();
+    let keep = capabilities_needed(needs);
     // Each of these counts by itself, so one that fails doesn't stop the rest.
-    let powers = drop_capabilities(needs)
+    // seccomp comes last, because it takes away the calls the others need.
+    let (mut files, mut connections) =
+        limit_files_and_ports(needs).map_err(|e| format!("Landlock: {e}"))?;
+    if !files && needs.role == Role::Server {
+        // It takes, and may bring, powers that are given up right afterwards.
+        files = own_root::enter(needs)
+            .inspect_err(|e| tracing::debug!("a file system of its own: {e}"))
+            .is_ok();
+    }
+    let powers = keep
+        .and_then(drop_capabilities)
         .inspect_err(|e| tracing::debug!("capabilities: {e}"))
         .is_ok();
-    // Before seccomp, which takes away the calls this needs.
-    let (files, connections) =
-        limit_files_and_ports(needs).map_err(|e| format!("Landlock: {e}"))?;
     let calls = syscalls::limit(needs.role).map_err(|e| format!("seccomp: {e}"))?;
+    if needs.role == Role::Keeper {
+        // It has no calls at all for opening files and connections.
+        files |= calls;
+        connections |= calls;
+    }
     Ok(Confinement {
         whole: false,
         powers,
@@ -256,31 +316,39 @@ pub fn confine(_: &Needs) -> Result<Confinement, String> {
     Ok(Confinement::NONE)
 }
 
-/// Give up the special powers of root, which a server may have even when it
-/// runs as somebody else, for example to use port 443. Call it after
+/// The special powers of root that the process can't do without. Call it after
 /// [`crate::harden::protect_memory`].
 #[cfg(target_os = "linux")]
-fn drop_capabilities(needs: &Needs) -> rustix::io::Result<()> {
+fn capabilities_needed(needs: &Needs) -> rustix::io::Result<CapabilitySet> {
     use rustix::process::{Resource, geteuid, getrlimit};
-    use rustix::thread::{
-        CapabilitySet, CapabilitySets, capabilities, clear_ambient_capability_set,
-        remove_capability_from_bounding_set, set_capabilities,
-    };
     use std::os::unix::fs::MetadataExt;
 
-    let have = capabilities(None)?;
+    let have = rustix::thread::capabilities(None)?.effective;
     let mut keep = CapabilitySet::empty();
     // Root without powers can only use its own files. If the data belongs to
     // somebody else, as it may in a container, that one power has to stay.
     let ours = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0);
     if geteuid().is_root() && !needs.write.iter().all(ours) {
-        keep |= have.effective & CapabilitySet::DAC_OVERRIDE;
+        keep |= have & CapabilitySet::DAC_OVERRIDE;
     }
     // `harden` has locked all memory, future memory included. With a limit on
     // that, only this power stands between the server and running out of it.
     if getrlimit(Resource::Memlock).current.is_some() {
-        keep |= have.effective & CapabilitySet::IPC_LOCK;
+        keep |= have & CapabilitySet::IPC_LOCK;
     }
+    Ok(keep)
+}
+
+/// Give up all other powers of root, which a server may have even when it runs
+/// as somebody else, for example to use port 443.
+#[cfg(target_os = "linux")]
+fn drop_capabilities(keep: CapabilitySet) -> rustix::io::Result<()> {
+    use rustix::thread::{
+        CapabilitySets, capabilities, clear_ambient_capability_set,
+        remove_capability_from_bounding_set, set_capabilities,
+    };
+
+    let have = capabilities(None)?;
     if have.effective.contains(CapabilitySet::SETPCAP) {
         for power in CapabilitySet::all().iter().filter(|p| !keep.contains(*p)) {
             // Older systems don't know all of them.
@@ -371,6 +439,16 @@ mod tests {
 
         let n = needs("", "[security]\nbreached_passwords = \"off\"");
         assert_eq!(n.connect, [DNS]);
+    }
+
+    #[test]
+    fn an_empty_variable_opens_nothing() {
+        let found = |v: &str| paths(OsStr::new(v));
+        assert!(found("").is_empty());
+        assert_eq!(
+            found("/srv/a::/srv/b:"),
+            [Path::new("/srv/a"), "/srv/b".as_ref()]
+        );
     }
 
     #[test]

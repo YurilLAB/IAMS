@@ -11,6 +11,24 @@
 # In iams.toml, set data_dir = "/var/lib/iams/data". A local list of leaked
 # passwords belongs in a folder of its own, for example /var/lib/iams/lists/.
 #
+# To keep the master key out of reach of a stolen disk or backup, let systemd
+# (250 or later) encrypt it with this machine's TPM 2.0 chip. Start IAMS once, so
+# that there is a key, and stop it. Put a copy of master.key somewhere safe that
+# is not this machine: if the chip or its settings change, that copy is the only
+# way back. Then, as root:
+#
+#   systemd-creds encrypt --with-key=tpm2 --name=iams.master-key \
+#     /var/lib/iams/data/master.key /etc/iams/master-key.cred
+#
+# Switch on LoadCredentialEncrypted= below, set master_key = "credential" under
+# [server] in iams.toml, start IAMS, and when it works, delete master.key.
+# Commands that need the key (audit verify, keys rotate, sign-records) then have
+# to be started like this:
+#
+#   systemd-run --wait --pipe -p User=iams \
+#     -p LoadCredentialEncrypted=iams.master-key:/etc/iams/master-key.cred \
+#     iams audit verify -c /etc/iams/iams.toml
+#
 # IAMS isolates itself once it is running (`iams check-isolation` shows how
 # far). What is here also covers its start-up, and is a second fence of a
 # different make.
@@ -26,6 +44,7 @@ Type=exec
 ExecStart=/usr/local/bin/iams serve -c /etc/iams/iams.toml
 # Passwords for the database and the mail server.
 EnvironmentFile=-/etc/iams/iams.env
+#LoadCredentialEncrypted=iams.master-key:/etc/iams/master-key.cred
 Restart=on-failure
 RestartSec=5
 # KillMode stays at its default. "mixed" would kill the process that keeps the
@@ -69,15 +88,24 @@ ProtectKernelTunables=yes
 RemoveIPC=yes
 KeyringMode=private
 
-# Only what a network service needs from the kernel. @sandbox and capset are
-# for the limits IAMS puts on itself.
+# Only what a network service needs from the kernel, and what IAMS needs to put
+# limits on itself, which then leave it without most of this. They are listed
+# one by one because systemd before 254 doesn't know @sandbox, and would leave
+# IAMS without its limits.
 SystemCallArchitectures=native
-SystemCallFilter=@system-service @sandbox
+SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-SystemCallFilter=capset
+SystemCallFilter=capset seccomp
+SystemCallFilter=landlock_create_ruleset
+SystemCallFilter=landlock_add_rule
+SystemCallFilter=landlock_restrict_self
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-RestrictNamespaces=yes
+# Kernels older than 5.13, and those without Landlock, limit files this way. If
+# yours has it (iams check-hardware), use "RestrictNamespaces=yes" instead and
+# remove @mount.
+SystemCallFilter=@mount
+RestrictNamespaces=user mnt
 RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

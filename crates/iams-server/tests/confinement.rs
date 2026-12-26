@@ -32,15 +32,23 @@ static LANDLOCK: LazyLock<i64> = LazyLock::new(|| {
 
 /// Run `test` in a thread that has been confined.
 fn confined<T: Send + 'static>(needs: Needs, test: impl FnOnce() -> T + Send + 'static) -> T {
+    // The keeper has no calls that open anything, on any kernel.
+    let keeper = needs.role == Role::Keeper;
     let expected = Confinement {
         whole: false,
         powers: true,
-        files: *LANDLOCK >= 1,
-        connections: *LANDLOCK >= 4,
+        files: keeper || *LANDLOCK >= 1,
+        connections: keeper || *LANDLOCK >= 4,
         calls: true,
     };
     let run = move || {
-        assert_eq!(confine_thread(&needs).unwrap(), expected);
+        let mut limits = confine_thread(&needs).unwrap();
+        if !expected.files {
+            // What takes the place of Landlock is not for threads among
+            // others; `tests/own_root.rs` is about that.
+            limits.files = false;
+        }
+        assert_eq!(limits, expected);
         test()
     };
     std::thread::spawn(run).join().unwrap()
@@ -61,6 +69,7 @@ fn server() -> Needs {
         read: vec!["/etc".into(), "/usr".into(), "/lib".into()],
         write: Vec::new(),
         connect: Vec::new(),
+        services: Vec::new(),
     }
 }
 
@@ -165,7 +174,13 @@ fn only_ordinary_sockets_exist() {
         // Which addresses this machine has, for choosing between IPv4 and 6.
         open(number::NETLINK, number::RAW, 0).unwrap();
         no_such_call(TcpListener::bind("127.0.0.1:0"));
-        no_such_call(UdpSocket::bind("127.0.0.1:0"));
+        let udp = UdpSocket::bind("127.0.0.1:0");
+        if cfg!(target_env = "musl") {
+            // Its name lookups can't do without this, so it only looks as if.
+            assert_eq!(udp.unwrap().local_addr().unwrap().port(), 0);
+        } else {
+            no_such_call(udp);
+        }
     });
     confined(Needs::of_keeper(), move || {
         no_such_call(open(number::INET, number::STREAM, 0));
@@ -286,7 +301,10 @@ fn what_can_be_written_cannot_be_read() {
         // A list that somebody else puts in place later is found as well.
         assert_eq!(read(&lists.join("file")).unwrap(), 4);
         assert!(denied(fs::write(lists.join("file"), "x")));
-        assert!(denied(fs::rename(store.join("file"), lists.join("file"))));
+        let moved = fs::rename(store.join("file"), lists.join("file"));
+        let refused = moved.unwrap_err().kind();
+        // The first version of Landlock says it like this.
+        assert!([ErrorKind::PermissionDenied, ErrorKind::CrossesDevices].contains(&refused));
         // Everything else.
         assert!(denied(read(&other.join("file")).map(drop)));
         assert!(denied(fs::write(other.join("file"), "x")));
@@ -321,7 +339,9 @@ fn names_can_still_be_looked_up() {
     use std::net::ToSocketAddrs;
     confined(server(), || {
         assert!(("localhost", 80).to_socket_addrs().unwrap().count() > 0);
-        // Reads the settings and asks the network; there may be none here.
-        let _ = ("iams.invalid", 80).to_socket_addrs();
+        // Reads the settings and asks the network. There may be none here, but
+        // that has to be the only problem.
+        let unknown = ("iams.invalid", 80).to_socket_addrs().map(drop);
+        assert_ne!(unknown.unwrap_err().kind(), ErrorKind::Unsupported);
     });
 }

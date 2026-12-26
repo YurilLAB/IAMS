@@ -23,6 +23,9 @@ use iams_mfa::{TotpConfig, totp};
 use iams_server::keystore;
 use serde_json::{Value, json};
 
+#[path = "common/old_kernel.rs"]
+mod old_kernel;
+
 const PASSWORD: &str = "correct-horse-7f3a91c2e8";
 const NEW: &str = "replacement-phrase-c61e90d7";
 const LEAKED: &str = "sunshine and lollipops";
@@ -42,6 +45,8 @@ struct Site {
     sections: String,
     env: BTreeMap<String, String>,
     as_root: bool,
+    /// Start everything as if this kernel had no Landlock.
+    old_kernel: bool,
 }
 
 struct Running {
@@ -81,6 +86,7 @@ impl Site {
             sections: sections.into(),
             env: BTreeMap::new(),
             as_root: false,
+            old_kernel: false,
         };
         site.folder("");
         site
@@ -125,6 +131,12 @@ impl Site {
 
     fn command(&self, args: &[&str]) -> Command {
         let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+        // There, relative names have to keep their meaning.
+        let data = if self.old_kernel {
+            "data".into()
+        } else {
+            self.data()
+        };
         let config = format!(
             r#"
             [server]
@@ -150,7 +162,6 @@ impl Site {
             scopes = ["openid", "iams:account"]
             "#,
             port = self.port,
-            data = self.data(),
             server = self.server,
             sections = self.sections,
             hash = hash.unwrap(),
@@ -180,10 +191,23 @@ impl Site {
         command
     }
 
+    /// What a thread starts gets its kernel.
+    fn on_its_kernel<T: Send>(&self, start: impl FnOnce() -> T + Send) -> T {
+        if !self.old_kernel {
+            return start();
+        }
+        let start = || {
+            old_kernel::hide_landlock();
+            start()
+        };
+        std::thread::scope(|s| s.spawn(start).join().unwrap())
+    }
+
     /// Run a subcommand to its end. Returns whether it succeeded, and what it
     /// said.
     fn run(&self, args: &[&str]) -> (bool, String) {
-        let out = self.command(args).output().unwrap();
+        let mut command = self.command(args);
+        let out = self.on_its_kernel(|| command.output()).unwrap();
         let text = [out.stdout, out.stderr].concat();
         (out.status.success(), String::from_utf8(text).unwrap())
     }
@@ -201,7 +225,8 @@ impl Site {
         let log = self.path("log");
         let to = File::create(&log).unwrap();
         let mut command = self.command(&["serve"]);
-        let child = command.stdout(Stdio::null()).stderr(to).spawn().unwrap();
+        command.stdout(Stdio::null()).stderr(to);
+        let child = self.on_its_kernel(|| command.spawn()).unwrap();
         Running { child, log }
     }
 
@@ -383,6 +408,11 @@ fn have_landlock(needed: i64) -> bool {
     have >= needed
 }
 
+/// Whether files can be limited without Landlock.
+fn have_own_root() -> bool {
+    old_kernel::own_root_is_allowed(root().then_some(ORDINARY_USER))
+}
+
 /// A mail server that keeps the messages it is sent.
 fn mail_server() -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -539,6 +569,49 @@ fn everything_works_with_files_and_online_lookups() {
     assert!(!site.data().join("store.json").exists());
 }
 
+/// Of everything Landlock does, only the limit on connections is missing.
+const PORTS: &str = "whoever takes it over could connect to every TCP port";
+
+#[test]
+fn everything_works_on_a_kernel_without_landlock() {
+    if !have_own_root() {
+        return;
+    }
+    let (smtp, inbox) = mail_server();
+    let mut site = Site::new("", "");
+    site.old_kernel = true;
+    site.folder("lists");
+    // What is in place is a link, as with a list that has its date in its name.
+    site.list("lists/2026.list", &[LEAKED]);
+    let list = site.path("lists/pwned.list");
+    std::os::unix::fs::symlink("2026.list", &list).unwrap();
+    site.sections = format!(
+        "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+         breached_passwords_file = {list:?}\n{}",
+        email(smtp)
+    );
+    a_day_at_work(&site, &inbox);
+    let log = fs::read_to_string(site.path("log")).unwrap();
+    let missing: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("not completely"))
+        .collect();
+    assert!(missing.len() == 1 && missing[0].contains(PORTS), "{log}");
+
+    let (smtp, inbox) = mail_server();
+    let pwned = pwned_passwords(LEAKED);
+    let mut site = Site::new(
+        "",
+        &format!(
+            "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+             breached_passwords_url = \"http://localhost:{pwned}/range/\"\n{}",
+            email(smtp)
+        ),
+    );
+    site.old_kernel = true;
+    a_day_at_work(&site, &inbox);
+}
+
 /// Part of a name that no earlier run used. Process IDs are given out again.
 fn unique() -> String {
     iams_core::UserId::generate().to_string().replace('-', "")
@@ -589,6 +662,40 @@ impl<F: Fn()> Drop for Afterwards<F> {
     fn drop(&mut self) {
         (self.0)();
     }
+}
+
+#[test]
+fn a_database_on_this_machine_is_reached_without_landlock() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let folder = sql(&url, "SHOW unix_socket_directories").unwrap_or_default();
+    let mut local = url::Url::parse(&url).unwrap();
+    let socket = format!("{folder}/.s.PGSQL.{}", local.port().unwrap_or(5432));
+    local.query_pairs_mut().append_pair("host", &folder);
+    // By default, only the user of the same name gets in this way.
+    if !Path::new(&socket).exists() || sql(local.as_str(), "SELECT 1").is_err() {
+        eprintln!("note: skipped, the database can't be reached at {socket}");
+        return;
+    }
+    if !have_own_root() {
+        return;
+    }
+    let mut site = Site::new(
+        "",
+        &format!(
+            "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"soc{}\"\n\
+             [security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\nbreached_passwords = \"off\"",
+            unique()
+        ),
+    );
+    site.old_kernel = true;
+    site.env.insert("DB".into(), local.into());
+    let running = site.start();
+    assert!(running.log().contains(PORTS), "{}", running.log());
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
 }
 
 #[test]
@@ -694,7 +801,18 @@ fn a_database_role_that_can_only_do_its_work() {
 
 #[test]
 fn a_newer_list_can_be_moved_into_place() {
+    list_is_replaced(false, have_landlock(1).then_some("Permission denied"));
+}
+
+#[test]
+fn a_newer_list_can_be_moved_into_place_on_an_older_kernel() {
+    list_is_replaced(true, have_own_root().then_some("No such file"));
+}
+
+/// `limited` is what the server gets to hear when it goes too far.
+fn list_is_replaced(old_kernel: bool, limited: Option<&str>) {
     let mut site = Site::new("", "");
+    site.old_kernel = old_kernel;
     for folder in ["lists", "elsewhere"] {
         site.folder(folder);
     }
@@ -716,9 +834,9 @@ fn a_newer_list_can_be_moved_into_place() {
 
     // Proof that the threads doing this are confined as well: they can't
     // follow a link that somebody has put there.
-    if !have_landlock(1) {
+    let Some(refusal) = limited else {
         return;
-    }
+    };
     let other = site.list("elsewhere/other.list", &[LEAKED]);
     fs::remove_file(&list).unwrap();
     std::os::unix::fs::symlink(other, &list).unwrap();
@@ -728,7 +846,7 @@ fn a_newer_list_can_be_moved_into_place() {
         site.account("/password", &token, &body).ok()
     };
     assert!(!change());
-    assert!(running.log().contains("Permission denied"));
+    assert!(running.log().contains(refusal), "{}", running.log());
     running.stop();
     // Folders are looked up when the server starts, so now it can.
     let _running = site.start();
@@ -758,6 +876,17 @@ fn an_intruder_gets_nowhere() {
         assert!(ok, "{said}");
         assert_eq!(attempts(&said, "refused  "), 20, "{said}");
     }
+    if have_own_root() {
+        site.old_kernel = true;
+        let (ok, said) = site.run(&["check-isolation"]);
+        assert!(!ok);
+        assert_eq!(attempts(&said, "refused  "), 19, "{said}");
+        assert!(
+            said.contains("  POSSIBLE  connect to other services\n"),
+            "{said}"
+        );
+        site.old_kernel = false;
+    }
     for role in ["server", "keeper"] {
         // Not only refused: whoever tries this does not get a second chance.
         let mut attempt = site.command(&["attempt", role, "become-program"]);
@@ -768,7 +897,11 @@ fn an_intruder_gets_nowhere() {
         );
     }
     // Trying it left nothing behind.
-    assert!(site.start().log().contains("the server is isolated"));
+    let log = site.start().log();
+    assert!(
+        !have_landlock(4) || log.contains("the server is isolated"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -850,6 +983,9 @@ fn require_means_all_or_nothing() {
     } else {
         refused(&site, "can't be isolated completely");
     }
+    site.old_kernel = true;
+    refused(&site, PORTS);
+    site.old_kernel = false;
 
     // A list next to the keys: the folder has to be readable, and so are they.
     let list = site.list("pwned.list", &[LEAKED]);
@@ -1037,7 +1173,8 @@ fn losing_the_master_key_loses_passwords_but_not_accounts() {
     fs::remove_file(site.path("data/master.key")).unwrap();
     let mut running = site.launch();
     assert!(!running.ended().success());
-    assert!(running.log().contains("wrong master key?"));
+    assert!(running.log().contains("the master key is missing"));
+    assert!(!site.path("data/master.key").exists());
     for name in ["data/signing", "data/audit.jsonl"] {
         fs::rename(site.path(name), site.path(&name.replace("data/", "old-"))).unwrap();
     }
@@ -1095,7 +1232,7 @@ fn the_server_does_not_have_the_keys() {
         eprintln!("note: skipped, only root can search the memory of the server");
         return;
     }
-    let secrets = keystore::load_secrets(&site.data()).unwrap();
+    let secrets = keystore::load_secrets(&site.data(), None).unwrap();
     let mut files = fs::read_dir(site.data().join("signing")).unwrap();
     let file = fs::read(files.next().unwrap().unwrap().path()).unwrap();
     let file: Value = serde_json::from_slice(&file).unwrap();

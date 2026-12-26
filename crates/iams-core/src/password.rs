@@ -5,19 +5,108 @@
 //! enough to start guessing. Checking a password then takes two: this module
 //! does the hard work ([`PasswordHasher::derive`]), and the key keeper compares.
 
-use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::password_hash::{self, Output, ParamsString, PasswordHash, Salt, SaltString};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use parking_lot::{Condvar, Mutex};
 use rand_core::OsRng;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Inputs longer than this are rejected before hashing to bound CPU cost.
 pub const MAX_INPUT_BYTES: usize = 1024;
+
+/// Argon2id settings of equal strength, by OWASP's Password Storage Cheat Sheet:
+/// memory in KiB and iterations, with one lane. Less memory takes more time.
+pub const EQUIVALENT: [(u32, u32); 5] = [
+    (46 * 1024, 1),
+    (19 * 1024, 2),
+    (12 * 1024, 3),
+    (9 * 1024, 4),
+    (7 * 1024, 5),
+];
+
+/// Whether these settings are at least as strong as one of [`EQUIVALENT`].
+pub fn is_strong_enough(memory_kib: u32, iterations: u32) -> bool {
+    let mut enough = EQUIVALENT.iter();
+    enough.any(|(m, t)| memory_kib >= *m && iterations >= *t)
+}
+
+/// Lets so many threads hash at a time, while the others wait: each hash takes
+/// a lot of memory, and anybody may send passwords.
+///
+/// The memory is wiped and kept for the next hash. C libraries hold on to what
+/// they are given back, separately for many threads, which adds up to far more.
+struct Turns {
+    state: Mutex<State>,
+    one_is_over: Condvar,
+}
+
+struct State {
+    free: usize,
+    memory: Vec<Vec<Block>>,
+}
+
+impl Turns {
+    fn new(at_once: NonZeroUsize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                free: at_once.get(),
+                memory: Vec::new(),
+            }),
+            one_is_over: Condvar::new(),
+        })
+    }
+
+    fn take(&self, blocks: usize) -> Turn<'_> {
+        let mut state = self.state.lock();
+        self.one_is_over.wait_while(&mut state, |s| s.free == 0);
+        state.free -= 1;
+        let mut memory = state.memory.pop().unwrap_or_default();
+        drop(state);
+        if memory.len() < blocks {
+            memory = Vec::new();
+            memory.resize(blocks, Block::new());
+        }
+        Turn {
+            turns: self,
+            blocks,
+            memory,
+        }
+    }
+}
+
+/// Ends when dropped.
+struct Turn<'a> {
+    turns: &'a Turns,
+    blocks: usize,
+    memory: Vec<Block>,
+}
+
+impl Turn<'_> {
+    fn memory(&mut self) -> &mut [Block] {
+        &mut self.memory[..self.blocks]
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        // From this, the password could be guessed much faster than from the
+        // hash.
+        self.memory().fill(Block::new());
+        let mut state = self.turns.state.lock();
+        state.free += 1;
+        state.memory.push(std::mem::take(&mut self.memory));
+        self.turns.one_is_over.notify_one();
+    }
+}
 
 /// Hashes and verifies secrets with Argon2id.
 #[derive(Clone)]
 pub struct PasswordHasher {
     params: Params,
     dummy_hash: String,
+    turns: Arc<Turns>,
 }
 
 impl std::fmt::Debug for PasswordHasher {
@@ -80,17 +169,28 @@ impl<'a> Sealed<'a> {
 }
 
 impl PasswordHasher {
-    /// Custom Argon2id cost parameters.
+    /// Custom Argon2id cost parameters. Hashes no more at a time than there
+    /// are processor cores.
     pub fn new(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<Self, HashError> {
         let params =
             Params::new(m_cost_kib, t_cost, p_cost, None).map_err(|e| HashError(e.to_string()))?;
+        let cores = std::thread::available_parallelism();
         let mut hasher = Self {
             params,
             dummy_hash: String::new(),
+            turns: Turns::new(cores.unwrap_or(NonZeroUsize::MIN)),
         };
         // Used to spend equal time when a username does not exist.
         hasher.dummy_hash = hasher.hash("iams-dummy-password-for-timing")?;
         Ok(hasher)
+    }
+
+    /// Hash so many at a time, for a machine with little memory. Clones share
+    /// this limit.
+    #[must_use]
+    pub fn at_once(mut self, at_once: NonZeroUsize) -> Self {
+        self.turns = Turns::new(at_once);
+        self
     }
 
     /// OWASP-recommended Argon2id parameters: 19 MiB, 2 iterations, 1 lane.
@@ -104,8 +204,22 @@ impl PasswordHasher {
         Self::new(64, 1, 1).expect("test Argon2 parameters are valid")
     }
 
-    fn argon(&self) -> Argon2<'static> {
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, self.params.clone())
+    /// Argon2id itself.
+    fn run(
+        &self,
+        params: Params,
+        version: Version,
+        secret: &str,
+        salt: Salt<'_>,
+        out: &mut [u8],
+    ) -> Result<(), HashError> {
+        let mut buf = [0; Salt::MAX_LENGTH];
+        let salt = salt.decode_b64(&mut buf);
+        let salt = salt.map_err(|e| HashError(e.to_string()))?;
+        let mut turn = self.turns.take(params.block_count());
+        Argon2::new(Algorithm::Argon2id, version, params)
+            .hash_password_into_with_memory(secret.as_bytes(), salt, out, turn.memory())
+            .map_err(|e| HashError(e.to_string()))
     }
 
     /// Hash a secret into a PHC string.
@@ -113,11 +227,19 @@ impl PasswordHasher {
         if secret.len() > MAX_INPUT_BYTES {
             return Err(HashError("input too long".into()));
         }
+        let failed = |e: password_hash::Error| HashError(e.to_string());
         let salt = SaltString::generate(&mut OsRng);
-        self.argon()
-            .hash_password(secret.as_bytes(), &salt)
-            .map(|h| h.to_string())
-            .map_err(|e| HashError(e.to_string()))
+        let mut out = [0; Params::DEFAULT_OUTPUT_LEN];
+        let (params, version) = (self.params.clone(), Version::V0x13);
+        self.run(params, version, secret, salt.as_salt(), &mut out)?;
+        let phc = PasswordHash {
+            algorithm: Algorithm::Argon2id.ident(),
+            version: Some(version.into()),
+            params: ParamsString::try_from(&self.params).map_err(failed)?,
+            salt: Some(salt.as_salt()),
+            hash: Some(Output::new(&out).map_err(failed)?),
+        };
+        Ok(phc.to_string())
     }
 
     /// Verify a secret against a PHC string. Only Argon2id hashes are accepted.
@@ -131,9 +253,18 @@ impl PasswordHasher {
         if parsed.algorithm != Algorithm::Argon2id.ident() {
             return false;
         }
-        self.argon()
-            .verify_password(secret.as_bytes(), &parsed)
-            .is_ok()
+        let (Some(salt), Some(expected)) = (parsed.salt, parsed.hash) else {
+            return false;
+        };
+        let version = parsed.version.map_or(Ok(Version::V0x13), Version::try_from);
+        let (Ok(params), Ok(version)) = (Params::try_from(&parsed), version) else {
+            return false;
+        };
+        let mut out = [0; Output::MAX_LENGTH];
+        let out = &mut out[..expected.len()];
+        // Comparing these takes the same time wherever they differ.
+        self.run(params, version, secret, salt, out).is_ok()
+            && Output::new(out).is_ok_and(|out| out == expected)
     }
 
     /// The hard work of checking `secret` against a [`Sealed`] hash: the result
@@ -146,11 +277,8 @@ impl PasswordHasher {
         }
         let version = Version::try_from(recipe.version?).ok()?;
         let params = Params::try_from(&recipe).ok()?;
-        let mut salt = [0; 64];
-        let salt = recipe.salt?.decode_b64(&mut salt).ok()?;
         let mut result = Zeroizing::new(vec![0; sealed.len]);
-        Argon2::new(Algorithm::Argon2id, version, params)
-            .hash_password_into(secret.as_bytes(), salt, &mut result)
+        self.run(params, version, secret, recipe.salt?, &mut result)
             .ok()?;
         Some(result)
     }
@@ -184,6 +312,55 @@ impl PasswordHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use argon2::password_hash::{PasswordHasher as _, PasswordVerifier};
+
+    #[test]
+    fn hashes_are_ordinary_ones() {
+        let h = PasswordHasher::insecure_fast_for_tests();
+        let theirs = Argon2::default();
+        let ours = h.hash("a secret").unwrap();
+        let parsed = PasswordHash::new(&ours).unwrap();
+        theirs.verify_password(b"a secret", &parsed).unwrap();
+        theirs.verify_password(b"another", &parsed).unwrap_err();
+        // Other settings, an older version, and a longer result.
+        for version in [Version::V0x10, Version::V0x13] {
+            let params = Params::new(256, 3, 2, Some(48)).unwrap();
+            let salt = SaltString::generate(&mut OsRng);
+            let theirs = Argon2::new(Algorithm::Argon2id, version, params);
+            let phc = theirs
+                .hash_password(b"a secret", &salt)
+                .unwrap()
+                .to_string();
+            assert!(h.verify("a secret", &phc));
+            assert!(!h.verify("another", &phc));
+        }
+        // The example in the reference implementation.
+        let known = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$\
+                     CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        assert!(h.verify("password", known));
+        for cut in [
+            "$argon2id$v=19$m=64,t=1,p=1",
+            "$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ",
+        ] {
+            assert!(!h.verify("", cut));
+        }
+    }
+
+    #[test]
+    fn memory_is_wiped_and_used_again() {
+        let two = NonZeroUsize::new(2).unwrap();
+        let h = PasswordHasher::insecure_fast_for_tests().at_once(two);
+        let more = PasswordHasher::new(256, 1, 1).unwrap().hash("x").unwrap();
+        for _ in 0..3 {
+            h.hash("a secret").unwrap();
+            assert!(h.verify("x", &more));
+        }
+        let state = h.turns.state.lock();
+        assert_eq!((state.free, state.memory.len()), (2, 1));
+        assert_eq!(state.memory[0].len(), 256);
+        let words = state.memory[0].iter().flat_map(|b| b.as_ref());
+        assert!(words.copied().all(|w| w == 0));
+    }
 
     #[test]
     fn hash_and_verify() {
@@ -287,5 +464,15 @@ mod tests {
     fn recommended_params() {
         let h = PasswordHasher::recommended();
         assert!(format!("{h:?}").contains("m_cost_kib: 19456"));
+        assert!(EQUIVALENT.contains(&(h.params.m_cost(), h.params.t_cost())));
+    }
+
+    #[test]
+    fn nothing_weaker_than_recommended_is_strong_enough() {
+        for (m, t) in EQUIVALENT {
+            assert!(is_strong_enough(m, t) && is_strong_enough(m + 1, t + 1));
+            assert!(!is_strong_enough(m - 1, t), "{m} {t}");
+            assert!(!is_strong_enough(m, t - 1), "{m} {t}");
+        }
     }
 }

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use iams_core::Permission;
+use iams_core::password::is_strong_enough;
 use iams_core::permission::builtin;
 use iams_crypto::Algorithm;
 use iams_oidc::{PasskeyPolicy, SignInAlerts};
@@ -106,6 +107,18 @@ pub enum Isolation {
     Off,
 }
 
+/// Where the key comes from that all others are derived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MasterKey {
+    /// From the service manager if it passes one on, otherwise from
+    /// `master.key` in `data_dir`.
+    #[default]
+    Auto,
+    /// Only from the service manager (see [`crate::keystore::CREDENTIAL`]).
+    Credential,
+}
+
 /// `[server]`
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,6 +137,9 @@ pub struct ServerConfig {
     /// Where keys, the store snapshot and the audit log live.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// Where the master key comes from.
+    #[serde(default)]
+    pub master_key: MasterKey,
     /// Algorithm for newly generated signing keys.
     #[serde(default = "default_alg")]
     pub signing_alg: Algorithm,
@@ -534,8 +550,12 @@ impl Config {
         if s.password_min_length < 8 {
             return bad("security.password_min_length must be at least 8");
         }
-        if s.argon2_memory_kib < 15 * 1024 || s.argon2_iterations < 1 {
-            return bad("security.argon2_memory_kib must be at least 15360 (OWASP minimum)");
+        if !is_strong_enough(s.argon2_memory_kib, s.argon2_iterations) {
+            return bad(
+                "security.argon2_memory_kib and argon2_iterations must be at least one of 47104 \
+                 and 1, 19456 and 2, 12288 and 3, 9216 and 4, or 7168 and 5 (OWASP); `iams \
+                 check-hardware` shows which suits this machine",
+            );
         }
         if s.access_token_ttl_secs == 0 || s.access_token_ttl_secs > 3600 {
             return bad("security.access_token_ttl_secs must be between 1 and 3600");
@@ -626,6 +646,30 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn password_hashes_are_as_strong_as_owasp_asks() {
+        let with = |memory: u32, iterations: u32| {
+            Config::parse(&format!(
+                "{MIN}\n[security]\nargon2_memory_kib = {memory}\nargon2_iterations = {iterations}"
+            ))
+        };
+        for (memory, iterations) in iams_core::password::EQUIVALENT {
+            assert!(with(memory, iterations).is_ok());
+            assert!(with(memory - 1, iterations).is_err());
+        }
+        // A lot of memory doesn't make up for a missing pass over it.
+        assert!(with(20 * 1024, 1).is_err());
+    }
+
+    #[test]
+    fn the_master_key_can_be_left_to_the_service_manager() {
+        let with = |line: &str| Config::parse(&format!("{MIN}\n{line}"));
+        assert_eq!(with("").unwrap().server.master_key, MasterKey::Auto);
+        let c = with("master_key = \"credential\"").unwrap();
+        assert_eq!(c.server.master_key, MasterKey::Credential);
+        assert!(with("master_key = \"credentials\"").is_err());
     }
 
     #[test]
