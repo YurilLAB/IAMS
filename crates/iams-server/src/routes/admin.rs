@@ -11,7 +11,9 @@
 //!
 //! Every call has to pass all of these:
 //!
-//! 1. a token for **this area**; no token opens two;
+//! 1. a token for **this area**; no token opens two, and none works for
+//!    somebody who doesn't have the application's key (if it has one), or who
+//!    is in another network;
 //! 2. a sign-in with a **second factor**, no more than a few hours ago;
 //! 3. the specific **permission**, checked live against the caller's roles.
 //!
@@ -29,7 +31,7 @@ use std::collections::BTreeSet;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -37,6 +39,7 @@ use iams_audit::{Event, Outcome};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, User, UserStatus};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
+use iams_crypto::issued::Kind;
 use iams_crypto::{Secret, b64, random};
 use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::Proof;
@@ -48,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::app::Shared;
-use crate::http::{ApiError, Who, authorization};
+use crate::http::{ApiError, Credentials, Who};
 use crate::routes::UserView;
 
 /// Admin routes.
@@ -78,13 +81,13 @@ impl Admin {
     /// Authenticate a call to the area opened by `scope`.
     async fn load(
         s: &Shared,
-        headers: &HeaderMap,
+        credentials: &Credentials,
         visitor: Visitor,
         scope: &'static str,
     ) -> Result<Self, ApiError> {
         let auth = s
             .provider
-            .authenticate_bearer(authorization(headers), scope)
+            .authenticate_bearer(credentials.presented(), scope)
             .await?
             .map_err(ApiError::bearer)?;
         let config = &s.provider.config;
@@ -93,6 +96,20 @@ impl Admin {
                 StatusCode::FORBIDDEN,
                 "mfa_required",
                 "sign in with a passkey, or with a second factor, to use the admin API",
+            ));
+        }
+        if config.admin_requires_passkey && !auth.claims.used_passkey() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "passkey_required",
+                "sign in with a passkey to use the admin API",
+            ));
+        }
+        if config.admin_requires_dpop && auth.claims.cnf.is_none() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "dpop_required",
+                "the admin API takes an application that uses DPoP",
             ));
         }
         if !auth.signed_in_recently(s.provider.now(), config.admin_session_max_age) {
@@ -249,9 +266,9 @@ fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
 async fn list_users(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
     let now = s.provider.now();
     let users: Vec<UserView> = s
@@ -279,10 +296,10 @@ struct CreateUser {
 async fn create_user(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<CreateUser>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let req = body(json)?;
     if !req.roles.is_empty() {
@@ -330,11 +347,11 @@ async fn create_user(
 async fn set_status(
     s: Shared,
     visitor: Visitor,
-    headers: HeaderMap,
+    credentials: Credentials,
     id: String,
     status: UserStatus,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let mut user = admin.user_in_tenant(&s, &id).await?;
     if user.id == admin.auth.user.id && status == UserStatus::Disabled {
@@ -381,19 +398,19 @@ async fn set_status(
 async fn disable_user(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    set_status(s, visitor, headers, id, UserStatus::Disabled).await
+    set_status(s, visitor, credentials, id, UserStatus::Disabled).await
 }
 
 async fn enable_user(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    set_status(s, visitor, headers, id, UserStatus::Active).await
+    set_status(s, visitor, credentials, id, UserStatus::Active).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,11 +422,11 @@ struct AssignRole {
 async fn assign_role(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
     json: Result<Json<AssignRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
     admin.require_change(&s, builtin::ROLES_ASSIGN)?;
     let req = body(json)?;
     let role = admin
@@ -458,9 +475,9 @@ impl From<&Role> for RoleView {
 async fn list_roles(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
     admin.require(&s, builtin::ROLES_READ)?;
     let roles: Vec<RoleView> = admin.roles.iter().map(RoleView::from).collect();
     Ok(Json(roles).into_response())
@@ -477,10 +494,10 @@ struct CreateRole {
 async fn create_role(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<CreateRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
     admin.require_change(&s, builtin::ROLES_WRITE)?;
     let req = body(json)?;
     let name = validate::slug(&req.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -535,10 +552,10 @@ struct CreateClient {
 async fn create_client(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<CreateClient>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
     admin.require_change(&s, builtin::CLIENTS_WRITE)?;
     let req = body(json)?;
     let bad = |e: validate::InvalidInput| ApiError::bad_request(e.to_string());
@@ -579,7 +596,7 @@ async fn create_client(
     let (kind, secret) = if req.public {
         (ClientKind::Public, None)
     } else {
-        let secret = random::token();
+        let secret = Kind::ClientSecret.generate();
         (
             ClientKind::Confidential {
                 secret_hash: s.provider.hash_secret(&secret).await?,
@@ -626,10 +643,10 @@ async fn create_client(
 async fn get_user(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
     let user = admin.user_in_tenant(&s, &id).await?;
     Ok(Json(UserView::new(&user, s.provider.now())).into_response())
@@ -638,10 +655,10 @@ async fn get_user(
 async fn unlock_user(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let mut user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user)?;
@@ -672,11 +689,11 @@ struct SetEmail {
 async fn set_email(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
     json: Result<Json<SetEmail>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_USERS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let req = body(json)?;
     let email = validate::email(&req.email).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -715,10 +732,10 @@ async fn set_email(
 async fn reset_mfa(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_RECOVERY).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_RECOVERY).await?;
     admin.require_change(&s, builtin::USERS_MFA_RESET)?;
     let now = s.provider.now();
     let mut user = admin.user_in_tenant(&s, &id).await?;
@@ -761,10 +778,10 @@ async fn reset_mfa(
 async fn remove_role(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path((id, role_name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_ROLES).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
     admin.require_change(&s, builtin::ROLES_ASSIGN)?;
     let role = admin
         .roles
@@ -809,9 +826,9 @@ struct ClientView {
 async fn list_clients(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
     admin.require(&s, builtin::CLIENTS_READ)?;
     let clients: Vec<ClientView> = s
         .provider
@@ -834,10 +851,10 @@ async fn list_clients(
 async fn rotate_client_secret(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &headers, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
     admin.require_change(&s, builtin::CLIENTS_WRITE)?;
     let mut client = s
         .provider
@@ -852,7 +869,7 @@ async fn rotate_client_secret(
     if client.is_trusted() {
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
-    let secret = random::token();
+    let secret = Kind::ClientSecret.generate();
     let before = client.clone();
     client.kind = ClientKind::Confidential {
         secret_hash: s.provider.hash_secret(&secret).await?,

@@ -29,6 +29,7 @@ zeroize.workspace = true
 iams-store-postgres.workspace = true
 proptest.workspace = true
 iams-core = { workspace = true, features = ["test-util"] }
+iams-crypto = { workspace = true, features = ["test-util"] }
 iams-webauthn = { workspace = true, features = ["test-util"] }
 tokio.workspace = true
 

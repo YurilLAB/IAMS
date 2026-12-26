@@ -367,7 +367,13 @@ async fn admin_creates_users_and_clients_with_validation() {
     assert_eq!(client.status, StatusCode::CREATED);
     let c = client.json();
     assert!(c["client_id"].as_str().unwrap().starts_with("c_"));
-    assert_eq!(c["client_secret"].as_str().unwrap().len(), 43);
+    // Tools that look for leaked secrets can tell what it is.
+    let secret = c["client_secret"].as_str().unwrap();
+    let found = iams_crypto::issued::at_start(secret.as_bytes());
+    assert_eq!(
+        found,
+        Some((iams_crypto::issued::Kind::ClientSecret, 0..57))
+    );
 }
 
 #[tokio::test]

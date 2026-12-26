@@ -202,7 +202,7 @@ impl Inner {
     fn too_many_repeats(&self, alert: &Alert) -> bool {
         if !matches!(
             alert.kind,
-            AlertKind::NewSignIn | AlertKind::AdminAction { .. }
+            AlertKind::NewSignIn | AlertKind::AdminAction { .. } | AlertKind::TokenElsewhere
         ) {
             return false;
         }
@@ -430,6 +430,14 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             format!("Your account was just used to do this: {what}."),
             true,
         ),
+        AlertKind::TokenElsewhere => (
+            format!("Your {org} administrator sign-in was used somewhere else"),
+            "Someone tried to go on with your administrator sign-in from another network or \
+             device, and was stopped. This is normal if you have just moved, for example from \
+             the office to your home. If you haven't, it has been stolen."
+                .into(),
+            true,
+        ),
     }
 }
 
@@ -561,6 +569,7 @@ mod tests {
             AlertKind::MfaReset,
             AlertKind::EmailChanged,
             AlertKind::AdminAction { what: evil },
+            AlertKind::TokenElsewhere,
         ]
     }
 

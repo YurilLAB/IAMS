@@ -2,13 +2,15 @@
 
 use base64::Engine;
 use iams_audit::{Event, Outcome};
-use iams_core::Redemption;
 use iams_core::model::{ClientKind, OAuthClient, RefreshToken, User};
+use iams_core::{Redemption, UserId};
+use iams_crypto::dpop::DpopError;
 use iams_crypto::{Secret, hash};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{FreshRefreshToken, Refusal, Tokens};
-use crate::{Provider, ProviderError, parse_scopes};
+use crate::alert::{AlertKind, Visitor};
+use crate::authority::{FreshRefreshToken, Refusal, Sender, Tokens, reason};
+use crate::{ADMIN_SCOPES, Provider, ProviderError, parse_scopes};
 
 /// Form body of a token request.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -49,7 +51,7 @@ pub struct RevokeRequest {
 pub struct TokenResponse {
     /// JWT access token.
     pub access_token: String,
-    /// Always `Bearer`.
+    /// `Bearer`, or `DPoP` if the token goes with the application's key.
     pub token_type: String,
     /// Access token lifetime in seconds.
     pub expires_in: u64,
@@ -97,6 +99,15 @@ impl OAuthError {
 
     fn invalid_grant(description: &'static str) -> Self {
         Self::new("invalid_grant", description)
+    }
+
+    fn invalid_proof(why: DpopError) -> Self {
+        let description = match why {
+            DpopError::WrongTime => "the DPoP proof is from another time; is the clock right?",
+            DpopError::WrongRequest => "the DPoP proof is for another address or method",
+            _ => "the DPoP proof is not valid",
+        };
+        Self::new("invalid_dpop_proof", description)
     }
 
     /// `invalid_request` with a description.
@@ -266,8 +277,17 @@ impl Provider {
         &self,
         req: TokenRequest,
         basic: Option<BasicCredentials>,
-        ip: Option<String>,
+        sender: impl Into<Sender>,
     ) -> Result<TokenResponse, TokenError> {
+        let sender = sender.into();
+        // Before a code or refresh token is used up, so that a clock which is
+        // wrong costs nobody their sign-in.
+        if let Some(possession) = &sender.possession {
+            let (issuer, admin_url) = (&self.config.issuer, self.config.admin_url.as_deref());
+            if let Err(e) = possession.verify(issuer, admin_url, None, self.now()) {
+                return Err(OAuthError::invalid_proof(e).into());
+            }
+        }
         let client = self
             .authenticate_client(
                 req.client_id.as_deref(),
@@ -276,8 +296,8 @@ impl Provider {
             )
             .await?;
         match req.grant_type.as_deref() {
-            Some("authorization_code") => self.grant_code(&client, &req, ip).await,
-            Some("refresh_token") => self.grant_refresh(&client, &req, ip).await,
+            Some("authorization_code") => self.grant_code(&client, &req, sender).await,
+            Some("refresh_token") => self.grant_refresh(&client, &req, sender).await,
             Some(_) => Err(OAuthError::new(
                 "unsupported_grant_type",
                 "only authorization_code and refresh_token are supported",
@@ -291,8 +311,9 @@ impl Provider {
         &self,
         client: &OAuthClient,
         req: &TokenRequest,
-        ip: Option<String>,
+        sender: Sender,
     ) -> Result<TokenResponse, TokenError> {
+        let ip = sender.ip.clone();
         let (Some(code), Some(redirect_uri), Some(verifier)) = (
             req.code.as_deref(),
             req.redirect_uri.as_deref(),
@@ -368,8 +389,10 @@ impl Provider {
             redirect_uri.to_string(),
             Box::new(user),
             client.clone(),
-            ip,
+            sender,
         );
+        let tokens = self.or_report(tokens, client, issued.user_id, &issued.code_hash, false, ip);
+        let tokens = tokens.await?;
         let now = self.now();
         self.respond(tokens, issued.scopes.join(" "), |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
@@ -393,8 +416,9 @@ impl Provider {
         &self,
         client: &OAuthClient,
         req: &TokenRequest,
-        ip: Option<String>,
+        sender: Sender,
     ) -> Result<TokenResponse, TokenError> {
+        let ip = sender.ip.clone();
         let Some(presented) = req.refresh_token.as_deref() else {
             return Err(OAuthError::new("invalid_request", "refresh_token is required").into());
         };
@@ -464,14 +488,17 @@ impl Provider {
             .filter(|u| still_valid(u, client, rt.auth_time))
             .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
+        let for_admins = rt.scopes.iter().any(|s| ADMIN_SCOPES.contains(&&**s));
         let tokens = self.authority.refresh(
             rt.grant.clone(),
             presented.to_string(),
             scopes.clone(),
             Box::new(user),
             client.clone(),
-            ip,
+            sender,
         );
+        let tokens = self.or_report(tokens, client, rt.user_id, &rt.family_id, for_admins, ip);
+        let tokens = tokens.await?;
         let now = self.now();
         self.respond(tokens, scopes.join(" "), |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
@@ -485,27 +512,64 @@ impl Provider {
         .await
     }
 
+    /// The tokens, or what to tell the application. If somebody else has its
+    /// refresh token, that is the end of it.
+    async fn or_report(
+        &self,
+        answer: Result<Tokens, Refusal>,
+        client: &OAuthClient,
+        user: UserId,
+        family: &str,
+        tell_owner: bool,
+        ip: Option<String>,
+    ) -> Result<Tokens, TokenError> {
+        let why = match answer {
+            Ok(tokens) => return Ok(tokens),
+            Err(Refusal::Failed(why)) => {
+                return Err(ProviderError::Refused(Refusal::Failed(why)).into());
+            }
+            Err(Refusal::Wrong(why)) => why,
+            Err(_) => return Err(OAuthError::invalid_grant("sign-in is no longer valid").into()),
+        };
+        self.store.revoke_family(family).await?;
+        self.record(
+            Event::new(&client.client_id, "oauth.token", Outcome::Denied)
+                .tenant(client.tenant_id)
+                .target(user)
+                .ip(ip.clone())
+                .detail("reason", &why),
+        )?;
+        if tell_owner && let Some(user) = self.store.user(user).await? {
+            let visitor = Visitor::from(ip);
+            self.alert(&user, AlertKind::TokenElsewhere, &visitor).await;
+        }
+        let error = match why.as_str() {
+            reason::NO_KEY => OAuthError {
+                error: "invalid_dpop_proof",
+                ..OAuthError::invalid_grant("administrators need an application that uses DPoP")
+            },
+            reason::OTHER_NETWORK => {
+                OAuthError::invalid_grant("administrators have to sign in again in another network")
+            }
+            _ => OAuthError::invalid_grant("the refresh token goes with another key"),
+        };
+        Err(error.into())
+    }
+
     /// Turn the authority's answer into a response, and keep what is needed
     /// to refresh.
     async fn respond(
         &self,
-        tokens: Result<Tokens, Refusal>,
+        tokens: Tokens,
         scope: String,
         refresh: impl FnOnce(&FreshRefreshToken) -> RefreshToken,
     ) -> Result<TokenResponse, TokenError> {
-        let tokens = match tokens {
-            Ok(tokens) => tokens,
-            Err(Refusal::Failed(why)) => {
-                return Err(ProviderError::Refused(Refusal::Failed(why)).into());
-            }
-            Err(_) => return Err(OAuthError::invalid_grant("sign-in is no longer valid").into()),
-        };
         if let Some(fresh) = &tokens.refresh {
             self.store.put_refresh(refresh(fresh)).await?;
         }
         Ok(TokenResponse {
             access_token: tokens.access_token,
-            token_type: "Bearer".into(),
+            token_type: if tokens.has_key { "DPoP" } else { "Bearer" }.into(),
             expires_in: self.config.access_token_ttl,
             scope,
             id_token: tokens.id_token,

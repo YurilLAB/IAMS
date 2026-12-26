@@ -298,13 +298,33 @@ itself.
   scope per area (`iams:admin:users`, `:recovery`, `:roles`, `:clients`), and
   `/authorize` refuses a request with more than one `iams:` scope, so no token
   opens two. `iams:admin` in a client's allowed scopes means "any one of them".
-- `Admin::load` also requires a second factor (from the token's `amr`) and a
-  sign-in within the admin session limit. `Admin::require_change` adds a recent
+- `Admin::load` also requires a second factor or, if so configured, a passkey
+  (from the token's `amr`) and a sign-in within the admin session limit. `Admin::require_change` adds a recent
   sign-in and the hourly budget; every handler that changes something calls it.
 - With `server.admin_bind`, the admin API is served by a router and listener of
   its own and is absent from the public one.
 - Actions on another account (disable, enable, unlock, MFA reset, role
   removal, a new e-mail address) also require the caller to hold every permission the target holds.
+
+## Tokens that go with something
+
+A bearer token works for whoever has it. Two things tie a token to its owner:
+
+- **A key (DPoP, RFC 9449).** If the request to `/token` carries a proof, the
+  fingerprint of its key goes into the grant and the access token (`cnf.jkt`).
+  `Provider::belongs_to` then wants a proof for every call, signed with that key
+  for the method, address and token (`iams_crypto::dpop`), and remembers it in
+  `seen::Seen` for as long as it could be used again. For changes, the authority
+  checks the proof once more by itself: the signed address has to name the record
+  that is being changed, and one proof is good for one record.
+- **A network.** The authority writes the network of an administrator into the
+  grant and the access token (`net`). The server compares it on every call, the
+  authority whenever the token is renewed. A claim and not a session record,
+  because access tokens aren't stored.
+
+A refresh token that is used without its key or from another network ends its
+family. Genuine tokens in the wrong hands are recorded as `oauth.token_refused`,
+and administrators are told by e-mail, once per token.
 
 ## Token revocation
 

@@ -98,6 +98,8 @@ pub enum AlertKind {
         /// What, in words.
         what: String,
     },
+    /// Somebody else used the tokens of this account, an administrator's.
+    TokenElsewhere,
 }
 
 impl AlertKind {
@@ -117,6 +119,7 @@ impl AlertKind {
             Self::MfaReset => "mfa_reset",
             Self::EmailChanged => "email_changed",
             Self::AdminAction { .. } => "admin_action",
+            Self::TokenElsewhere => "token_elsewhere",
         }
     }
 }

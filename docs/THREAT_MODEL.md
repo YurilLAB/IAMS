@@ -75,7 +75,11 @@ This document lists what IAMS defends against, how, and what it currently does
 | Cross-tenant access | Tenant ID in every record; RBAC denies cross-tenant; roles from other tenants ignored | yes |
 | Privilege escalation by admins | Escalation guard on role creation and assignment | yes |
 | Stolen admin token used elsewhere in IAMS | One token opens one admin area; a request for two `iams:` scopes is refused, and refreshing can't switch | yes |
-| Stolen administrator password | The admin API refuses sign-ins without a second factor | yes |
+| Stolen administrator password | The admin API refuses sign-ins without a second factor, and with `admin_require_passkey` everything that could be typed into a fake page | yes |
+| Stolen administrator token used from somewhere else | Tied to the network it was issued to, when it is used and when it is renewed; the owner is e-mailed, the attempt recorded, a refresh token ends | yes |
+| Copied token of an application with a key (DPoP, RFC 9449) | Useless without a proof signed with that key for this method, address, minute and token; each proof counts once; the refresh token takes the same key | yes (also with a client library that is not ours) |
+| Administrator walks away | A refresh token for the admin API ends after 15 minutes without use and after the longest admin session | yes |
+| Secrets of IAMS lying around in files and logs | They have a prefix and a checksum, so that scanners find them without false alarms; `iams find-secrets` looks for them and for well-known API keys | yes |
 | Stolen long-lived admin session | Changes need a sign-in within `step_up_max_age_secs`, reading within `admin_session_max_age_secs`; refreshing doesn't extend either | yes |
 | Hijacked administrator doing damage quickly or quietly | Hourly change budget per administrator, across areas and tokens; the administrator is e-mailed about risky actions; an address change is announced to the old address | yes |
 | Rogue application collecting IAMS tokens | Applications with `iams:` scopes can only be added in the configuration file; replacing the secret of one takes a permission of its own | yes |
@@ -138,6 +142,10 @@ causes one, so treat it as a break-in.
   administrator may do in the area they signed in for. Accounts that nobody uses
   meanwhile are out of reach. Passkeys keep the password out of it, because
   there is none.
+  An administrator whose application has a key (DPoP) is better off: their
+  requests are signed, so the intruder can't turn one into a change to another
+  account, another kind of record, or a second one a minute later. They can still
+  change the contents of a request, such as the address in it.
 - **What the store says.** They can read names, addresses, roles and sessions,
   and they can delete or break things: put back an older record, or drop one.
   They get the password of the database and, with `[email]`, of the mail
@@ -212,6 +220,12 @@ Tracked in the roadmap:
   accounts and re-MAC the audit log. Whoever loses it loses every password and
   authenticator app with it. KMS/HSM-backed keys and separate audit-signing keys
   are planned. A break-in through the server doesn't reach it, one through the host does.
+- **What the network check can't tell.** Somebody in the administrator's own
+  network, or on their computer, passes it. That takes an application with a key,
+  and against malicious software on the computer nothing here helps.
+- **Several instances** each remember the proofs (DPoP) that they have seen. One
+  that was copied on the way could be used once more, for the same request, at
+  another instance, within a minute.
 - **Isolation is for Linux.** On other systems, IAMS is one process with the
   rights of its user, and says so when it starts.
 - **Killing a container leaves no last record.** When the first process of a

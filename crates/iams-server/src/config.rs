@@ -118,6 +118,9 @@ pub struct ServerConfig {
     /// Serve the admin API here, and only here, so that a firewall can keep
     /// everyone but administrators away from it. By default it shares `bind`.
     pub admin_bind: Option<SocketAddr>,
+    /// How administrators reach `admin_bind`, e.g. `https://admin.example.com`,
+    /// if that is not the issuer's address. For applications that use DPoP.
+    pub admin_url: Option<String>,
     /// Where keys, the store snapshot and the audit log live.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
@@ -164,6 +167,18 @@ pub struct SecurityConfig {
     pub admin_require_mfa: bool,
     /// How recent a sign-in must be to use the admin API at all.
     pub admin_session_max_age_secs: u64,
+    /// The admin API only accepts sign-ins with a passkey.
+    pub admin_require_passkey: bool,
+    /// Tokens for the admin API only go to applications that use DPoP, and are
+    /// no good without the application's key.
+    pub admin_require_dpop: bool,
+    /// Tokens for the admin API only work in the network where the
+    /// administrator got them. With `admin_bind`, which is reached another way,
+    /// they are only *renewed* there.
+    pub admin_same_network: bool,
+    /// An administrator whose application asks for no new token for this long
+    /// has to sign in again.
+    pub admin_idle_max_secs: u64,
     /// Changes one administrator can make per hour (0 disables the limit).
     pub admin_changes_per_hour: u32,
     /// Minimum duration of every sign-in form submission (timing-attack floor).
@@ -210,6 +225,10 @@ impl Default for SecurityConfig {
             step_up_max_age_secs: 600,
             admin_require_mfa: true,
             admin_session_max_age_secs: 8 * 3600,
+            admin_require_passkey: false,
+            admin_require_dpop: false,
+            admin_same_network: true,
+            admin_idle_max_secs: 15 * 60,
             admin_changes_per_hour: 60,
             login_min_response_ms: 400,
             rate_limit_per_minute: 60,
@@ -381,6 +400,9 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut cfg: Config = toml::from_str(text)?;
         cfg.server.issuer = cfg.server.issuer.trim_end_matches('/').to_string();
+        if let Some(url) = &mut cfg.server.admin_url {
+            *url = url.trim_end_matches('/').to_string();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -459,6 +481,16 @@ impl Config {
         if self.server.admin_bind == Some(self.server.bind) {
             return bad("server.admin_bind must differ from server.bind");
         }
+        if let Some(url) = &self.server.admin_url {
+            let local =
+                url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:");
+            if !(url.starts_with("https://") || local)
+                || url.contains(['?', '#'])
+                || url.chars().any(char::is_whitespace)
+            {
+                return bad("server.admin_url must be an https:// URL");
+            }
+        }
         if let Some(e) = &self.email {
             let loopback = matches!(e.smtp_host.as_str(), "localhost" | "127.0.0.1" | "::1");
             if e.smtp_host.is_empty() {
@@ -490,6 +522,14 @@ impl Config {
             return bad(
                 "security.passkeys = \"require\" needs an issuer with a domain name, not an IP address",
             );
+        }
+        if s.admin_require_passkey && !self.supports_passkeys() {
+            return bad(
+                "security.admin_require_passkey needs an issuer with a domain name, not an IP address",
+            );
+        }
+        if s.admin_require_passkey && s.passkeys == PasskeyPolicy::Off {
+            return bad("security.admin_require_passkey needs passkeys = \"offer\" or \"require\"");
         }
         if s.password_min_length < 8 {
             return bad("security.password_min_length must be at least 8");

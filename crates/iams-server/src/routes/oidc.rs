@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::app::Shared;
 use crate::html;
-use crate::http::{ApiError, ClientIp, Who, authorization, cookie};
+use crate::http::{ApiError, ClientIp, Credentials, SentBy, Who, authorization, cookie};
 
 fn cacheable_json(value: serde_json::Value) -> Response {
     let mut res = Json(value).into_response();
@@ -372,7 +372,7 @@ fn bad_page_form(rejection: &FormRejection, message: &str) -> Response {
 /// `POST /token`
 pub async fn token(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    SentBy(sender): SentBy,
     headers: HeaderMap,
     form: Result<Form<TokenRequest>, FormRejection>,
 ) -> Response {
@@ -381,7 +381,7 @@ pub async fn token(
         Err(rejection) => return bad_form(&rejection),
     };
     let basic = authorization(&headers).and_then(parse_basic);
-    match s.provider.token(req, basic, ip).await {
+    match s.provider.token(req, basic, sender).await {
         Ok(tokens) => {
             let mut res = Json(tokens).into_response();
             res.headers_mut()
@@ -411,8 +411,8 @@ pub async fn revoke(
 }
 
 /// `GET|POST /userinfo`
-pub async fn userinfo(State(s): State<Shared>, headers: HeaderMap) -> Response {
-    match s.provider.userinfo(authorization(&headers)).await {
+pub async fn userinfo(State(s): State<Shared>, credentials: Credentials) -> Response {
+    match s.provider.userinfo(credentials.presented()).await {
         Ok(Ok(claims)) => Json(claims).into_response(),
         Ok(Err(e)) => ApiError::bearer(e).into_response(),
         Err(e) => ApiError::from(e).into_response(),

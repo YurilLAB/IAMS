@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
+use iams_core::Clock;
 use iams_core::model::{ClientKind, OAuthClient, Role};
 use iams_core::{Permission, RoleId};
-use iams_crypto::{hash, random};
+use iams_crypto::dpop::testing::App;
+use iams_crypto::{Algorithm, hash, random};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
 use iams_oidc::authority::Proof;
 use iams_server::limits::ChangeBudget;
@@ -105,6 +107,51 @@ async fn a_token_opens_one_area_and_nothing_else() {
     for (_, method, path, body) in endpoints(&bob) {
         let r = send(&t, api(method, &path, &own, body)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "account token: {path}");
+    }
+}
+
+/// The same endpoints, called by an application with a key: the authority has
+/// to find that each address is about what is being changed.
+#[tokio::test]
+async fn every_endpoint_works_with_a_key() {
+    for admin_url in [None, Some("https://admin.acme.example:8443")] {
+        let t = setup_with(|mut s| {
+            s.provider.config.admin_url = admin_url.map(String::from);
+            s.provider.config.admin_requires_dpop = true;
+            s
+        })
+        .await;
+        let app = App::new(Algorithm::ES256);
+        let bob = user_id(&t, "bob").await;
+        for area in AREAS {
+            let f = start_flow(&t, &format!("openid iams:admin:{area}")).await;
+            let r = submit_password(&t, &f, "admin", PASSWORD).await;
+            let mut request = exchange_request(&t, &f, r.header(header::LOCATION));
+            let url = format!("{ISSUER}/token");
+            let proof = app.proof("POST", &url, None, t.clock.now());
+            let headers = request.headers_mut();
+            headers.insert("dpop", proof.parse().unwrap());
+            let tok = access(&send(&t, request).await.json());
+            for (_, method, path, body) in endpoints(&bob).into_iter().filter(|e| e.0 == area) {
+                let url = format!("{}{path}", admin_url.unwrap_or(ISSUER));
+                let proof = app.proof(method.as_str(), &url, Some(&tok), t.clock.now());
+                let mut request = api(method.clone(), &path, &tok, body);
+                let headers = request.headers_mut();
+                headers.insert("dpop", proof.parse().unwrap());
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("DPoP {tok}").parse().unwrap(),
+                );
+                let r = send(&t, request).await;
+                assert!(r.status.is_success(), "{method} {path}: {}", r.body);
+                if path.contains("rotate-secret") {
+                    restore_secret(&t).await;
+                }
+            }
+        }
+        let alarms = t.audit.records();
+        let alarms = alarms.iter().filter(|r| r.action == "system.keeper_alarm");
+        assert_eq!(alarms.count(), 0);
     }
 }
 
@@ -261,8 +308,8 @@ async fn an_old_sign_in_can_look_but_not_touch_and_later_not_even_look() {
     for area in AREAS {
         let scope = format!("openid offline_access iams:admin:{area}");
         let stolen = sign_in(&t, "admin", &scope).await;
-        t.clock.advance(601);
-        let stolen = refresh(&t, stolen["refresh_token"].as_str().unwrap()).await;
+        t.clock.advance(1);
+        let stolen = keep_using(&t, stolen, 600).await;
         for (_, method, path, body) in endpoints(&bob).into_iter().filter(|e| e.0 == area) {
             let read = method == Method::GET;
             let r = send(&t, api(method, &path, &access(&stolen), body)).await;
@@ -273,12 +320,17 @@ async fn an_old_sign_in_can_look_but_not_touch_and_later_not_even_look() {
                 assert_eq!(r.json()["error"], "login_required", "{path}");
             }
         }
-        t.clock.advance(8 * 3600);
-        let stolen = refresh(&t, stolen["refresh_token"].as_str().unwrap()).await;
+        let stolen = keep_using(&t, stolen, 8 * 3600 - 1200).await;
+        // Eight hours have passed. The last access token is still good for a
+        // few minutes, but not here, and there won't be another.
+        t.clock.advance(600);
         for (_, method, path, body) in endpoints(&bob).into_iter().filter(|e| e.0 == area) {
             let r = send(&t, api(method, &path, &access(&stolen), body)).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(r.json()["error"], "login_required", "{path}");
         }
+        let r = try_refresh(&t, stolen["refresh_token"].as_str().unwrap(), &[]).await;
+        assert_eq!(r.json()["error"], "invalid_grant");
     }
 }
 

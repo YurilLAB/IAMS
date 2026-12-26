@@ -47,7 +47,7 @@ async fn authorization_code_flow_issues_valid_tokens() {
     assert_eq!(id.preferred_username.as_deref(), Some("alice"));
 
     let info =
-        h.p.userinfo(Some(&format!("Bearer {}", tokens.access_token)))
+        h.p.userinfo(Some(format!("Bearer {}", tokens.access_token).as_str()))
             .await
             .unwrap()
             .unwrap();
@@ -72,7 +72,7 @@ async fn scopes_control_claims_and_refresh_tokens() {
     let tokens = sign_in_web(&h, "openid").await;
     assert!(tokens.refresh_token.is_none());
     let info =
-        h.p.userinfo(Some(&format!("Bearer {}", tokens.access_token)))
+        h.p.userinfo(Some(format!("Bearer {}", tokens.access_token).as_str()))
             .await
             .unwrap()
             .unwrap();
@@ -528,7 +528,7 @@ async fn disabled_users_lose_access() {
     user.status = iams_core::model::UserStatus::Disabled;
     h.put_user(user).await;
     assert_eq!(
-        h.p.userinfo(Some(&format!("Bearer {}", tokens.access_token)))
+        h.p.userinfo(Some(format!("Bearer {}", tokens.access_token).as_str()))
             .await
             .unwrap()
             .unwrap_err(),
@@ -599,7 +599,7 @@ async fn bearer_tokens_need_the_right_scope_and_issuer() {
     let tokens = sign_in_web(&h, "openid").await;
     let header = format!("Bearer {}", tokens.access_token);
     assert!(matches!(
-        h.p.authenticate_bearer(Some(&header), "iams:admin")
+        h.p.authenticate_bearer(Some(header.as_str()), "iams:admin")
             .await
             .unwrap(),
         Err(BearerError::InsufficientScope("iams:admin"))
@@ -608,15 +608,18 @@ async fn bearer_tokens_need_the_right_scope_and_issuer() {
     let other = harness().await;
     let foreign = sign_in_web(&other, "openid").await;
     assert!(matches!(
-        h.p.authenticate_bearer(Some(&format!("Bearer {}", foreign.access_token)), "openid")
-            .await
-            .unwrap(),
+        h.p.authenticate_bearer(
+            Some(format!("Bearer {}", foreign.access_token).as_str()),
+            "openid"
+        )
+        .await
+        .unwrap(),
         Err(BearerError::InvalidToken(JwtError::UnknownKey))
     ));
     h.clock
         .advance(h.p.config.access_token_ttl + h.p.config.leeway + 1);
     assert!(matches!(
-        h.p.authenticate_bearer(Some(&header), "openid")
+        h.p.authenticate_bearer(Some(header.as_str()), "openid")
             .await
             .unwrap(),
         Err(BearerError::InvalidToken(JwtError::Expired))

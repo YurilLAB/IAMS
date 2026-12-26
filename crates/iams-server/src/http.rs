@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::Json;
-use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, OriginalUri, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
@@ -12,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use iams_core::StoreError;
 use iams_oidc::ProviderError;
 use iams_oidc::alert::Visitor;
-use iams_oidc::authority::Refusal;
-use iams_oidc::bearer::BearerError;
+use iams_oidc::authority::{Possession, Refusal, Sender};
+use iams_oidc::bearer::{BearerError, Presented};
 use serde_json::json;
 
 use crate::app::Shared;
@@ -64,6 +64,59 @@ impl FromRequestParts<Shared> for Who {
                 .map(|v| v.chars().take(512).collect()),
             device: cookie(&parts.headers, s.device_cookie_name()),
         }))
+    }
+}
+
+/// Where a request came from, and what shows that its application has a key.
+#[derive(Debug, Clone)]
+pub struct SentBy(pub Sender);
+
+impl<S: Send + Sync> FromRequestParts<S> for SentBy {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, Self::Rejection> {
+        let ClientIp(ip) = ClientIp::from_request_parts(parts, s).await?;
+        let OriginalUri(uri) = OriginalUri::from_request_parts(parts, s).await?;
+        let mut proofs = parts.headers.get_all("dpop").iter();
+        let possession = proofs.next().map(|proof| Possession {
+            // More than one is as good as a wrong one (RFC 9449, section 4.3).
+            proof: match (proof.to_str(), proofs.next()) {
+                (Ok(proof), None) => proof.to_string(),
+                _ => String::new(),
+            },
+            method: parts.method.to_string(),
+            path: uri.path().to_string(),
+        });
+        Ok(Self(Sender { ip, possession }))
+    }
+}
+
+/// What a request to an API brings along to show who is calling.
+#[derive(Debug, Clone)]
+pub struct Credentials {
+    authorization: Option<String>,
+    sender: Sender,
+}
+
+impl Credentials {
+    /// For [`iams_oidc::Provider::authenticate_bearer`].
+    pub fn presented(&self) -> Presented<'_> {
+        Presented {
+            authorization: self.authorization.as_deref(),
+            sender: self.sender.clone(),
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Credentials {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, Self::Rejection> {
+        let SentBy(sender) = SentBy::from_request_parts(parts, s).await?;
+        Ok(Self {
+            authorization: authorization(&parts.headers).map(String::from),
+            sender,
+        })
     }
 }
 
@@ -251,6 +304,14 @@ impl ApiError {
             BearerError::InvalidToken(_) | BearerError::InactiveUser | BearerError::Revoked => {
                 ("invalid_token", "token is invalid or expired")
             }
+            BearerError::Possession(_) => (
+                "invalid_dpop_proof",
+                "this token takes a DPoP proof made with its key for this request",
+            ),
+            BearerError::Elsewhere => (
+                "invalid_token",
+                "administrators have to sign in again in another network",
+            ),
             BearerError::InsufficientScope(_) => {
                 ("insufficient_scope", "token lacks the required scope")
             }

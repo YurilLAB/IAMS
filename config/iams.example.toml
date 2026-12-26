@@ -14,6 +14,8 @@ bind = "127.0.0.1:8080"
 # Serve the admin API on this address and nowhere else, so that a firewall or
 # VPN can keep everyone but administrators away from it.
 # admin_bind = "127.0.0.1:8081"
+# How administrators reach it, for tools that sign their requests (DPoP):
+# admin_url = "https://iams-admin.internal.example"
 # Holds master.key, signing keys, store/store.json and audit.jsonl. Back it up
 # and keep it private (IAMS creates it with mode 0700).
 data_dir = "./data"
@@ -54,6 +56,10 @@ login_ttl_secs = 600
 step_up_max_age_secs = 600          # MFA changes and admin changes need a sign-in this recent
 admin_require_mfa = true            # the admin API refuses sign-ins with only a password
 admin_session_max_age_secs = 28800  # 8 hours, then administrators sign in again
+admin_require_passkey = false       # turn on once every administrator has a passkey: fake sign-in pages get nothing
+admin_same_network = true           # a copied administrator token doesn't work in another network
+admin_idle_max_secs = 900           # an admin tool nobody uses for this long needs a new sign-in
+admin_require_dpop = false          # only admin tools that sign their requests with a key of their own
 admin_changes_per_hour = 60         # per administrator, so a hijacked account can't do much at once; 0 disables
 login_min_response_ms = 400         # every sign-in submission takes at least this long (anti-enumeration)
 rate_limit_per_minute = 60          # per client IP (per /64 for IPv6) on sign-in/token endpoints; 0 disables

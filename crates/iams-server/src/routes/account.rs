@@ -9,7 +9,7 @@
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::Shared;
-use crate::http::{ApiError, ClientIp, Who, authorization};
+use crate::http::{ApiError, ClientIp, Credentials, Who};
 use crate::routes::UserView;
 
 /// Account routes.
@@ -43,9 +43,9 @@ pub fn router() -> Router<Shared> {
         .route("/sessions/revoke", post(sign_out_everywhere))
 }
 
-async fn caller(s: &Shared, headers: &HeaderMap) -> Result<Authenticated, ApiError> {
+async fn caller(s: &Shared, credentials: &Credentials) -> Result<Authenticated, ApiError> {
     s.provider
-        .authenticate_bearer(authorization(headers), SCOPE_ACCOUNT)
+        .authenticate_bearer(credentials.presented(), SCOPE_ACCOUNT)
         .await?
         .map_err(ApiError::bearer)
 }
@@ -131,8 +131,8 @@ fn check_totp(s: &Shared, user: &User, code: &str) -> Result<Option<TotpAccepted
     right(authority.check_totp(account, code, None, FLOW.into()))
 }
 
-async fn me(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let auth = caller(&s, &headers).await?;
+async fn me(State(s): State<Shared>, credentials: Credentials) -> Result<Response, ApiError> {
+    let auth = caller(&s, &credentials).await?;
     Ok(Json(UserView::new(&auth.user, s.provider.now())).into_response())
 }
 
@@ -146,11 +146,11 @@ struct ChangePassword {
 async fn change_password(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<ChangePassword>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
-    let caller = caller(&s, &headers).await?.user;
+    let caller = caller(&s, &credentials).await?.user;
     let req = body(json)?;
     let before = reserve_proof(&s, &caller).await?;
     let mut user = before.clone();
@@ -195,9 +195,9 @@ async fn change_password(
 async fn totp_enroll(
     State(s): State<Shared>,
     ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    credentials: Credentials,
 ) -> Result<Response, ApiError> {
-    let auth = caller(&s, &headers).await?;
+    let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let mut user = auth.user;
     if user.mfa.totp_enabled() {
@@ -246,11 +246,11 @@ struct CodeBody {
 async fn totp_confirm(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
-    let auth = caller(&s, &headers).await?;
+    let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
     if auth.user.mfa.pending_totp.is_none() {
@@ -301,11 +301,11 @@ async fn totp_confirm(
 async fn totp_disable(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
-    let auth = caller(&s, &headers).await?;
+    let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
     if !auth.user.mfa.totp_enabled() {
@@ -335,11 +335,11 @@ async fn totp_disable(
 async fn regenerate_recovery_codes(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     json: Result<Json<CodeBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
-    let auth = caller(&s, &headers).await?;
+    let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
     if !auth.user.mfa.totp_enabled() {
@@ -377,8 +377,11 @@ async fn regenerate_recovery_codes(
     .into_response())
 }
 
-async fn list_passkeys(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let user = caller(&s, &headers).await?.user;
+async fn list_passkeys(
+    State(s): State<Shared>,
+    credentials: Credentials,
+) -> Result<Response, ApiError> {
+    let user = caller(&s, &credentials).await?.user;
     let list: Vec<_> = user
         .mfa
         .passkeys
@@ -403,9 +406,9 @@ async fn list_passkeys(State(s): State<Shared>, headers: HeaderMap) -> Result<Re
 async fn request_passkey(
     State(s): State<Shared>,
     ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    credentials: Credentials,
 ) -> Result<Response, ApiError> {
-    let mut user = caller(&s, &headers).await?.user;
+    let mut user = caller(&s, &credentials).await?.user;
     let p = &s.provider;
     if p.config.passkeys == PasskeyPolicy::Off || p.relying_party().is_none() {
         return Err(ApiError::conflict("passkeys are not enabled"));
@@ -430,11 +433,11 @@ async fn request_passkey(
 async fn remove_passkey(
     State(s): State<Shared>,
     Who(visitor): Who,
-    headers: HeaderMap,
+    credentials: Credentials,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
-    let auth = caller(&s, &headers).await?;
+    let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let mut user = auth.user.clone();
     let Some(at) = user.mfa.passkeys.iter().position(|p| p.credential_id == id) else {
@@ -475,9 +478,9 @@ async fn remove_passkey(
 async fn sign_out_everywhere(
     State(s): State<Shared>,
     ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    credentials: Credentials,
 ) -> Result<Response, ApiError> {
-    let auth = caller(&s, &headers).await?;
+    let auth = caller(&s, &credentials).await?;
     let mut user = auth.user.clone();
     let now = s.provider.now();
     user.revoke_access_tokens(now.saturating_add(1));

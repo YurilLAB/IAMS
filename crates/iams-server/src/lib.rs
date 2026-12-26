@@ -8,6 +8,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod confine;
 pub mod files;
+pub mod find;
 pub mod harden;
 pub mod hibp;
 pub mod html;

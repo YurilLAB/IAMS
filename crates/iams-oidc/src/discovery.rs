@@ -55,6 +55,7 @@ impl Provider {
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": [self.keys.active().alg().as_str()],
             "code_challenge_methods_supported": ["S256"],
+            "dpop_signing_alg_values_supported": iams_crypto::dpop::ALGORITHMS,
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
             "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
             "scopes_supported": ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin:users", "iams:admin:recovery", "iams:admin:roles", "iams:admin:clients"],

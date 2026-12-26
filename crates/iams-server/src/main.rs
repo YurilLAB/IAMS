@@ -16,7 +16,7 @@ use iams_core::breached::{self, BreachedPasswords};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, MemoryStore, SystemClock};
-use iams_crypto::random;
+use iams_crypto::issued::Kind;
 use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation};
 use iams_server::confine::attempts::{Attempt, Outcome};
 use iams_server::confine::{self, Needs, Role};
@@ -25,7 +25,7 @@ use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, StartupError};
-use iams_server::{admin_router, files, isolation, keystore, router, runtime, when};
+use iams_server::{admin_router, files, find, isolation, keystore, router, runtime, when};
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
 
@@ -127,6 +127,15 @@ enum Command {
         /// Sign all of them, so that they count again.
         #[arg(long)]
         accept: bool,
+    },
+    /// Look for secrets where they don't belong: in logs, backups, scripts,
+    /// source code. Finds those of IAMS, API keys and tokens of well-known
+    /// services, private keys, and addresses with a password in them. Never
+    /// prints them. Fails if it finds any. Doesn't look into compressed files.
+    FindSecrets {
+        /// Files or folders, or - for what is piped in.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
     /// Try what an intruder in the running server would try, and show what
     /// this machine allows. Changes nothing. Run it as the same user as IAMS.
@@ -302,6 +311,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .block_on(sign_records(&cfg, accept))
         }
+        Command::FindSecrets { paths } => find_secrets(&paths),
         Command::CheckIsolation { config } => check_isolation(&config),
         Command::Attempt {
             config,
@@ -368,6 +378,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             if !cfg.security.admin_require_mfa {
                 println!("warning: the admin API accepts sign-ins with only a password");
+            } else if !cfg.security.admin_require_passkey {
+                println!(
+                    "note: a fake sign-in page can still collect what administrators type; once \
+                     each of them has a passkey, set admin_require_passkey = true"
+                );
             }
             for (role, users) in cfg.all_powerful_roles() {
                 println!(
@@ -389,7 +404,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         Command::NewClientSecret => {
-            let secret = random::token();
+            let secret = Kind::ClientSecret.generate();
             let hash = PasswordHasher::recommended()
                 .hash(&secret)
                 .map_err(|e| e.to_string())?;
@@ -563,6 +578,51 @@ fn needs_of(role: Role, cfg: &Config) -> Needs {
         Role::Server => Needs::of_server(cfg),
         Role::Keeper => Needs::of_keeper(),
     }
+}
+
+/// `iams find-secrets`
+fn find_secrets(paths: &[PathBuf]) -> Result<(), String> {
+    let now = SystemClock.now();
+    let (piped, named): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.iter().cloned().partition(|p| p.as_os_str() == "-");
+    let (mut found, mut searched) = (0, 0);
+    let mut show = |place: &str, findings: Vec<find::Finding>| {
+        found += findings.len();
+        searched += 1;
+        // A file name can be anything, even something a terminal obeys.
+        let place = place.escape_debug();
+        for f in findings {
+            println!("{place}:{}: {} ({})", f.line, f.what, f.begins);
+        }
+    };
+    let mut skipped = Vec::new();
+    if !piped.is_empty() {
+        let findings = find::search(std::io::stdin().lock(), now).map_err(|e| e.to_string())?;
+        show("-", findings);
+    }
+    let files = find::Files::under(&named);
+    for path in &files.files {
+        match find::search_file(path, now) {
+            Ok(findings) => show(&path.display().to_string(), findings),
+            Err(e) => skipped.push((path.clone(), e.to_string())),
+        }
+    }
+    skipped.extend(files.skipped);
+    for (path, why) in &skipped {
+        let path = path.display().to_string();
+        eprintln!("not searched: {}: {why}", path.escape_debug());
+    }
+    if found > 0 {
+        return Err(format!(
+            "{found} secret(s) that somebody else could use. Replace each one where it was \
+             issued; deleting the file is not enough"
+        ));
+    }
+    if searched == 0 {
+        return Err("there was nothing to search".into());
+    }
+    println!("ok: no secrets found in {searched} file(s)");
+    Ok(())
 }
 
 /// Start a process for each attempt, because some of them are its end.

@@ -62,9 +62,9 @@ impl Provider {
             let Some(user) = user else {
                 return Ok(inactive());
             };
-            return Ok(json!({
+            let mut about = json!({
                 "active": true,
-                "token_type": "Bearer",
+                "token_type": if c.cnf.is_some() { "DPoP" } else { "Bearer" },
                 "scope": c.scope,
                 "client_id": c.client_id,
                 "username": user.username,
@@ -76,7 +76,11 @@ impl Provider {
                 "jti": c.jti,
                 "tid": c.tid,
                 "auth_time": c.auth_time,
-            }));
+            });
+            if let Some(cnf) = &c.cnf {
+                about["cnf"] = json!(cnf);
+            }
+            return Ok(about);
         }
 
         if let Some(rt) = self.store.refresh(&hash::fingerprint(token)).await? {

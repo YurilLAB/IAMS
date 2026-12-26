@@ -16,16 +16,21 @@ use iams_core::model::{
     UserStatus,
 };
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
+use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, SealKey, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_oidc::authority::records::is_genuine;
-use iams_oidc::authority::{Authority, Caller, PasskeyProof, Proof, Refusal, Rules, Tokens, Which};
+use iams_oidc::authority::{
+    Authority, Caller, FreshRefreshToken, PasskeyProof, Possession, Proof, Refusal, Rules, Sender,
+    Tokens, Which,
+};
 use iams_oidc::token::TokenResponse;
 
 const CONSOLE_REDIRECT: &str = "https://console.acme.example/cb";
 const FLOW: &str = "a browser";
-const ALL_SCOPES: [&str; 6] = [
+const ALL_SCOPES: [&str; 7] = [
     "openid",
+    "offline_access",
     "iams:account",
     "iams:admin:users",
     "iams:admin:roles",
@@ -194,7 +199,7 @@ impl Site {
             CONSOLE_REDIRECT.into(),
             Box::new(user.clone()),
             client.clone(),
-            None,
+            Sender::default(),
         )
     }
 
@@ -210,6 +215,7 @@ impl Site {
             user: user.clone(),
             roles: roles.iter().map(|r| (*r).clone()).collect(),
             ticket: None,
+            possession: None,
         }
     }
 
@@ -382,7 +388,8 @@ async fn a_code_or_refresh_token_is_good_for_its_owner_only() {
         let scopes = scopes.iter().map(ToString::to_string).collect();
         let (user, client) = (Box::new(user.clone()), elsewhere.clone());
         let (grant, token) = (grant.into(), token.into());
-        s.asks().refresh(grant, token, scopes, user, client, None)
+        s.asks()
+            .refresh(grant, token, scopes, user, client, Sender::default())
     };
     let t = sign_in_spa(&s.h, "openid offline_access").await;
     let token = t.refresh_token.unwrap();
@@ -880,6 +887,218 @@ async fn nobody_can_change_the_account_of_somebody_else() {
     assert_eq!(s.count("record.signed"), 2, "signing out, Mallory's app");
 }
 
+/// The administrator's application has a key, and signs what it asks for. An
+/// intruder in the server sees the requests go by, but can't use them for
+/// anything else.
+#[tokio::test]
+async fn a_signed_request_is_good_for_what_it_says() {
+    let s = site().await;
+    let (alice, mallory) = (&s.user, &s.mallory);
+    let app = App::new(Algorithm::ES256);
+    let url = |path: &str| format!("{ISSUER}{path}");
+    let sent = |app: &App, method: &str, path: &str, token: Option<&str>| {
+        let now = s.clock.now();
+        Some(Possession {
+            proof: app.proof(method, &url(path), token, now),
+            method: method.into(),
+            path: path.into(),
+        })
+    };
+    let token = |user: &User, scope: &str| {
+        let code = s.code(user, &["openid", scope]);
+        let tokens = s.asks().redeem_code(
+            code.grant,
+            code.code,
+            code.verifier,
+            CONSOLE_REDIRECT.into(),
+            Box::new(user.clone()),
+            s.console.clone(),
+            Sender {
+                ip: None,
+                possession: sent(&app, "POST", "/token", None),
+            },
+        );
+        let tokens = tokens.unwrap();
+        assert!(tokens.has_key);
+        tokens.access_token
+    };
+    let users = token(&s.admin, "iams:admin:users");
+    let by_admin = |token: &str, possession: Option<Possession>| {
+        proof(Caller {
+            token: token.into(),
+            user: s.admin.clone(),
+            roles: vec![s.admin_role.clone(), s.helpdesk_role.clone()],
+            ticket: None,
+            possession,
+        })
+    };
+    let disable = |u: &mut User| u.status = UserStatus::Disabled;
+
+    let no_key = "use a token without its key";
+    let path = format!("/admin/v1/users/{}/disable", alice.id);
+    for possession in [
+        None,
+        sent(
+            &App::new(Algorithm::ES256),
+            "POST",
+            &path,
+            Some(users.as_str()),
+        ),
+        sent(&app, "POST", &path, None),
+    ] {
+        let changed = s.change(alice, by_admin(&users, possession), disable);
+        assert_eq!(forbidden(changed), no_key);
+    }
+    // The administrator disables Alice. That says nothing about Mallory, about
+    // new accounts, or about applications.
+    let genuine = || sent(&app, "POST", &path, Some(users.as_str()));
+    let seen = genuine();
+    let something_else = "make something else of a request";
+    let other = s.change(mallory, by_admin(&users, seen.clone()), disable);
+    assert_eq!(forbidden(other), something_else);
+    let mut new = User::new(alice.tenant_id, "new".into(), START);
+    new.password_hash = Some(s.p.hasher.hash(PASSWORD).unwrap());
+    let create = |possession| {
+        s.asks()
+            .change_user(None, Box::new(new.clone()), by_admin(&users, possession))
+    };
+    // Nor does it say anything about her e-mail address.
+    let mail = |u: &mut User| u.email = Some("mallory@evil.example".into());
+    let changed = s.change(alice, by_admin(&users, seen.clone()), mail);
+    assert_eq!(forbidden(changed), something_else);
+    assert_eq!(forbidden(create(seen.clone())), something_else);
+    // Pretending that it was sent somewhere else breaks the signature.
+    let mut moved = seen.clone().unwrap();
+    moved.path = format!("/admin/v1/users/{}/disable", mallory.id);
+    let moved = s.change(mallory, by_admin(&users, Some(moved)), disable);
+    assert_eq!(forbidden(moved), no_key);
+    // It works for what it is for, and again if that has to be repeated.
+    for _ in 0..2 {
+        s.change(alice, by_admin(&users, seen.clone()), disable)
+            .unwrap();
+    }
+    // Only looking is not changing.
+    let look = format!("/admin/v1/users/{}/", alice.id);
+    let look = sent(&app, "GET", &look, Some(users.as_str()));
+    let changed = s.change(alice, by_admin(&users, look), disable);
+    assert_eq!(forbidden(changed), something_else);
+    // Kept for later.
+    let kept = genuine();
+    s.clock.advance(61);
+    let changed = s.change(alice, by_admin(&users, kept), disable);
+    assert_eq!(changed.unwrap_err(), Refusal::Expired);
+
+    // One request makes one new account.
+    let one = sent(&app, "POST", "/admin/v1/users", Some(users.as_str()));
+    for _ in 0..2 {
+        create(one.clone()).unwrap();
+    }
+    let mut another = new.clone();
+    another.id = UserId::generate();
+    let another = s
+        .asks()
+        .change_user(None, Box::new(another), by_admin(&users, one));
+    assert_eq!(forbidden(another), something_else);
+    // One request, one new role, with the token for those.
+    let roles = token(&s.admin, "iams:admin:roles");
+    let role = |name: &str, possession| {
+        let role = Role {
+            id: RoleId::generate(),
+            name: name.into(),
+            card: Default::default(),
+            ..s.helpdesk_role.clone()
+        };
+        s.asks().sign_role(role, by_admin(&roles, possession))
+    };
+    let give = format!("/admin/v1/users/{}/roles", alice.id);
+    let give = sent(&app, "POST", &give, Some(roles.as_str()));
+    assert_eq!(forbidden(role("x", give)), something_else);
+    let one = sent(&app, "POST", "/admin/v1/roles", Some(roles.as_str()));
+    role("x", one.clone()).unwrap();
+    assert_eq!(forbidden(role("y", one)), something_else);
+
+    // The account API is for one's own account, whatever the path says.
+    let own = token(mallory, "iams:account");
+    let caller = |path: &str| {
+        proof(Caller {
+            token: own.clone(),
+            user: mallory.clone(),
+            roles: Vec::new(),
+            ticket: None,
+            possession: sent(&app, "POST", path, Some(own.as_str())),
+        })
+    };
+    let out = |u: &mut User| u.revoke_access_tokens(START + 100);
+    let changed = s.change(mallory, caller("/admin/v1/users"), out);
+    assert_eq!(forbidden(changed), something_else);
+    s.change(mallory, caller("/account/v1/sessions/revoke"), out)
+        .unwrap();
+}
+
+/// What the administrators of this organisation have to use.
+/// The server looks at the time itself. If it no longer does, the authority
+/// still will.
+#[tokio::test]
+async fn an_administrators_refresh_token_does_not_keep() {
+    let s = site().await;
+    let get = |user: &User, scope: &str| {
+        let code = s.code(user, &["openid", "offline_access", scope]);
+        let tokens = s.redeem(&code, user, &s.console).unwrap();
+        tokens.refresh.unwrap()
+    };
+    let refresh = |fresh: &FreshRefreshToken, user: &User| {
+        let (grant, token) = (fresh.grant.clone(), fresh.token.clone());
+        let (user, client) = (Box::new(user.clone()), s.console.clone());
+        let scopes = vec!["openid".to_string()];
+        let answer = s
+            .asks()
+            .refresh(grant, token, scopes, user, client, Sender::default());
+        answer.map(|t| t.refresh.unwrap())
+    };
+    let (admin, bob) = (
+        get(&s.admin, "iams:admin:users"),
+        get(&s.user, "iams:account"),
+    );
+    s.clock.advance(15 * 60 - 1);
+    let next = refresh(&admin, &s.admin).unwrap();
+    s.clock.advance(15 * 60);
+    assert_eq!(refresh(&next, &s.admin).unwrap_err(), Refusal::Expired);
+    refresh(&bob, &s.user).unwrap();
+
+    // Nor does using it all the time make it last longer than the session.
+    let mut latest = get(&s.admin, "iams:admin:users");
+    let end = s.clock.now() + s.p.config.admin_session_max_age;
+    while s.clock.now() + 600 < end {
+        s.clock.advance(600);
+        latest = refresh(&latest, &s.admin).unwrap();
+    }
+    s.clock.advance(600);
+    assert_eq!(refresh(&latest, &s.admin).unwrap_err(), Refusal::Expired);
+}
+
+#[tokio::test]
+async fn the_authority_insists_on_passkeys_and_keys() {
+    let mut s = site().await;
+    let alice = s.user.clone();
+    let disable = |u: &mut User| u.status = UserStatus::Disabled;
+    let caller = s.caller(&s.admin, "iams:admin:users", &[&s.admin_role]);
+    s.change(&alice, proof(caller.clone()), disable).unwrap();
+    s.h.p.config.admin_requires_passkey = true;
+    s.h.apply_settings();
+    let changed = s.change(&alice, proof(caller.clone()), disable);
+    assert_eq!(forbidden(changed), "administrate without a passkey");
+    s.h.p.config.admin_requires_passkey = false;
+    s.h.p.config.admin_requires_dpop = true;
+    s.h.apply_settings();
+    let changed = s.change(&alice, proof(caller), disable);
+    assert_eq!(forbidden(changed), "use a token without its key");
+    let code = s.code(&s.admin, &["openid", "iams:admin:users"]);
+    let tokens = s.redeem(&code, &s.admin, &s.console);
+    assert_eq!(tokens.unwrap_err(), Refusal::Wrong("no key".into()));
+    // Everyone else can go on as before.
+    s.token(&s.admin, "iams:account");
+}
+
 /// Someone has Alice's token for the account API, perhaps from an unlocked
 /// phone.
 #[tokio::test]
@@ -893,6 +1112,7 @@ async fn a_token_alone_does_not_remove_the_second_factor() {
             user: alice.clone(),
             roles: Vec::new(),
             ticket,
+            possession: None,
         };
         s.change(&alice, proof(caller), |u| u.mfa.totp = None)
     };

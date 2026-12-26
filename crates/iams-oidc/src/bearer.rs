@@ -1,13 +1,18 @@
 //! Bearer token authentication for IAMS's own APIs, and UserInfo.
 
+use iams_audit::{Event, Outcome};
 use iams_core::model::{Role, User};
 use iams_crypto::Secret;
+use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::jwt::{self, JwtError, Validation};
 use serde_json::{Value, json};
 
-use crate::authority::{Caller, Proof};
+use crate::authority::{Caller, Possession, Proof, Sender, network_of};
 use crate::claims::AccessClaims;
-use crate::{Provider, ProviderError, SCOPE_EMAIL, SCOPE_OPENID, SCOPE_PROFILE};
+use crate::{
+    ADMIN_SCOPES, Provider, ProviderError, SCOPE_EMAIL, SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
+    alert,
+};
 
 /// Why a bearer token was refused (RFC 6750 §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +27,10 @@ pub enum BearerError {
     Revoked,
     /// Valid token without the required scope.
     InsufficientScope(&'static str),
+    /// The token goes with a key, and the caller hasn't shown to have it.
+    Possession(DpopError),
+    /// An administrator's token, used from another network.
+    Elsewhere,
 }
 
 impl BearerError {
@@ -37,12 +46,16 @@ impl BearerError {
     pub fn challenge(&self) -> String {
         match self {
             Self::Missing => r#"Bearer realm="iams""#.to_string(),
-            Self::InvalidToken(_) | Self::InactiveUser | Self::Revoked => {
+            Self::InvalidToken(_) | Self::InactiveUser | Self::Revoked | Self::Elsewhere => {
                 r#"Bearer realm="iams", error="invalid_token""#.to_string()
             }
             Self::InsufficientScope(scope) => {
                 format!(r#"Bearer realm="iams", error="insufficient_scope", scope="{scope}""#)
             }
+            Self::Possession(_) => format!(
+                r#"DPoP realm="iams", error="invalid_dpop_proof", algs="{}""#,
+                dpop::ALGORITHMS.join(" ")
+            ),
         }
     }
 }
@@ -56,6 +69,8 @@ pub struct Authenticated {
     pub user: User,
     /// The token itself.
     pub token: Secret,
+    /// What came with it to show that the caller has its key.
+    pub possession: Option<Possession>,
 }
 
 impl Authenticated {
@@ -73,22 +88,42 @@ impl Authenticated {
             user: self.user.clone(),
             roles,
             ticket,
+            possession: self.possession.clone(),
         }))
     }
 
     /// Whether the sign-in included a second factor (a passkey counts).
     pub fn used_mfa(&self) -> bool {
-        self.claims.amr.iter().any(|m| m == "mfa")
+        self.claims.used_mfa()
     }
 }
 
-/// Extract the token from an `Authorization` header value.
-pub fn bearer_token(header: Option<&str>) -> Option<&str> {
+/// What a request brings along to show who is calling.
+#[derive(Debug, Clone, Default)]
+pub struct Presented<'a> {
+    /// The `Authorization` header.
+    pub authorization: Option<&'a str>,
+    /// Where it came from.
+    pub sender: Sender,
+}
+
+impl<'a> From<Option<&'a str>> for Presented<'a> {
+    fn from(authorization: Option<&'a str>) -> Self {
+        Self {
+            authorization,
+            sender: Sender::default(),
+        }
+    }
+}
+
+/// The token in an `Authorization` header value, and whether it says that the
+/// token goes with a key (RFC 9449, section 7.1).
+pub fn access_token(header: Option<&str>) -> Option<(&str, bool)> {
     let (scheme, token) = header?.trim().split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then(|| token.trim())
-        .filter(|t| !t.is_empty())
+    let has_key = scheme.eq_ignore_ascii_case("dpop");
+    (has_key || scheme.eq_ignore_ascii_case("bearer"))
+        .then(|| (token.trim(), has_key))
+        .filter(|(t, _)| !t.is_empty())
 }
 
 impl Provider {
@@ -111,10 +146,14 @@ impl Provider {
     /// and a user who still exists, is active and belongs to the token's tenant.
     pub async fn authenticate_bearer(
         &self,
-        authorization: Option<&str>,
+        presented: impl Into<Presented<'_>>,
         required_scope: &'static str,
     ) -> Result<Result<Authenticated, BearerError>, ProviderError> {
-        let Some(token) = bearer_token(authorization) else {
+        let Presented {
+            authorization,
+            sender,
+        } = presented.into();
+        let Some((token, has_key)) = access_token(authorization) else {
             return Ok(Err(BearerError::Missing));
         };
         let claims = match self.verify_access_token(token) {
@@ -135,22 +174,96 @@ impl Provider {
         if !claims.has_scope(required_scope) {
             return Ok(Err(BearerError::InsufficientScope(required_scope)));
         }
+        // The token is genuine. Whether it was given to the caller is another
+        // question.
+        if let Err(e) = self.belongs_to(&claims, token, has_key, &sender) {
+            self.report_stolen(&claims, &user, &e, sender.ip).await?;
+            return Ok(Err(e));
+        }
         Ok(Ok(Authenticated {
             claims,
             user,
             token: token.into(),
+            possession: sender.possession,
         }))
+    }
+
+    fn belongs_to(
+        &self,
+        claims: &AccessClaims,
+        token: &str,
+        has_key: bool,
+        sender: &Sender,
+    ) -> Result<(), BearerError> {
+        let refused = |e| Err(BearerError::Possession(e));
+        match (&claims.cnf, &sender.possession) {
+            (Some(cnf), Some(possession)) if has_key => {
+                let now = self.now();
+                let (issuer, admin_url) = (&self.config.issuer, &self.config.admin_url);
+                let proof = possession
+                    .verify(issuer, admin_url.as_deref(), Some(token), now)
+                    .map_err(BearerError::Possession)?;
+                if proof.key != cnf.jkt {
+                    return refused(DpopError::BadSignature);
+                }
+                if !self.seen.first_time(&proof.id, proof.expires, now) {
+                    return refused(DpopError::UsedBefore);
+                }
+            }
+            // As an ordinary token, or without a proof, from somebody who has
+            // no key.
+            (Some(_), _) => return refused(DpopError::Malformed),
+            (None, _) if has_key => return refused(DpopError::Malformed),
+            (None, _) => {}
+        }
+        let here = || sender.ip.as_deref().and_then(network_of);
+        if self.config.admin_same_network == SameNetwork::Always
+            && claims.net.is_some()
+            && claims.net != here()
+        {
+            return Err(BearerError::Elsewhere);
+        }
+        Ok(())
+    }
+
+    /// Someone has a genuine token that isn't theirs. The owner should know,
+    /// but not a thousand times.
+    async fn report_stolen(
+        &self,
+        claims: &AccessClaims,
+        user: &User,
+        why: &BearerError,
+        ip: Option<String>,
+    ) -> Result<(), ProviderError> {
+        let why = match why {
+            BearerError::Elsewhere => "another network".to_string(),
+            BearerError::Possession(e) => e.to_string(),
+            _ => return Ok(()),
+        };
+        self.record(
+            Event::new(&claims.client_id, "oauth.token_refused", Outcome::Denied)
+                .tenant(user.tenant_id)
+                .target(user.id)
+                .ip(ip.clone())
+                .detail("reason", why)
+                .detail("jti", &claims.jti),
+        )?;
+        let once = format!("elsewhere {}", claims.jti);
+        let until = claims.exp + self.config.leeway;
+        let for_admins = ADMIN_SCOPES.iter().any(|s| claims.has_scope(s));
+        if for_admins && self.seen.first_time(&once, until, self.now()) {
+            let kind = alert::AlertKind::TokenElsewhere;
+            self.alert(user, kind, &alert::Visitor::from(ip)).await;
+        }
+        Ok(())
     }
 
     /// OIDC UserInfo response for the caller.
     pub async fn userinfo(
         &self,
-        authorization: Option<&str>,
+        presented: impl Into<Presented<'_>>,
     ) -> Result<Result<Value, BearerError>, ProviderError> {
-        let auth = match self
-            .authenticate_bearer(authorization, SCOPE_OPENID)
-            .await?
-        {
+        let auth = match self.authenticate_bearer(presented, SCOPE_OPENID).await? {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
         };
@@ -177,11 +290,12 @@ mod tests {
 
     #[test]
     fn bearer_parsing() {
-        assert_eq!(bearer_token(Some("Bearer abc")), Some("abc"));
-        assert_eq!(bearer_token(Some("bearer   abc ")), Some("abc"));
-        assert_eq!(bearer_token(Some("Basic abc")), None);
-        assert_eq!(bearer_token(Some("Bearer ")), None);
-        assert_eq!(bearer_token(None), None);
+        assert_eq!(access_token(Some("Bearer abc")), Some(("abc", false)));
+        assert_eq!(access_token(Some("bearer   abc ")), Some(("abc", false)));
+        assert_eq!(access_token(Some("DPoP abc")), Some(("abc", true)));
+        assert_eq!(access_token(Some("Basic abc")), None);
+        assert_eq!(access_token(Some("Bearer ")), None);
+        assert_eq!(access_token(None), None);
     }
 
     #[test]

@@ -1,0 +1,162 @@
+//! Secrets that IAMS gives out for longer than a few minutes.
+//!
+//! They end up in configuration files, chats and logs, and people who break in
+//! search for exactly that. So they are easy to recognise: a prefix says what
+//! it is, and a checksum that it really is one. Tools that look for leaked
+//! secrets can then report them without false alarms, which is why GitHub and
+//! others use the same construction.
+//!
+//! ```text
+//! iams_cs_ 9mXq...43 letters and digits... 0Zk3Tq
+//!          └── 256 random bits ──────────┘ └ CRC-32
+//! ```
+//!
+//! The checksum is no protection: anybody can compute it.
+
+use std::ops::Range;
+
+use crate::random;
+
+const DIGITS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// 62^43 is a little more than 2^256.
+const BODY: usize = 43;
+/// 62^6 is more than 2^32.
+const CHECKSUM: usize = 6;
+
+/// What a secret is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Shows that a request comes from a certain application.
+    ClientSecret,
+    /// Keeps somebody signed in to an application.
+    RefreshToken,
+}
+
+impl Kind {
+    /// Every kind.
+    pub const ALL: [Self; 2] = [Self::ClientSecret, Self::RefreshToken];
+
+    /// How such a secret begins.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::ClientSecret => "iams_cs_",
+            Self::RefreshToken => "iams_rt_",
+        }
+    }
+
+    /// In words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ClientSecret => "IAMS client secret",
+            Self::RefreshToken => "IAMS refresh token",
+        }
+    }
+
+    /// A new one.
+    pub fn generate(self) -> String {
+        let mut text = self.prefix().to_string();
+        while text.len() < self.prefix().len() + BODY {
+            for byte in *random::bytes::<64>() {
+                // 248 is the last multiple of 62: beyond it, some digits would
+                // be more likely than others.
+                if byte < 248 && text.len() < self.prefix().len() + BODY {
+                    text.push(char::from(DIGITS[usize::from(byte % 62)]));
+                }
+            }
+        }
+        let checksum = checksum(text.as_bytes());
+        text.push_str(&checksum);
+        text
+    }
+}
+
+/// CRC-32 (IEEE 802.3) in base 62.
+fn checksum(text: &[u8]) -> String {
+    let mut crc = u32::MAX;
+    for byte in text {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    let mut rest = !crc;
+    let mut digits = [b'0'; CHECKSUM];
+    for digit in digits.iter_mut().rev() {
+        *digit = DIGITS[(rest % 62) as usize];
+        rest /= 62;
+    }
+    String::from_utf8_lossy(&digits).into_owned()
+}
+
+/// The secret that `text` begins with, and how long it is.
+pub fn at_start(text: &[u8]) -> Option<(Kind, Range<usize>)> {
+    let kind = Kind::ALL
+        .into_iter()
+        .find(|k| text.starts_with(k.prefix().as_bytes()))?;
+    let signed = kind.prefix().len() + BODY;
+    let whole = text.get(..signed + CHECKSUM)?;
+    let (rest, given) = whole.split_at(signed);
+    let letters = rest[kind.prefix().len()..].iter();
+    let right = letters.copied().all(|b| b.is_ascii_alphanumeric())
+        && checksum(rest).as_bytes() == given
+        // Not only the beginning of something longer.
+        && !text.get(whole.len()).is_some_and(u8::is_ascii_alphanumeric);
+    right.then_some((kind, 0..whole.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_the_common_one() {
+        // The check value in every catalogue of CRCs: 0xCBF43926.
+        let mut value = 0xCBF4_3926_u32;
+        let mut digits = Vec::new();
+        for _ in 0..CHECKSUM {
+            digits.insert(0, DIGITS[(value % 62) as usize]);
+            value /= 62;
+        }
+        assert_eq!(checksum(b"123456789").as_bytes(), digits);
+    }
+
+    #[test]
+    fn new_ones_are_recognised_and_changed_ones_are_not() {
+        let mut seen = std::collections::HashSet::new();
+        for kind in Kind::ALL {
+            for _ in 0..200 {
+                let secret = kind.generate();
+                assert_eq!(secret.len(), 57);
+                let found = at_start(secret.as_bytes());
+                assert_eq!(found, Some((kind, 0..57)));
+                let in_text = format!("{secret}\", next");
+                assert_eq!(at_start(in_text.as_bytes()), found);
+                for i in 0..secret.len() {
+                    let mut other = secret.clone().into_bytes();
+                    other[i] = if other[i] == b'x' { b'y' } else { b'x' };
+                    assert_eq!(at_start(&other), None);
+                }
+                for other in [&secret[..56], &secret[1..], &format!("{secret}x")] {
+                    assert_eq!(at_start(other.as_bytes()), None);
+                }
+                assert!(seen.insert(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn every_digit_is_as_likely_as_the_others() {
+        let mut counts = [0u32; 62];
+        for _ in 0..2000 {
+            let secret = Kind::ClientSecret.generate();
+            for b in &secret.as_bytes()[8..8 + BODY] {
+                counts[DIGITS.iter().position(|d| d == b).unwrap()] += 1;
+            }
+        }
+        // 86,000 digits, 1387 of each on average, give or take 37.
+        assert!(
+            counts.iter().all(|n| (1130..1650).contains(n)),
+            "{counts:?}"
+        );
+    }
+}

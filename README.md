@@ -272,6 +272,56 @@ These limits apply to everybody, including full administrators:
 | `admin_session_max_age_secs` | 8 hours | Then sign in again, even to look |
 | `step_up_max_age_secs` | 10 minutes | Changes need a sign-in this recent |
 | `admin_changes_per_hour` | 60 | Per administrator; raise it for bulk imports |
+| `admin_same_network` | `true` | An administrator's tokens only work in the network they were issued to |
+| `admin_idle_max_secs` | 15 minutes | Then an admin tool can't get another token without a new sign-in |
+| `admin_require_passkey` | `false` | The admin API only accepts sign-ins with a passkey |
+| `admin_require_dpop` | `false` | Admin tokens only go to applications with a key of their own |
+
+### Make stolen administrator sign-ins useless
+
+Attackers often don't break in, they sign in, with a password from a fake page or
+a token copied from a browser, a log or a support file. IAMS assumes that this
+will happen to an administrator:
+
+- **Turn on `admin_require_passkey`** once every administrator has a passkey,
+  better two. A passkey can't be typed into a fake page. The Australian
+  Information Security Manual asks for this kind of sign-in for privileged users.
+- **A copied token doesn't work somewhere else.** Tokens for the admin API are
+  tied to the network that the administrator signed in from (the first three
+  numbers of an IPv4 address, the first 48 bits of an IPv6 address). Whoever
+  tries gets nothing, and the administrator gets an e-mail with a button to end
+  the sign-in. Administrators who change networks sign in again. If yours do so all
+  the time, for example because their connection switches between IPv4 and IPv6,
+  set `admin_same_network = false`. With `admin_bind`, which people reach over
+  another network than the sign-in page, only the renewal of tokens is tied.
+- **A copied token doesn't work without the application's key**, if the application
+  has one. This is called DPoP (RFC 9449), and many OpenID Connect libraries can
+  do it. IAMS supports it for every application, and `admin_require_dpop` makes
+  it a condition for the admin API. Such an application signs each request, so
+  not even an intruder inside the server can turn a request about one account
+  into a change to another. If administrators reach the admin API at an address
+  of its own, set `admin_url` to it.
+
+### Find secrets before somebody else does
+
+Those who get into a network look for API keys, tokens and passwords in scripts,
+logs, backups and source code. Look first:
+
+```sh
+iams find-secrets /etc /srv /var/log /home     # files and folders
+journalctl -u my-app | iams find-secrets -     # or anything else
+```
+
+It finds client secrets and refresh tokens of IAMS, tokens that are still valid,
+keys of AWS, GitHub, GitLab, Slack, Google, Stripe and others, private keys, and
+addresses with a password in them. It says where, never what, and fails if there is anything, so that
+it can run every night or before each release. It doesn't look into compressed
+files, or for passwords that look like any other word.
+
+Client secrets start with `iams_cs_` and refresh tokens with `iams_rt_`,
+followed by a checksum. Other scanners can find them with
+`iams_(cs|rt)_[0-9A-Za-z]{49}`. Replace a secret that turned up somewhere with
+`POST /clients/{id}/rotate-secret`: deleting the file is not enough.
 
 ### Limit what a break-in gets
 
@@ -397,6 +447,12 @@ process at a time writes to the audit log.
     copies of the keys.
 12. IAMS now closes private files in `data_dir` that other users of the machine
     could read, and says which.
+13. **Administrators sign in again when they change networks**, or when their tool
+    hasn't asked for a new token for 15 minutes. See `admin_same_network` and
+    `admin_idle_max_secs`. Behind a reverse proxy, set `trusted_proxies`, or
+    everybody seems to come from the same network.
+14. New client secrets and refresh tokens are 57 characters long. Old client
+    secrets go on working.
 
 ### Connect an application
 
@@ -407,7 +463,7 @@ from `/.well-known/openid-configuration`.
 | --- | --- |
 | Discovery | `GET /.well-known/openid-configuration` |
 | Authorization | `GET /authorize` (`response_type=code`, PKCE S256 required) |
-| Token | `POST /token` (`client_secret_basic`, `client_secret_post` or `none` for public clients) |
+| Token | `POST /token` (`client_secret_basic`, `client_secret_post` or `none` for public clients; with a `DPoP` header, the tokens go with that key) |
 | UserInfo | `GET` / `POST /userinfo` |
 | JWKS | `GET /jwks.json` |
 | Revocation | `POST /revoke` |
@@ -434,8 +490,9 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
 | `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
-Refusals say what to do: `mfa_required` and `login_required` mean sign in again,
-`too_many_changes` means wait.
+Refusals say what to do: `mfa_required`, `passkey_required` and `login_required`
+mean sign in again, `too_many_changes` means wait, and `invalid_dpop_proof` that
+the application has to sign its requests.
 
 Every action *on* another account also requires the caller to hold all of that
 account's permissions, and nobody can grant a permission they don't hold.
@@ -462,6 +519,7 @@ iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP te
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
+iams find-secrets     PATH...        look for API keys, tokens and passwords in files
 iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
 iams sign-records     -c iams.toml   show what is in the store without a signature (--accept: sign it)
 ```

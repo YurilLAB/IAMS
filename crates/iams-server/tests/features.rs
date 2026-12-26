@@ -312,8 +312,7 @@ async fn helpdesk_mfa_reset_is_guarded() {
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     // A stale admin session (refreshed long after sign-in) is refused.
-    t.clock.advance(3600);
-    let stale = refresh(&t, admin_tokens["refresh_token"].as_str().unwrap()).await;
+    let stale = keep_using(&t, admin_tokens, 3600).await;
     let r = send(
         &t,
         api(

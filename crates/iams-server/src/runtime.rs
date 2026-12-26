@@ -11,7 +11,7 @@ use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Rules, Signed};
-use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
+use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use jiff::tz::TimeZone;
 
@@ -265,6 +265,15 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.passkeys = sec.passkeys;
     pc.admin_requires_mfa = sec.admin_require_mfa;
     pc.admin_session_max_age = sec.admin_session_max_age_secs;
+    pc.admin_requires_passkey = sec.admin_require_passkey;
+    pc.admin_requires_dpop = sec.admin_require_dpop;
+    pc.admin_idle_max = sec.admin_idle_max_secs;
+    pc.admin_url.clone_from(&cfg.server.admin_url);
+    pc.admin_same_network = match (sec.admin_same_network, cfg.server.admin_bind) {
+        (false, _) => SameNetwork::Off,
+        (true, Some(_)) => SameNetwork::ToRefresh,
+        (true, None) => SameNetwork::Always,
+    };
     pc.lockout = LockoutPolicy {
         max_failures: sec.lockout_max_failures,
         lock_secs: sec.lockout_secs,
@@ -400,6 +409,7 @@ pub async fn build(
         }
     };
     let provider = Provider {
+        seen: Arc::default(),
         breached: password_screen(cfg)?,
         screened: Arc::default(),
         alerts: mailer

@@ -26,6 +26,7 @@ use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, Store, StoreError};
 use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
+use serde::{Deserialize, Serialize};
 
 use authority::{Authority, Proof, Refusal, Which};
 
@@ -39,6 +40,7 @@ pub mod introspect;
 pub mod login;
 pub mod passkey;
 pub mod screened;
+pub mod seen;
 pub mod token;
 
 /// Standard OIDC scope.
@@ -101,6 +103,18 @@ pub enum SignInAlerts {
     Every,
 }
 
+/// Whether an administrator's tokens are good in one network only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SameNetwork {
+    /// They work anywhere.
+    Off,
+    /// They are only renewed there. For an admin API with an address of its
+    /// own, which sees administrators come from somewhere else.
+    ToRefresh,
+    /// They only work there.
+    Always,
+}
+
 /// Tunables. Defaults are conservative.
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
@@ -145,6 +159,18 @@ pub struct ProviderConfig {
     /// The admin API stops accepting a sign-in after this many seconds, even
     /// if its tokens are refreshed. Changes need `step_up_max_age`.
     pub admin_session_max_age: u64,
+    /// The admin API only accepts sign-ins with a passkey.
+    pub admin_requires_passkey: bool,
+    /// Only applications with a key of their own (RFC 9449) get tokens for the
+    /// admin API.
+    pub admin_requires_dpop: bool,
+    /// Whether tokens for the admin API are tied to a network.
+    pub admin_same_network: SameNetwork,
+    /// A refresh token for the admin API that isn't used for this many seconds
+    /// expires.
+    pub admin_idle_max: u64,
+    /// The address of the admin API, if it isn't that of the issuer.
+    pub admin_url: Option<String>,
 }
 
 impl ProviderConfig {
@@ -168,6 +194,11 @@ impl ProviderConfig {
             sign_in_alerts: SignInAlerts::default(),
             admin_requires_mfa: true,
             admin_session_max_age: 8 * 60 * 60,
+            admin_requires_passkey: false,
+            admin_requires_dpop: false,
+            admin_same_network: SameNetwork::Always,
+            admin_idle_max: 15 * 60,
+            admin_url: None,
         }
     }
 }
@@ -230,6 +261,8 @@ pub struct Provider {
     pub breached: Option<Arc<dyn PasswordScreen>>,
     /// Answers from `breached` that are still good.
     pub screened: Arc<screened::Screened>,
+    /// Proofs that have been used, and stolen tokens that were reported.
+    pub seen: Arc<seen::Seen>,
     /// Where security alerts go, if anywhere.
     pub alerts: Option<Arc<dyn alert::AlertSink>>,
     /// Settings.

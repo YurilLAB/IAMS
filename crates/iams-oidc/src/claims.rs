@@ -29,12 +29,41 @@ pub struct AccessClaims {
     /// Authentication methods used (RFC 8176).
     #[serde(default)]
     pub amr: Vec<String>,
+    /// The key of the application, if it has one (RFC 9449). The token is no
+    /// good without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<Confirmation>,
+    /// For administrators: the network that the token was issued to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
+}
+
+/// Which key goes with a token (RFC 7800).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    /// Its fingerprint (RFC 7638).
+    pub jkt: String,
 }
 
 impl AccessClaims {
     /// Whether `scope` was granted.
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scope.split(' ').any(|s| s == scope)
+    }
+
+    /// Whether the sign-in included a second factor (a passkey counts).
+    pub fn used_mfa(&self) -> bool {
+        self.used("mfa")
+    }
+
+    /// Whether it was with a passkey, the one factor that can't be given to a
+    /// fake sign-in page.
+    pub fn used_passkey(&self) -> bool {
+        self.used("hwk") || self.used("swk")
+    }
+
+    fn used(&self, method: &str) -> bool {
+        self.amr.iter().any(|m| m == method)
     }
 }
 

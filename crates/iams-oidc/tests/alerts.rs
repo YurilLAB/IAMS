@@ -255,10 +255,10 @@ async fn a_stolen_recovery_code_is_reported_and_undone() {
     // One click ends the thief's session...
     h.clock.advance(60);
     let bearer = format!("Bearer {}", stolen.access_token);
-    assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_ok());
+    assert!(h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_ok());
     let opened = h.p.sign_out_from_alert(&link, None).await.unwrap().unwrap();
     assert_eq!(opened.user.username, "alice");
-    assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_err());
+    assert!(h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_err());
     let refresh = TokenRequest {
         grant_type: Some("refresh_token".into()),
         refresh_token: stolen.refresh_token.map(Into::into),
@@ -554,9 +554,9 @@ async fn changing_the_password_ends_sign_ins_made_since_the_sign_out() {
     h.clock.advance(5);
     let back = sign_in(&h, PASSWORD, browser("thief")).await;
     let bearer = format!("Bearer {}", back.access_token);
-    assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_ok());
+    assert!(h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_ok());
     secure(&h, &link, PASSWORD, true).await;
-    assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_err());
+    assert!(h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -636,7 +636,7 @@ async fn accounts_without_a_password_can_still_be_signed_out() {
             .unwrap();
     assert!(!link.has_password());
     let bearer = format!("Bearer {}", t.access_token);
-    assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_err());
+    assert!(h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_err());
     assert_eq!(
         secure(&h, &inbox.token(), "", false).await,
         Secured::Expired

@@ -23,13 +23,23 @@
 //! What remains is described in `docs/THREAT_MODEL.md`: an intruder can act as
 //! the people who sign in *while* they are in the server.
 
+use std::net::IpAddr;
+
 use iams_core::UserId;
 use iams_core::model::{OAuthClient, Role, User};
+use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
 
 mod guarded;
 mod local;
 pub mod records;
+
+/// Why an application doesn't get tokens. Also for the log.
+pub(crate) mod reason {
+    pub(crate) const NO_KEY: &str = "no key";
+    pub(crate) const OTHER_KEY: &str = "another key";
+    pub(crate) const OTHER_NETWORK: &str = "another network";
+}
 
 pub use guarded::GuardedStore;
 pub use local::{LocalAuthority, Mark, Rules, Signed};
@@ -103,6 +113,75 @@ pub enum Proof {
     },
 }
 
+/// What an application with a key of its own sends along (RFC 9449), to show
+/// that it isn't somebody who only has a copy of its token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Possession {
+    /// The `DPoP` header.
+    pub proof: String,
+    /// HTTP method of the request.
+    pub method: String,
+    /// Path of the request, from the root of the server.
+    pub path: String,
+}
+
+impl Possession {
+    /// Check it. `token` is the access token sent along. The admin API can have
+    /// an address of its own.
+    pub fn verify(
+        &self,
+        issuer: &str,
+        admin_url: Option<&str>,
+        token: Option<&str>,
+        now: u64,
+    ) -> Result<dpop::Proof, DpopError> {
+        let base = match admin_url {
+            Some(url) if self.path.starts_with("/admin/") => url,
+            _ => issuer,
+        };
+        let request = dpop::Request {
+            method: &self.method,
+            url: &format!("{base}{}", self.path),
+            access_token: token,
+            now,
+        };
+        dpop::verify(&self.proof, &request)
+    }
+}
+
+/// Where a request came from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Sender {
+    /// Client address.
+    pub ip: Option<String>,
+    /// If the application has a key.
+    pub possession: Option<Possession>,
+}
+
+impl From<Option<String>> for Sender {
+    fn from(ip: Option<String>) -> Self {
+        Self {
+            ip,
+            possession: None,
+        }
+    }
+}
+
+/// The network that an address belongs to, as far as one can tell: an
+/// address may change from one request to the next, its first half rarely does.
+pub fn network_of(ip: &str) -> Option<String> {
+    Some(match ip.parse::<IpAddr>().ok()?.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, c, ..] = ip.segments();
+            format!("{a:x}:{b:x}:{c:x}::/48")
+        }
+    })
+}
+
 /// Who is calling an API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Caller {
@@ -115,6 +194,8 @@ pub struct Caller {
     pub roles: Vec<Role>,
     /// For a password or code they gave with the call.
     pub ticket: Option<String>,
+    /// If their application has a key.
+    pub possession: Option<Possession>,
 }
 
 /// A sign-in has begun.
@@ -175,6 +256,8 @@ pub struct Tokens {
     pub id_token: Option<String>,
     /// If `offline_access` was granted.
     pub refresh: Option<FreshRefreshToken>,
+    /// They are no good without the application's key.
+    pub has_key: bool,
 }
 
 /// A new refresh token.
@@ -329,7 +412,7 @@ questions! {
         redirect_uri: String,
         user: Box<User>,
         client: OAuthClient,
-        ip: Option<String>,
+        sender: Sender,
     ) -> Tokens;
 
     /// Tokens for a refresh token.
@@ -339,7 +422,7 @@ questions! {
         scopes: Vec<String>,
         user: Box<User>,
         client: OAuthClient,
-        ip: Option<String>,
+        sender: Sender,
     ) -> Tokens;
 
     /// Sign a new or changed account. A password hash that is not sealed yet

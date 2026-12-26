@@ -182,6 +182,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
     store.create_client(portal.unwrap()).await.unwrap();
 
     let provider = Provider {
+        seen: Arc::default(),
         store: store.clone(),
         authority: authority.clone(),
         keys: keys.clone(),
@@ -351,6 +352,15 @@ pub async fn submit_password(t: &T, f: &Flow, user: &str, pw: &str) -> Resp {
 }
 
 pub async fn exchange(t: &T, f: &Flow, location: &str) -> Value {
+    let r = send(t, exchange_request(t, f, location)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.header(header::CACHE_CONTROL), "no-store");
+    assert_eq!(r.header(header::PRAGMA), "no-cache");
+    r.json()
+}
+
+/// What the application sends to get its tokens.
+pub fn exchange_request(t: &T, f: &Flow, location: &str) -> Request<Body> {
     assert!(location.starts_with(REDIRECT), "{location}");
     let url = url::Url::parse(location).unwrap();
     let get = |k: &str| {
@@ -360,24 +370,16 @@ pub async fn exchange(t: &T, f: &Flow, location: &str) -> Value {
     };
     assert_eq!(get("state").as_deref(), Some("xyz"));
     assert_eq!(get("iss").as_deref(), Some(ISSUER));
-    let r = send(
-        t,
-        post_form(
-            "/token",
-            form(&[
-                ("grant_type", "authorization_code"),
-                ("code", &get("code").unwrap()),
-                ("redirect_uri", REDIRECT),
-                ("code_verifier", &f.verifier),
-            ]),
-            &[(header::AUTHORIZATION, basic(t))],
-        ),
+    post_form(
+        "/token",
+        form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &get("code").unwrap()),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", &f.verifier),
+        ]),
+        &[(header::AUTHORIZATION, basic(t))],
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.header(header::CACHE_CONTROL), "no-store");
-    assert_eq!(r.header(header::PRAGMA), "no-cache");
-    r.json()
 }
 
 /// Password-only sign-in, returning the token response.
@@ -411,8 +413,30 @@ pub async fn user_id(t: &T, name: &str) -> String {
         .to_string()
 }
 
+/// An application that goes on being used for so many seconds.
+pub async fn keep_using(t: &T, tokens: Value, secs: u64) -> Value {
+    let mut tokens = tokens;
+    for _ in 0..secs / 600 {
+        t.clock.advance(600);
+        tokens = refresh(t, tokens["refresh_token"].as_str().unwrap()).await;
+    }
+    tokens
+}
+
 pub async fn refresh(t: &T, refresh_token: &str) -> Value {
-    let r = send(
+    let r = try_refresh(t, refresh_token, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.json()
+}
+
+pub async fn try_refresh(
+    t: &T,
+    refresh_token: &str,
+    extra: &[(header::HeaderName, String)],
+) -> Resp {
+    let mut headers = vec![(header::AUTHORIZATION, basic(t))];
+    headers.extend_from_slice(extra);
+    send(
         t,
         post_form(
             "/token",
@@ -420,12 +444,10 @@ pub async fn refresh(t: &T, refresh_token: &str) -> Value {
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh_token),
             ]),
-            &[(header::AUTHORIZATION, basic(t))],
+            &headers,
         ),
     )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    r.json()
+    .await
 }
 
 /// Store for protocol tests: in-memory by default; a fresh PostgreSQL schema

@@ -123,7 +123,7 @@ async fn revoking_sessions_kills_existing_access_tokens() {
     let rs = add_resource_server(&h, h.user.tenant_id, "api").await;
     let tokens = sign_in_web(&h, "openid").await;
     let bearer = format!("Bearer {}", tokens.access_token);
-    assert!(h.p.userinfo(Some(&bearer)).await.unwrap().is_ok());
+    assert!(h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_ok());
 
     h.clock.advance(5);
     let mut user = h.p.store.user(h.user.id).await.unwrap().unwrap();
@@ -131,7 +131,10 @@ async fn revoking_sessions_kills_existing_access_tokens() {
     h.put_user(user).await;
 
     assert_eq!(
-        h.p.userinfo(Some(&bearer)).await.unwrap().unwrap_err(),
+        h.p.userinfo(Some(bearer.as_str()))
+            .await
+            .unwrap()
+            .unwrap_err(),
         BearerError::Revoked
     );
     let v =
@@ -142,7 +145,7 @@ async fn revoking_sessions_kills_existing_access_tokens() {
     // A new sign-in works again.
     let fresh = sign_in_web(&h, "openid").await;
     assert!(
-        h.p.userinfo(Some(&format!("Bearer {}", fresh.access_token)))
+        h.p.userinfo(Some(format!("Bearer {}", fresh.access_token).as_str()))
             .await
             .unwrap()
             .is_ok()

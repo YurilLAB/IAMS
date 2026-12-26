@@ -173,6 +173,32 @@ async fn register_and_sign_in_over_http() {
 }
 
 #[tokio::test]
+async fn administrators_can_be_made_to_use_a_passkey() {
+    let t = setup_with(|mut s| {
+        s.provider.config.passkeys = PasskeyPolicy::Offer;
+        s.provider.config.admin_requires_passkey = true;
+        s
+    })
+    .await;
+    let users = |tok: &str| api(Method::GET, "/admin/v1/users", tok, None);
+    let scope = "openid iams:admin:users";
+    let typed = sign_in_declining(&t, "helen", scope).await;
+    let r = send(&t, users(&typed)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "passkey_required");
+
+    let a = Authenticator::new(ISSUER);
+    enrol(&t, "admin", &a).await;
+    let admin = load(&t, "admin").await;
+    let f = start_flow(&t, scope).await;
+    let page = submit_password(&t, &f, "admin", PASSWORD).await;
+    let r = use_passkey(&t, &f, &page.body, &admin, &a).await;
+    let tok = access(&exchange(&t, &f, r.header(header::LOCATION)).await);
+    let r = send(&t, users(&tok)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
 async fn incomplete_passkey_forms_are_rejected() {
     let t = setup_passkeys(PasskeyPolicy::Offer).await;
     let (f, _) = start_page(&t).await;

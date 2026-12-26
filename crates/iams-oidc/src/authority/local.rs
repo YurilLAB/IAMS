@@ -11,6 +11,8 @@ use iams_core::model::{ClientKind, OAuthClient, Role, User};
 use iams_core::password::Sealed;
 use iams_core::permission::builtin;
 use iams_core::{Clock, Permission, UserId, rbac};
+use iams_crypto::dpop::{self, DpopError};
+use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
@@ -22,15 +24,17 @@ use serde::{Deserialize, Serialize};
 use super::records::{self, Change, Record, is_genuine};
 use super::{
     Ask, Authority, Caller, CodeUsed, Finished, FreshRefreshToken, LinkClaims, PasskeyAccepted,
-    PasskeyProof, Proof, Refusal, Reply, Requested, Tokens, TotpAccepted, Which,
+    PasskeyProof, Possession, Proof, Refusal, Reply, Requested, Sender, Tokens, TotpAccepted,
+    Which, network_of, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
-use crate::claims::{AccessClaims, IdClaims};
+use crate::claims::{AccessClaims, Confirmation, IdClaims};
+use crate::seen::Seen;
 use crate::{
-    PasskeyPolicy, ProviderConfig, SCOPE_ACCOUNT, SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY,
-    SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL, SCOPE_OFFLINE_ACCESS, SCOPE_OPENID,
-    SCOPE_PROFILE,
+    ADMIN_SCOPES, PasskeyPolicy, ProviderConfig, SCOPE_ACCOUNT, SCOPE_ADMIN_CLIENTS,
+    SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL, SCOPE_OFFLINE_ACCESS,
+    SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
 };
 
 /// What the authority goes by. It learns this once, when it starts.
@@ -50,6 +54,11 @@ pub struct Rules {
     passwordless: bool,
     admin_requires_mfa: bool,
     admin_session_max_age: u64,
+    admin_requires_passkey: bool,
+    admin_requires_dpop: bool,
+    admin_same_network: SameNetwork,
+    admin_idle_max: u64,
+    admin_url: Option<String>,
     /// Wrong passwords and codes per account that are more than the lockout
     /// lets through, and in how many seconds.
     guesses: (u32, u64),
@@ -77,6 +86,11 @@ impl Rules {
             passwordless: config.passkeys != PasskeyPolicy::Off,
             admin_requires_mfa: config.admin_requires_mfa,
             admin_session_max_age: config.admin_session_max_age,
+            admin_requires_passkey: config.admin_requires_passkey,
+            admin_requires_dpop: config.admin_requires_dpop,
+            admin_same_network: config.admin_same_network,
+            admin_idle_max: config.admin_idle_max,
+            admin_url: config.admin_url.clone(),
             // The lockout is what users notice; an administrator may lift it
             // now and then. This is for a server that has stopped counting.
             guesses: (
@@ -154,6 +168,21 @@ struct Grant {
     secret: String,
     /// For codes only.
     code: Option<CodeGrant>,
+    /// Fingerprint of the application's key, if it has one.
+    #[serde(default)]
+    key: Option<String>,
+    /// Where an administrator was when the code was redeemed.
+    #[serde(default)]
+    network: Option<String>,
+    /// A refresh token for the admin API has to be used by then.
+    #[serde(default)]
+    idle_until: Option<u64>,
+}
+
+impl Grant {
+    fn is_for_admins(&self) -> bool {
+        self.scopes.iter().any(|s| ADMIN_SCOPES.contains(&&**s))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,6 +190,66 @@ struct CodeGrant {
     redirect_uri: String,
     code_challenge: String,
     nonce: Option<String>,
+}
+
+/// What a request to an API is for, going by its address.
+enum About<'a> {
+    /// These changes to the caller's own account.
+    Own(&'a BTreeSet<Change>),
+    /// A new record of this kind, with this identifier.
+    New(&'a str, String),
+    /// These changes to an account. The roles are there for their names.
+    Account(UserId, &'a BTreeSet<Change>, &'a [Role]),
+    /// The secret of an application.
+    Client(&'a str),
+}
+
+impl About<'_> {
+    /// Whether this is what the API does at `path`.
+    fn is_at(&self, path: &str) -> bool {
+        match self {
+            Self::Own(_) => path.starts_with("/account/v1/"),
+            Self::New(kind, _) => path == format!("/admin/v1/{kind}"),
+            Self::Account(id, changes, roles) => {
+                let rest = path.strip_prefix("/admin/v1/users/");
+                rest.and_then(|r| r.split_once('/'))
+                    .is_some_and(|(user, what)| {
+                        // As the server reads it, in capitals or not.
+                        user.parse() == Ok(*id)
+                            && changes.iter().all(|c| Self::is_done_by(c, what, roles))
+                    })
+            }
+            Self::Client(id) => path == format!("/admin/v1/clients/{id}/rotate-secret"),
+        }
+    }
+
+    fn is_done_by(change: &Change, what: &str, roles: &[Role]) -> bool {
+        match change {
+            Change::Disabled => what == "disable",
+            Change::Enabled => what == "enable",
+            Change::Email | Change::LinksCut => what == "email",
+            Change::TotpRemoved | Change::PasskeyRemoved | Change::RecoveryCodesCleared => {
+                what == "mfa/reset"
+            }
+            Change::RoleGiven(_) => what == "roles",
+            Change::RoleTaken(id) => what.strip_prefix("roles/").is_some_and(|role| {
+                let named = |r: &Role| r.id == *id && r.name == role;
+                role == id.to_string() || roles.iter().any(named)
+            }),
+            Change::SignedOut | Change::PreviousPasswordExpired => true,
+            _ => false,
+        }
+    }
+
+    /// Repeating a request is fine, as long as it is about the same.
+    fn subject(&self) -> String {
+        match self {
+            Self::Own(changes) => format!("own account: {changes:?}"),
+            Self::New(kind, id) => format!("new {kind}: {id}"),
+            Self::Account(id, changes, _) => format!("{id}: {changes:?}"),
+            Self::Client(id) => format!("secret of {id}"),
+        }
+    }
 }
 
 /// So many in so long.
@@ -280,6 +369,8 @@ pub struct LocalAuthority {
     rules: RwLock<Rules>,
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
+    /// Proofs of possession that have been used for a change.
+    seen: Seen,
     mark: Mutex<Option<Mark>>,
     memory: Mutex<Memory>,
 }
@@ -311,6 +402,7 @@ impl LocalAuthority {
             rules: RwLock::new(rules),
             clock,
             audit,
+            seen: Seen::default(),
             mark: Mutex::default(),
             memory: Mutex::default(),
         }
@@ -783,6 +875,9 @@ impl LocalAuthority {
                 code_challenge: request.code_challenge,
                 nonce: request.nonce,
             }),
+            key: None,
+            network: None,
+            idle_until: None,
         };
         self.log(
             Event::new(user.id.to_string(), "auth.login", Outcome::Success)
@@ -838,7 +933,7 @@ impl LocalAuthority {
         redirect_uri: String,
         user: Box<User>,
         client: OAuthClient,
-        ip: Option<String>,
+        sender: Sender,
     ) -> Result<Tokens, Refusal> {
         let made_up = || Refusal::forbidden("make up a code");
         let mut grant: Grant = self.open(CODE, &grant).ok_or_else(made_up)?;
@@ -854,13 +949,26 @@ impl LocalAuthority {
             return Err(Refusal::Expired);
         }
         grant.exp = self.now() + self.rules.read().refresh_token_ttl;
+        grant.key = self.key_of(&sender)?;
+        if grant.is_for_admins() {
+            let rules = self.rules.read();
+            if rules.admin_requires_dpop && grant.key.is_none() {
+                return Err(Refusal::Wrong(reason::NO_KEY.into()));
+            }
+            // Later than that, nobody lets them in anyway.
+            let end = grant.auth_time.saturating_add(rules.admin_session_max_age);
+            grant.exp = grant.exp.min(end);
+            if rules.admin_same_network != SameNetwork::Off {
+                grant.network = sender.ip.as_deref().and_then(network_of);
+            }
+        }
         let scopes = grant.scopes.clone();
         self.issue(
             grant,
             scopes,
             for_code.nonce,
             &user,
-            ip,
+            sender.ip,
             "authorization_code",
         )
     }
@@ -872,7 +980,7 @@ impl LocalAuthority {
         scopes: Vec<String>,
         user: Box<User>,
         client: OAuthClient,
-        ip: Option<String>,
+        sender: Sender,
     ) -> Result<Tokens, Refusal> {
         let grant: Grant = self
             .open(REFRESH, &grant)
@@ -883,10 +991,41 @@ impl LocalAuthority {
                 "give an application more than it may ask for",
             ));
         }
-        if self.now() >= grant.exp.min(self.password_due_at(&grant)) {
+        let idle_until = grant.idle_until.unwrap_or(u64::MAX);
+        let until = grant.exp.min(idle_until).min(self.password_due_at(&grant));
+        if self.now() >= until {
             return Err(Refusal::Expired);
         }
-        self.issue(grant, scopes, None, &user, ip, "refresh_token")
+        // Whoever has a copy of the token has neither of these.
+        if grant.key.is_some() && self.key_of(&sender)? != grant.key {
+            return Err(Refusal::Wrong(reason::OTHER_KEY.into()));
+        }
+        let network = sender.ip.as_deref().and_then(network_of);
+        let check_network = self.rules.read().admin_same_network != SameNetwork::Off;
+        if check_network && grant.network.is_some() && network != grant.network {
+            return Err(Refusal::Wrong(reason::OTHER_NETWORK.into()));
+        }
+        self.issue(grant, scopes, None, &user, sender.ip, "refresh_token")
+    }
+
+    /// The key that the sender of a token request has shown to have.
+    fn key_of(&self, sender: &Sender) -> Result<Option<String>, Refusal> {
+        let Some(possession) = &sender.possession else {
+            return Ok(None);
+        };
+        // Used twice, it would be with a code or refresh token that was used
+        // twice, and that is noticed.
+        let proof = self.verify_possession(possession, None);
+        Ok(Some(proof.map_err(|e| Refusal::Wrong(e.to_string()))?.key))
+    }
+
+    fn verify_possession(
+        &self,
+        possession: &Possession,
+        token: Option<&str>,
+    ) -> Result<dpop::Proof, DpopError> {
+        let rules = self.rules.read();
+        possession.verify(&rules.issuer, rules.admin_url.as_deref(), token, self.now())
     }
 
     /// When someone who signed in with a password has to do so again. It can
@@ -925,6 +1064,8 @@ impl LocalAuthority {
             tid: user.tenant_id,
             auth_time: grant.auth_time,
             amr: grant.amr.clone(),
+            cnf: grant.key.clone().map(|jkt| Confirmation { jkt }),
+            net: grant.network.clone(),
         };
         let id = has(SCOPE_OPENID).then(|| IdClaims {
             iss: rules.issuer.clone(),
@@ -950,14 +1091,18 @@ impl LocalAuthority {
         )?;
         let refresh = grant.scopes.iter().any(|s| s == SCOPE_OFFLINE_ACCESS);
         let refresh = refresh.then(|| {
-            let token = random::token();
+            let token = Kind::RefreshToken.generate();
+            // An application that waits until its access token expires is in
+            // time.
+            let idle = rules.admin_idle_max.max(rules.access_token_ttl + 60);
             let grant = Grant {
                 exp: grant.exp.min(self.password_due_at(&grant)),
                 secret: hash::fingerprint(&token),
+                idle_until: grant.is_for_admins().then_some(now + idle),
                 ..grant
             };
             FreshRefreshToken {
-                expires_at: grant.exp,
+                expires_at: grant.exp.min(grant.idle_until.unwrap_or(u64::MAX)),
                 grant: self.seal(REFRESH, &grant),
                 token,
             }
@@ -967,6 +1112,7 @@ impl LocalAuthority {
             access_token: jwt::encode(key, jwt::TYP_ACCESS_TOKEN, &access),
             id_token: id.map(|claims| jwt::encode(key, jwt::TYP_ID_TOKEN, &claims)),
             refresh,
+            has_key: access.cnf.is_some(),
         })
     }
 
@@ -996,6 +1142,7 @@ impl LocalAuthority {
     }
 
     /// Who is calling an API, from their token.
+    /// [`Self::check_possession`] comes next.
     fn check_caller(&self, caller: &Caller) -> Result<AccessClaims, Refusal> {
         let claims: AccessClaims = {
             let rules = self.rules.read();
@@ -1026,6 +1173,39 @@ impl LocalAuthority {
         Ok(claims)
     }
 
+    /// If the token goes with a key of the application, that has signed this
+    /// very request: the method,
+    /// the address, and so whose account it is about. A server that belongs to
+    /// somebody else can't make anything else of it.
+    fn check_possession(
+        &self,
+        caller: &Caller,
+        claims: &AccessClaims,
+        about: &About<'_>,
+    ) -> Result<(), Refusal> {
+        let Some(Confirmation { jkt: key }) = &claims.cnf else {
+            return Ok(());
+        };
+        let made_up = || Refusal::forbidden("use a token without its key");
+        let possession = caller.possession.as_ref().ok_or_else(made_up)?;
+        let proof = match self.verify_possession(possession, Some(&caller.token)) {
+            Err(DpopError::WrongTime) => return Err(Refusal::Expired),
+            proof => proof.map_err(|_| made_up())?,
+        };
+        if proof.key != *key {
+            return Err(made_up());
+        }
+        if !about.is_at(&possession.path)
+            || possession.method == "GET"
+            || !self
+                .seen
+                .first_time_for(&proof.id, &about.subject(), proof.expires, self.now())
+        {
+            return Err(Refusal::forbidden("make something else of a request"));
+        }
+        Ok(())
+    }
+
     fn is_recent(&self, claims: &AccessClaims) -> Result<(), Refusal> {
         let age = self.now().saturating_sub(claims.auth_time);
         (age <= self.rules.read().step_up_max_age)
@@ -1046,17 +1226,19 @@ impl LocalAuthority {
         if !claims.has_scope(scope) {
             return Err(Refusal::forbidden("use the token of one area for another"));
         }
-        let (mfa, session, budget) = {
+        let (session, budget) = {
             let r = self.rules.read();
-            (
-                r.admin_requires_mfa,
-                r.admin_session_max_age,
-                r.admin_changes,
-            )
+            if r.admin_requires_mfa && !claims.used_mfa() {
+                return Err(Refusal::forbidden("administrate without a second factor"));
+            }
+            if r.admin_requires_passkey && !claims.used_passkey() {
+                return Err(Refusal::forbidden("administrate without a passkey"));
+            }
+            if r.admin_requires_dpop && claims.cnf.is_none() {
+                return Err(Refusal::forbidden("use a token without its key"));
+            }
+            (r.admin_session_max_age, r.admin_changes)
         };
-        if mfa && !claims.amr.iter().any(|m| m == "mfa") {
-            return Err(Refusal::forbidden("administrate without a second factor"));
-        }
         self.is_recent(claims)?;
         if self.now().saturating_sub(claims.auth_time) > session {
             return Err(Refusal::Expired);
@@ -1195,8 +1377,11 @@ impl LocalAuthority {
             Proof::Token(caller) => {
                 let claims = self.check_caller(caller)?;
                 if claims.has_scope(SCOPE_ACCOUNT) && user.id == claims.sub {
+                    self.check_possession(caller, &claims, &About::Own(changes))?;
                     self.may_change_own(user, changes, caller, &claims)?;
                 } else {
+                    let about = About::Account(user.id, changes, &caller.roles);
+                    self.check_possession(caller, &claims, &about)?;
                     self.may_administrate(user, changes, caller, &claims)?;
                 }
                 Ok(claims.sub.to_string())
@@ -1298,6 +1483,7 @@ impl LocalAuthority {
     fn administrator<'a>(
         &self,
         proof: &'a Proof,
+        about: &About<'_>,
         scope: &str,
         permission: &str,
     ) -> Result<&'a Caller, Refusal> {
@@ -1305,6 +1491,7 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("do without an administrator"));
         };
         let claims = self.check_caller(caller)?;
+        self.check_possession(caller, &claims, about)?;
         self.check_admin(caller, &claims, scope, permission)?;
         Ok(caller)
     }
@@ -1343,7 +1530,8 @@ impl LocalAuthority {
             ("system".into(), "signed as it was found".into())
         } else {
             let (scope, permission) = (SCOPE_ADMIN_USERS, builtin::USERS_WRITE);
-            let caller = self.administrator(&proof, scope, permission)?;
+            let about = About::New("users", after.id.to_string());
+            let caller = self.administrator(&proof, &about, scope, permission)?;
             if after.tenant_id != caller.user.tenant_id || !records::is_blank(&after) {
                 return Err(Refusal::forbidden(
                     "create an account that is more than new",
@@ -1377,7 +1565,8 @@ impl LocalAuthority {
             None
         } else {
             let (scope, permission) = (SCOPE_ADMIN_ROLES, builtin::ROLES_WRITE);
-            let caller = self.administrator(&proof, scope, permission)?;
+            let about = About::New("roles", role.id.to_string());
+            let caller = self.administrator(&proof, &about, scope, permission)?;
             let tenant = caller.user.tenant_id;
             let wanted = role.permissions.iter();
             if role.tenant_id != tenant
@@ -1407,7 +1596,11 @@ impl LocalAuthority {
             None
         } else {
             let (scope, permission) = (SCOPE_ADMIN_CLIENTS, builtin::CLIENTS_WRITE);
-            let caller = self.administrator(&proof, scope, permission)?;
+            let about = match &before {
+                Some(before) => About::Client(&before.client_id),
+                None => About::New("clients", after.client_id.clone()),
+            };
+            let caller = self.administrator(&proof, &about, scope, permission)?;
             let what = match &before {
                 None if after.is_trusted() => {
                     return Err(Refusal::forbidden("register an application of its own"));
@@ -1424,7 +1617,7 @@ impl LocalAuthority {
                     }
                     if after.is_trusted() {
                         let permission = builtin::TRUSTED_CLIENTS_WRITE;
-                        self.administrator(&proof, scope, permission)?;
+                        self.administrator(&proof, &about, scope, permission)?;
                     }
                     "secret"
                 }
@@ -1497,4 +1690,77 @@ fn how(ticket: &Ticket) -> Vec<String> {
         amr.push("mfa");
     }
     amr.into_iter().map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iams_core::{RoleId, TenantId};
+
+    /// A signed request names a method and an address. What the keeper does
+    /// for it must be what the API does there.
+    #[test]
+    fn an_address_stands_for_one_kind_of_change() {
+        let (user, tenant) = (UserId::generate(), TenantId::generate());
+        let role = |name: &str| Role {
+            id: RoleId::generate(),
+            tenant_id: tenant,
+            name: name.into(),
+            description: None,
+            permissions: BTreeSet::new(),
+            created_at: 0,
+            card: Default::default(),
+        };
+        let roles = [role("helpdesk"), role("auditor")];
+        let [helpdesk, auditor] = [roles[0].id, roles[1].id];
+        let all = [
+            (Change::Disabled, "disable"),
+            (Change::Enabled, "enable"),
+            (Change::Email, "email"),
+            (Change::LinksCut, "email"),
+            (Change::TotpRemoved, "mfa/reset"),
+            (Change::PasskeyRemoved, "mfa/reset"),
+            (Change::RecoveryCodesCleared, "mfa/reset"),
+            (Change::RoleGiven(helpdesk), "roles"),
+            (Change::RoleTaken(helpdesk), "roles/helpdesk"),
+            (Change::RoleTaken(auditor), "roles/auditor"),
+        ];
+        let is_at = |changes: &[&Change], user: UserId, path: &str| {
+            let changes = changes.iter().map(|c| **c).collect();
+            About::Account(user, &changes, &roles).is_at(path)
+        };
+        for (_, there) in &all {
+            let path = format!("/admin/v1/users/{user}/{there}");
+            for (change, needs) in &all {
+                let expected = needs == there;
+                assert_eq!(is_at(&[change], user, &path), expected, "{change} {there}");
+                // Signing somebody out goes with everything.
+                let with = [change, &Change::SignedOut];
+                assert_eq!(is_at(&with, user, &path), expected, "{change} {there}");
+            }
+            assert!(!is_at(&[&Change::Password], user, &path));
+            assert!(!is_at(&[&Change::SignedOut], UserId::generate(), &path));
+            let capitals = path.replace(&user.to_string(), &user.to_string().to_uppercase());
+            assert!(is_at(&[&Change::SignedOut], user, &capitals));
+        }
+        let mixed = [&Change::Disabled, &Change::Email];
+        let path = format!("/admin/v1/users/{user}/disable");
+        assert!(!is_at(&mixed, user, &path));
+
+        // One request gives one role.
+        let give = |role| BTreeSet::from([Change::RoleGiven(role)]);
+        let (one, other) = (give(helpdesk), give(auditor));
+        let subject = |changes| About::Account(user, changes, &roles).subject();
+        assert_ne!(subject(&one), subject(&other));
+
+        let new = About::New("users", "1".into());
+        assert!(new.is_at("/admin/v1/users") && !new.is_at("/admin/v1/roles"));
+        assert_ne!(new.subject(), About::New("users", "2".into()).subject());
+        let client = About::Client("shop");
+        assert!(client.is_at("/admin/v1/clients/shop/rotate-secret"));
+        assert!(!client.is_at("/admin/v1/clients/shop2/rotate-secret"));
+        let own = About::Own(&one);
+        assert!(own.is_at("/account/v1/mfa/totp") && !own.is_at("/admin/v1/users"));
+        assert_ne!(own.subject(), About::Own(&other).subject());
+    }
 }

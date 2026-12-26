@@ -10,7 +10,9 @@
 
 pub mod b64;
 pub mod credential;
+pub mod dpop;
 pub mod hash;
+pub mod issued;
 pub mod jwt;
 pub mod keys;
 pub mod random;

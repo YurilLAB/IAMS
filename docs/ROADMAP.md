@@ -19,6 +19,10 @@ property ships with a test proving it.
   passkeys itself and makes tokens only for people who have passed; password
   hashes are encrypted; accounts, roles and applications are signed, so that
   writing to the store gives nobody any rights.
+- **v0.3, stolen tokens and keys**: tokens that take the application's key (DPoP),
+  administrator tokens tied to their network, an idle limit, passkeys as a
+  condition for administrators, secrets that scanners recognise, and
+  `iams find-secrets`.
 - **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
   required; no downgrade to TOTP; one-tap sign-in on phones and by QR code),
   breached-password screening online or from a local copy, security alerts by
@@ -28,6 +32,10 @@ property ships with a test proving it.
 ## v0.3: stronger authentication
 
 - Approval by a second administrator for the riskiest changes.
+- Accounts that nobody has used for 45 days are switched off, except for those kept
+  for emergencies.
+- Applications that sign in with a key instead of a secret (`private_key_jwt`), so
+  that there is no secret to find.
 - Password reset by e-mail with single-use, short-lived tokens.
 - Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
   stop offering it.
