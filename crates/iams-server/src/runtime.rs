@@ -9,10 +9,11 @@ use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
-use iams_crypto::{Algorithm, KeyRing};
-use iams_oidc::vault::Vault;
+use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
+use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Rules, Signed};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
+use jiff::tz::TimeZone;
 
 use crate::app::AppState;
 use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
@@ -20,7 +21,8 @@ use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::limits::ChangeBudget;
 use crate::mail::Mailer;
-use crate::{bootstrap, keystore};
+use crate::records::Unsigned;
+use crate::{bootstrap, keystore, when};
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
@@ -127,20 +129,29 @@ pub struct Running {
     pub mailer: Option<Mailer>,
 }
 
-/// The keys and the audit log, or somebody who has them.
+/// Everything that takes keys, or the connection to somebody who has them.
 #[derive(Debug)]
 pub struct Held {
-    /// Signs tokens.
-    pub keys: KeyRing,
-    /// Seals secrets.
-    pub vault: Arc<dyn Vault>,
+    /// To verify tokens with.
+    pub keys: Arc<KeyRing>,
+    /// To verify records with.
+    pub records: VerifyingKey,
+    /// Decides who somebody is.
+    pub authority: Arc<dyn Authority>,
     /// Records what happens.
-    pub audit: AuditLog,
+    pub audit: Arc<AuditLog>,
+    /// How many records in the store had been signed when this began.
+    pub signed: Signed,
 }
 
 /// Load the keys in `data`, creating them on first run, and check and open the
 /// audit log.
-pub fn open_keys(data: &Path, alg: Algorithm, audit_fsync: bool) -> Result<Held, StartupError> {
+pub fn open_keys(
+    data: &Path,
+    alg: Algorithm,
+    audit_fsync: bool,
+    rules: Rules,
+) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
     let secrets = keystore::load_secrets(data)?;
     let keys = keystore::load_key_ring(data, &secrets, alg, SystemClock.now())?;
 
@@ -156,11 +167,29 @@ pub fn open_keys(data: &Path, alg: Algorithm, audit_fsync: bool) -> Result<Held,
         .map_err(|source| StartupError::AuditTampered { path, source })?;
     tracing::info!(records = verified.count, "audit log verified");
     let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref());
-    Ok(Held {
+
+    let (keys, audit) = (Arc::new(keys), Arc::new(audit));
+    let mark = keystore::open_mark(data)?;
+    let signed = mark.signed();
+    let records = secrets.records.verifying_key().clone();
+    let authority = LocalAuthority::new(
+        keys.clone(),
+        secrets.records,
+        secrets.seal,
+        rules,
+        Arc::new(SystemClock),
+        audit.clone(),
+    )
+    .with_mark(mark);
+    let authority = Arc::new(authority);
+    let held = Held {
         keys,
-        vault: Arc::new(secrets.seal),
+        records,
+        authority: authority.clone(),
         audit,
-    })
+        signed,
+    };
+    Ok((held, authority))
 }
 
 /// Open the file store. It has a folder of its own, because a process that may
@@ -220,40 +249,9 @@ async fn check_database_role(pg: &PostgresStore, isolation: Isolation) -> Result
     Ok(())
 }
 
-/// Build the application state from configuration. `file_store` is only used
-/// if the configuration asks for one.
-pub async fn build(
-    cfg: &Config,
-    held: Held,
-    file_store: Option<MemoryStore>,
-) -> Result<Running, StartupError> {
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let now = clock.now();
-    let Held { keys, vault, audit } = held;
-    let audit = Arc::new(audit);
-
-    let store: Arc<dyn Store> = match cfg.storage.backend {
-        Backend::File => match file_store {
-            Some(store) => Arc::new(store),
-            None => Arc::new(open_file_store(&cfg.server.data_dir)?),
-        },
-        Backend::Postgres => {
-            let pg = open_database(cfg).await?;
-            tracing::info!("connected to PostgreSQL");
-            check_database_role(&pg, cfg.server.isolation).await?;
-            Arc::new(pg)
-        }
-    };
-    bootstrap::apply(store.as_ref(), cfg, now).await?;
-
+/// The settings of the provider.
+fn provider_config(cfg: &Config) -> ProviderConfig {
     let sec = &cfg.security;
-    let hasher = PasswordHasher::new(
-        sec.argon2_memory_kib,
-        sec.argon2_iterations,
-        sec.argon2_parallelism,
-    )
-    .map_err(|e| StartupError::Other(e.to_string()))?;
-
     let mut pc = ProviderConfig::new(&cfg.server.issuer);
     pc.access_token_ttl = sec.access_token_ttl_secs;
     pc.id_token_ttl = sec.id_token_ttl_secs;
@@ -267,23 +265,134 @@ pub async fn build(
     pc.passkeys = sec.passkeys;
     pc.admin_requires_mfa = sec.admin_require_mfa;
     pc.admin_session_max_age = sec.admin_session_max_age_secs;
+    pc.lockout = LockoutPolicy {
+        max_failures: sec.lockout_max_failures,
+        lock_secs: sec.lockout_secs,
+    };
+    if let Some(email) = &cfg.email {
+        pc.sign_in_alerts = email.sign_in_alerts;
+    }
+    pc
+}
+
+/// What the authority goes by.
+pub fn rules(cfg: &Config) -> Rules {
+    let sec = &cfg.security;
+    let recheck = sec.breached_passwords_file.is_some()
+        || sec.breached_passwords != BreachedPasswordsMode::Off;
+    let changes = (sec.admin_changes_per_hour > 0).then_some(sec.admin_changes_per_hour);
+    Rules::new(&provider_config(cfg), recheck, changes)
+}
+
+/// Sign what an older version has left in the store, unless that has been done.
+async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<(), StartupError> {
+    if held.signed == Signed::Completely {
+        return Ok(());
+    }
+    let (unsigned, genuine) = Unsigned::find(raw, &held.records).await?;
+    if unsigned.is_empty() {
+        return Ok(());
+    }
+    // Someone has signed records with this key, but this folder knows nothing
+    // about it: another instance, or a restored backup. What is left over then
+    // is not from an older version.
+    if genuine > 0 && held.signed == Signed::NotYet {
+        tracing::error!(
+            "{unsigned} in the store were not written by IAMS and are ignored; \
+             `iams sign-records` shows them"
+        );
+        return Ok(());
+    }
+    tracing::warn!(
+        "signing {unsigned} as they are, because no earlier version did; from now on, anything \
+         in the store that IAMS has not written is ignored"
+    );
+    sign_records(raw, held, unsigned, now).await
+}
+
+/// Sign all of them, and record that.
+pub async fn sign_records(
+    raw: &dyn Store,
+    held: &Held,
+    unsigned: Unsigned,
+    now: u64,
+) -> Result<(), StartupError> {
+    let failed = |e: &dyn std::fmt::Display| StartupError::Other(e.to_string());
+    let event = Event::new("system", "system.records_signed", Outcome::Success)
+        .detail("users", unsigned.users.len())
+        .detail("roles", unsigned.roles.len())
+        .detail("clients", unsigned.clients.len());
+    let signed = unsigned.sign(raw, held.authority.as_ref()).await;
+    signed.map_err(|e| failed(&e))?;
+    held.audit.record(now, event).map_err(|e| failed(&e))?;
+    Ok(())
+}
+
+/// Open the configured store. `file_store` is only used if that is one.
+pub async fn open_store(
+    cfg: &Config,
+    file_store: Option<MemoryStore>,
+) -> Result<Arc<dyn Store>, StartupError> {
+    Ok(match cfg.storage.backend {
+        Backend::File => match file_store {
+            Some(store) => Arc::new(store),
+            None => Arc::new(open_file_store(&cfg.server.data_dir)?),
+        },
+        Backend::Postgres => {
+            let pg = open_database(cfg).await?;
+            tracing::info!("connected to PostgreSQL");
+            check_database_role(&pg, cfg.server.isolation).await?;
+            Arc::new(pg)
+        }
+    })
+}
+
+/// Build the application state from configuration. `file_store` is only used
+/// if the configuration asks for one.
+pub async fn build(
+    cfg: &Config,
+    held: Held,
+    file_store: Option<MemoryStore>,
+) -> Result<Running, StartupError> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let now = clock.now();
+    let raw = open_store(cfg, file_store).await?;
+    sign_existing(raw.as_ref(), &held, now).await?;
+    let Held {
+        keys,
+        records,
+        authority,
+        audit,
+        ..
+    } = held;
+    let guarded = GuardedStore::new(raw.clone(), records, audit.clone(), clock.clone());
+    let store: Arc<dyn Store> = Arc::new(guarded);
+    let target = bootstrap::Target {
+        raw: raw.as_ref(),
+        store: store.as_ref(),
+        authority: authority.as_ref(),
+    };
+    bootstrap::apply(target, cfg, now).await?;
+
+    let sec = &cfg.security;
+    let hasher = PasswordHasher::new(
+        sec.argon2_memory_kib,
+        sec.argon2_iterations,
+        sec.argon2_parallelism,
+    )
+    .map_err(|e| StartupError::Other(e.to_string()))?;
+
+    let pc = provider_config(cfg);
     if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
         tracing::warn!(
             "passkeys are unavailable: the issuer needs a domain name, not an IP address"
         );
     }
-    pc.lockout = LockoutPolicy {
-        max_failures: sec.lockout_max_failures,
-        lock_secs: sec.lockout_secs,
-    };
 
     let mailer = match &cfg.email {
         Some(email) => {
-            pc.sign_in_alerts = email.sign_in_alerts;
-            Some(
-                Mailer::new(email, &pc.issuer, audit.clone(), clock.clone())
-                    .map_err(|e| StartupError::Other(e.to_string()))?,
-            )
+            let mailer = Mailer::new(email, &pc.issuer, audit.clone(), clock.clone());
+            Some(mailer.map_err(|e| StartupError::Other(e.to_string()))?)
         }
         None => {
             tracing::warn!("no [email] section: users are not told about suspicious sign-ins");
@@ -297,10 +406,10 @@ pub async fn build(
             .clone()
             .map(|m| Arc::new(m) as Arc<dyn iams_oidc::alert::AlertSink>),
         store,
-        keys: Arc::new(keys),
+        authority,
+        keys,
         clock,
         hasher,
-        seal: vault,
         audit,
         config: pc,
     };
@@ -311,6 +420,10 @@ pub async fn build(
                 .detail("kid", provider.keys.active().kid()),
         )
         .map_err(|e| StartupError::Other(e.to_string()))?;
+    // Nobody can reach the server yet. This is the last moment for anything
+    // that needs no other reason.
+    let opened = provider.authority.open_for_business();
+    opened.map_err(|e| StartupError::Other(e.to_string()))?;
 
     let policy = PasswordPolicy {
         min_len: sec.password_min_length,
@@ -327,14 +440,15 @@ pub async fn build(
         state.admin_budget = Some(ChangeBudget::new(sec.admin_changes_per_hour));
     }
     state.separate_admin = cfg.server.admin_bind.is_some();
-    if let Some(zone) = cfg
-        .email
-        .as_ref()
-        .and_then(|e| crate::when::time_zone(&e.time_zone))
-    {
-        state.time_zone = zone;
-    }
+    state.time_zone = time_zone(cfg);
     Ok(Running { state, mailer })
+}
+
+/// For times that people read.
+pub fn time_zone(cfg: &Config) -> TimeZone {
+    let email = cfg.email.as_ref();
+    let named = email.and_then(|e| when::time_zone(&e.time_zone));
+    named.unwrap_or(TimeZone::UTC)
 }
 
 #[cfg(test)]
@@ -370,7 +484,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
         let server = &cfg.server;
-        let held = open_keys(&server.data_dir, server.signing_alg, server.audit_fsync).unwrap();
+        let (alg, fsync) = (server.signing_alg, server.audit_fsync);
+        let (held, _) = open_keys(&server.data_dir, alg, fsync, rules(&cfg)).unwrap();
         let p = build(&cfg, held, None).await.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);
         assert!(p.breached.is_some(), "online unless switched off");

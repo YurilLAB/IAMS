@@ -21,8 +21,8 @@ use iams_audit::{Event, Outcome};
 use iams_core::model::{LinkProofs, User};
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::hash;
-use serde::{Deserialize, Serialize};
 
+use crate::authority::{Proof, Refusal, Which};
 use crate::discovery::ALERT_PATH;
 use crate::login::FLOW_RETRIES;
 use crate::{Provider, ProviderError, SignInAlerts};
@@ -32,10 +32,10 @@ pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long before an alert something can have been added and still be the
 /// work of whoever caused it.
 const SUSPECT_SECS: u64 = 24 * 3600;
+/// What tickets for passwords given with a link are for.
+const LINK_FLOW: &str = "alert link";
 /// Someone whose password has leaked is reminded this often.
 const BREACH_REMINDER_SECS: u64 = 30 * 24 * 60 * 60;
-/// Associated data of the sealed links.
-pub const LINK_CONTEXT: &[u8] = b"iams/alert-link/v1";
 
 /// Who is making a request, as far as the server can tell.
 #[derive(Debug, Clone, Default)]
@@ -165,22 +165,6 @@ pub trait AlertSink: Send + Sync + std::fmt::Debug {
     fn deliver(&self, alert: Alert);
 }
 
-#[derive(Serialize, Deserialize)]
-struct LinkClaims {
-    /// User.
-    u: UserId,
-    /// [`AlertKind::code`]
-    k: String,
-    /// When the event happened.
-    t: u64,
-}
-
-/// The date in the contents of a sealed link.
-pub fn link_date(claims: &[u8]) -> Option<u64> {
-    let claims: LinkClaims = serde_json::from_slice(claims).ok()?;
-    Some(claims.t)
-}
-
 /// A link that checked out.
 #[derive(Debug, Clone)]
 pub struct AlertLink {
@@ -229,7 +213,9 @@ impl SignInMethod {
     }
 }
 
-fn is_suspect(added_at: u64, alert_at: u64) -> bool {
+/// Whether something added at `added_at` can be the work of whoever caused the
+/// alert.
+pub(crate) fn is_suspect(added_at: u64, alert_at: u64) -> bool {
     added_at >= alert_at.saturating_sub(SUSPECT_SECS)
 }
 
@@ -277,15 +263,9 @@ impl Provider {
             _ => "IAMS".into(),
         };
         let at = self.now();
-        let claims = LinkClaims {
-            u: user.id,
-            k: kind.code().into(),
-            t: at,
-        };
-        let token = self.seal.seal(
-            LINK_CONTEXT,
-            &serde_json::to_vec(&claims).unwrap_or_default(),
-        );
+        // An alert without a link that works is better than none.
+        let link = self.authority.alert_link(user.id, kind.code().into());
+        let token = link.unwrap_or_default();
         sink.deliver(Alert {
             to: to.clone(),
             user: user.id,
@@ -338,12 +318,13 @@ impl Provider {
             if !changed {
                 return Ok(known);
             }
+            let before = user.clone();
             user.expire_previous_password(now);
-            match self.store.update_user(user).await {
-                Ok(()) => return Ok(known),
-                Err(StoreError::Conflict(_)) => {}
-                Err(StoreError::NotFound) => return Ok(false),
-                Err(e) => return Err(e.into()),
+            match self.save_user(&before, user, Proof::Nothing).await {
+                Ok(_) => return Ok(known),
+                Err(ProviderError::Store(StoreError::Conflict(_))) => {}
+                Err(ProviderError::Store(StoreError::NotFound)) => return Ok(false),
+                Err(e) => return Err(e),
             }
         }
         Ok(false)
@@ -359,17 +340,11 @@ impl Provider {
 
     /// Check a link. Changes nothing: mail scanners open links on their own.
     pub async fn open_alert_link(&self, token: &str) -> Result<Option<AlertLink>, ProviderError> {
-        let Some(claims) = self
-            .seal
-            .open(LINK_CONTEXT, token)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<LinkClaims>(&raw).ok())
-        else {
-            return Ok(None);
+        let claims = match self.authority.open_alert_link(token.to_string()) {
+            Ok(claims) => claims,
+            Err(Refusal::Wrong(_) | Refusal::Expired) => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
-        if self.now() >= claims.t.saturating_add(LINK_TTL_SECS) {
-            return Ok(None);
-        }
         Ok(self
             .store
             .user(claims.u)
@@ -399,12 +374,16 @@ impl Provider {
             user.revoke_access_tokens(self.now().saturating_add(1));
             // The intruder's browser may be among them.
             user.known_devices.clear();
-            match self.store.update_user(user.clone()).await {
-                Ok(()) => {}
-                Err(StoreError::Conflict(_)) => continue,
-                Err(StoreError::NotFound) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }
+            let proof = Proof::Link {
+                token: token.to_string(),
+                ticket: None,
+            };
+            let user = match self.save_user(&link.user, user, proof).await {
+                Ok(user) => user,
+                Err(ProviderError::Store(StoreError::Conflict(_))) => continue,
+                Err(ProviderError::Store(StoreError::NotFound)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             let revoked = self.store.revoke_user_tokens(user.id).await?;
             self.record(
                 Event::new(
@@ -455,28 +434,28 @@ impl Provider {
             self.record(event("account.secured", Outcome::Denied).detail("reason", "too_many"))?;
             return Ok(Secured::Locked);
         };
-        let previous = user
-            .previous_password
-            .as_ref()
-            .filter(|p| now < p.until)
-            .map(|p| p.hash.as_str());
-        let proven = self
-            .verify_secret(password, user.password_hash.as_deref())
-            .await
-            || (previous.is_some() && self.verify_secret(password, previous).await);
-        if !proven {
+        let mut proven = self
+            .check_password(&user, Which::Current, password, LINK_FLOW)
+            .await?;
+        if proven.is_err() && user.previous_password.is_some() {
+            proven = self
+                .check_password(&user, Which::Previous, password, LINK_FLOW)
+                .await?;
+        }
+        let Ok(ticket) = proven else {
             self.record(
                 event("account.secured", Outcome::Failure).detail("reason", "bad_password"),
             )?;
             return Ok(Secured::WrongPassword);
-        }
+        };
         let hash = self.hash_secret(new_password).await?;
         let proof = (user.password_hash.clone(), user.previous_password.clone());
 
         for _ in 0..FLOW_RETRIES {
-            let Some(mut user) = self.store.user(id).await? else {
+            let Some(before) = self.store.user(id).await? else {
                 return Ok(Secured::Expired);
             };
+            let mut user = before.clone();
             if (&user.password_hash, &user.previous_password) != (&proof.0, &proof.1)
                 || link.at < user.alert_links_after
             {
@@ -516,11 +495,16 @@ impl Provider {
             // Offered at the next sign-in, with new recovery codes.
             user.mfa.passkey_requested = voided && user.mfa.enabled();
             user.mfa.passkey_offer_after = 0;
-            match self.store.update_user(user.clone()).await {
-                Ok(()) => {}
-                Err(StoreError::Conflict(_)) => continue,
-                Err(e) => return Err(e.into()),
-            }
+            let proof = Proof::Link {
+                token: token.to_string(),
+                ticket: Some(ticket.clone()),
+            };
+            let user = match self.save_user(&before, user, proof).await {
+                Ok(user) => user,
+                Err(ProviderError::Store(StoreError::Conflict(_))) => continue,
+                Err(ProviderError::Refused(Refusal::Expired)) => return Ok(Secured::Expired),
+                Err(e) => return Err(e),
+            };
             let revoked = self.store.revoke_user_tokens(id).await?;
             self.record(
                 event("account.secured", Outcome::Success)

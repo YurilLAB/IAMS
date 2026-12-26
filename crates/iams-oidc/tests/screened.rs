@@ -68,6 +68,7 @@ async fn setup() -> (H, Arc<Counted>) {
         broken: false,
     })));
     h.p.breached = Some(list.clone());
+    h.apply_settings();
     (h, list)
 }
 
@@ -108,7 +109,7 @@ async fn set_password(h: &H, password: &str) {
     let hash = h.p.hash_secret(password).await.unwrap();
     let mut u = h.p.store.user(h.user.id).await.unwrap().unwrap();
     u.change_password(hash, START, false);
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
 }
 
 #[tokio::test]
@@ -241,10 +242,12 @@ async fn staying_signed_in_does_not_avoid_the_check() {
 async fn a_shorter_recheck_applies_to_everyone() {
     let (mut h, _) = setup().await;
     h.p.config.password_recheck = 20 * DAY;
+    h.apply_settings();
     let t = sign_in_web(&h, "openid offline_access").await;
     h.clock.advance(5 * DAY);
     let t = refresh(&h, &t).await.unwrap();
     h.p.config.password_recheck = 5 * DAY;
+    h.apply_settings();
     assert_eq!(oauth_error(refresh(&h, &t).await), "invalid_grant");
 }
 
@@ -254,14 +257,17 @@ async fn a_shorter_recheck_applies_to_everyone() {
 async fn the_recheck_only_ever_shortens_a_sign_in() {
     let (mut h, _) = setup().await;
     h.p.config.password_recheck = 300 * DAY;
+    h.apply_settings();
     let long = sign_in_web(&h, "openid offline_access").await;
     h.p.config.password_recheck = DAY;
     h.p.breached = None;
+    h.apply_settings();
     let unchecked = sign_in_web(&h, "openid offline_access").await;
     h.clock.advance(29 * DAY);
     let unchecked = refresh(&h, &unchecked).await.unwrap();
     h.clock.advance(DAY);
     assert_eq!(oauth_error(refresh(&h, &unchecked).await), "invalid_grant");
     h.p.config.password_recheck = 300 * DAY;
+    h.apply_settings();
     assert_eq!(oauth_error(refresh(&h, &long).await), "invalid_grant");
 }

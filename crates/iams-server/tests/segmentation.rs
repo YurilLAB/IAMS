@@ -14,6 +14,7 @@ use iams_core::model::{ClientKind, OAuthClient, Role};
 use iams_core::{Permission, RoleId};
 use iams_crypto::{hash, random};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_oidc::authority::Proof;
 use iams_server::limits::ChangeBudget;
 use serde_json::{Value, json};
 
@@ -114,7 +115,8 @@ async fn restore_secret(t: &T) {
             .hash(&t.secret)
             .unwrap(),
     };
-    t.store.update_client(c).await.unwrap();
+    let signed = ask(&t.setup).change_client(None, c, Proof::Setup);
+    t.store.update_client(signed.unwrap()).await.unwrap();
 }
 
 async fn authorize(t: &T, client: &str, scope: &str) -> Resp {
@@ -172,12 +174,13 @@ async fn applications_only_get_the_areas_they_were_registered_for() {
         redirect_uris: vec![REDIRECT.into()],
         allowed_scopes: scopes.iter().map(ToString::to_string).collect(),
         created_at: START,
+        card: Default::default(),
     };
     for c in [
         client("helpdesk-app", &["iams:admin:users"]),
         client("wiki", &["openid"]),
     ] {
-        t.store.create_client(c).await.unwrap();
+        t.add_client(c).await;
     }
     assert_eq!(
         authorize(&t, "helpdesk-app", "iams:admin:users")
@@ -328,8 +331,9 @@ async fn managing_applications_is_no_way_into_iams_itself() {
         description: None,
         permissions: [Permission::parse("iams:clients:*").unwrap()].into(),
         created_at: START,
+        card: Default::default(),
     };
-    t.store.create_role(role.clone()).await.unwrap();
+    t.add_role(role.clone()).await;
     let mut bob = t
         .store
         .user_by_username(t.tenant, "bob")
@@ -337,7 +341,7 @@ async fn managing_applications_is_no_way_into_iams_itself() {
         .unwrap()
         .unwrap();
     bob.roles.insert(role.id);
-    t.store.update_user(bob).await.unwrap();
+    t.put_user(bob).await;
 
     // Nobody, not even a full administrator, can register an application that
     // collects tokens for IAMS.

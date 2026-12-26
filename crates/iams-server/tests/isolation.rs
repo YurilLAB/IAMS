@@ -136,6 +136,9 @@ impl Site {
             [[tenants]]
             slug = "acme"
             name = "Acme"
+            [[tenants.roles]]
+            name = "reader"
+            permissions = ["docs:read"]
             [[tenants.users]]
             username = "alice"
             email = "alice@acme.example"
@@ -647,6 +650,20 @@ fn a_database_role_that_can_only_do_its_work() {
     if have_landlock(4) {
         a_day_at_work(&site, &inbox);
     }
+    // That is enough to upgrade from a version that didn't sign anything.
+    let old = |table| format!("UPDATE {name}.{table} SET data = data - 'card'");
+    sql(&owner, &["users", "roles", "clients"].map(old).join(";")).unwrap();
+    fs::remove_file(site.path("data/records.signed")).unwrap();
+    site.server = String::new();
+    let running = site.start();
+    assert!(running.log().contains("signing 1 account(s), 1 role(s)"));
+    site.sign_in("wrong", None).unwrap_err();
+    running.stop();
+    let (ok, said) = site.run(&["sign-records"]);
+    assert!(
+        ok && said.contains("every record in the store (3)"),
+        "{said}"
+    );
 
     let mut possible = Vec::new();
     for statement in [
@@ -654,7 +671,7 @@ fn a_database_role_that_can_only_do_its_work() {
         "DELETE FROM roles",
         "DELETE FROM clients",
         "DELETE FROM tenants WHERE slug = 'nobody'",
-        "UPDATE roles SET data = '{}'",
+        "UPDATE roles SET name = 'x'",
         "TRUNCATE refresh_tokens",
         "DROP TABLE users",
         "ALTER TABLE users ADD COLUMN x TEXT",
@@ -901,6 +918,148 @@ fn the_store_of_an_older_version_is_found() {
     assert!(running.log().contains("there are two stores"));
 }
 
+/// Changes the store behind the back of IAMS.
+fn tamper(site: &Site, change: impl FnOnce(&mut Value)) {
+    let path = site.path("data/store/store.json");
+    let mut store: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut store);
+    // Keeps its owner.
+    fs::write(&path, store.to_string()).unwrap();
+}
+
+/// The only one of its kind.
+fn the<'a>(store: &'a mut Value, kind: &str) -> &'a mut serde_json::Map<String, Value> {
+    let all = store[kind].as_object_mut().unwrap();
+    assert_eq!(all.len(), 1);
+    all.values_mut().next().unwrap().as_object_mut().unwrap()
+}
+
+fn plain_hash(password: &str) -> Value {
+    let hasher = PasswordHasher::insecure_fast_for_tests();
+    hasher.hash(password).unwrap().into()
+}
+
+const QUICK: &str = "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+                     breached_passwords = \"off\"";
+const KINDS: [&str; 3] = ["users", "roles", "clients"];
+
+#[test]
+fn what_an_older_version_left_is_signed_once() {
+    let site = Site::new("", QUICK);
+    site.start().stop();
+    let mark = site.path("data/records.signed");
+    let unsigned = |store: &mut Value| {
+        for kind in KINDS {
+            the(store, kind).remove("card").unwrap();
+        }
+        the(store, "users")["password_hash"] = plain_hash(PASSWORD);
+    };
+    tamper(&site, unsigned);
+    fs::remove_file(&mark).unwrap();
+
+    let running = site.start();
+    let said = "signing 1 account(s), 1 role(s) and 1 application(s)";
+    assert!(running.log().contains(said), "{}", running.log());
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    assert_eq!(site.count("system.records_signed", "success"), 1);
+    tamper(&site, |store| {
+        for kind in KINDS {
+            assert_ne!(the(store, kind)["card"]["signature"], "", "{kind}");
+        }
+        let hash = the(store, "users")["password_hash"].as_str();
+        assert!(hash.unwrap().starts_with("$iams$"), "{hash:?}");
+        // As if the first start had been interrupted.
+        the(store, "clients").remove("card").unwrap();
+    });
+    fs::write(&mark, "Signing the records in the store.\n").unwrap();
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    assert_eq!(site.count("system.records_signed", "success"), 2);
+
+    // Never again. Without the file, genuine records show that it was done.
+    for forget in [false, true] {
+        tamper(&site, |store| {
+            the(store, "users").insert("password_hash".into(), plain_hash(NEW));
+        });
+        if forget {
+            fs::remove_file(&mark).unwrap();
+        }
+        let running = site.start();
+        assert!(!running.log().contains("signing"), "{}", running.log());
+        site.sign_in(NEW, None).unwrap_err();
+        running.stop();
+        assert_eq!(site.count("system.records_signed", "success"), 2);
+    }
+}
+
+#[test]
+fn what_somebody_else_wrote_into_the_store_is_ignored() {
+    let site = Site::new("", QUICK);
+    site.start().stop();
+    // Someone can write to the store, and gives an account another password.
+    tamper(&site, |store| {
+        the(store, "users")["password_hash"] = plain_hash(NEW);
+    });
+    let running = site.start();
+    for password in [NEW, PASSWORD] {
+        site.sign_in(password, None).unwrap_err();
+    }
+    assert_eq!(site.count("system.record_refused", "denied"), 1);
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(!ok && said.contains("another IAMS is using it"), "{said}");
+    running.stop();
+
+    // The administrator has a look...
+    let (ok, said) = site.run(&["sign-records"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("account      \"alice\""), "{said}");
+    assert!(said.contains("Nothing was changed"), "{said}");
+    let running = site.start();
+    site.sign_in(NEW, None).unwrap_err();
+    running.stop();
+    // ...and finds that it was all right.
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(ok && said.contains("ok: signed 1 account(s)"), "{said}");
+    let running = site.start();
+    site.sign_in(NEW, None).unwrap();
+    running.stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
+/// The README says how to go on after that.
+#[test]
+fn losing_the_master_key_loses_passwords_but_not_accounts() {
+    let site = Site::new("", QUICK);
+    site.start().stop();
+    fs::remove_file(site.path("data/master.key")).unwrap();
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    assert!(running.log().contains("wrong master key?"));
+    for name in ["data/signing", "data/audit.jsonl"] {
+        fs::rename(site.path(name), site.path(&name.replace("data/", "old-"))).unwrap();
+    }
+    // Not even the application is known.
+    let running = site.start();
+    assert_eq!(running.log().matches("was not written by IAMS").count(), 3);
+    running.stop();
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(
+        ok && said.contains("the password of this account is lost"),
+        "{said}"
+    );
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap_err();
+    running.stop();
+    tamper(&site, |store| {
+        assert!(the(store, "users")["password_hash"].is_null());
+    });
+    let (_, said) = site.run(&["sign-records"]);
+    assert!(said.contains("every record in the store (3)"), "{said}");
+}
+
 /// How often each of `needles` is in the memory of a process.
 fn search(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
     let memory = File::open(format!("/proc/{pid}/mem")).unwrap();
@@ -942,11 +1101,16 @@ fn the_server_does_not_have_the_keys() {
     let file: Value = serde_json::from_slice(&file).unwrap();
     let sealed = file["sealed_secret"].as_str().unwrap();
     let signing = secrets.seal.open(b"iams/signing-key/v1", sealed).unwrap();
-    let keys = [signing.to_vec(), secrets.audit_key.to_vec()];
+    let records = secrets.records.secret_bytes().unwrap();
+    let keys = [
+        signing.to_vec(),
+        records.to_vec(),
+        secrets.audit_key.to_vec(),
+    ];
     let [server, keeper] = [running.child.id(), running.keeper()].map(|pid| search(pid, &keys));
     assert!(
         keeper.iter().all(|n| *n > 0),
         "the search doesn't work: {keeper:?}"
     );
-    assert_eq!(server, [0, 0], "copies of the signing and audit keys");
+    assert_eq!(server, [0, 0, 0], "copies of the keys");
 }

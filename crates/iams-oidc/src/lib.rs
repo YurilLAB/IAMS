@@ -20,13 +20,17 @@ use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
 use iams_core::breached::{PasswordScreen, Screening};
+use iams_core::model::{OAuthClient, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, Store, StoreError};
-use iams_crypto::{KeyRing, SealError, Secret};
+use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
 
+use authority::{Authority, Proof, Refusal, Which};
+
 pub mod alert;
+pub mod authority;
 pub mod authorize;
 pub mod bearer;
 pub mod claims;
@@ -36,7 +40,6 @@ pub mod login;
 pub mod passkey;
 pub mod screened;
 pub mod token;
-pub mod vault;
 
 /// Standard OIDC scope.
 pub const SCOPE_OPENID: &str = "openid";
@@ -178,29 +181,49 @@ pub enum ProviderError {
     /// The audit log could not be written; the action is refused (fail closed).
     #[error(transparent)]
     Audit(#[from] AuditError),
-    /// A sealed secret could not be opened (wrong master key or corruption).
-    #[error("sealed secret could not be opened")]
-    Seal,
+    /// The authority said no.
+    #[error("key keeper: {0}")]
+    Refused(Refusal),
     /// Hashing failed or a background task panicked.
     #[error("internal error: {0}")]
     Internal(String),
 }
 
-const TOTP_CONTEXT: &str = "iams/totp/";
+impl From<Refusal> for ProviderError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            // The same as if the store had noticed: reload and try again.
+            Refusal::Outdated => Self::Store(StoreError::Conflict(refusal.to_string())),
+            refusal => Self::Refused(refusal),
+        }
+    }
+}
+
+/// A wrong answer is part of everyday life; anything else that keeps the
+/// authority from saying yes ends the matter.
+pub(crate) fn wrong_or<T>(answer: Result<T, Refusal>) -> Result<Result<T, String>, ProviderError> {
+    match answer {
+        Ok(yes) => Ok(Ok(yes)),
+        Err(Refusal::Wrong(why)) => Ok(Err(why)),
+        Err(Refusal::Forbidden(_)) => Ok(Err("refused".into())),
+        Err(other) => Err(other.into()),
+    }
+}
 
 /// The identity provider.
 #[derive(Debug)]
 pub struct Provider {
-    /// Storage backend.
+    /// Storage backend. In a deployment this is a
+    /// [`authority::GuardedStore`].
     pub store: Arc<dyn Store>,
-    /// Token signing keys.
+    /// Checks who somebody is, issues tokens, and signs records.
+    pub authority: Arc<dyn Authority>,
+    /// To verify tokens with.
     pub keys: Arc<KeyRing>,
     /// Time source.
     pub clock: Arc<dyn Clock>,
     /// Password / client secret hasher.
     pub hasher: PasswordHasher,
-    /// Encrypts secrets at rest.
-    pub seal: Arc<dyn vault::Vault>,
     /// Tamper-evident audit log.
     pub audit: Arc<AuditLog>,
     /// Passwords known to attackers, if a list is configured.
@@ -225,42 +248,84 @@ impl Provider {
         Ok(())
     }
 
-    /// Associated data binding a sealed TOTP seed to its user.
-    pub fn totp_context(user: iams_core::UserId) -> Vec<u8> {
-        format!("{TOTP_CONTEXT}{user}").into_bytes()
-    }
-
-    /// Whether `context` belongs to somebody's TOTP seed.
-    pub fn is_totp_context(context: &[u8]) -> bool {
-        context.starts_with(TOTP_CONTEXT.as_bytes())
-    }
-
-    /// Check a code from the user's authenticator app. Returns the time step
-    /// to remember, so that no code works twice.
-    pub fn check_totp(
+    /// Check a password, off the async runtime. Returns a ticket for it, or
+    /// what is wrong.
+    pub async fn check_password(
         &self,
-        user: iams_core::UserId,
-        sealed_seed: &str,
-        code: &str,
-        last_used_step: Option<u64>,
-    ) -> Result<Option<u64>, SealError> {
-        let cfg = &self.config.totp;
-        self.seal
-            .check_totp(user, sealed_seed, code, last_used_step, self.now(), cfg)
+        user: &User,
+        which: Which,
+        password: &str,
+        flow: &str,
+    ) -> Result<Result<String, String>, ProviderError> {
+        let stored = match which {
+            Which::Current => user.password_hash.clone(),
+            Which::Previous => user.previous_password.as_ref().map(|p| p.hash.clone()),
+        };
+        let Some(stored) = stored else {
+            self.burn_password(password).await;
+            return Ok(Err("no_password".into()));
+        };
+        let (hasher, authority) = (self.hasher.clone(), self.authority.clone());
+        let (user, flow) = (Box::new(user.clone()), flow.to_string());
+        let password = Secret::from(password);
+        let answer = tokio::task::spawn_blocking(move || {
+            // The hard work is done here; only the authority can compare.
+            let derived = hasher.derive(&password, &stored);
+            let derived = derived.map(|d| b64::encode(&*d)).unwrap_or_default();
+            authority.check_password(user, which, derived, flow)
+        });
+        wrong_or(
+            answer
+                .await
+                .map_err(|e| ProviderError::Internal(e.to_string()))?,
+        )
     }
 
-    /// Verify a secret against an Argon2id hash off the async runtime.
-    /// `None` burns equivalent time and returns `false`.
-    pub async fn verify_secret(&self, secret: &str, phc: Option<&str>) -> bool {
+    /// Take as long as checking a password does.
+    pub async fn burn_password(&self, password: &str) {
         let hasher = self.hasher.clone();
+        let password = Secret::from(password);
+        let _ = tokio::task::spawn_blocking(move || hasher.verify_dummy(&password)).await;
+    }
+
+    /// Check the secret of an application, off the async runtime.
+    async fn check_client_secret(
+        &self,
+        client: &OAuthClient,
+        secret_hash: &str,
+        secret: &str,
+    ) -> Result<bool, ProviderError> {
+        let (hasher, authority) = (self.hasher.clone(), self.authority.clone());
+        let (client, stored) = (client.clone(), secret_hash.to_string());
         let secret = Secret::from(secret);
-        let phc = phc.map(str::to_string);
-        tokio::task::spawn_blocking(move || match phc {
-            Some(h) => hasher.verify(&secret, &h),
-            None => hasher.verify_dummy(&secret),
-        })
-        .await
-        .unwrap_or(false)
+        let answer = tokio::task::spawn_blocking(move || {
+            let derived = hasher.derive(&secret, &stored);
+            let derived = derived.map(|d| b64::encode(&*d)).unwrap_or_default();
+            authority.check_client_secret(client, derived)
+        });
+        Ok(answer
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))??)
+    }
+
+    /// Have a change to an account signed, and save it. Returns the account as
+    /// saved.
+    pub async fn save_user(
+        &self,
+        before: &User,
+        after: User,
+        proof: Proof,
+    ) -> Result<User, ProviderError> {
+        let (before, after) = (Box::new(before.clone()), Box::new(after));
+        let signed = self.authority.change_user(Some(before), after, proof)?;
+        self.save_signed_user(*signed).await
+    }
+
+    /// Save an account that has just been signed.
+    pub(crate) async fn save_signed_user(&self, user: User) -> Result<User, ProviderError> {
+        self.store.update_user(user.clone()).await?;
+        self.authority.saved(Box::new(user.clone()))?;
+        Ok(user)
     }
 
     /// Look a password up in the configured breach list ([`Screening::NotFound`]
@@ -281,7 +346,7 @@ impl Provider {
     /// with, which usually has been looked up before.
     pub(crate) async fn screen_current_password(
         &self,
-        user: &iams_core::model::User,
+        user: &User,
         password: &str,
     ) -> Result<Screening, ProviderError> {
         let (Some(list), Some(hash)) = (self.breached.clone(), user.password_hash.clone()) else {

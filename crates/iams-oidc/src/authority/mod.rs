@@ -1,0 +1,378 @@
+//! The one who decides who somebody is.
+//!
+//! Everything that would make an intruder powerful goes through here: finding
+//! out whether a password is right, issuing tokens, giving somebody a role.
+//! The server only *asks*. In a deployment the answers come from another
+//! process, the key keeper, which has the keys and hears nothing from the
+//! internet. So this module does not believe the server:
+//!
+//! * **It checks each factor itself**, and hands out a *ticket* for it.
+//! * **Tokens are for people who signed in.** They take tickets, and later the
+//!   authorization code or refresh token that only the application has. There
+//!   is no way to ask for a token for somebody else.
+//! * **Accounts, roles and applications carry its signature** ([`records`]).
+//!   It signs changes for people who show that they may make them, by the
+//!   same rules as the API. Records that somebody else has written count for
+//!   nothing, and neither do tickets and grants that were tampered with.
+//! * **Password hashes are encrypted** with a key that only it has.
+//! * **What it does is in the audit log**, whatever the server says.
+//!
+//! Tickets and grants are sealed with that key and kept by the server, so
+//! nothing is lost when either process restarts.
+//!
+//! What remains is described in `docs/THREAT_MODEL.md`: an intruder can act as
+//! the people who sign in *while* they are in the server.
+
+use iams_core::UserId;
+use iams_core::model::{OAuthClient, Role, User};
+use serde::{Deserialize, Serialize};
+
+mod guarded;
+mod local;
+pub mod records;
+
+pub use guarded::GuardedStore;
+pub use local::{LocalAuthority, Mark, Rules, Signed};
+
+/// Why the answer is no.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum Refusal {
+    /// The password, code or passkey is wrong. Says how, for the log.
+    #[error("wrong proof: {0}")]
+    Wrong(String),
+    /// The sign-in, or what was proven, is no longer good.
+    #[error("the sign-in is no longer valid")]
+    Expired,
+    /// The record has changed in the meantime.
+    #[error("the record is out of date")]
+    Outdated,
+    /// No server that is still itself asks for this.
+    #[error("refused: {0}")]
+    Forbidden(String),
+    /// It should have worked and didn't.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl Refusal {
+    pub(crate) fn forbidden(why: impl Into<String>) -> Self {
+        Self::Forbidden(why.into())
+    }
+}
+
+/// Which of an account's passwords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Which {
+    /// The one to sign in with.
+    Current,
+    /// The one before that. Proves whose account it is, to somebody who also
+    /// has the link from an alert; it doesn't sign in.
+    Previous,
+}
+
+/// A passkey's answer. Binary fields are base64url.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyProof {
+    /// Which passkey.
+    pub credential_id: String,
+    /// `response.clientDataJSON`
+    pub client_data: String,
+    /// `response.authenticatorData`
+    pub authenticator_data: String,
+    /// `response.signature`
+    pub signature: String,
+}
+
+/// Why a record may be changed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Proof {
+    /// The server is starting and nobody can reach it yet.
+    Setup,
+    /// Only tidying up.
+    Nothing,
+    /// They have just shown who they are.
+    Ticket(String),
+    /// An access token for one of the APIs of IAMS.
+    Token(Box<Caller>),
+    /// The link from an alert, and a ticket for the password if there is one.
+    Link {
+        /// From the link.
+        token: String,
+        /// For a current or previous password.
+        ticket: Option<String>,
+    },
+}
+
+/// Who is calling an API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Caller {
+    /// Their access token.
+    pub token: String,
+    /// Their account.
+    pub user: User,
+    /// The roles that matter: theirs, those of the account to be changed, and
+    /// those to be given to it.
+    pub roles: Vec<Role>,
+    /// For a password or code they gave with the call.
+    pub ticket: Option<String>,
+}
+
+/// A sign-in has begun.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Requested {
+    /// What was asked for, to be handed back at the end.
+    pub request: String,
+    /// For the first page's passkey button.
+    pub challenge: String,
+}
+
+/// An authenticator-app code was right.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpAccepted {
+    /// The time step to remember.
+    pub step: u64,
+    /// Proves it.
+    pub ticket: String,
+}
+
+/// A recovery code was right.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeUsed {
+    /// The account without that code.
+    pub user: Box<User>,
+    /// Proves it.
+    pub ticket: String,
+}
+
+/// A passkey was right.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyAccepted {
+    /// The signature counter to remember.
+    pub sign_count: u32,
+    /// Proves it.
+    pub ticket: String,
+}
+
+/// Somebody is signed in, and an application will get a code for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finished {
+    /// What the code is good for.
+    pub grant: String,
+    /// Where to send it.
+    pub redirect_uri: String,
+    /// When they signed in.
+    pub auth_time: u64,
+    /// How (RFC 8176).
+    pub amr: Vec<String>,
+}
+
+/// What an application gets for a code or refresh token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tokens {
+    /// JWT.
+    pub access_token: String,
+    /// JWT, if `openid` was granted.
+    pub id_token: Option<String>,
+    /// If `offline_access` was granted.
+    pub refresh: Option<FreshRefreshToken>,
+}
+
+/// A new refresh token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreshRefreshToken {
+    /// For the application. Nobody keeps a copy.
+    pub token: String,
+    /// What it is good for.
+    pub grant: String,
+    /// Until when.
+    pub expires_at: u64,
+}
+
+/// Contents of the link in an alert.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkClaims {
+    /// User.
+    pub u: UserId,
+    /// [`crate::alert::AlertKind::code`]
+    pub k: String,
+    /// When the event happened.
+    pub t: u64,
+}
+
+/// Answers questions. Implemented by [`LocalAuthority`] and by whoever passes
+/// questions on to one. The questions are methods of `dyn Authority`.
+pub trait Authority: std::fmt::Debug + Send + Sync {
+    /// Answer one question.
+    fn ask(&self, question: Ask) -> Result<Reply, Refusal>;
+}
+
+/// Every question is a variant of [`Ask`], the answer to it one of [`Reply`],
+/// a method of `dyn Authority` for those who ask, and a method of the same
+/// name of [`LocalAuthority`] that knows the answer.
+macro_rules! questions {
+    ($(
+        $(#[$doc:meta])*
+        $name:ident = $method:ident($($field:ident: $ty:ty),* $(,)?) -> $reply:ty;
+    )*) => {
+        /// A question.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub enum Ask {
+            $(
+                $(#[$doc])*
+                $name { $(
+                    #[allow(missing_docs)]
+                    $field: $ty
+                ),* },
+            )*
+        }
+
+        /// The answer to the question of the same name.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[allow(missing_docs)]
+        pub enum Reply {
+            $($name($reply),)*
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        impl dyn Authority + '_ {
+            $(
+                $(#[$doc])*
+                pub fn $method(&self, $($field: $ty),*) -> Result<$reply, Refusal> {
+                    match self.ask(Ask::$name { $($field),* })? {
+                        Reply::$name(answer) => Ok(answer),
+                        _ => Err(Refusal::Failed("that was the answer to something else".into())),
+                    }
+                }
+            )*
+        }
+
+        impl LocalAuthority {
+            fn answer(&self, question: Ask) -> Result<Reply, Refusal> {
+                match question {
+                    $(Ask::$name { $($field),* } => self.$method($($field),*).map(Reply::$name),)*
+                }
+            }
+        }
+    };
+}
+
+questions! {
+    /// An application wants somebody to sign in, in the browser that has the
+    /// flow cookie with this fingerprint.
+    Request = request(
+        client: OAuthClient,
+        redirect_uri: String,
+        scopes: Vec<String>,
+        nonce: Option<String>,
+        code_challenge: String,
+        flow: String,
+    ) -> Requested;
+
+    /// A new challenge for a passkey, good for one answer.
+    Challenge = challenge() -> String;
+
+    /// Is this the password? `derived` is what Argon2id makes of it (base64url).
+    Password = check_password(
+        user: Box<User>,
+        which: Which,
+        derived: String,
+        flow: String,
+    ) -> String;
+
+    /// Is this the secret of an application? `derived` as for a password.
+    ClientSecret = check_client_secret(client: OAuthClient, derived: String) -> bool;
+
+    /// Check a code from the user's authenticator app. `ticket` is for the
+    /// password, if this is about signing in.
+    Totp = check_totp(
+        user: Box<User>,
+        code: String,
+        ticket: Option<String>,
+        flow: String,
+    ) -> TotpAccepted;
+
+    /// Check a code from an app that is only being set up.
+    NewTotp = check_new_totp(user: Box<User>, sealed_seed: String, code: String) -> u64;
+
+    /// Use up a recovery code.
+    RecoveryCode = use_recovery_code(
+        user: Box<User>,
+        code: String,
+        ticket: String,
+        flow: String,
+    ) -> CodeUsed;
+
+    /// Check a passkey, on its own or after a password.
+    Passkey = check_passkey(
+        user: Box<User>,
+        challenge: String,
+        proof: PasskeyProof,
+        ticket: Option<String>,
+        flow: String,
+    ) -> PasskeyAccepted;
+
+    /// Every factor has passed: make a code with this fingerprint good for
+    /// what was requested.
+    Finish = finish(
+        request: String,
+        ticket: String,
+        user: Box<User>,
+        code_hash: String,
+        ip: Option<String>,
+    ) -> Finished;
+
+    /// Tokens for an authorization code.
+    Redeem = redeem_code(
+        grant: String,
+        code: String,
+        verifier: String,
+        redirect_uri: String,
+        user: Box<User>,
+        client: OAuthClient,
+        ip: Option<String>,
+    ) -> Tokens;
+
+    /// Tokens for a refresh token.
+    Refresh = refresh(
+        grant: String,
+        token: String,
+        scopes: Vec<String>,
+        user: Box<User>,
+        client: OAuthClient,
+        ip: Option<String>,
+    ) -> Tokens;
+
+    /// Sign a new or changed account. A password hash that is not sealed yet
+    /// will be.
+    ChangeUser = change_user(
+        before: Option<Box<User>>,
+        after: Box<User>,
+        proof: Proof,
+    ) -> Box<User>;
+
+    /// An account has been saved: from now on, nothing older counts.
+    Saved = saved(user: Box<User>) -> ();
+
+    /// Sign a new role.
+    NewRole = sign_role(role: Role, proof: Proof) -> Role;
+
+    /// Sign a new application, or one with a new secret.
+    ChangeClient = change_client(
+        before: Option<OAuthClient>,
+        after: OAuthClient,
+        proof: Proof,
+    ) -> OAuthClient;
+
+    /// Encrypt the seed of an authenticator app (base64url).
+    SealTotp = seal_totp(user: UserId, seed: String) -> String;
+
+    /// The secret in the link of an alert, dated now.
+    AlertLink = alert_link(user: UserId, kind: String) -> String;
+
+    /// Read such a link. Fails unless it is genuine and still works.
+    OpenAlertLink = open_alert_link(token: String) -> LinkClaims;
+
+    /// The server is about to listen. [`Proof::Setup`] counts for nothing from
+    /// now on.
+    Open = open_for_business() -> ();
+}

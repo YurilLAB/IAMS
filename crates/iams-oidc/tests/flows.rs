@@ -11,7 +11,6 @@ use iams_core::model::TotpEnrollment;
 use iams_crypto::jwt::{self, JwtError, Validation};
 use iams_crypto::{b64, hash};
 use iams_mfa::{recovery, totp};
-use iams_oidc::Provider;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::bearer::BearerError;
 use iams_oidc::claims::IdClaims;
@@ -527,7 +526,7 @@ async fn disabled_users_lose_access() {
     let tokens = sign_in_web(&h, "openid offline_access").await;
     let mut user = h.p.store.user(h.user.id).await.unwrap().unwrap();
     user.status = iams_core::model::UserStatus::Disabled;
-    h.p.store.update_user(user).await.unwrap();
+    h.put_user(user).await;
     assert_eq!(
         h.p.userinfo(Some(&format!("Bearer {}", tokens.access_token)))
             .await
@@ -629,12 +628,12 @@ async fn enroll_totp(h: &H) -> (Vec<u8>, Vec<String>) {
     let codes = recovery::generate(3);
     let mut user = h.p.store.user(h.user.id).await.unwrap().unwrap();
     user.mfa.totp = Some(TotpEnrollment {
-        sealed_secret: h.p.seal.seal(&Provider::totp_context(user.id), &secret),
+        sealed_secret: h.sealed_seed(user.id, &secret),
         last_used_step: None,
         enrolled_at: START,
     });
     user.mfa.recovery_hashes = codes.hashes;
-    h.p.store.update_user(user).await.unwrap();
+    h.put_user(user).await;
     (secret, codes.plaintext)
 }
 

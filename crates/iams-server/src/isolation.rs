@@ -49,11 +49,7 @@ pub fn open(cfg: &Config) -> Result<Opened, StartupError> {
             Ok(hired) => {
                 let client = hired.client;
                 return Ok(Opened {
-                    held: Held {
-                        keys: hired.keys,
-                        vault: std::sync::Arc::new(client.clone()),
-                        audit: iams_audit::AuditLog::held_elsewhere(Box::new(client.clone())),
-                    },
+                    held: hired.held,
                     // If the next line fails, this tells the keeper.
                     farewell: Farewell(Some(client)),
                     file_store: file_store(cfg)?,
@@ -66,8 +62,14 @@ pub fn open(cfg: &Config) -> Result<Opened, StartupError> {
         }
     }
     let server = &cfg.server;
+    let (held, _) = runtime::open_keys(
+        &server.data_dir,
+        server.signing_alg,
+        server.audit_fsync,
+        runtime::rules(cfg),
+    )?;
     Ok(Opened {
-        held: runtime::open_keys(&server.data_dir, server.signing_alg, server.audit_fsync)?,
+        held,
         farewell: Farewell(
             #[cfg(target_os = "linux")]
             None,

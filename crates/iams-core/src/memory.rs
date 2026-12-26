@@ -176,6 +176,12 @@ impl Store for MemoryStore {
             .cloned())
     }
 
+    async fn list_tenants(&self) -> Result<Vec<Tenant>, StoreError> {
+        let mut tenants: Vec<Tenant> = self.durable.read().tenants.values().cloned().collect();
+        tenants.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(tenants)
+    }
+
     async fn create_user(&self, user: User) -> Result<(), StoreError> {
         self.mutate(|d| {
             if !d.tenants.contains_key(&user.tenant_id) {
@@ -304,6 +310,17 @@ impl Store for MemoryStore {
             .values()
             .find(|r| r.tenant_id == tenant && r.name == name)
             .cloned())
+    }
+
+    async fn update_role(&self, role: Role) -> Result<(), StoreError> {
+        self.mutate(|d| {
+            let existing = d.roles.get(&role.id).ok_or(StoreError::NotFound)?;
+            if existing.tenant_id != role.tenant_id || existing.name != role.name {
+                return Err(StoreError::Invalid("tenant and name are immutable".into()));
+            }
+            d.roles.insert(role.id, role);
+            Ok(())
+        })
     }
 
     async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {
@@ -522,6 +539,7 @@ mod tests {
             expires_at: exp,
             consumed: false,
             revoked: false,
+            grant: String::new(),
         }
     }
 
@@ -659,6 +677,7 @@ mod tests {
             webauthn_challenge: String::new(),
             expires_at: 60,
             version: 0,
+            request: String::new(),
         };
         s.create_pending(p.clone()).await.unwrap();
         assert!(matches!(
@@ -673,6 +692,7 @@ mod tests {
         stale.stage = LoginStage::SecondFactor {
             user_id: UserId::generate(),
             password_at: 5,
+            ticket: String::new(),
         };
         assert!(matches!(
             s.update_pending(stale).await,
@@ -702,6 +722,7 @@ mod tests {
             amr: vec![],
             expires_at: 100,
             used: false,
+            grant: String::new(),
         };
         s.put_code(code).await.unwrap();
         assert!(matches!(
@@ -768,6 +789,7 @@ mod tests {
             webauthn_challenge: String::new(),
             expires_at: 60,
             version: 0,
+            request: String::new(),
         })
         .await
         .unwrap();
@@ -788,6 +810,7 @@ mod tests {
             redirect_uris: vec!["https://app/cb".into()],
             allowed_scopes: BTreeSet::from(["openid".to_string()]),
             created_at: 0,
+            card: Default::default(),
         };
         {
             let s = MemoryStore::open(&path).unwrap();

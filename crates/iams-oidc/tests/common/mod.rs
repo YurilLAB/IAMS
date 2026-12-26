@@ -8,7 +8,8 @@ use iams_audit::{AuditLog, MemorySink};
 use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, MemoryStore, Store, TenantId};
-use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash};
+use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash};
+use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Proof, Rules};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
@@ -22,6 +23,12 @@ pub const SPA_REDIRECT: &str = "http://localhost:5173/cb";
 
 pub struct H {
     pub p: Provider,
+    /// The one that `p` asks.
+    pub authority: Arc<LocalAuthority>,
+    /// The same, before the server listens: signs whatever a test needs.
+    pub setup: Arc<LocalAuthority>,
+    /// The store without a guard, for tests that tamper with it.
+    pub raw: Arc<dyn Store>,
     pub clock: Arc<ManualClock>,
     pub audit: Arc<MemorySink>,
     pub user: User,
@@ -43,10 +50,72 @@ pub async fn harness_with_store(hasher: PasswordHasher, store: MemoryStore) -> H
     harness_with_arc(hasher, Arc::new(store)).await
 }
 
+impl H {
+    /// Have the authority go by the settings of `p`, after changing them.
+    pub fn apply_settings(&self) {
+        let recheck = self.p.breached.is_some();
+        let rules = Rules::new(&self.p.config, recheck, None);
+        self.authority.set_rules(rules);
+    }
+
+    /// Sign an account as a test wants it.
+    pub fn signed(&self, user: User) -> User {
+        *ask(&self.setup)
+            .change_user(None, Box::new(user), Proof::Setup)
+            .unwrap()
+    }
+
+    /// Save an account as a test wants it.
+    pub async fn put_user(&self, user: User) {
+        let user = self.signed(user);
+        self.p.store.update_user(user).await.unwrap();
+    }
+
+    /// The seed of an authenticator app, as it is stored.
+    pub fn sealed_seed(&self, user: iams_core::UserId, seed: &[u8]) -> String {
+        let seed = b64::encode(seed);
+        self.p.authority.seal_totp(user, seed).unwrap()
+    }
+}
+
+pub fn ask(authority: &LocalAuthority) -> &dyn Authority {
+    authority
+}
+
 /// Harness over any store.
-pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> H {
+pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H {
     let clock = Arc::new(ManualClock::new(START));
     let audit = Arc::new(MemorySink::default());
+    let config = ProviderConfig {
+        login_min_response: std::time::Duration::ZERO,
+        // The passkey page would come before every redirect; its own
+        // tests switch it on.
+        passkeys: PasskeyPolicy::Off,
+        ..ProviderConfig::new(ISSUER)
+    };
+    let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA)));
+    let log = Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None));
+    let authority = || {
+        Arc::new(LocalAuthority::new(
+            keys.clone(),
+            SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),
+            SealKey::new(&[9; 32]),
+            Rules::new(&config, false, None),
+            clock.clone(),
+            log.clone(),
+        ))
+    };
+    let (setup, authority) = (authority(), authority());
+    let store: Arc<dyn Store> = Arc::new(GuardedStore::new(
+        raw.clone(),
+        authority.records_key().clone(),
+        log.clone(),
+        clock.clone(),
+    ));
+    let sign_client = |client| {
+        let signed = ask(&setup).change_client(None, client, Proof::Setup);
+        signed.unwrap()
+    };
     let tenant = Tenant {
         id: TenantId::generate(),
         slug: "acme".into(),
@@ -58,6 +127,9 @@ pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> 
     user.email = Some("alice@acme.example".into());
     user.display_name = Some("Alice".into());
     user.password_hash = Some(hasher.hash(PASSWORD).unwrap());
+    let user = *ask(&setup)
+        .change_user(None, Box::new(user), Proof::Setup)
+        .unwrap();
     store.create_user(user.clone()).await.unwrap();
 
     let scopes: BTreeSet<String> = ["openid", "profile", "email", "offline_access"]
@@ -66,7 +138,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> 
         .collect();
     let web_secret = iams_crypto::random::token();
     store
-        .create_client(OAuthClient {
+        .create_client(sign_client(OAuthClient {
             client_id: "web".into(),
             tenant_id: tenant.id,
             name: "Acme Web".into(),
@@ -76,11 +148,12 @@ pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> 
             redirect_uris: vec![WEB_REDIRECT.into()],
             allowed_scopes: scopes.clone(),
             created_at: START,
-        })
+            card: Default::default(),
+        }))
         .await
         .unwrap();
     store
-        .create_client(OAuthClient {
+        .create_client(sign_client(OAuthClient {
             client_id: "spa".into(),
             tenant_id: tenant.id,
             name: "Acme SPA".into(),
@@ -88,30 +161,29 @@ pub async fn harness_with_arc(hasher: PasswordHasher, store: Arc<dyn Store>) -> 
             redirect_uris: vec![SPA_REDIRECT.into()],
             allowed_scopes: scopes,
             created_at: START,
-        })
+            card: Default::default(),
+        }))
         .await
         .unwrap();
 
+    ask(&authority).open_for_business().unwrap();
     let p = Provider {
         store,
-        keys: Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA))),
+        authority: authority.clone(),
+        keys,
         clock: clock.clone(),
         hasher,
-        seal: Arc::new(SealKey::new(&[9; 32])),
-        audit: Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None)),
+        audit: log,
         breached: None,
         screened: Arc::default(),
         alerts: None,
-        config: ProviderConfig {
-            login_min_response: std::time::Duration::ZERO,
-            // The passkey page would come before every redirect; its own
-            // tests switch it on.
-            passkeys: PasskeyPolicy::Off,
-            ..ProviderConfig::new(ISSUER)
-        },
+        config,
     };
     H {
         p,
+        authority,
+        setup,
+        raw,
         clock,
         audit,
         user,

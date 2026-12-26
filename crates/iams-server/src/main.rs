@@ -1,6 +1,7 @@
 //! `iams` command-line entry point.
 
 use std::alloc::System;
+use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::io::BufRead;
 use std::net::SocketAddr;
@@ -14,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use iams_core::breached::{self, BreachedPasswords};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
-use iams_core::{Clock, MemoryStore};
+use iams_core::{Clock, MemoryStore, SystemClock};
 use iams_crypto::random;
 use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation};
 use iams_server::confine::attempts::{Attempt, Outcome};
@@ -22,8 +23,9 @@ use iams_server::confine::{self, Needs, Role};
 use iams_server::harden::{self, Protection};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
+use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, StartupError};
-use iams_server::{admin_router, files, isolation, keystore, router, runtime};
+use iams_server::{admin_router, files, isolation, keystore, router, runtime, when};
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
 
@@ -114,6 +116,18 @@ enum Command {
         #[arg(long)]
         role: String,
     },
+    /// Show accounts, roles and applications in the store that IAMS has not
+    /// written, which it therefore ignores. You need this after restoring a
+    /// backup from before version 0.3, or losing `master.key`. Stop the server
+    /// first.
+    SignRecords {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// Sign all of them, so that they count again.
+        #[arg(long)]
+        accept: bool,
+    },
     /// Try what an intruder in the running server would try, and show what
     /// this machine allows. Changes nothing. Run it as the same user as IAMS.
     CheckIsolation {
@@ -153,6 +167,74 @@ enum AuditCommand {
         #[arg(short, long, default_value = "iams.toml")]
         config: PathBuf,
     },
+}
+
+/// `iams sign-records`
+async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
+    let server = &cfg.server;
+    let (held, _) = runtime::open_keys(
+        &server.data_dir,
+        server.signing_alg,
+        server.audit_fsync,
+        runtime::rules(cfg),
+    )
+    .map_err(|e| e.to_string())?;
+    let store = runtime::open_store(cfg, None).await;
+    let store = store.map_err(|e| e.to_string())?;
+    let (unsigned, genuine) = Unsigned::find(store.as_ref(), &held.records)
+        .await
+        .map_err(|e| e.to_string())?;
+    if unsigned.is_empty() {
+        println!("ok: IAMS has written every record in the store ({genuine})");
+        return Ok(());
+    }
+    let zone = &runtime::time_zone(cfg);
+    for role in &unsigned.roles {
+        let permissions: Vec<_> = role.permissions.iter().map(ToString::to_string).collect();
+        println!("role         {:?}: {}", role.name, permissions.join(", "));
+    }
+    let names: BTreeMap<_, _> = {
+        let mut all = BTreeMap::new();
+        for tenant in store.list_tenants().await.map_err(|e| e.to_string())? {
+            let roles = store.list_roles(tenant.id).await;
+            for role in roles.map_err(|e| e.to_string())? {
+                all.insert(role.id, role.name);
+            }
+        }
+        all
+    };
+    for user in &unsigned.users {
+        let roles: Vec<_> = user.roles.iter().filter_map(|r| names.get(r)).collect();
+        println!(
+            "account      {:?}: e-mail {:?}, roles {roles:?}, {} passkey(s), created {}",
+            user.username,
+            user.email.as_deref().unwrap_or("-"),
+            user.mfa.passkeys.len(),
+            when::describe(user.created_at, zone),
+        );
+    }
+    for client in &unsigned.clients {
+        println!(
+            "application  {:?}: {:?}, sends people to {:?}",
+            client.client_id, client.name, client.redirect_uris
+        );
+    }
+    if !accept {
+        println!(
+            "\nIAMS has not written {unsigned}, and ignores them. Nothing was changed. If you \
+             know every one of them, run this again with --accept."
+        );
+        return Ok(());
+    }
+    let count = unsigned.to_string();
+    runtime::sign_records(store.as_ref(), &held, unsigned, SystemClock.now())
+        .await
+        .map_err(|e| e.to_string())?;
+    held.authority
+        .open_for_business()
+        .map_err(|e| e.to_string())?;
+    println!("\nok: signed {count}");
+    Ok(())
 }
 
 /// Wipes memory whenever any of it is given back. A password that arrives in a
@@ -211,6 +293,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 cfg.storage.database_url_env
             );
             Ok(())
+        }
+        Command::SignRecords { config, accept } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(sign_records(&cfg, accept))
         }
         Command::CheckIsolation { config } => check_isolation(&config),
         Command::Attempt {

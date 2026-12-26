@@ -10,6 +10,7 @@ use common::*;
 use iams_core::TenantId;
 use iams_core::model::{ClientKind, OAuthClient, Tenant};
 use iams_core::password::PasswordHasher;
+use iams_oidc::authority::Proof;
 use iams_oidc::bearer::BearerError;
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest};
@@ -23,8 +24,9 @@ fn introspect_req(token: &str) -> IntrospectRequest {
 
 async fn add_resource_server(h: &H, tenant: TenantId, id: &str) -> BasicCredentials {
     let secret = iams_crypto::random::token();
-    h.p.store
-        .create_client(OAuthClient {
+    let client = ask(&h.setup).change_client(
+        None,
+        OAuthClient {
             client_id: id.into(),
             tenant_id: tenant,
             name: id.into(),
@@ -34,9 +36,11 @@ async fn add_resource_server(h: &H, tenant: TenantId, id: &str) -> BasicCredenti
             redirect_uris: vec!["https://rs.example/cb".into()],
             allowed_scopes: BTreeSet::new(),
             created_at: START,
-        })
-        .await
-        .unwrap();
+            card: Default::default(),
+        },
+        Proof::Setup,
+    );
+    h.p.store.create_client(client.unwrap()).await.unwrap();
     BasicCredentials {
         client_id: id.into(),
         client_secret: secret.into(),
@@ -124,7 +128,7 @@ async fn revoking_sessions_kills_existing_access_tokens() {
     h.clock.advance(5);
     let mut user = h.p.store.user(h.user.id).await.unwrap().unwrap();
     user.revoke_access_tokens(h.p.now());
-    h.p.store.update_user(user).await.unwrap();
+    h.put_user(user).await;
 
     assert_eq!(
         h.p.userinfo(Some(&bearer)).await.unwrap().unwrap_err(),
@@ -174,7 +178,7 @@ async fn outdated_password_hashes_are_upgraded_at_sign_in() {
     let old = PasswordHasher::new(128, 2, 1).unwrap();
     let mut user = h.p.store.user(h.user.id).await.unwrap().unwrap();
     user.password_hash = Some(old.hash(PASSWORD).unwrap());
-    h.p.store.update_user(user).await.unwrap();
+    h.put_user(user).await;
 
     sign_in_web(&h, "openid").await;
     let stored =
@@ -189,7 +193,7 @@ async fn outdated_password_hashes_are_upgraded_at_sign_in() {
         !h.p.hasher.needs_rehash(&stored),
         "hash should now use current parameters"
     );
-    assert!(h.p.hasher.verify(PASSWORD, &stored));
+    assert!(stored.starts_with("$iams$"), "and be sealed: {stored}");
     // And the user can still sign in with the same password.
     sign_in_web(&h, "openid").await;
 }

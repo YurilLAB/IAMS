@@ -34,13 +34,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
-use iams_core::model::{ClientKind, OAuthClient, Role, User, UserStatus};
+use iams_core::model::{Card, ClientKind, OAuthClient, Role, User, UserStatus};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::{Secret, b64, random};
 use iams_oidc::alert::{AlertKind, Visitor};
+use iams_oidc::authority::Proof;
 use iams_oidc::bearer::Authenticated;
-use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
+use iams_oidc::{
+    ProviderError, SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -93,7 +96,7 @@ impl Admin {
             ));
         }
         if !auth.signed_in_recently(s.provider.now(), config.admin_session_max_age) {
-            return Err(login_required());
+            return Err(ApiError::login_required());
         }
         let roles = s.provider.store.list_roles(auth.user.tenant_id).await?;
         Ok(Self {
@@ -139,7 +142,7 @@ impl Admin {
             .auth
             .signed_in_recently(p.now(), p.config.step_up_max_age)
         {
-            return Err(login_required());
+            return Err(ApiError::login_required());
         }
         if let Some(budget) = &s.admin_budget
             && let Err(wait) = budget.spend(self.auth.user.id)
@@ -158,6 +161,15 @@ impl Admin {
             ));
         }
         Ok(())
+    }
+
+    /// For the authority, which decides by the same rules once more. It wants
+    /// to know what the roles of an account stand for before that is touched.
+    fn proof(&self, target: Option<&User>, given: Option<RoleId>) -> Proof {
+        let theirs = target.iter().flat_map(|t| &t.roles).copied().chain(given);
+        let matter: BTreeSet<RoleId> = theirs.chain(self.auth.user.roles.clone()).collect();
+        let roles = self.roles.iter().filter(|r| matter.contains(&r.id));
+        self.auth.proof(roles.cloned().collect(), None)
     }
 
     /// Tell the administrator what their account just did. If it wasn't them,
@@ -227,14 +239,6 @@ impl Admin {
             .filter(|u| u.tenant_id == self.tenant())
             .ok_or_else(|| ApiError::not_found("user"))
     }
-}
-
-fn login_required() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "login_required",
-        "sign in again to do this (recent authentication required)",
-    )
 }
 
 fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -309,7 +313,12 @@ async fn create_user(
         s.check_new_password(pw, &user.username).await?;
         user.password_hash = Some(s.provider.hash_secret(pw).await?);
     }
-    s.provider.store.create_user(user.clone()).await?;
+    let user = s
+        .provider
+        .authority
+        .change_user(None, Box::new(user), admin.proof(None, None))
+        .map_err(ProviderError::from)?;
+    s.provider.store.create_user((*user).clone()).await?;
     s.provider.record(
         admin
             .event("admin.user_created", Outcome::Success)
@@ -332,12 +341,14 @@ async fn set_status(
         return Err(ApiError::bad_request("you cannot disable your own account"));
     }
     admin.require_authority_over(&s, &user)?;
+    let before = user.clone();
     user.status = status;
     user.updated_at = s.provider.now();
     if status == UserStatus::Disabled {
         user.revoke_access_tokens(s.provider.now());
     }
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = admin.proof(Some(&before), None);
+    let user = s.provider.save_user(&before, user, proof).await?;
     let mut revoked = 0;
     if status == UserStatus::Disabled {
         revoked = s.provider.store.revoke_user_tokens(user.id).await?;
@@ -407,10 +418,12 @@ async fn assign_role(
         .find(|r| r.name == req.role)
         .ok_or_else(|| ApiError::not_found("role"))?;
     admin.require_covers(&s, role.permissions.iter())?;
-    let mut user = admin.user_in_tenant(&s, &id).await?;
+    let before = admin.user_in_tenant(&s, &id).await?;
+    let mut user = before.clone();
     user.roles.insert(role.id);
     user.updated_at = s.provider.now();
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = admin.proof(Some(&before), Some(role.id));
+    let user = s.provider.save_user(&before, user, proof).await?;
     s.provider.record(
         admin
             .event("admin.role_assigned", Outcome::Success)
@@ -489,7 +502,13 @@ async fn create_role(
             .map_err(|e| ApiError::bad_request(e.to_string()))?,
         permissions,
         created_at: s.provider.now(),
+        card: Card::default(),
     };
+    let role = s
+        .provider
+        .authority
+        .sign_role(role, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
     s.provider.store.create_role(role.clone()).await?;
     s.provider.record(
         admin
@@ -568,18 +587,22 @@ async fn create_client(
             Some(secret),
         )
     };
-    s.provider
-        .store
-        .create_client(OAuthClient {
-            client_id: client_id.clone(),
-            tenant_id: admin.tenant(),
-            name: name.clone(),
-            kind,
-            redirect_uris,
-            allowed_scopes,
-            created_at: s.provider.now(),
-        })
-        .await?;
+    let client = OAuthClient {
+        client_id: client_id.clone(),
+        tenant_id: admin.tenant(),
+        name: name.clone(),
+        kind,
+        redirect_uris,
+        allowed_scopes,
+        created_at: s.provider.now(),
+        card: Card::default(),
+    };
+    let client = s
+        .provider
+        .authority
+        .change_client(None, client, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
+    s.provider.store.create_client(client).await?;
     s.provider.record(
         admin
             .event("admin.client_created", Outcome::Success)
@@ -666,7 +689,8 @@ async fn set_email(
         // The old mailbox may be the problem: its earlier links stop working.
         user.alert_links_after = now;
         user.updated_at = now;
-        s.provider.store.update_user(user.clone()).await?;
+        let proof = admin.proof(Some(&before), None);
+        user = s.provider.save_user(&before, user, proof).await?;
         s.provider.record(
             admin
                 .event("admin.email_changed", Outcome::Success)
@@ -704,9 +728,11 @@ async fn reset_mfa(
         ));
     }
     admin.require_authority_over(&s, &user)?;
+    let before = user.clone();
     user.mfa = iams_core::model::MfaState::default();
     user.revoke_access_tokens(now);
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = admin.proof(Some(&before), None);
+    let user = s.provider.save_user(&before, user, proof).await?;
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
     s.provider.record(
         admin
@@ -746,13 +772,15 @@ async fn remove_role(
         .find(|r| r.name == role_name)
         .ok_or_else(|| ApiError::not_found("role"))?;
     admin.require_covers(&s, role.permissions.iter())?;
-    let mut user = admin.user_in_tenant(&s, &id).await?;
+    let before = admin.user_in_tenant(&s, &id).await?;
+    let mut user = before.clone();
     admin.require_authority_over(&s, &user)?;
     if !user.roles.remove(&role.id) {
         return Err(ApiError::not_found("role assignment"));
     }
     user.updated_at = s.provider.now();
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = admin.proof(Some(&before), None);
+    let user = s.provider.save_user(&before, user, proof).await?;
     s.provider.record(
         admin
             .event("admin.role_removed", Outcome::Success)
@@ -825,9 +853,15 @@ async fn rotate_client_secret(
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
     let secret = random::token();
+    let before = client.clone();
     client.kind = ClientKind::Confidential {
         secret_hash: s.provider.hash_secret(&secret).await?,
     };
+    let client = s
+        .provider
+        .authority
+        .change_client(Some(before), client, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
     s.provider.store.update_client(client.clone()).await?;
     s.provider.record(
         admin

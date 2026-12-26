@@ -82,6 +82,7 @@ proptest! {
             description: None,
             permissions: grants.iter().cloned().collect::<BTreeSet<_>>(),
             created_at: 0,
+            card: Default::default(),
         };
         let mut user = User::new(home, "u".into(), 0);
         if assigned { user.roles.insert(role.id); }

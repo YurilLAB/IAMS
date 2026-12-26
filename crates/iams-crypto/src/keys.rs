@@ -5,7 +5,6 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,17 +60,11 @@ pub enum KeyError {
     UnsupportedAlgorithm,
 }
 
-/// Signs with a key that this process does not have.
-pub trait RemoteSigner: fmt::Debug + Send + Sync {
-    /// A signature over `msg`. Empty, which no one accepts, if whoever has the
-    /// key refuses to sign.
-    fn sign(&self, msg: &[u8]) -> Vec<u8>;
-}
-
 enum SecretKey {
     Ed25519(ed25519_dalek::SigningKey),
     P256(p256::ecdsa::SigningKey),
-    Elsewhere(Arc<dyn RemoteSigner>),
+    /// Another process has it.
+    Elsewhere,
 }
 
 /// A private signing key together with its derived public key and `kid`.
@@ -116,15 +109,16 @@ impl SigningKey {
         let public = match &secret {
             SecretKey::Ed25519(k) => VerifyingKey::new(PublicKey::Ed25519(k.verifying_key())),
             SecretKey::P256(k) => VerifyingKey::new(PublicKey::P256(*k.verifying_key())),
-            SecretKey::Elsewhere(_) => return Err(KeyError::InvalidKey),
+            SecretKey::Elsewhere => return Err(KeyError::InvalidKey),
         };
         Ok(Self { secret, public })
     }
 
-    /// The key that belongs to `public`, kept by `signer`.
-    pub fn held_elsewhere(public: VerifyingKey, signer: Arc<dyn RemoteSigner>) -> Self {
+    /// The key that belongs to `public`, for a process that has to know of it
+    /// but does not have it.
+    pub fn held_elsewhere(public: VerifyingKey) -> Self {
         Self {
-            secret: SecretKey::Elsewhere(signer),
+            secret: SecretKey::Elsewhere,
             public,
         }
     }
@@ -135,7 +129,7 @@ impl SigningKey {
         match &self.secret {
             SecretKey::Ed25519(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
             SecretKey::P256(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
-            SecretKey::Elsewhere(_) => None,
+            SecretKey::Elsewhere => None,
         }
     }
 
@@ -154,7 +148,8 @@ impl SigningKey {
         &self.public
     }
 
-    /// Produce a JWS signature over `msg`.
+    /// Produce a JWS signature over `msg`. Empty, which no one accepts, if the
+    /// key is held elsewhere.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         match &self.secret {
             SecretKey::Ed25519(k) => ed25519_dalek::Signer::sign(k, msg).to_bytes().to_vec(),
@@ -162,7 +157,7 @@ impl SigningKey {
                 let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(k, msg);
                 sig.to_bytes().to_vec()
             }
-            SecretKey::Elsewhere(signer) => signer.sign(msg),
+            SecretKey::Elsewhere => Vec::new(),
         }
     }
 }
@@ -404,21 +399,15 @@ mod tests {
 
     #[test]
     fn a_key_can_be_held_elsewhere() {
-        #[derive(Debug)]
-        struct Holder(SigningKey);
-        impl RemoteSigner for Holder {
-            fn sign(&self, msg: &[u8]) -> Vec<u8> {
-                self.0.sign(msg)
-            }
-        }
         for alg in [Algorithm::EdDSA, Algorithm::ES256] {
             let real = SigningKey::generate(alg);
             let public = VerifyingKey::from_jwk(real.verifying_key().jwk()).unwrap();
             assert_eq!(public.jwk(), real.verifying_key().jwk());
-            let key = SigningKey::held_elsewhere(public.clone(), Arc::new(Holder(real)));
+            let key = SigningKey::held_elsewhere(public.clone());
             assert!(key.secret_bytes().is_none());
-            assert_eq!(key.alg(), alg);
-            assert!(public.verify(b"message", &key.sign(b"message")));
+            assert_eq!((key.alg(), key.kid()), (alg, real.kid()));
+            assert!(public.verify(b"message", &real.sign(b"message")));
+            assert!(!public.verify(b"message", &key.sign(b"message")));
         }
     }
 

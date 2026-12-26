@@ -71,6 +71,7 @@ async fn parallel_guesses_cannot_exceed_the_lockout_budget() {
 async fn parallel_guesses_cannot_exceed_the_per_flow_limit() {
     let mut h = harness_with(slow_hasher()).await;
     h.p.config.lockout.max_failures = 1000; // isolate the per-flow limit
+    h.apply_settings();
     let h = Arc::new(h);
     let (_, challenge) = pkce();
     let flow = start(&h, "web", WEB_REDIRECT, "openid", &challenge).await;
@@ -161,6 +162,7 @@ async fn response_time_does_not_reveal_whether_a_user_exists() {
     h.p.config.lockout.max_failures = 1000;
     h.p.config.max_attempts_per_login = 1000;
     h.p.config.login_min_response = std::time::Duration::from_millis(250);
+    h.apply_settings();
     let known = median_login_time(&h, "alice", 7).await;
     let unknown = median_login_time(&h, "nobody-here", 7).await;
     let gap = known.abs_diff(unknown);

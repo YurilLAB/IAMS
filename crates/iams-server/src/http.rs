@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use iams_core::StoreError;
 use iams_oidc::ProviderError;
 use iams_oidc::alert::Visitor;
+use iams_oidc::authority::Refusal;
 use iams_oidc::bearer::BearerError;
 use serde_json::json;
 
@@ -202,6 +203,15 @@ impl ApiError {
         )
     }
 
+    /// 403 for somebody who only has to sign in again.
+    pub fn login_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "login_required",
+            "sign in again to do this (recent authentication required)",
+        )
+    }
+
     /// 404.
     pub fn not_found(what: &str) -> Self {
         Self::new(
@@ -258,6 +268,7 @@ impl From<ProviderError> for ApiError {
     fn from(e: ProviderError) -> Self {
         match e {
             ProviderError::Store(s) => s.into(),
+            ProviderError::Refused(Refusal::Expired) => Self::login_required(),
             other => Self::internal(&other),
         }
     }

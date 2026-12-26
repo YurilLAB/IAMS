@@ -39,27 +39,24 @@ Two rules shape the layout:
 `iams serve` is two processes on Linux:
 
 ```text
-             ┌────────────────────────┐   sign this token    ┌───────────────────────┐
-internet ──► │ server                 │   check this code    │ key keeper            │
-             │ HTTP, sign-in, admin   │ ───────────────────► │ master key, signing   │
-             │ API, store, mail       │   record this event  │ keys, audit log       │
-             └────────────────────────┘                      └───────────────────────┘
+             ┌────────────────────────┐  is this password ok? ┌──────────────────────┐
+internet ──► │ server                 │  tokens for this code │ key keeper           │
+             │ HTTP, sign-in, admin   │ ────────────────────► │ authority, keys,     │
+             │ API, store, mail       │   record this event   │ audit log            │
+             └────────────────────────┘                       └──────────────────────┘
               database, mail server,                          no network, no files
               Have I Been Pwned                               beyond the open log
 ```
 
-They talk over two socket pairs that nobody else can reach: one for keys, one
-for the log, so that signing doesn't wait for the disk. `iams-oidc` doesn't know
-about any of this. It uses the traits `RemoteSigner`, `Vault` and `Recorder`,
-which are implemented by the connection to the keeper or, with `isolation =
-"off"`, by the keys themselves.
+They talk over two socket pairs that nobody else can reach: one for questions,
+one for the log. `iams-oidc` doesn't know about any of this. It uses the traits
+`Authority` and `Recorder`, which are implemented by the connection to the
+keeper or, with `isolation = "off"`, by a `LocalAuthority` in the same process.
 
 The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
 
-- It signs only access and ID tokens of the configured issuer that expire within
-  the configured lifetimes.
-- It opens only the links in alert e-mails. Authenticator-app seeds go in and
-  never come out; the keeper checks the codes itself, by its own clock.
+- [The authority](#who-decides-who-somebody-is) in it decides who somebody is,
+  makes every token and signs every account.
 - It stamps audit records with the time itself. The file is open for appending,
   and the system calls that could change what is already there are not
   available.
@@ -82,6 +79,48 @@ thread, give up the rest (`iams-server/src/confine/`):
 machine it runs on. When a library starts to need another system call, the tests
 in `tests/isolation.rs` fail, and `strace -f` shows which call returned
 `ENOSYS`.
+
+## Who decides who somebody is
+
+OpenSSH has worked this way since 2002: the process that talks to the network
+asks a small one next to it whether the password was right, and that one draws
+its own conclusions. Here it is the authority (`iams-oidc/src/authority/`), in
+the key keeper. The server asks, and gets sealed notes that only the authority
+can read or write:
+
+```text
+server asks                         authority answers
+/authorize   what is asked for  ──► request: application, address, scopes, browser
+/login       is this password ok ─► ticket: this account, this browser, password
+/login/mfa   and this code? + ticket ► ticket: ..., second factor, complete
+             finish: request + ticket ► grant for one code, if both fit together
+/token       code + grant       ──► tokens, and the next refresh token with its grant
+```
+
+- **Nothing can be asked for in somebody's name.** A ticket is for a factor that
+  the authority has checked, a grant is bound to the code or refresh token that
+  only the application has, and tokens are made nowhere else.
+- **It sees no more than it needs.** The server runs Argon2id, which takes
+  megabytes of memory, and sends the result. What is stored is that result,
+  encrypted for this one account (`$iams$32$argon2id$...`). NIST SP 800-63B-4
+  (section 3.1.1.2) recommends such a step with a key kept elsewhere.
+- **Accounts, roles and applications are signed** (`records.rs`). The signature
+  covers everything that decides who somebody is and what they may do, and not
+  counters or times of use, which change all the time. `GuardedStore` hides
+  records without a valid one from the rest of IAMS.
+- **Changes need a proof**: a ticket, an access token for one of IAMS's APIs, or
+  an alert link with a password. `may_change` lists which proof is good for
+  what, by the same rules as the APIs. Those check first, and give better
+  answers.
+- **What it remembers** is little and can be lost: wrong guesses, used codes and
+  challenges, and the newest version of each account that changed.
+- **Until the server listens, `Proof::Setup` is enough.** That is how accounts
+  from the configuration get in, and those of versions before 0.3, once. The
+  file `data/records.signed` says that this has been done.
+
+A refusal that an honest server never causes (`Refusal::Forbidden`) is an alarm.
+One caused by time passing (`Expired`) or by two changes at once (`Outdated`)
+isn't.
 
 ## Request flow: authorization code + PKCE
 
@@ -232,8 +271,10 @@ client ─► body limit / timeout ─► resolve client IP ─► rate limit* �
 ## Keys and secrets
 
 ```text
-master.key  ──HKDF──►  seal key   (XChaCha20-Poly1305: TOTP seeds, signing keys)
-             └─HKDF──►  audit key  (HMAC-SHA256 audit chain)
+master.key  ──HKDF──►  seal key     (XChaCha20-Poly1305: password hashes, TOTP seeds,
+             │                       signing keys, tickets, grants, alert links)
+             ├─HKDF──►  records key  (Ed25519: accounts, roles, applications)
+             └─HKDF──►  audit key    (HMAC-SHA256 audit chain)
 ```
 
 The key keeper holds all of these (see [Processes](#processes)).

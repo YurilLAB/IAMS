@@ -29,6 +29,7 @@ const DAY: u64 = 24 * 60 * 60;
 async fn harness_offering(policy: PasskeyPolicy) -> H {
     let mut h = harness().await;
     h.p.config.passkeys = policy;
+    h.apply_settings();
     h
 }
 
@@ -172,7 +173,7 @@ async fn give_passkey(h: &H, a: &Authenticator) {
         last_used_at: None,
         transports: vec![],
     });
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
 }
 
 async fn with_passkey(policy: PasskeyPolicy) -> (H, Authenticator) {
@@ -342,7 +343,7 @@ async fn required_means_no_code_without_a_passkey() {
     // Nor does a snooze from before the policy changed.
     let mut u = user(&h.p, h.user.id).await;
     u.mfa.passkey_offer_after = START + DAY;
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
     let f2 = begin(&h).await;
     assert!(matches!(
         password(&h, &f2.id, &f2.cookie, PASSWORD).await,
@@ -364,7 +365,7 @@ async fn adding_another_passkey_on_request() {
     let mut u = user(&h.p, h.user.id).await;
     u.mfa.passkey_requested = true;
     u.mfa.recovery_hashes = recovery::generate(5).hashes;
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
 
     let f = begin(&h).await;
     let page = use_passkey(&h, &f, &a, f.challenge()).await;
@@ -396,7 +397,7 @@ async fn a_recovery_code_gets_in_and_offers_a_replacement() {
     let codes = recovery::generate(2);
     let mut u = user(&h.p, h.user.id).await;
     u.mfa.recovery_hashes = codes.hashes;
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
 
     let f = begin(&h).await;
     factor_challenge(&password(&h, &f.id, &f.cookie, PASSWORD).await);
@@ -428,11 +429,11 @@ async fn totp_cannot_be_used_to_get_around_a_passkey() {
     let secret = totp::generate_secret();
     let mut u = user(&h.p, h.user.id).await;
     u.mfa.totp = Some(TotpEnrollment {
-        sealed_secret: h.p.seal.seal(&Provider::totp_context(u.id), &secret),
+        sealed_secret: h.sealed_seed(u.id, &secret),
         last_used_step: None,
         enrolled_at: START,
     });
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
 
     // The victim was phished for their password and a *valid* TOTP code.
     let f = begin(&h).await;
@@ -638,6 +639,7 @@ async fn someone_elses_passkey_is_no_use() {
         last_used_at: None,
         transports: vec![],
     });
+    let mallory = h.signed(mallory);
     h.p.store.create_user(mallory.clone()).await.unwrap();
 
     // Claiming to be Alice with Mallory's key, by every combination.
@@ -689,6 +691,7 @@ async fn passkeys_do_not_cross_tenants() {
         last_used_at: None,
         transports: vec![],
     });
+    let eve = h.signed(eve);
     h.p.store.create_user(eve.clone()).await.unwrap();
     // A perfectly valid passkey, for a client of another tenant.
     let f = begin(&h).await;
@@ -725,7 +728,7 @@ async fn disabled_accounts_stay_out() {
     let (h, a) = with_passkey(PasskeyPolicy::Offer).await;
     let mut u = user(&h.p, h.user.id).await;
     u.status = UserStatus::Disabled;
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
     let f = begin(&h).await;
     assert!(matches!(
         use_passkey(&h, &f, &a, f.challenge()).await,
@@ -753,7 +756,7 @@ async fn revoking_sessions_reaches_a_waiting_registration_page() {
             let page = password(&h, &f.id, &f.cookie, PASSWORD).await;
             let mut u = user(&h.p, h.user.id).await;
             change(&mut u);
-            h.p.store.update_user(u).await.unwrap();
+            h.put_user(u).await;
             let out = if registering {
                 let evil = Authenticator::new(ISSUER);
                 register(&h, &f, &evil, &setup_challenge(&page)).await
@@ -807,6 +810,7 @@ async fn switching_passkeys_off_does_not_weaken_accounts_that_have_one() {
 async fn an_issuer_that_cannot_have_passkeys_never_offers_them() {
     let mut h = harness_offering(PasskeyPolicy::Offer).await;
     h.p.config.issuer = "https://192.0.2.1".into();
+    h.apply_settings();
     let f = begin(&h).await;
     assert_eq!(f.challenge, None);
     assert!(matches!(
@@ -853,6 +857,7 @@ async fn garbage_forms_are_refused() {
 async fn parallel_registrations_and_continues_yield_one_code() {
     let mut h = harness_with(PasswordHasher::insecure_fast_for_tests()).await;
     h.p.config.passkeys = PasskeyPolicy::Offer;
+    h.apply_settings();
     let h = std::sync::Arc::new(h);
     let f = std::sync::Arc::new(begin(&h).await);
     setup_challenge(&password(&h, &f.id, &f.cookie, PASSWORD).await);
@@ -922,6 +927,7 @@ async fn only_passwords_are_due_for_a_check() {
     }
     let (mut h, a) = with_passkey(PasskeyPolicy::Offer).await;
     h.p.breached = Some(std::sync::Arc::new(Nothing));
+    h.apply_settings();
     let f = begin(&h).await;
     let done = use_passkey(&h, &f, &a, f.challenge()).await;
     assert!(lasts(&h, &f, done, 20).await);

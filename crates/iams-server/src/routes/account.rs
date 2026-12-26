@@ -16,11 +16,12 @@ use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
 use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
-use iams_crypto::Secret;
+use iams_crypto::{Secret, b64};
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::AlertKind;
+use iams_oidc::authority::{Proof, Refusal, TotpAccepted, Which};
 use iams_oidc::bearer::Authenticated;
-use iams_oidc::{PasskeyPolicy, Provider, SCOPE_ACCOUNT};
+use iams_oidc::{PasskeyPolicy, ProviderError, SCOPE_ACCOUNT};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -67,11 +68,7 @@ fn require_recent_sign_in(s: &Shared, auth: &Authenticated) -> Result<(), ApiErr
     if auth.signed_in_recently(p.now(), p.config.step_up_max_age) {
         Ok(())
     } else {
-        Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "login_required",
-            "sign in again to make this change (recent authentication required)",
-        ))
+        Err(ApiError::login_required())
     }
 }
 
@@ -115,20 +112,23 @@ async fn failed_proof(
     Ok(())
 }
 
-/// Check a TOTP code against the user's enrolled factor. Returns the
-/// accepted time step.
-fn check_totp(s: &Shared, user: &User, code: &str) -> Result<Option<u64>, ApiError> {
-    let Some(enrollment) = &user.mfa.totp else {
-        return Ok(None);
-    };
-    s.provider
-        .check_totp(
-            user.id,
-            &enrollment.sealed_secret,
-            code,
-            enrollment.last_used_step,
-        )
-        .map_err(|e| ApiError::internal(&e))
+/// What tickets for passwords and codes given with a call are for.
+const FLOW: &str = "account API";
+
+/// Nothing if the code or password was wrong.
+fn right<T>(answer: Result<T, Refusal>) -> Result<Option<T>, ApiError> {
+    match answer {
+        Ok(yes) => Ok(Some(yes)),
+        Err(Refusal::Wrong(_) | Refusal::Forbidden(_)) => Ok(None),
+        Err(e) => Err(ProviderError::from(e).into()),
+    }
+}
+
+/// Check a TOTP code against the user's enrolled factor.
+fn check_totp(s: &Shared, user: &User, code: &str) -> Result<Option<TotpAccepted>, ApiError> {
+    let (account, code) = (Box::new(user.clone()), code.to_string());
+    let authority = &s.provider.authority;
+    right(authority.check_totp(account, code, None, FLOW.into()))
 }
 
 async fn me(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -152,15 +152,16 @@ async fn change_password(
     let ip = visitor.ip.clone();
     let caller = caller(&s, &headers).await?.user;
     let req = body(json)?;
-    let mut user = reserve_proof(&s, &caller).await?;
-    if !s
+    let before = reserve_proof(&s, &caller).await?;
+    let mut user = before.clone();
+    let checked = s
         .provider
-        .verify_secret(&req.current_password, user.password_hash.as_deref())
-        .await
-    {
+        .check_password(&user, Which::Current, &req.current_password, FLOW)
+        .await?;
+    let Ok(ticket) = checked else {
         failed_proof(&s, &user, "account.password_change", ip).await?;
         return Err(ApiError::bad_request("current password is incorrect"));
-    }
+    };
     if let Err(refused) = s
         .check_new_password(&req.new_password, &user.username)
         .await
@@ -174,7 +175,8 @@ async fn change_password(
     // The old one only matters to someone with an alert's link.
     user.change_password(hash, now, s.provider.alerts.is_some());
     user.revoke_access_tokens(now);
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = Proof::Ticket(ticket);
+    let user = s.provider.save_user(&before, user, proof).await?;
     // Sign out every other session.
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
     s.provider.record(
@@ -210,11 +212,12 @@ async fn totp_enroll(
         .await?
         .ok_or_else(|| ApiError::not_found("tenant"))?;
     let secret = totp::generate_secret();
-    user.mfa.pending_totp = Some(
-        s.provider
-            .seal
-            .seal(&Provider::totp_context(user.id), &secret),
-    );
+    let sealed = s
+        .provider
+        .authority
+        .seal_totp(user.id, b64::encode(&*secret))
+        .map_err(ProviderError::from)?;
+    user.mfa.pending_totp = Some(sealed);
     user.updated_at = s.provider.now();
     s.provider.store.update_user(user.clone()).await?;
     s.provider.record(event(
@@ -259,15 +262,17 @@ async fn totp_confirm(
         return Err(ApiError::bad_request("no TOTP enrolment in progress"));
     };
     let now = s.provider.now();
-    let step = s
-        .provider
-        .check_totp(user.id, &sealed, &req.code, None)
-        .map_err(|e| ApiError::internal(&e))?;
-    let Some(step) = step else {
+    let step = s.provider.authority.check_new_totp(
+        Box::new(user.clone()),
+        sealed.clone(),
+        req.code.to_string(),
+    );
+    let Some(step) = right(step)? else {
         failed_proof(&s, &user, "mfa.totp_enrollment_confirm", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
     let codes = recovery::generate(recovery::COUNT);
+    let before = user.clone();
     user.release_attempt();
     // Field by field: any passkeys must survive.
     user.mfa.totp = Some(TotpEnrollment {
@@ -278,7 +283,8 @@ async fn totp_confirm(
     user.mfa.pending_totp = None;
     user.mfa.recovery_hashes = codes.hashes;
     user.updated_at = now;
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = auth.proof(Vec::new(), None);
+    let user = s.provider.save_user(&before, user, proof).await?;
     s.provider
         .record(event(&user, "mfa.totp_enrolled", Outcome::Success, ip))?;
     s.provider
@@ -305,17 +311,19 @@ async fn totp_disable(
     if !auth.user.mfa.totp_enabled() {
         return Err(ApiError::bad_request("TOTP is not enabled"));
     }
-    let mut user = reserve_proof(&s, &auth.user).await?;
-    if check_totp(&s, &user, &req.code)?.is_none() {
+    let before = reserve_proof(&s, &auth.user).await?;
+    let mut user = before.clone();
+    let Some(accepted) = check_totp(&s, &user, &req.code)? else {
         failed_proof(&s, &user, "mfa.totp_disable", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
-    }
+    };
     user.release_attempt();
     user.mfa.totp = None;
     user.mfa.pending_totp = None;
     user.mfa.drop_orphaned_recovery_codes();
     user.updated_at = s.provider.now();
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = auth.proof(Vec::new(), Some(accepted.ticket));
+    let user = s.provider.save_user(&before, user, proof).await?;
     s.provider
         .record(event(&user, "mfa.totp_disabled", Outcome::Success, ip))?;
     s.provider
@@ -337,8 +345,9 @@ async fn regenerate_recovery_codes(
     if !auth.user.mfa.totp_enabled() {
         return Err(ApiError::bad_request("TOTP is not enabled"));
     }
-    let mut user = reserve_proof(&s, &auth.user).await?;
-    let Some(step) = check_totp(&s, &user, &req.code)? else {
+    let before = reserve_proof(&s, &auth.user).await?;
+    let mut user = before.clone();
+    let Some(accepted) = check_totp(&s, &user, &req.code)? else {
         failed_proof(&s, &user, "mfa.recovery_codes_regenerated", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
@@ -347,10 +356,11 @@ async fn regenerate_recovery_codes(
     user.mfa.recovery_hashes = codes.hashes;
     if let Some(enrollment) = user.mfa.totp.as_mut() {
         // The code was used: it must not work again at sign-in.
-        enrollment.last_used_step = Some(step);
+        enrollment.last_used_step = Some(accepted.step);
     }
     user.updated_at = s.provider.now();
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = auth.proof(Vec::new(), Some(accepted.ticket));
+    let user = s.provider.save_user(&before, user, proof).await?;
     s.provider.record(event(
         &user,
         "mfa.recovery_codes_regenerated",
@@ -426,7 +436,7 @@ async fn remove_passkey(
     let ip = visitor.ip.clone();
     let auth = caller(&s, &headers).await?;
     require_recent_sign_in(&s, &auth)?;
-    let mut user = auth.user;
+    let mut user = auth.user.clone();
     let Some(at) = user.mfa.passkeys.iter().position(|p| p.credential_id == id) else {
         return Err(ApiError::not_found("passkey"));
     };
@@ -438,7 +448,8 @@ async fn remove_passkey(
     let removed = user.mfa.passkeys.remove(at);
     user.mfa.drop_orphaned_recovery_codes();
     user.updated_at = s.provider.now();
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = auth.proof(Vec::new(), None);
+    let user = s.provider.save_user(&auth.user, user, proof).await?;
     s.provider.record(
         event(&user, "mfa.passkey_removed", Outcome::Success, ip)
             .detail("name", &removed.name)
@@ -467,10 +478,11 @@ async fn sign_out_everywhere(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let auth = caller(&s, &headers).await?;
-    let mut user = auth.user;
+    let mut user = auth.user.clone();
     let now = s.provider.now();
     user.revoke_access_tokens(now.saturating_add(1));
-    s.provider.store.update_user(user.clone()).await?;
+    let proof = auth.proof(Vec::new(), None);
+    let user = s.provider.save_user(&auth.user, user, proof).await?;
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
     s.provider.record(
         event(&user, "account.sessions_revoked", Outcome::Success, ip)

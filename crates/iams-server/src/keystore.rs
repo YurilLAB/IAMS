@@ -4,6 +4,7 @@
 //! data/                 (0700)
 //!   master.key          (0600) 32 random bytes; every other key derives from it
 //!   signing/*.json      (0600) signing keys, sealed with a key derived from master
+//!   records.signed      (0600) says that the records in the store are signed
 //! ```
 //!
 //! The newest signing key is active; older ones stay trusted for verification
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, random};
+use iams_oidc::authority::Mark;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -23,6 +25,8 @@ use zeroize::Zeroizing;
 pub struct Secrets {
     /// Encrypts secrets at rest.
     pub seal: SealKey,
+    /// Signs the records in the store.
+    pub records: SigningKey,
     /// Audit log MAC key.
     pub audit_key: [u8; 32],
 }
@@ -109,10 +113,28 @@ fn master_key(data_dir: &Path) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
 pub fn load_secrets(data_dir: &Path) -> Result<Secrets, KeystoreError> {
     ensure_private_dir(data_dir)?;
     let master = master_key(data_dir)?;
+    let records = derive_key(&master, "iams/records/v1");
     Ok(Secrets {
         seal: SealKey::new(&derive_key(&master, "iams/seal/v1")),
+        records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
+            .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
         audit_key: *derive_key(&master, "iams/audit/v1"),
     })
+}
+
+/// Open the file that says whether the records in the store have been signed
+/// yet.
+pub fn open_mark(data_dir: &Path) -> Result<Mark, KeystoreError> {
+    let path = data_dir.join("records.signed");
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path).map_err(io(&path))?;
+    Mark::read(file).map_err(io(&path))
 }
 
 /// Write a newly generated signing key. Returns its `kid`.

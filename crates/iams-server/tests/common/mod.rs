@@ -10,11 +10,12 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine;
 use http_body_util::BodyExt;
 use iams_audit::{AuditLog, MemorySink};
-use iams_core::model::{ClientKind, OAuthClient, Role, Tenant, User};
+use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordPolicy;
 use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
+use iams_oidc::authority::{Authority, GuardedStore, LocalAuthority, Proof, Rules};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
@@ -35,6 +36,30 @@ pub struct T {
     pub secret: String,
     pub store: Arc<dyn Store>,
     pub tenant: TenantId,
+    /// The authority as it was before the server listened: signs whatever a
+    /// test needs.
+    pub setup: LocalAuthority,
+}
+
+impl T {
+    pub async fn add_client(&self, client: OAuthClient) {
+        let signed = ask(&self.setup).change_client(None, client, Proof::Setup);
+        self.store.create_client(signed.unwrap()).await.unwrap();
+    }
+
+    pub async fn add_role(&self, role: Role) {
+        let signed = ask(&self.setup).sign_role(role, Proof::Setup);
+        self.store.create_role(signed.unwrap()).await.unwrap();
+    }
+
+    pub async fn put_user(&self, user: User) {
+        let signed = ask(&self.setup).change_user(None, Box::new(user), Proof::Setup);
+        self.store.update_user(*signed.unwrap()).await.unwrap();
+    }
+}
+
+pub fn ask(authority: &LocalAuthority) -> &dyn Authority {
+    authority
 }
 
 pub async fn setup() -> T {
@@ -43,7 +68,37 @@ pub async fn setup() -> T {
 
 /// Setup with a customised application state (rate limits, proxies, ...).
 pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
-    let store: Arc<dyn Store> = default_store().await;
+    let clock = Arc::new(ManualClock::new(START));
+    let audit = Arc::new(MemorySink::default());
+    let config = ProviderConfig {
+        login_min_response: std::time::Duration::ZERO,
+        // The passkey page would come before every redirect; its own
+        // tests switch it on.
+        passkeys: PasskeyPolicy::Off,
+        // Most tests sign in with a password alone; `segmentation.rs`
+        // switches this on.
+        admin_requires_mfa: false,
+        ..ProviderConfig::new(ISSUER)
+    };
+    let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
+    let log = Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None));
+    let authority = || {
+        LocalAuthority::new(
+            keys.clone(),
+            SigningKey::from_secret_bytes(Algorithm::EdDSA, &[6; 32]).unwrap(),
+            SealKey::new(&[5; 32]),
+            Rules::new(&config, false, None),
+            clock.clone(),
+            log.clone(),
+        )
+    };
+    let (setup, authority) = (authority(), Arc::new(authority()));
+    let store: Arc<dyn Store> = Arc::new(GuardedStore::new(
+        default_store().await,
+        authority.records_key().clone(),
+        log.clone(),
+        clock.clone(),
+    ));
     let hasher = PasswordHasher::insecure_fast_for_tests();
     let tenant = Tenant {
         id: TenantId::generate(),
@@ -62,7 +117,9 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             .map(|p| Permission::parse(p).unwrap())
             .collect(),
         created_at: START,
+        card: Card::default(),
     };
+    let sign_role = |role| ask(&setup).sign_role(role, Proof::Setup).unwrap();
     let admin_role = role("iam-admin", &["iams:*"]);
     let helpdesk = role(
         "helpdesk",
@@ -73,8 +130,14 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             "iams:roles:assign",
         ],
     );
-    store.create_role(admin_role.clone()).await.unwrap();
-    store.create_role(helpdesk.clone()).await.unwrap();
+    store
+        .create_role(sign_role(admin_role.clone()))
+        .await
+        .unwrap();
+    store
+        .create_role(sign_role(helpdesk.clone()))
+        .await
+        .unwrap();
     for (name, role) in [
         ("admin", Some(&admin_role)),
         ("helen", Some(&helpdesk)),
@@ -86,11 +149,13 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         if let Some(r) = role {
             u.roles.insert(r.id);
         }
-        store.create_user(u).await.unwrap();
+        let u = ask(&setup).change_user(None, Box::new(u), Proof::Setup);
+        store.create_user(*u.unwrap()).await.unwrap();
     }
     let secret = random::token();
-    store
-        .create_client(OAuthClient {
+    let portal = ask(&setup).change_client(
+        None,
+        OAuthClient {
             client_id: "portal".into(),
             tenant_id: tenant.id,
             name: "Acme <Portal>".into(),
@@ -110,37 +175,32 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             .map(String::from)
             .collect::<BTreeSet<_>>(),
             created_at: START,
-        })
-        .await
-        .unwrap();
+            card: Card::default(),
+        },
+        Proof::Setup,
+    );
+    store.create_client(portal.unwrap()).await.unwrap();
 
-    let clock = Arc::new(ManualClock::new(START));
-    let audit = Arc::new(MemorySink::default());
     let provider = Provider {
         store: store.clone(),
-        keys: Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256))),
+        authority: authority.clone(),
+        keys: keys.clone(),
         clock: clock.clone(),
         hasher,
-        seal: Arc::new(SealKey::new(&[5; 32])),
-        audit: Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None)),
+        audit: log.clone(),
         breached: None,
         screened: Arc::default(),
         alerts: None,
-        config: ProviderConfig {
-            login_min_response: std::time::Duration::ZERO,
-            // The passkey page would come before every redirect; its own
-            // tests switch it on.
-            passkeys: PasskeyPolicy::Off,
-            // Most tests sign in with a password alone; `segmentation.rs`
-            // switches this on.
-            admin_requires_mfa: false,
-            ..ProviderConfig::new(ISSUER)
-        },
+        config: config.clone(),
     };
     let state = Arc::new(customise(AppState::new(
         provider,
         PasswordPolicy::default(),
     )));
+    // As in a deployment, where one configuration file is for both.
+    let recheck = state.provider.breached.is_some();
+    authority.set_rules(Rules::new(&state.provider.config, recheck, None));
+    ask(&authority).open_for_business().unwrap();
     T {
         app: router(state.clone()),
         admin_app: admin_router(state),
@@ -149,6 +209,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         secret,
         store,
         tenant: tenant.id,
+        setup,
     }
 }
 

@@ -37,7 +37,8 @@ const RIGHTS: &[(&str, &str)] = &[
     ("iams_schema_migrations", "SELECT"),
     ("tenants", "SELECT, INSERT"),
     ("users", "SELECT, INSERT, UPDATE"),
-    ("roles", "SELECT, INSERT"),
+    // Only to sign roles from before there were signatures.
+    ("roles", "SELECT, INSERT, UPDATE (data)"),
     ("clients", "SELECT, INSERT, UPDATE"),
     ("pending_authorizations", "SELECT, INSERT, UPDATE, DELETE"),
     ("auth_codes", "SELECT, INSERT, UPDATE, DELETE"),
@@ -120,6 +121,12 @@ fn db(e: sqlx_core::Error) -> StoreError {
         match d.code().as_deref() {
             Some("23505") => return StoreError::Conflict("record already exists".into()),
             Some("23503") => return StoreError::Invalid("unknown tenant".into()),
+            Some("42501") => {
+                return StoreError::Backend(format!(
+                    "{} (after an upgrade, run `iams prepare-database` again)",
+                    d.message()
+                ));
+            }
             _ => {}
         }
     }
@@ -439,6 +446,16 @@ impl Store for PostgresStore {
             .transpose()
     }
 
+    async fn list_tenants(&self) -> Result<Vec<Tenant>, StoreError> {
+        query("SELECT data FROM tenants ORDER BY slug")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
     // ---- users ---------------------------------------------------------
     async fn create_user(&self, user: User) -> Result<(), StoreError> {
         query(
@@ -606,6 +623,30 @@ impl Store for PostgresStore {
             .map_err(db)?
             .map(|r| decode(&r))
             .transpose()
+    }
+
+    async fn update_role(&self, role: Role) -> Result<(), StoreError> {
+        let done =
+            query("UPDATE roles SET data = $1 WHERE id = $2 AND tenant_id = $3 AND name = $4")
+                .bind(json(&role))
+                .bind(role.id.0)
+                .bind(role.tenant_id.0)
+                .bind(&role.name)
+                .execute(&self.pool)
+                .await
+                .map_err(db)?;
+        if done.rows_affected() == 1 {
+            return Ok(());
+        }
+        let exists: Option<i32> = query_scalar("SELECT 1 FROM roles WHERE id = $1")
+            .bind(role.id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        Err(match exists {
+            Some(_) => StoreError::Invalid("tenant and name are immutable".into()),
+            None => StoreError::NotFound,
+        })
     }
 
     async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {

@@ -1,0 +1,690 @@
+//! Signed records, and what may be changed in them by whom.
+//!
+//! A signature covers everything about an account that decides who somebody is
+//! and what they may do. Counters, last-used times and the like are left out:
+//! they change with every sign-in, and lying about them gets nobody in.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use iams_core::model::{
+    Card, ClientKind, MfaState, OAuthClient, PREVIOUS_PASSWORD_SECS, PreviousPassword, Role, User,
+    UserStatus,
+};
+use iams_core::{Permission, RoleId, TenantId, UserId};
+use iams_crypto::{SigningKey, VerifyingKey, b64};
+use serde::Serialize;
+
+/// Signed along with the record, so that it can't pass for anything else.
+const PURPOSE: &str = "iams/record/v1";
+/// The clock may be set between question and answer.
+pub(super) const LEEWAY: u64 = 60;
+
+mod private {
+    pub trait Sealed {}
+}
+
+/// Something with a signature.
+pub trait Record: private::Sealed {
+    /// The signature and its serial number.
+    fn card(&self) -> &Card;
+    #[doc(hidden)]
+    fn card_mut(&mut self) -> &mut Card;
+    /// What is signed under this serial number. Adding a field that is left
+    /// out while it has no value keeps existing signatures good.
+    #[doc(hidden)]
+    fn message(&self, serial: u64) -> Vec<u8>;
+    /// For the log.
+    fn describe(&self) -> (&'static str, String);
+}
+
+fn message(kind: &str, serial: u64, facts: &impl Serialize) -> Vec<u8> {
+    serde_json::to_vec(&(PURPOSE, kind, serial, facts)).expect("records serialize")
+}
+
+#[derive(Serialize)]
+struct UserFacts<'a> {
+    id: UserId,
+    tenant_id: TenantId,
+    username: &'a str,
+    email: &'a Option<String>,
+    display_name: &'a Option<String>,
+    password_hash: &'a Option<String>,
+    previous_password: &'a Option<PreviousPassword>,
+    status: UserStatus,
+    roles: &'a BTreeSet<RoleId>,
+    /// Sealed seed, and when it was added.
+    totp: Option<(&'a str, u64)>,
+    recovery_hashes: &'a [String],
+    passkeys: Vec<PasskeyFacts<'a>>,
+    tokens_valid_after: u64,
+    alert_links_after: u64,
+    created_at: u64,
+}
+
+#[derive(Serialize)]
+struct PasskeyFacts<'a> {
+    credential_id: &'a str,
+    public_key: &'a str,
+    name: &'a str,
+    synced: bool,
+    created_at: u64,
+}
+
+fn passkeys(mfa: &MfaState) -> impl Iterator<Item = PasskeyFacts<'_>> {
+    mfa.passkeys.iter().map(|p| PasskeyFacts {
+        credential_id: &p.credential_id,
+        public_key: &p.public_key,
+        name: &p.name,
+        synced: p.synced,
+        created_at: p.created_at,
+    })
+}
+
+impl private::Sealed for User {}
+impl Record for User {
+    fn card(&self) -> &Card {
+        &self.card
+    }
+
+    fn card_mut(&mut self) -> &mut Card {
+        &mut self.card
+    }
+
+    fn message(&self, serial: u64) -> Vec<u8> {
+        let totp = self.mfa.totp.as_ref();
+        let facts = UserFacts {
+            id: self.id,
+            tenant_id: self.tenant_id,
+            username: &self.username,
+            email: &self.email,
+            display_name: &self.display_name,
+            password_hash: &self.password_hash,
+            previous_password: &self.previous_password,
+            status: self.status,
+            roles: &self.roles,
+            totp: totp.map(|t| (t.sealed_secret.as_str(), t.enrolled_at)),
+            recovery_hashes: &self.mfa.recovery_hashes,
+            passkeys: passkeys(&self.mfa).collect(),
+            tokens_valid_after: self.tokens_valid_after,
+            alert_links_after: self.alert_links_after,
+            created_at: self.created_at,
+        };
+        message("user", serial, &facts)
+    }
+
+    fn describe(&self) -> (&'static str, String) {
+        ("account", self.id.to_string())
+    }
+}
+
+#[derive(Serialize)]
+struct RoleFacts<'a> {
+    id: RoleId,
+    tenant_id: TenantId,
+    name: &'a str,
+    description: &'a Option<String>,
+    permissions: &'a BTreeSet<Permission>,
+    created_at: u64,
+}
+
+impl private::Sealed for Role {}
+impl Record for Role {
+    fn card(&self) -> &Card {
+        &self.card
+    }
+
+    fn card_mut(&mut self) -> &mut Card {
+        &mut self.card
+    }
+
+    fn message(&self, serial: u64) -> Vec<u8> {
+        let facts = RoleFacts {
+            id: self.id,
+            tenant_id: self.tenant_id,
+            name: &self.name,
+            description: &self.description,
+            permissions: &self.permissions,
+            created_at: self.created_at,
+        };
+        message("role", serial, &facts)
+    }
+
+    fn describe(&self) -> (&'static str, String) {
+        ("role", self.id.to_string())
+    }
+}
+
+#[derive(Serialize)]
+struct ClientFacts<'a> {
+    client_id: &'a str,
+    tenant_id: TenantId,
+    name: &'a str,
+    kind: &'a ClientKind,
+    redirect_uris: &'a [String],
+    allowed_scopes: &'a BTreeSet<String>,
+    created_at: u64,
+}
+
+impl private::Sealed for OAuthClient {}
+impl Record for OAuthClient {
+    fn card(&self) -> &Card {
+        &self.card
+    }
+
+    fn card_mut(&mut self) -> &mut Card {
+        &mut self.card
+    }
+
+    fn message(&self, serial: u64) -> Vec<u8> {
+        let facts = ClientFacts {
+            client_id: &self.client_id,
+            tenant_id: self.tenant_id,
+            name: &self.name,
+            kind: &self.kind,
+            redirect_uris: &self.redirect_uris,
+            allowed_scopes: &self.allowed_scopes,
+            created_at: self.created_at,
+        };
+        message("client", serial, &facts)
+    }
+
+    fn describe(&self) -> (&'static str, String) {
+        ("application", self.client_id.clone())
+    }
+}
+
+/// Whether `record` is exactly what the authority signed.
+pub fn is_genuine(key: &VerifyingKey, record: &impl Record) -> bool {
+    let card = record.card();
+    // An empty signature is what records from before had.
+    !card.signature.is_empty()
+        && b64::decode(&card.signature)
+            .is_some_and(|sig| key.verify(&record.message(card.serial), &sig))
+}
+
+/// Sign `record`, as newer than everything signed before `now`.
+pub(super) fn sign(key: &SigningKey, record: &mut impl Record, now: u64) {
+    let serial = now.max(record.card().serial + 1);
+    let signature = b64::encode(key.sign(&record.message(serial)));
+    *record.card_mut() = Card { serial, signature };
+}
+
+/// One thing that is different about an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Change {
+    Password,
+    PreviousPassword,
+    PreviousPasswordExpired,
+    Email,
+    Disabled,
+    Enabled,
+    RoleGiven(RoleId),
+    RoleTaken(RoleId),
+    TotpAdded,
+    TotpRemoved,
+    PasskeyAdded,
+    PasskeyRemoved,
+    RecoveryCodesReplaced,
+    RecoveryCodesCleared,
+    /// Access tokens from before don't work any more.
+    SignedOut,
+    /// Links in earlier alerts don't work any more.
+    LinksCut,
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Password => "password",
+            Self::PreviousPassword => "previous password",
+            Self::PreviousPasswordExpired => "previous password expired",
+            Self::Email => "e-mail address",
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
+            Self::RoleGiven(id) => return write!(f, "role given: {id}"),
+            Self::RoleTaken(id) => return write!(f, "role taken: {id}"),
+            Self::TotpAdded => "authenticator app added",
+            Self::TotpRemoved => "authenticator app removed",
+            Self::PasskeyAdded => "passkey added",
+            Self::PasskeyRemoved => "passkey removed",
+            Self::RecoveryCodesReplaced => "recovery codes replaced",
+            Self::RecoveryCodesCleared => "recovery codes cleared",
+            Self::SignedOut => "signed out",
+            Self::LinksCut => "alert links cut",
+        })
+    }
+}
+
+/// What is different between two versions of an account. `Err` for things that
+/// nobody can change.
+pub(super) fn changes(
+    before: &User,
+    after: &User,
+    now: u64,
+) -> Result<BTreeSet<Change>, &'static str> {
+    let fixed = |u: &User| {
+        let name = (u.username.clone(), u.display_name.clone());
+        (u.id, u.tenant_id, name, u.created_at)
+    };
+    if fixed(before) != fixed(after) {
+        return Err("change what cannot change");
+    }
+    let mut found = BTreeSet::new();
+    let mut note = |different: bool, change: Change| {
+        if different {
+            found.insert(change);
+        }
+    };
+
+    note(
+        before.password_hash != after.password_hash,
+        Change::Password,
+    );
+    if before.previous_password != after.previous_password {
+        match (&before.previous_password, &after.previous_password) {
+            (Some(p), None) if now >= p.until => note(true, Change::PreviousPasswordExpired),
+            (_, None) => note(true, Change::PreviousPassword),
+            (_, Some(p))
+                if before.password_hash.as_ref() == Some(&p.hash)
+                    && p.until <= now + PREVIOUS_PASSWORD_SECS + LEEWAY =>
+            {
+                note(true, Change::PreviousPassword);
+            }
+            _ => return Err("make up a previous password"),
+        }
+    }
+    note(before.email != after.email, Change::Email);
+    if before.status != after.status {
+        note(after.is_active(), Change::Enabled);
+        note(!after.is_active(), Change::Disabled);
+    }
+    for role in after.roles.difference(&before.roles) {
+        note(true, Change::RoleGiven(*role));
+    }
+    for role in before.roles.difference(&after.roles) {
+        note(true, Change::RoleTaken(*role));
+    }
+
+    let totp = |u: &User| {
+        let t = u.mfa.totp.as_ref();
+        t.map(|t| (t.sealed_secret.clone(), t.enrolled_at))
+    };
+    if totp(before) != totp(after) {
+        note(before.mfa.totp_enabled(), Change::TotpRemoved);
+        note(after.mfa.totp_enabled(), Change::TotpAdded);
+    }
+    let keys = |u: &User| -> BTreeSet<String> {
+        let whole = |p| serde_json::to_string(&p).expect("facts serialize");
+        passkeys(&u.mfa).map(whole).collect()
+    };
+    let (had, has) = (keys(before), keys(after));
+    if has.len() != after.mfa.passkeys.len() {
+        return Err("add a passkey twice");
+    }
+    note(!has.is_subset(&had), Change::PasskeyAdded);
+    note(!had.is_subset(&has), Change::PasskeyRemoved);
+    let (had, has) = (&before.mfa.recovery_hashes, &after.mfa.recovery_hashes);
+    if had != has {
+        note(has.is_empty(), Change::RecoveryCodesCleared);
+        note(!has.is_empty(), Change::RecoveryCodesReplaced);
+    }
+
+    // These only ever move forward, and not beyond the present: an account
+    // that was signed out for good would be of no use to its owner either.
+    for (was, is, change) in [
+        (
+            before.tokens_valid_after,
+            after.tokens_valid_after,
+            Change::SignedOut,
+        ),
+        (
+            before.alert_links_after,
+            after.alert_links_after,
+            Change::LinksCut,
+        ),
+    ] {
+        if is < was || (is > was && is > now + LEEWAY) {
+            return Err("turn back the clock");
+        }
+        note(is > was, change);
+    }
+    Ok(found)
+}
+
+/// Whether this is an account that somebody has only just created: nobody can
+/// have given it any rights, or another way to sign in than a password.
+pub(super) fn is_blank(user: &User) -> bool {
+    let User {
+        status,
+        roles,
+        mfa,
+        tokens_valid_after,
+        previous_password,
+        alert_links_after,
+        ..
+    } = user;
+    *status == UserStatus::Active
+        && roles.is_empty()
+        && *mfa == MfaState::default()
+        && *tokens_valid_after == 0
+        && previous_password.is_none()
+        && *alert_links_after == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iams_core::model::{Passkey, TotpEnrollment};
+    use iams_crypto::Algorithm;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn user() -> User {
+        let mut u = User::new(TenantId::generate(), "alice".into(), NOW - 1000);
+        u.email = Some("alice@acme.example".into());
+        u.password_hash = Some("current".into());
+        u.mfa.recovery_hashes = vec!["a".into(), "b".into()];
+        u.mfa.totp = Some(TotpEnrollment {
+            sealed_secret: "seed".into(),
+            last_used_step: None,
+            enrolled_at: NOW - 900,
+        });
+        u.mfa.passkeys.push(passkey("one"));
+        u.roles.insert(RoleId::generate());
+        u
+    }
+
+    fn passkey(id: &str) -> Passkey {
+        Passkey {
+            credential_id: id.into(),
+            public_key: "key".into(),
+            name: "Phone".into(),
+            sign_count: 0,
+            synced: true,
+            transports: Vec::new(),
+            created_at: NOW - 900,
+            last_used_at: None,
+        }
+    }
+
+    /// Everything there is to change about an account, and what it counts as.
+    /// `None`: nothing that matters.
+    #[allow(clippy::type_complexity)]
+    fn all_fields() -> Vec<(&'static str, fn(&mut User), Option<Change>)> {
+        vec![
+            ("email", |u| u.email = None, Some(Change::Email)),
+            (
+                "password_hash",
+                |u| u.password_hash = Some("new".into()),
+                Some(Change::Password),
+            ),
+            (
+                "previous_password",
+                |u| {
+                    u.previous_password = Some(PreviousPassword {
+                        hash: "current".into(),
+                        until: NOW + 100,
+                    });
+                },
+                Some(Change::PreviousPassword),
+            ),
+            (
+                "status",
+                |u| u.status = UserStatus::Disabled,
+                Some(Change::Disabled),
+            ),
+            ("totp", |u| u.mfa.totp = None, Some(Change::TotpRemoved)),
+            (
+                "recovery",
+                |u| u.mfa.recovery_hashes = vec!["x".into()],
+                Some(Change::RecoveryCodesReplaced),
+            ),
+            (
+                "recovery cleared",
+                |u| u.mfa.recovery_hashes.clear(),
+                Some(Change::RecoveryCodesCleared),
+            ),
+            (
+                "passkey",
+                |u| u.mfa.passkeys.push(passkey("two")),
+                Some(Change::PasskeyAdded),
+            ),
+            (
+                "passkey removed",
+                |u| u.mfa.passkeys.clear(),
+                Some(Change::PasskeyRemoved),
+            ),
+            (
+                "tokens_valid_after",
+                |u| u.tokens_valid_after = NOW,
+                Some(Change::SignedOut),
+            ),
+            (
+                "alert_links_after",
+                |u| u.alert_links_after = NOW,
+                Some(Change::LinksCut),
+            ),
+            ("failed_logins", |u| u.failed_logins = 3, None),
+            ("pending_attempts", |u| u.pending_attempts = 1, None),
+            ("pending_since", |u| u.pending_since = Some(NOW), None),
+            ("locked_until", |u| u.locked_until = Some(NOW), None),
+            (
+                "known_devices",
+                |u| {
+                    u.remember_device("x", NOW);
+                },
+                None,
+            ),
+            ("link_proofs", |u| u.link_proofs.count = 2, None),
+            ("updated_at", |u| u.updated_at = NOW, None),
+            ("version", |u| u.version = 9, None),
+            (
+                "pending_totp",
+                |u| u.mfa.pending_totp = Some("s".into()),
+                None,
+            ),
+            (
+                "passkey_requested",
+                |u| u.mfa.passkey_requested = true,
+                None,
+            ),
+            (
+                "passkey_offer_after",
+                |u| u.mfa.passkey_offer_after = NOW,
+                None,
+            ),
+            (
+                "last_used_step",
+                |u| u.mfa.totp.as_mut().unwrap().last_used_step = Some(7),
+                None,
+            ),
+            ("sign_count", |u| u.mfa.passkeys[0].sign_count = 7, None),
+            (
+                "last_used_at",
+                |u| u.mfa.passkeys[0].last_used_at = Some(NOW),
+                None,
+            ),
+            (
+                "transports",
+                |u| u.mfa.passkeys[0].transports = vec!["usb".into()],
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_signature_covers_what_matters_and_nothing_else() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let public = key.verifying_key();
+        let mut signed = user();
+        assert!(!is_genuine(public, &signed));
+        sign(&key, &mut signed, NOW);
+        assert!(is_genuine(public, &signed));
+        for (field, change, counts) in all_fields() {
+            let mut other = signed.clone();
+            change(&mut other);
+            assert_eq!(is_genuine(public, &other), counts.is_none(), "{field}");
+            let found: Vec<_> = changes(&signed, &other, NOW).unwrap().into_iter().collect();
+            assert_eq!(found, counts.into_iter().collect::<Vec<_>>(), "{field}");
+        }
+        // Every single property of a passkey or an app.
+        let swaps: [fn(&mut User); 7] = [
+            |u| u.mfa.passkeys[0].public_key = "mine".into(),
+            |u| u.mfa.passkeys[0].credential_id = "mine".into(),
+            |u| u.mfa.passkeys[0].name = "mine".into(),
+            |u| u.mfa.passkeys[0].synced = false,
+            |u| u.mfa.passkeys[0].created_at = 0,
+            |u| u.mfa.totp.as_mut().unwrap().sealed_secret = "mine".into(),
+            |u| u.mfa.totp.as_mut().unwrap().enrolled_at = 0,
+        ];
+        for swap in swaps {
+            let mut other = signed.clone();
+            swap(&mut other);
+            assert!(!is_genuine(public, &other));
+            // Counts as one gone and another one added.
+            assert_eq!(changes(&signed, &other, NOW).unwrap().len(), 2);
+        }
+        let mut older = signed.clone();
+        older.card.serial -= 1;
+        assert!(!is_genuine(public, &older), "the serial number is covered");
+        let other_key = SigningKey::generate(Algorithm::EdDSA);
+        assert!(!is_genuine(other_key.verifying_key(), &signed));
+    }
+
+    #[test]
+    fn a_new_signature_is_newer() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let mut u = user();
+        sign(&key, &mut u, NOW);
+        assert_eq!(u.card.serial, NOW);
+        // Even if the clock was set back.
+        for (now, serial) in [(NOW, NOW + 1), (NOW - 50, NOW + 2), (NOW + 9, NOW + 9)] {
+            sign(&key, &mut u, now);
+            assert_eq!(u.card.serial, serial);
+        }
+    }
+
+    #[test]
+    fn some_things_cannot_be_changed_by_anybody() {
+        let u = user();
+        let tries: [fn(&mut User); 10] = [
+            |u| u.id = UserId::generate(),
+            |u| u.tenant_id = TenantId::generate(),
+            |u| u.username = "bob".into(),
+            |u| u.display_name = Some("The CEO".into()),
+            |u| u.created_at = 0,
+            |u| {
+                u.previous_password = Some(PreviousPassword {
+                    hash: "made up".into(),
+                    until: NOW,
+                });
+            },
+            |u| {
+                u.previous_password = Some(PreviousPassword {
+                    hash: "current".into(),
+                    until: NOW * 2,
+                });
+            },
+            |u| u.tokens_valid_after = NOW * 2,
+            |u| u.alert_links_after = NOW * 2,
+            |u| u.mfa.passkeys.push(passkey("one")),
+        ];
+        for attempt in tries {
+            let mut other = u.clone();
+            attempt(&mut other);
+            assert!(changes(&u, &other, NOW).is_err(), "{other:?}");
+        }
+        // Back in time.
+        let mut later = u.clone();
+        later.tokens_valid_after = NOW;
+        assert!(changes(&later, &u, NOW).is_err());
+    }
+
+    #[test]
+    fn roles_and_applications_are_covered_entirely() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let public = key.verifying_key();
+        let mut role = Role {
+            id: RoleId::generate(),
+            tenant_id: TenantId::generate(),
+            name: "viewer".into(),
+            description: None,
+            permissions: BTreeSet::from([Permission::parse("docs:read").unwrap()]),
+            created_at: NOW,
+            card: Card::default(),
+        };
+        sign(&key, &mut role, NOW);
+        assert!(is_genuine(public, &role));
+        let tries: [fn(&mut Role); 6] = [
+            |r| r.id = RoleId::generate(),
+            |r| r.tenant_id = TenantId::generate(),
+            |r| r.name = "admin".into(),
+            |r| r.description = Some("x".into()),
+            |r| r.permissions = BTreeSet::from([Permission::parse("iams:*").unwrap()]),
+            |r| r.created_at = 0,
+        ];
+        for attempt in tries {
+            let mut other = role.clone();
+            attempt(&mut other);
+            assert!(!is_genuine(public, &other), "{other:?}");
+        }
+
+        let mut client = OAuthClient {
+            client_id: "web".into(),
+            tenant_id: TenantId::generate(),
+            name: "Web".into(),
+            kind: ClientKind::Public,
+            redirect_uris: vec!["https://app.example/cb".into()],
+            allowed_scopes: BTreeSet::from(["openid".into()]),
+            created_at: NOW,
+            card: Card::default(),
+        };
+        sign(&key, &mut client, NOW);
+        assert!(is_genuine(public, &client));
+        let tries: [fn(&mut OAuthClient); 7] = [
+            |c| c.client_id = "other".into(),
+            |c| c.tenant_id = TenantId::generate(),
+            |c| c.name = "Bank".into(),
+            |c| {
+                c.kind = ClientKind::Confidential {
+                    secret_hash: "mine".into(),
+                };
+            },
+            |c| c.redirect_uris.push("https://evil.example/cb".into()),
+            |c| {
+                c.allowed_scopes.insert("iams:admin".into());
+            },
+            |c| c.created_at = 0,
+        ];
+        for attempt in tries {
+            let mut other = client.clone();
+            attempt(&mut other);
+            assert!(!is_genuine(public, &other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_account_has_nothing() {
+        let blank = User::new(TenantId::generate(), "new".into(), NOW);
+        assert!(is_blank(&blank));
+        for (field, change, counts) in all_fields() {
+            if matches!(
+                counts,
+                None | Some(
+                    Change::Email
+                        | Change::Password
+                        | Change::TotpRemoved
+                        | Change::PasskeyRemoved
+                        | Change::RecoveryCodesCleared
+                )
+            ) {
+                continue;
+            }
+            let mut other = blank.clone();
+            change(&mut other);
+            assert!(!is_blank(&other), "{field}");
+        }
+        assert!(!is_blank(&user()));
+    }
+}

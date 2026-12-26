@@ -24,12 +24,13 @@ use iams_core::model::{LoginStage, MAX_PASSKEYS, Passkey, PendingAuthorization, 
 use iams_core::{StoreError, UserId, validate};
 use iams_crypto::b64;
 use iams_mfa::recovery;
-use iams_webauthn::{ALGORITHMS, Assertion, RelyingParty, StoredCredential};
+use iams_webauthn::{ALGORITHMS, RelyingParty};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
-use crate::login::{Expect, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED};
-use crate::{PasskeyPolicy, Provider, ProviderError};
+use crate::authority::{PasskeyProof, Proof};
+use crate::login::{Expect, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired};
+use crate::{PasskeyPolicy, Provider, ProviderError, wrong_or};
 
 /// Passkey sign-in failed. Deliberately says nothing about why, or whether
 /// the passkey is known.
@@ -150,7 +151,7 @@ pub struct ContinueForm {
 
 /// A passkey that did not check out.
 struct Refused {
-    reason: &'static str,
+    reason: String,
     /// The account it was claimed for, if that account exists here.
     user: Option<UserId>,
 }
@@ -264,7 +265,7 @@ impl Provider {
         let started = std::time::Instant::now();
         let out = self.passkey_step(form, flow_cookie, &visitor.into()).await;
         self.pad_response(started).await;
-        out
+        or_expired(out)
     }
 
     async fn passkey_step(
@@ -283,8 +284,10 @@ impl Provider {
         };
         let flow = attempt.flow;
         // Set when a password was already accepted for this account.
-        let after_password = match flow.stage {
-            LoginStage::SecondFactor { user_id, .. } => Some(user_id),
+        let after_password = match &flow.stage {
+            LoginStage::SecondFactor {
+                user_id, ticket, ..
+            } => Some((*user_id, ticket.clone())),
             _ => None,
         };
         let client_name = self.client_name(&flow.client_id).await?;
@@ -295,8 +298,8 @@ impl Provider {
                 .detail("client_id", &flow.client_id)
         };
 
-        let (user, passkey) = match self
-            .accept_passkey(&form, &attempt.challenge, &flow, after_password)
+        let (user, passkey, ticket) = match self
+            .accept_passkey(form, attempt.challenge, &flow, after_password.clone())
             .await?
         {
             Ok(accepted) => accepted,
@@ -306,7 +309,7 @@ impl Provider {
                     .map_or_else(|| "unknown".to_string(), |u| u.to_string());
                 self.record(event(actor, Outcome::Failure).detail("reason", refused.reason))?;
                 let page = match after_password {
-                    Some(id) => match self.store.user(id).await? {
+                    Some((id, _)) => match self.store.user(id).await? {
                         Some(u) => {
                             self.second_factor_form(&flow, client_name, &u, Some(MSG_BAD_PASSKEY))
                         }
@@ -318,15 +321,8 @@ impl Provider {
             }
         };
         self.record(event(user.id.to_string(), Outcome::Success).detail("name", &passkey.name))?;
-
-        // RFC 8176: software- or hardware-secured key, plus user verification.
-        let key = if passkey.synced { "swk" } else { "hwk" };
-        let amr: &[&str] = if after_password.is_some() {
-            &["pwd", key, "user", "mfa"]
-        } else {
-            &[key, "user", "mfa"]
-        };
-        self.finish_sign_in(&flow, &user, amr, None, visitor).await
+        self.finish_sign_in(&flow, &user, ticket, None, visitor)
+            .await
     }
 
     /// Verify a passkey and record its use. The write is version-checked, so
@@ -334,82 +330,83 @@ impl Provider {
     /// notices if the account was disabled or the passkey removed meanwhile.
     async fn accept_passkey(
         &self,
-        form: &PasskeyForm,
-        challenge: &str,
+        form: PasskeyForm,
+        challenge: String,
         flow: &PendingAuthorization,
-        after_password: Option<UserId>,
-    ) -> Result<Result<(User, Passkey), Refused>, ProviderError> {
-        let refuse = |reason, user| Ok(Err(Refused { reason, user }));
-        let Some(rp) = self.relying_party() else {
-            return refuse("unavailable", None);
+        after_password: Option<(UserId, String)>,
+    ) -> Result<Result<(User, Passkey, String), Refused>, ProviderError> {
+        let refuse = |reason: &str, user| {
+            Ok(Err(Refused {
+                reason: reason.to_string(),
+                user,
+            }))
         };
         if after_password.is_none() && self.config.passkeys == PasskeyPolicy::Off {
             return refuse("passwordless_disabled", None);
         }
-        let (Some(client_data), Some(authenticator_data), Some(signature)) = (
-            b64::decode(&form.client_data),
-            b64::decode(&form.authenticator_data),
-            b64::decode(&form.signature),
-        ) else {
-            return refuse("malformed", None);
-        };
         // The user handle is not signed. It only says whose key to check the
         // signature with; that key is what proves the claim.
         let claimed = b64::decode(&form.user_handle).and_then(|h| UserId::from_slice(&h));
-        let user_id = match (after_password, claimed) {
-            (Some(u), Some(c)) if u != c => return refuse("other_account", Some(u)),
-            (Some(u), _) => u,
-            (None, Some(c)) => c,
+        let (user_id, password) = match (after_password, claimed) {
+            (Some((u, _)), Some(c)) if u != c => return refuse("other_account", Some(u)),
+            (Some((u, ticket)), _) => (u, Some(ticket)),
+            (None, Some(c)) => (c, None),
             (None, None) => return refuse("no_user_handle", None),
         };
+        let with_password = password.is_some();
+        let load = async || -> Result<Option<User>, ProviderError> {
+            let user = self.store.user(user_id).await?;
+            Ok(user.filter(|u| u.tenant_id == flow.tenant_id))
+        };
+        let Some(user) = load().await? else {
+            return refuse("unknown_user", None);
+        };
+        if !user.is_active() {
+            return refuse("disabled", Some(user_id));
+        }
+        let accepted = wrong_or(self.authority.check_passkey(
+            Box::new(user.clone()),
+            challenge,
+            PasskeyProof {
+                credential_id: form.credential_id.clone(),
+                client_data: form.client_data,
+                authenticator_data: form.authenticator_data,
+                signature: form.signature,
+            },
+            password,
+            flow.flow_fingerprint.clone(),
+        ))?;
+        let accepted = match accepted {
+            Ok(accepted) => accepted,
+            Err(reason) => return refuse(&reason, Some(user_id)),
+        };
 
+        let mut user = user;
         for _ in 0..FLOW_RETRIES {
-            let Some(mut user) = self
-                .store
-                .user(user_id)
-                .await?
-                .filter(|u| u.tenant_id == flow.tenant_id)
-            else {
-                return refuse("unknown_user", None);
-            };
-            if !user.is_active() {
-                return refuse("disabled", Some(user_id));
-            }
-            let Some(passkey) = user
-                .mfa
-                .passkeys
-                .iter_mut()
-                .find(|p| p.credential_id == form.credential_id)
-            else {
+            let mut passkeys = user.mfa.passkeys.iter_mut();
+            let Some(passkey) = passkeys.find(|p| p.credential_id == form.credential_id) else {
                 return refuse("unknown_passkey", Some(user_id));
             };
-            let public_key = b64::decode(&passkey.public_key).unwrap_or_default();
-            match rp.verify_assertion(
-                challenge,
-                StoredCredential {
-                    public_key: &public_key,
-                    sign_count: passkey.sign_count,
-                    backup_eligible: passkey.synced,
-                },
-                Assertion {
-                    client_data: &client_data,
-                    authenticator_data: &authenticator_data,
-                    signature: &signature,
-                },
-            ) {
-                Ok(count) => passkey.sign_count = count,
-                Err(e) => return refuse(e.code(), Some(user_id)),
+            if accepted.sign_count != 0 && accepted.sign_count <= passkey.sign_count {
+                // Two sign-ins at once with a counter that only one can have.
+                return refuse("counter_went_backwards", Some(user_id));
             }
+            passkey.sign_count = accepted.sign_count;
             passkey.last_used_at = Some(self.now());
             let passkey = passkey.clone();
-            if after_password.is_some() {
+            if with_password {
                 user.forgive_failures();
             }
             match self.store.update_user(user.clone()).await {
-                Ok(()) => return Ok(Ok((user, passkey))),
-                Err(StoreError::Conflict(_)) => continue,
+                Ok(()) => return Ok(Ok((user, passkey, accepted.ticket))),
+                Err(StoreError::Conflict(_)) => {}
                 Err(StoreError::NotFound) => return refuse("unknown_user", None),
                 Err(e) => return Err(e.into()),
+            }
+            match load().await? {
+                Some(u) if u.is_active() => user = u,
+                Some(_) => return refuse("disabled", Some(user_id)),
+                None => return refuse("unknown_user", None),
             }
         }
         refuse("contention", Some(user_id))
@@ -448,9 +445,9 @@ impl Provider {
         let flow = attempt.flow;
         let LoginStage::PasskeySetup {
             user_id,
-            amr,
             auth_time,
             required,
+            ticket,
         } = flow.stage.clone()
         else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
@@ -475,10 +472,11 @@ impl Provider {
         let name = validate::display_text("name", &form.name).unwrap_or_else(|_| "Passkey".into());
 
         for _ in 0..FLOW_RETRIES {
-            let Some(mut user) = self.still_signed_in(user_id, auth_time).await? else {
+            let Some(before) = self.still_signed_in(user_id, auth_time).await? else {
                 self.store.take_pending(&flow.id).await?;
                 return Ok(LoginOutcome::Failed(MSG_EXPIRED));
             };
+            let mut user = before.clone();
             let new = registered.as_ref().map_err(|e| *e).and_then(|r| {
                 let id = b64::encode(&r.credential_id);
                 if user.mfa.passkeys.iter().any(|p| p.credential_id == id) {
@@ -516,11 +514,12 @@ impl Provider {
                 codes.plaintext
             });
             user.updated_at = now;
-            match self.store.update_user(user.clone()).await {
-                Ok(()) => {}
-                Err(StoreError::Conflict(_)) => continue,
-                Err(e) => return Err(e.into()),
-            }
+            let proof = Proof::Ticket(ticket.clone());
+            let user = match self.save_user(&before, user, proof).await {
+                Ok(user) => user,
+                Err(ProviderError::Store(StoreError::Conflict(_))) => continue,
+                Err(e) => return or_expired(Err(e)),
+            };
             self.record(
                 event(Outcome::Success)
                     .detail("name", &name)
@@ -536,9 +535,9 @@ impl Provider {
             // Show the codes once, then let the user continue.
             let done = LoginStage::PasskeySetup {
                 user_id,
-                amr,
                 auth_time,
                 required: false,
+                ticket,
             };
             return Ok(match self.advance(&flow.id, &flow.stage, done).await? {
                 Some(flow) => LoginOutcome::RecoveryCodes {
@@ -608,12 +607,12 @@ impl Provider {
         match taken.stage.clone() {
             LoginStage::PasskeySetup {
                 user_id,
-                amr,
-                auth_time,
                 required,
-            } if user_id == user.id && (!required || user.mfa.has_passkey()) => Ok(
-                LoginOutcome::Redirect(self.complete(taken, user, amr, auth_time, ip).await?),
-            ),
+                ticket,
+                ..
+            } if user_id == user.id && (!required || user.mfa.has_passkey()) => {
+                or_expired(self.complete(taken, user_id, ticket, ip).await)
+            }
             _ => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
         }
     }

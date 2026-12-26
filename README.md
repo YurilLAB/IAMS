@@ -278,12 +278,20 @@ These limits apply to everybody, including full administrators:
 Every program can have a hole that nobody has found yet, in its own code or in a
 library. On Linux, IAMS gives up in advance what an intruder would want to use:
 
-- **The keys are in another process.** `iams serve` starts a second process, the
-  key keeper, which holds the master key, the signing keys and the audit log. It
-  has no network and can't open files. It signs only tokens of your issuer that
-  expire within minutes, checks authenticator-app codes without giving out the
-  seeds, and only ever adds to the audit log. A question that IAMS itself never
-  asks is recorded as `system.keeper_alarm`.
+- **Another process decides who somebody is.** `iams serve` starts a second
+  process, the key keeper, which holds the master key, the signing keys and the
+  audit log. It has no network and can't open files. It checks passwords, codes
+  and passkeys itself, and makes tokens only for people who have passed. So
+  whoever takes over the server can't sign in as somebody who isn't signing in
+  at that time. A question that IAMS itself never asks is recorded as
+  `system.keeper_alarm`: treat it as a break-in.
+- **Writing to the store gives nobody any rights.** Accounts, roles and
+  applications are signed by the key keeper. It signs changes only for their
+  owner or an administrator who may make them. Anything else in the store is
+  ignored and recorded as `system.record_refused`.
+- **A stolen store or backup is no use for guessing passwords.** The hashes in it
+  are encrypted with a key that is kept elsewhere, in `data/master.key`. Never
+  keep the two in the same backup.
 - **The process that faces the internet is locked in.** It can't start programs
   or run code it brought along, open further ports, or connect to TCP ports
   other than the ones your settings call for. Of the data folder, it can only
@@ -335,39 +343,59 @@ IAMS_DATABASE_URL='postgres://owner:...@db.internal/iams' \
 IAMS_DATABASE_URL='postgres://iams_app:...@db.internal/iams' iams serve -c iams.toml
 ```
 
-`iams_app` can't delete users, roles, applications or tenants, change existing
-roles, or touch the tables themselves. It can still change users, including the
-roles they have, because IAMS does. Never use a PostgreSQL superuser: it can run
-programs on the database server. IAMS warns about that, and refuses with
+`iams_app` can't delete users, roles, applications or tenants, or touch the
+tables themselves. It can write to them, but IAMS ignores accounts and roles
+that it hasn't signed. Never use a PostgreSQL superuser: it can run programs on
+the database server. IAMS warns about that, and refuses with
 `isolation = "require"`.
+
+#### Back up the master key
+
+Everything that is sealed or signed depends on `data/master.key`. Keep a copy
+offline, and not together with copies of the store. Without it, nobody can sign
+in with a password or an authenticator app any more. What remains are the
+accounts and their passkeys: move `data/signing` and `data/audit.jsonl` away, and
+have IAMS sign the accounts again with `iams sign-records --accept`.
+
+After restoring a store from before version 0.3, or one that belongs to another
+master key, IAMS ignores what is in it. `iams sign-records` lists those accounts,
+roles and applications; with `--accept` it signs them. Stop IAMS first: only one
+process at a time writes to the audit log.
 
 ### Upgrading from v0.2
 
-1. **Stop every v0.2 instance before starting the new version.** An older one
-   doesn't know about passkeys and alerts and would drop them from any user
-   record it saves.
-2. **Administrators need a passkey or an authenticator app** to use the admin
+1. **Stop every v0.2 instance before starting the new version, and back up the
+   store and `data/master.key`.** An older one doesn't know about signatures,
+   passkeys and alerts and would drop them from any user record it saves, which
+   makes the record worthless. With PostgreSQL and a role of few rights, run
+   `iams prepare-database` before the first start.
+2. **The first start signs every account, role and application as it finds
+   them** and encrypts the password hashes. Have a look at who is in there
+   first: it can't tell an account that an intruder made last month from a real
+   one. Going back to v0.2 afterwards takes the backup.
+3. **Everybody signs in again once.** Sessions from before can't be checked by the
+   new rules.
+4. **Administrators need a passkey or an authenticator app** to use the admin
    API. They can add one at the next sign-in.
-3. **Admin tools ask for one area at a time**: `iams:admin:users`,
+5. **Admin tools ask for one area at a time**: `iams:admin:users`,
    `iams:admin:recovery`, `iams:admin:roles` or `iams:admin:clients` in place of
    `iams:admin`, and not together with `iams:account`. In a client's `scopes`,
    `iams:admin` still works and allows all four.
-4. **Roles are assigned after creating a user**, with
+6. **Roles are assigned after creating a user**, with
    `POST /users/{id}/roles`; `roles` in `POST /users` is refused.
-5. **Applications that may use IAMS's own APIs** (any `iams:` scope) are added in
+7. **Applications that may use IAMS's own APIs** (any `iams:` scope) are added in
    the configuration file, no longer through the admin API.
-6. IAMS now contacts `api.pwnedpasswords.com`, unless you use a local list or
+8. IAMS now contacts `api.pwnedpasswords.com`, unless you use a local list or
    turn it off.
-7. **Signing in with a password now lasts 14 days** instead of the 30 of the
+9. **Signing in with a password now lasts 14 days** instead of the 30 of the
    refresh token, unless leaked passwords aren't checked at all. See
    `password_recheck_secs`.
-8. **The file store moves** from `data/store.json` to `data/store/store.json` at
-   the first start. Backups that name the file need the new path. To go back to
-   v0.2, move it back.
-9. **One IAMS per `data_dir`.** A second one on the same folder now waits 15
-   seconds and gives up. Several instances need a folder each, as before, with
-   copies of the keys.
-10. IAMS now closes private files in `data_dir` that other users of the machine
+10. **The file store moves** from `data/store.json` to `data/store/store.json` at
+    the first start. Backups that name the file need the new path.
+11. **One IAMS per `data_dir`.** A second one on the same folder now waits 15
+    seconds and gives up. Several instances need a folder each, as before, with
+    copies of the keys.
+12. IAMS now closes private files in `data_dir` that other users of the machine
     could read, and says which.
 
 ### Connect an application
@@ -435,6 +463,7 @@ iams keys rotate      -c iams.toml   new active signing key (old keys still veri
 iams audit verify     -c iams.toml   verify the audit hash chain
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
+iams sign-records     -c iams.toml   show what is in the store without a signature (--accept: sign it)
 ```
 
 ## Project layout

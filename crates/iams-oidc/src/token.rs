@@ -4,14 +4,11 @@ use base64::Engine;
 use iams_audit::{Event, Outcome};
 use iams_core::Redemption;
 use iams_core::model::{ClientKind, OAuthClient, RefreshToken, User};
-use iams_crypto::{Secret, hash, jwt, random};
+use iams_crypto::{Secret, hash};
 use serde::{Deserialize, Serialize};
 
-use crate::claims::{AccessClaims, IdClaims};
-use crate::{
-    Provider, ProviderError, SCOPE_EMAIL, SCOPE_OFFLINE_ACCESS, SCOPE_OPENID, SCOPE_PROFILE,
-    parse_scopes,
-};
+use crate::authority::{FreshRefreshToken, Refusal, Tokens};
+use crate::{Provider, ProviderError, parse_scopes};
 
 /// Form body of a token request.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -208,19 +205,6 @@ fn still_valid(user: &User, client: &OAuthClient, auth_time: u64) -> bool {
         && user.accepts_token_issued_at(auth_time)
 }
 
-/// Everything needed to mint a token set.
-struct Grant<'a> {
-    client: &'a OAuthClient,
-    user: &'a User,
-    scopes: Vec<String>,
-    refresh_scopes: Vec<String>,
-    auth_time: u64,
-    amr: Vec<String>,
-    nonce: Option<String>,
-    family_id: String,
-    refresh_expires_at: Option<u64>,
-}
-
 impl Provider {
     /// Authenticate the calling client.
     pub async fn authenticate_client(
@@ -268,7 +252,7 @@ impl Provider {
             (ClientKind::Public, Some(_)) => fail("secret_sent_by_public_client"),
             (ClientKind::Confidential { .. }, None) => fail("missing_secret"),
             (ClientKind::Confidential { secret_hash }, Some(s)) => {
-                if self.verify_secret(&s, Some(secret_hash)).await {
+                if self.check_client_secret(&client, secret_hash, &s).await? {
                     Ok(client)
                 } else {
                     fail("bad_secret")
@@ -346,7 +330,10 @@ impl Provider {
                 issued.client_id == client.client_id,
                 "code was issued to another client",
             ),
-            (now <= issued.expires_at, "code expired"),
+            (
+                now <= issued.expires_at && !issued.grant.is_empty(),
+                "code expired",
+            ),
             (issued.redirect_uri == redirect_uri, "redirect_uri mismatch"),
             (
                 hash::ct_eq(
@@ -374,27 +361,32 @@ impl Provider {
             .filter(|u| still_valid(u, client, issued.auth_time))
             .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
-        let response = self
-            .issue(Grant {
-                client,
-                user: &user,
-                refresh_scopes: issued.scopes.clone(),
-                scopes: issued.scopes,
-                auth_time: issued.auth_time,
-                amr: issued.amr,
-                nonce: issued.nonce,
-                family_id: issued.code_hash,
-                refresh_expires_at: None,
-            })
-            .await?;
-        self.record(
-            Event::new(&client.client_id, "oauth.token", Outcome::Success)
-                .tenant(user.tenant_id)
-                .target(user.id)
-                .ip(ip)
-                .detail("grant_type", "authorization_code"),
-        )?;
-        Ok(response)
+        let tokens = self.authority.redeem_code(
+            issued.grant,
+            code.to_string(),
+            verifier.to_string(),
+            redirect_uri.to_string(),
+            Box::new(user),
+            client.clone(),
+            ip,
+        );
+        let now = self.now();
+        self.respond(tokens, issued.scopes.join(" "), |fresh| RefreshToken {
+            token_hash: hash::fingerprint(&fresh.token),
+            family_id: issued.code_hash,
+            client_id: issued.client_id,
+            tenant_id: issued.tenant_id,
+            user_id: issued.user_id,
+            scopes: issued.scopes.clone(),
+            auth_time: issued.auth_time,
+            amr: issued.amr,
+            issued_at: now,
+            expires_at: fresh.expires_at,
+            consumed: false,
+            revoked: false,
+            grant: fresh.grant.clone(),
+        })
+        .await
     }
 
     async fn grant_refresh(
@@ -444,10 +436,12 @@ impl Provider {
                 OAuthError::invalid_grant("refresh token was issued to another client").into(),
             );
         }
-        // Checked here as well, for tokens issued before a setting changed.
-        let password_due = self.password_due_at(rt.auth_time, &rt.amr);
-        if self.now() >= rt.expires_at.min(password_due) {
+        if self.now() >= rt.expires_at {
             return Err(OAuthError::invalid_grant("refresh token expired").into());
+        }
+        if rt.grant.is_empty() {
+            let why = "refresh token is from an older version of IAMS";
+            return Err(OAuthError::invalid_grant(why).into());
         }
         let scopes = match req.scope.as_deref() {
             Some(s) => {
@@ -470,127 +464,52 @@ impl Provider {
             .filter(|u| still_valid(u, client, rt.auth_time))
             .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
-        let response = self
-            .issue(Grant {
-                client,
-                user: &user,
-                scopes,
-                refresh_scopes: rt.scopes,
-                auth_time: rt.auth_time,
-                amr: rt.amr,
-                nonce: None,
-                family_id: rt.family_id,
-                refresh_expires_at: Some(rt.expires_at),
-            })
-            .await?;
-        self.record(
-            Event::new(&client.client_id, "oauth.token", Outcome::Success)
-                .tenant(user.tenant_id)
-                .target(user.id)
-                .ip(ip)
-                .detail("grant_type", "refresh_token"),
-        )?;
-        Ok(response)
-    }
-
-    /// When someone who signed in with a password has to do so again. It can
-    /// only be compared with newly leaked ones while it is being typed: what
-    /// is stored is a hash made to be useless for that.
-    fn password_due_at(&self, auth_time: u64, amr: &[String]) -> u64 {
-        if self.breached.is_some() && amr.iter().any(|m| m == "pwd") {
-            auth_time.saturating_add(self.config.password_recheck)
-        } else {
-            u64::MAX
-        }
-    }
-
-    async fn issue(&self, g: Grant<'_>) -> Result<TokenResponse, ProviderError> {
-        let now = self.now();
-        let iss = self.config.issuer.clone();
-        let has = |s: &str| g.scopes.iter().any(|x| x == s);
-        let scope = g.scopes.join(" ");
-
-        let access_token = jwt::encode(
-            self.keys.active(),
-            jwt::TYP_ACCESS_TOKEN,
-            &AccessClaims {
-                iss: iss.clone(),
-                sub: g.user.id,
-                aud: iss.clone(),
-                exp: now + self.config.access_token_ttl,
-                iat: now,
-                jti: random::token(),
-                client_id: g.client.client_id.clone(),
-                scope: scope.clone(),
-                tid: g.user.tenant_id,
-                auth_time: g.auth_time,
-                amr: g.amr.clone(),
-            },
+        let tokens = self.authority.refresh(
+            rt.grant.clone(),
+            presented.to_string(),
+            scopes.clone(),
+            Box::new(user),
+            client.clone(),
+            ip,
         );
+        let now = self.now();
+        self.respond(tokens, scopes.join(" "), |fresh| RefreshToken {
+            token_hash: hash::fingerprint(&fresh.token),
+            issued_at: now,
+            expires_at: fresh.expires_at,
+            consumed: false,
+            revoked: false,
+            grant: fresh.grant.clone(),
+            ..rt
+        })
+        .await
+    }
 
-        let id_token = has(SCOPE_OPENID).then(|| {
-            jwt::encode(
-                self.keys.active(),
-                jwt::TYP_ID_TOKEN,
-                &IdClaims {
-                    iss: iss.clone(),
-                    sub: g.user.id,
-                    aud: g.client.client_id.clone(),
-                    azp: g.client.client_id.clone(),
-                    exp: now + self.config.id_token_ttl,
-                    iat: now,
-                    auth_time: g.auth_time,
-                    nonce: g.nonce.clone(),
-                    amr: g.amr.clone(),
-                    tid: g.user.tenant_id,
-                    preferred_username: has(SCOPE_PROFILE).then(|| g.user.username.clone()),
-                    name: if has(SCOPE_PROFILE) {
-                        g.user.display_name.clone()
-                    } else {
-                        None
-                    },
-                    email: if has(SCOPE_EMAIL) {
-                        g.user.email.clone()
-                    } else {
-                        None
-                    },
-                },
-            )
-        });
-
-        let refresh_token = if g.refresh_scopes.iter().any(|s| s == SCOPE_OFFLINE_ACCESS) {
-            let token = random::token();
-            self.store
-                .put_refresh(RefreshToken {
-                    token_hash: hash::fingerprint(&token),
-                    family_id: g.family_id,
-                    client_id: g.client.client_id.clone(),
-                    tenant_id: g.user.tenant_id,
-                    user_id: g.user.id,
-                    scopes: g.refresh_scopes,
-                    auth_time: g.auth_time,
-                    issued_at: now,
-                    expires_at: g
-                        .refresh_expires_at
-                        .unwrap_or(now + self.config.refresh_token_ttl)
-                        .min(self.password_due_at(g.auth_time, &g.amr)),
-                    amr: g.amr,
-                    consumed: false,
-                    revoked: false,
-                })
-                .await?;
-            Some(token)
-        } else {
-            None
+    /// Turn the authority's answer into a response, and keep what is needed
+    /// to refresh.
+    async fn respond(
+        &self,
+        tokens: Result<Tokens, Refusal>,
+        scope: String,
+        refresh: impl FnOnce(&FreshRefreshToken) -> RefreshToken,
+    ) -> Result<TokenResponse, TokenError> {
+        let tokens = match tokens {
+            Ok(tokens) => tokens,
+            Err(Refusal::Failed(why)) => {
+                return Err(ProviderError::Refused(Refusal::Failed(why)).into());
+            }
+            Err(_) => return Err(OAuthError::invalid_grant("sign-in is no longer valid").into()),
         };
-
+        if let Some(fresh) = &tokens.refresh {
+            self.store.put_refresh(refresh(fresh)).await?;
+        }
         Ok(TokenResponse {
-            access_token,
+            access_token: tokens.access_token,
             token_type: "Bearer".into(),
             expires_in: self.config.access_token_ttl,
             scope,
-            id_token,
-            refresh_token,
+            id_token: tokens.id_token,
+            refresh_token: tokens.refresh.map(|r| r.token),
         })
     }
 

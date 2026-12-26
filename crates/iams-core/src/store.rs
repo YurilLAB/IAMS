@@ -60,6 +60,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn tenant(&self, id: TenantId) -> Result<Option<Tenant>, StoreError>;
     /// Fetch by slug.
     async fn tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>, StoreError>;
+    /// All of them.
+    async fn list_tenants(&self) -> Result<Vec<Tenant>, StoreError>;
 
     // ---- users ---------------------------------------------------------
     /// Insert a user. Usernames are unique per tenant.
@@ -105,6 +107,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn create_role(&self, role: Role) -> Result<(), StoreError>;
     /// Fetch by name within a tenant.
     async fn role_by_name(&self, tenant: TenantId, name: &str) -> Result<Option<Role>, StoreError>;
+    /// Replace an existing role (same ID, tenant and name).
+    async fn update_role(&self, role: Role) -> Result<(), StoreError>;
     /// All roles of a tenant.
     async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError>;
 

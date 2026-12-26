@@ -1,6 +1,6 @@
 //! `GET /authorize`: validate the request and start a sign-in flow.
 
-use iams_core::model::{LoginStage, PendingAuthorization};
+use iams_core::model::{LoginStage, OAuthClient, PendingAuthorization};
 use iams_crypto::{hash, random};
 use serde::Deserialize;
 
@@ -61,6 +61,28 @@ pub enum AuthorizeOutcome {
 const MAX_STATE_LEN: usize = 1024;
 const MAX_NONCE_LEN: usize = 512;
 
+/// Whether an application may ask for these scopes, all at once.
+pub(crate) fn scopes_allowed(client: &OAuthClient, scopes: &[String]) -> Result<(), &'static str> {
+    let any_area = client.allowed_scopes.contains(SCOPE_ADMIN);
+    let allowed = |s: &String| {
+        client.allowed_scopes.contains(s) || (any_area && ADMIN_SCOPES.contains(&s.as_str()))
+    };
+    if !scopes.iter().all(allowed) {
+        return Err("a requested scope is not allowed for this client");
+    }
+    if scopes.iter().any(|s| s == SCOPE_ADMIN) {
+        return Err(
+            "iams:admin is split into areas: request iams:admin:users, iams:admin:recovery, \
+             iams:admin:roles or iams:admin:clients",
+        );
+    }
+    // One token, one part of IAMS: whoever steals it gets no further.
+    if scopes.iter().filter(|s| s.starts_with("iams:")).count() > 1 {
+        return Err("request one iams: scope at a time; each token opens one part of IAMS");
+    }
+    Ok(())
+}
+
 impl Provider {
     /// Validate an authorization request.
     pub async fn authorize(&self, p: AuthorizeParams) -> Result<AuthorizeOutcome, ProviderError> {
@@ -119,29 +141,8 @@ impl Provider {
         if scopes.is_empty() {
             return fail("invalid_scope", "scope is required");
         }
-        let any_area = client.allowed_scopes.contains(SCOPE_ADMIN);
-        let allowed = |s: &String| {
-            client.allowed_scopes.contains(s) || (any_area && ADMIN_SCOPES.contains(&s.as_str()))
-        };
-        if !scopes.iter().all(allowed) {
-            return fail(
-                "invalid_scope",
-                "a requested scope is not allowed for this client",
-            );
-        }
-        if scopes.iter().any(|s| s == SCOPE_ADMIN) {
-            return fail(
-                "invalid_scope",
-                "iams:admin is split into areas: request iams:admin:users, iams:admin:recovery, \
-                 iams:admin:roles or iams:admin:clients",
-            );
-        }
-        // One token, one part of IAMS: whoever steals it gets no further.
-        if scopes.iter().filter(|s| s.starts_with("iams:")).count() > 1 {
-            return fail(
-                "invalid_scope",
-                "request one iams: scope at a time; each token opens one part of IAMS",
-            );
+        if let Err(why) = scopes_allowed(&client, &scopes) {
+            return fail("invalid_scope", why);
         }
         let Some(challenge) = p.code_challenge.as_deref() else {
             return fail("invalid_request", "PKCE code_challenge is required");
@@ -167,9 +168,18 @@ impl Provider {
         }
 
         let flow_secret = random::token();
+        let flow_fingerprint = hash::fingerprint(&flow_secret);
+        let requested = self.authority.request(
+            client.clone(),
+            redirect_uri.to_string(),
+            scopes.clone(),
+            p.nonce.clone(),
+            challenge.to_string(),
+            flow_fingerprint.clone(),
+        )?;
         let pending = PendingAuthorization {
             id: random::token(),
-            flow_fingerprint: hash::fingerprint(&flow_secret),
+            flow_fingerprint,
             client_id: client.client_id.clone(),
             tenant_id: client.tenant_id,
             redirect_uri: redirect_uri.to_string(),
@@ -179,7 +189,8 @@ impl Provider {
             code_challenge: challenge.to_string(),
             stage: LoginStage::Password,
             attempts: 0,
-            webauthn_challenge: random::token(),
+            webauthn_challenge: requested.challenge,
+            request: requested.request,
             expires_at: self.now() + self.config.login_ttl,
             version: 0,
         };

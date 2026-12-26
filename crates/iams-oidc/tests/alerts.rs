@@ -16,6 +16,7 @@ use iams_mfa::{recovery, totp};
 use iams_oidc::alert::{
     Alert, AlertKind, AlertSink, LINK_TTL_SECS, Secured, SignInMethod, Visitor,
 };
+use iams_oidc::authority::Which;
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
 use iams_oidc::token::TokenRequest;
 use iams_oidc::{Provider, SignInAlerts};
@@ -73,7 +74,7 @@ async fn load(p: &Provider, h: &H) -> User {
 async fn save(h: &H, change: impl FnOnce(&mut User)) {
     let mut u = load(&h.p, h).await;
     change(&mut u);
-    h.p.store.update_user(u).await.unwrap();
+    h.put_user(u).await;
 }
 
 struct Flow {
@@ -145,7 +146,8 @@ async fn secure(h: &H, token: &str, proof: &str, remove: bool) -> Secured {
 
 async fn password_is(h: &H, pw: &str) -> bool {
     let u = load(&h.p, h).await;
-    h.p.verify_secret(pw, u.password_hash.as_deref()).await
+    let checked = h.p.check_password(&u, Which::Current, pw, "test").await;
+    checked.unwrap().is_ok()
 }
 
 fn passkey(id: &str, created_at: u64) -> Passkey {
@@ -221,7 +223,7 @@ async fn sign_in_alert_settings() {
 async fn enrol_totp(h: &H, at: u64) -> (Vec<u8>, Vec<String>) {
     let secret = totp::generate_secret();
     let codes = recovery::generate(10);
-    let sealed = h.p.seal.seal(&Provider::totp_context(h.user.id), &secret);
+    let sealed = h.sealed_seed(h.user.id, &secret);
     save(h, |u| {
         u.mfa.totp = Some(TotpEnrollment {
             sealed_secret: sealed,
@@ -332,8 +334,8 @@ async fn a_sign_in_in_the_same_second_as_the_sign_out_is_refused() {
         .unwrap()
         .unwrap();
     let f = begin(&h).await;
-    let code = code_from(enter_password(&h, &f, PASSWORD, browser("thief")).await);
-    assert_eq!(redeem(&h, &f, &code).await.unwrap_err(), "invalid_grant");
+    let refused = enter_password(&h, &f, PASSWORD, browser("thief")).await;
+    assert!(matches!(refused, LoginOutcome::Failed(_)), "{refused:?}");
     h.clock.advance(1);
     sign_in(&h, PASSWORD, browser("home")).await;
 }
@@ -426,8 +428,9 @@ async fn an_intruder_who_changed_the_password_can_be_thrown_out() {
     .await;
     h.clock.advance(60);
     let hash = h.p.hash_secret(INTRUDER).await.unwrap();
+    let other = h.p.hash_secret("something else entirely").await.unwrap();
     save(&h, |u| {
-        u.change_password("$argon2id$bogus".into(), START + 60, true);
+        u.change_password(other, START + 60, true);
         u.change_password(hash, START + 61, true);
         u.mfa.passkeys.push(passkey("thief's", START + 62));
     })
@@ -570,9 +573,7 @@ async fn links_expire_and_cannot_be_forged_or_reused() {
     let id = h.user.id;
     let claims = format!(r#"{{"u":"{id}","k":"new_sign_in","t":{START}}}"#);
     // Sealed by the right key, but as something else.
-    let other_purpose =
-        h.p.seal
-            .seal(&Provider::totp_context(id), claims.as_bytes());
+    let other_purpose = h.sealed_seed(id, claims.as_bytes());
     for bad in ["", "x", &claims, &forged, &other_purpose] {
         assert!(!opens(bad).await, "{bad}");
         assert!(h.p.sign_out_from_alert(bad, None).await.unwrap().is_none());
@@ -670,6 +671,7 @@ async fn a_leaked_password_is_reported_once_a_month() {
     let (mut h, inbox) = setup().await;
     h.p.config.sign_in_alerts = SignInAlerts::Off;
     h.p.breached = Some(Arc::new(EverythingLeaked));
+    h.apply_settings();
     for _ in 0..3 {
         sign_in(&h, PASSWORD, browser("home")).await;
     }

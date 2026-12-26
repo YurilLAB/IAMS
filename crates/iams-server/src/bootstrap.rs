@@ -4,8 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use iams_core::model::{ClientKind, OAuthClient, Role, Tenant, User};
+use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
+use iams_oidc::authority::{Authority, Proof, Refusal};
 
 use crate::config::{Config, TenantSeed};
 
@@ -26,19 +27,40 @@ impl From<validate::InvalidInput> for BootstrapError {
     }
 }
 
+impl From<Refusal> for BootstrapError {
+    fn from(e: Refusal) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// Where records go, and who signs them.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    /// The store as it is: a record that somebody has tampered with still
+    /// exists, and must not be created again.
+    pub raw: &'a dyn Store,
+    /// Only genuine records.
+    pub store: &'a dyn Store,
+    /// Signs new ones.
+    pub authority: &'a dyn Authority,
+}
+
 /// Apply every `[[tenants]]` entry.
-pub async fn apply(store: &dyn Store, cfg: &Config, now: u64) -> Result<(), BootstrapError> {
+pub async fn apply(to: Target<'_>, cfg: &Config, now: u64) -> Result<(), BootstrapError> {
     for seed in &cfg.tenants {
-        apply_tenant(store, seed, now).await?;
+        apply_tenant(to, seed, now).await?;
     }
     Ok(())
 }
 
-async fn apply_tenant(
-    store: &dyn Store,
-    seed: &TenantSeed,
-    now: u64,
-) -> Result<(), BootstrapError> {
+async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(), BootstrapError> {
+    let Target {
+        raw,
+        store,
+        authority,
+    } = to;
+    // Asked first, `store` reports what is there but not genuine. That must not
+    // be created again.
     let slug = validate::slug(&seed.slug)?;
     let tenant = match store.tenant_by_slug(&slug).await? {
         Some(t) => t,
@@ -57,7 +79,9 @@ async fn apply_tenant(
 
     for r in &seed.roles {
         let name = validate::slug(&r.name)?;
-        if store.role_by_name(tenant.id, &name).await?.is_some() {
+        if store.role_by_name(tenant.id, &name).await?.is_some()
+            || raw.role_by_name(tenant.id, &name).await?.is_some()
+        {
             continue;
         }
         let permissions = r
@@ -65,25 +89,25 @@ async fn apply_tenant(
             .iter()
             .map(|p| Permission::parse(p).map_err(|e| BootstrapError(e.to_string())))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        store
-            .create_role(Role {
-                id: RoleId::generate(),
-                tenant_id: tenant.id,
-                name: name.clone(),
-                description: r.description.clone(),
-                permissions,
-                created_at: now,
-            })
-            .await?;
+        let role = Role {
+            id: RoleId::generate(),
+            tenant_id: tenant.id,
+            name: name.clone(),
+            description: r.description.clone(),
+            permissions,
+            created_at: now,
+            card: Card::default(),
+        };
+        let role = authority.sign_role(role, Proof::Setup)?;
+        store.create_role(role).await?;
         tracing::info!(tenant = %slug, role = %name, "created role");
     }
 
     for u in &seed.users {
         let username = validate::username(&u.username)?;
-        if store
-            .user_by_username(tenant.id, &username)
-            .await?
-            .is_some()
+        let (id, name) = (tenant.id, &*username);
+        if store.user_by_username(id, name).await?.is_some()
+            || raw.user_by_username(id, name).await?.is_some()
         {
             continue;
         }
@@ -104,12 +128,14 @@ async fn apply_tenant(
                 })?;
             user.roles.insert(role.id);
         }
-        store.create_user(user).await?;
+        let user = authority.change_user(None, Box::new(user), Proof::Setup)?;
+        store.create_user(*user).await?;
         tracing::info!(tenant = %slug, user = %username, "created user");
     }
 
     for c in &seed.clients {
-        if store.client(&c.client_id).await?.is_some() {
+        if store.client(&c.client_id).await?.is_some() || raw.client(&c.client_id).await?.is_some()
+        {
             continue;
         }
         if c.client_id.is_empty()
@@ -146,17 +172,18 @@ async fn apply_tenant(
             },
             None => ClientKind::Public,
         };
-        store
-            .create_client(OAuthClient {
-                client_id: c.client_id.clone(),
-                tenant_id: tenant.id,
-                name: validate::display_text("client name", &c.name)?,
-                kind,
-                redirect_uris,
-                allowed_scopes,
-                created_at: now,
-            })
-            .await?;
+        let client = OAuthClient {
+            client_id: c.client_id.clone(),
+            tenant_id: tenant.id,
+            name: validate::display_text("client name", &c.name)?,
+            kind,
+            redirect_uris,
+            allowed_scopes,
+            created_at: now,
+            card: Card::default(),
+        };
+        let client = authority.change_client(None, client, Proof::Setup)?;
+        store.create_client(client).await?;
         tracing::info!(tenant = %slug, client = %c.client_id, "registered client");
     }
     Ok(())

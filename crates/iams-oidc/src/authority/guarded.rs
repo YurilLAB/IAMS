@@ -1,0 +1,231 @@
+//! A store in which records only count if the authority has signed them.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use iams_audit::{AuditLog, Event, Outcome};
+use iams_core::model::{
+    AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+};
+use iams_core::policy::LockoutPolicy;
+use iams_core::{Clock, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
+use iams_crypto::VerifyingKey;
+use parking_lot::Mutex;
+
+use super::records::{Record, is_genuine};
+
+/// Records reported in the audit log since the start, at most. Whoever changes
+/// a whole database need not fill the disk as well.
+const MAX_REPORTED: usize = 1000;
+
+/// Hides accounts, roles and applications that somebody else has written or
+/// changed, and refuses to save any.
+///
+/// Hidden, not an error: a planted account doesn't exist, and a list with one
+/// bad entry can still be used. The audit log says which.
+#[derive(Debug)]
+pub struct GuardedStore {
+    inner: Arc<dyn Store>,
+    key: VerifyingKey,
+    audit: Arc<AuditLog>,
+    clock: Arc<dyn Clock>,
+    reported: Mutex<HashSet<String>>,
+}
+
+impl GuardedStore {
+    /// `key` belongs to the authority that signs.
+    pub fn new(
+        inner: Arc<dyn Store>,
+        key: VerifyingKey,
+        audit: Arc<AuditLog>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            inner,
+            key,
+            audit,
+            clock,
+            reported: Mutex::default(),
+        }
+    }
+
+    /// `record`, if it is genuine.
+    fn genuine<R: Record>(&self, record: R) -> Result<Option<R>, StoreError> {
+        if is_genuine(&self.key, &record) {
+            return Ok(Some(record));
+        }
+        let (kind, id) = record.describe();
+        let mut reported = self.reported.lock();
+        if reported.len() < MAX_REPORTED && reported.insert(format!("{kind} {id}")) {
+            tracing::error!(
+                kind,
+                id,
+                "a record in the store was not written by IAMS and is ignored: someone may have \
+                 changed the store"
+            );
+            let event = Event::new("system", "system.record_refused", Outcome::Denied)
+                .target(id)
+                .detail("kind", kind);
+            self.audit
+                .record(self.clock.now(), event)
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+        }
+        Ok(None)
+    }
+
+    fn one<R: Record>(&self, found: Option<R>) -> Result<Option<R>, StoreError> {
+        found.map_or(Ok(None), |record| self.genuine(record))
+    }
+
+    fn all<R: Record>(&self, found: Vec<R>) -> Result<Vec<R>, StoreError> {
+        let checked = found.into_iter().map(|record| self.genuine(record));
+        checked.filter_map(Result::transpose).collect()
+    }
+
+    /// Saving an unsigned record would only make it disappear.
+    fn may_save(&self, record: &impl Record) -> Result<(), StoreError> {
+        if is_genuine(&self.key, record) {
+            return Ok(());
+        }
+        let (kind, id) = record.describe();
+        Err(StoreError::Invalid(format!("{kind} {id} is not signed")))
+    }
+}
+
+#[async_trait]
+impl Store for GuardedStore {
+    async fn create_tenant(&self, tenant: Tenant) -> Result<(), StoreError> {
+        self.inner.create_tenant(tenant).await
+    }
+    async fn tenant(&self, id: TenantId) -> Result<Option<Tenant>, StoreError> {
+        self.inner.tenant(id).await
+    }
+    async fn tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>, StoreError> {
+        self.inner.tenant_by_slug(slug).await
+    }
+    async fn list_tenants(&self) -> Result<Vec<Tenant>, StoreError> {
+        self.inner.list_tenants().await
+    }
+
+    async fn create_user(&self, user: User) -> Result<(), StoreError> {
+        self.may_save(&user)?;
+        self.inner.create_user(user).await
+    }
+    async fn user(&self, id: UserId) -> Result<Option<User>, StoreError> {
+        self.one(self.inner.user(id).await?)
+    }
+    async fn user_by_username(
+        &self,
+        tenant: TenantId,
+        username: &str,
+    ) -> Result<Option<User>, StoreError> {
+        self.one(self.inner.user_by_username(tenant, username).await?)
+    }
+    async fn update_user(&self, user: User) -> Result<(), StoreError> {
+        self.may_save(&user)?;
+        self.inner.update_user(user).await
+    }
+    // The next ones change nothing that is signed.
+    async fn reserve_login_attempt(
+        &self,
+        user: UserId,
+        now: u64,
+        policy: &LockoutPolicy,
+    ) -> Result<LoginGate, StoreError> {
+        self.inner.reserve_login_attempt(user, now, policy).await
+    }
+    async fn fail_login_attempt(
+        &self,
+        user: UserId,
+        now: u64,
+        policy: &LockoutPolicy,
+    ) -> Result<Option<User>, StoreError> {
+        self.one(self.inner.fail_login_attempt(user, now, policy).await?)
+    }
+    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError> {
+        self.inner.release_login_attempt(user).await
+    }
+    async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError> {
+        self.inner.record_login_success(user, now).await
+    }
+    async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
+        self.all(self.inner.list_users(tenant).await?)
+    }
+
+    async fn create_role(&self, role: Role) -> Result<(), StoreError> {
+        self.may_save(&role)?;
+        self.inner.create_role(role).await
+    }
+    async fn role_by_name(&self, tenant: TenantId, name: &str) -> Result<Option<Role>, StoreError> {
+        self.one(self.inner.role_by_name(tenant, name).await?)
+    }
+    async fn update_role(&self, role: Role) -> Result<(), StoreError> {
+        self.may_save(&role)?;
+        self.inner.update_role(role).await
+    }
+    async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {
+        self.all(self.inner.list_roles(tenant).await?)
+    }
+
+    async fn create_client(&self, client: OAuthClient) -> Result<(), StoreError> {
+        self.may_save(&client)?;
+        self.inner.create_client(client).await
+    }
+    async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {
+        self.one(self.inner.client(client_id).await?)
+    }
+    async fn update_client(&self, client: OAuthClient) -> Result<(), StoreError> {
+        self.may_save(&client)?;
+        self.inner.update_client(client).await
+    }
+    async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError> {
+        self.all(self.inner.list_clients(tenant).await?)
+    }
+
+    async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
+        self.inner.create_pending(pending).await
+    }
+    async fn pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        self.inner.pending(id).await
+    }
+    async fn update_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
+        self.inner.update_pending(pending).await
+    }
+    async fn take_pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
+        self.inner.take_pending(id).await
+    }
+
+    async fn put_code(&self, code: AuthCode) -> Result<(), StoreError> {
+        self.inner.put_code(code).await
+    }
+    async fn redeem_code(&self, code_hash: &str) -> Result<Redemption<AuthCode>, StoreError> {
+        self.inner.redeem_code(code_hash).await
+    }
+
+    async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError> {
+        self.inner.put_refresh(token).await
+    }
+    async fn refresh(&self, token_hash: &str) -> Result<Option<RefreshToken>, StoreError> {
+        self.inner.refresh(token_hash).await
+    }
+    async fn consume_refresh(
+        &self,
+        token_hash: &str,
+    ) -> Result<Redemption<RefreshToken>, StoreError> {
+        self.inner.consume_refresh(token_hash).await
+    }
+    async fn revoke_family(&self, family_id: &str) -> Result<usize, StoreError> {
+        self.inner.revoke_family(family_id).await
+    }
+    async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError> {
+        self.inner.revoke_user_tokens(user).await
+    }
+
+    async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
+        self.inner.purge_expired(now).await
+    }
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.inner.ping().await
+    }
+}

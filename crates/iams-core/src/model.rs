@@ -15,6 +15,17 @@ use crate::policy::LockoutPolicy;
 /// Seconds after which an unfinished credential check is considered abandoned.
 pub const PENDING_ATTEMPT_TTL: u64 = 60;
 
+/// Shows that a record was made by whoever keeps the keys, and not by somebody
+/// who found a way to write to the store. What it covers, and who checks it,
+/// is up to `iams-oidc`; here it is only stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    /// Grows with every change to the record.
+    pub serial: u64,
+    /// Signature (base64url). Empty if nobody has signed yet.
+    pub signature: String,
+}
+
 /// An organisation. Users, roles and clients always belong to exactly one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
@@ -86,7 +97,7 @@ pub struct LinkProofs {
 /// The password an account had before it was changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviousPassword {
-    /// Argon2id PHC string.
+    /// As in [`User::password_hash`].
     pub hash: String,
     /// Not accepted from this Unix time on.
     pub until: u64,
@@ -177,7 +188,8 @@ pub struct User {
     pub email: Option<String>,
     /// Display name.
     pub display_name: Option<String>,
-    /// Argon2id PHC string; `None` means password sign-in is disabled.
+    /// Argon2id hash, sealed (see [`crate::password::Sealed`]); `None` means
+    /// password sign-in is disabled.
     pub password_hash: Option<String>,
     /// Account state.
     pub status: UserStatus,
@@ -222,6 +234,10 @@ pub struct User {
     /// never overwrite a newer change (e.g. silently re-enable a disabled user).
     #[serde(default)]
     pub version: u64,
+    /// Covers who this is, what they may do and how they sign in; not the
+    /// counters that change with every sign-in.
+    #[serde(default)]
+    pub card: Card,
 }
 
 impl User {
@@ -249,6 +265,7 @@ impl User {
             created_at: now,
             updated_at: now,
             version: 0,
+            card: Card::default(),
         }
     }
 
@@ -453,6 +470,9 @@ pub struct Role {
     pub permissions: BTreeSet<Permission>,
     /// Unix time.
     pub created_at: u64,
+    /// Covers everything.
+    #[serde(default)]
+    pub card: Card,
 }
 
 /// How an OAuth client authenticates at the token endpoint.
@@ -461,7 +481,7 @@ pub struct Role {
 pub enum ClientKind {
     /// Server-side app holding a secret (`client_secret_basic` / `_post`).
     Confidential {
-        /// Argon2id PHC string of the client secret.
+        /// Argon2id hash of the client secret, sealed like a password.
         secret_hash: String,
     },
     /// Browser, mobile or CLI app; PKCE is its only proof.
@@ -485,6 +505,9 @@ pub struct OAuthClient {
     pub allowed_scopes: BTreeSet<String>,
     /// Unix time.
     pub created_at: u64,
+    /// Covers everything.
+    #[serde(default)]
+    pub card: Card,
 }
 
 impl OAuthClient {
@@ -514,18 +537,22 @@ pub enum LoginStage {
         /// everywhere ends sign-ins that are only half done, too.
         #[serde(default)]
         password_at: u64,
+        /// Proof of that, from whoever checked it.
+        #[serde(default)]
+        ticket: String,
     },
     /// Fully signed in; the browser is being offered (or told) to register a
     /// passkey before returning to the application.
     PasskeySetup {
         /// The authenticated user.
         user_id: UserId,
-        /// How they signed in.
-        amr: Vec<String>,
         /// When they signed in.
         auth_time: u64,
         /// The sign-in cannot be finished without registering.
         required: bool,
+        /// Proof of the sign-in, from whoever checked it.
+        #[serde(default)]
+        ticket: String,
     },
 }
 
@@ -537,6 +564,20 @@ impl LoginStage {
             (Self::SecondFactor { user_id: a, .. }, Self::SecondFactor { user_id: b, .. }) => {
                 a == b
             }
+            (
+                Self::PasskeySetup {
+                    user_id: a,
+                    auth_time: when_a,
+                    required: must_a,
+                    ..
+                },
+                Self::PasskeySetup {
+                    user_id: b,
+                    auth_time: when_b,
+                    required: must_b,
+                    ..
+                },
+            ) => (a, when_a, must_a) == (b, when_b, must_b),
             _ => self == other,
         }
     }
@@ -571,6 +612,10 @@ pub struct PendingAuthorization {
     /// submission is accepted for checking, so it is good for one attempt.
     #[serde(default)]
     pub webauthn_challenge: String,
+    /// What was asked for, sealed by whoever will grant it. The fields above
+    /// are for everybody else.
+    #[serde(default)]
+    pub request: String,
     /// Unix time.
     pub expires_at: u64,
     /// Optimistic-concurrency version, bumped by the store on every update.
@@ -605,6 +650,9 @@ pub struct AuthCode {
     pub expires_at: u64,
     /// Set once redeemed; a second redemption is a replay.
     pub used: bool,
+    /// What the code is good for, sealed by whoever issues tokens for it.
+    #[serde(default)]
+    pub grant: String,
 }
 
 /// A refresh token. Stored by fingerprint and rotated on every use.
@@ -635,6 +683,9 @@ pub struct RefreshToken {
     pub consumed: bool,
     /// Revoked (logout, reuse detection, user disabled).
     pub revoked: bool,
+    /// What the token is good for, sealed by whoever issues tokens for it.
+    #[serde(default)]
+    pub grant: String,
 }
 
 #[cfg(test)]

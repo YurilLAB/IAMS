@@ -221,6 +221,8 @@ async fn from_a_strange_sign_in_to_a_secured_account() {
     let r = send(&t, change(PASSWORD, "a brand new passphrase")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body.contains("Your account is secure"));
+    // Nothing from the same second counts.
+    t.clock.advance(1);
     let f = start_flow(&t, "openid").await;
     let r = submit_password(&t, &f, "bob", "a brand new passphrase").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);

@@ -1,9 +1,11 @@
 //! Bearer token authentication for IAMS's own APIs, and UserInfo.
 
-use iams_core::model::User;
+use iams_core::model::{Role, User};
+use iams_crypto::Secret;
 use iams_crypto::jwt::{self, JwtError, Validation};
 use serde_json::{Value, json};
 
+use crate::authority::{Caller, Proof};
 use crate::claims::AccessClaims;
 use crate::{Provider, ProviderError, SCOPE_EMAIL, SCOPE_OPENID, SCOPE_PROFILE};
 
@@ -52,12 +54,26 @@ pub struct Authenticated {
     pub claims: AccessClaims,
     /// The user, freshly loaded from storage.
     pub user: User,
+    /// The token itself.
+    pub token: Secret,
 }
 
 impl Authenticated {
     /// Whether the user signed in (with every factor) within `max_age` seconds.
     pub fn signed_in_recently(&self, now: u64, max_age: u64) -> bool {
         now.saturating_sub(self.claims.auth_time) <= max_age
+    }
+
+    /// For the authority, which wants to see for itself who is calling.
+    /// `roles` are those that matter here, `ticket` is for a password or code
+    /// that came with the call.
+    pub fn proof(&self, roles: Vec<Role>, ticket: Option<String>) -> Proof {
+        Proof::Token(Box::new(Caller {
+            token: self.token.to_string(),
+            user: self.user.clone(),
+            roles,
+            ticket,
+        }))
     }
 
     /// Whether the sign-in included a second factor (a passkey counts).
@@ -119,7 +135,11 @@ impl Provider {
         if !claims.has_scope(required_scope) {
             return Ok(Err(BearerError::InsufficientScope(required_scope)));
         }
-        Ok(Ok(Authenticated { claims, user }))
+        Ok(Ok(Authenticated {
+            claims,
+            user,
+            token: token.into(),
+        }))
     }
 
     /// OIDC UserInfo response for the caller.

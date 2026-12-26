@@ -28,8 +28,11 @@ This document lists what IAMS defends against, how, and what it currently does
 - **Server process ↔ key keeper** (Linux): the process that faces the internet
   is *not* trusted by the one that holds the keys and the audit log. See
   [below](#if-the-server-itself-is-taken-over).
+- **Store ↔ IAMS**: the file or database is *not* trusted to say who somebody
+  is. Accounts, roles and applications are signed, and count for nothing if
+  somebody else has written or changed them.
 - **Host / data directory**: trusted. Anyone who can read `data/master.key` can
-  decrypt sealed secrets and forge audit records.
+  decrypt sealed secrets, and forge accounts and audit records.
 
 ## Threats and mitigations
 
@@ -42,6 +45,9 @@ This document lists what IAMS defends against, how, and what it currently does
 | Skipping a mandatory passkey, or registering one before all factors have passed | Registration and "continue" are valid only in the stage reached after a complete sign-in, and are re-checked on the flow record actually taken | yes |
 | Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable, damaged or wrongly sorted local list is an error, never a pass. Answers are reused for a day at most, and only for the same password hash and the same list | yes |
 | Password that leaks after it was chosen, while its owner stays signed in | Signing in with a password lasts `password_recheck_secs` (14 days) at most, whatever the refresh token lifetime, and then it has to be typed and looked up again. A local list older than 90 days is reported | yes |
+| Stolen database or backup, to guess passwords offline | The result of Argon2id is encrypted with a key that is not in the store, so there is nothing to compare a guess with. The same goes for the secrets of applications | yes |
+| Someone writing to the database: another password hash, a role, a passkey, a redirect address, a new administrator | Records carry a signature. Changed or planted ones are ignored and audited as `system.record_refused` | yes, field by field |
+| Putting back an older version of an account, with its old password or roles | The newest version is remembered until IAMS restarts. After a restart, an old copy that is genuine counts again: that is also what restoring a backup is | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
 | Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, a second-factor lockout after a correct password, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
@@ -107,41 +113,60 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Run code of their own from memory or from a file they wrote | Memory can't become executable; what the server can write, it can't read or map | yes |
 | Copy the signing keys or the master key | They were never in this process, and their files can't be opened | yes (including a search of the memory of the running server) |
 | Plant a signing key of their own | The folder can't be written, and the keeper seals nothing for it | yes |
-| Make tokens that last, or for another issuer | The keeper refuses and records an alarm, also if a token only looks short-lived because it has two dates | yes |
-| Copy authenticator-app seeds | The keeper checks codes but gives out no seeds | yes |
+| Sign in as somebody else | The keeper makes tokens itself, and only for a sign-in whose factors it has checked itself. There is no question that makes it issue one for an account of the intruder's choice | yes (tokens, codes, refresh tokens and proofs of others, made-up ones, swapped ones) |
+| Skip or remove a second factor, also with a password that leaked | The keeper asks for it, checks it, and lets each code count once. An alert link removes only what was added within a day before the alert | yes |
+| Try passwords or codes against the keeper | About 20 wrong ones per account in 15 minutes, for all of its passwords and codes together, then an alarm | yes |
+| Make themselves an administrator, or plant an account, a role, a passkey or an application | The keeper signs a change only for somebody who may make it: the owner, right after signing in, or an administrator with a fresh token for that area, a second factor and every permission involved | yes (every kind of change with every kind of proof) |
+| Take the password hashes and crack them | They are encrypted, and the key is with the keeper | yes |
+| Copy authenticator-app seeds | The keeper checks codes, by its own clock, but gives out no seeds | yes |
 | Make alert-mail links that still work years later | The keeper seals none with a date to come, so they end a week after the break-in | yes |
-| Erase or rewrite the audit log | The keeper only adds to it, with its own time | yes |
+| Erase, rewrite or invent entries in the audit log | The keeper only adds to it, with its own time. It records sign-ins, tokens and changes itself, and nobody else can write such entries | yes |
 | Leave without a trace | The end of the server is recorded, and as a failure unless it was orderly | yes |
 | Attack other processes, or the kernel through rarely used parts of it | No signals, no debugging; most system calls and all unusual kinds of sockets are gone; from Linux 6.12, no services on abstract sockets either | yes |
 | Open a port to come back through, or go on to other machines | No new listeners; TCP only to the ports in use | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
 
+An alarm is an entry `system.keeper_alarm` in the audit log. Nothing in IAMS
+causes one, so treat it as a break-in.
+
 **What they do get**, for as long as they are inside:
 
-- **They can act as IAMS.** They can sign in as anybody by asking for ordinary
-  tokens, each valid for minutes. They see the passwords people type at that
-  time, and the authenticator-app seeds and recovery codes that are created.
-  They can read and change the store, and so leave themselves an account, a
-  role, a passkey or a session for later. They get the password of the database
-  and, with `[email]`, of the mail account.
-- **They can add to the audit log** whatever they like, though not remove
+- **The people who sign in during that time.** The intruder is between them and
+  the keeper: they see the passwords typed, can use that sign-in or a refresh
+  token that passes through, and can add a passkey to that account while they are
+  at it. If one of them is an administrator, that includes what this
+  administrator may do in the area they signed in for. Accounts that nobody uses
+  meanwhile are out of reach. Passkeys keep the password out of it, because
+  there is none.
+- **What the store says.** They can read names, addresses, roles and sessions,
+  and they can delete or break things: put back an older record, or drop one.
+  They get the password of the database and, with `[email]`, of the mail
+  account.
+- **They can turn people away**, sign out whom they like, and send mail in the
+  name of IAMS.
+- **They can add failures and notes to the audit log**, though not remove
   anything, and they can pretend that a stop was orderly.
 - **They can send data out**, over UDP to anywhere and over TCP to any address
   on a port in use, such as 443. The systemd unit has a setting for an address
   list (`IPAddressAllow`).
 - **They can read** what the user of IAMS can in `/etc` and `/usr`.
 
-After a break-in, update or replace the program, change the database and mail
-passwords, and go back to a store from before it, or compare users, roles,
-applications and passkeys with one and sign everybody out. New signing keys
-aren't needed because of this alone.
+After a break-in, update or replace the program, and change the database and
+mail passwords. The audit log says which accounts were in use (`auth.login`,
+`oauth.token`) and what changed (`record.signed`): give those people new
+passwords, look at the passkeys and roles they got in that time, and sign them
+out. New signing keys aren't needed because of this alone.
 
 What the two processes still share: the machine and its kernel, the user ID and
 the program file. A hole in the kernel gets around all of this. The wall between
 them is Landlock and seccomp; without Landlock, the server can open the key
 files, as its user may. The admin API runs in the same process as sign-in. Its
-separate address (`admin_bind`) keeps outsiders away from it, but doesn't
-protect it from a server that has been taken over.
+separate address (`admin_bind`) keeps outsiders away from it, but not an
+intruder in the server, who can use the tokens of administrators at work.
+
+With `isolation = "off"`, and outside Linux, the same checks are made, but in
+the same process as everything else: they still hold against somebody who can
+only change the store, not against somebody inside the program.
 
 ## How this is tested
 
@@ -159,6 +184,9 @@ protect it from a server that has been taken over.
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
   single use, tenant isolation, every passkey rule, the alert link, every wall
   between admin areas) are deliberately broken to confirm the suite fails.
+- **An intruder in the server** (`tests/intruder.rs` in `iams-oidc`): has the
+  store, every record and a direct line to the keeper's authority, and tries to
+  get tokens, rights and changes from it that they shouldn't.
 - **The real program under attack** (`tests/isolation.rs` in `iams-server`): the
   isolated server does everything it is for, with files and with PostgreSQL,
   while `iams check-isolation` tries what an intruder would. The same attempts
@@ -180,8 +208,9 @@ Tracked in the roadmap:
   from `iams audit verify` to an external system, or use append-only storage.
   External anchoring is planned. With several instances, each keeps its own
   audit chain.
-- **Key compromise.** Anyone with `master.key` can decrypt sealed secrets and
-  re-MAC the audit log. KMS/HSM-backed keys and separate audit-signing keys
+- **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
+  accounts and re-MAC the audit log. Whoever loses it loses every password and
+  authenticator app with it. KMS/HSM-backed keys and separate audit-signing keys
   are planned. A break-in through the server doesn't reach it, one through the host does.
 - **Isolation is for Linux.** On other systems, IAMS is one process with the
   rights of its user, and says so when it starts.

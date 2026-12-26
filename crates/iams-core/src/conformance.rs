@@ -74,6 +74,7 @@ fn code(hash: &str, expires_at: u64) -> AuthCode {
         amr: vec!["pwd".into()],
         expires_at,
         used: false,
+        grant: String::new(),
     }
 }
 
@@ -91,6 +92,7 @@ fn rt(hash: &str, family: &str, user: UserId, tenant: TenantId, expires_at: u64)
         expires_at,
         consumed: false,
         revoked: false,
+        grant: String::new(),
     }
 }
 
@@ -110,6 +112,7 @@ fn flow(id: &str, tenant: TenantId, expires_at: u64) -> PendingAuthorization {
         webauthn_challenge: String::new(),
         expires_at,
         version: 0,
+        request: String::new(),
     }
 }
 
@@ -121,6 +124,10 @@ async fn tenants(s: S) {
     ));
     assert_eq!(s.tenant(t.id).await.unwrap(), Some(t.clone()));
     assert_eq!(s.tenant_by_slug("acme").await.unwrap(), Some(t));
+    with_tenant(&s, "aardvark").await;
+    let all = s.list_tenants().await.unwrap();
+    let slugs: Vec<_> = all.iter().map(|t| t.slug.as_str()).collect();
+    assert_eq!(slugs, ["aardvark", "acme"]);
     assert_eq!(s.tenant_by_slug("nope").await.unwrap(), None);
     assert_eq!(s.tenant(TenantId::generate()).await.unwrap(), None);
 }
@@ -304,6 +311,7 @@ async fn roles(s: S) {
         description: Some("d".into()),
         permissions: BTreeSet::from([Permission::parse("iams:users:*").unwrap()]),
         created_at: 1,
+        card: Default::default(),
     };
     let admin = mk(t.id, "admin");
     s.create_role(mk(t.id, "viewer")).await.unwrap();
@@ -317,7 +325,8 @@ async fn roles(s: S) {
         s.create_role(mk(TenantId::generate(), "x")).await,
         Err(StoreError::Invalid(_))
     ));
-    assert_eq!(s.role_by_name(t.id, "admin").await.unwrap(), Some(admin));
+    let found = s.role_by_name(t.id, "admin").await.unwrap();
+    assert_eq!(found, Some(admin.clone()));
     let names: Vec<String> = s
         .list_roles(t.id)
         .await
@@ -326,6 +335,30 @@ async fn roles(s: S) {
         .map(|r| r.name)
         .collect();
     assert_eq!(names, ["admin", "viewer"]);
+
+    let mut changed = admin.clone();
+    changed.card.serial = 7;
+    s.update_role(changed.clone()).await.unwrap();
+    let found = s.role_by_name(t.id, "admin").await.unwrap();
+    assert_eq!(found, Some(changed));
+    let renamed = Role {
+        name: "root".into(),
+        ..admin.clone()
+    };
+    let moved = Role {
+        tenant_id: t2.id,
+        ..admin
+    };
+    for refused in [renamed, moved] {
+        assert!(matches!(
+            s.update_role(refused).await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        s.update_role(mk(t.id, "ghost")).await,
+        Err(StoreError::NotFound)
+    );
 }
 
 async fn clients(s: S) {
@@ -341,6 +374,7 @@ async fn clients(s: S) {
         redirect_uris: vec!["https://app.example/cb".into()],
         allowed_scopes: BTreeSet::from(["openid".to_string()]),
         created_at: 1,
+        card: Default::default(),
     };
     let a = mk("app-b", t.id);
     s.create_client(a.clone()).await.unwrap();
@@ -397,6 +431,7 @@ async fn pending(s: S) {
     stale.stage = LoginStage::SecondFactor {
         user_id: UserId::generate(),
         password_at: 5,
+        ticket: String::new(),
     };
     assert!(matches!(
         s.update_pending(stale).await,
@@ -407,6 +442,7 @@ async fn pending(s: S) {
     adv.stage = LoginStage::SecondFactor {
         user_id: uid,
         password_at: 5,
+        ticket: String::new(),
     };
     s.update_pending(adv).await.unwrap();
     let taken = s.take_pending("p").await.unwrap().unwrap();
@@ -414,7 +450,8 @@ async fn pending(s: S) {
         taken.stage,
         LoginStage::SecondFactor {
             user_id: uid,
-            password_at: 5
+            password_at: 5,
+            ticket: String::new(),
         }
     );
     assert_eq!(taken.version, 2);

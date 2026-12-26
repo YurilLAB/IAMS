@@ -103,6 +103,7 @@ mod tests {
             description: None,
             permissions: perms.iter().map(|p| perm(p)).collect::<BTreeSet<_>>(),
             created_at: 0,
+            card: Default::default(),
         }
     }
 
