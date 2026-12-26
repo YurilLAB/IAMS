@@ -21,7 +21,7 @@ use iams_mfa::recovery;
 use serde::Deserialize;
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{Leak, Proof, Refusal, Typed, Typing, UNREADABLE, Which};
+use crate::authority::{Leak, Passwords, Proof, Refusal, Typed, Typing, UNREADABLE, Which};
 use crate::passkey::{PasskeyCreation, PasskeyRequest};
 use crate::{Provider, ProviderError, redirect_with, wrong_or};
 
@@ -35,7 +35,7 @@ pub const MSG_TOO_MANY: &str =
 /// disabled accounts, so the form cannot be used to enumerate accounts.
 pub const MSG_BAD_CREDENTIALS: &str = "Incorrect username or password.";
 /// The password was encrypted for another page, or this one was used before.
-pub const MSG_OLD_PAGE: &str = "This page was out of date. Enter your password again.";
+pub const MSG_OLD_PAGE: &str = "This page was out of date. Please enter it again.";
 /// Wrong second factor.
 pub const MSG_BAD_CODE: &str = "That code is not valid. Try again.";
 /// An authenticator-app code on an account that has moved on to passkeys.
@@ -434,12 +434,12 @@ impl Provider {
             Ok(a) => (a.flow, a.challenge),
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
-        let (sent, typed) = if form.sealed.is_empty() {
-            ("readable", Typed::Readable(form.password))
-        } else {
-            let message = form.sealed;
-            ("encrypted", Typed::Encrypted { challenge, message })
+        let readable = Passwords {
+            password: form.password,
+            new_password: None,
         };
+        let typed = Typed::new(form.sealed, challenge, readable);
+        let sent = typed.sent();
         let client_name = self.client_name(&pending.client_id).await?;
         let policy = self.config.lockout;
 

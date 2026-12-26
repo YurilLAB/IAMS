@@ -13,8 +13,11 @@ use iams_audit::Outcome;
 use iams_core::breached::{LookupHash, Near, PasswordScreen};
 use iams_core::model::{User, UserStatus};
 use iams_core::password::PasswordHasher;
+use iams_core::policy::PasswordProblem;
 use iams_crypto::{b64, hpke, random};
-use iams_oidc::authority::{Refusal, TYPED_PASSWORD, Typed, Typing, Which};
+use iams_oidc::authority::{
+    Passwords, Proof, Refusal, Replacing, TYPED_PASSWORD, Typed, Typing, Which,
+};
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::login::{
     LoginOutcome, MSG_BAD_CREDENTIALS, MSG_OLD_PAGE, MSG_TOO_MANY, PasswordForm,
@@ -439,4 +442,141 @@ async fn an_intruder_learns_no_more_than_the_server() {
     // Nothing of it shows where questions are logged.
     let typed: Typed = PASSWORD.into();
     assert!(!format!("{typed:?}").contains(PASSWORD));
+}
+
+const NEW: &str = "another sturdy passphrase";
+
+/// Replace `old` by `new`, both encrypted for the authority.
+fn replace(h: &H, user: &User, old: &str, new: &str) -> Result<Replacing, Refusal> {
+    let typing = h.p.new_typing().unwrap();
+    let text = json!({ "password": old, "new_password": new }).to_string();
+    let typed = Typed::Encrypted {
+        message: encrypt_text(&typing, text.as_bytes()),
+        challenge: typing.challenge,
+    };
+    let user = Box::new(user.clone());
+    h.p.authority
+        .check_new_password(user, true, typed, "f".into())
+}
+
+/// The rules are the authority's own, since nobody else sees the password.
+#[tokio::test]
+async fn a_new_password_has_to_follow_the_rules() {
+    let mut h = harness().await;
+    h.p.config.password_policy.min_len = 14;
+    h.p.breached = Some(Arc::new(List::default()));
+    h.apply_settings();
+    let alice = alice(&h).await;
+    for (new, problem) in [
+        ("", PasswordProblem::TooShort(14)),
+        ("thirteen char", PasswordProblem::TooShort(14)),
+        ("this is alice's own", PasswordProblem::ContainsUsername),
+        (PASSWORD, PasswordProblem::Same),
+    ] {
+        let answer = replace(&h, &alice, PASSWORD, new).unwrap();
+        assert_eq!(answer.new.unwrap_err(), problem, "{new}");
+    }
+    // Only for somebody who knows the old one.
+    let wrong = Refusal::Wrong("bad_password".into());
+    for new in [NEW, "short"] {
+        let answer = replace(&h, &alice, "not my password", new);
+        assert_eq!(answer.unwrap_err(), wrong);
+    }
+    let new = replace(&h, &alice, PASSWORD, NEW).unwrap().new.unwrap();
+    assert_eq!(new.leak.unwrap().prefix, LookupHash::of(NEW).prefix());
+    // Nobody can crack this one.
+    assert!(new.hash.starts_with("$iams$"), "{}", new.hash);
+}
+
+#[tokio::test]
+async fn a_new_password_is_for_one_account() {
+    let h = harness().await;
+    let before = alice(&h).await;
+    let answer = replace(&h, &before, PASSWORD, NEW).unwrap();
+    let hash = answer.new.unwrap().hash;
+    let mut after = before.clone();
+    after.change_password(hash.clone(), START, true);
+    let proof = Proof::Ticket(answer.ticket);
+    let alice = h.p.save_user(&before, after, proof).await.unwrap();
+    // The one before it is proof as well, if it is allowed to be.
+    let ticket = replace(&h, &alice, PASSWORD, "yet another passphrase");
+    ticket.unwrap();
+    let typed: Typed = PASSWORD.into();
+    let user = Box::new(alice.clone());
+    let asks = &h.p.authority;
+    let answer = asks.check_new_password(user, false, typed, "f".into());
+    assert_eq!(
+        answer.unwrap_err(),
+        Refusal::Wrong("bad_password".into()),
+        "not for the account API"
+    );
+    replace(&h, &alice, NEW, "yet another passphrase").unwrap();
+
+    // It opens no other account.
+    let mallory = User::new(alice.tenant_id, "mallory".into(), START);
+    let mut mallory = User {
+        password_hash: Some(h.p.hasher.hash(PASSWORD).unwrap()),
+        ..mallory
+    };
+    mallory = h.signed(mallory);
+    let answer = replace(&h, &mallory, PASSWORD, NEW).unwrap();
+    let hers = User {
+        password_hash: Some(hash),
+        ..mallory.clone()
+    };
+    let change = |after: User| {
+        let (before, proof) = (mallory.clone(), Proof::Ticket(answer.ticket.clone()));
+        asks.change_user(Some(Box::new(before)), Box::new(after), proof)
+    };
+    let refused = change(hers);
+    assert!(matches!(refused, Err(Refusal::Failed(_))), "{refused:?}");
+    // Nor can a server that has seen somebody sign in choose a password of its
+    // own for them.
+    let made_up = User {
+        password_hash: Some(h.p.hasher.hash("the intruder's own").unwrap()),
+        ..mallory.clone()
+    };
+    let refused = change(made_up);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+    let honest = User {
+        password_hash: Some(answer.new.unwrap().hash),
+        ..mallory.clone()
+    };
+    change(honest).unwrap();
+}
+
+/// Checking two passwords at once is one guess, and there are only so many.
+#[tokio::test]
+async fn changing_a_password_is_no_way_to_guess_it() {
+    let h = harness().await;
+    let alice = alice(&h).await;
+    let most = (h.p.config.lockout.max_failures * 4).max(20);
+    for _ in 0..most {
+        let answer = replace(&h, &alice, "not my password", NEW);
+        assert_eq!(answer.unwrap_err(), Refusal::Wrong("bad_password".into()));
+    }
+    let answer = replace(&h, &alice, PASSWORD, NEW);
+    assert!(matches!(answer, Err(Refusal::Forbidden(_))), "{answer:?}");
+
+    // What nobody can read is none, and works once.
+    h.clock.advance(3600);
+    let typing = h.p.new_typing().unwrap();
+    let both = json!({ "password": PASSWORD, "new_password": NEW }).to_string();
+    let typed = Typed::Encrypted {
+        message: encrypt_text(&typing, both.as_bytes()),
+        challenge: typing.challenge,
+    };
+    let check = || {
+        let user = Box::new(alice.clone());
+        let asks = &h.p.authority;
+        asks.check_new_password(user, false, typed.clone(), "f".into())
+    };
+    check().unwrap();
+    assert_eq!(check().unwrap_err(), Refusal::Wrong("unreadable".into()));
+    let typed = Typed::Readable(Passwords {
+        password: PASSWORD.into(),
+        new_password: Some(NEW.into()),
+    });
+    let shown = format!("{typed:?}");
+    assert!(!shown.contains(PASSWORD) && !shown.contains(NEW), "{shown}");
 }

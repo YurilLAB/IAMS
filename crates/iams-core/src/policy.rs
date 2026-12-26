@@ -24,7 +24,7 @@ impl Default for PasswordPolicy {
 }
 
 /// Why a password was refused.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum PasswordProblem {
     /// Shorter than the minimum.
     #[error("password must be at least {0} characters")]
@@ -38,6 +38,9 @@ pub enum PasswordProblem {
     /// Known to attackers.
     #[error("password has appeared in a data breach; choose one you have not used anywhere else")]
     Breached,
+    /// It is the one that it should replace.
+    #[error("choose a password you haven't been using")]
+    Same,
     /// Contains the username.
     #[error("password must not contain the username")]
     ContainsUsername,

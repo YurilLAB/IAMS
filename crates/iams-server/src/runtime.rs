@@ -326,6 +326,10 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.password_recheck = sec.password_recheck_secs;
     pc.code_ttl = sec.code_ttl_secs;
     pc.login_ttl = sec.login_ttl_secs;
+    pc.password_policy = PasswordPolicy {
+        min_len: sec.password_min_length,
+        ..PasswordPolicy::default()
+    };
     pc.step_up_max_age = sec.step_up_max_age_secs;
     pc.login_min_response = Duration::from_millis(sec.login_min_response_ms);
     pc.max_attempts_per_login = sec.max_attempts_per_login;
@@ -499,11 +503,7 @@ pub async fn build(
     let opened = provider.authority.open_for_business();
     opened.map_err(|e| StartupError::Other(e.to_string()))?;
 
-    let policy = PasswordPolicy {
-        min_len: sec.password_min_length,
-        ..PasswordPolicy::default()
-    };
-    let mut state = AppState::new(provider, policy).with_trusted_proxies(
+    let mut state = AppState::new(provider).with_trusted_proxies(
         cfg.trusted_proxies()
             .map_err(|e| StartupError::Other(e.to_string()))?,
     );

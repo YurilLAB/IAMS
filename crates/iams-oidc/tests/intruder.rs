@@ -21,8 +21,8 @@ use iams_crypto::{Algorithm, SealKey, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
-    Authority, Caller, FreshRefreshToken, PasskeyProof, Possession, Proof, Refusal, Rules, Sender,
-    Tokens, Which,
+    Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
+    Rules, Sender, Tokens, Typed, Which,
 };
 use iams_oidc::token::TokenResponse;
 
@@ -162,6 +162,19 @@ impl Site {
     }
 
     /// What an application asks for, and the verifier for its code.
+    /// The hash of a new password that `user` has chosen.
+    fn choose_password(&self, user: &User) -> String {
+        let typed = Typed::Readable(Passwords {
+            password: PASSWORD.into(),
+            new_password: Some("something new entirely".into()),
+        });
+        let user = Box::new(user.clone());
+        let chosen = self
+            .asks()
+            .check_new_password(user, false, typed, FLOW.into());
+        chosen.unwrap().new.unwrap().hash
+    }
+
     fn request(&self, scopes: &[&str]) -> (String, String) {
         let (verifier, challenge) = pkce();
         let requested = self.asks().request(
@@ -580,8 +593,7 @@ async fn older_versions_of_an_account_do_not_come_back() {
     let ticket = s.password(&old, FLOW);
     s.clock.advance(5);
     let mut new = old.clone();
-    let hash = s.p.hasher.hash("something new entirely").unwrap();
-    new.change_password(hash, s.clock.now(), true);
+    new.change_password(s.choose_password(&old), s.clock.now(), true);
     new.revoke_access_tokens(s.clock.now());
     let proof_of_owner = Proof::Ticket(ticket.clone());
     let new = s.p.save_user(&old, new, proof_of_owner).await.unwrap();
@@ -1162,13 +1174,18 @@ async fn a_leaked_password_and_a_link_do_not_remove_the_second_factor() {
     };
     forbidden(remove("old"));
     assert_eq!(remove("new").unwrap().mfa.passkeys.len(), 1);
-    // Signing out and a new password stay possible.
-    let change = |u: &mut User| {
-        let hash = s.p.hasher.hash("something new entirely").unwrap();
-        u.change_password(hash, START, true);
-        u.revoke_access_tokens(START + 1);
+    // Signing out and a new password stay possible, but only one that the
+    // authority has been told.
+    let change = |hash: String| {
+        move |u: &mut User| {
+            u.change_password(hash.clone(), START, true);
+            u.revoke_access_tokens(START + 1);
+        }
     };
-    s.change(&alice, with_both(), change).unwrap();
+    let made_up = s.p.hasher.hash("something new entirely").unwrap();
+    forbidden(s.change(&alice, with_both(), change(made_up)));
+    let chosen = s.choose_password(&alice);
+    s.change(&alice, with_both(), change(chosen)).unwrap();
 }
 
 #[tokio::test]

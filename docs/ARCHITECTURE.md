@@ -102,8 +102,8 @@ server asks                         authority answers
 - **Nothing can be asked for in somebody's name.** A ticket is for a factor that
   the authority has checked, a grant is bound to the code or refresh token that
   only the application has, and tokens are made nowhere else.
-- **The server doesn't see passwords** that are typed into the sign-in page. See
-  [below](#passwords-on-their-way).
+- **The server doesn't see passwords** that are typed into the sign-in page, nor
+  new ones. See [below](#passwords-on-their-way).
 - **Hashes are of no use elsewhere.** The authority runs Argon2id itself. What is
   stored is the result, encrypted for this one account (`$iams$32$argon2id$...`).
   NIST SP 800-63B-4 (section 3.1.1.2) recommends such a step with a key kept
@@ -121,7 +121,9 @@ server asks                         authority answers
 - **Changes need a proof**: a ticket, an access token for one of IAMS's APIs, or
   an alert link with a password. `may_change` lists which proof is good for
   what, by the same rules as the APIs. Those check first, and give better
-  answers.
+  answers. For a new password it also takes a hash that the authority has made
+  from what the owner has typed, so a server that sees somebody sign in can't
+  choose one for them.
 - **What it remembers** is little and can be lost: wrong guesses, used codes and
   challenges, and the newest version of each account that changed.
 - **Until the server listens, `Proof::Setup` is enough.** That is how accounts
@@ -156,6 +158,12 @@ authority   uses up the challenge, opens, runs Argon2id, compares
 - **What can't be read is not a wrong password.** The page is shown again and asks
   for the password once more, and it doesn't count towards the lockout. That happens
   to a page that has been open for too long.
+- **New passwords** (the page behind an alert e-mail, the account API) arrive in the
+  same message as the one that proves who is asking:
+  `{"password": "...", "new_password": "..."}`. So the rules for passwords are
+  applied by the authority (`check_new_password`). It answers with a ticket for the
+  first and the encrypted hash of the second, or with what is wrong with it, but
+  that only if the first was right.
 - **Without JavaScript**, or if encrypting fails, the form is sent as it is. The
   audit log says so (`sent`).
 
@@ -274,8 +282,8 @@ with an entry of its block in all 48 bits: 2,000 in 2^48, or one in 140 billion.
   therefore ends it after every request that isn't a plain read.
 - `harden.rs` keeps memory out of crash dumps, swap space and other processes.
 - `tests/memory.rs` signs in to the running program, changes a password, mistypes
-  one, and then searches the memory of both processes. It also looks while a sign-in is
-  being worked on: an encrypted password is never in the server's memory. Searching
+  one, and then searches the memory of both processes. It also looks while a sign-in or
+  a change is being worked on: an encrypted password is never in the server's memory. Searching
   takes root; as another user it checks that this is refused.
 
 ## Storage

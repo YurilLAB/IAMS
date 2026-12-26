@@ -30,6 +30,8 @@ property ships with a test proving it.
 - **v0.3, passwords nobody on the way can read**: the browser encrypts what is typed
   into the sign-in page for the key keeper, which also runs Argon2id. The server sees
   neither the password nor its hash.
+- **v0.3, new passwords**: encrypted for the key keeper as well, which applies the
+  rules for them and is the only one that can make a hash for somebody's account.
 - **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
   required; no downgrade to TOTP; one-tap sign-in on phones and by QR code),
   breached-password screening online or from a local copy, security alerts by
@@ -38,8 +40,6 @@ property ships with a test proving it.
 
 ## v0.3: stronger authentication
 
-- Encrypt passwords for the key keeper also where they are changed (account API, alert
-  page). That takes the password rules to the key keeper, too.
 - Approval by a second administrator for the riskiest changes.
 - Accounts that nobody has used for 45 days are switched off, except for those kept
   for emergencies.

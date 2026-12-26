@@ -16,12 +16,13 @@ const [script, forms] = JSON.parse(require("fs").readFileSync(0));
 globalThis.window = { crypto: require("crypto").webcrypto, TextEncoder, addEventListener() {} };
 const sent = [];
 const pages = forms.map(({ key, challenge, password }) => {
-  const field = { name: "password", value: password, removeAttribute() { this.name = ""; } };
+  const input = (name, value) => ({ name, value, removeAttribute() { this.name = ""; } });
+  const field = input("password", password);
   const sealed = { value: "" };
   const form = {
     dataset: { key, for: challenge },
     elements: { sealed },
-    querySelectorAll: () => [field],
+    querySelectorAll: () => [field, input("new_password", password + "2")],
     addEventListener: (_, f) => { form.press = f; },
     submit: () => sent.push({ sealed: sealed.value, name: field.name, kept: field.value }),
   };
@@ -43,7 +44,7 @@ new Function(script)();
 #[test]
 fn the_key_keeper_understands_the_page() {
     let key = hpke::PrivateKey::derive(&[7; 32]);
-    let long = "ä".repeat(512);
+    let long = "ä".repeat(256);
     let passwords = [
         "x",
         "correct horse battery staple",
@@ -90,7 +91,8 @@ fn the_key_keeper_understands_the_page() {
         let text = open(&format!("challenge-{n}")).expect("readable");
         assert!(open("another").is_none());
         let typed: Value = serde_json::from_slice(&text).unwrap();
-        assert_eq!(typed, json!({ "password": password }));
+        let new = format!("{password}2");
+        assert_eq!(typed, json!({ "password": password, "new_password": new }));
         // A field without a name isn't sent, but password managers see it.
         assert_eq!(
             (&sent["name"], &sent["kept"]),

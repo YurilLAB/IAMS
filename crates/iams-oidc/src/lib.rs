@@ -22,13 +22,13 @@ use iams_audit::{AuditError, AuditLog, Event};
 use iams_core::breached::{PasswordScreen, Screening};
 use iams_core::model::{OAuthClient, User};
 use iams_core::password::PasswordHasher;
-use iams_core::policy::LockoutPolicy;
+use iams_core::policy::{LockoutPolicy, PasswordPolicy, PasswordProblem};
 use iams_core::{Clock, Store, StoreError};
 use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
 use serde::{Deserialize, Serialize};
 
-use authority::{Authority, Checked, Leak, Proof, Refusal, Typed, Which};
+use authority::{Authority, Checked, Leak, NewPassword, Proof, Refusal, Typed, Typing, Which};
 
 pub mod alert;
 pub mod authority;
@@ -148,6 +148,8 @@ pub struct ProviderConfig {
     pub login_min_response: std::time::Duration,
     /// Account lockout.
     pub lockout: LockoutPolicy,
+    /// Rules for new passwords.
+    pub password_policy: PasswordPolicy,
     /// TOTP parameters.
     pub totp: TotpConfig,
     /// Passkey enrolment.
@@ -189,6 +191,7 @@ impl ProviderConfig {
             step_up_max_age: 10 * 60,
             login_min_response: std::time::Duration::from_millis(400),
             lockout: LockoutPolicy::default(),
+            password_policy: PasswordPolicy::default(),
             totp: TotpConfig::default(),
             passkeys: PasskeyPolicy::default(),
             sign_in_alerts: SignInAlerts::default(),
@@ -302,6 +305,58 @@ impl Provider {
         )
     }
 
+    /// Have a password checked, and the one that is to replace it. Returns a
+    /// ticket for the first, and the hash of the second or why it won't do. Or
+    /// what is wrong with the first.
+    pub async fn check_new_password(
+        &self,
+        user: &User,
+        or_previous: bool,
+        typed: Typed,
+        flow: &str,
+    ) -> Result<Result<Replacement, String>, ProviderError> {
+        let (authority, list) = (self.authority.clone(), self.breached.clone());
+        let (user, flow) = (Box::new(user.clone()), flow.to_string());
+        let answer = tokio::task::spawn_blocking(move || {
+            let checked = authority.check_new_password(user, or_previous, typed, flow)?;
+            let hash = match (checked.new, list) {
+                (Err(problem), _) => Err(problem),
+                (
+                    Ok(NewPassword {
+                        hash,
+                        leak: Some(leak),
+                    }),
+                    Some(list),
+                ) => {
+                    let answer = look_up(&*list, &*authority, leak);
+                    let failed = |e| Refusal::Failed(format!("breached-password list: {e}"));
+                    match answer.map_err(failed)? {
+                        Screening::Breached => Err(PasswordProblem::Breached),
+                        // An outage elsewhere must not stop anyone replacing a
+                        // password that may be in the wrong hands.
+                        Screening::NotFound | Screening::Unavailable => Ok(hash),
+                    }
+                }
+                (Ok(new), _) => Ok(new.hash),
+            };
+            let ticket = checked.ticket;
+            Ok(Replacement { ticket, hash })
+        });
+        wrong_or(
+            answer
+                .await
+                .map_err(|e| ProviderError::Internal(e.to_string()))?,
+        )
+    }
+
+    /// What a page or an application needs to encrypt passwords with, if there
+    /// is no flow to get the challenge from.
+    pub fn new_typing(&self) -> Result<Typing, ProviderError> {
+        let challenge = self.authority.challenge()?;
+        let key = self.authority.typing_key(challenge.clone())?;
+        Ok(Typing { key, challenge })
+    }
+
     /// Check the secret of an application, off the async runtime.
     async fn check_client_secret(
         &self,
@@ -379,14 +434,7 @@ impl Provider {
             if let Some(answer) = edition.as_ref().and_then(known_for) {
                 return Ok(answer);
             }
-            let answer = match list.near(leak.prefix)? {
-                None => Screening::Unavailable,
-                Some(near) => match authority.is_leaked(leak.id, near) {
-                    Ok(true) => Screening::Breached,
-                    Ok(false) => Screening::NotFound,
-                    Err(e) => return Err(std::io::Error::other(e)),
-                },
-            };
+            let answer = look_up(&*list, &*authority, leak)?;
             if let Some(edition) = edition {
                 known.put(id, &hash, &edition, answer, now);
             }
@@ -414,6 +462,31 @@ impl Provider {
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?
             .map_err(|e| ProviderError::Internal(e.to_string()))
+    }
+}
+
+/// A new password that may be used.
+#[derive(Debug)]
+pub struct Replacement {
+    /// Proves the old one.
+    pub ticket: String,
+    /// For the account, or why it won't do.
+    pub hash: Result<String, PasswordProblem>,
+}
+
+/// Look up a password that only the authority knows.
+fn look_up(
+    list: &dyn PasswordScreen,
+    authority: &dyn Authority,
+    leak: Leak,
+) -> std::io::Result<Screening> {
+    let Some(near) = list.near(leak.prefix)? else {
+        return Ok(Screening::Unavailable);
+    };
+    match authority.is_leaked(leak.id, near) {
+        Ok(true) => Ok(Screening::Breached),
+        Ok(false) => Ok(Screening::NotFound),
+        Err(e) => Err(std::io::Error::other(e)),
     }
 }
 

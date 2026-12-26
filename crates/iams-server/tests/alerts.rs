@@ -13,7 +13,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use iams_audit::{AuditLog, MemorySink, Outcome};
 use iams_core::{ManualClock, TenantId, UserId};
+use iams_crypto::{b64, hpke};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_oidc::authority::TYPED_PASSWORD;
 use iams_server::config::{EmailConfig, SmtpSecurity};
 use iams_server::mail::Mailer;
 use parking_lot::Mutex;
@@ -218,7 +220,31 @@ async fn from_a_strange_sign_in_to_a_secured_account() {
         assert!(r.body.contains("name=\"new_password\""), "can try again");
         assert!(!r.body.contains(old), "never echo a password");
     }
-    let r = send(&t, change(PASSWORD, "a brand new passphrase")).await;
+    // Browsers encrypt both of them, for this very page.
+    let r = send(&t, change("not it at all", "a brand new passphrase")).await;
+    let field = |start: &str| {
+        let rest = r.body.split_once(start).expect(&r.body).1;
+        rest.split_once('"').unwrap().0.to_string()
+    };
+    let (key, challenge) = (field("data-key=\""), field("data-for=\""));
+    assert_eq!(challenge, field("name=\"challenge\" value=\""));
+    let sealed = hpke::testing::seal(
+        &b64::decode(&key).unwrap(),
+        TYPED_PASSWORD,
+        challenge.as_bytes(),
+        json!({ "password": PASSWORD, "new_password": "a brand new passphrase" })
+            .to_string()
+            .as_bytes(),
+    );
+    let sealed = b64::encode(sealed);
+    let send_sealed = |challenge: &str| {
+        let body = form(&[("t", &token), ("sealed", &sealed), ("challenge", challenge)]);
+        post_form("/security/alert/secure", body, &[])
+    };
+    let r = send(&t, send_sealed("AAAA")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("out of date"), "{}", r.body);
+    let r = send(&t, send_sealed(&challenge)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body.contains("Your account is secure"));
     // Nothing from the same second counts.
@@ -236,7 +262,7 @@ async fn from_a_strange_sign_in_to_a_secured_account() {
     let records = t.audit.records();
     let count = |a: &str| records.iter().filter(|r| r.action == a).count();
     assert_eq!(count("account.alert_sign_out"), 1);
-    assert_eq!(count("account.secured"), 2, "one refused, one done");
+    assert_eq!(count("account.secured"), 4, "three refused, one done");
     assert_eq!(count("alert.email"), 3);
     let log = format!("{records:?}");
     assert!(!log.contains(&token), "links must not reach the audit log");

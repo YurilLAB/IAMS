@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine;
 use common::*;
+use iams_crypto::{b64, hpke};
 use iams_mfa::totp;
 use serde_json::json;
 
@@ -612,4 +613,76 @@ async fn password_change_requires_current_password_and_signs_out_sessions() {
             .status,
         StatusCode::SEE_OTHER
     );
+}
+
+/// The server passes on what an application has encrypted for the key keeper.
+#[tokio::test]
+async fn passwords_can_be_changed_without_showing_them_to_the_server() {
+    const NEW: &str = "another sturdy passphrase";
+    let t = setup().await;
+    let token = access(&sign_in(&t, "bob", "openid iams:account").await);
+    let get = || api(Method::GET, "/account/v1/password", &token, None);
+    let post = |body| api(Method::POST, "/account/v1/password", &token, Some(body));
+    let r = send(&t, api(Method::GET, "/account/v1/password", "x", None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Everything it takes is in the answer.
+    let encrypt = async |old: &str, new: &str| {
+        let how = send(&t, get()).await.json();
+        let field = |name: &str| how[name].as_str().unwrap().to_string();
+        let text = json!({ "password": old, "new_password": new }).to_string();
+        let sealed = hpke::testing::seal(
+            &b64::decode(&field("public_key")).unwrap(),
+            field("info").as_bytes(),
+            field("challenge").as_bytes(),
+            text.as_bytes(),
+        );
+        json!({ "challenge": field("challenge"), "sealed": b64::encode(sealed) })
+    };
+    for (old, new, says) in [
+        ("nope nope nope", NEW, "current password is incorrect"),
+        (PASSWORD, "short", "at least 12"),
+        (PASSWORD, PASSWORD, "been using"),
+    ] {
+        let r = send(&t, post(encrypt(old, new).await)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(r.body.contains(says), "{}", r.body);
+    }
+    let bob = async || {
+        let bob = t.store.user_by_username(t.tenant, "bob").await;
+        bob.unwrap().unwrap()
+    };
+    let counted = async || {
+        let bob = bob().await;
+        (bob.failed_logins, bob.pending_attempts)
+    };
+    assert_eq!(counted().await, (1, 0), "only the wrong one counts");
+
+    let both = encrypt(PASSWORD, NEW).await;
+    let mut mixed = both.clone();
+    mixed["challenge"] = encrypt(PASSWORD, NEW).await["challenge"].clone();
+    let r = send(&t, post(mixed)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("new challenge"), "{}", r.body);
+    let mut extra = both.clone();
+    extra["new_password"] = json!(NEW);
+    let r = send(&t, post(extra)).await;
+    assert!(r.status.is_client_error(), "{}", r.body);
+    assert_eq!(counted().await, (1, 0), "nobody has guessed anything");
+
+    let r = send(&t, post(both.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    t.clock.advance(1);
+    let f = start_flow(&t, "openid").await;
+    let r = submit_password(&t, &f, "bob", NEW).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+
+    let records = t.audit.records();
+    let mut latest = records.iter().rev();
+    let last = latest
+        .find(|r| r.action == "account.password_change")
+        .unwrap();
+    assert_eq!(last.details["sent"], "encrypted");
+    let log = format!("{records:?}");
+    assert!(!log.contains(NEW) && !log.contains(both["sealed"].as_str().unwrap()));
 }

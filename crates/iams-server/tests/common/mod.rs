@@ -12,7 +12,6 @@ use http_body_util::BodyExt;
 use iams_audit::{AuditLog, MemorySink};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::PasswordHasher;
-use iams_core::policy::PasswordPolicy;
 use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
@@ -198,10 +197,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         alerts: None,
         config: config.clone(),
     };
-    let state = Arc::new(customise(AppState::new(
-        provider,
-        PasswordPolicy::default(),
-    )));
+    let state = Arc::new(customise(AppState::new(provider)));
     // As in a deployment, where one configuration file is for both.
     let recheck = state.provider.breached.is_some();
     authority.set_rules(Rules::new(&state.provider.config, recheck, None));

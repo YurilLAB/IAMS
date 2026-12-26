@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use iams_core::breached::{Near, PasswordScreen};
 use iams_core::model::{Passkey, TotpEnrollment, User};
+use iams_core::policy::PasswordProblem;
 use iams_crypto::hash;
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::{
     Alert, AlertKind, AlertSink, LINK_TTL_SECS, Secured, SignInMethod, Visitor,
 };
-use iams_oidc::authority::Which;
+use iams_oidc::authority::{Passwords, Typed, Which};
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
 use iams_oidc::token::TokenRequest;
 use iams_oidc::{Provider, SignInAlerts};
@@ -140,7 +141,11 @@ async fn sign_in(h: &H, pw: &str, who: Visitor) -> iams_oidc::token::TokenRespon
 }
 
 async fn secure(h: &H, token: &str, proof: &str, remove: bool) -> Secured {
-    h.p.secure_account(token, proof, NEW, remove, None)
+    let typed = Typed::Readable(Passwords {
+        password: proof.into(),
+        new_password: Some(NEW.into()),
+    });
+    h.p.secure_account(token, typed, remove, None)
         .await
         .unwrap()
 }
@@ -376,6 +381,35 @@ async fn a_refresh_racing_with_the_sign_out_gains_nothing() {
         oauth_error(h.p.token(req, web_creds(&h), None).await),
         "invalid_grant"
     );
+}
+
+/// Only guesses use up the tries on that page.
+#[tokio::test]
+async fn choosing_a_bad_password_does_not_use_up_the_tries() {
+    let (h, inbox) = setup().await;
+    sign_in(&h, PASSWORD, browser("home")).await;
+    let link = inbox.token();
+    let choose = async |new: &str| {
+        let typed = Typed::Readable(Passwords {
+            password: PASSWORD.into(),
+            new_password: Some(new.into()),
+        });
+        h.p.secure_account(&link, typed, true, None).await.unwrap()
+    };
+    for _ in 0..4 {
+        let refused = choose("short").await;
+        assert_eq!(refused, Secured::Refused(PasswordProblem::TooShort(12)));
+        let refused = choose(PASSWORD).await;
+        assert_eq!(refused, Secured::Refused(PasswordProblem::Same));
+        let old = Typed::Encrypted {
+            challenge: "AAAA".into(),
+            message: "AAAA".into(),
+        };
+        let unreadable = h.p.secure_account(&link, old, true, None).await.unwrap();
+        assert_eq!(unreadable, Secured::Unreadable);
+    }
+    assert!(matches!(choose(NEW).await, Secured::Done { .. }));
+    assert!(password_is(&h, NEW).await);
 }
 
 #[tokio::test]

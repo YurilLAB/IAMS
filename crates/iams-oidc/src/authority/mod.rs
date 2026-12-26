@@ -28,6 +28,7 @@ use std::net::IpAddr;
 use iams_core::UserId;
 use iams_core::breached::Near;
 use iams_core::model::{OAuthClient, Role, User};
+use iams_core::policy::PasswordProblem;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +37,7 @@ mod local;
 pub mod records;
 mod typed;
 
-pub(crate) use local::UNREADABLE;
+pub use local::UNREADABLE;
 
 /// Why an application doesn't get tokens. Also for the log.
 pub(crate) mod reason {
@@ -47,7 +48,7 @@ pub(crate) mod reason {
 
 pub use guarded::GuardedStore;
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
-pub use typed::{TYPED_PASSWORD, Typed, Typing};
+pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
 
 /// Why the answer is no.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -224,6 +225,24 @@ pub struct Checked {
     pub upgraded: Option<String>,
 }
 
+/// A password was right, and here is the one that is to replace it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Replacing {
+    /// Proves the first.
+    pub ticket: String,
+    /// Or why it won't do.
+    pub new: Result<NewPassword, PasswordProblem>,
+}
+
+/// A password that somebody has chosen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewPassword {
+    /// For the account. Only the authority can use it.
+    pub hash: String,
+    /// To find out whether attackers have it already, if there is a list.
+    pub leak: Option<Leak>,
+}
+
 /// How to ask whether a password has leaked, without knowing it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Leak {
@@ -318,7 +337,7 @@ pub trait Authority: std::fmt::Debug + Send + Sync {
 impl Ask {
     /// Whether the answer takes a while, because it takes Argon2id.
     pub fn is_hard(&self) -> bool {
-        matches!(self, Self::Password { .. })
+        matches!(self, Self::Password { .. } | Self::NewPassword { .. })
     }
 }
 
@@ -397,6 +416,15 @@ questions! {
         typed: Typed,
         flow: String,
     ) -> Checked;
+
+    /// Is this the password, and will the other one do in its place?
+    /// `or_previous` takes the one that the account had before, too.
+    NewPassword = check_new_password(
+        user: Box<User>,
+        or_previous: bool,
+        typed: Typed,
+        flow: String,
+    ) -> Replacing;
 
     /// Is the password that was just checked on this part of a list?
     Leaked = is_leaked(id: String, near: Near) -> bool;

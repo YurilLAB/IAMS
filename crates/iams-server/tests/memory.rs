@@ -24,6 +24,7 @@ const PASSWORD: &str = r#"correct"horse\7f3a91c2e8"#;
 const WRONG: &str = r#"mistyped"other\site-5d0b44aa"#;
 const SEALED: &str = r#"mistyped"but\encrypted-93fe07c1"#;
 const NEW: &str = r#"replacement"phrase\c61e90d7"#;
+const NEWER: &str = r#"replacement"sealed\-2be85a90"#;
 
 struct Server(Child);
 
@@ -91,11 +92,10 @@ impl Browser {
     /// password.
     fn open_page_and_encrypt(&mut self, password: &str) -> String {
         let page = self.open_page();
-        let key = b64::decode(between(&page, "data-key=\"", "\"")).unwrap();
-        let challenge = between(&page, "data-for=\"", "\"").as_bytes();
-        let text = serde_json::json!({ "password": password }).to_string();
-        let sealed = hpke::testing::seal(&key, TYPED_PASSWORD, challenge, text.as_bytes());
-        format!("password=&sealed={}", b64::encode(sealed))
+        let key = between(&page, "data-key=\"", "\"");
+        let challenge = between(&page, "data-for=\"", "\"");
+        let typed = serde_json::json!({ "password": password });
+        format!("password=&sealed={}", seal(key, challenge, &typed))
     }
 
     fn open_page(&mut self) -> String {
@@ -116,6 +116,42 @@ impl Browser {
         let form_type = "content-type: application/x-www-form-urlencoded\r\n";
         self.send("POST", "/login", form_type, &form).0
     }
+
+    /// Sign in, for the account API.
+    fn token(&mut self, password: &str) -> String {
+        let done = self.sign_in(password);
+        let code = between(&done, "code=", "&").trim_end();
+        let form = format!(
+            "grant_type=authorization_code&client_id=app&code={code}\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+             &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        );
+        let form_type = "content-type: application/x-www-form-urlencoded\r\n";
+        let (_, tokens) = self.send("POST", "/token", form_type, &form);
+        between(&tokens, "\"access_token\":\"", "\"").into()
+    }
+
+    /// Returns the headers of the answer.
+    fn change_password(&mut self, token: &str, body: &serde_json::Value) -> String {
+        let path = "/account/v1/password";
+        self.send("POST", path, &bearer(token), &body.to_string()).0
+    }
+}
+
+/// What `password.js` does.
+fn seal(key: &str, challenge: &str, typed: &serde_json::Value) -> String {
+    let (key, text) = (b64::decode(key).unwrap(), typed.to_string());
+    let challenge = challenge.as_bytes();
+    b64::encode(hpke::testing::seal(
+        &key,
+        TYPED_PASSWORD,
+        challenge,
+        text.as_bytes(),
+    ))
+}
+
+fn bearer(token: &str) -> String {
+    format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n")
 }
 
 fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
@@ -153,6 +189,21 @@ fn count(memory: &[Vec<u8>], secrets: &[&str]) -> Vec<usize> {
 
 fn search(memory: &File, pid: u32, secrets: &[&str]) -> Vec<usize> {
     count(&copy(memory, pid), secrets)
+}
+
+/// How many copies of a secret there are while the server does something.
+fn copies_meanwhile(memory: &File, pid: u32, secret: &str, work: impl FnOnce() + Send) -> usize {
+    std::thread::scope(|s| {
+        let work = s.spawn(work);
+        let mut meanwhile = Vec::new();
+        // Searching them takes much longer than that.
+        while !work.is_finished() && meanwhile.len() < 5 {
+            std::thread::sleep(Duration::from_millis(100));
+            meanwhile.push(copy(memory, pid));
+        }
+        work.join().unwrap();
+        meanwhile.iter().map(|m| count(m, &[secret])[0]).sum()
+    })
 }
 
 /// As in a form. What has to be written differently there takes other ways
@@ -262,22 +313,9 @@ fn passwords_do_not_stay_in_memory() {
         cookies: String::new(),
         pending: String::new(),
     };
-    let done = b.sign_in(PASSWORD);
-    let code = between(&done, "code=", "&").trim_end();
-    let form = format!(
-        "grant_type=authorization_code&client_id=app&code={code}\
-         &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
-         &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-    );
-    let form_type = "content-type: application/x-www-form-urlencoded\r\n";
-    let (_, tokens) = b.send("POST", "/token", form_type, &form);
-    let token = between(&tokens, "\"access_token\":\"", "\"");
-    let (head, _) = b.send(
-        "POST",
-        "/account/v1/password",
-        &format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n"),
-        &serde_json::json!({ "current_password": PASSWORD, "new_password": NEW }).to_string(),
-    );
+    let token = b.token(PASSWORD);
+    let change = serde_json::json!({ "current_password": PASSWORD, "new_password": NEW });
+    let head = b.change_password(&token, &change);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     // The last thing sent, so nothing has overwritten it. People mistype by
     // entering the password of some other account.
@@ -297,31 +335,33 @@ fn passwords_do_not_stay_in_memory() {
         } else {
             b.open_page_and_encrypt(typed)
         };
-        std::thread::scope(|s| {
-            let answer = s.spawn(|| b.submit(&form));
-            let mut meanwhile = Vec::new();
-            // Searching them takes much longer than that.
-            while !answer.is_finished() && meanwhile.len() < 5 {
-                std::thread::sleep(Duration::from_millis(100));
-                meanwhile.push(copy(&memory, pid));
-            }
-            let answer = answer.join().unwrap();
+        copies_meanwhile(&memory, pid, typed, || {
+            let answer = b.submit(&form);
             assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
-            meanwhile
-                .iter()
-                .map(|m| count(m, &[typed])[0])
-                .sum::<usize>()
         })
     });
     assert!(readable > 0, "the search comes too late");
     assert_eq!(sealed, 0, "copies of a password that was encrypted");
+    // Neither is a new one, if the application does the same.
+    let token = b.token(NEW);
+    let how = b.send("GET", "/account/v1/password", &bearer(&token), "");
+    let how: serde_json::Value = serde_json::from_str(&how.1).unwrap();
+    let (key, challenge) = (&how["public_key"], &how["challenge"]);
+    let both = serde_json::json!({ "password": NEW, "new_password": NEWER });
+    let sealed = seal(key.as_str().unwrap(), challenge.as_str().unwrap(), &both);
+    let change = serde_json::json!({ "challenge": challenge, "sealed": sealed });
+    let found = copies_meanwhile(&memory, pid, NEWER, || {
+        let head = b.change_password(&token, &change);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    });
+    assert_eq!(found, 0, "copies of a new password that was encrypted");
 
     // The key keeper has read all of them.
     let keeper = child_of(pid);
     let memory = File::open(format!("/proc/{keeper}/mem")).unwrap();
     let issuer = format!("http://localhost:{port}");
-    let found = search(&memory, keeper, &[PASSWORD, WRONG, SEALED, &issuer]);
-    assert!(found[3] > 0, "the search doesn't work: {found:?}");
-    assert_eq!(found[..3], [0, 0, 0], "copies of each password, keeper");
+    let found = search(&memory, keeper, &[PASSWORD, WRONG, SEALED, NEWER, &issuer]);
+    assert!(found[4] > 0, "the search doesn't work: {found:?}");
+    assert_eq!(found[..4], [0; 4], "copies of each password, keeper");
     drop(server);
 }

@@ -240,18 +240,23 @@ their own logs, and holes in proxies have let strangers read pieces of their mem
 (Cloudbleed in 2017, CitrixBleed 2 in 2025).
 
 So the sign-in page encrypts the password in the browser, for the [key
-keeper](#limit-what-a-break-in-gets) alone. A copy of a sign-in is worth nothing: each page can be
+keeper](#limit-what-a-break-in-gets) alone. So does the page behind an alert e-mail, where
+people change it. A copy of a sign-in is worth nothing: each page can be
 sent once, and all messages have the same length for ordinary passwords. This needs
 no set-up. Instances behind one load balancer need the same master key, as before.
 
 - Browsers without JavaScript, and scripts that fill in the form, still send the
   password as it is, inside TLS. The audit log has the difference: `auth.password`
-  says `"sent": "encrypted"` or `"sent": "readable"`. If all your people use
-  ordinary browsers, look into readable ones.
+  says `"sent": "encrypted"` or `"sent": "readable"`, as do `account.secured` and
+  `account.password_change`. If all your people use ordinary browsers, look into
+  readable ones.
 - It is no replacement for HTTPS. Whoever can change the page on its way can also
   make it send the password to them. Passkeys are safe from that, too.
-- Changing a password (`/account/v1/password`, and the page behind an alert e-mail)
-  does not work this way yet.
+- Applications of yours that change passwords through the
+  [account API](#account-api-accountv1-needs-the-iamsaccount-scope) should do the
+  same. It still takes readable ones.
+- The first password that an administrator chooses for somebody passes through the
+  server readable. Have them change it.
 
 #### In memory
 
@@ -581,12 +586,22 @@ account's permissions, and nobody can grant a permission they don't hold.
 
 ### Account API (`/account/v1`, needs the `iams:account` scope)
 
-`GET /me` · `POST /password` · `POST /mfa/totp/enroll` ·
+`GET /me` · `GET /password` · `POST /password` · `POST /mfa/totp/enroll` ·
 `POST /mfa/totp/confirm` (returns 10 recovery codes) · `POST /mfa/totp/disable` ·
 `POST /mfa/recovery-codes` · `POST /sessions/revoke` (sign out everywhere) ·
 `GET /mfa/passkeys` · `POST /mfa/passkeys` (offers to add one at the next
 sign-in) · `DELETE /mfa/passkeys/{id}`.
 MFA changes need a sign-in within the last 10 minutes.
+
+`POST /password` takes `{"current_password", "new_password"}`, or both encrypted so
+that nothing between the application and the key keeper can read them: `GET
+/password` returns a `public_key` and a `challenge`, good for one change. Encrypt
+`{"password", "new_password"}`, filled up with spaces to a multiple of 256 bytes, with
+HPKE (RFC 9180, the `suite` and `info` are in the answer; the challenge as it is
+goes in as `aad`), and send `{"challenge", "sealed"}` with the encapsulated key and
+the ciphertext, one after the other in base64url.
+[`password.js`](crates/iams-server/src/password.js) shows how to do that with what
+browsers have built in.
 
 ### CLI
 

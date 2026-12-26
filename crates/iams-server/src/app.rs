@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
 use iams_core::breached::Screening;
-use iams_core::policy::{PasswordPolicy, PasswordProblem};
+use iams_core::policy::PasswordProblem;
 use iams_oidc::Provider;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
@@ -29,8 +29,6 @@ use crate::{html, http};
 pub struct AppState {
     /// The identity provider.
     pub provider: Provider,
-    /// Rules for new passwords.
-    pub password_policy: PasswordPolicy,
     /// Issuer is HTTPS: mark cookies `Secure`, use `__Host-` names, send HSTS.
     pub secure_cookies: bool,
     /// Content-Security-Policy header value.
@@ -50,11 +48,10 @@ pub struct AppState {
 
 impl AppState {
     /// Build state around a provider.
-    pub fn new(provider: Provider, password_policy: PasswordPolicy) -> Self {
+    pub fn new(provider: Provider) -> Self {
         let secure_cookies = provider.config.issuer.starts_with("https://");
         Self {
             provider,
-            password_policy,
             secure_cookies,
             csp: html::csp(),
             limiter: None,
@@ -77,9 +74,11 @@ impl AppState {
         self
     }
 
-    /// Every rule a new password has to pass.
+    /// Every rule that a password has to pass which an administrator chooses for
+    /// somebody. The key keeper checks the ones that people choose themselves.
     pub async fn check_new_password(&self, password: &str, username: &str) -> Result<(), ApiError> {
-        self.password_policy
+        let policy = &self.provider.config.password_policy;
+        policy
             .check(password, username)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         match self.provider.screen_password(password).await? {

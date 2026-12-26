@@ -19,9 +19,11 @@ use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
 use iams_crypto::{Secret, b64};
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::AlertKind;
-use iams_oidc::authority::{Checked, Proof, Refusal, TotpAccepted, Typed, Which};
+use iams_oidc::authority::{
+    Passwords, Proof, Refusal, TYPED_PASSWORD, TotpAccepted, Typed, UNREADABLE,
+};
 use iams_oidc::bearer::Authenticated;
-use iams_oidc::{PasskeyPolicy, ProviderError, SCOPE_ACCOUNT};
+use iams_oidc::{PasskeyPolicy, ProviderError, Replacement, SCOPE_ACCOUNT};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -33,7 +35,7 @@ use crate::routes::UserView;
 pub fn router() -> Router<Shared> {
     Router::new()
         .route("/me", get(me))
-        .route("/password", post(change_password))
+        .route("/password", get(password_key).post(change_password))
         .route("/mfa/totp/enroll", post(totp_enroll))
         .route("/mfa/totp/confirm", post(totp_confirm))
         .route("/mfa/totp/disable", post(totp_disable))
@@ -136,11 +138,42 @@ async fn me(State(s): State<Shared>, credentials: Credentials) -> Result<Respons
     Ok(Json(UserView::new(&auth.user, s.provider.now())).into_response())
 }
 
+/// What an application needs to encrypt passwords for the key keeper.
+async fn password_key(
+    State(s): State<Shared>,
+    credentials: Credentials,
+) -> Result<Response, ApiError> {
+    caller(&s, &credentials).await?;
+    let typing = s.provider.new_typing()?;
+    Ok(Json(json!({
+        "suite": "DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM",
+        "public_key": typing.key,
+        "info": String::from_utf8_lossy(TYPED_PASSWORD),
+        "challenge": typing.challenge,
+    }))
+    .into_response())
+}
+
+/// Either both passwords, or both encrypted.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ChangePassword {
+    Readable(ReadablePasswords),
+    Encrypted(EncryptedPasswords),
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChangePassword {
+struct ReadablePasswords {
     current_password: Secret,
     new_password: Secret,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedPasswords {
+    challenge: String,
+    sealed: String,
 }
 
 async fn change_password(
@@ -151,32 +184,45 @@ async fn change_password(
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
     let caller = caller(&s, &credentials).await?.user;
-    let req = body(json)?;
+    let typed = match body(json)? {
+        ChangePassword::Readable(r) => Typed::Readable(Passwords {
+            password: r.current_password,
+            new_password: Some(r.new_password),
+        }),
+        ChangePassword::Encrypted(e) => Typed::Encrypted {
+            challenge: e.challenge,
+            message: e.sealed,
+        },
+    };
     let before = reserve_proof(&s, &caller).await?;
     let mut user = before.clone();
-    let checked = s
-        .provider
-        .check_password(
-            Some(&user),
-            Which::Current,
-            Typed::Readable(req.current_password),
-            FLOW,
-        )
-        .await?;
-    let Ok(Checked { ticket, .. }) = checked else {
-        failed_proof(&s, &user, "account.password_change", ip).await?;
-        return Err(ApiError::bad_request("current password is incorrect"));
+    let sent = typed.sent();
+    let action = "account.password_change";
+    let checked = s.provider.check_new_password(&user, false, typed, FLOW);
+    let Replacement { ticket, hash } = match checked.await? {
+        Ok(replacement) => replacement,
+        Err(why) if why == UNREADABLE => {
+            s.provider.store.release_login_attempt(user.id).await?;
+            let event = event(&user, action, Outcome::Failure, ip);
+            s.provider.record(event.detail("reason", why))?;
+            return Err(ApiError::bad_request(
+                "the passwords could not be decrypted; get a new challenge",
+            ));
+        }
+        Err(_) => {
+            failed_proof(&s, &user, action, ip).await?;
+            return Err(ApiError::bad_request("current password is incorrect"));
+        }
     };
-    if let Err(refused) = s
-        .check_new_password(&req.new_password, &user.username)
-        .await
-    {
-        s.provider.store.release_login_attempt(user.id).await?;
-        return Err(refused);
-    }
+    let hash = match hash {
+        Ok(hash) => hash,
+        Err(problem) => {
+            s.provider.store.release_login_attempt(user.id).await?;
+            return Err(ApiError::bad_request(problem.to_string()));
+        }
+    };
     let now = s.provider.now();
     user.release_attempt();
-    let hash = s.provider.hash_secret(&req.new_password).await?;
     // The old one only matters to someone with an alert's link.
     user.change_password(hash, now, s.provider.alerts.is_some());
     user.revoke_access_tokens(now);
@@ -185,7 +231,8 @@ async fn change_password(
     // Sign out every other session.
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
     s.provider.record(
-        event(&user, "account.password_change", Outcome::Success, ip)
+        event(&user, action, Outcome::Success, ip)
+            .detail("sent", sent)
             .detail("revoked_refresh_tokens", revoked),
     )?;
     s.provider

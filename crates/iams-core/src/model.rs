@@ -329,6 +329,11 @@ impl User {
         left
     }
 
+    /// Give that attempt back: the password was right.
+    pub fn release_link_proof(&mut self) {
+        self.link_proofs.count = self.link_proofs.count.saturating_sub(1);
+    }
+
     /// Note a completed sign-in from a browser. Returns whether it was
     /// already known, and whether the record changed and needs saving.
     pub fn remember_device(&mut self, fingerprint: &str, now: u64) -> (bool, bool) {

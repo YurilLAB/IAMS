@@ -354,10 +354,12 @@ pub fn alert_question(c: AlertContext<'_>) -> String {
 
 /// Everyone is signed out; offer to change the password. `added` are the
 /// sign-in methods that an intruder may have added.
+///
+/// `typing` is there if the account has a password to change.
 pub fn alert_secure(
     c: AlertContext<'_>,
     error: Option<&str>,
-    has_password: bool,
+    typing: Option<&Typing>,
     added: &[String],
 ) -> String {
     let names = |tag: &str| -> String {
@@ -367,7 +369,7 @@ pub fn alert_secure(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let next = if has_password {
+    let next = if let Some(typing) = typing {
         let remove = if added.is_empty() {
             String::new()
         } else {
@@ -380,8 +382,10 @@ pub fn alert_secure(
         };
         format!(
             "<p>Now change your password, so that they can't come back.</p>{err}\
-             <form method=\"post\" action=\"{ALERT_SECURE_PATH}\">\
+             <form method=\"post\" action=\"{ALERT_SECURE_PATH}\" data-key=\"{key}\" data-for=\"{challenge}\">\
              <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <input type=\"hidden\" name=\"challenge\" value=\"{challenge}\">\
+             <input type=\"hidden\" name=\"sealed\">\
              <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\
              <label for=\"password\">Your password</label>\
              <input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" \
@@ -390,8 +394,11 @@ pub fn alert_secure(
              <label for=\"new_password\">New password</label>\
              <input id=\"new_password\" name=\"new_password\" type=\"password\" autocomplete=\"new-password\" \
              enterkeyhint=\"go\" required maxlength=\"1024\">{remove}\
-             <button type=\"submit\">Change my password</button></form>",
+             <button type=\"submit\">Change my password</button></form>\
+             <script>{PASSWORD_SCRIPT}</script>",
             err = error_block(error),
+            key = esc(&typing.key),
+            challenge = esc(&typing.challenge),
             token = esc(c.token),
             user = esc(c.username),
         )
@@ -560,10 +567,11 @@ mod tests {
         let added = [evil.to_string()];
         for html in [
             alert_question(c),
-            alert_secure(c, Some(evil), true, &added),
-            alert_secure(c, Some(evil), false, &added),
+            alert_secure(c, Some(evil), Some(&typing(evil)), &added),
+            alert_secure(c, Some(evil), None, &added),
             alert_done(evil, &added, &added, true),
         ] {
+            let html = html.replace(&format!("<script>{PASSWORD_SCRIPT}</script>"), "");
             assert!(!html.contains("<script"), "{html}");
             assert!(html.contains("&lt;script&gt;"));
         }

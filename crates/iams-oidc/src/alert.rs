@@ -19,13 +19,14 @@
 
 use iams_audit::{Event, Outcome};
 use iams_core::model::{LinkProofs, User};
+use iams_core::policy::PasswordProblem;
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::hash;
 
-use crate::authority::{Checked, Proof, Refusal, Which};
+use crate::authority::{Proof, Refusal, Typed, UNREADABLE};
 use crate::discovery::ALERT_PATH;
 use crate::login::FLOW_RETRIES;
-use crate::{Provider, ProviderError, SignInAlerts};
+use crate::{Provider, ProviderError, Replacement, SignInAlerts};
 
 /// How long the link in an alert works.
 pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -248,6 +249,10 @@ pub enum Secured {
     },
     /// The password given as proof was wrong.
     WrongPassword,
+    /// It was right, but the new one won't do.
+    Refused(PasswordProblem),
+    /// The page was out of date, so nobody could read what was typed into it.
+    Unreadable,
     /// Too many wrong passwords.
     Locked,
     /// The link no longer works.
@@ -405,16 +410,14 @@ impl Provider {
         Err(StoreError::Conflict("user".into()).into())
     }
 
-    /// Take the account back: check `password` (current, or the one before a
-    /// recent change), then replace it and end every session. With
-    /// `remove_added`, sign-in methods added since the alert go too.
-    ///
-    /// The caller has already checked `new_password` against its rules.
+    /// Take the account back: check the password in `typed` (current, or the one
+    /// before a recent change), then replace it with the new one in there and end
+    /// every session. With `remove_added`, sign-in methods added since the alert
+    /// go too.
     pub async fn secure_account(
         &self,
         token: &str,
-        password: &str,
-        new_password: &str,
+        typed: Typed,
         remove_added: bool,
         visitor: impl Into<Visitor>,
     ) -> Result<Secured, ProviderError> {
@@ -426,32 +429,41 @@ impl Provider {
             return Ok(Secured::Expired);
         }
         let (id, now) = (link.user.id, self.now());
+        let sent = typed.sent();
         let event = |action: &str, outcome| {
             Event::new(id.to_string(), action, outcome)
                 .tenant(link.user.tenant_id)
                 .ip(visitor.ip.clone())
                 .detail("alert", &link.code)
                 .detail("alert_at", link.at)
+                .detail("sent", sent)
         };
         let Some(user) = self.reserve_link_proof(id).await? else {
             self.record(event("account.secured", Outcome::Denied).detail("reason", "too_many"))?;
             return Ok(Secured::Locked);
         };
-        let mut proven = self
-            .check_password(Some(&user), Which::Current, password.into(), LINK_FLOW)
+        let checked = self
+            .check_new_password(&user, true, typed, LINK_FLOW)
             .await?;
-        if proven.is_err() && user.previous_password.is_some() {
-            proven = self
-                .check_password(Some(&user), Which::Previous, password.into(), LINK_FLOW)
-                .await?;
-        }
-        let Ok(Checked { ticket, .. }) = proven else {
-            self.record(
-                event("account.secured", Outcome::Failure).detail("reason", "bad_password"),
-            )?;
-            return Ok(Secured::WrongPassword);
+        let Replacement { ticket, hash } = match checked {
+            Ok(replacement) => replacement,
+            Err(why) if why == UNREADABLE => {
+                self.release_link_proof(id).await?;
+                self.record(event("account.secured", Outcome::Failure).detail("reason", why))?;
+                return Ok(Secured::Unreadable);
+            }
+            Err(why) => {
+                self.record(event("account.secured", Outcome::Failure).detail("reason", why))?;
+                return Ok(Secured::WrongPassword);
+            }
         };
-        let hash = self.hash_secret(new_password).await?;
+        let hash = match hash {
+            Ok(hash) => hash,
+            Err(problem) => {
+                self.release_link_proof(id).await?;
+                return Ok(Secured::Refused(problem));
+            }
+        };
         let proof = (user.password_hash.clone(), user.previous_password.clone());
 
         for _ in 0..FLOW_RETRIES {
@@ -524,6 +536,23 @@ impl Provider {
             });
         }
         Err(StoreError::Conflict("user".into()).into())
+    }
+
+    /// Nobody has guessed anything. If there is no way to say so, one attempt
+    /// fewer does no harm.
+    async fn release_link_proof(&self, id: UserId) -> Result<(), ProviderError> {
+        for _ in 0..FLOW_RETRIES {
+            let Some(mut user) = self.store.user(id).await? else {
+                break;
+            };
+            user.release_link_proof();
+            match self.store.update_user(user).await {
+                Ok(()) => break,
+                Err(StoreError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     /// Spend one attempt before checking a password. Returns the user as

@@ -11,11 +11,12 @@ use iams_core::breached::{LookupHash, Near};
 use iams_core::model::{ClientKind, OAuthClient, Role, User};
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
+use iams_core::policy::{PasswordPolicy, PasswordProblem};
 use iams_core::{Clock, Permission, UserId, rbac};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
-use iams_crypto::{KeyRing, SealKey, Secret, SigningKey, VerifyingKey, b64, hash, random};
+use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_webauthn::{Assertion, RelyingParty, StoredCredential};
 use parking_lot::{Mutex, RwLock};
@@ -27,8 +28,8 @@ use super::records::{self, Change, Record, is_genuine};
 use super::typed::{Typed, TypingKeys};
 use super::{
     Ask, Authority, Caller, Checked, CodeUsed, Finished, FreshRefreshToken, Leak, LinkClaims,
-    PasskeyAccepted, PasskeyProof, Possession, Proof, Refusal, Reply, Requested, Sender, Tokens,
-    TotpAccepted, Which, network_of, reason,
+    NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, Refusal, Replacing,
+    Reply, Requested, Sender, Tokens, TotpAccepted, Which, network_of, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -65,6 +66,7 @@ pub struct Rules {
     /// Wrong passwords and codes per account that are more than the lockout
     /// lets through, and in how many seconds.
     guesses: (u32, u64),
+    passwords: PasswordPolicy,
     /// Changes one administrator can make in an hour.
     admin_changes: Option<u32>,
 }
@@ -100,6 +102,7 @@ impl Rules {
                 lockout.max_failures.saturating_mul(4).max(20),
                 lockout.lock_secs.max(60),
             ),
+            passwords: config.password_policy.clone(),
             admin_changes: admin_changes.map(|n| n.saturating_mul(2)),
         }
     }
@@ -112,7 +115,7 @@ const CODE: &[u8] = b"iams/code/v1";
 const REFRESH: &[u8] = b"iams/refresh/v1";
 const LINK: &[u8] = b"iams/alert-link/v1";
 /// Why a password is wrong that could not be read at all.
-pub(crate) const UNREADABLE: &str = "unreadable";
+pub const UNREADABLE: &str = "unreadable";
 /// Sealed text starts with this, which isn't base64url.
 const SEAL_VERSION: &str = "v1.";
 
@@ -607,16 +610,16 @@ impl LocalAuthority {
         Ok(self.typing.public(self.end_of(&challenge)?))
     }
 
-    fn read(&self, typed: Typed) -> Result<Secret, Refusal> {
+    fn read(&self, typed: Typed) -> Result<Passwords, Refusal> {
         let (challenge, message) = match typed {
-            Typed::Readable(password) => return Ok(password),
+            Typed::Readable(passwords) => return Ok(passwords),
             Typed::Encrypted { challenge, message } => (challenge, message),
         };
         // An old page, or a copy of something that was sent before.
         let unreadable = || Refusal::Wrong(UNREADABLE.into());
         let end = self.use_challenge(&challenge).map_err(|_| unreadable())?;
-        let password = self.typing.open(&challenge, end, &message);
-        password.ok_or_else(unreadable)
+        let passwords = self.typing.open(&challenge, end, &message);
+        passwords.ok_or_else(unreadable)
     }
 
     fn new_ticket(&self, user: UserId, flow: String) -> Ticket {
@@ -688,56 +691,117 @@ impl LocalAuthority {
         typed: Typed,
         flow: String,
     ) -> Result<Checked, Refusal> {
-        let password = self.read(typed)?;
+        let Passwords { password, .. } = self.read(typed)?;
         let Some(user) = user else {
             return Err(self.wrong_anyway(&password, "unknown_user"));
         };
         self.current(&user)?;
-        let now = self.now();
-        let stored = match which {
-            Which::Current => user.password_hash.as_ref(),
-            Which::Previous => {
-                let previous = user.previous_password.as_ref();
-                previous.filter(|p| now < p.until).map(|p| &p.hash)
-            }
-        };
-        let Some(stored) = stored else {
-            return Err(self.wrong_anyway(&password, "no_password"));
-        };
-        let context = password_context(user.id);
-        let result = self.open_hash(&context, stored)?;
-        self.guess(user.id, || {
-            let derived = self.hasher.derive(&password, stored).unwrap_or_default();
-            hash::ct_eq(&derived, &result)
-                .then_some(())
-                .ok_or_else(|| Refusal::Wrong("bad_password".into()))
-        })?;
+        let (_, stored) = self.find_password(&user, &[which], &password)?;
         let is_current = which == Which::Current;
         let upgraded = if is_current && self.hasher.needs_rehash(stored) {
-            let new = self.hasher.hash(&password);
-            let mut new = new.map_err(|e| Refusal::Failed(e.to_string()))?;
-            self.seal_hash(&context, &mut new)?;
-            Some(new)
+            Some(self.hash_password(user.id, &password)?)
         } else {
             None
         };
-        let has_list = self.rules.read().password_recheck.is_some();
-        let leak = (is_current && has_list).then(|| self.offer_lookup(&password));
+        Ok(Checked {
+            ticket: self.password_ticket(&user, which, stored, flow),
+            leak: is_current.then(|| self.offer_lookup(&password)).flatten(),
+            upgraded,
+        })
+    }
+
+    pub(super) fn check_new_password(
+        &self,
+        user: Box<User>,
+        or_previous: bool,
+        typed: Typed,
+        flow: String,
+    ) -> Result<Replacing, Refusal> {
+        let Passwords {
+            password,
+            new_password,
+        } = self.read(typed)?;
+        self.current(&user)?;
+        let which = [Which::Current, Which::Previous];
+        let which = if or_previous { &which[..] } else { &which[..1] };
+        let (which, stored) = self.find_password(&user, which, &password)?;
+        let new = new_password.unwrap_or_else(|| "".into());
+        let problem = match self.rules.read().passwords.check(&new, &user.username) {
+            Ok(()) if new == password => Some(PasswordProblem::Same),
+            Ok(()) => None,
+            Err(problem) => Some(problem),
+        };
+        let new = match problem {
+            Some(problem) => Err(problem),
+            None => Ok(NewPassword {
+                hash: self.hash_password(user.id, &new)?,
+                leak: self.offer_lookup(&new),
+            }),
+        };
+        Ok(Replacing {
+            ticket: self.password_ticket(&user, which, stored, flow),
+            new,
+        })
+    }
+
+    /// Which of these the password is, and the stored hash of it. Counts as one
+    /// guess.
+    fn find_password<'a>(
+        &self,
+        user: &'a User,
+        which: &[Which],
+        password: &str,
+    ) -> Result<(Which, &'a str), Refusal> {
+        let now = self.now();
+        let context = password_context(user.id);
+        let mut known = Vec::new();
+        for which in which {
+            let stored = match which {
+                Which::Current => user.password_hash.as_ref(),
+                Which::Previous => {
+                    let previous = user.previous_password.as_ref();
+                    previous.filter(|p| now < p.until).map(|p| &p.hash)
+                }
+            };
+            if let Some(stored) = stored {
+                known.push((*which, stored.as_str(), self.open_hash(&context, stored)?));
+            }
+        }
+        if known.is_empty() {
+            return Err(self.wrong_anyway(password, "no_password"));
+        }
+        self.guess(user.id, || {
+            let mut known = known.into_iter();
+            let found = known.find(|(_, stored, result)| {
+                let derived = self.hasher.derive(password, stored).unwrap_or_default();
+                hash::ct_eq(&derived, result)
+            });
+            let (which, stored, _) = found.ok_or_else(|| Refusal::Wrong("bad_password".into()))?;
+            Ok((which, stored))
+        })
+    }
+
+    /// For an account, and of no use to anybody else.
+    fn hash_password(&self, user: UserId, password: &str) -> Result<String, Refusal> {
+        let hash = self.hasher.hash(password);
+        let mut hash = hash.map_err(|e| Refusal::Failed(e.to_string()))?;
+        self.seal_hash(&password_context(user), &mut hash)?;
+        Ok(hash)
+    }
+
+    fn password_ticket(&self, user: &User, which: Which, stored: &str, flow: String) -> String {
         let ticket = Ticket {
             password: Some((which, hash::fingerprint(stored))),
             complete: which == Which::Current && !user.mfa.enabled(),
             ..self.new_ticket(user.id, flow)
         };
-        Ok(Checked {
-            ticket: self.seal(TICKET, &ticket),
-            leak,
-            upgraded,
-        })
+        self.seal(TICKET, &ticket)
     }
 
     /// Whoever has seen the hash of a password could guess it on their own, so
-    /// the server gets only the start, and an answer.
-    fn offer_lookup(&self, password: &str) -> Leak {
+    /// the server gets only the start, and an answer. Nothing without a list.
+    fn offer_lookup(&self, password: &str) -> Option<Leak> {
+        self.rules.read().password_recheck?;
         let hash = LookupHash::of(password);
         let leak = Leak {
             prefix: hash.prefix(),
@@ -752,7 +816,7 @@ impl LocalAuthority {
         if leaks.len() < MOST_LEAKS {
             leaks.insert(leak.id.clone(), (now + LEAK_TTL_SECS, hash));
         }
-        leak
+        Some(leak)
     }
 
     pub(super) fn is_leaked(&self, id: String, near: Near) -> Result<bool, Refusal> {
@@ -1441,6 +1505,10 @@ impl LocalAuthority {
         proof: &Proof,
     ) -> Result<String, Refusal> {
         let too_far = || Err(Refusal::forbidden("change an account without the owner"));
+        // People choose their passwords through `check_new_password`. A server
+        // that only passes on a sign-in has none to offer but its own.
+        let chosen = after.password_hash.as_deref();
+        let chosen = chosen.is_some_and(|hash| Sealed::parse(hash).is_some());
         // Whoever comes with a proof can tidy up as well.
         let tidying = |c: &Change| *c == Change::PreviousPasswordExpired;
         match proof {
@@ -1454,7 +1522,8 @@ impl LocalAuthority {
                 let ticket = self.ticket(ticket, user.id)?;
                 let password = Self::proves_password(&ticket, user, false);
                 let ok = |c: &Change| match c {
-                    Change::Password | Change::PreviousPassword | Change::SignedOut => password,
+                    Change::Password => password && chosen,
+                    Change::PreviousPassword | Change::SignedOut => password,
                     Change::PasskeyAdded | Change::RecoveryCodesReplaced => ticket.complete,
                     c => tidying(c),
                 };
@@ -1480,8 +1549,8 @@ impl LocalAuthority {
                 };
                 let ok = |c: &Change| match c {
                     Change::SignedOut => true,
-                    Change::Password
-                    | Change::PreviousPassword
+                    Change::Password => password && chosen,
+                    Change::PreviousPassword
                     | Change::TotpRemoved
                     | Change::PasskeyRemoved
                     | Change::RecoveryCodesCleared

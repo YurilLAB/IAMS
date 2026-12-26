@@ -96,7 +96,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
 | Passwords, codes and keys left in memory | Freed memory is always wiped (by the allocator, so parser and network buffers too); a connection ends after a submission, which frees what it had buffered | yes (the memory of the running program is searched for them) |
 | Memory reaching the disk or other programs | On Linux: no crash dumps, no access for other processes of the same user, and no swapping where locking memory is allowed (otherwise a warning) | yes, except swapping |
-| Passwords seen by a proxy that ends TLS, in its log or in leaked memory, or by the server | The browser encrypts them for the key keeper (HPKE, RFC 9180), filled up so that the length says nothing. Browsers without JavaScript send them as they are, which the audit log shows | yes (real browsers through a proxy that records everything; the server's memory while it works on a sign-in) |
+| Passwords seen by a proxy that ends TLS, in its log or in leaked memory, or by the server | The browser encrypts them for the key keeper, at sign-in and where they are changed (HPKE, RFC 9180), filled up so that the length says nothing. Browsers without JavaScript send them as they are, which the audit log shows | yes (real browsers through a proxy that records everything; the server's memory while it works on a sign-in or a change) |
 | Recorded sign-in sent again | What the browser encrypts is tied to the challenge of one page, which counts once and is bound to one browser | yes |
 | Secrets in logs | Passwords, codes, tokens and client secrets in requests have a type that prints as `(secret)` | yes |
 | Audit tampering | HMAC hash chain; startup and CLI verification; server refuses to start on a broken chain | yes |
@@ -125,6 +125,7 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Make themselves an administrator, or plant an account, a role, a passkey or an application | The keeper signs a change only for somebody who may make it: the owner, right after signing in, or an administrator with a fresh token for that area, a second factor and every permission involved | yes (every kind of change with every kind of proof) |
 | Take the password hashes and crack them | They are encrypted, and the key is with the keeper | yes |
 | Read along when people type their passwords | They are encrypted for the keeper, and what was sent can't be used again. The server learns 20 bits of the SHA-1 hash of a right one, to look it up in the list of leaked passwords, and whether it is on the list that it hands over. That one can't be made up to spell out the hash: it has to look like a real one, and gets one answer for each sign-in. Someone who comes back for many sign-ins could still find out which one of the passwords in a dictionary of theirs it is. To get any other, the intruder has to change the page (see below) | yes |
+| Choose a new password for somebody who signs in | The keeper takes only one that its owner has typed, together with the old one, and makes the hash itself | yes |
 | Copy authenticator-app seeds | The keeper checks codes, by its own clock, but gives out no seeds | yes |
 | Make alert-mail links that still work years later | The keeper seals none with a date to come, so they end a week after the break-in | yes |
 | Erase, rewrite or invent entries in the audit log | The keeper only adds to it, with its own time. It records sign-ins, tokens and changes itself, and nobody else can write such entries | yes |
@@ -144,7 +145,7 @@ causes one, so treat it as a break-in.
   can add a passkey to that account while they are at it. Reading along doesn't show
   them the password. Sending people a page of their own does, one that doesn't
   encrypt it or also sends it to them. The audit log shows the first
-  (`auth.password` with `"sent": "readable"`), not the second. They also see
+  (`auth.password` with `"sent": "readable"`), not the second. The same goes for
   passwords that are being changed. If one of them is an administrator, that includes what this
   administrator may do in the area they signed in for. Accounts that nobody uses
   meanwhile are out of reach. Passkeys keep the password out of it, because
@@ -202,7 +203,7 @@ only change the store, not against somebody inside the program.
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
   single use, tenant isolation, every passkey rule, the alert link, every wall
   between admin areas) are deliberately broken to confirm the suite fails.
-- **Passwords on their way** (`tests/typed.rs` in `iams-oidc`): copies, old pages,
+- **Passwords on their way** (`tests/typed.rs` in `iams-oidc`): new and old ones, copies, old pages,
   changed messages and keys of other days, and what somebody with a direct line to
   the authority could learn.
 - **An intruder in the server** (`tests/intruder.rs` in `iams-oidc`): has the
@@ -264,10 +265,10 @@ Tracked in the roadmap:
 - **Encrypting in the browser is only as good as the page.** Whoever can change the
   page, in a proxy that ends TLS or in the server, can also have the password sent to
   them. Only passkeys help against that.
-- **Changing a password isn't encrypted this way yet**, neither in the account API
-  nor on the page behind an alert e-mail. Those passwords pass through proxies that
-  end TLS and through the server, as do codes from an authenticator app, which count
-  once.
+- **Not encrypted this way**: the first password that an administrator chooses for
+  somebody, passwords from applications that don't use what the account API offers,
+  and codes from an authenticator app, which count once. They pass through proxies
+  that end TLS and through the server.
 - **Recorded sign-ins and quantum computers.** The key exchange is P-256, the only kind that
   every browser has built in. Somebody who records sign-ins behind the proxy that ends TLS
   today, and has a quantum computer one day, could then read the passwords.

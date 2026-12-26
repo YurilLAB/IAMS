@@ -20,11 +20,22 @@ pub const TYPED_PASSWORD: &[u8] = b"iams/typed-password/v1";
 
 const DAY_SECS: u64 = 24 * 60 * 60;
 
-/// A password, as it arrived.
+/// What is in the password fields of a page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Passwords {
+    /// The one that the account has.
+    #[serde(serialize_with = "as_text")]
+    pub password: Secret,
+    /// The one that is to replace it.
+    #[serde(default, serialize_with = "maybe_as_text")]
+    pub new_password: Option<Secret>,
+}
+
+/// Passwords, as they arrived.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Typed {
     /// From a browser without JavaScript, or through the API.
-    Readable(#[serde(serialize_with = "as_text")] Secret),
+    Readable(Passwords),
     /// Only the authority can read it.
     Encrypted {
         /// The challenge of the page it was typed into.
@@ -39,9 +50,44 @@ fn as_text<S: Serializer>(secret: &Secret, to: S) -> Result<S::Ok, S::Error> {
     to.serialize_str(secret)
 }
 
+fn maybe_as_text<S: Serializer>(secret: &Option<Secret>, to: S) -> Result<S::Ok, S::Error> {
+    secret.as_deref().serialize(to)
+}
+
+impl From<Secret> for Typed {
+    fn from(password: Secret) -> Self {
+        Self::Readable(Passwords {
+            password,
+            new_password: None,
+        })
+    }
+}
+
 impl From<&str> for Typed {
     fn from(password: &str) -> Self {
-        Self::Readable(password.into())
+        Secret::from(password).into()
+    }
+}
+
+impl Typed {
+    /// From a form or a call: `sealed` if the browser has encrypted it for this
+    /// `challenge`, otherwise `readable`.
+    pub fn new(sealed: String, challenge: String, readable: Passwords) -> Self {
+        if sealed.is_empty() {
+            return Self::Readable(readable);
+        }
+        Self::Encrypted {
+            challenge,
+            message: sealed,
+        }
+    }
+
+    /// How it was sent, for the log.
+    pub fn sent(&self) -> &'static str {
+        match self {
+            Self::Readable(_) => "readable",
+            Self::Encrypted { .. } => "encrypted",
+        }
     }
 }
 
@@ -52,11 +98,6 @@ pub struct Typing {
     pub key: String,
     /// To go with it.
     pub challenge: String,
-}
-
-#[derive(Deserialize)]
-struct Fields {
-    password: Secret,
 }
 
 /// The keys for this, all from one secret.
@@ -100,11 +141,10 @@ impl TypingKeys {
     }
 
     /// Read what was typed into the page with this challenge.
-    pub(super) fn open(&self, challenge: &str, end: u64, message: &str) -> Option<Secret> {
+    pub(super) fn open(&self, challenge: &str, end: u64, message: &str) -> Option<Passwords> {
         let message = b64::decode(message)?;
         let key = self.until(end);
         let text = key.open(TYPED_PASSWORD, challenge.as_bytes(), &message)?;
-        let fields: Fields = serde_json::from_slice(&text).ok()?;
-        Some(fields.password)
+        serde_json::from_slice(&text).ok()
     }
 }

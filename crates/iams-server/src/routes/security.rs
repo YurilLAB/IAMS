@@ -9,7 +9,10 @@ use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use iams_crypto::Secret;
+use iams_oidc::ProviderError;
 use iams_oidc::alert::{AlertLink, Secured, SignInMethod};
+use iams_oidc::authority::{Passwords, Typed};
+use iams_oidc::login::MSG_OLD_PAGE;
 use serde::Deserialize;
 
 use crate::app::Shared;
@@ -23,7 +26,6 @@ const MSG_EXPIRED: &str = "This link has expired or was already used. If you sti
 const MSG_WRONG: &str = "That is not your password, or the one you had before.";
 const MSG_LOCKED: &str = "Too many wrong passwords. Everyone is still signed out. Try again in an \
     hour, or ask your administrator.";
-const MSG_SAME: &str = "Choose a password you haven't been using.";
 
 /// The secret from the link.
 #[derive(Debug, Deserialize)]
@@ -35,8 +37,15 @@ pub struct LinkForm {
 #[derive(Debug, Deserialize)]
 pub struct SecureForm {
     t: Secret,
+    #[serde(default)]
     password: Secret,
+    #[serde(default)]
     new_password: Secret,
+    /// What the browser has made of both, and for which page.
+    #[serde(default)]
+    sealed: String,
+    #[serde(default)]
+    challenge: String,
     remove_added: Option<String>,
 }
 
@@ -65,7 +74,12 @@ fn named(s: &Shared, methods: &[SignInMethod]) -> Vec<String> {
     methods.iter().map(name).collect()
 }
 
-fn secure_page(s: &Shared, token: &str, link: &AlertLink, error: Option<&str>) -> Html<String> {
+fn secure_page(
+    s: &Shared,
+    token: &str,
+    link: &AlertLink,
+    error: Option<&str>,
+) -> Result<Html<String>, ProviderError> {
     // Messages shared with the API start in lower case.
     let error = error.map(|e| {
         let mut chars = e.chars();
@@ -73,14 +87,14 @@ fn secure_page(s: &Shared, token: &str, link: &AlertLink, error: Option<&str>) -
         first.into_iter().chain(chars).collect::<String>()
     });
     let error = error.as_deref();
-    Html(with_context(s, token, link, |c| {
-        html::alert_secure(
-            c,
-            error,
-            link.has_password(),
-            &named(s, &link.added_methods()),
-        )
-    }))
+    let typing = match link.has_password() {
+        true => Some(s.provider.new_typing()?),
+        false => None,
+    };
+    let added = named(s, &link.added_methods());
+    Ok(Html(with_context(s, token, link, |c| {
+        html::alert_secure(c, error, typing.as_ref(), &added)
+    })))
 }
 
 /// `GET /security/alert`
@@ -108,7 +122,10 @@ pub async fn sign_out(
         return expired();
     };
     match s.provider.sign_out_from_alert(&t, visitor).await {
-        Ok(Some(link)) => secure_page(&s, &t, &link, None).into_response(),
+        Ok(Some(link)) => match secure_page(&s, &t, &link, None) {
+            Ok(page) => page.into_response(),
+            Err(e) => internal_page(&e),
+        },
         Ok(None) => expired(),
         Err(e) => internal_page(&e),
     }
@@ -128,31 +145,20 @@ pub async fn secure(
         Ok(None) => return expired(),
         Err(e) => return internal_page(&e),
     };
-    let again = |status, message: &str| {
-        (status, secure_page(&s, &f.t, &link, Some(message))).into_response()
+    let again = |status, message: &str| match secure_page(&s, &f.t, &link, Some(message)) {
+        Ok(page) => (status, page).into_response(),
+        Err(e) => internal_page(&e),
     };
-    if f.new_password == f.password {
-        return again(StatusCode::BAD_REQUEST, MSG_SAME);
-    }
-    if let Err(refused) = s
-        .check_new_password(&f.new_password, &link.user.username)
-        .await
-    {
-        return match refused.client_message() {
-            Some(m) => again(StatusCode::BAD_REQUEST, m),
-            None => internal_page(&"password rules could not be checked"),
-        };
-    }
-    let result = s
+    let readable = Passwords {
+        password: f.password,
+        new_password: Some(f.new_password),
+    };
+    let typed = Typed::new(f.sealed, f.challenge, readable);
+    let remove_added = f.remove_added.is_some();
+    let secured = s
         .provider
-        .secure_account(
-            &f.t,
-            &f.password,
-            &f.new_password,
-            f.remove_added.is_some(),
-            visitor,
-        )
-        .await;
+        .secure_account(&f.t, typed, remove_added, visitor);
+    let result = secured.await;
     match result {
         Ok(Secured::Done {
             removed,
@@ -166,6 +172,8 @@ pub async fn secure(
         ))
         .into_response(),
         Ok(Secured::WrongPassword) => again(StatusCode::UNAUTHORIZED, MSG_WRONG),
+        Ok(Secured::Refused(problem)) => again(StatusCode::BAD_REQUEST, &problem.to_string()),
+        Ok(Secured::Unreadable) => again(StatusCode::BAD_REQUEST, MSG_OLD_PAGE),
         Ok(Secured::Locked) => again(StatusCode::TOO_MANY_REQUESTS, MSG_LOCKED),
         Ok(Secured::Expired) => expired(),
         Err(e) => internal_page(&e),
