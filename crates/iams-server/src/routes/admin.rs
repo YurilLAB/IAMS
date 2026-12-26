@@ -291,6 +291,9 @@ struct CreateUser {
     password: Option<Secret>,
     #[serde(default)]
     roles: Vec<String>,
+    /// Nobody is going to use it, so an attempt to sign in raises an alarm.
+    #[serde(default)]
+    decoy: bool,
 }
 
 async fn create_user(
@@ -314,6 +317,11 @@ async fn create_user(
     let username =
         validate::username(&req.username).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let mut user = User::new(admin.tenant(), username, now);
+    if req.decoy {
+        // Nothing else gives it away, here or in the store.
+        let id = s.provider.authority.decoy_account();
+        user.id = id.map_err(ProviderError::from)?;
+    }
     user.email = req
         .email
         .as_deref()

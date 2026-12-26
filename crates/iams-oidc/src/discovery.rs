@@ -10,6 +10,8 @@ pub const AUTHORIZE_PATH: &str = "/authorize";
 pub const LOGIN_PATH: &str = "/login";
 /// Second-factor form target.
 pub const LOGIN_MFA_PATH: &str = "/login/mfa";
+/// Submission of a code that came by e-mail.
+pub const LOGIN_CODE_PATH: &str = "/login/code";
 /// Passkey sign-in form target.
 pub const LOGIN_PASSKEY_PATH: &str = "/login/passkey";
 /// Passkey registration form target.

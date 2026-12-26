@@ -33,6 +33,8 @@ pub struct Secrets {
     pub records: SigningKey,
     /// Seed of the keys that browsers encrypt passwords for.
     pub typing: Zeroizing<[u8; 32]>,
+    /// Seed that decoys are made from.
+    pub decoys: Zeroizing<[u8; 32]>,
     /// Audit log MAC key.
     pub audit_key: [u8; 32],
 }
@@ -197,6 +199,7 @@ pub fn load_secrets(data_dir: &Path, credential: Option<&Path>) -> Result<Secret
         records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
             .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
         typing: derive_key(&master, "iams/typing/v1"),
+        decoys: derive_key(&master, "iams/decoys/v1"),
         audit_key: *derive_key(&master, "iams/audit/v1"),
     })
 }

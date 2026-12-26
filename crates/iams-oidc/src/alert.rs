@@ -18,14 +18,14 @@
 //! [`LINK_TTL_SECS`], and securing the account kills all earlier ones.
 
 use iams_audit::{Event, Outcome};
-use iams_core::model::{LinkProofs, User};
+use iams_core::model::{Browser, LinkProofs, User};
 use iams_core::policy::PasswordProblem;
 use iams_core::{StoreError, TenantId, UserId};
-use iams_crypto::hash;
+use iams_crypto::{Secret, hash};
 
 use crate::authority::{Proof, Refusal, Typed, UNREADABLE};
 use crate::discovery::ALERT_PATH;
-use crate::login::FLOW_RETRIES;
+use crate::login::{Extra, FLOW_RETRIES};
 use crate::{Provider, ProviderError, Replacement, SignInAlerts};
 
 /// How long the link in an alert works.
@@ -63,6 +63,11 @@ impl From<Option<String>> for Visitor {
 pub enum AlertKind {
     /// A complete sign-in from a browser not seen before.
     NewSignIn,
+    /// The right password in such a browser. This is the rest of it.
+    SignInCode {
+        /// What to type there.
+        code: Secret,
+    },
     /// A complete sign-in with a recovery code.
     RecoveryCodeUsed {
         /// Codes left.
@@ -108,6 +113,7 @@ impl AlertKind {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NewSignIn => "new_sign_in",
+            Self::SignInCode { .. } => "sign_in_code",
             Self::RecoveryCodeUsed { .. } => RECOVERY_CODE_USED,
             Self::SecondFactorLockout => "second_factor_lockout",
             Self::BreachedPassword => "breached_password",
@@ -223,6 +229,11 @@ pub(crate) fn is_suspect(added_at: u64, alert_at: u64) -> bool {
     added_at >= alert_at.saturating_sub(SUSPECT_SECS)
 }
 
+/// Per account, so the store does not link accounts sharing a browser.
+fn device_fingerprint(user: UserId, cookie: &str) -> String {
+    hash::fingerprint(&format!("iams-device:{user}:{cookie}"))
+}
+
 fn methods(user: &User) -> Vec<SignInMethod> {
     let passkeys = user.mfa.passkeys.iter().map(|p| SignInMethod {
         name: format!("Passkey \u{201c}{}\u{201d}", p.name),
@@ -288,24 +299,35 @@ impl Provider {
         });
     }
 
-    /// Every factor has passed: alert the owner if that is news.
+    /// Whether `user` has signed in with this browser before.
+    pub fn browser(&self, user: &User, visitor: &Visitor) -> Browser {
+        let known = visitor.device.as_ref().is_some_and(|cookie| {
+            let fingerprint = device_fingerprint(user.id, cookie);
+            let mut devices = user.known_devices.iter();
+            devices.any(|d| d.fingerprint == fingerprint)
+        });
+        if known { Browser::Known } else { Browser::New }
+    }
+
+    /// Every factor has passed: remember the browser, and alert the owner if it
+    /// is news.
     pub(crate) async fn alert_sign_in(
         &self,
         user: &User,
-        recovery_codes_left: Option<usize>,
+        extra: Extra,
         visitor: &Visitor,
     ) -> Result<(), ProviderError> {
-        if self.alerts.is_none() {
-            return Ok(());
-        }
         let known = match &visitor.device {
             Some(cookie) => self.remember_device(user.id, cookie).await?,
             None => false,
         };
-        let kind = match (recovery_codes_left, self.config.sign_in_alerts) {
-            (Some(remaining), _) => AlertKind::RecoveryCodeUsed { remaining },
-            (None, SignInAlerts::Every) => AlertKind::NewSignIn,
-            (None, SignInAlerts::NewDevice) if !known => AlertKind::NewSignIn,
+        self.signed_in(user, !known, visitor);
+        let kind = match (extra, self.config.sign_in_alerts) {
+            (Extra::RecoveryCode { left }, _) => AlertKind::RecoveryCodeUsed { remaining: left },
+            // They have just had mail about it.
+            (Extra::EmailCode, _) => return Ok(()),
+            (Extra::Nothing, SignInAlerts::Every) => AlertKind::NewSignIn,
+            (Extra::Nothing, SignInAlerts::NewDevice) if !known => AlertKind::NewSignIn,
             _ => return Ok(()),
         };
         self.alert(user, kind, visitor).await;
@@ -315,8 +337,7 @@ impl Provider {
     /// Whether this user has signed in with this browser before; remembers it
     /// if not. Losing every race counts as "not known": one alert too many.
     async fn remember_device(&self, user: UserId, cookie: &str) -> Result<bool, ProviderError> {
-        // Per account, so the store does not link accounts sharing a browser.
-        let fingerprint = hash::fingerprint(&format!("iams-device:{user}:{cookie}"));
+        let fingerprint = device_fingerprint(user, cookie);
         let now = self.now();
         for _ in 0..FLOW_RETRIES {
             let Some(mut user) = self.store.user(user).await? else {

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
 use crate::authority::{PasskeyProof, Proof};
-use crate::login::{Expect, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired};
+use crate::login::{Expect, Extra, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired};
 use crate::{PasskeyPolicy, Provider, ProviderError, wrong_or};
 
 /// Passkey sign-in failed. Deliberately says nothing about why, or whether
@@ -299,7 +299,13 @@ impl Provider {
         };
 
         let (user, passkey, ticket) = match self
-            .accept_passkey(form, attempt.challenge, &flow, after_password.clone())
+            .accept_passkey(
+                form,
+                attempt.challenge,
+                &flow,
+                after_password.clone(),
+                visitor,
+            )
             .await?
         {
             Ok(accepted) => accepted,
@@ -321,7 +327,7 @@ impl Provider {
             }
         };
         self.record(event(user.id.to_string(), Outcome::Success).detail("name", &passkey.name))?;
-        self.finish_sign_in(&flow, &user, ticket, None, visitor)
+        self.finish_sign_in(&flow, &user, ticket, Extra::Nothing, visitor)
             .await
     }
 
@@ -334,6 +340,7 @@ impl Provider {
         challenge: String,
         flow: &PendingAuthorization,
         after_password: Option<(UserId, String)>,
+        visitor: &Visitor,
     ) -> Result<Result<(User, Passkey, String), Refused>, ProviderError> {
         let refuse = |reason: &str, user| {
             Ok(Err(Refused {
@@ -381,6 +388,7 @@ impl Provider {
             Err(reason) => return refuse(&reason, Some(user_id)),
         };
 
+        let browser = self.browser(&user, visitor);
         let mut user = user;
         for _ in 0..FLOW_RETRIES {
             let mut passkeys = user.mfa.passkeys.iter_mut();
@@ -395,7 +403,7 @@ impl Provider {
             passkey.last_used_at = Some(self.now());
             let passkey = passkey.clone();
             if with_password {
-                user.forgive_failures();
+                user.forgive_failures(browser);
             }
             match self.store.update_user(user.clone()).await {
                 Ok(()) => return Ok(Ok((user, passkey, accepted.ticket))),
@@ -423,7 +431,7 @@ impl Provider {
             .store
             .user(user_id)
             .await?
-            .filter(|u| u.is_active() && u.accepts_token_issued_at(auth_time)))
+            .filter(|u| u.is_active() && self.still_counts(u, auth_time)))
     }
 
     /// Register the passkey the browser just created.

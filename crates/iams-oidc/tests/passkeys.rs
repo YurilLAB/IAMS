@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use iams_audit::Outcome;
-use iams_core::model::{LoginStage, Passkey, TotpEnrollment, User, UserStatus};
+use iams_core::model::{Browser, LoginStage, Passkey, TotpEnrollment, User, UserStatus};
 use iams_core::password::PasswordHasher;
 use iams_crypto::b64;
 use iams_mfa::{recovery, totp};
@@ -604,9 +604,9 @@ async fn password_guessing_cannot_lock_out_a_passkey_holder() {
     let f = begin(&h).await;
     code_from(use_passkey(&h, &f, &a, f.challenge()).await);
     // That sign-in must not have given the attacker five new guesses.
-    assert_eq!(user(&h.p, h.user.id).await.failed_logins, 4);
+    assert_eq!(user(&h.p, h.user.id).await.attempts.failed_logins, 4);
     guess(1).await;
-    assert!(user(&h.p, h.user.id).await.is_locked(START));
+    assert!(user(&h.p, h.user.id).await.is_locked(Browser::New, START));
 
     // Locked for passwords, even the right one...
     let f = begin(&h).await;
@@ -620,7 +620,7 @@ async fn password_guessing_cannot_lock_out_a_passkey_holder() {
     // ...but the owner gets in, and the lock stays on.
     let f = begin(&h).await;
     code_from(use_passkey(&h, &f, &a, f.challenge()).await);
-    assert!(user(&h.p, h.user.id).await.is_locked(START));
+    assert!(user(&h.p, h.user.id).await.is_locked(Browser::New, START));
 }
 
 #[tokio::test]

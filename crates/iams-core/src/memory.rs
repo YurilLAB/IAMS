@@ -18,7 +18,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{RoleId, TenantId, UserId};
-use crate::model::{AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User};
+use crate::model::{
+    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+};
 use crate::policy::LockoutPolicy;
 use crate::store::{LoginGate, Redemption, Store, StoreError};
 
@@ -238,6 +240,7 @@ impl Store for MemoryStore {
     async fn reserve_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError> {
@@ -245,7 +248,7 @@ impl Store for MemoryStore {
             let Some(u) = d.users.get_mut(&user) else {
                 return Ok(LoginGate::NoSuchUser);
             };
-            if u.reserve_attempt(now, policy) {
+            if u.reserve_attempt(from, now, policy) {
                 u.version += 1;
                 Ok(LoginGate::Reserved)
             } else {
@@ -257,19 +260,25 @@ impl Store for MemoryStore {
     async fn fail_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
-        self.update_counters(user, |u| u.fail_attempt(now, policy))
+        self.update_counters(user, |u| u.fail_attempt(from, now, policy))
     }
 
-    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError> {
-        self.update_counters(user, User::release_attempt)
+    async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
+        self.update_counters(user, |u| u.release_attempt(from))
             .map(|_| ())
     }
 
-    async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError> {
-        self.update_counters(user, |u| u.record_successful_login(now))
+    async fn record_login_success(
+        &self,
+        user: UserId,
+        from: Browser,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.update_counters(user, |u| u.record_successful_login(from, now))
             .map(|_| ())
     }
 
@@ -619,40 +628,54 @@ mod tests {
         };
         let gate = |r: Result<LoginGate, StoreError>| r.unwrap();
         assert_eq!(
-            gate(s.reserve_login_attempt(u.id, 10, &policy).await),
+            gate(
+                s.reserve_login_attempt(u.id, Browser::New, 10, &policy)
+                    .await
+            ),
             LoginGate::Reserved
         );
         assert_eq!(
-            gate(s.reserve_login_attempt(u.id, 10, &policy).await),
+            gate(
+                s.reserve_login_attempt(u.id, Browser::New, 10, &policy)
+                    .await
+            ),
             LoginGate::Reserved
         );
         assert_eq!(
-            gate(s.reserve_login_attempt(u.id, 10, &policy).await),
+            gate(
+                s.reserve_login_attempt(u.id, Browser::New, 10, &policy)
+                    .await
+            ),
             LoginGate::Locked
         );
         let after = s
-            .fail_login_attempt(u.id, 11, &policy)
+            .fail_login_attempt(u.id, Browser::New, 11, &policy)
             .await
             .unwrap()
             .unwrap();
-        assert!(!after.is_locked(11), "one failure + one check in flight");
+        assert!(
+            !after.is_locked(Browser::New, 11),
+            "one failure + one check in flight"
+        );
         let after = s
-            .fail_login_attempt(u.id, 11, &policy)
+            .fail_login_attempt(u.id, Browser::New, 11, &policy)
             .await
             .unwrap()
             .unwrap();
-        assert!(after.is_locked(11));
+        assert!(after.is_locked(Browser::New, 11));
         assert!(
             !after.is_active(),
             "counter writes never clobber the admin's change"
         );
-        s.record_login_success(u.id, 12).await.unwrap();
+        s.record_login_success(u.id, Browser::New, 12)
+            .await
+            .unwrap();
         let after = s.user(u.id).await.unwrap().unwrap();
-        assert!(!after.is_locked(12));
+        assert!(!after.is_locked(Browser::New, 12));
         assert_eq!(after.version, 6);
         assert_eq!(
             gate(
-                s.reserve_login_attempt(UserId::generate(), 12, &policy)
+                s.reserve_login_attempt(UserId::generate(), Browser::New, 12, &policy)
                     .await
             ),
             LoginGate::NoSuchUser

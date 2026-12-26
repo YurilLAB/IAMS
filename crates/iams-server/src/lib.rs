@@ -19,6 +19,7 @@ pub mod keeper;
 pub mod keystore;
 pub mod limits;
 pub mod mail;
+pub mod notices;
 pub mod records;
 pub mod routes;
 pub mod runtime;

@@ -72,6 +72,18 @@ max_attempts_per_login = 5
 lockout_max_failures = 5
 lockout_secs = 900
 password_min_length = 12
+# When a password alone isn't enough in a browser that is new to an account
+# without a second factor: "always" (default) takes a code from an e-mail, too,
+# "during-attacks" only while one is going on, "never" not at all. Needs [email].
+new_browser_code = "always"
+# Wrong passwords for this many accounts within about 15 minutes are an attack.
+# New browsers then need more than a password. 0: don't look for attacks.
+attack_accounts = 30
+# Hand a made-up secret to whoever looks for forgotten files such as /.env.
+# Using it raises an alarm. See "When somebody attacks" in the README.
+bait = false
+# After a break-in: sign-ins from before this moment don't count any more.
+# sign_ins_since = "2026-12-26T14:30:00+11:00"
 # Passkeys can't be phished. "offer": suggest one after sign-in (default);
 # "require": nobody finishes signing in without one; "off": don't suggest.
 # They are tied to the issuer's host name: changing it later invalidates them.
@@ -104,6 +116,7 @@ argon2_parallelism = 1
 # password_env = "IAMS_SMTP_PASSWORD" # the password is read from this environment variable
 # from = "Acme Security <security@acme.example>"
 # sign_in_alerts = "new-device"     # "every" or "off"
+# security_contacts = ["it@acme.example"] # who is told when IAMS itself is attacked
 # time_zone = "Australia/Sydney"    # for the times in messages
 
 # --- Bootstrap -------------------------------------------------------------

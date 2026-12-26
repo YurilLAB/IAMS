@@ -128,6 +128,15 @@ pub async fn resolve_ip(State(state): State<Shared>, mut req: Request, next: Nex
         .map(|ConnectInfo(a)| a.ip())
     {
         let ip = limits::resolve_client_ip(peer, req.headers(), &state.trusted_proxies);
+        if limits::is_unknown_proxy(ip, peer, req.headers())
+            && state.provider.watch.is_a_proxy(&ip.to_string())
+        {
+            tracing::warn!(
+                %ip,
+                "requests come through a proxy that is not in server.trusted_proxies, so IAMS \
+                 doesn't know who sends them: limits, alerts and the audit log are of little use"
+            );
+        }
         req.extensions_mut().insert(ResolvedIp(ip));
     }
     next.run(req).await

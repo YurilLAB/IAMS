@@ -239,8 +239,46 @@ owner opens link ─► question ─POST► everyone signed out ─POST + passwo
   earlier ones at once.
 - A browser is recognised by a random cookie (`HttpOnly`, `SameSite=Lax`). The
   store keeps a hash of it per user, so it can't tell which accounts share a
-  browser. The cookie proves nothing and grants nothing: it only decides
-  whether a sign-in is worth a message.
+  browser. The cookie signs nobody in. It decides whether a sign-in is worth a
+  message, whether a password is enough, and which tries a wrong one uses up.
+
+## Attacks on many accounts at once
+
+```text
+sign-in ─► known browser? ─ yes ─► password ─────────────────────────► as always
+              │ no
+              ├─ source paused, or readable during an attack ─► refused, unchecked
+              ├─ password wrong ─► Watch: accounts, addresses ─► attack.started ...
+              └─ password right ─► second factor, or code by e-mail, or wait
+
+decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► security_contacts
+                  └► Watch: source paused for a day
+```
+
+- `defence.rs` has the rules, `Watch` what they are applied to. It counts accounts
+  and not requests, compares them with the people who get in, and forgets after 20
+  minutes. What it does is decided in advance, limited to browsers that are new to an
+  account, and ends by itself, which is also what the Australian Cyber Security
+  Centre [asks of automatic
+  answers](https://www.cyber.gov.au/publication/defending-against-ai-enabled-cyber-attacks-guidance-for-government-critical-infrastructure-and-large-enterprises).
+- **Two budgets for wrong passwords**, as OWASP's [device
+  cookies](https://owasp.org/www-community/Slow_Down_Online_Guessing_Attacks_with_Device_Cookies)
+  have them: `attempts` for browsers that are new to the account, `known_attempts`
+  for the others. Strangers use up only the first.
+- **The code from an e-mail** is a stage of the sign-in flow (`LoginStage::EmailCode`).
+  The store keeps a fingerprint of the code together with the flow cookie, which only
+  that browser has, because eight digits alone could be found by trying. The password's
+  ticket stays with the flow. The keeper doesn't know about the code: it is a hurdle for
+  people with a stolen password, not for an intruder in the server, who can read mail
+  before it is sent.
+- **Decoys** (`authority/decoy.rs`) are recognised by the key keeper, without a list of
+  them anywhere. A secret carries the name of the place where it was left, encrypted
+  and authenticated under a key derived from `master.key`; the ID of an account has a
+  mark that only this key can check. The keeper writes `decoy.used` itself, and a
+  server that tries out which secrets are decoys sets off the alarm.
+- **Notices.** The audit log sets aside records of the kinds in `NOTABLE`, 200 at
+  most. The server fetches them every five seconds, and `notices.rs` turns them into
+  messages.
 
 ## Leaked passwords
 
@@ -325,6 +363,7 @@ master.key  ──HKDF──►  seal key     (XChaCha20-Poly1305: password hash
              │                       signing keys, tickets, grants, alert links)
              ├─HKDF──►  records key  (Ed25519: accounts, roles, applications)
              ├─HKDF──►  typing seed  ──HKDF, day──► key that browsers encrypt for (P-256)
+             ├─HKDF──►  decoy seed   (HMAC-SHA256: tells decoys from the real thing)
              └─HKDF──►  audit key    (HMAC-SHA256 audit chain)
 ```
 
@@ -384,6 +423,8 @@ Disabling the user, changing their password, resetting their MFA or "sign out
 everywhere" moves it forward. IAMS's own APIs and `/introspect` refuse any
 token issued earlier, so resource servers that introspect see revocation
 immediately; those that only verify signatures locally see it at `exp`.
+`security.sign_ins_since` does the same for everybody. The key keeper has the
+setting, too, and issues and changes nothing for an earlier sign-in.
 
 ## Audit
 

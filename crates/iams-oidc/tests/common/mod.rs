@@ -11,6 +11,7 @@ use iams_core::{ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
@@ -18,6 +19,8 @@ use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 pub const ISSUER: &str = "https://id.acme.example";
 pub const PASSWORD: &str = "correct horse battery staple";
 pub const START: u64 = 1_800_000_000;
+/// What decoys are made from.
+pub const DECOYS: [u8; 32] = [3; 32];
 pub const WEB_REDIRECT: &str = "https://app.acme.example/callback";
 pub const SPA_REDIRECT: &str = "http://localhost:5173/cb";
 
@@ -91,10 +94,12 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
         // The passkey page would come before every redirect; its own
         // tests switch it on.
         passkeys: PasskeyPolicy::Off,
+        // Its own tests switch this on, too.
+        new_browser_code: NewBrowserCode::Never,
         ..ProviderConfig::new(ISSUER)
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA)));
-    let log = Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None));
+    let log = Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None).watching(NOTABLE));
     let authority = || {
         Arc::new(LocalAuthority::new(
             Keys {
@@ -102,6 +107,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
                 records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),
                 seal: SealKey::new(&[9; 32]),
                 typing: [4; 32].into(),
+                decoys: DECOYS.into(),
             },
             hasher.clone(),
             Rules::new(&config, false, None),
@@ -173,6 +179,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
     ask(&authority).open_for_business().unwrap();
     let p = Provider {
         seen: Arc::default(),
+        watch: Arc::default(),
         store,
         authority: authority.clone(),
         keys,

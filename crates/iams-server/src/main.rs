@@ -18,6 +18,8 @@ use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, MemoryStore, SystemClock};
 use iams_crypto::issued::Kind;
+use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
+use iams_oidc::defence::NewBrowserCode;
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
 };
@@ -27,9 +29,11 @@ use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
+use iams_server::notices::Notices;
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
 use iams_server::{admin_router, files, find, isolation, keystore, router, runtime, when};
+use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
 
@@ -102,6 +106,12 @@ enum Command {
     Keys {
         #[command(subcommand)]
         command: KeysCommand,
+    },
+    /// Secrets and accounts that nobody has a reason to use. Whoever does has
+    /// broken in somewhere, and gives themselves away.
+    Decoy {
+        #[command(subcommand)]
+        command: DecoyCommand,
     },
     /// Audit log tools.
     Audit {
@@ -180,6 +190,32 @@ enum KeysCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum DecoyCommand {
+    /// Print a secret that raises an alarm when somebody tries it. Leave it
+    /// where intruders look for secrets: in a script, an old configuration
+    /// file, a wiki, a mailbox, a password manager. Tell those who work there.
+    Secret {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// Where you are going to leave it, so that the alarm can say so: up to
+        /// 16 letters, digits and signs. The same place gets the same secret.
+        #[arg(long)]
+        place: String,
+        /// Make it look like a refresh token, not like a client secret.
+        #[arg(long)]
+        refresh_token: bool,
+    },
+    /// Show which accounts are decoys. Create one with POST /admin/v1/users
+    /// and "decoy": true; nothing in the store or the admin API tells it apart.
+    Accounts {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AuditCommand {
     /// Verify the audit log's hash chain.
     Verify {
@@ -249,6 +285,27 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
         .open_for_business()
         .map_err(|e| e.to_string())?;
     println!("\nok: signed {count}");
+    Ok(())
+}
+
+/// `iams decoy accounts`
+async fn decoy_accounts(cfg: &Config) -> Result<(), String> {
+    let decoys = Decoys::new(load_secrets(cfg)?.decoys);
+    let store = runtime::open_store(cfg, None).await;
+    let store = store.map_err(|e| e.to_string())?;
+    let mut found = 0;
+    for tenant in store.list_tenants().await.map_err(|e| e.to_string())? {
+        let users = store.list_users(tenant.id).await;
+        for user in users.map_err(|e| e.to_string())? {
+            if decoys.is_account(user.id) {
+                found += 1;
+                println!("{}/{}  {}", tenant.slug, user.username, user.id);
+            }
+        }
+    }
+    if found == 0 {
+        println!("there are none");
+    }
     Ok(())
 }
 
@@ -392,6 +449,20 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 ),
                 None => println!("warning: no [email] section; nobody is told about break-ins"),
             }
+            match &cfg.email {
+                Some(e) if e.security_contacts.is_empty() => println!(
+                    "warning: no email.security_contacts; attacks are only reported in the \
+                     system's log"
+                ),
+                Some(e) => println!("attacks: reported to {}", e.security_contacts.join(", ")),
+                None => {}
+            }
+            if cfg.security.attack_accounts == 0 {
+                println!("warning: attack_accounts = 0; attacks on many accounts go unnoticed");
+            }
+            if cfg.security.new_browser_code == NewBrowserCode::Never {
+                println!("warning: a stolen password is enough to sign in from anywhere");
+            }
             if !cfg.security.admin_require_mfa {
                 println!("warning: the admin API accepts sign-ins with only a password");
             } else if !cfg.security.admin_require_passkey {
@@ -498,6 +569,37 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 cfg.server.signing_alg
             );
             Ok(())
+        }
+        Command::Decoy {
+            command:
+                DecoyCommand::Secret {
+                    config,
+                    place,
+                    refresh_token,
+                },
+        } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let place = Place::named(&place).ok_or_else(|| {
+                format!("--place takes up to {LONGEST_PLACE} letters, digits and signs, no spaces")
+            })?;
+            let kind = if refresh_token {
+                Kind::RefreshToken
+            } else {
+                Kind::ClientSecret
+            };
+            let decoys = Decoys::new(load_secrets(&cfg)?.decoys);
+            println!("{}", decoys.secret(kind, &place));
+            Ok(())
+        }
+        Command::Decoy {
+            command: DecoyCommand::Accounts { config },
+        } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(decoy_accounts(&cfg))
         }
         Command::Audit {
             command: AuditCommand::Verify { config },
@@ -849,6 +951,9 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     result
 }
 
+/// How long it takes at most until somebody hears of an attack.
+const LOOK_AROUND_EVERY: Duration = Duration::from_secs(5);
+
 async fn run_server(
     cfg: Config,
     held: Held,
@@ -885,6 +990,20 @@ async fn run_server(
                 Ok(n) => tracing::debug!(removed = n, "purged expired records"),
                 Err(e) => tracing::error!(error = %e, "purge failed"),
             }
+        }
+    });
+
+    let (watching, mailer) = (state.clone(), running.mailer.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LOOK_AROUND_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut notices = Notices::default();
+        loop {
+            tick.tick().await;
+            if let Err(e) = watching.provider.calm_down() {
+                tracing::error!(error = %e, "cannot record the end of an attack");
+            }
+            notices.pass_on(&watching.provider, mailer.as_ref(), &watching.time_zone);
         }
     });
 

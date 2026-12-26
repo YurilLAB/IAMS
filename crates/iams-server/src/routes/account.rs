@@ -15,7 +15,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
-use iams_core::model::{MAX_PASSKEYS, TotpEnrollment, User};
+use iams_core::model::{Browser, MAX_PASSKEYS, TotpEnrollment, User};
 use iams_crypto::{Secret, b64};
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::AlertKind;
@@ -74,13 +74,17 @@ fn require_recent_sign_in(s: &Shared, auth: &Authenticated) -> Result<(), ApiErr
     }
 }
 
+/// Whoever has a token has signed in before, so strangers can't use up the tries
+/// that count here.
+const OWNER: Browser = Browser::Known;
+
 /// Reserve an attempt from the lockout budget before checking a proof, then
 /// reload the user so the later version-checked write sees the reservation.
 async fn reserve_proof(s: &Shared, user: &User) -> Result<User, ApiError> {
     let p = &s.provider;
     match p
         .store
-        .reserve_login_attempt(user.id, p.now(), &p.config.lockout)
+        .reserve_login_attempt(user.id, OWNER, p.now(), &p.config.lockout)
         .await?
     {
         LoginGate::Reserved => {}
@@ -108,7 +112,7 @@ async fn failed_proof(
 ) -> Result<(), ApiError> {
     let p = &s.provider;
     p.store
-        .fail_login_attempt(user.id, p.now(), &p.config.lockout)
+        .fail_login_attempt(user.id, OWNER, p.now(), &p.config.lockout)
         .await?;
     p.record(event(user, action, Outcome::Failure, ip))?;
     Ok(())
@@ -202,7 +206,10 @@ async fn change_password(
     let Replacement { ticket, hash } = match checked.await? {
         Ok(replacement) => replacement,
         Err(why) if why == UNREADABLE => {
-            s.provider.store.release_login_attempt(user.id).await?;
+            s.provider
+                .store
+                .release_login_attempt(user.id, OWNER)
+                .await?;
             let event = event(&user, action, Outcome::Failure, ip);
             s.provider.record(event.detail("reason", why))?;
             return Err(ApiError::bad_request(
@@ -217,12 +224,15 @@ async fn change_password(
     let hash = match hash {
         Ok(hash) => hash,
         Err(problem) => {
-            s.provider.store.release_login_attempt(user.id).await?;
+            s.provider
+                .store
+                .release_login_attempt(user.id, OWNER)
+                .await?;
             return Err(ApiError::bad_request(problem.to_string()));
         }
     };
     let now = s.provider.now();
-    user.release_attempt();
+    user.release_attempt(OWNER);
     // The old one only matters to someone with an alert's link.
     user.change_password(hash, now, s.provider.alerts.is_some());
     user.revoke_access_tokens(now);
@@ -310,7 +320,10 @@ async fn totp_confirm(
     }
     let mut user = reserve_proof(&s, &auth.user).await?;
     let Some(sealed) = user.mfa.pending_totp.clone() else {
-        s.provider.store.release_login_attempt(user.id).await?;
+        s.provider
+            .store
+            .release_login_attempt(user.id, OWNER)
+            .await?;
         return Err(ApiError::bad_request("no TOTP enrolment in progress"));
     };
     let now = s.provider.now();
@@ -325,7 +338,7 @@ async fn totp_confirm(
     };
     let codes = recovery::generate(recovery::COUNT);
     let before = user.clone();
-    user.release_attempt();
+    user.release_attempt(OWNER);
     // Field by field: any passkeys must survive.
     user.mfa.totp = Some(TotpEnrollment {
         sealed_secret: sealed,
@@ -369,7 +382,7 @@ async fn totp_disable(
         failed_proof(&s, &user, "mfa.totp_disable", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
-    user.release_attempt();
+    user.release_attempt(OWNER);
     user.mfa.totp = None;
     user.mfa.pending_totp = None;
     user.mfa.drop_orphaned_recovery_codes();
@@ -404,7 +417,7 @@ async fn regenerate_recovery_codes(
         return Err(ApiError::bad_request("code is not valid"));
     };
     let codes = recovery::generate(recovery::COUNT);
-    user.release_attempt();
+    user.release_attempt(OWNER);
     user.mfa.recovery_hashes = codes.hashes;
     if let Some(enrollment) = user.mfa.totp.as_mut() {
         // The code was used: it must not work again at sign-in.

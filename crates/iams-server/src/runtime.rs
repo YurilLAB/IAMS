@@ -12,6 +12,7 @@ use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Rules, Signed};
+use iams_oidc::defence::NOTABLE;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use jiff::tz::TimeZone;
@@ -229,7 +230,8 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     let verified = verify_audit_log(&path, &secrets.audit_key)
         .map_err(|source| StartupError::AuditTampered { path, source })?;
     tracing::info!(records = verified.count, "audit log verified");
-    let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref());
+    let audit =
+        AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref()).watching(NOTABLE);
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
     let mark = keystore::open_mark(data)?;
@@ -241,6 +243,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
             records: secrets.records,
             seal: secrets.seal,
             typing: secrets.typing,
+            decoys: secrets.decoys,
         },
         settings.hashing.hasher()?,
         settings.rules,
@@ -349,6 +352,9 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
         max_failures: sec.lockout_max_failures,
         lock_secs: sec.lockout_secs,
     };
+    pc.new_browser_code = sec.new_browser_code;
+    pc.attack_accounts = sec.attack_accounts;
+    pc.sign_ins_since = sec.sign_ins_since;
     if let Some(email) = &cfg.email {
         pc.sign_in_alerts = email.sign_in_alerts;
     }
@@ -472,12 +478,16 @@ pub async fn build(
             Some(mailer.map_err(|e| StartupError::Other(e.to_string()))?)
         }
         None => {
-            tracing::warn!("no [email] section: users are not told about suspicious sign-ins");
+            tracing::warn!(
+                "no [email] section: users are not told about suspicious sign-ins, and a \
+                 password is enough in new browsers"
+            );
             None
         }
     };
     let provider = Provider {
         seen: Arc::default(),
+        watch: Arc::default(),
         breached: password_screen(cfg)?,
         screened: Arc::default(),
         alerts: mailer
@@ -514,6 +524,7 @@ pub async fn build(
         state.admin_budget = Some(ChangeBudget::new(sec.admin_changes_per_hour));
     }
     state.separate_admin = cfg.server.admin_bind.is_some();
+    state.bait = sec.bait;
     state.time_zone = time_zone(cfg);
     Ok(Running { state, mailer })
 }

@@ -29,12 +29,14 @@ use iams_mfa::TotpConfig;
 use serde::{Deserialize, Serialize};
 
 use authority::{Authority, Checked, Leak, NewPassword, Proof, Refusal, Typed, Typing, Which};
+use defence::NewBrowserCode;
 
 pub mod alert;
 pub mod authority;
 pub mod authorize;
 pub mod bearer;
 pub mod claims;
+pub mod defence;
 pub mod discovery;
 pub mod introspect;
 pub mod login;
@@ -150,6 +152,14 @@ pub struct ProviderConfig {
     pub lockout: LockoutPolicy,
     /// Rules for new passwords.
     pub password_policy: PasswordPolicy,
+    /// When a password alone is not enough in a new browser. Without `alerts`
+    /// there is no way to send a code.
+    pub new_browser_code: NewBrowserCode,
+    /// Wrong passwords for this many accounts within minutes are an attack.
+    /// 0 for not looking.
+    pub attack_accounts: u32,
+    /// Sign-ins, tokens and links from before this Unix time count for nothing.
+    pub sign_ins_since: u64,
     /// TOTP parameters.
     pub totp: TotpConfig,
     /// Passkey enrolment.
@@ -192,6 +202,9 @@ impl ProviderConfig {
             login_min_response: std::time::Duration::from_millis(400),
             lockout: LockoutPolicy::default(),
             password_policy: PasswordPolicy::default(),
+            new_browser_code: NewBrowserCode::default(),
+            attack_accounts: 30,
+            sign_ins_since: 0,
             totp: TotpConfig::default(),
             passkeys: PasskeyPolicy::default(),
             sign_in_alerts: SignInAlerts::default(),
@@ -266,6 +279,8 @@ pub struct Provider {
     pub screened: Arc<screened::Screened>,
     /// Proofs that have been used, and stolen tokens that were reported.
     pub seen: Arc<seen::Seen>,
+    /// Notices attacks on many accounts at once.
+    pub watch: Arc<defence::Watch>,
     /// Where security alerts go, if anywhere.
     pub alerts: Option<Arc<dyn alert::AlertSink>>,
     /// Settings.
@@ -276,6 +291,11 @@ impl Provider {
     /// Current Unix time.
     pub fn now(&self) -> u64 {
         self.clock.now()
+    }
+
+    /// Whether something that somebody did at `at` still counts for `user`.
+    pub(crate) fn still_counts(&self, user: &User, at: u64) -> bool {
+        user.accepts_token_issued_at(at) && at >= self.config.sign_ins_since
     }
 
     /// Record an audit event. Failure is an error: no audit, no action.
@@ -293,11 +313,13 @@ impl Provider {
         which: Which,
         typed: Typed,
         flow: &str,
+        from: Option<String>,
     ) -> Result<Result<Checked, String>, ProviderError> {
         let authority = self.authority.clone();
         let (user, flow) = (user.cloned().map(Box::new), flow.to_string());
-        let answer =
-            tokio::task::spawn_blocking(move || authority.check_password(user, which, typed, flow));
+        let answer = tokio::task::spawn_blocking(move || {
+            authority.check_password(user, which, typed, flow, from)
+        });
         wrong_or(
             answer
                 .await

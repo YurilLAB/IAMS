@@ -158,7 +158,10 @@ impl Provider {
         };
         let claims = match self.verify_access_token(token) {
             Ok(c) => c,
-            Err(e) => return Ok(Err(BearerError::InvalidToken(e))),
+            Err(e) => {
+                self.is_decoy(token, sender.ip.as_deref())?;
+                return Ok(Err(BearerError::InvalidToken(e)));
+            }
         };
         let user = self
             .store
@@ -168,7 +171,7 @@ impl Provider {
         let Some(user) = user else {
             return Ok(Err(BearerError::InactiveUser));
         };
-        if !user.accepts_token_issued_at(claims.iat) {
+        if !self.still_counts(&user, claims.iat) {
             return Ok(Err(BearerError::Revoked));
         }
         if !claims.has_scope(required_scope) {

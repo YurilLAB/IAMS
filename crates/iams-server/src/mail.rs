@@ -18,7 +18,7 @@ use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
@@ -44,6 +44,9 @@ const MAX_WAITING: usize = 1000;
 /// By then the owner has plenty of links to choose from.
 const MAX_REPEATS: u32 = 20;
 
+/// What messages to security contacts are called in the audit log.
+const SECURITY_NOTICE: &str = "security_notice";
+
 /// Mail set-up problem.
 #[derive(Debug, thiserror::Error)]
 #[error("email: {0}")]
@@ -60,6 +63,7 @@ struct Repeats {
 struct Inner {
     smtp: Smtp,
     from: Mailbox,
+    contacts: Vec<Address>,
     zone: TimeZone,
     issuer: String,
     audit: Arc<AuditLog>,
@@ -119,6 +123,12 @@ impl Mailer {
                 .from
                 .parse()
                 .map_err(|_| MailError("from is not a valid address".into()))?,
+            contacts: cfg
+                .security_contacts
+                .iter()
+                .map(|a| a.parse())
+                .collect::<Result<_, _>>()
+                .map_err(|_| MailError("security_contacts has something else".into()))?,
             zone: when::time_zone(&cfg.time_zone)
                 .ok_or_else(|| MailError(format!("unknown time zone {}", cfg.time_zone)))?,
             issuer: issuer.to_string(),
@@ -143,6 +153,50 @@ impl Mailer {
                 "shutting down with alert e-mails unsent"
             );
         }
+    }
+
+    /// Tell the security contacts something, if there are any. In the
+    /// background, like alerts.
+    pub fn tell_contacts(&self, subject: &str, text: &str) {
+        for contact in &self.0.contacts {
+            let message = Message::builder()
+                .from(self.0.from.clone())
+                .to(Mailbox::new(None, contact.clone()))
+                .subject(subject)
+                .header(AutoSubmitted)
+                .body(text.to_string());
+            let message = match message {
+                Ok(message) => message,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot write to a security contact");
+                    continue;
+                }
+            };
+            let inner = self.0.clone();
+            inner.waiting.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (outcome, attempts, problem) =
+                    match inner.send_message(message, SECURITY_NOTICE).await {
+                        Ok(attempts) => (Outcome::Success, attempts, None),
+                        Err((attempts, problem)) => (Outcome::Failure, attempts, Some(problem)),
+                    };
+                let mut event = Event::new("system", "alert.email", outcome)
+                    .detail("alert", SECURITY_NOTICE)
+                    .detail("attempts", attempts);
+                if let Some(problem) = problem {
+                    event = event.detail("problem", problem);
+                }
+                if let Err(e) = inner.audit.record(inner.clock.now(), event) {
+                    tracing::error!(error = %e, "cannot audit a security notice");
+                }
+                inner.waiting.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    }
+
+    /// Whether anybody is told when IAMS is attacked.
+    pub fn has_contacts(&self) -> bool {
+        !self.0.contacts.is_empty()
     }
 
     /// Send a test message once, reporting any problem.
@@ -202,7 +256,10 @@ impl Inner {
     fn too_many_repeats(&self, alert: &Alert) -> bool {
         if !matches!(
             alert.kind,
-            AlertKind::NewSignIn | AlertKind::AdminAction { .. } | AlertKind::TokenElsewhere
+            AlertKind::NewSignIn
+                | AlertKind::SignInCode { .. }
+                | AlertKind::AdminAction { .. }
+                | AlertKind::TokenElsewhere
         ) {
             return false;
         }
@@ -244,6 +301,17 @@ impl Inner {
             Ok(m) => m,
             Err(problem) => return self.record(alert, Outcome::Failure, 0, Some(problem)),
         };
+        match self.send_message(message, alert.kind.code()).await {
+            Ok(attempts) => self.record(alert, Outcome::Success, attempts, None),
+            Err((attempts, problem)) => {
+                self.record(alert, Outcome::Failure, attempts, Some(problem));
+            }
+        }
+    }
+
+    /// Try until it is sent or there is no point. Returns the number of
+    /// attempts, and what was wrong.
+    async fn send_message(&self, message: Message, what: &str) -> Result<usize, (usize, String)> {
         let mut attempt = 0;
         loop {
             let result = {
@@ -251,13 +319,13 @@ impl Inner {
                 self.smtp.send(message.clone()).await
             };
             let Err(e) = result else {
-                return self.record(alert, Outcome::Success, attempt + 1, None);
+                return Ok(attempt + 1);
             };
             let problem = describe_error(&e);
-            tracing::warn!(%problem, alert = alert.kind.code(), "cannot send an alert e-mail");
+            tracing::warn!(%problem, alert = what, "cannot send an alert e-mail");
             match RETRIES.get(attempt) {
                 Some(wait) if !e.is_permanent() => tokio::time::sleep(*wait).await,
-                _ => return self.record(alert, Outcome::Failure, attempt + 1, Some(problem)),
+                _ => return Err((attempt + 1, problem)),
             }
             attempt += 1;
         }
@@ -354,6 +422,13 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             "Your account was just signed in to.".into(),
             true,
         ),
+        AlertKind::SignInCode { .. } => (
+            format!("Your code to sign in to {org}"),
+            "Someone entered your correct password in a browser that has not been used with your \
+             account before. If that is you, this code lets you in:"
+                .into(),
+            true,
+        ),
         AlertKind::RecoveryCodeUsed { remaining } => (
             about("A recovery code was used on"),
             format!(
@@ -448,6 +523,9 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
         ("Account", alert.username.clone()),
         ("When", when::describe(alert.at, zone)),
     ];
+    if let AlertKind::SignInCode { code } = &alert.kind {
+        rows.insert(0, ("Code", code.to_string()));
+    }
     if show_origin {
         rows.push(("Device", device_name(alert.user_agent.as_deref())));
         if let Some(ip) = &alert.ip {
@@ -459,6 +537,14 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
             "",
             "Change it now. Everyone signed in to your account, including you, will be signed out.",
             "Change my password",
+        )
+    } else if matches!(alert.kind, AlertKind::SignInCode { .. }) {
+        (
+            "Only type it into the page that asked for it. Anybody who wants to hear it from you, \
+             even if they say they are from support, is trying to break in.",
+            "If it wasn't you, somebody knows your password. They can't get in without the code. \
+             Change your password now, here and everywhere else you use it.",
+            "This wasn't me",
         )
     } else {
         (
@@ -487,9 +573,13 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     let cells: String = rows
         .iter()
         .map(|(k, v)| {
+            let look = match *k {
+                "Code" => "font-size:26px;line-height:1.2;font-weight:700;letter-spacing:2px;",
+                _ => "",
+            };
             format!(
                 "<tr><td style=\"padding:4px 16px 4px 0;color:#475569;white-space:nowrap;vertical-align:top\">{}</td>\
-                 <td style=\"padding:4px 0;word-break:break-word\">{}</td></tr>",
+                 <td style=\"{look}padding:4px 0;word-break:break-word\">{}</td></tr>",
                 esc(k),
                 esc(v)
             )
@@ -557,6 +647,9 @@ mod tests {
         let evil = "\"><a href=//evil>x".to_string();
         vec![
             AlertKind::NewSignIn,
+            AlertKind::SignInCode {
+                code: "01234567".into(),
+            },
             AlertKind::RecoveryCodeUsed { remaining: 9 },
             AlertKind::SecondFactorLockout,
             AlertKind::BreachedPassword,
@@ -600,6 +693,20 @@ mod tests {
         // The administrator's address is none of the user's business.
         let m = render(&alert(AlertKind::MfaReset), "i", &TimeZone::UTC);
         assert!(!m.text.contains("203.0.113.7"));
+    }
+
+    #[test]
+    fn a_code_is_only_in_the_message_itself() {
+        let kind = AlertKind::SignInCode {
+            code: "01234567".into(),
+        };
+        // Subjects are shown on locked phones.
+        let m = render(&alert(kind.clone()), "i", &TimeZone::UTC);
+        assert!(!m.subject.contains("0123"));
+        assert!(m.text.contains("Code: 01234567\n") && m.html.contains(">01234567<"));
+        assert!(m.text.contains("trying to break in"));
+        // Nor in anything that is printed.
+        assert!(!format!("{kind:?}").contains("0123"));
     }
 
     #[test]

@@ -2,10 +2,11 @@
 
 pub mod account;
 pub mod admin;
+pub mod decoys;
 pub mod oidc;
 pub mod security;
 
-use iams_core::model::{User, UserStatus};
+use iams_core::model::{Browser, User, UserStatus};
 use serde::Serialize;
 
 /// Public view of a user: no hashes, no MFA secrets.
@@ -29,7 +30,7 @@ pub struct UserView {
     pub passkeys: usize,
     /// Unused recovery codes left.
     pub recovery_codes_remaining: usize,
-    /// Currently locked out.
+    /// Currently locked out, at least with browsers that are new to the account.
     pub locked: bool,
     /// Unix time.
     pub created_at: u64,
@@ -48,7 +49,9 @@ impl UserView {
             mfa_enabled: u.mfa.enabled(),
             passkeys: u.mfa.passkeys.len(),
             recovery_codes_remaining: u.mfa.recovery_hashes.len(),
-            locked: u.is_locked(now),
+            locked: [Browser::Known, Browser::New]
+                .iter()
+                .any(|b| u.is_locked(*b, now)),
             created_at: u.created_at,
         }
     }

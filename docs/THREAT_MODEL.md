@@ -65,6 +65,14 @@ This document lists what IAMS defends against, how, and what it currently does
 | Mix-up attacks | `iss` returned in authorization responses (RFC 9207) | yes |
 | Login CSRF / session fixation | Flow handle bound to an HttpOnly, SameSite=Strict cookie | yes |
 | Credential stuffing / brute force | Per-flow attempt limit; per-account lockout; Argon2id cost; generic errors | yes |
+| Password attack spread over many accounts and addresses, each used once or twice (as AI agents do it) | Counted across all accounts. While it goes on, new browsers need the code from an e-mail or have to wait, and passwords that no page has encrypted are refused unchecked | yes (also with the real program) |
+| Stolen password, tried from the thief's own browser | An account without a second factor takes an 8-digit code from an e-mail in a browser that is new to it. Five wrong ones, over any number of sign-ins and requests at once, lock new browsers out. The store doesn't give the code away | yes |
+| One address working through a list of accounts, or looking for holes | Passwords from new browsers aren't accepted from there for an hour, longer each time; the answer is the same for right and wrong ones | yes |
+| Keeping people out by typing wrong passwords for them | Browsers that an account has used before have tries of their own | yes |
+| Intruder elsewhere who collects secrets and tries them, unnoticed | Decoy secrets and accounts raise an alarm when they are used, say where they were left, and look like the real thing to everybody without the key, in answers, in the store and in the audit log | yes |
+| Nobody looking while it happens | `security_contacts` get mail within seconds about attacks, decoys, reused tokens, changes to the store and alarms of the key keeper; the same is in the system's log | yes (also with the real program) |
+| Sessions of an intruder after a break-in that concerned many | `sign_ins_since` ends all sign-ins, tokens and alert links from before; the key keeper enforces it as well | yes |
+| Talking people into reading out a code | The page and the message say that nobody will ever ask for it. Passkeys have nothing to read out | the words are |
 | Parallel guessing (racing the lockout) | Attempts are **reserved atomically before** any credential is checked; failures and in-flight checks share one budget (`failed + in_flight <= max`), so a burst of N parallel requests gets at most `max` verdicts | yes (concurrency + property tests) |
 | User enumeration | Identical messages for unknown/wrong/locked/disabled; dummy Argon2 verification; **minimum response time** on every sign-in submission masks store-latency differences | yes (timing test with a slow store) |
 | TOTP brute force | Failures count toward lockout; counters reset only after all factors succeed; ±1 step window | yes |
@@ -159,7 +167,9 @@ causes one, so treat it as a break-in.
   They get the password of the database and, with `[email]`, of the mail
   account.
 - **They can turn people away**, sign out whom they like, and send mail in the
-  name of IAMS.
+  name of IAMS. They can also keep mail from being sent, to security contacts among
+  others, and stop noticing attacks. What the key keeper finds, it writes to the
+  system's log itself.
 - **They can add failures and notes to the audit log**, though not remove
   anything, and they can pretend that a stop was orderly.
 - **They can send data out**, over UDP to anywhere and over TCP to any address
@@ -206,6 +216,9 @@ only change the store, not against somebody inside the program.
 - **Passwords on their way** (`tests/typed.rs` in `iams-oidc`): new and old ones, copies, old pages,
   changed messages and keys of other days, and what somebody with a direct line to
   the authority could learn.
+- **Attacks on many** (`tests/attacks.rs` in `iams-oidc` and `iams-server`): passwords
+  sprayed over accounts and addresses, stolen passwords, guessed codes, decoys, and that
+  everybody else can go on meanwhile.
 - **An intruder in the server** (`tests/intruder.rs` in `iams-oidc`): has the
   store, every record and a direct line to the keeper's authority, and tries to
   get tokens, rights and changes from it that they shouldn't.
@@ -229,9 +242,22 @@ Tracked in the roadmap:
 - **Local-only JWT validation.** Resource servers that verify access tokens
   themselves (without `/introspect`) accept a revoked token until `exp`
   (10 minutes by default). Use introspection where that matters.
-- **Lockout DoS.** Lockout is per account, so anyone can lock out a known
-  username for `lockout_secs`. Passkey sign-in is unaffected by the lockout. Rate limiting reduces this; progressive delays
-  and risk-based challenges are planned.
+- **Strangers can still keep an owner from using a new browser** for `lockout_secs`, by
+  typing wrong passwords. The browsers they have used before, and passkeys, go on
+  working.
+- **A slow attack is not noticed**: fewer than `attack_accounts` accounts in 10 to 20
+  minutes, or fewer than ten from one address in an hour. The code for new browsers and
+  the lockout still stand in its way. Without `[email]` or an address, an account whose
+  password was stolen elsewhere is open to a thief who is patient, unless it has a
+  second factor.
+- **A code can be talked out of somebody, or typed into a fake page** that passes it
+  on at once. The same goes for codes of authenticator apps. Passkeys help.
+- **Malicious software on a computer** takes the cookie by which its browser is known
+  along with the password. Then no code is asked for.
+- **What is noticed is kept in memory**, per instance, and lost on restart. Behind a load
+  balancer, each instance sees its share of an attack.
+- **Decoys only catch those who try them.** A careful intruder may not, and those who
+  know that there are some try less. Whoever has `master.key` can tell them apart.
 - **Audit tail truncation** isn't detectable on its own. Ship the `last MAC`
   from `iams audit verify` to an external system, or use append-only storage.
   External anchoring is planned. With several instances, each keeps its own

@@ -56,7 +56,10 @@ async fn leaked_passwords_cannot_be_chosen() {
     // The current password was right, so this is no failed attempt.
     let bob = t.store.user_by_username(t.tenant, "bob").await.unwrap();
     let bob = bob.unwrap();
-    assert_eq!((bob.failed_logins, bob.pending_attempts), (0, 0));
+    assert_eq!(
+        (bob.attempts.failed_logins, bob.attempts.pending_attempts),
+        (0, 0)
+    );
 
     let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
     let create = |pw: &str| {

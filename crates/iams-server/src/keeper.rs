@@ -531,7 +531,12 @@ impl Keeper {
         match question {
             Question::Ask(ask) => Answer::Reply(Box::new(self.authority.ask(*ask))),
             Question::Record(event) => {
-                if event.outcome == Outcome::Success && ITS_OWN.contains(&event.action.as_str()) {
+                let its_own = match event.outcome {
+                    Outcome::Success => ITS_OWN.contains(&event.action.as_str()),
+                    // Would accuse somebody, or bury the real one.
+                    _ => event.action == "decoy.used",
+                };
+                if its_own {
                     self.authority.alarm("record what did not happen");
                     return Answer::Refused;
                 }
@@ -624,6 +629,10 @@ mod tests {
             let failed = k.answer(Question::Record(event(Outcome::Failure)));
             assert!(matches!(failed, Answer::Recorded(_)), "{action}");
         }
+        let (k, dir) = keeper();
+        let decoy = Event::new("system", "decoy.used", Outcome::Denied);
+        assert!(matches!(k.answer(Question::Record(decoy)), Answer::Refused));
+        assert_eq!(alarms(&dir), ["record what did not happen"]);
     }
 
     #[test]
@@ -699,7 +708,7 @@ mod tests {
         assert!(!stored.contains(result), "{stored}");
         let check = |password: &str| {
             let user = Some(user.clone());
-            authority.check_password(user, Which::Current, password.into(), "f".into())
+            authority.check_password(user, Which::Current, password.into(), "f".into(), None)
         };
         assert!(check("a password").is_ok());
         let wrong = check("another").unwrap_err();

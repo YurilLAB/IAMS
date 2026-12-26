@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use common::*;
 use iams_core::MemoryStore;
+use iams_core::model::Browser;
 use iams_core::password::PasswordHasher;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::login::LoginOutcome;
@@ -62,7 +63,7 @@ async fn parallel_guesses_cannot_exceed_the_lockout_budget() {
     );
     let user = h.p.store.user(h.user.id).await.unwrap().unwrap();
     assert!(
-        user.is_locked(START),
+        user.is_locked(Browser::New, START),
         "account must be locked after the burst"
     );
 }

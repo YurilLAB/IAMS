@@ -37,12 +37,14 @@ impl Provider {
         &self,
         req: IntrospectRequest,
         basic: Option<BasicCredentials>,
+        from: Option<&str>,
     ) -> Result<Value, TokenError> {
         let client = self
             .authenticate_client(
                 req.client_id.as_deref(),
                 req.client_secret.as_deref(),
                 basic,
+                from,
             )
             .await?;
         if client.is_public() {
@@ -56,9 +58,10 @@ impl Provider {
             if c.tid != client.tenant_id {
                 return Ok(inactive());
             }
-            let user = self.store.user(c.sub).await?.filter(|u| {
-                u.is_active() && u.tenant_id == c.tid && u.accepts_token_issued_at(c.iat)
-            });
+            let user =
+                self.store.user(c.sub).await?.filter(|u| {
+                    u.is_active() && u.tenant_id == c.tid && self.still_counts(u, c.iat)
+                });
             let Some(user) = user else {
                 return Ok(inactive());
             };

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use iams_core::model::{
-    AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{LoginGate, Redemption, Store, StoreError, TenantId, UserId};
@@ -544,12 +544,13 @@ impl Store for PostgresStore {
     async fn reserve_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError> {
         let out = self
             .with_user_locked(user, |u| {
-                let ok = u.reserve_attempt(now, policy);
+                let ok = u.reserve_attempt(from, now, policy);
                 (ok, ok)
             })
             .await?;
@@ -563,30 +564,36 @@ impl Store for PostgresStore {
     async fn fail_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
         Ok(self
             .with_user_locked(user, |u| {
-                u.fail_attempt(now, policy);
+                u.fail_attempt(from, now, policy);
                 (true, ())
             })
             .await?
             .map(|(u, ())| u))
     }
 
-    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError> {
+    async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
         self.with_user_locked(user, |u| {
-            u.release_attempt();
+            u.release_attempt(from);
             (true, ())
         })
         .await?;
         Ok(())
     }
 
-    async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError> {
+    async fn record_login_success(
+        &self,
+        user: UserId,
+        from: Browser,
+        now: u64,
+    ) -> Result<(), StoreError> {
         self.with_user_locked(user, |u| {
-            u.record_successful_login(now);
+            u.record_successful_login(from, now);
             (true, ())
         })
         .await?;

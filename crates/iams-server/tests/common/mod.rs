@@ -15,6 +15,7 @@ use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
@@ -24,6 +25,8 @@ pub const ISSUER: &str = "http://localhost:8080";
 pub const REDIRECT: &str = "http://localhost:9000/cb";
 pub const PASSWORD: &str = "a long and sturdy passphrase";
 pub const START: u64 = 1_800_000_000;
+/// What decoys are made from.
+pub const DECOYS: [u8; 32] = [3; 32];
 pub const AUDIT_KEY: [u8; 32] = [3; 32];
 
 pub struct T {
@@ -74,13 +77,15 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         // The passkey page would come before every redirect; its own
         // tests switch it on.
         passkeys: PasskeyPolicy::Off,
+        // Its own tests switch this on, too.
+        new_browser_code: NewBrowserCode::Never,
         // Most tests sign in with a password alone; `segmentation.rs`
         // switches this on.
         admin_requires_mfa: false,
         ..ProviderConfig::new(ISSUER)
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
-    let log = Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None));
+    let log = Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None).watching(NOTABLE));
     let hasher = PasswordHasher::insecure_fast_for_tests();
     let authority = || {
         LocalAuthority::new(
@@ -89,6 +94,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
                 records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[6; 32]).unwrap(),
                 seal: SealKey::new(&[5; 32]),
                 typing: [4; 32].into(),
+                decoys: DECOYS.into(),
             },
             hasher.clone(),
             Rules::new(&config, false, None),
@@ -186,6 +192,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
 
     let provider = Provider {
         seen: Arc::default(),
+        watch: Arc::default(),
         store: store.clone(),
         authority: authority.clone(),
         keys: keys.clone(),

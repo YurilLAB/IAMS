@@ -23,6 +23,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
+| **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, and reacts within seconds by itself: new browsers then need more than a password, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
@@ -155,7 +156,8 @@ iams test-email -c iams.toml --to you@acme.example
 
 | Alert | Sent when |
 | --- | --- |
-| New sign-in | Someone signs in from a browser this account hasn't used before (`sign_in_alerts = "every"` for all sign-ins, `"off"` for none) |
+| Code to sign in | Someone entered the right password in a browser this account hasn't used before, and the account has no second factor. The code is in the message (see [below](#when-somebody-attacks)) |
+| New sign-in | Someone signs in from a browser this account hasn't used before, in any other way (`sign_in_alerts = "every"` for all sign-ins, `"off"` for none) |
 | Recovery code used | Always, with how many are left |
 | Wrong codes after the right password | Someone who knows the password got stuck at the second step |
 | Password, passkey, authenticator app or recovery codes changed | Always |
@@ -177,6 +179,90 @@ apps added from a day before the alert onwards, and lists what still works.
   mail server on the same machine.
 - Delivery problems are retried for about 45 minutes, then audited as
   `alert.email`. A restart drops alerts that are still waiting.
+
+### When somebody attacks
+
+Attackers now let AI agents do the work: thousands of accounts, one or two
+passwords for each, and [another home internet connection for nearly every
+request](https://www.wiz.io/blog/the-rise-of-agentic-attacks). Blocking addresses
+does little against that, and nobody can be faster than they are. So IAMS decides
+by itself, in ways that are narrow, end on their own, and leave people alone who
+sign in as they always do.
+
+| IAMS notices | and does this by itself |
+| --- | --- |
+| The right password in a **browser that is new to the account** | If the account has no second factor, it takes the code from an e-mail, too. A stolen password is not enough |
+| Wrong passwords for **30 accounts** within about 15 minutes, and more of them than people who get in | Until half an hour after the last sign of it: passwords from new browsers only count when the page has encrypted them, which simple attack tools don't do. Accounts that can't get a code wait until it is over |
+| **One address** with wrong passwords for 10 accounts in an hour, or looking for 20 pages that don't exist | No passwords from new browsers from there, for an hour, then two, up to a day |
+| **Wrong passwords for one account** | After five, a pause for new browsers. The browsers its owner uses have tries of their own, so nobody can lock anybody out any more |
+| Somebody using a **decoy** | The same as for one address, for a day, and an alarm |
+
+```toml
+[email]
+security_contacts = ["it@acme.example"]   # told within seconds, then once an hour at most
+
+[security]
+new_browser_code = "always"               # or "during-attacks", "never"
+attack_accounts = 30                      # 0: don't look for attacks
+```
+
+People need to get at their mail for this without IAMS, at least from one browser
+that they have signed in with. Everything is also in the audit log
+(`attack.started`, `attack.source_paused`, `decoy.used`, `auth.held_back`) and,
+without `[email]`, in the log of the system. Behind a reverse proxy, set
+`trusted_proxies`, or everybody seems to have the same address.
+
+#### Decoys
+
+Whoever breaks into a mailbox, a wiki or a server collects what looks like a
+password and tries it. AI agents are no exception: in [one set of
+tests](https://horizon3.ai/news/press-release/horizon3-adversarial-intelligence-frontier-lab-presents-three-studies-on-ai-attackers-and-defenders-at-acsac-2026/),
+they tried keys left in plausible files 96 times out of 100. Leave something for them
+that nobody else has a reason to touch:
+
+```sh
+# A secret that looks like every other one of IAMS. The alarm says where it was.
+iams decoy secret -c iams.toml --place old-wiki
+```
+
+Put it where secrets are found: a script, an old configuration file, a page of
+the wiki, a password manager. A plausible place works better than a folder called
+"secrets". IAMS recognises it wherever it is tried: as the secret of any
+application, as a token, or as a key for the APIs.
+
+For an **account**, create one with `POST /admin/v1/users` and `"decoy": true`, with
+a name that sounds worth having (`backup-admin`) and a password that you leave
+somewhere. Every attempt to sign in raises an alarm, and the answer is the same as
+for any wrong password. Changing the account through the admin API does so as well,
+which shows a hijacked administrator, and is a way to test it. Nothing in the API, the
+database or the audit log says that it is a decoy; `iams decoy accounts` does.
+
+With `bait = true`, IAMS also hands a decoy to whoever asks for `/.env`, a file
+that tools look for on every web server. When it is used, from wherever that is, you
+also learn the address that it was given to.
+
+Tell your own people about decoys: the ones who find one by accident are
+curious, too.
+
+#### After a break-in
+
+1. One line signs everybody out, at every application that renews its tokens or
+   asks IAMS about them, and makes links in older alerts worthless:
+
+   ```toml
+   [security]
+   sign_ins_since = "2026-12-26T14:30:00+11:00"   # now
+   ```
+
+2. Look for `decoy.used`, `system.keeper_alarm`, `record.signed` and `auth.login`
+   in the audit log to see who it was about. `iams audit verify` shows whether it is
+   complete.
+3. Give those people new passwords, and replace the secrets that were in the same
+   place as a decoy that was used.
+4. If `system.keeper_alarm` is there, the server itself may have been taken over: see
+   [what they get then](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
+   Don't rely on its e-mails from then on. The key keeper writes the alarm to the
+   system's log by itself, so send that log to another machine beforehand.
 
 ### Refuse leaked passwords
 
@@ -540,6 +626,11 @@ process at a time writes to the audit log.
 16. **Replace the installed `iams.service`** with the one from this version if you
     took it from an earlier build. With systemd before 254, that one kept IAMS
     from isolating itself. The log said so: `not completely isolated`.
+17. **With `[email]`, people without a second factor get a code by e-mail** when they
+    sign in with a browser for the first time, which after the upgrade is once for
+    every browser that IAMS doesn't know from an earlier alert. Check that mail arrives
+    (`iams test-email`), or set `new_browser_code = "during-attacks"`.
+18. IAMS now sets the cookie `iams_device` in any case, not only with `[email]`.
 
 ### Connect an application
 
@@ -569,7 +660,7 @@ Every call needs the area's scope in the token **and** the permission.
 | Method & path | Scope | Permission |
 | --- | --- | --- |
 | `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read` |
-| `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write` |
+| `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write`; with `"decoy": true`, the new account is a [decoy](#decoys) |
 | `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
 | `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |
 | `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign` |
@@ -615,6 +706,8 @@ iams download-breached-passwords OUT    fetch the Have I Been Pwned list
 iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP text file
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
+iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm when somebody tries it
+iams decoy accounts   -c iams.toml   which accounts are decoys
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files
@@ -663,8 +756,9 @@ The suite has four layers:
   refresh-token reuse, login CSRF, double code issuance, PKCE downgrade, open
   redirects, algorithm confusion, privilege escalation and lateral action
   against superiors, stale-token MFA takeover, cross-tenant access, passkey
-  phishing, replay, cloning and downgrade, crossing between admin areas, and
-  account takeover through an alert link.
+  phishing, replay, cloning and downgrade, crossing between admin areas,
+  account takeover through an alert link, password attacks spread over many
+  accounts and addresses, and guessing the codes that come by e-mail.
 - **Property tests** (proptest) for every parser and security invariant.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use iams_core::breached::{Near, PasswordScreen};
-use iams_core::model::{Passkey, TotpEnrollment, User};
+use iams_core::model::{Browser, Passkey, TotpEnrollment, User};
 use iams_core::policy::PasswordProblem;
 use iams_crypto::hash;
 use iams_mfa::{recovery, totp};
@@ -153,7 +153,7 @@ async fn secure(h: &H, token: &str, proof: &str, remove: bool) -> Secured {
 async fn password_is(h: &H, pw: &str) -> bool {
     let u = load(&h.p, h).await;
     let checked =
-        h.p.check_password(Some(&u), Which::Current, pw.into(), "test")
+        h.p.check_password(Some(&u), Which::Current, pw.into(), "test", None)
             .await;
     checked.unwrap().is_ok()
 }
@@ -650,8 +650,12 @@ async fn locking_the_account_does_not_keep_the_owner_from_securing_it() {
     for _ in 0..5 {
         let f = begin(&h).await;
         enter_password(&h, &f, "wrong", browser("thief")).await;
+        let f = begin(&h).await;
+        enter_password(&h, &f, "wrong", browser("stranger")).await;
     }
-    assert!(load(&h.p, &h).await.is_locked(START));
+    for browser in [Browser::Known, Browser::New] {
+        assert!(load(&h.p, &h).await.is_locked(browser, START));
+    }
     assert!(matches!(
         secure(&h, &link, PASSWORD, false).await,
         Secured::Done { .. }
@@ -727,10 +731,10 @@ async fn a_leaked_password_is_reported_once_a_month() {
 }
 
 #[tokio::test]
-async fn nothing_is_kept_when_alerts_are_off() {
+async fn only_the_browser_is_remembered_when_alerts_are_off() {
     let h = harness().await;
     sign_in(&h, PASSWORD, browser("home")).await;
     let u = load(&h.p, &h).await;
-    assert!(u.known_devices.is_empty());
+    assert_eq!(u.known_devices.len(), 1);
     assert!(u.previous_password.is_none());
 }

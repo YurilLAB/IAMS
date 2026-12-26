@@ -100,6 +100,17 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Cidr]) ->
     peer
 }
 
+/// Whether requests from `peer` seem to be other people's, though it is not a
+/// trusted proxy and `ip` is therefore nobody else. Only for addresses that
+/// can't come from the internet, or anybody could claim to be a proxy.
+pub fn is_unknown_proxy(ip: IpAddr, peer: IpAddr, headers: &HeaderMap) -> bool {
+    let is_internal = match canonical(ip) {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    is_internal && ip == canonical(peer) && headers.contains_key("x-forwarded-for")
+}
+
 /// Rate-limit key: the address itself for IPv4, the /64 for IPv6 (a single
 /// host usually controls a whole /64, so per-address limits are trivial to
 /// dodge).

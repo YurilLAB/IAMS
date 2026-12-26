@@ -465,10 +465,22 @@ mod tests {
                 |u| u.alert_links_after = NOW,
                 Some(Change::LinksCut),
             ),
-            ("failed_logins", |u| u.failed_logins = 3, None),
-            ("pending_attempts", |u| u.pending_attempts = 1, None),
-            ("pending_since", |u| u.pending_since = Some(NOW), None),
-            ("locked_until", |u| u.locked_until = Some(NOW), None),
+            ("failed_logins", |u| u.attempts.failed_logins = 3, None),
+            (
+                "pending_attempts",
+                |u| u.attempts.pending_attempts = 1,
+                None,
+            ),
+            (
+                "pending_since",
+                |u| u.attempts.pending_since = Some(NOW),
+                None,
+            ),
+            (
+                "locked_until",
+                |u| u.attempts.locked_until = Some(NOW),
+                None,
+            ),
             (
                 "known_devices",
                 |u| {

@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    AuthCode, ClientKind, LoginStage, OAuthClient, Passkey, PendingAuthorization, RefreshToken,
-    Role, Tenant, TotpEnrollment, User, UserStatus,
+    Attempts, AuthCode, Browser, ClientKind, LoginStage, OAuthClient, Passkey,
+    PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User, UserStatus,
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
@@ -252,53 +252,45 @@ async fn counters(s: S) {
         max_failures: 2,
         lock_secs: 60,
     };
-    let gate = |r: Result<LoginGate, StoreError>| r.unwrap();
-    assert_eq!(
-        gate(s.reserve_login_attempt(u.id, 10, &p).await),
-        LoginGate::Reserved
-    );
-    assert_eq!(
-        gate(s.reserve_login_attempt(u.id, 10, &p).await),
-        LoginGate::Reserved
-    );
-    assert_eq!(
-        gate(s.reserve_login_attempt(u.id, 10, &p).await),
-        LoginGate::Locked
-    );
-    let one = s.fail_login_attempt(u.id, 11, &p).await.unwrap().unwrap();
-    assert!(!one.is_locked(11));
-    let two = s.fail_login_attempt(u.id, 11, &p).await.unwrap().unwrap();
-    assert!(two.is_locked(11));
-    assert!(!two.is_active());
-    assert_eq!(
-        gate(s.reserve_login_attempt(u.id, 20, &p).await),
-        LoginGate::Locked
-    );
-    // Lock expires.
-    assert_eq!(
-        gate(s.reserve_login_attempt(u.id, 72, &p).await),
-        LoginGate::Reserved
-    );
-    s.release_login_attempt(u.id).await.unwrap();
-    assert_eq!(s.user(u.id).await.unwrap().unwrap().pending_attempts, 0);
-    assert_eq!(
-        gate(s.reserve_login_attempt(u.id, 72, &p).await),
-        LoginGate::Reserved
-    );
-    s.record_login_success(u.id, 73).await.unwrap();
-    let after = s.user(u.id).await.unwrap().unwrap();
-    assert_eq!((after.failed_logins, after.pending_attempts), (0, 0));
-    assert!(!after.is_active(), "status survived every counter write");
-    assert_eq!(
-        gate(s.reserve_login_attempt(UserId::generate(), 1, &p).await),
-        LoginGate::NoSuchUser
-    );
-    assert!(
-        s.fail_login_attempt(UserId::generate(), 1, &p)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // Each kind of browser has a budget of its own, whatever happens to the
+    // other one.
+    for from in [Browser::New, Browser::Known] {
+        let reserve = async |now| s.reserve_login_attempt(u.id, from, now, &p).await.unwrap();
+        let fail = async || s.fail_login_attempt(u.id, from, 11, &p).await.unwrap();
+        let load = async || s.user(u.id).await.unwrap().unwrap();
+        let counted = |user: &User| match from {
+            Browser::New => user.attempts.clone(),
+            Browser::Known => user.known_attempts.clone(),
+        };
+        assert_eq!(reserve(10).await, LoginGate::Reserved);
+        assert_eq!(reserve(10).await, LoginGate::Reserved);
+        assert_eq!(reserve(10).await, LoginGate::Locked);
+        assert!(!fail().await.unwrap().is_locked(from, 11));
+        let two = fail().await.unwrap();
+        assert!(two.is_locked(from, 11));
+        assert!(!two.is_active());
+        assert_eq!(reserve(20).await, LoginGate::Locked);
+        // Lock expires.
+        assert_eq!(reserve(72).await, LoginGate::Reserved);
+        s.release_login_attempt(u.id, from).await.unwrap();
+        assert_eq!(counted(&load().await).pending_attempts, 0);
+        assert_eq!(reserve(72).await, LoginGate::Reserved);
+        s.record_login_success(u.id, from, 73).await.unwrap();
+        let after = load().await;
+        assert_eq!(counted(&after), Attempts::default());
+        assert!(!after.is_active(), "status survived every counter write");
+        // Leave it locked for the other one.
+        for _ in 0..2 {
+            assert_eq!(reserve(80).await, LoginGate::Reserved);
+            fail().await;
+        }
+        assert!(load().await.is_locked(from, 11));
+        let nobody = UserId::generate();
+        let gate = s.reserve_login_attempt(nobody, from, 1, &p).await.unwrap();
+        assert_eq!(gate, LoginGate::NoSuchUser);
+        let failed = s.fail_login_attempt(nobody, from, 1, &p).await.unwrap();
+        assert!(failed.is_none());
+    }
 }
 
 async fn roles(s: S) {
@@ -580,7 +572,8 @@ async fn concurrent_reservations(s: S) {
     for _ in 0..40 {
         let s = s.clone();
         tasks.push(tokio::spawn(async move {
-            s.reserve_login_attempt(u.id, 10, &p).await.unwrap() == LoginGate::Reserved
+            let from = Browser::New;
+            s.reserve_login_attempt(u.id, from, 10, &p).await.unwrap() == LoginGate::Reserved
         }));
     }
     let mut reserved = 0;
@@ -588,7 +581,8 @@ async fn concurrent_reservations(s: S) {
         reserved += usize::from(t.await.unwrap());
     }
     assert_eq!(reserved, 5, "never more checks in flight than the budget");
-    assert_eq!(s.user(u.id).await.unwrap().unwrap().pending_attempts, 5);
+    let user = s.user(u.id).await.unwrap().unwrap();
+    assert_eq!(user.attempts.pending_attempts, 5);
 }
 
 async fn concurrent_updates(s: S) {

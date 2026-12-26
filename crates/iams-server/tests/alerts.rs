@@ -83,6 +83,7 @@ async fn mail_server(refuse: Option<&'static str>) -> MailServer {
 
 fn email_config(port: u16) -> EmailConfig {
     EmailConfig {
+        security_contacts: Vec::new(),
         smtp_host: "127.0.0.1".into(),
         smtp_port: Some(port),
         security: SmtpSecurity::None,

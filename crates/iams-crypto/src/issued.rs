@@ -64,10 +64,58 @@ impl Kind {
                 }
             }
         }
-        let checksum = checksum(text.as_bytes());
-        text.push_str(&checksum);
-        text
+        with_checksum(text)
     }
+
+    /// One that carries `payload`, which has to look random.
+    pub fn carrying(self, payload: &[u8; 32]) -> String {
+        let mut rest = *payload;
+        let mut digits = [b'0'; BODY];
+        for digit in digits.iter_mut().rev() {
+            // Long division by 62.
+            let mut remainder = 0;
+            for byte in &mut rest {
+                let value = remainder * 256 + u32::from(*byte);
+                *byte = u8::try_from(value / 62).expect("less than 256");
+                remainder = value % 62;
+            }
+            *digit = DIGITS[remainder as usize];
+        }
+        with_checksum(format!(
+            "{}{}",
+            self.prefix(),
+            String::from_utf8_lossy(&digits)
+        ))
+    }
+}
+
+/// What `text` carries, if it is a secret of any kind and nothing else.
+pub fn carried(text: &str) -> Option<(Kind, [u8; 32])> {
+    let (kind, whole) = at_start(text.as_bytes())?;
+    if whole.end != text.len() {
+        return None;
+    }
+    let mut payload = [0; 32];
+    let start = kind.prefix().len();
+    for digit in &text.as_bytes()[start..start + BODY] {
+        let mut carry = DIGITS.iter().position(|d| d == digit)?;
+        for byte in payload.iter_mut().rev() {
+            let value = usize::from(*byte) * 62 + carry;
+            *byte = u8::try_from(value % 256).expect("less than 256");
+            carry = value / 256;
+        }
+        if carry > 0 {
+            // A few random ones are too large for 256 bits.
+            return None;
+        }
+    }
+    Some((kind, payload))
+}
+
+fn with_checksum(mut text: String) -> String {
+    let checksum = checksum(text.as_bytes());
+    text.push_str(&checksum);
+    text
 }
 
 /// CRC-32 (IEEE 802.3) in base 62.
@@ -107,6 +155,25 @@ pub fn at_start(text: &[u8]) -> Option<(Kind, Range<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_they_carry_comes_back() {
+        let mut counting = [0; 32];
+        counting.iter_mut().zip(1..).for_each(|(byte, n)| *byte = n);
+        for payload in [[0; 32], [255; 32], counting, *random::bytes()] {
+            for kind in Kind::ALL {
+                let text = kind.carrying(&payload);
+                assert_eq!(text.len(), kind.generate().len());
+                assert_eq!(carried(&text), Some((kind, payload)));
+                assert_eq!(carried(&format!("{text} ")), None);
+                assert_eq!(carried(&text[1..]), None);
+            }
+        }
+        // The largest number with 43 digits is more than 256 bits.
+        let too_large = with_checksum(format!("iams_cs_{}", "z".repeat(BODY)));
+        assert_eq!(carried(&too_large), None);
+        assert_eq!(carried("iams_cs_"), None);
+    }
 
     #[test]
     fn the_checksum_is_the_common_one() {

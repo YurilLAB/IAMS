@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::model::{
-    AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
@@ -130,24 +130,37 @@ impl Store for GuardedStore {
     async fn reserve_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError> {
-        self.inner.reserve_login_attempt(user, now, policy).await
+        self.inner
+            .reserve_login_attempt(user, from, now, policy)
+            .await
     }
     async fn fail_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
-        self.one(self.inner.fail_login_attempt(user, now, policy).await?)
+        self.one(
+            self.inner
+                .fail_login_attempt(user, from, now, policy)
+                .await?,
+        )
     }
-    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError> {
-        self.inner.release_login_attempt(user).await
+    async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
+        self.inner.release_login_attempt(user, from).await
     }
-    async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError> {
-        self.inner.record_login_success(user, now).await
+    async fn record_login_success(
+        &self,
+        user: UserId,
+        from: Browser,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.inner.record_login_success(user, from, now).await
     }
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
         self.all(self.inner.list_users(tenant).await?)

@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, Outcome};
@@ -24,12 +25,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::decoy::{Decoys, Place};
 use super::records::{self, Change, Record, is_genuine};
 use super::typed::{Typed, TypingKeys};
 use super::{
-    Ask, Authority, Caller, Checked, CodeUsed, Finished, FreshRefreshToken, Leak, LinkClaims,
-    NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, Refusal, Replacing,
-    Reply, Requested, Sender, Tokens, TotpAccepted, Which, network_of, reason,
+    Ask, Authority, Caller, Checked, CodeUsed, DECOY, Finished, FreshRefreshToken, Leak,
+    LinkClaims, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, Refusal,
+    Replacing, Reply, Requested, Sender, Tokens, TotpAccepted, Which, network_of, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -67,6 +69,8 @@ pub struct Rules {
     /// lets through, and in how many seconds.
     guesses: (u32, u64),
     passwords: PasswordPolicy,
+    /// See [`ProviderConfig::sign_ins_since`].
+    sign_ins_since: u64,
     /// Changes one administrator can make in an hour.
     admin_changes: Option<u32>,
 }
@@ -103,6 +107,7 @@ impl Rules {
                 lockout.lock_secs.max(60),
             ),
             passwords: config.password_policy.clone(),
+            sign_ins_since: config.sign_ins_since,
             admin_changes: admin_changes.map(|n| n.saturating_mul(2)),
         }
     }
@@ -388,6 +393,8 @@ pub struct Keys {
     pub seal: SealKey,
     /// The seed of the keys that browsers encrypt passwords for.
     pub typing: Zeroizing<[u8; 32]>,
+    /// Tells decoys from the real thing.
+    pub decoys: Zeroizing<[u8; 32]>,
 }
 
 /// Decides on its own keys.
@@ -397,6 +404,7 @@ pub struct LocalAuthority {
     records: SigningKey,
     seal: SealKey,
     typing: TypingKeys,
+    decoys: Decoys,
     hasher: PasswordHasher,
     rules: RwLock<Rules>,
     clock: Arc<dyn Clock>,
@@ -431,6 +439,7 @@ impl LocalAuthority {
             records: keys.records,
             seal: keys.seal,
             typing: TypingKeys::new(keys.typing),
+            decoys: Decoys::new(keys.decoys),
             hasher,
             rules: RwLock::new(rules),
             clock,
@@ -622,6 +631,11 @@ impl LocalAuthority {
         passwords.ok_or_else(unreadable)
     }
 
+    /// Whether something from then still counts for `user`.
+    fn still_counts(&self, user: &User, at: u64) -> bool {
+        user.accepts_token_issued_at(at) && at >= self.rules.read().sign_ins_since
+    }
+
     fn new_ticket(&self, user: UserId, flow: String) -> Ticket {
         let now = self.now();
         Ticket {
@@ -662,7 +676,7 @@ impl LocalAuthority {
         if !matches!(before.password, Some((Which::Current, _))) {
             return Err(Refusal::forbidden("skip the password"));
         }
-        if !user.accepts_token_issued_at(before.at) {
+        if !self.still_counts(user, before.at) {
             return Err(Refusal::Expired);
         }
         Ok(Ticket {
@@ -690,13 +704,30 @@ impl LocalAuthority {
         which: Which,
         typed: Typed,
         flow: String,
+        from: Option<String>,
     ) -> Result<Checked, Refusal> {
         let Passwords { password, .. } = self.read(typed)?;
         let Some(user) = user else {
             return Err(self.wrong_anyway(&password, "unknown_user"));
         };
         self.current(&user)?;
-        let (_, stored) = self.find_password(&user, &[which], &password)?;
+        let found = self.find_password(&user, &[which], &password);
+        if self.decoys.is_account(user.id) {
+            let password = match &found {
+                Ok(_) => "right",
+                Err(Refusal::Wrong(_)) => "wrong",
+                Err(e) => return Err(e.clone()),
+            };
+            let event = Self::decoy_used("account", from)
+                .tenant(user.tenant_id)
+                .target(user.id)
+                .detail("username", &user.username)
+                .detail("password", password);
+            self.log(event)?;
+            // Whoever tries it learns nothing from the answer.
+            return Err(Refusal::Wrong(DECOY.into()));
+        }
+        let (_, stored) = found?;
         let is_current = which == Which::Current;
         let upgraded = if is_current && self.hasher.needs_rehash(stored) {
             Some(self.hash_password(user.id, &password)?)
@@ -708,6 +739,48 @@ impl LocalAuthority {
             leak: is_current.then(|| self.offer_lookup(&password)).flatten(),
             upgraded,
         })
+    }
+
+    fn decoy_used(what: &str, from: Option<String>) -> Event {
+        tracing::error!(
+            what,
+            "somebody has used a decoy; they have been where it was left"
+        );
+        Event::new("system", "decoy.used", Outcome::Denied)
+            .ip(from)
+            .detail("decoy", what)
+    }
+
+    pub(super) fn check_decoy(
+        &self,
+        secret: String,
+        from: Option<String>,
+    ) -> Result<bool, Refusal> {
+        let Some(place) = self.decoys.place_of(&secret) else {
+            return Ok(false);
+        };
+        let event = Self::decoy_used("secret", from).detail("left_at", &place);
+        self.log(event)?;
+        Ok(true)
+    }
+
+    pub(super) fn bait(&self, address: String) -> Result<String, Refusal> {
+        let ip: IpAddr = address
+            .parse()
+            .map_err(|_| Refusal::Failed("not an address".into()))?;
+        let ip = match ip {
+            IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            IpAddr::V6(ip) => ip,
+        };
+        Ok(self.decoys.secret(Kind::ClientSecret, &Place::Given(ip)))
+    }
+
+    pub(super) fn decoy_account(&self) -> Result<UserId, Refusal> {
+        Ok(self.decoys.account())
+    }
+
+    pub(super) fn notices(&self) -> Result<Vec<iams_audit::Record>, Refusal> {
+        Ok(self.audit.take_notable())
     }
 
     pub(super) fn check_new_password(
@@ -1040,7 +1113,7 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("sign in to another organisation"));
         }
         let now = self.now();
-        if request.exp <= now || !user.is_active() || !user.accepts_token_issued_at(ticket.at) {
+        if request.exp <= now || !user.is_active() || !self.still_counts(&user, ticket.at) {
             return Err(Refusal::Expired);
         }
         let amr = how(&ticket);
@@ -1101,7 +1174,7 @@ impl LocalAuthority {
         if !same {
             return Err(Refusal::forbidden("issue tokens for somebody else"));
         }
-        if !user.is_active() || !user.accepts_token_issued_at(grant.auth_time) {
+        if !user.is_active() || !self.still_counts(user, grant.auth_time) {
             return Err(Refusal::Expired);
         }
         Ok(())
@@ -1346,7 +1419,7 @@ impl LocalAuthority {
         if (user.id, user.tenant_id) != (claims.sub, claims.tid) {
             return Err(Refusal::forbidden("use somebody else's access token"));
         }
-        if !user.is_active() || !user.accepts_token_issued_at(claims.iat) {
+        if !user.is_active() || !self.still_counts(user, claims.iat) {
             return Err(Refusal::Expired);
         }
         let genuine = |r: &Role| r.tenant_id == claims.tid && is_genuine(self.records_key(), r);
@@ -1530,7 +1603,7 @@ impl LocalAuthority {
                 if !changes.iter().all(ok) {
                     return too_far();
                 }
-                if !user.accepts_token_issued_at(ticket.at) {
+                if !self.still_counts(user, ticket.at) {
                     return Err(Refusal::Expired);
                 }
                 Ok(user.id.to_string())
@@ -1711,6 +1784,14 @@ impl LocalAuthority {
                 return Ok(after);
             }
             let by = self.may_change(&before, &after, &changes, &proof)?;
+            if self.decoys.is_account(before.id) && matches!(proof, Proof::Token(_)) {
+                let event = Self::decoy_used("account", None)
+                    .tenant(before.tenant_id)
+                    .target(before.id)
+                    .detail("username", &before.username)
+                    .detail("changed_by", &by);
+                self.log(event)?;
+            }
             let names: Vec<_> = changes.iter().map(ToString::to_string).collect();
             (by, names.join(", "))
         } else if matches!(proof, Proof::Setup) {
@@ -1848,7 +1929,9 @@ impl LocalAuthority {
         let claims: LinkClaims = self
             .open(LINK, &token)
             .ok_or_else(|| Refusal::Wrong("not a link from here".into()))?;
-        if self.now().saturating_sub(claims.t) >= LINK_TTL_SECS {
+        if self.now().saturating_sub(claims.t) >= LINK_TTL_SECS
+            || claims.t < self.rules.read().sign_ins_since
+        {
             return Err(Refusal::Expired);
         }
         Ok(claims)

@@ -654,7 +654,10 @@ async fn passwords_can_be_changed_without_showing_them_to_the_server() {
     };
     let counted = async || {
         let bob = bob().await;
-        (bob.failed_logins, bob.pending_attempts)
+        (
+            bob.known_attempts.failed_logins,
+            bob.known_attempts.pending_attempts,
+        )
     };
     assert_eq!(counted().await, (1, 0), "only the wrong one counts");
 

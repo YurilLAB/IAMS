@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use iams_audit::Outcome;
 use iams_core::ManualClock;
-use iams_core::model::TotpEnrollment;
+use iams_core::model::{Browser, TotpEnrollment};
 use iams_crypto::jwt::{self, JwtError, Validation};
 use iams_crypto::{b64, hash};
 use iams_mfa::{recovery, totp};
@@ -763,7 +763,7 @@ async fn totp_guessing_locks_the_account_even_with_the_password() {
     }
     assert!(locked, "TOTP brute force must trigger the account lockout");
     let user = h.p.store.user(h.user.id).await.unwrap().unwrap();
-    assert!(user.is_locked(h.clock.now_for_test()));
+    assert!(user.is_locked(Browser::New, h.clock.now_for_test()));
 }
 
 trait NowForTest {

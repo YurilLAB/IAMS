@@ -25,6 +25,7 @@
 
 use std::net::IpAddr;
 
+use iams_audit::Record;
 use iams_core::UserId;
 use iams_core::breached::Near;
 use iams_core::model::{OAuthClient, Role, User};
@@ -32,6 +33,7 @@ use iams_core::policy::PasswordProblem;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
 
+pub mod decoy;
 mod guarded;
 mod local;
 pub mod records;
@@ -327,6 +329,9 @@ pub struct LinkClaims {
     pub t: u64,
 }
 
+/// Why a password is wrong that was tried on a decoy.
+pub const DECOY: &str = "decoy";
+
 /// Answers questions. Implemented by [`LocalAuthority`] and by whoever passes
 /// questions on to one. The questions are methods of `dyn Authority`.
 pub trait Authority: std::fmt::Debug + Send + Sync {
@@ -415,6 +420,7 @@ questions! {
         which: Which,
         typed: Typed,
         flow: String,
+        from: Option<String>,
     ) -> Checked;
 
     /// Is this the password, and will the other one do in its place?
@@ -428,6 +434,19 @@ questions! {
 
     /// Is the password that was just checked on this part of a list?
     Leaked = is_leaked(id: String, near: Near) -> bool;
+
+    /// Is this one of the secrets that were left lying around for thieves? If
+    /// so, it is on record, with the address it came from.
+    Decoy = check_decoy(secret: String, from: Option<String>) -> bool;
+
+    /// A secret for whoever is at this address and looks for one. It is a decoy.
+    Bait = bait(address: String) -> String;
+
+    /// An ID for an account that is a decoy.
+    DecoyAccount = decoy_account() -> UserId;
+
+    /// What has happened since the last time that people should hear of.
+    Notices = notices() -> Vec<Record>;
 
     /// Is this the secret of an application? `derived` is what Argon2id makes of
     /// it (base64url).

@@ -10,8 +10,8 @@ use base64::Engine;
 use iams_crypto::hash::sha256;
 use iams_oidc::authority::Typing;
 use iams_oidc::discovery::{
-    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
-    PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
+    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
+    LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
@@ -246,6 +246,31 @@ pub fn second_factor(
     page(
         "Verify it's you",
         &format!("<h1>Two-step verification</h1>{body}"),
+    )
+}
+
+/// The password was right, but this browser is new. Ask for the code that is
+/// on its way by e-mail.
+pub fn email_code(client_name: &str, pending_id: &str, error: Option<&str>) -> String {
+    page(
+        "Check your e-mail",
+        &format!(
+            "<h1>Check your e-mail</h1>\
+             <p class=\"sub\">You haven't signed in with this browser before. Enter the code that \
+             was just sent to the e-mail address of your account to continue to \
+             <strong>{client}</strong>.</p>{err}\
+             <form method=\"post\" action=\"{LOGIN_CODE_PATH}\">\
+             <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
+             <label for=\"code\">Code</label>\
+             <input id=\"code\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" \
+             autofocus enterkeyhint=\"go\" required maxlength=\"32\" spellcheck=\"false\">\
+             <button type=\"submit\">Continue</button></form>\
+             <p class=\"note\">It can take a minute to arrive; look in your spam folder, too. Keep \
+             this page open. Only type the code here: nobody from support will ever ask for it.</p>",
+            client = esc(client_name),
+            err = error_block(error),
+            pending = esc(pending_id),
+        ),
     )
 }
 

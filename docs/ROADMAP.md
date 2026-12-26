@@ -38,6 +38,11 @@ property ships with a test proving it.
   e-mail with a "This wasn't me" page, and a segmented admin API (one area per
   token, mandatory MFA, change budget, optional listener of its own).
 
+- **v0.3, answers to attacks**: notices password attacks across many accounts and
+  addresses and reacts by itself, codes by e-mail for new browsers, separate tries for
+  known browsers instead of a lockout that strangers can trigger, decoy accounts and
+  secrets, mail to security contacts, and a setting that signs everybody out.
+
 ## v0.3: stronger authentication
 
 - Approval by a second administrator for the riskiest changes.
@@ -48,7 +53,7 @@ property ships with a test proving it.
 - Password reset by e-mail with single-use, short-lived tokens.
 - Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
   stop offering it.
-- Progressive delays and risk signals instead of hard lockout.
+- Share what one instance notices about an attack with the others.
 - Published container images for x86-64 and ARM64. Prometheus metrics.
 
 ## v0.4: sessions and federation

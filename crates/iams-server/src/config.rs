@@ -4,12 +4,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use iams_core::Permission;
 use iams_core::password::is_strong_enough;
 use iams_core::permission::builtin;
+use iams_core::{Clock, Permission, SystemClock};
 use iams_crypto::Algorithm;
+use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::{PasskeyPolicy, SignInAlerts};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// Whole configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +67,9 @@ pub struct EmailConfig {
     /// Which sign-ins to report.
     #[serde(default)]
     pub sign_in_alerts: SignInAlerts,
+    /// Who is told when IAMS is attacked, e.g. `["it@acme.example"]`.
+    #[serde(default)]
+    pub security_contacts: Vec<String>,
     /// Time zone for the times in messages, e.g. `Australia/Sydney`.
     #[serde(default = "default_time_zone")]
     pub time_zone: String,
@@ -209,6 +213,18 @@ pub struct SecurityConfig {
     pub lockout_max_failures: u32,
     /// Lock duration.
     pub lockout_secs: u64,
+    /// When a password alone is not enough in a browser that is new to an
+    /// account without a second factor.
+    pub new_browser_code: NewBrowserCode,
+    /// Wrong passwords for this many accounts within about 15 minutes are an
+    /// attack (0: never).
+    pub attack_accounts: u32,
+    /// Hand decoys to whoever looks for forgotten configuration files.
+    pub bait: bool,
+    /// Sign-ins from before this moment (RFC 3339) don't count any more. For
+    /// signing everybody out after a break-in.
+    #[serde(deserialize_with = "moment")]
+    pub sign_ins_since: u64,
     /// Whether users are offered, or must have, a passkey.
     pub passkeys: PasskeyPolicy,
     /// Minimum password length.
@@ -227,6 +243,16 @@ pub struct SecurityConfig {
     pub argon2_iterations: u32,
     /// Argon2id lanes.
     pub argon2_parallelism: u32,
+}
+
+/// `2026-12-26T14:30:00+11:00` as Unix time.
+fn moment<'de, D: Deserializer<'de>>(text: D) -> Result<u64, D::Error> {
+    let text = String::deserialize(text)?;
+    let moment = text.parse::<jiff::Timestamp>().ok();
+    let unix = moment.and_then(|t| u64::try_from(t.as_second()).ok());
+    unix.ok_or_else(|| {
+        serde::de::Error::custom("not a time with a time zone, like 2026-12-26T14:30:00+11:00")
+    })
 }
 
 impl Default for SecurityConfig {
@@ -252,6 +278,10 @@ impl Default for SecurityConfig {
             max_attempts_per_login: 5,
             lockout_max_failures: 5,
             lockout_secs: 900,
+            new_browser_code: NewBrowserCode::Always,
+            attack_accounts: 30,
+            bait: false,
+            sign_ins_since: 0,
             passkeys: PasskeyPolicy::Offer,
             password_min_length: 12,
             breached_passwords: BreachedPasswordsMode::Online,
@@ -521,6 +551,10 @@ impl Config {
             if e.from.parse::<lettre::message::Mailbox>().is_err() {
                 return bad("email.from must look like: Acme Security <security@acme.example>");
             }
+            let is_address = |a: &String| a.parse::<lettre::Address>().is_ok();
+            if !e.security_contacts.iter().all(is_address) {
+                return bad("email.security_contacts must be addresses like it@acme.example");
+            }
             if crate::when::time_zone(&e.time_zone).is_none() {
                 return bad("email.time_zone must be a name like Australia/Sydney or UTC");
             }
@@ -546,6 +580,13 @@ impl Config {
         }
         if s.admin_require_passkey && s.passkeys == PasskeyPolicy::Off {
             return bad("security.admin_require_passkey needs passkeys = \"offer\" or \"require\"");
+        }
+        if (1..5).contains(&s.attack_accounts) {
+            return bad("security.attack_accounts must be at least 5, or 0 for never");
+        }
+        if s.sign_ins_since > SystemClock.now() {
+            // Nobody could sign in until then.
+            return bad("security.sign_ins_since must not be in the future");
         }
         if s.password_min_length < 8 {
             return bad("security.password_min_length must be at least 8");
@@ -722,6 +763,8 @@ mod tests {
         assert_eq!((e.security, e.port()), (SmtpSecurity::StartTls, 587));
         assert_eq!(e.sign_in_alerts, SignInAlerts::NewDevice);
         assert_eq!(e.password_env, "IAMS_SMTP_PASSWORD");
+        assert!(e.security_contacts.is_empty());
+        assert!(parse(&format!("{ok}\nsecurity_contacts = [\"it@acme.example\"]")).is_ok());
         let e = parse(&format!("{ok}\nsecurity = \"tls\"")).unwrap().email;
         assert_eq!(e.unwrap().port(), 465);
         for bad in [
@@ -730,6 +773,8 @@ mod tests {
             format!("{ok}\npassword = \"hunter2\""),
             format!("{ok}\ntime_zone = \"Sydney\""),
             format!("{ok}\nsign_in_alerts = \"sometimes\""),
+            format!("{ok}\nsecurity_contacts = [\"it\"]"),
+            format!("{ok}\nsecurity_contacts = [\"IT <it@acme.example>\\r\\nBcc: x@y.example\"]"),
             "smtp_host = \"smtp.example.com\"\nfrom = \"nobody\"".into(),
             "from = \"a@b.example\"".into(),
         ] {
@@ -760,6 +805,33 @@ mod tests {
                 .unwrap()
                 .supports_passkeys()
         );
+    }
+
+    #[test]
+    fn answers_to_attacks() {
+        let with = |line: &str| Config::parse(&format!("{MIN}\n[security]\n{line}"));
+        let s = with("").unwrap().security;
+        assert_eq!(
+            (s.new_browser_code, s.attack_accounts),
+            (NewBrowserCode::Always, 30)
+        );
+        assert!(!s.bait && s.sign_ins_since == 0);
+        let s = with("new_browser_code = \"during-attacks\"")
+            .unwrap()
+            .security;
+        assert_eq!(s.new_browser_code, NewBrowserCode::DuringAttacks);
+        assert!(with("new_browser_code = \"sometimes\"").is_err());
+        assert!(with("attack_accounts = 0").is_ok());
+        assert!(with("attack_accounts = 1").is_err());
+
+        let since = |t: &str| with(&format!("sign_ins_since = \"{t}\""));
+        let s = since("2026-01-01T11:00:00+11:00").unwrap().security;
+        assert_eq!(s.sign_ins_since, 1_767_225_600);
+        // Which midnight?
+        assert!(since("2026-01-01T00:00:00").is_err());
+        assert!(since("yesterday").is_err());
+        let e = since("2999-01-01T00:00:00Z").unwrap_err().to_string();
+        assert!(e.contains("future"), "{e}");
     }
 
     #[test]

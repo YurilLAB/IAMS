@@ -8,7 +8,9 @@
 use async_trait::async_trait;
 
 use crate::ids::{TenantId, UserId};
-use crate::model::{AuthCode, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User};
+use crate::model::{
+    AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, Role, Tenant, User,
+};
 use crate::policy::LockoutPolicy;
 
 /// Storage errors.
@@ -83,6 +85,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn reserve_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError>;
@@ -91,14 +94,20 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn fail_login_attempt(
         &self,
         user: UserId,
+        from: Browser,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError>;
     /// Atomically give a reserved attempt back (credential was right, but
     /// sign-in continues with a second factor).
-    async fn release_login_attempt(&self, user: UserId) -> Result<(), StoreError>;
+    async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError>;
     /// Atomically reset sign-in failure counters after a complete sign-in.
-    async fn record_login_success(&self, user: UserId, now: u64) -> Result<(), StoreError>;
+    async fn record_login_success(
+        &self,
+        user: UserId,
+        from: Browser,
+        now: u64,
+    ) -> Result<(), StoreError>;
     /// All users of a tenant.
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError>;
 

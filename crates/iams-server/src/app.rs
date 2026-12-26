@@ -13,7 +13,7 @@ use iams_core::policy::PasswordProblem;
 use iams_oidc::Provider;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
-    INTROSPECT_PATH, JWKS_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
+    INTROSPECT_PATH, JWKS_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
     PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
 };
 use jiff::tz::TimeZone;
@@ -21,7 +21,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::http::ApiError;
 use crate::limits::{ChangeBudget, Cidr, RateLimiter};
-use crate::routes::{account, admin, oidc, security};
+use crate::routes::{account, admin, decoys, oidc, security};
 use crate::{html, http};
 
 /// Everything handlers need.
@@ -42,6 +42,8 @@ pub struct AppState {
     /// The admin API has a listener of its own ([`admin_router`]) and is not
     /// part of [`router`].
     pub separate_admin: bool,
+    /// Hand decoys to whoever looks for forgotten configuration files.
+    pub bait: bool,
     /// Time zone for times shown to people.
     pub time_zone: TimeZone,
 }
@@ -58,6 +60,7 @@ impl AppState {
             trusted_proxies: Vec::new(),
             admin_budget: None,
             separate_admin: false,
+            bait: false,
             time_zone: TimeZone::UTC,
         }
     }
@@ -101,7 +104,8 @@ impl AppState {
     }
 
     /// Name of the cookie by which a browser is recognised at the next
-    /// sign-in, so that only new ones raise an alert. It grants nothing.
+    /// sign-in. It doesn't sign anybody in. New browsers raise an alert, need
+    /// more than a password, and share the tries that strangers have.
     pub fn device_cookie_name(&self) -> &'static str {
         if self.secure_cookies {
             "__Host-iams_device"
@@ -126,6 +130,7 @@ pub fn router(state: Shared) -> Router {
         .route(AUTHORIZE_PATH, get(oidc::authorize))
         .route(LOGIN_PATH, post(oidc::login))
         .route(LOGIN_MFA_PATH, post(oidc::login_second_factor))
+        .route(LOGIN_CODE_PATH, post(oidc::login_email_code))
         .route(LOGIN_PASSKEY_PATH, post(oidc::login_passkey))
         .route(PASSKEY_REGISTER_PATH, post(oidc::register_passkey))
         .route(PASSKEY_CONTINUE_PATH, post(oidc::continue_after_passkey))
@@ -148,6 +153,11 @@ pub fn router(state: Shared) -> Router {
     if !state.separate_admin {
         routes = routes.nest("/admin/v1", admin::router());
     }
+    if state.bait {
+        for path in decoys::BAIT_PATHS {
+            routes = routes.route(path, get(decoys::bait));
+        }
+    }
     finish(routes, state)
 }
 
@@ -161,6 +171,7 @@ fn finish(routes: Router<Shared>, state: Shared) -> Router {
     routes
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(oidc::readyz))
+        .fallback(decoys::nowhere)
         .layer(middleware::map_response_with_state(
             state.clone(),
             http::security_headers,

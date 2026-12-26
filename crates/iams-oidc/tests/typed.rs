@@ -99,7 +99,7 @@ async fn alice(h: &H) -> User {
 /// Attempts that bring her closer to being locked out.
 async fn counted(h: &H) -> u32 {
     let user = alice(h).await;
-    user.failed_logins + user.pending_attempts
+    user.attempts.failed_logins + user.attempts.pending_attempts
 }
 
 /// Outcome, reason and the way it was sent for each password in the audit log.
@@ -312,7 +312,7 @@ async fn outdated_hashes_are_replaced_without_showing_the_new_one() {
     let typed = PASSWORD.into();
     let checked =
         h.p.authority
-            .check_password(user, Which::Current, typed, "f".into());
+            .check_password(user, Which::Current, typed, "f".into(), None);
     assert!(checked.unwrap().upgraded.unwrap().starts_with("$iams$"));
 }
 
@@ -364,7 +364,7 @@ async fn an_intruder_learns_no_more_than_the_server() {
     let asks = h.p.authority.clone();
     let check = |typed: Typed| {
         let user = Some(Box::new(h.user.clone()));
-        asks.check_password(user, Which::Current, typed, "f".into())
+        asks.check_password(user, Which::Current, typed, "f".into(), None)
     };
     // Without a list there is no reason to look anything up.
     assert!(check(PASSWORD.into()).unwrap().leak.is_none());
@@ -372,7 +372,7 @@ async fn an_intruder_learns_no_more_than_the_server() {
     h.apply_settings();
     let check = |typed: Typed| {
         let user = Some(Box::new(h.user.clone()));
-        asks.check_password(user, Which::Current, typed, "f".into())
+        asks.check_password(user, Which::Current, typed, "f".into(), None)
     };
     let prefix = LookupHash::of(PASSWORD).prefix();
     let everything = || Near::of(&[PASSWORD], prefix);

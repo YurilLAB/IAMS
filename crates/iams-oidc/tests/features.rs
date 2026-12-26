@@ -53,7 +53,7 @@ async fn introspection_describes_live_access_tokens_to_same_tenant_resource_serv
     let rs = add_resource_server(&h, h.user.tenant_id, "api").await;
     let tokens = sign_in_web(&h, "openid email offline_access").await;
     let v =
-        h.p.introspect(introspect_req(&tokens.access_token), Some(rs.clone()))
+        h.p.introspect(introspect_req(&tokens.access_token), Some(rs.clone()), None)
             .await
             .unwrap();
     assert_eq!(v["active"], true);
@@ -69,7 +69,7 @@ async fn introspection_describes_live_access_tokens_to_same_tenant_resource_serv
         tokens.refresh_token.as_deref().unwrap(),
     ] {
         let v =
-            h.p.introspect(introspect_req(t), Some(rs.clone()))
+            h.p.introspect(introspect_req(t), Some(rs.clone()), None)
                 .await
                 .unwrap();
         assert_eq!(v, serde_json::json!({"active": false}), "{t}");
@@ -79,6 +79,7 @@ async fn introspection_describes_live_access_tokens_to_same_tenant_resource_serv
         h.p.introspect(
             introspect_req(tokens.refresh_token.as_deref().unwrap()),
             web_creds(&h),
+            None,
         )
         .await
         .unwrap();
@@ -99,7 +100,7 @@ async fn introspection_is_tenant_isolated_and_needs_a_confidential_client() {
     let foreign_rs = add_resource_server(&h, other.id, "globex-api").await;
     let tokens = sign_in_web(&h, "openid").await;
     let v =
-        h.p.introspect(introspect_req(&tokens.access_token), Some(foreign_rs))
+        h.p.introspect(introspect_req(&tokens.access_token), Some(foreign_rs), None)
             .await
             .unwrap();
     assert_eq!(v["active"], false, "another tenant must learn nothing");
@@ -111,6 +112,7 @@ async fn introspection_is_tenant_isolated_and_needs_a_confidential_client() {
                 client_id: Some("spa".into()),
                 ..IntrospectRequest::default()
             },
+            None,
             None,
         )
         .await;
@@ -138,7 +140,7 @@ async fn revoking_sessions_kills_existing_access_tokens() {
         BearerError::Revoked
     );
     let v =
-        h.p.introspect(introspect_req(&tokens.access_token), Some(rs))
+        h.p.introspect(introspect_req(&tokens.access_token), Some(rs), None)
             .await
             .unwrap();
     assert_eq!(v["active"], false);
@@ -169,7 +171,7 @@ async fn introspection_reports_consumed_refresh_tokens_inactive() {
     .await
     .unwrap();
     let v =
-        h.p.introspect(introspect_req(&rt), web_creds(&h))
+        h.p.introspect(introspect_req(&rt), web_creds(&h), None)
             .await
             .unwrap();
     assert_eq!(v["active"], false);

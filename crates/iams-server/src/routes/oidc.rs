@@ -9,7 +9,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use iams_crypto::random;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::introspect::IntrospectRequest;
-use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
+use iams_oidc::login::{EmailCodeForm, LoginOutcome, PasswordForm, SecondFactorForm};
 use iams_oidc::passkey::{ContinueForm, PasskeyForm, PasskeySetupForm};
 use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, parse_basic};
 use serde_json::json;
@@ -58,8 +58,8 @@ fn flow_cookie(s: &Shared, value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// Remembers this browser, so that only sign-ins from new ones raise an
-/// alert. `Lax`, unlike the flow cookie: applications on other sites send
+/// Remembers this browser, see [`crate::app::AppState::device_cookie_name`].
+/// `Lax`, unlike the flow cookie: applications on other sites send
 /// people here, and the cookie has to come along. 400 days is the most that
 /// browsers allow; it is renewed at every sign-in.
 fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
@@ -105,9 +105,7 @@ pub async fn authorize(
                 header::SET_COOKIE,
                 flow_cookie(&s, &flow_secret, s.provider.config.login_ttl),
             );
-            if s.provider.alerts.is_some()
-                && let Some(c) = device_cookie(&s, cookie(&headers, s.device_cookie_name()))
-            {
+            if let Some(c) = device_cookie(&s, cookie(&headers, s.device_cookie_name())) {
                 res.headers_mut().append(header::SET_COOKIE, c);
             }
             res
@@ -166,6 +164,19 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
                 )),
             )
                 .into_response()
+        }
+        LoginOutcome::EmailCodeForm {
+            pending_id,
+            client_name,
+            error,
+        } => {
+            let status = if error.is_some() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::OK
+            };
+            let page = html::email_code(&client_name, &pending_id, error);
+            (status, Html(page)).into_response()
         }
         LoginOutcome::PasskeySetup {
             pending_id,
@@ -239,6 +250,28 @@ pub async fn login_second_factor(
     match s
         .provider
         .submit_second_factor(form, flow.as_deref(), visitor)
+        .await
+    {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+/// `POST /login/code`
+pub async fn login_email_code(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    headers: HeaderMap,
+    form: Result<Form<EmailCodeForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s
+        .provider
+        .submit_email_code(form, flow.as_deref(), visitor)
         .await
     {
         Ok(outcome) => login_response(&s, outcome),
@@ -425,6 +458,7 @@ pub async fn userinfo(State(s): State<Shared>, credentials: Credentials) -> Resp
 /// `POST /introspect` (RFC 7662)
 pub async fn introspect(
     State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     form: Result<Form<IntrospectRequest>, FormRejection>,
 ) -> Response {
@@ -433,7 +467,7 @@ pub async fn introspect(
         Err(rejection) => return bad_form(&rejection),
     };
     let basic = authorization(&headers).and_then(parse_basic);
-    match s.provider.introspect(req, basic).await {
+    match s.provider.introspect(req, basic, ip.as_deref()).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => oauth_error_response(e),
     }

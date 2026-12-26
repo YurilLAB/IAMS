@@ -79,6 +79,76 @@ pub struct KnownDevice {
     pub last_seen: u64,
 }
 
+/// Where an attempt to sign in comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Browser {
+    /// The user has completed a sign-in with it before.
+    Known,
+    /// Any other. It may be the owner's new phone, or anybody.
+    New,
+}
+
+/// Attempts to sign in, for the lockout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempts {
+    /// Failed credential checks since the last complete sign-in.
+    pub failed_logins: u32,
+    /// Credential checks reserved but not yet finished (in flight).
+    #[serde(default)]
+    pub pending_attempts: u32,
+    /// When the most recent attempt was reserved; in-flight reservations
+    /// older than [`PENDING_ATTEMPT_TTL`] are treated as abandoned.
+    #[serde(default)]
+    pub pending_since: Option<u64>,
+    /// Locked out until this Unix time.
+    pub locked_until: Option<u64>,
+}
+
+impl Attempts {
+    fn is_locked(&self, now: u64) -> bool {
+        self.locked_until.is_some_and(|until| now < until)
+    }
+
+    fn reserve(&mut self, now: u64, policy: &LockoutPolicy) -> bool {
+        if self.locked_until.is_some_and(|until| now >= until) {
+            self.locked_until = None;
+            self.failed_logins = 0;
+        }
+        if self
+            .pending_since
+            .is_some_and(|t| now.saturating_sub(t) > PENDING_ATTEMPT_TTL)
+        {
+            // Reservations whose request never finished (crash, timeout).
+            self.pending_attempts = 0;
+            self.pending_since = None;
+        }
+        if self.is_locked(now)
+            || self.failed_logins.saturating_add(self.pending_attempts) >= policy.max_failures
+        {
+            return false;
+        }
+        self.pending_attempts += 1;
+        self.pending_since = Some(now);
+        true
+    }
+
+    fn finish(&mut self) {
+        self.pending_attempts = self.pending_attempts.saturating_sub(1);
+        if self.pending_attempts == 0 {
+            self.pending_since = None;
+        }
+    }
+
+    fn fail(&mut self, now: u64, policy: &LockoutPolicy) {
+        self.finish();
+        self.failed_logins = self.failed_logins.saturating_add(1);
+        if self.failed_logins >= policy.max_failures {
+            self.locked_until = Some(now.saturating_add(policy.lock_secs));
+            self.failed_logins = 0;
+        }
+    }
+}
+
 /// Wrong passwords allowed per hour on the page a security alert links to.
 pub const MAX_LINK_PROOFS: u32 = 5;
 const LINK_PROOF_WINDOW: u64 = 60 * 60;
@@ -197,17 +267,13 @@ pub struct User {
     pub roles: BTreeSet<RoleId>,
     /// Second factors.
     pub mfa: MfaState,
-    /// Failed credential checks since the last complete sign-in.
-    pub failed_logins: u32,
-    /// Credential checks reserved but not yet finished (in flight).
+    /// Attempts from browsers that this user has never signed in with.
+    #[serde(flatten)]
+    pub attempts: Attempts,
+    /// Attempts from [`User::known_devices`]. Counted apart, so that strangers
+    /// can't lock the owner out.
     #[serde(default)]
-    pub pending_attempts: u32,
-    /// When the most recent attempt was reserved; in-flight reservations
-    /// older than [`PENDING_ATTEMPT_TTL`] are treated as abandoned.
-    #[serde(default)]
-    pub pending_since: Option<u64>,
-    /// Locked out until this Unix time.
-    pub locked_until: Option<u64>,
+    pub known_attempts: Attempts,
     /// Access tokens issued before this Unix time are no longer accepted.
     /// Moved forward by disabling, password change, MFA reset and "sign out
     /// everywhere", which makes JWT access tokens revocable in practice.
@@ -253,10 +319,8 @@ impl User {
             status: UserStatus::Active,
             roles: BTreeSet::new(),
             mfa: MfaState::default(),
-            failed_logins: 0,
-            pending_attempts: 0,
-            pending_since: None,
-            locked_until: None,
+            attempts: Attempts::default(),
+            known_attempts: Attempts::default(),
             tokens_valid_after: 0,
             known_devices: Vec::new(),
             previous_password: None,
@@ -364,98 +428,81 @@ impl User {
 
     /// Clear lockout state (administrative unlock).
     pub fn unlock(&mut self, now: u64) {
-        self.failed_logins = 0;
-        self.pending_attempts = 0;
-        self.pending_since = None;
-        self.locked_until = None;
+        self.attempts = Attempts::default();
+        self.known_attempts = Attempts::default();
         self.updated_at = now;
     }
 
-    /// Whether sign-in is currently blocked by the lockout policy.
-    pub fn is_locked(&self, now: u64) -> bool {
-        self.locked_until.is_some_and(|until| now < until)
+    fn attempts_from(&mut self, browser: Browser) -> &mut Attempts {
+        match browser {
+            Browser::Known => &mut self.known_attempts,
+            Browser::New => &mut self.attempts,
+        }
+    }
+
+    /// Whether the lockout policy currently blocks signing in from there.
+    pub fn is_locked(&self, browser: Browser, now: u64) -> bool {
+        match browser {
+            Browser::Known => self.known_attempts.is_locked(now),
+            Browser::New => self.attempts.is_locked(now),
+        }
     }
 
     /// Spend one attempt from the lockout budget **before** checking a
     /// credential. Returns `false` (and changes nothing) when the account is
     /// locked or the budget is used up by failures plus checks in flight.
     ///
-    /// Invariant: `failed_logins + pending_attempts <= max_failures`. With a
+    /// Invariant, for known and for new browsers:
+    /// `failed_logins + pending_attempts <= max_failures`. With a
     /// budget of 5, at most 5 credential checks can ever be outstanding or
     /// failed before the account locks, however requests interleave, and a
     /// successful sign-in forgives past failures without forgetting checks
     /// that are still running.
-    pub fn reserve_attempt(&mut self, now: u64, policy: &LockoutPolicy) -> bool {
-        if self.locked_until.is_some_and(|until| now >= until) {
-            self.locked_until = None;
-            self.failed_logins = 0;
+    pub fn reserve_attempt(&mut self, from: Browser, now: u64, policy: &LockoutPolicy) -> bool {
+        let ok = self.attempts_from(from).reserve(now, policy);
+        if ok {
+            self.updated_at = now;
         }
-        if self
-            .pending_since
-            .is_some_and(|t| now.saturating_sub(t) > PENDING_ATTEMPT_TTL)
-        {
-            // Reservations whose request never finished (crash, timeout).
-            self.pending_attempts = 0;
-            self.pending_since = None;
-        }
-        if self.is_locked(now)
-            || self.failed_logins.saturating_add(self.pending_attempts) >= policy.max_failures
-        {
-            return false;
-        }
-        self.pending_attempts += 1;
-        self.pending_since = Some(now);
-        self.updated_at = now;
-        true
-    }
-
-    fn finish_attempt(&mut self) {
-        self.pending_attempts = self.pending_attempts.saturating_sub(1);
-        if self.pending_attempts == 0 {
-            self.pending_since = None;
-        }
+        ok
     }
 
     /// The reserved attempt failed: count it, and lock the account once the
     /// budget is spent.
-    pub fn fail_attempt(&mut self, now: u64, policy: &LockoutPolicy) {
-        self.finish_attempt();
-        self.failed_logins = self.failed_logins.saturating_add(1);
-        if self.failed_logins >= policy.max_failures {
-            self.locked_until = Some(now.saturating_add(policy.lock_secs));
-            self.failed_logins = 0;
-        }
+    pub fn fail_attempt(&mut self, from: Browser, now: u64, policy: &LockoutPolicy) {
+        self.attempts_from(from).fail(now, policy);
         self.updated_at = now;
     }
 
     /// The reserved attempt succeeded but sign-in is not finished yet (a
     /// second factor is still required): give the attempt back without
     /// forgiving earlier failures.
-    pub fn release_attempt(&mut self) {
-        self.finish_attempt();
+    pub fn release_attempt(&mut self, from: Browser) {
+        self.attempts_from(from).finish();
     }
 
     /// Reserve and immediately fail an attempt (convenience for callers that
     /// verify synchronously).
-    pub fn record_failed_login(&mut self, now: u64, policy: &LockoutPolicy) {
-        if self.reserve_attempt(now, policy) {
-            self.fail_attempt(now, policy);
+    pub fn record_failed_login(&mut self, from: Browser, now: u64, policy: &LockoutPolicy) {
+        if self.reserve_attempt(from, now, policy) {
+            self.fail_attempt(from, now, policy);
         }
     }
 
     /// A password and a passkey both checked out: forgive past failures.
     /// Unlike [`User::record_successful_login`] this finishes no reservation,
     /// because checking a passkey never takes one.
-    pub fn forgive_failures(&mut self) {
-        self.failed_logins = 0;
+    pub fn forgive_failures(&mut self, from: Browser) {
+        self.attempts_from(from).failed_logins = 0;
     }
 
-    /// A reserved attempt completed a full sign-in: forgive past failures
-    /// (checks still in flight stay counted).
-    pub fn record_successful_login(&mut self, now: u64) {
-        self.finish_attempt();
-        self.failed_logins = 0;
-        self.locked_until = None;
+    /// A reserved attempt completed a full sign-in: forgive past failures there
+    /// (checks still in flight stay counted). Those from elsewhere may be
+    /// somebody else's.
+    pub fn record_successful_login(&mut self, from: Browser, now: u64) {
+        let attempts = self.attempts_from(from);
+        attempts.finish();
+        attempts.failed_logins = 0;
+        attempts.locked_until = None;
         self.updated_at = now;
     }
 }
@@ -546,6 +593,19 @@ pub enum LoginStage {
         #[serde(default)]
         ticket: String,
     },
+    /// Password accepted, but from a browser that the account doesn't know;
+    /// waiting for the code that was sent by e-mail.
+    EmailCode {
+        /// The authenticated user.
+        user_id: UserId,
+        /// As in [`LoginStage::SecondFactor`].
+        password_at: u64,
+        /// As in [`LoginStage::SecondFactor`].
+        ticket: String,
+        /// Fingerprint of the code together with the flow cookie, which isn't
+        /// stored anywhere. The code alone would be too easy to find.
+        code: String,
+    },
     /// Fully signed in; the browser is being offered (or told) to register a
     /// passkey before returning to the application.
     PasskeySetup {
@@ -566,9 +626,8 @@ impl LoginStage {
     /// time.
     pub fn same_step(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::SecondFactor { user_id: a, .. }, Self::SecondFactor { user_id: b, .. }) => {
-                a == b
-            }
+            (Self::SecondFactor { user_id: a, .. }, Self::SecondFactor { user_id: b, .. })
+            | (Self::EmailCode { user_id: a, .. }, Self::EmailCode { user_id: b, .. }) => a == b,
             (
                 Self::PasskeySetup {
                     user_id: a,
@@ -697,6 +756,9 @@ pub struct RefreshToken {
 mod tests {
     use super::*;
 
+    const NEW: Browser = Browser::New;
+    const KNOWN: Browser = Browser::Known;
+
     #[test]
     fn lockout_cycle() {
         let policy = LockoutPolicy {
@@ -704,18 +766,18 @@ mod tests {
             lock_secs: 100,
         };
         let mut u = User::new(TenantId::generate(), "alice".into(), 0);
-        u.record_failed_login(10, &policy);
-        u.record_failed_login(11, &policy);
-        assert!(!u.is_locked(11));
-        u.record_failed_login(12, &policy);
-        assert!(u.is_locked(12));
-        assert!(u.is_locked(111));
-        assert!(!u.is_locked(112));
-        u.record_failed_login(200, &policy);
-        assert_eq!(u.locked_until, None);
-        assert_eq!(u.failed_logins, 1);
-        u.record_successful_login(201);
-        assert_eq!(u.failed_logins, 0);
+        u.record_failed_login(NEW, 10, &policy);
+        u.record_failed_login(NEW, 11, &policy);
+        assert!(!u.is_locked(NEW, 11));
+        u.record_failed_login(NEW, 12, &policy);
+        assert!(u.is_locked(NEW, 12));
+        assert!(u.is_locked(NEW, 111));
+        assert!(!u.is_locked(NEW, 112));
+        u.record_failed_login(NEW, 200, &policy);
+        assert_eq!(u.attempts.locked_until, None);
+        assert_eq!(u.attempts.failed_logins, 1);
+        u.record_successful_login(NEW, 201);
+        assert_eq!(u.attempts.failed_logins, 0);
     }
 
     #[test]
@@ -726,25 +788,25 @@ mod tests {
         };
         let mut u = User::new(TenantId::generate(), "alice".into(), 0);
         // Three checks may be in flight; the fourth is refused up front.
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(!u.reserve_attempt(10, &policy));
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(!u.reserve_attempt(NEW, 10, &policy));
         // One turns out correct and completes sign-in: past failures are
         // forgiven but the two checks still running stay counted.
-        u.record_successful_login(10);
-        assert_eq!(u.pending_attempts, 2);
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(!u.reserve_attempt(10, &policy));
+        u.record_successful_login(NEW, 10);
+        assert_eq!(u.attempts.pending_attempts, 2);
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(!u.reserve_attempt(NEW, 10, &policy));
         // The rest fail: the account locks.
-        u.fail_attempt(11, &policy);
-        u.fail_attempt(11, &policy);
-        u.fail_attempt(11, &policy);
-        assert!(u.is_locked(11));
-        assert!(!u.reserve_attempt(50, &policy));
+        u.fail_attempt(NEW, 11, &policy);
+        u.fail_attempt(NEW, 11, &policy);
+        u.fail_attempt(NEW, 11, &policy);
+        assert!(u.is_locked(NEW, 11));
+        assert!(!u.reserve_attempt(NEW, 50, &policy));
         // After the lock expires there is a full budget again.
-        assert!(u.reserve_attempt(111, &policy));
-        assert_eq!(u.pending_attempts, 1);
+        assert!(u.reserve_attempt(NEW, 111, &policy));
+        assert_eq!(u.attempts.pending_attempts, 1);
     }
 
     #[test]
@@ -754,13 +816,59 @@ mod tests {
             lock_secs: 100,
         };
         let mut u = User::new(TenantId::generate(), "alice".into(), 0);
-        u.record_failed_login(10, &policy);
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(u.reserve_attempt(10, &policy));
-        u.forgive_failures();
-        assert_eq!((u.failed_logins, u.pending_attempts), (0, 2));
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(!u.reserve_attempt(10, &policy));
+        u.record_failed_login(NEW, 10, &policy);
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        u.forgive_failures(NEW);
+        assert_eq!(
+            (u.attempts.failed_logins, u.attempts.pending_attempts),
+            (0, 2)
+        );
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(!u.reserve_attempt(NEW, 10, &policy));
+    }
+
+    #[test]
+    fn strangers_do_not_lock_the_owner_out() {
+        let policy = LockoutPolicy {
+            max_failures: 2,
+            lock_secs: 100,
+        };
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        for _ in 0..3 {
+            u.record_failed_login(NEW, 10, &policy);
+        }
+        assert!(u.is_locked(NEW, 10) && !u.is_locked(KNOWN, 10));
+        // Signing in gives the strangers no more tries.
+        assert!(u.reserve_attempt(KNOWN, 11, &policy));
+        u.record_successful_login(KNOWN, 11);
+        assert!(!u.reserve_attempt(NEW, 11, &policy));
+        // Whoever has one of the owner's browsers has no more tries than that.
+        for _ in 0..3 {
+            u.record_failed_login(KNOWN, 12, &policy);
+        }
+        assert!(!u.reserve_attempt(KNOWN, 12, &policy));
+        // An administrator unlocks both.
+        u.unlock(13);
+        assert!(u.reserve_attempt(NEW, 13, &policy) && u.reserve_attempt(KNOWN, 13, &policy));
+    }
+
+    #[test]
+    fn counters_from_before_known_browsers_still_load() {
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        u.attempts.failed_logins = 4;
+        u.attempts.locked_until = Some(9);
+        let mut json = serde_json::to_value(&u).unwrap();
+        // Where they have always been.
+        assert_eq!(
+            (&json["failed_logins"], &json["locked_until"]),
+            (&4.into(), &9.into())
+        );
+        json.as_object_mut()
+            .unwrap()
+            .remove("known_attempts")
+            .unwrap();
+        assert_eq!(serde_json::from_value::<User>(json).unwrap(), u);
     }
 
     #[test]
@@ -779,12 +887,12 @@ mod tests {
             lock_secs: 100,
         };
         let mut u = User::new(TenantId::generate(), "alice".into(), 0);
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(u.reserve_attempt(10, &policy));
-        assert!(!u.reserve_attempt(10 + PENDING_ATTEMPT_TTL, &policy));
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(u.reserve_attempt(NEW, 10, &policy));
+        assert!(!u.reserve_attempt(NEW, 10 + PENDING_ATTEMPT_TTL, &policy));
         // A crashed request must not shrink the budget forever.
-        assert!(u.reserve_attempt(11 + PENDING_ATTEMPT_TTL, &policy));
-        assert!(!u.is_locked(11 + PENDING_ATTEMPT_TTL));
+        assert!(u.reserve_attempt(NEW, 11 + PENDING_ATTEMPT_TTL, &policy));
+        assert!(!u.is_locked(NEW, 11 + PENDING_ATTEMPT_TTL));
     }
 
     #[test]

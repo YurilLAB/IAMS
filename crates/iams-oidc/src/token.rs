@@ -9,7 +9,7 @@ use iams_crypto::{Secret, hash};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{FreshRefreshToken, Refusal, Sender, Tokens, reason};
+use crate::authority::{DECOY, FreshRefreshToken, Refusal, Sender, Tokens, reason};
 use crate::{ADMIN_SCOPES, Provider, ProviderError, parse_scopes};
 
 /// Form body of a token request.
@@ -205,17 +205,6 @@ fn valid_verifier(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
-/// Whether a sign-in made at `auth_time` can still be turned into tokens.
-///
-/// Signing a user out revokes the refresh tokens that exist at that moment.
-/// A code not yet redeemed, or a refresh racing with the sign-out, would slip
-/// through, so the time of the sign-in itself is checked as well.
-fn still_valid(user: &User, client: &OAuthClient, auth_time: u64) -> bool {
-    user.is_active()
-        && user.tenant_id == client.tenant_id
-        && user.accepts_token_issued_at(auth_time)
-}
-
 impl Provider {
     /// Authenticate the calling client.
     pub async fn authenticate_client(
@@ -223,6 +212,7 @@ impl Provider {
         client_id: Option<&str>,
         client_secret: Option<&str>,
         basic: Option<BasicCredentials>,
+        from: Option<&str>,
     ) -> Result<OAuthClient, TokenError> {
         let via_basic = basic.is_some();
         let (id, secret) = match (basic, client_secret) {
@@ -244,32 +234,47 @@ impl Provider {
                 (id.to_string(), secret.map(Secret::from))
             }
         };
-        let fail = |reason: &str| -> Result<OAuthClient, TokenError> {
+        let fail = |reason: &str, secret: Option<Secret>| -> Result<OAuthClient, TokenError> {
+            let decoy = match secret {
+                Some(secret) => self.is_decoy(&secret, from)?,
+                None => false,
+            };
+            let reason = if decoy { DECOY } else { reason };
             self.record(
                 Event::new(
                     id.chars().take(128).collect::<String>(),
                     "oauth.client_auth",
                     Outcome::Failure,
                 )
+                .ip(from.map(String::from))
                 .detail("reason", reason),
             )?;
             Err(OAuthError::invalid_client(via_basic).into())
         };
         let Some(client) = self.store.client(&id).await? else {
-            return fail("unknown_client");
+            return fail("unknown_client", secret);
         };
         match (&client.kind, secret) {
             (ClientKind::Public, None) => Ok(client),
-            (ClientKind::Public, Some(_)) => fail("secret_sent_by_public_client"),
-            (ClientKind::Confidential { .. }, None) => fail("missing_secret"),
+            (ClientKind::Public, secret) => fail("secret_sent_by_public_client", secret),
+            (ClientKind::Confidential { .. }, None) => fail("missing_secret", None),
             (ClientKind::Confidential { secret_hash }, Some(s)) => {
                 if self.check_client_secret(&client, secret_hash, &s).await? {
                     Ok(client)
                 } else {
-                    fail("bad_secret")
+                    fail("bad_secret", Some(s))
                 }
             }
         }
+    }
+
+    /// Whether a sign-in made at `auth_time` can still be turned into tokens.
+    ///
+    /// Signing a user out revokes the refresh tokens that exist at that moment.
+    /// A code not yet redeemed, or a refresh racing with the sign-out, would slip
+    /// through, so the time of the sign-in itself is checked as well.
+    fn still_valid(&self, user: &User, client: &OAuthClient, auth_time: u64) -> bool {
+        user.is_active() && user.tenant_id == client.tenant_id && self.still_counts(user, auth_time)
     }
 
     /// Token endpoint.
@@ -293,6 +298,7 @@ impl Provider {
                 req.client_id.as_deref(),
                 req.client_secret.as_deref(),
                 basic,
+                sender.ip.as_deref(),
             )
             .await?;
         match req.grant_type.as_deref() {
@@ -379,7 +385,7 @@ impl Provider {
             .store
             .user(issued.user_id)
             .await?
-            .filter(|u| still_valid(u, client, issued.auth_time))
+            .filter(|u| self.still_valid(u, client, issued.auth_time))
             .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
         let tokens = self.authority.redeem_code(
@@ -429,6 +435,7 @@ impl Provider {
         {
             Redemption::Fresh(t) => t,
             Redemption::Missing => {
+                self.is_decoy(presented, ip.as_deref())?;
                 return Err(OAuthError::invalid_grant("unknown refresh token").into());
             }
             Redemption::Replayed(t) => {
@@ -485,7 +492,7 @@ impl Provider {
             .store
             .user(rt.user_id)
             .await?
-            .filter(|u| still_valid(u, client, rt.auth_time))
+            .filter(|u| self.still_valid(u, client, rt.auth_time))
             .ok_or(OAuthError::invalid_grant("sign-in is no longer valid"))?;
 
         let for_admins = rt.scopes.iter().any(|s| ADMIN_SCOPES.contains(&&**s));
@@ -591,6 +598,7 @@ impl Provider {
                 req.client_id.as_deref(),
                 req.client_secret.as_deref(),
                 basic,
+                ip.as_deref(),
             )
             .await?;
         let Some(token) = req.token.as_deref() else {

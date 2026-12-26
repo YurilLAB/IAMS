@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use iams_core::model::{Role, User, UserStatus};
+use iams_core::model::{Browser, Role, User, UserStatus};
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Permission, RoleId, TenantId, rbac, validate};
 use proptest::prelude::*;
@@ -98,29 +98,31 @@ proptest! {
     /// plus checks in flight never exceed the budget, and a locked account
     /// admits no checks at all.
     #[test]
-    fn lockout_budget_is_never_exceeded(ops in prop::collection::vec(0u8..4, 0..80), max in 1u32..6) {
+    fn lockout_budget_is_never_exceeded(ops in prop::collection::vec(0u8..4, 0..80), max in 1u32..6, known: bool) {
         let policy = LockoutPolicy { max_failures: max, lock_secs: 1_000 };
         let mut u = User::new(TenantId::generate(), "u".into(), 0);
+        let from = if known { Browser::Known } else { Browser::New };
         let mut outstanding = 0u32;
         let mut failures = 0u32;
         let now = 10;
         for op in ops {
             match op {
-                0 => if u.reserve_attempt(now, &policy) { outstanding += 1; } else {
-                    prop_assert!(u.is_locked(now) || failures + outstanding >= max);
+                0 => if u.reserve_attempt(from, now, &policy) { outstanding += 1; } else {
+                    prop_assert!(u.is_locked(from, now) || failures + outstanding >= max);
                 },
                 1 if outstanding > 0 => {
                     outstanding -= 1;
-                    u.fail_attempt(now, &policy);
-                    failures = if u.is_locked(now) { 0 } else { failures + 1 };
+                    u.fail_attempt(from, now, &policy);
+                    failures = if u.is_locked(from, now) { 0 } else { failures + 1 };
                 }
-                2 if outstanding > 0 => { outstanding -= 1; u.record_successful_login(now); failures = 0; }
-                3 if outstanding > 0 => { outstanding -= 1; u.release_attempt(); }
+                2 if outstanding > 0 => { outstanding -= 1; u.record_successful_login(from, now); failures = 0; }
+                3 if outstanding > 0 => { outstanding -= 1; u.release_attempt(from); }
                 _ => {}
             }
-            prop_assert_eq!(u.pending_attempts, outstanding);
+            let counted = if known { &u.known_attempts } else { &u.attempts };
+            prop_assert_eq!(counted.pending_attempts, outstanding);
             prop_assert!(failures + outstanding <= max, "failures {} + in flight {} > budget {}", failures, outstanding, max);
-            if u.is_locked(now) { prop_assert!(!u.clone().reserve_attempt(now, &policy)); }
+            if u.is_locked(from, now) { prop_assert!(!u.clone().reserve_attempt(from, now, &policy)); }
         }
     }
 

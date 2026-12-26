@@ -54,7 +54,12 @@ struct Site {
     as_root: bool,
     /// Start everything as if this kernel had no Landlock.
     old_kernel: bool,
+    /// Where Alice's mail arrives.
+    inbox: Mutex<Inbox>,
 }
+
+/// Messages, as they were sent.
+type Inbox = Arc<Mutex<Vec<String>>>;
 
 struct Running {
     child: Child,
@@ -93,6 +98,7 @@ impl Site {
             env: BTreeMap::new(),
             as_root: false,
             old_kernel: false,
+            inbox: Mutex::default(),
         };
         site.folder("");
         site
@@ -290,7 +296,23 @@ impl Site {
         let sealed = seal(&key, TYPED_PASSWORD, challenge.as_bytes(), text.as_bytes());
         let sealed = b64::encode(sealed);
         let login = format!("pending={flow}&username=alice&sealed={sealed}");
+        let codes = || {
+            let inbox = self.inbox.lock().unwrap().clone();
+            let inbox = inbox.lock().unwrap();
+            let codes = inbox.iter().filter(|m| m.contains("Code: "));
+            codes
+                .map(|m| between(m, "Code: ", "\n").to_string())
+                .collect::<Vec<_>>()
+        };
+        let before = codes().len();
         let mut done = self.send("POST", "/login", &headers, &login);
+        if done.body.contains("/login/code") {
+            // This browser forgets who it has been.
+            let code = wait_for("code", || codes().get(before).cloned());
+            let flow = between(&done.body, "name=\"pending\" value=\"", "\"");
+            let answer = format!("pending={flow}&code={code}");
+            done = self.send("POST", "/login/code", &headers, &answer);
+        }
         if let Some(seed) = seed {
             assert!(done.body.contains("/login/mfa"), "{}", done.body);
             let flow = between(&done.body, "name=\"pending\" value=\"", "\"");
@@ -425,7 +447,7 @@ fn have_own_root() -> bool {
 }
 
 /// A mail server that keeps the messages it is sent.
-fn mail_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+fn mail_server() -> (u16, Inbox) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -503,7 +525,8 @@ fn assert_confined(running: &Running) {
 }
 
 /// Everything a server does all day, on an isolated one.
-fn a_day_at_work(site: &Site, inbox: &Mutex<Vec<String>>) {
+fn a_day_at_work(site: &Site, inbox: &Inbox) {
+    *site.inbox.lock().unwrap() = inbox.clone();
     let running = site.start();
     assert_confined(&running);
 
@@ -1269,4 +1292,128 @@ fn the_server_does_not_have_the_keys() {
         "the search doesn't work: {keeper:?}"
     );
     assert_eq!(server, [0; 4], "copies of the keys");
+}
+
+/// The whole way with the real program: passwords are tried on many accounts
+/// from many addresses, then a secret that was left as a decoy. The key keeper
+/// sees it, and the right people get mail.
+#[test]
+fn an_attack_is_noticed_and_reported() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\", \"boss@acme.example\"]";
+    let site = Site::new(
+        "trusted_proxies = [\"127.0.0.1\"]",
+        &format!("{QUICK}\nbait = true\n{}{contacts}\n", email(smtp)),
+    );
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(
+        ok && said.contains("attacks: reported to it@acme.example, boss@"),
+        "{said}"
+    );
+    let running = site.start();
+    let (ok, said) = site.run(&["decoy", "secret", "--place", "old wiki"]);
+    assert!(!ok && said.contains("no spaces"), "{said}");
+    let (ok, decoy) = site.run(&["decoy", "secret", "--place", "old-wiki"]);
+    let decoy = decoy.trim();
+    assert!(ok && decoy.starts_with("iams_cs_"), "{decoy}");
+    // It looks real to whoever searches for secrets, us included.
+    let left = site.file("old-wiki.txt", format!("secret: {decoy}\n"));
+    let found = Command::new(env!("CARGO_BIN_EXE_iams"))
+        .arg("find-secrets")
+        .arg(&left)
+        .output();
+    assert!(!found.unwrap().status.success());
+    let (ok, said) = site.run(&["decoy", "accounts"]);
+    assert!(ok && said.contains("there are none"), "{said}");
+
+    let told = |what: &str| {
+        let mail = wait_for(what, || {
+            let inbox = inbox.lock().unwrap();
+            let about = |m: &&String| m.contains(&format!("Subject: IAMS: {what}"));
+            inbox.iter().find(about).cloned()
+        });
+        mail.replace("=\n", "")
+    };
+    let form = "content-type: application/x-www-form-urlencoded\r\n";
+    for n in 0..30 {
+        let from = format!("x-forwarded-for: 192.0.2.{n}\r\n");
+        let page = site.send(
+            "GET",
+            "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+             &scope=openid&code_challenge_method=S256\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            &from,
+            "",
+        );
+        let cookie = page.header("set-cookie").unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
+        let login = format!("pending={flow}&username=user{n}&password=Summer2026!");
+        let headers = format!("cookie: {cookie}\r\n{form}{from}");
+        let r = site.send("POST", "/login", &headers, &login);
+        assert!(
+            r.body.contains("Incorrect username or password"),
+            "{}",
+            r.body
+        );
+    }
+    let mail = told("somebody is trying passwords");
+    assert!(
+        mail.contains("wrong ones for 30 accounts, from 30 addresses"),
+        "{mail}"
+    );
+
+    let from = "x-forwarded-for: 198.51.100.7\r\n";
+    let login = format!("grant_type=refresh_token&client_id=app&client_secret={decoy}");
+    let r = site.send("POST", "/token", &format!("{form}{from}"), &login);
+    assert!(r.head.starts_with("http/1.1 401"), "{}", r.head);
+    let mail = told("somebody has used a decoy");
+    assert!(
+        mail.contains("from 198.51.100.7. It was left at: old-wiki"),
+        "{mail}"
+    );
+    assert!(!mail.contains("iams_cs_"));
+    wait_for("mail for both", || {
+        let inbox = inbox.lock().unwrap();
+        (inbox.len() == 4).then_some(())
+    });
+
+    // The bait is made by the keeper, too.
+    let r = site.send("GET", "/.env", from, "");
+    assert!(
+        r.ok() && r.body.contains("OIDC_CLIENT_SECRET=iams_cs_"),
+        "{}",
+        r.body
+    );
+    assert!(running.log().contains("somebody has used a decoy"));
+    running.stop();
+    assert_eq!(site.count("attack.started", "failure"), 1);
+    assert_eq!(site.count("decoy.used", "denied"), 1);
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
+/// After a break-in, one line signs everybody out.
+#[test]
+fn everybody_can_be_signed_out_with_a_setting() {
+    let mut site = Site::new("", QUICK);
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    let me = |token: &str| {
+        let headers = format!("authorization: Bearer {token}\r\n");
+        site.send("GET", "/account/v1/me", &headers, "").ok()
+    };
+    assert!(me(&token));
+    running.stop();
+    std::thread::sleep(Duration::from_secs(1));
+    let now = jiff::Timestamp::now().to_string();
+    site.sections = format!("{QUICK}\nsign_ins_since = \"{now}\"");
+    let running = site.start();
+    let me = |token: &str| {
+        let headers = format!("authorization: Bearer {token}\r\n");
+        site.send("GET", "/account/v1/me", &headers, "").ok()
+    };
+    assert!(!me(&token));
+    assert!(me(&site.sign_in(PASSWORD, None).unwrap()));
+    running.stop();
 }

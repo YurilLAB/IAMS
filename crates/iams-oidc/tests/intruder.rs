@@ -149,7 +149,7 @@ impl Site {
         let user = Some(Box::new(user.clone()));
         let checked = self
             .asks()
-            .check_password(user, which, password.into(), FLOW.into());
+            .check_password(user, which, password.into(), FLOW.into(), None);
         checked.map(|c| c.ticket)
     }
 
@@ -157,7 +157,7 @@ impl Site {
         let user = Some(Box::new(user.clone()));
         let checked =
             self.asks()
-                .check_password(user, Which::Current, PASSWORD.into(), flow.into());
+                .check_password(user, Which::Current, PASSWORD.into(), flow.into(), None);
         checked.unwrap().ticket
     }
 

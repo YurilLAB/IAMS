@@ -10,7 +10,7 @@
 //! only detectable if the latest MAC is anchored somewhere else, and an
 //! attacker who steals the audit key can forge a whole new chain.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
@@ -287,6 +287,9 @@ pub trait Recorder: std::fmt::Debug + Send + Sync {
     fn record(&self, event: Event) -> Result<Record, AuditError>;
 }
 
+/// Records kept for [`AuditLog::take_notable`] at most. The log has all of them.
+pub const MOST_NOTABLE: usize = 200;
+
 struct ChainState {
     next_seq: u64,
     last_mac: String,
@@ -297,6 +300,10 @@ enum Log {
     Here {
         key: Zeroizing<[u8; 32]>,
         state: Mutex<ChainState>,
+        /// What somebody should be told about soon.
+        notable: Mutex<VecDeque<Record>>,
+        /// Which actions that is.
+        watched: &'static [&'static str],
     },
     Elsewhere(Box<dyn Recorder>),
 }
@@ -330,7 +337,27 @@ impl AuditLog {
                 last_mac,
                 sink,
             }),
+            notable: Mutex::default(),
+            watched: &[],
         })
+    }
+
+    /// Keep a copy of records with these actions for [`Self::take_notable`].
+    #[must_use]
+    pub fn watching(mut self, actions: &'static [&'static str]) -> Self {
+        if let Log::Here { watched, .. } = &mut self.0 {
+            *watched = actions;
+        }
+        self
+    }
+
+    /// Records with one of those actions since the last time, the latest
+    /// [`MOST_NOTABLE`] at most. Empty where another process writes the log.
+    pub fn take_notable(&self) -> Vec<Record> {
+        match &self.0 {
+            Log::Here { notable, .. } => notable.lock().drain(..).collect(),
+            Log::Elsewhere(_) => Vec::new(),
+        }
     }
 
     /// A log that another process writes. That process decides the time of
@@ -341,8 +368,13 @@ impl AuditLog {
 
     /// Append an event. The chain only advances if the sink accepted it.
     pub fn record(&self, ts: u64, event: Event) -> Result<Record, AuditError> {
-        let (key, state) = match &self.0 {
-            Log::Here { key, state } => (key, state),
+        let (key, state, notable, watched) = match &self.0 {
+            Log::Here {
+                key,
+                state,
+                notable,
+                watched,
+            } => (key, state, notable, watched),
             Log::Elsewhere(recorder) => return recorder.record(event),
         };
         let mut state = state.lock();
@@ -363,6 +395,13 @@ impl AuditLog {
         state.sink.write(&record)?;
         state.next_seq += 1;
         state.last_mac.clone_from(&record.mac);
+        if watched.contains(&record.action.as_str()) {
+            let mut notable = notable.lock();
+            if notable.len() >= MOST_NOTABLE {
+                notable.pop_front();
+            }
+            notable.push_back(record.clone());
+        }
         Ok(record)
     }
 }
