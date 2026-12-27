@@ -126,6 +126,27 @@ jobs:
           deploy/test-containers.sh target/$CARGO_BUILD_TARGET/release/iams
           docker.io/almalinux/8-init docker.io/almalinux/9-init
 
+  fuzz:
+    name: fuzzing, a minute each
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      # Long enough to see that the targets still work, and find what is easy.
+      - run: |
+          for target in fields tokens passkeys pages; do
+            words=fuzz/seeds/$target.words
+            mkdir -p fuzz/corpus/$target
+            cargo fuzz run --sanitizer none $target fuzz/corpus/$target fuzz/seeds/$target -- \
+              -max_total_time=60 $([ ! -f $words ] || echo -dict=$words)
+          done
+      - if: failure()
+        run: tail -n +1 -v fuzz/artifacts/*/* | cat -v
+
   audit:
     name: dependency audit
     runs-on: ubuntu-latest
