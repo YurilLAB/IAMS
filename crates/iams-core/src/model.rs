@@ -853,6 +853,10 @@ pub struct OAuthClient {
     pub redirect_uris: Vec<String>,
     /// Scopes this client may request.
     pub allowed_scopes: BTreeSet<String>,
+    /// Where it wants to hear that somebody was signed out (OpenID Connect
+    /// Back-Channel Logout).
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
     /// Unix time.
     pub created_at: u64,
     /// Covers everything.

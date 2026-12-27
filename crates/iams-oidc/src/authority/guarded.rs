@@ -16,6 +16,7 @@ use iams_crypto::VerifyingKey;
 use parking_lot::Mutex;
 
 use super::records::{Record, is_genuine};
+use crate::logout::{SignOuts, is_due, is_news};
 
 /// Records reported in the audit log since the start, at most. Whoever changes
 /// a whole database need not fill the disk as well.
@@ -36,6 +37,7 @@ pub struct GuardedStore {
     audit: Arc<AuditLog>,
     clock: Arc<dyn Clock>,
     reported: Mutex<HashSet<String>>,
+    sign_outs: Option<Arc<dyn SignOuts>>,
 }
 
 impl GuardedStore {
@@ -52,7 +54,15 @@ impl GuardedStore {
             audit,
             clock,
             reported: Mutex::default(),
+            sign_outs: None,
         }
+    }
+
+    /// Say so whenever somebody is signed out.
+    #[must_use]
+    pub fn telling(mut self, sign_outs: Option<Arc<dyn SignOuts>>) -> Self {
+        self.sign_outs = sign_outs;
+        self
     }
 
     /// `record`, if it is genuine and `is_it` says that it is the one that was
@@ -174,7 +184,17 @@ impl Store for GuardedStore {
     }
     async fn update_user(&self, user: User) -> Result<(), StoreError> {
         self.may_save(&user)?;
-        self.inner.update_user(user).await
+        let now = self.clock.now();
+        let Some(sign_outs) = self.sign_outs.as_ref().filter(|_| is_due(&user, now)) else {
+            return self.inner.update_user(user).await;
+        };
+        let before = self.inner.user(user.id).await?;
+        let before = before.filter(|b| b.id == user.id && is_genuine(&self.key, b));
+        self.inner.update_user(user.clone()).await?;
+        if is_news(before.as_ref(), &user, now) {
+            sign_outs.signed_out(&user);
+        }
+        Ok(())
     }
     // The next ones change nothing that is signed.
     async fn reserve_login_attempt(

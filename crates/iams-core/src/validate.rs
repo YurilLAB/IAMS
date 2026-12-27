@@ -92,7 +92,55 @@ pub fn display_text(field: &'static str, input: &str) -> Result<String, InvalidI
 /// string and the URL the browser is sent to are the same thing, so forms
 /// like `/a/../b`, `HTTPS://Host`, `:443` or a missing `/` path are refused.
 pub fn redirect_uri(input: &str) -> Result<String, InvalidInput> {
-    let err = |reason: &str| invalid("redirect_uri", reason);
+    let url = address_of_app("redirect_uri", input)?;
+    const RESERVED: &[&str] = &[
+        "code",
+        "state",
+        "iss",
+        "error",
+        "error_description",
+        "error_uri",
+        "id_token",
+        "access_token",
+        "token_type",
+        "expires_in",
+        "session_state",
+    ];
+    if url
+        .query_pairs()
+        .any(|(k, _)| RESERVED.contains(&k.as_ref()))
+    {
+        return Err(invalid(
+            "redirect_uri",
+            "must not carry OAuth response parameters (code, state, iss, error, ...) in its query",
+        ));
+    }
+    Ok(input.to_string())
+}
+
+/// Where an application hears that somebody was signed out. It has to be on the
+/// server of one of the `redirect_uris`, so that nobody can have IAMS send
+/// requests to anything new.
+pub fn backchannel_logout_uri(
+    input: &str,
+    redirect_uris: &[String],
+) -> Result<String, InvalidInput> {
+    let origin = address_of_app("backchannel_logout_uri", input)?.origin();
+    let origin_of = |uri: &String| url::Url::parse(uri).ok().map(|u| u.origin());
+    if !redirect_uris
+        .iter()
+        .any(|u| origin_of(u) == Some(origin.clone()))
+    {
+        return Err(invalid(
+            "backchannel_logout_uri",
+            "must have the scheme, host and port of one of the redirect_uris",
+        ));
+    }
+    Ok(input.to_string())
+}
+
+fn address_of_app(field: &'static str, input: &str) -> Result<url::Url, InvalidInput> {
+    let err = |reason: &str| invalid(field, reason);
     if input.len() > 2048 {
         return Err(err("is too long"));
     }
@@ -116,34 +164,13 @@ pub fn redirect_uri(input: &str) -> Result<String, InvalidInput> {
             ));
         }
     }
-    const RESERVED: &[&str] = &[
-        "code",
-        "state",
-        "iss",
-        "error",
-        "error_description",
-        "error_uri",
-        "id_token",
-        "access_token",
-        "token_type",
-        "expires_in",
-        "session_state",
-    ];
-    if url
-        .query_pairs()
-        .any(|(k, _)| RESERVED.contains(&k.as_ref()))
-    {
-        return Err(err(
-            "must not carry OAuth response parameters (code, state, iss, error, ...) in its query",
-        ));
-    }
     if url.as_str() != input {
         return Err(invalid(
-            "redirect_uri",
+            field,
             format!("must be written in canonical form: {}", url.as_str()),
         ));
     }
-    Ok(input.to_string())
+    Ok(url)
 }
 
 /// OAuth scope token (RFC 6749 §3.3), restricted to a sensible alphabet.
@@ -196,6 +223,44 @@ mod tests {
         ] {
             assert!(email(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn sign_outs_go_to_the_server_of_the_application() {
+        let known = [
+            "https://app.example/cb".to_string(),
+            "https://app.example:8443/cb".to_string(),
+            "http://localhost:3000/cb".to_string(),
+        ];
+        let check = |uri: &str| backchannel_logout_uri(uri, &known);
+        for ok in [
+            "https://app.example/logout",
+            "https://app.example/logout?from=iams&code=1",
+            "https://app.example:8443/",
+            "http://localhost:3000/logout",
+        ] {
+            assert_eq!(check(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "/logout",
+            "https://evil.example/logout",
+            "https://app.example.evil.example/logout",
+            "https://sub.app.example/logout",
+            "https://app.example:444/logout",
+            "http://app.example/logout",
+            "http://localhost:3001/logout",
+            "http://127.0.0.1:3000/logout",
+            "https://app.example@evil.example/logout",
+            "https://iams@app.example/logout",
+            "https://app.example/logout#now",
+            "https://app.example/a/../logout",
+            "https://APP.example/logout",
+            "file:///etc/passwd",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+        assert!(backchannel_logout_uri("https://app.example/logout", &[]).is_err());
     }
 
     #[test]

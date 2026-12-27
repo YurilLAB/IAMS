@@ -1333,8 +1333,16 @@ async fn run_server(
     };
     // And those from the last requests.
     state.new_accounts.tell(&state.provider, true).await;
-    if let Some(mailer) = running.mailer {
-        mailer.drain(Duration::from_secs(10)).await;
-    }
+    let mails = async {
+        if let Some(mailer) = running.mailer {
+            mailer.drain(Duration::from_secs(10)).await;
+        }
+    };
+    let sign_outs = async {
+        if let Some(messenger) = running.messenger {
+            messenger.drain(Duration::from_secs(10)).await;
+        }
+    };
+    tokio::join!(mails, sign_outs);
     served.map_err(|e| e.to_string())
 }

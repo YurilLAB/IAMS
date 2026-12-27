@@ -93,6 +93,9 @@ This document lists what IAMS defends against, how, and what it currently does
 | Nobody looking while it happens | `security_contacts` get mail within seconds about attacks, decoys, reused tokens, changes to the store and alarms of the key keeper; the same is in the system's log | yes (also with the real program) |
 | Setting off harmless alarms by the hundred, to hide a real one | Every kind has room and time of its own, and so has every place of a decoy, in the key keeper as well as in the mail. The same thing again is one line with a count, the worst comes first, and neither messages to security contacts nor codes wait behind others | yes (also with the real program) |
 | Sessions of an intruder after a break-in that concerned many | `sign_ins_since` ends all sign-ins, tokens and alert links from before; the key keeper enforces it as well | yes |
+| Stolen session of an application, which goes on after the account was disabled or got a new password | Applications with a `backchannel_logout_uri` are told within seconds, and again if they don't answer. If one can't be reached, the security contacts hear of it | yes (also with the real program) |
+| An administrator, or whoever registers an application, who has IAMS send requests to something inside: the machine itself, the keys that a cloud hands out | The address has to be on the server of the application, and the key keeper signs no other. IAMS looks at the IP address when it connects, follows no redirects, and reads out nothing of the answer | yes |
+| A message about a sign-out, used as a token | It has a type of its own, no `nonce`, one application that it is for, and two minutes. IAMS takes it for nothing | yes |
 | Talking people into reading out a code | The page and the message say that nobody will ever ask for it. Passkeys have nothing to read out | the words are |
 | Parallel guessing (racing the lockout) | Attempts are **reserved atomically before** any credential is checked; failures and in-flight checks share one budget (`failed + in_flight <= max`), so a burst of N parallel requests gets at most `max` verdicts | yes (concurrency + property tests) |
 | User enumeration | Identical messages for unknown/wrong/locked/disabled; dummy Argon2 verification; **minimum response time** on every sign-in submission masks store-latency differences | yes (timing test with a slow store) |
@@ -191,6 +194,7 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Send mail in the name of IAMS to anybody, or with a text or link of their own, for phishing | Only to the address of an account, in IAMS's own words, with links to IAMS | yes |
 | Read a code that IAMS sends by e-mail, without having the mailbox | The keeper encrypts it for the porter. The server hears of it when somebody types it, and where the settings ask for one, the keeper itself insists on it | yes |
 | Keep the security contacts from hearing about it | The porter gets what they should know from the keeper, and sends it even if the server has ended | yes (also with the real program) |
+| Keep applications from hearing that somebody was signed out, or tell them so about somebody who wasn't | The porter tells them when it saves the account, even if the server has ended. The keeper signs a message only for the porter, and only about somebody who was signed out in the last 10 minutes | yes (also with the real program) |
 | Use up the memory with a flood of sign-ins | Only as many passwords are checked at once as there are cores and as fit in a quarter of the memory | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
 
@@ -243,7 +247,7 @@ of a mail server, they have the store and its password, the mail account, and co
 the ports in use, over UDP to anywhere. The systemd unit has a setting for an address list
 (`IPAddressAllow`). They can read what the user of IAMS can in `/etc` and `/usr`. They can
 read the codes in e-mails, which are of no use without the password, delete or put back records, and keep
-mail to themselves. They can't sign in as anybody, read passwords, sign anything or change the
+mail and messages to applications to themselves. They can't sign in as anybody, read passwords, sign anything or change the
 audit log. Change the passwords of the database and the mail account after that.
 
 What the three processes still share: the machine and its kernel, the user ID and
@@ -321,6 +325,12 @@ Tracked in the roadmap:
 - **Local-only JWT validation.** Resource servers that verify access tokens
   themselves (without `/introspect`) accept a revoked token until `exp`
   (10 minutes by default). Use introspection where that matters.
+- **Applications with sessions of their own have to listen.** Without a
+  `backchannel_logout_uri`, or if they ignore what comes, a session there goes on after a
+  sign-out here. They aren't told when `sign_ins_since` signs everybody out, nor when only one
+  sign-in has ended, for example because a refresh token was used twice.
+- **Behind a proxy for outgoing connections**, IAMS can't see which address a name leads to. The
+  proxy has to keep it away from what is inside.
 - **Strangers can still keep an owner from using a new browser** for `lockout_secs`, by
   typing wrong passwords. Somebody who knows the password can do so for a day at a time, by
   typing wrong codes as well. The browsers they have used before, and passkeys, go on

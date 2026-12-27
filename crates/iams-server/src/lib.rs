@@ -22,6 +22,7 @@ pub mod isolation;
 pub mod keeper;
 pub mod keystore;
 pub mod limits;
+pub mod logout;
 pub mod mail;
 pub mod notices;
 pub mod output;

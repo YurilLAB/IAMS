@@ -107,6 +107,7 @@ fn weight(record: &Record) -> usize {
         "attack.started",
         "authz.escalation_blocked",
         "oauth.code_replay",
+        "logout.failed",
         "oauth.refresh_reuse",
         "emergency.used",
         "system.records_signed",
@@ -128,6 +129,7 @@ fn subject(worst: &Record) -> String {
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
         "decoy.used" => "somebody has used a decoy",
         "emergency.used" => "an account for emergencies was used",
+        "logout.failed" => "somebody may still be signed in to an application",
         "oauth.refresh_reuse" | "oauth.code_replay" => "a sign-in may have been stolen",
         "authz.escalation_blocked" => "an administrator wanted more than they may have",
         "admin.approval_refused" => "an administrator has refused a change",
@@ -209,6 +211,13 @@ fn describe(thing: &Happened) -> String {
              don't know of one, or of a test, find out who that was. Change its password \
              afterwards if more people have seen it.",
             detail("username"),
+        ),
+        "logout.failed" => format!(
+            "Account {account} was signed out, but IAMS could not tell application {:?}: {}. \
+             Whoever is still signed in there stays so. If this is about a break-in, end their \
+             sessions in that application yourself.",
+            detail("application"),
+            detail("problem"),
         ),
         "oauth.refresh_reuse" | "oauth.code_replay" => format!(
             "A sign-in of account {account} to application {} was used a second time{from}. Two \

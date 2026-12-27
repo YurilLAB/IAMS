@@ -54,19 +54,24 @@ fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn agent(timeout: Duration, connections: usize) -> ureq::Agent {
+/// How IAMS makes connections with TLS to anybody.
+pub(crate) fn https() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     let tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(tls_provider())
         .root_certs(RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
+        // Nothing about this deployment.
+        .user_agent("IAMS")
+}
+
+fn agent(timeout: Duration, connections: usize) -> ureq::Agent {
+    https()
         .timeout_global(Some(timeout))
         .max_redirects(0)
         .max_idle_connections(connections)
         .max_idle_connections_per_host(connections)
-        // Nothing about this deployment.
-        .user_agent("IAMS")
         .build()
         .new_agent()
 }

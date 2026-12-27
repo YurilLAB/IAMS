@@ -559,6 +559,10 @@ questions! {
     /// What has happened since the last time that people should hear of.
     Notices = notices() -> Vec<Bundle>;
 
+    /// Something for this application, by which it knows that the user was
+    /// signed out a moment ago (see [`crate::logout`]).
+    LogoutToken = logout_token(user: Box<User>, client: Box<OAuthClient>) -> String;
+
     /// What to call somebody in the log who has typed a user name that nobody
     /// has. It may be a password.
     Stranger = name_of_stranger(typed: String) -> String;

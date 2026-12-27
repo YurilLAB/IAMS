@@ -15,16 +15,19 @@ use iams_core::model::{
 };
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
-use iams_core::{IdleUsers, LoginGate, Redemption, RoleId, Store, StoreError, TenantId, UserId};
+use iams_core::{
+    Clock, IdleUsers, LoginGate, Redemption, RoleId, Store, StoreError, TenantId, UserId,
+};
 use iams_crypto::{b64, hash, random};
 use iams_mfa::totp;
 use iams_oidc::PasskeyPolicy;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, Visitor};
-use iams_oidc::authority::Proof;
+use iams_oidc::authority::{GuardedStore, Proof};
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{EmailCodeForm, LoginOutcome, PasswordForm, SecondFactorForm};
+use iams_oidc::logout::SignOuts;
 use iams_oidc::passkey::{ContinueForm, PasskeySetupForm};
 use iams_webauthn::testing::Authenticator;
 use parking_lot::Mutex;
@@ -728,4 +731,50 @@ impl Store for Swapped {
     async fn ping(&self) -> Result<(), StoreError> {
         self.inner.ping().await
     }
+}
+
+#[derive(Debug, Default)]
+struct Told(Mutex<Vec<User>>);
+
+impl SignOuts for Told {
+    fn signed_out(&self, user: &User) {
+        self.0.lock().push(user.clone());
+    }
+}
+
+/// Somebody who can write to the database would rather have applications go on.
+#[tokio::test]
+async fn a_planted_record_does_not_keep_a_sign_out_from_applications() {
+    let h = harness().await;
+    let told = Arc::new(Told::default());
+    let key = h.authority.records_key().clone();
+    let store = GuardedStore::new(h.raw.clone(), key, h.p.audit.clone(), h.clock.clone());
+    let store = store.telling(Some(told.clone()));
+    let save = async |change: fn(&mut User, u64)| {
+        let mut user = h.raw.user(h.user.id).await.unwrap().unwrap();
+        change(&mut user, h.clock.now());
+        let version = user.version;
+        let mut user = h.signed(user);
+        user.version = version;
+        store.update_user(user).await.unwrap();
+        std::mem::take(&mut *told.0.lock()).len()
+    };
+    assert_eq!(save(|u, _| u.display_name = Some("Alice".into())).await, 0);
+    assert_eq!(save(|u, now| u.tokens_valid_after = now).await, 1);
+    assert_eq!(save(|u, _| u.display_name = Some("Al".into())).await, 0);
+
+    h.clock.advance(60);
+    let mut planted = h.raw.user(h.user.id).await.unwrap().unwrap();
+    planted.tokens_valid_after = u64::MAX;
+    h.raw.update_user(planted).await.unwrap();
+    assert_eq!(save(|u, now| u.tokens_valid_after = now).await, 1);
+
+    // Nor does anybody hear of what wasn't saved.
+    let mut old = h.raw.user(h.user.id).await.unwrap().unwrap();
+    h.clock.advance(60);
+    old.tokens_valid_after = h.clock.now();
+    let mut old = h.signed(old);
+    old.version = 0;
+    store.update_user(old).await.unwrap_err();
+    assert!(told.0.lock().is_empty());
 }

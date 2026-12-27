@@ -28,6 +28,7 @@ use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
     Rules, Sender, Shown, TOO_MANY, Tokens, Typed, Which, device_fingerprint, off,
 };
+use iams_oidc::logout;
 use iams_oidc::token::TokenResponse;
 
 const CONSOLE_REDIRECT: &str = "https://console.acme.example/cb";
@@ -111,6 +112,7 @@ async fn site() -> Site {
         kind: ClientKind::Public,
         redirect_uris: vec![CONSOLE_REDIRECT.into()],
         allowed_scopes: ALL_SCOPES.into_iter().map(String::from).collect(),
+        backchannel_logout_uri: None,
         created_at: START,
         card: Default::default(),
     };
@@ -135,6 +137,12 @@ async fn site() -> Site {
 }
 
 impl Site {
+    /// As if an administrator had registered it like that.
+    fn signed_client(&self, client: OAuthClient) -> OAuthClient {
+        let signed = ask(&self.h.setup).change_client(None, client, Proof::Setup);
+        signed.unwrap()
+    }
+
     /// What the intruder talks to.
     fn asks(&self) -> &dyn Authority {
         self.h.p.authority.as_ref()
@@ -1196,6 +1204,49 @@ async fn a_signed_request_is_good_for_what_it_says() {
     role("x", one.clone()).unwrap();
     assert_eq!(forbidden(role("y", one)), something_else);
 
+    // A new secret for an application is no other address for it, and the other
+    // way round, nor is it a secret for another application.
+    let clients = token(&s.admin, "iams:admin:clients");
+    let confidential = |id: &str| {
+        s.signed_client(OAuthClient {
+            client_id: id.into(),
+            kind: ClientKind::Confidential {
+                secret_hash: s.p.hasher.hash("secret").unwrap(),
+            },
+            ..s.console.clone()
+        })
+    };
+    let (shop, wiki) = (confidential("shop"), confidential("wiki"));
+    let rotate = |client: &OAuthClient, possession| {
+        let after = OAuthClient {
+            kind: ClientKind::Confidential {
+                secret_hash: s.p.hasher.hash("another").unwrap(),
+            },
+            ..client.clone()
+        };
+        let by = by_admin(&clients, possession);
+        s.asks().change_client(Some(client.clone()), after, by)
+    };
+    let tell = |client: &OAuthClient, possession| {
+        let after = OAuthClient {
+            backchannel_logout_uri: Some("https://console.acme.example/out".into()),
+            ..client.clone()
+        };
+        let by = by_admin(&clients, possession);
+        s.asks().change_client(Some(client.clone()), after, by)
+    };
+    let request = |what: &str| {
+        let path = format!("/admin/v1/clients/shop/{what}");
+        sent(&app, "PUT", &path, Some(clients.as_str()))
+    };
+    let (secret, address) = (request("rotate-secret"), request("backchannel-logout-uri"));
+    assert_eq!(forbidden(tell(&shop, secret.clone())), something_else);
+    assert_eq!(forbidden(rotate(&shop, address.clone())), something_else);
+    assert_eq!(forbidden(rotate(&wiki, secret.clone())), something_else);
+    assert_eq!(forbidden(tell(&wiki, address.clone())), something_else);
+    rotate(&shop, secret).unwrap();
+    tell(&shop, address).unwrap();
+
     // The account API is for one's own account, whatever the path says.
     let own = token(mallory, "iams:account");
     let caller = |path: &str| {
@@ -1910,12 +1961,19 @@ async fn new_accounts_and_applications_come_without_rights() {
     for proof in [Proof::Setup, Proof::Nothing] {
         forbidden(sign(None, client(|_| {}), proof));
     }
-    // Later, only the secret can change.
-    let changes: [fn(&mut OAuthClient); 4] = [
+    // Later, only the secret can change, or where it hears of sign-outs.
+    let changes: [fn(&mut OAuthClient); 5] = [
         api,
         |c| c.redirect_uris = vec!["https://evil.example/cb".into()],
         |c| c.kind = ClientKind::Public,
         |c| c.client_id = "console".into(),
+        // Not both at once.
+        |c| {
+            c.backchannel_logout_uri = Some("https://console.acme.example/out".into());
+            c.kind = ClientKind::Confidential {
+                secret_hash: "mine".into(),
+            };
+        },
     ];
     for change in changes {
         let mut after = new.clone();
@@ -1927,7 +1985,147 @@ async fn new_accounts_and_applications_come_without_rights() {
     rotated.kind = ClientKind::Confidential {
         secret_hash: s.p.hasher.hash("another").unwrap(),
     };
-    sign(Some(&new), rotated, proof(caller)).unwrap();
+    let new = sign(Some(&new), rotated, proof(caller.clone())).unwrap();
+    let hears = |uri: &str| {
+        let mut after = new.clone();
+        after.backchannel_logout_uri = Some(uri.into());
+        after
+    };
+    for uri in [
+        "https://evil.example/out",
+        "https://console.acme.example:8443/out",
+        "http://console.acme.example/out",
+        "https://console.acme.example/out#x",
+        "https://CONSOLE.acme.example/out",
+        "http://169.254.169.254/latest",
+        "file:///etc/passwd",
+        "",
+    ] {
+        let changed = sign(Some(&new), hears(uri), proof(caller.clone()));
+        assert_eq!(
+            forbidden(changed),
+            "send requests to somebody else",
+            "{uri}"
+        );
+        let mut other = client(|_| {});
+        other.backchannel_logout_uri = Some(uri.into());
+        let made = sign(None, other, proof(caller.clone()));
+        assert_eq!(forbidden(made), "send requests to somebody else", "{uri}");
+    }
+    let after = hears("https://console.acme.example/out");
+    for proof in [Proof::Setup, Proof::Nothing] {
+        forbidden(sign(Some(&new), after.clone(), proof));
+    }
+    sign(Some(&new), after, proof(caller)).unwrap();
+}
+
+/// Applications sign people out when they are told to.
+#[tokio::test]
+async fn nobody_is_signed_out_of_an_application_who_was_not_of_iams() {
+    let s = site().await;
+    let hears = |client: &OAuthClient, tenant: TenantId| {
+        let client = OAuthClient {
+            tenant_id: tenant,
+            backchannel_logout_uri: Some("https://console.acme.example/out".into()),
+            ..client.clone()
+        };
+        s.signed_client(client)
+    };
+    let app = hears(&s.console, s.user.tenant_id);
+    let token = |user: &User, client: &OAuthClient| {
+        let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
+        s.asks().logout_token(user, client)
+    };
+    let out_at = |at: u64| {
+        let mut user = s.user.clone();
+        user.tokens_valid_after = at;
+        s.signed(user)
+    };
+    // Never, long ago, or not yet.
+    let now = s.clock.now();
+    for at in [0, now - logout::TELL_WITHIN - 1, now + 3600] {
+        let refused = token(&out_at(at), &app).unwrap_err();
+        assert!(matches!(refused, Refusal::Expired), "{at}: {refused:?}");
+    }
+    // Somebody only said so.
+    let mut user = s.user.clone();
+    user.tokens_valid_after = now;
+    assert_eq!(forbidden(token(&user, &app)), "use an account it made up");
+
+    let alice = out_at(now);
+    let mut elsewhere = app.clone();
+    elsewhere.backchannel_logout_uri = Some("https://evil.example/out".into());
+    forbidden(token(&alice, &elsewhere));
+    for client in [&s.console, &hears(&s.console, TenantId::generate())] {
+        let refused = forbidden(token(&alice, client));
+        assert_eq!(refused, "tell the wrong application");
+    }
+    let alarms = s.alarms();
+    token(&alice, &app).unwrap();
+    s.clock.advance(logout::TELL_WITHIN);
+    token(&alice, &app).unwrap();
+    s.clock.advance(1);
+    token(&alice, &app).unwrap_err();
+    assert_eq!(s.alarms(), alarms);
+}
+
+/// The message goes to an application, which must not be able to be somebody
+/// with it, here or anywhere else.
+#[tokio::test]
+async fn a_message_about_a_sign_out_is_good_for_nothing_else() {
+    let s = site().await;
+    let mut app = s.console.clone();
+    app.backchannel_logout_uri = Some("https://console.acme.example/out".into());
+    let app = s.signed_client(app);
+    let mut alice = s.user.clone();
+    alice.tokens_valid_after = s.clock.now();
+    s.put_user(alice).await;
+    let alice = s.p.store.user(s.user.id).await.unwrap().unwrap();
+    let token = || {
+        let (user, client) = (Box::new(alice.clone()), Box::new(app.clone()));
+        s.asks().logout_token(user, client).unwrap()
+    };
+    let (first, second) = (token(), token());
+    let part = |token: &str, n: usize| -> serde_json::Value {
+        let part = token.split('.').nth(n).unwrap();
+        serde_json::from_slice(&b64::decode(part).unwrap()).unwrap()
+    };
+    let header = part(&first, 0);
+    assert_eq!(header["typ"], "logout+jwt");
+    assert_ne!(header["alg"], "none");
+    // All that the standard asks for, and nothing that it forbids.
+    let mut claims = part(&first, 1);
+    let (iat, exp) = (claims["iat"].take(), claims["exp"].take());
+    assert_eq!(iat, s.clock.now());
+    assert_eq!(exp.as_u64().unwrap() - iat.as_u64().unwrap(), 120);
+    let jti = claims["jti"].take();
+    assert!(jti.as_str().unwrap().len() >= 20);
+    assert_ne!(jti, part(&second, 1)["jti"]);
+    assert_eq!(
+        claims,
+        serde_json::json!({
+            "iss": ISSUER,
+            "sub": alice.id.to_string(),
+            "aud": "console",
+            "iat": null,
+            "exp": null,
+            "jti": null,
+            "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+        })
+    );
+    // IAMS takes it for no access token, and as proof of nothing.
+    let bearer = format!("Bearer {first}");
+    assert!(s.p.userinfo(Some(bearer.as_str())).await.unwrap().is_err());
+    assert!(s.p.verify_access_token(&first).is_err());
+    let caller = Caller {
+        token: first,
+        user: alice.clone(),
+        roles: Vec::new(),
+        ticket: None,
+        possession: None,
+    };
+    let renamed = s.change(&alice, proof(caller), |u| u.display_name = Some("x".into()));
+    renamed.unwrap_err();
 }
 
 #[tokio::test]

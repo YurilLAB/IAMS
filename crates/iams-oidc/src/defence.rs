@@ -764,6 +764,7 @@ pub const NOTABLE: &[&str] = &[
     "authz.escalation_blocked",
     "decoy.used",
     "emergency.used",
+    "logout.failed",
     "oauth.code_replay",
     "oauth.refresh_reuse",
     "system.keeper_alarm",
@@ -805,6 +806,7 @@ pub fn kind_of(record: &Record) -> String {
             and(detail("sent_by"));
         }
         "emergency.used" => and(record.target.as_deref()),
+        "logout.failed" => and(detail("client_id")),
         _ => {}
     }
     kind

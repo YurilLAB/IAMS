@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use iams_mfa::totp;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn token_probe() -> Request<Body> {
     post_form("/token", form(&[("grant_type", "nope")]), &[])
@@ -477,4 +477,71 @@ async fn client_secret_rotation_retires_the_old_secret_immediately() {
         "invalid_request",
         "new secret authenticates"
     );
+}
+
+#[tokio::test]
+async fn an_administrator_says_where_applications_hear_of_sign_outs() {
+    let t = setup().await;
+    let r = send(
+        &t,
+        api(Method::GET, "/.well-known/openid-configuration", "x", None),
+    )
+    .await;
+    assert_eq!(r.json()["backchannel_logout_supported"], true);
+    assert_eq!(r.json()["backchannel_logout_session_supported"], false);
+
+    let tok = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
+    let create = |uri: &str| {
+        let body = json!({
+            "name": "Wiki",
+            "redirect_uris": ["https://wiki.example/cb", "https://wiki.example:8443/cb"],
+            "scopes": ["openid"],
+            "backchannel_logout_uri": uri,
+        });
+        api(Method::POST, "/admin/v1/clients", &tok, Some(body))
+    };
+    let r = send(&t, create("https://wiki.example/out")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let id = r.json()["client_id"].as_str().unwrap().to_string();
+    let uri = async || {
+        let r = send(&t, api(Method::GET, "/admin/v1/clients", &tok, None)).await;
+        let all = r.json();
+        let all = all.as_array().unwrap().iter();
+        let wiki = all.clone().find(|c| c["client_id"] == *id).unwrap();
+        wiki["backchannel_logout_uri"].clone()
+    };
+    assert_eq!(uri().await, "https://wiki.example/out");
+
+    let path = format!("/admin/v1/clients/{id}/backchannel-logout-uri");
+    let change = |uri: Value| api(Method::PUT, &path, &tok, Some(json!({ "uri": uri })));
+    for (wrong, why) in [
+        ("https://evil.example/out", "backchannel_logout_uri"),
+        ("https://wiki.example/out#x", "backchannel_logout_uri"),
+        ("http://wiki.example/out", "backchannel_logout_uri"),
+        ("http://169.254.169.254/", "backchannel_logout_uri"),
+        ("https://wiki.example:8443/out", "server.app_ports"),
+    ] {
+        for request in [create(wrong), change(json!(wrong))] {
+            let r = send(&t, request).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{wrong}");
+            assert!(r.body.contains(why), "{wrong}: {}", r.body);
+        }
+    }
+    for body in [json!({}), json!({ "url": "https://wiki.example/x" })] {
+        let r = send(&t, api(Method::PUT, &path, &tok, Some(body))).await;
+        assert!(r.status.is_client_error(), "{}", r.body);
+    }
+    assert_eq!(uri().await, "https://wiki.example/out");
+    let r = send(&t, change(json!("https://wiki.example/bye?of=iams"))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(uri().await, "https://wiki.example/bye?of=iams");
+    let r = send(&t, change(Value::Null)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(uri().await, Value::Null);
+    let records = t.audit.records();
+    let changed = records
+        .iter()
+        .filter(|r| r.action == "admin.client_logout_uri_changed");
+    let told: Vec<_> = changed.map(|r| r.details["uri"].as_str()).collect();
+    assert_eq!(told, ["https://wiki.example/bye?of=iams", "nobody"]);
 }

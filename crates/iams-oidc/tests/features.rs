@@ -35,6 +35,7 @@ async fn add_resource_server(h: &H, tenant: TenantId, id: &str) -> BasicCredenti
             },
             redirect_uris: vec!["https://rs.example/cb".into()],
             allowed_scopes: BTreeSet::new(),
+            backchannel_logout_uri: None,
             created_at: START,
             card: Default::default(),
         },

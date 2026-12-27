@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 
 use iams_core::password::{is_strong_enough, is_weak};
 use iams_core::permission::builtin;
-use iams_core::{Clock, Permission, SystemClock};
+use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::{PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
+
+use crate::logout::at_known_port;
 
 /// Whole configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -163,6 +165,10 @@ pub struct ServerConfig {
     /// certificates kept in an unusual place.
     #[serde(default)]
     pub isolation_read: Vec<PathBuf>,
+    /// The TCP ports at which applications can be told that somebody was signed
+    /// out. An empty list means that nobody is.
+    #[serde(default = "default_app_ports")]
+    pub app_ports: Vec<u16>,
 }
 
 /// `[security]`
@@ -412,10 +418,15 @@ pub struct ClientSeed {
     pub redirect_uris: Vec<String>,
     /// Allowed scopes.
     pub scopes: Vec<String>,
+    /// Where it wants to hear that somebody was signed out.
+    pub backchannel_logout_uri: Option<String>,
 }
 
 fn default_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+fn default_app_ports() -> Vec<u16> {
+    vec![443]
 }
 fn default_password_env() -> String {
     "IAMS_SMTP_PASSWORD".into()
@@ -714,6 +725,19 @@ impl Config {
                 || url.chars().any(char::is_whitespace)
             {
                 return bad("server.admin_url must be an https:// URL");
+            }
+        }
+        if self.server.app_ports.contains(&0) {
+            return bad("server.app_ports must be numbers from 1 to 65535");
+        }
+        for client in self.tenants.iter().flat_map(|t| &t.clients) {
+            if let Some(uri) = &client.backchannel_logout_uri {
+                validate::backchannel_logout_uri(uri, &client.redirect_uris)
+                    .map_err(|e| e.to_string())
+                    .and_then(|uri| at_known_port(uri, &self.server.app_ports))
+                    .map_err(|e| {
+                        ConfigError::Invalid(format!("client {}: {e}", client.client_id))
+                    })?;
             }
         }
         if let Some(e) = &self.email {

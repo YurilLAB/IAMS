@@ -54,6 +54,7 @@ use serde_json::json;
 
 use crate::app::Shared;
 use crate::http::{ApiError, Credentials, Who};
+use crate::logout;
 use crate::routes::UserView;
 
 /// Admin routes.
@@ -72,6 +73,10 @@ pub fn router() -> Router<Shared> {
         .route("/roles", get(list_roles).post(create_role))
         .route("/clients", get(list_clients).post(create_client))
         .route("/clients/{id}/rotate-secret", post(rotate_client_secret))
+        .route(
+            "/clients/{id}/backchannel-logout-uri",
+            put(change_logout_uri),
+        )
         .merge(super::approvals::router())
 }
 
@@ -589,6 +594,24 @@ struct CreateClient {
     public: bool,
     redirect_uris: Vec<String>,
     scopes: Vec<String>,
+    #[serde(default)]
+    backchannel_logout_uri: Option<String>,
+}
+
+/// Where an application hears of sign-outs, if IAMS can get there.
+fn logout_uri(
+    s: &Shared,
+    uri: Option<&String>,
+    redirect_uris: &[String],
+) -> Result<Option<String>, ApiError> {
+    let checked = uri.map(|uri| {
+        let uri = validate::backchannel_logout_uri(uri, redirect_uris);
+        logout::at_known_port(
+            uri.map_err(|e| e.to_string())?,
+            &s.provider.config.app_ports,
+        )
+    });
+    checked.transpose().map_err(ApiError::bad_request)
 }
 
 async fn create_client(
@@ -618,6 +641,8 @@ async fn create_client(
         .map(|sc| validate::scope(sc))
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(bad)?;
+    let backchannel_logout_uri =
+        logout_uri(&s, req.backchannel_logout_uri.as_ref(), &redirect_uris)?;
     if allowed_scopes.iter().any(|sc| sc.starts_with("iams:")) {
         // Such an application collects tokens for IAMS itself from whoever
         // can be talked into signing in to it. Creating one takes access to
@@ -653,6 +678,7 @@ async fn create_client(
         kind,
         redirect_uris,
         allowed_scopes,
+        backchannel_logout_uri,
         created_at: s.provider.now(),
         card: Card::default(),
     };
@@ -808,6 +834,7 @@ struct ClientView {
     public: bool,
     redirect_uris: Vec<String>,
     scopes: Vec<String>,
+    backchannel_logout_uri: Option<String>,
     created_at: u64,
 }
 
@@ -830,10 +857,70 @@ async fn list_clients(
             name: c.name,
             redirect_uris: c.redirect_uris,
             scopes: c.allowed_scopes.into_iter().collect(),
+            backchannel_logout_uri: c.backchannel_logout_uri,
             created_at: c.created_at,
         })
         .collect();
     Ok(Json(clients).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogoutUri {
+    /// `null` if it doesn't want to hear any more. Whoever forgets it means
+    /// something else.
+    #[serde(deserialize_with = "Option::deserialize")]
+    uri: Option<String>,
+}
+
+async fn change_logout_uri(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<LogoutUri>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    let req = body(json)?;
+    let before = s
+        .provider
+        .store
+        .client(&id)
+        .await?
+        .filter(|c| c.tenant_id == admin.tenant())
+        .ok_or_else(|| ApiError::not_found("client"))?;
+    if before.is_trusted() {
+        admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
+    }
+    let uri = logout_uri(&s, req.uri.as_ref(), &before.redirect_uris)?;
+    let after = OAuthClient {
+        backchannel_logout_uri: uri.clone(),
+        ..before.clone()
+    };
+    let client = s
+        .provider
+        .authority
+        .change_client(Some(before), after, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
+    s.provider.store.update_client(client.clone()).await?;
+    let told = uri.as_deref().unwrap_or("nobody");
+    s.provider.record(
+        admin
+            .event("admin.client_logout_uri_changed", Outcome::Success)
+            .target(&client.client_id)
+            .detail("uri", told),
+    )?;
+    admin
+        .report(
+            &s,
+            format!(
+                "changed where the application {} hears of sign-outs: {told}",
+                client.name
+            ),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn rotate_client_secret(

@@ -94,13 +94,17 @@ sense:
 - It asks the keeper itself what security contacts should hear of, every 5 seconds and once
   more when the server has ended. A server that asks for that sets off an alarm.
 
-It has no key of the keeper, and may add only one kind of entry to the audit log: that mail
-was sent or not. So whoever takes over the porter, for example with an answer from the mail
+- It tells applications who was signed out, as soon as it has saved the account. See
+  [Token revocation](#token-revocation).
+
+It has no key of the keeper, and may add only two kinds of entries to the audit log: whether mail
+was sent, and whether an application was told. So whoever takes over the porter, for example with an answer from the mail
 server, can't sign in as anybody.
 
 If one of the processes ends, so do the others. The service manager then starts them again. A
 server that has lost its keeper has nowhere left to say so, and ends with the exit
-status 3. The porter gets 5 seconds for the mail that is still on its way.
+status 3. The porter gets 5 seconds for the mail and the messages to applications that are still
+on their way.
 
 At start-up the order matters (`iams-server/src/isolation.rs`). `iams serve` begins as a
 program that has the passwords of the database and the mail server in its environment. It
@@ -689,6 +693,34 @@ token issued earlier, so resource servers that introspect see revocation
 immediately; those that only verify signatures locally see it at `exp`.
 `security.sign_ins_since` does the same for everybody. The key keeper has the
 setting, too, and issues and changes nothing for an earlier sign-in.
+
+An application that has made a session of its own doesn't notice any of this. If it has a
+`backchannel_logout_uri`, it is told (`iams-oidc/src/logout.rs`, `iams-server/src/logout.rs`):
+
+```text
+server     saves an account ──► porter: is it signed, and is tokens_valid_after new?
+porter     ── account + application ──► keeper: both genuine, signed out in the last
+                                        10 minutes, same organisation? ► logout token
+porter     ── POST logout_token ──► application
+```
+
+- **What sets it off is the date in the signed account**, not a request to do so. No way of signing
+  somebody out can forget it, and a server that somebody has taken over can't leave it out: the
+  account is only saved together with that. It can't ask for such a token, either. That sets off
+  an alarm.
+- **The token** is a `logout+jwt` for one application, good for two minutes and different each
+  time. IAMS itself takes it for nothing, and it has no `nonce`, so that nobody takes it for an ID
+  token.
+- **The address** is part of the signed record of the application, and the keeper signs only
+  one with the same origin as a `redirect_uri`. The porter looks at the IP address behind the name at
+  the moment when it connects, so a name that leads somewhere else a second later is no use:
+  it doesn't connect to the machine itself (unless the address says `localhost`), nor to
+  link-local addresses, which is where clouds hand out the keys of a machine. It follows no
+  redirects, reads nothing but the status, and can only reach the ports in `app_ports`.
+  If there is a proxy for outgoing connections, that one looks up the names, and has to see to
+  this itself.
+- **Up to 8 at once, 5 seconds each**, so that a slow application doesn't hold up the others for
+  long. When IAMS stops, each message that waits gets one more try.
 
 ## Audit
 

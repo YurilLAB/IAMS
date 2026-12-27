@@ -18,7 +18,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | Area | Included |
 | --- | --- |
 | **OAuth 2.0 / OIDC** | Authorization code flow with **mandatory PKCE (S256)**, ID tokens, JWT access tokens (RFC 9068), UserInfo, discovery, JWKS, token revocation (RFC 7009), `iss` in authorization responses (RFC 9207) |
-| **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers |
+| **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers. Applications that want to **hear at once** when somebody is signed out (OpenID Connect Back-Channel Logout) |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
@@ -968,6 +968,9 @@ off people who were there only yesterday.
     `iams-keeper` and `iams-porter`. The last one makes the connections, so a firewall rule or a security module
     that goes by the process has to allow it. Lines in the system's log that come from it begin
     with `[porter]`. Nothing changes in the settings and in the systemd unit.
+43. **IAMS can connect to port 443**, to [tell applications](#tell-applications-when-somebody-is-signed-out)
+    who was signed out, also if it looks up leaked passwords in a list of its own. It only does if you
+    register an address. With `app_ports = []`, it can't.
 
 ### Connect an application
 
@@ -983,12 +986,44 @@ from `/.well-known/openid-configuration`.
 | JWKS | `GET /jwks.json` |
 | Revocation | `POST /revoke` |
 | Introspection | `POST /introspect` (confidential clients; same-tenant tokens only) |
+| Sign-outs | IAMS calls the application, see [below](#tell-applications-when-somebody-is-signed-out) |
 | Health / readiness | `GET /healthz`, `GET /readyz` |
 
 Scopes: `openid`, `profile`, `email`, `offline_access` (refresh token),
 `iams:account` (self-service API), and one for each area of the admin API:
 `iams:admin:users`, `iams:admin:recovery`, `iams:admin:roles` and
 `iams:admin:clients`. A request can include only one `iams:` scope.
+
+### Tell applications when somebody is signed out
+
+Disabling an account ends all of its tokens. But most applications make a session of their
+own when somebody signs in, with a cookie of their own, and don't ask again for hours.
+Whoever has stolen that cookie stays in. So IAMS can tell applications, in the way that
+[OpenID Connect Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html)
+describes and many libraries understand.
+
+It does so within seconds, whenever an account is signed out everywhere: by a new password, by
+an administrator who disables it or resets its second factor, by its owner, with the button in
+an alert, or because nobody has used it for a long time. Give IAMS the address where the
+application wants to hear of it, in the configuration file for a new application, or with the
+admin API for one that exists:
+
+```sh
+curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/backchannel-logout-uri \
+  -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+  -d '{"uri": "https://portal.example.com/signed-out"}'
+```
+
+- **The address** has to be on the same server as one of the application's `redirect_uris`, with
+  HTTPS. If it has a port other than 443, add that to `server.app_ports` and restart IAMS.
+- **The application** gets a `POST` with a `logout_token`, a token signed by IAMS. It has to check
+  the signature, `iss`, `aud`, `exp` and `events` (the library does that), end every session of the
+  person in `sub`, and answer `200`. Messages come for everybody in the organisation, also for people
+  who have never used the application.
+- **If it doesn't answer**, IAMS tries again four times within about nine minutes, and then
+  records `logout.failed` and tells your `security_contacts`: end the session there yourself.
+- **Not told** are applications when you sign everybody out with `sign_ins_since`. Then end the
+  sessions of each application yourself, too.
 
 ### Admin API (`/admin/v1`)
 
@@ -1005,7 +1040,7 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
-| `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
 (switched off by IAMS). `last_used_at` is exact to the day. `held_back_at` is there if somebody

@@ -24,6 +24,9 @@ pub const MAX_TOKEN_LEN: usize = 8 * 1024;
 pub const TYP_ACCESS_TOKEN: &str = "at+jwt";
 /// JWT `typ` for OpenID Connect ID tokens.
 pub const TYP_ID_TOKEN: &str = "JWT";
+/// JWT `typ` for the message that somebody was signed out (OpenID Connect
+/// Back-Channel Logout).
+pub const TYP_LOGOUT_TOKEN: &str = "logout+jwt";
 
 /// Why a token was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

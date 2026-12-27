@@ -42,9 +42,11 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use iams_audit::AuditLog;
 use iams_core::breached::PasswordScreen;
-use iams_core::{MemoryStore, Store, SystemClock};
+use iams_core::model::User;
+use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_crypto::Secret;
 use iams_oidc::alert::AlertSink;
+use iams_oidc::logout::{SignOuts, is_news};
 use iams_oidc::unused::WARNING_SECS;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -56,6 +58,7 @@ use crate::config::Config;
 use crate::confine::{self, Needs};
 use crate::errands::{self, Client, Errands, arguments, result, use_store};
 use crate::keeper::{self, Reporter};
+use crate::logout::Messenger;
 use crate::mail::Mailer;
 use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
 use crate::{output, runtime};
@@ -191,6 +194,9 @@ impl Hired {
 struct Open {
     store: Arc<dyn Store>,
     mailer: Option<Mailer>,
+    /// Tells applications who was signed out. The server has no part in this,
+    /// either.
+    messenger: Option<Messenger>,
 }
 
 #[derive(Debug)]
@@ -259,11 +265,20 @@ pub fn run(cfg: Config) -> Result<(), String> {
         // Somebody may have ended the server because of what it has noticed.
         porter.tell_contacts();
         if let Some(Ok(Open {
-            mailer: Some(mailer),
-            ..
+            mailer, messenger, ..
         })) = porter.open.get()
         {
-            mailer.drain(LAST_MAIL_WITHIN).await;
+            let mails = async {
+                if let Some(mailer) = mailer {
+                    mailer.drain(LAST_MAIL_WITHIN).await;
+                }
+            };
+            let sign_outs = async {
+                if let Some(messenger) = messenger {
+                    messenger.drain(LAST_MAIL_WITHIN).await;
+                }
+            };
+            tokio::join!(mails, sign_outs);
         }
         Ok(())
     })
@@ -331,9 +346,20 @@ impl Porter {
             let clock = Arc::new(SystemClock);
             Mailer::new(email, &self.cfg.server.issuer, self.audit.clone(), clock)
         });
+        let store = store.map_err(|e| e.to_string())?;
+        let messenger = (!self.cfg.server.app_ports.is_empty()).then(|| {
+            Messenger::new(
+                store.clone(),
+                self.checks.records().clone(),
+                Box::new(self.keeper.clone()),
+                self.audit.clone(),
+                Arc::new(SystemClock),
+            )
+        });
         Ok(Open {
-            store: store.map_err(|e| e.to_string())?,
+            store,
             mailer: mailer.transpose().map_err(|e| e.to_string())?,
+            messenger,
         })
     }
 
@@ -358,7 +384,12 @@ impl Porter {
             let open = self.open.get_or_init(|| self.open()).await;
             return Ok(result(&open.as_ref().map(|_| ())));
         }
-        let Some(Ok(Open { store, mailer })) = self.open.get() else {
+        let Some(Ok(Open {
+            store,
+            mailer,
+            messenger,
+        })) = self.open.get()
+        else {
             return Ok(None);
         };
         let store = store.as_ref();
@@ -405,11 +436,22 @@ impl Porter {
                 mailer.drain(Duration::from_millis(millis)).await;
                 result(&())
             }
+            "update_user" => {
+                self.checks.allow(name, json)?;
+                let Some((user,)) = arguments::<(User,)>(json) else {
+                    return Ok(None);
+                };
+                let before = self.checks.before_update(store, &user).await;
+                let saved = store.update_user(user.clone()).await;
+                if let (Ok(()), Some(messenger)) = (&saved, messenger)
+                    && is_news(before.as_ref(), &user, SystemClock.now())
+                {
+                    messenger.signed_out(&user);
+                }
+                result(&saved)
+            }
             _ => {
                 self.checks.allow(name, json)?;
-                if name == "update_user" {
-                    self.checks.before_update(store, json).await;
-                }
                 use_store(store, name, json).await
             }
         })

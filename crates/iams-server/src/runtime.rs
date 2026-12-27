@@ -13,6 +13,7 @@ use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
+use iams_oidc::logout::SignOuts;
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
@@ -25,6 +26,7 @@ use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::isolation::Outside;
 use crate::limits::ChangeBudget;
+use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::records::{self, Unsigned};
 use crate::{bootstrap, keystore, when};
@@ -149,6 +151,8 @@ pub struct Running {
     pub state: AppState,
     /// Alert e-mail, if configured; drain it before exiting.
     pub mailer: Option<Post>,
+    /// Tells applications who was signed out, unless a porter does.
+    pub messenger: Option<Messenger>,
 }
 
 /// Everything that takes keys, or the connection to somebody who has them.
@@ -413,6 +417,7 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.admin_requires_approval = sec.admin_require_approval;
     pc.admin_idle_max = sec.admin_idle_max_secs;
     pc.admin_url.clone_from(&cfg.server.admin_url);
+    pc.app_ports.clone_from(&cfg.server.app_ports);
     pc.admin_same_network = match (sec.admin_same_network, cfg.server.admin_bind) {
         (false, _) => SameNetwork::Off,
         (true, Some(_)) => SameNetwork::ToRefresh,
@@ -645,8 +650,22 @@ pub async fn build(
         audit,
         ..
     } = held;
+    #[cfg(target_os = "linux")]
+    let is_told_here = porter.is_none();
+    #[cfg(not(target_os = "linux"))]
+    let is_told_here = true;
+    let messenger = (is_told_here && !cfg.server.app_ports.is_empty()).then(|| {
+        Messenger::new(
+            raw.clone(),
+            records.clone(),
+            Box::new(Here(authority.clone())),
+            audit.clone(),
+            clock.clone(),
+        )
+    });
+    let sign_outs = messenger.clone().map(|m| Arc::new(m) as Arc<dyn SignOuts>);
     let guarded = GuardedStore::new(raw.clone(), records, audit.clone(), clock.clone());
-    let store: Arc<dyn Store> = Arc::new(guarded);
+    let store: Arc<dyn Store> = Arc::new(guarded.telling(sign_outs));
     let target = bootstrap::Target {
         raw: raw.as_ref(),
         store: store.as_ref(),
@@ -725,7 +744,11 @@ pub async fn build(
     state.time_zone = time_zone(cfg);
     #[cfg(target_os = "linux")]
     state.porter.clone_from(&porter);
-    Ok(Running { state, mailer })
+    Ok(Running {
+        state,
+        mailer,
+        messenger,
+    })
 }
 
 /// For times that people read.

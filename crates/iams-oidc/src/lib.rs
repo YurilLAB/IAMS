@@ -42,6 +42,7 @@ pub mod defence;
 pub mod discovery;
 pub mod introspect;
 pub mod login;
+pub mod logout;
 pub mod passkey;
 pub mod queue;
 pub mod screened;
@@ -148,6 +149,9 @@ pub struct ProviderConfig {
     pub max_attempts_per_login: u32,
     /// Clock skew tolerance when verifying tokens.
     pub leeway: u64,
+    /// The TCP ports of applications that want to hear when somebody is signed
+    /// out. None if they are not told.
+    pub app_ports: Vec<u16>,
     /// Sensitive self-service actions (enrolling or removing MFA) require the
     /// user to have signed in within this many seconds. A token refreshed
     /// long after sign-in is not enough.
@@ -220,6 +224,7 @@ impl ProviderConfig {
             login_ttl: 10 * 60,
             max_attempts_per_login: 5,
             leeway: 30,
+            app_ports: vec![443],
             step_up_max_age: 10 * 60,
             login_min_response: std::time::Duration::from_millis(400),
             lockout: LockoutPolicy::default(),

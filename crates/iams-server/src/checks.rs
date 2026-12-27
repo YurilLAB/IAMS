@@ -110,6 +110,11 @@ impl Checks {
         })
     }
 
+    /// Belongs to whoever signs accounts and applications.
+    pub fn records(&self) -> &VerifyingKey {
+        &self.records
+    }
+
     /// From now on, strangers can reach the server.
     pub fn open(&self) {
         self.is_open.store(true, Ordering::SeqCst);
@@ -263,19 +268,14 @@ impl Checks {
 
     /// An account is about to be saved. If its address changes, the old one still
     /// hears of that, and of what else its owner should know. The server could
-    /// name any address.
-    pub async fn before_update(&self, store: &dyn Store, json: &[u8]) {
-        let Some((after,)) = arguments::<(User,)>(json) else {
-            return;
-        };
-        let Ok(Some(before)) = store.user(after.id).await else {
-            return;
-        };
-        let is_other = |email: &String| after.email.as_ref() != Some(email);
-        let is_genuine = || is_genuine(&self.records, &before);
-        if let Some(email) = before.email.as_ref().filter(|e| is_other(e))
-            && is_genuine()
-        {
+    /// name any address. Returns what was there, if it was genuine.
+    pub async fn before_update(&self, store: &dyn Store, after: &User) -> Option<User> {
+        let before = store.user(after.id).await.ok()??;
+        if before.id != after.id || !is_genuine(&self.records, &before) {
+            return None;
+        }
+        let is_other = |email: &&String| after.email.as_ref() != Some(*email);
+        if let Some(email) = before.email.as_ref().filter(is_other) {
             let now = SystemClock.now();
             let mut former = self.former.lock();
             former.retain(|_, all| {
@@ -287,6 +287,7 @@ impl Checks {
             all.truncate(MOST_FORMER - 1);
             all.insert(0, (email.clone(), now));
         }
+        Some(before)
     }
 
     fn is_former(&self, user: UserId, email: &str) -> bool {
@@ -519,6 +520,7 @@ mod tests {
             kind: ClientKind::Public,
             redirect_uris: vec!["https://app.example/cb".into()],
             allowed_scopes: ["openid".to_string()].into(),
+            backchannel_logout_uri: None,
             created_at: 1,
             card: Card::default(),
         };
@@ -683,8 +685,7 @@ mod tests {
             site.send(alert).await.is_ok()
         };
         let save = async |site: &Site, user: &User| {
-            let json = serde_json::to_vec(&(user,)).unwrap();
-            site.checks.before_update(site.store.as_ref(), &json).await;
+            site.checks.before_update(site.store.as_ref(), user).await;
             site.store.update_user(user.clone()).await.unwrap();
             site.store.user(user.id).await.unwrap().unwrap()
         };

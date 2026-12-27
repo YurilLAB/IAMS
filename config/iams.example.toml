@@ -33,6 +33,10 @@ isolation = "on"
 # More files or folders the process that makes connections may read, for example
 # certificates in an unusual place.
 # isolation_read = ["/srv/certificates"]
+# The ports of applications that want to hear when somebody is signed out (see
+# backchannel_logout_uri below). IAMS can connect to no others. With [], it tells
+# nobody.
+# app_ports = [443]
 # EdDSA (Ed25519, default) or ES256 (P-256) for newly generated signing keys.
 signing_alg = "EdDSA"
 # fsync the audit log after every record.
@@ -190,6 +194,9 @@ name = "Acme Portal"
 secret_hash = "REPLACE_WITH_OUTPUT_OF_iams_new-client-secret"
 redirect_uris = ["http://localhost:9000/callback"]
 scopes = ["openid", "profile", "email", "offline_access", "iams:account"]
+# Where it wants to hear at once that somebody was signed out (OpenID Connect
+# Back-Channel Logout), on the same server as one of the redirect_uris.
+# backchannel_logout_uri = "https://portal.example.com/signed-out"
 
 # Applications that use the admin API are added here and only here. Give each
 # one the area it needs: iams:admin:users, iams:admin:recovery,

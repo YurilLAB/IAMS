@@ -67,6 +67,8 @@ property ships with a test proving it.
 ## v0.4: sessions and federation
 
 - SSO sessions with `prompt`, `max_age` and `acr_values` support; RP-initiated logout.
+- Tell applications also when only one sign-in ends (`sid` in Back-Channel Logout), and
+  when `sign_ins_since` signs everybody out.
 - Resource indicators (RFC 8707) so access tokens can target other APIs.
 - Upstream identity providers (OIDC/SAML federation) per tenant.
 - SCIM 2.0 provisioning API.

@@ -16,7 +16,7 @@ use iams_core::model::{
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
-use iams_core::{Clock, Permission, RoleId, UserId, rbac};
+use iams_core::{Clock, Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
@@ -45,6 +45,7 @@ use super::{
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
+use crate::logout::{self, LogoutClaims};
 use crate::seen::{Latest, Seen};
 use crate::{
     ADMIN_SCOPES, PasskeyPolicy, ProviderConfig, SCOPE_ACCOUNT, SCOPE_ADMIN_CLIENTS,
@@ -288,8 +289,8 @@ enum About<'a> {
     New(&'a str),
     /// These changes to an account. The roles are there for their names.
     Account(UserId, &'a BTreeSet<Change>, &'a [Role]),
-    /// The secret of an application.
-    Client(&'a str),
+    /// An application, and what changes about it, as in the address.
+    Client(&'a str, &'a str),
     /// Saying yes to a request.
     Approval(&'a str),
 }
@@ -309,7 +310,7 @@ impl About<'_> {
                             && changes.iter().all(|c| Self::is_done_by(c, what, roles))
                     })
             }
-            Self::Client(id) => path == format!("/admin/v1/clients/{id}/rotate-secret"),
+            Self::Client(id, what) => path == format!("/admin/v1/clients/{id}/{what}"),
             Self::Approval(id) => path == format!("/admin/v1/approvals/{id}/approve"),
         }
     }
@@ -340,9 +341,32 @@ impl About<'_> {
             Self::Own(changes) => format!("own account: {changes:?}"),
             Self::New(_) => String::new(),
             Self::Account(id, changes, _) => format!("{id}: {changes:?}"),
-            Self::Client(id) => format!("secret of {id}"),
+            Self::Client(id, what) => format!("{what} of {id}"),
             Self::Approval(id) => format!("approval of {id}"),
         }
+    }
+}
+
+/// What has changed about an application, for the audit log and in the address of
+/// the API. Nothing if it is more than one thing, or something that stays.
+fn change_of_client(
+    before: &OAuthClient,
+    after: &OAuthClient,
+) -> Option<(&'static str, &'static str)> {
+    let same_but_address = OAuthClient {
+        backchannel_logout_uri: after.backchannel_logout_uri.clone(),
+        ..before.clone()
+    };
+    let same_but_secret = OAuthClient {
+        kind: after.kind.clone(),
+        ..before.clone()
+    };
+    if *after == same_but_address {
+        Some(("backchannel_logout_uri", "backchannel-logout-uri"))
+    } else if *after == same_but_secret && !before.is_public() && !after.is_public() {
+        Some(("secret", "rotate-secret"))
+    } else {
+        None
     }
 }
 
@@ -1282,6 +1306,35 @@ impl LocalAuthority {
 
     pub(super) fn notices(&self) -> Result<Vec<iams_audit::Bundle>, Refusal> {
         Ok(self.audit.take_bundles())
+    }
+
+    /// Only about people who have been signed out, or whoever has taken over the
+    /// server could do that to anybody.
+    pub(super) fn logout_token(
+        &self,
+        user: Box<User>,
+        client: Box<OAuthClient>,
+    ) -> Result<String, Refusal> {
+        self.genuine_user(&user)?;
+        self.genuine_client(&client)?;
+        if user.tenant_id != client.tenant_id || client.backchannel_logout_uri.is_none() {
+            return Err(Refusal::forbidden("tell the wrong application"));
+        }
+        let now = self.now();
+        if !logout::is_due(&user, now) {
+            return Err(Refusal::Expired);
+        }
+        let claims = LogoutClaims {
+            iss: &self.rules.read().issuer,
+            sub: user.id.to_string(),
+            aud: &client.client_id,
+            iat: now,
+            exp: now + logout::TOKEN_TTL,
+            jti: b64::encode(*random::bytes::<16>()),
+            events: LogoutClaims::events(),
+        };
+        let key = self.tokens.active();
+        Ok(jwt::encode(key, jwt::TYP_LOGOUT_TOKEN, &claims))
     }
 
     pub(super) fn name_of_stranger(&self, typed: String) -> Result<String, Refusal> {
@@ -2810,32 +2863,28 @@ impl LocalAuthority {
             None
         } else {
             let (scope, permission) = (SCOPE_ADMIN_CLIENTS, builtin::CLIENTS_WRITE);
-            let about = match &before {
-                Some(before) => About::Client(&before.client_id),
-                None => About::New("clients"),
+            let (what, about) = match &before {
+                Some(before) => {
+                    let (what, path) = change_of_client(before, &after)
+                        .ok_or_else(|| Refusal::forbidden("change an application"))?;
+                    (what, About::Client(&before.client_id, path))
+                }
+                None => ("created", About::New("clients")),
             };
             let caller = self.administrator(&proof, &about, scope, permission)?;
-            let what = match &before {
+            match &before {
                 None if after.is_trusted() => {
                     return Err(Refusal::forbidden("register an application of its own"));
                 }
-                None => "created",
+                None => {}
                 Some(before) => {
                     self.genuine_client(before)?;
-                    let same_but_secret = OAuthClient {
-                        kind: after.kind.clone(),
-                        ..before.clone()
-                    };
-                    if after != same_but_secret || before.is_public() || after.is_public() {
-                        return Err(Refusal::forbidden("change an application"));
-                    }
                     if after.is_trusted() {
                         let permission = builtin::TRUSTED_CLIENTS_WRITE;
                         self.administrator(&proof, &about, scope, permission)?;
                     }
-                    "secret"
                 }
-            };
+            }
             if after.tenant_id != caller.user.tenant_id {
                 return Err(Refusal::forbidden("reach into another organisation"));
             }
@@ -2846,6 +2895,12 @@ impl LocalAuthority {
             }
             Some((caller.user.id.to_string(), what))
         };
+        if let Some(uri) = &after.backchannel_logout_uri
+            // As it is written down, or others could read it differently.
+            && !validate::backchannel_logout_uri(uri, &after.redirect_uris).is_ok_and(|u| u == *uri)
+        {
+            return Err(Refusal::forbidden("send requests to somebody else"));
+        }
         let context = client_context(&after.client_id);
         if let ClientKind::Confidential { secret_hash } = &mut after.kind {
             self.seal_hash(&context, secret_hash, matches!(proof, Proof::Setup))?;
@@ -3036,9 +3091,12 @@ mod tests {
         let new = About::New("users");
         assert!(new.is_at("/admin/v1/users") && !new.is_at("/admin/v1/roles"));
         assert_eq!(new.subject(), "", "good for one, whatever it is");
-        let client = About::Client("shop");
+        let client = About::Client("shop", "rotate-secret");
         assert!(client.is_at("/admin/v1/clients/shop/rotate-secret"));
         assert!(!client.is_at("/admin/v1/clients/shop2/rotate-secret"));
+        assert!(!client.is_at("/admin/v1/clients/shop/backchannel-logout-uri"));
+        let address = About::Client("shop", "backchannel-logout-uri");
+        assert_ne!(address.subject(), client.subject());
         let own = About::Own(&one);
         assert!(own.is_at("/account/v1/mfa/totp") && !own.is_at("/admin/v1/users"));
         assert_ne!(own.subject(), About::Own(&other).subject());

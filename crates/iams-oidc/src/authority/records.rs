@@ -197,6 +197,9 @@ struct ClientFacts<'a> {
     redirect_uris: &'a [String],
     allowed_scopes: &'a BTreeSet<String>,
     created_at: u64,
+    // Applications from before it existed keep their signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backchannel_logout_uri: Option<&'a str>,
 }
 
 impl private::Sealed for OAuthClient {}
@@ -218,6 +221,7 @@ impl Record for OAuthClient {
             redirect_uris: &self.redirect_uris,
             allowed_scopes: &self.allowed_scopes,
             created_at: self.created_at,
+            backchannel_logout_uri: self.backchannel_logout_uri.as_deref(),
         };
         message("client", serial, &facts)
     }
@@ -868,12 +872,13 @@ mod tests {
             kind: ClientKind::Public,
             redirect_uris: vec!["https://app.example/cb".into()],
             allowed_scopes: BTreeSet::from(["openid".into()]),
+            backchannel_logout_uri: None,
             created_at: NOW,
             card: Card::default(),
         };
         sign(&key, &mut client, NOW);
         assert!(is_genuine(public, &client));
-        let tries: [fn(&mut OAuthClient); 7] = [
+        let tries: [fn(&mut OAuthClient); 8] = [
             |c| c.client_id = "other".into(),
             |c| c.tenant_id = TenantId::generate(),
             |c| c.name = "Bank".into(),
@@ -887,12 +892,22 @@ mod tests {
                 c.allowed_scopes.insert("iams:admin".into());
             },
             |c| c.created_at = 0,
+            |c| c.backchannel_logout_uri = Some("https://app.example/out".into()),
         ];
         for attempt in tries {
             let mut other = client.clone();
             attempt(&mut other);
             assert!(!is_genuine(public, &other), "{other:?}");
         }
+        // Applications from before that existed are still genuine.
+        let facts = String::from_utf8(client.message(client.card.serial)).unwrap();
+        assert!(!facts.contains("logout"), "{facts}");
+        // Nobody can keep them from hearing of it.
+        client.backchannel_logout_uri = Some("https://app.example/out".into());
+        sign(&key, &mut client, NOW);
+        assert!(is_genuine(public, &client));
+        client.backchannel_logout_uri = None;
+        assert!(!is_genuine(public, &client));
     }
 
     #[test]

@@ -68,6 +68,8 @@ impl Provider {
             "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "tid", "preferred_username", "name", "email"],
             "prompt_values_supported": ["login", "none"],
             "authorization_response_iss_parameter_supported": true,
+            "backchannel_logout_supported": !self.config.app_ports.is_empty(),
+            "backchannel_logout_session_supported": false,
             "request_parameter_supported": false,
             "request_uri_parameter_supported": false,
             "claims_parameter_supported": false,

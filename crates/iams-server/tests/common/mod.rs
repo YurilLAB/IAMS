@@ -187,6 +187,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             .into_iter()
             .map(String::from)
             .collect::<BTreeSet<_>>(),
+            backchannel_logout_uri: None,
             created_at: START,
             card: Card::default(),
         },

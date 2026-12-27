@@ -298,6 +298,10 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             kind,
             redirect_uris,
             allowed_scopes,
+            backchannel_logout_uri: match &c.backchannel_logout_uri {
+                Some(uri) => Some(validate::backchannel_logout_uri(uri, &c.redirect_uris)?),
+                None => None,
+            },
             created_at: now,
             card: Card::default(),
         };

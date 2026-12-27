@@ -72,6 +72,12 @@ fn endpoints(id: &str) -> Vec<(&'static str, Method, String, Option<Value>)> {
             "/admin/v1/clients/portal/rotate-secret".into(),
             None,
         ),
+        (
+            "clients",
+            Method::PUT,
+            "/admin/v1/clients/portal/backchannel-logout-uri".into(),
+            Some(json!({"uri": null})),
+        ),
         ("users", post.clone(), u("/disable"), None),
         ("users", post, u("/enable"), None),
     ]
@@ -221,6 +227,7 @@ async fn applications_only_get_the_areas_they_were_registered_for() {
         kind: ClientKind::Public,
         redirect_uris: vec![REDIRECT.into()],
         allowed_scopes: scopes.iter().map(ToString::to_string).collect(),
+        backchannel_logout_uri: None,
         created_at: START,
         card: Default::default(),
     };
@@ -424,6 +431,9 @@ async fn managing_applications_is_no_way_into_iams_itself() {
         )
     };
     let r = send(&t, rotate("portal", &bob)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let path = "/admin/v1/clients/portal/backchannel-logout-uri";
+    let r = send(&t, api(Method::PUT, path, &bob, Some(json!({"uri": null})))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     let body =
         json!({"name": "Wiki", "redirect_uris": ["https://wiki.example/cb"], "scopes": ["openid"]});

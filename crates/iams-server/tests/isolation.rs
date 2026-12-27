@@ -1932,6 +1932,148 @@ fn contacts_hear_of_an_attack_even_if_that_was_the_end_of_the_server() {
     assert_eq!(sent.iter().filter(told).count(), 1, "{sent:?}");
 }
 
+/// An application that notes what it is told and answers with these, one after
+/// the other.
+fn application(answers: &'static [&'static str]) -> (u16, Inbox) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let heard = received.clone();
+    std::thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                lines.read_line(&mut line).unwrap();
+                let line = line.trim().to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            lines.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            heard.lock().unwrap().push(body);
+            let _ = write!(stream, "HTTP/1.1 {answer}\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    (port, received)
+}
+
+/// For `more`: an application at this port that wants to hear of sign-outs.
+fn shop(port: u16) -> String {
+    format!(
+        "[[tenants.clients]]\nclient_id = \"shop\"\nname = \"Shop\"\nscopes = [\"openid\"]\n\
+         redirect_uris = [\"http://localhost:{port}/cb\"]\n\
+         backchannel_logout_uri = \"http://localhost:{port}/out\"\n"
+    )
+}
+
+#[test]
+fn one_process_tells_applications_of_sign_outs_as_well() {
+    let (port, heard) = application(&["200 OK", "200 OK"]);
+    let server = |ports: &str| format!("isolation = \"off\"\napp_ports = [{ports}]");
+    let mut site = Site::new(&server(&port.to_string()), QUICK);
+    site.more = shop(port);
+    let change = |site: &Site, from: &str, to: &str| {
+        let token = site.sign_in(from, None).unwrap();
+        let body = json!({ "current_password": from, "new_password": to });
+        assert!(site.account("/password", &token, &body).ok());
+    };
+    let mut running = site.start();
+    change(&site, PASSWORD, NEW);
+    wait_for("message", || heard.lock().unwrap().first().cloned());
+    site.sign_in(NEW, None).unwrap();
+    // It doesn't stop before the message is out.
+    change(&site, NEW, PASSWORD);
+    running.signal("-TERM");
+    assert!(running.ended().success());
+    assert_eq!(heard.lock().unwrap().len(), 2);
+    assert_eq!(site.count("logout.sent", "success"), 2);
+
+    // An address at a port that it can't get to is a mistake.
+    site.server = server("");
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(
+        !ok && said.contains("client shop: backchannel_logout_uri: switched off"),
+        "{said}"
+    );
+    site.server = server("443");
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(
+        !ok && said.contains(&format!("add port {port} to server.app_ports")),
+        "{said}"
+    );
+}
+
+/// Whoever has stolen the session of an application keeps it until that hears
+/// of the sign-out. An intruder in the server can't hold the message back.
+#[test]
+fn applications_hear_of_sign_outs_even_if_that_was_the_end_of_the_server() {
+    let (port, heard) = application(&["200 OK", "503 Busy", "204 No Content"]);
+    let mut site = Site::new(&format!("app_ports = [{port}]"), QUICK);
+    site.more = shop(port);
+    let mut running = site.start();
+    assert_confined(&running);
+    let change = |from: &str, to: &str| {
+        let token = site.sign_in(from, None).unwrap();
+        let body = json!({ "current_password": from, "new_password": to });
+        let changed = site.account("/password", &token, &body);
+        assert!(changed.ok(), "{}", changed.body);
+        let payload = b64::decode(token.split('.').nth(1).unwrap()).unwrap();
+        let claims: Value = serde_json::from_slice(&payload).unwrap();
+        claims["sub"].as_str().unwrap().to_string()
+    };
+    let heard = |n: usize| {
+        let heard = heard.lock().unwrap();
+        heard.get(n).cloned()
+    };
+    let alice = change(PASSWORD, NEW);
+    let told = wait_for("message", || heard(0));
+    // The application can check that it comes from IAMS.
+    let token = told.strip_prefix("logout_token=").unwrap();
+    let keys = site.send("GET", "/jwks.json", "", "").json();
+    let key = iams_crypto::VerifyingKey::from_jwk(&keys["keys"][0]).unwrap();
+    let ring = iams_crypto::KeyRing::new(iams_crypto::SigningKey::held_elsewhere(key));
+    let issuer = format!("http://localhost:{}", site.port);
+    let check = iams_crypto::jwt::Validation {
+        typ: "logout+jwt",
+        issuer: &issuer,
+        audience: "shop",
+        now: now(),
+        leeway: 5,
+    };
+    let claims: Value = iams_crypto::jwt::decode(&ring, token, &check).unwrap();
+    assert_eq!(claims["sub"], *alice);
+    wait_for("record", || {
+        (site.count("logout.sent", "success") == 1).then_some(())
+    });
+
+    // Somebody who signs in again right after that stays signed in, also if IAMS
+    // has started anew and knows nothing of the message.
+    running.stop();
+    running = site.start();
+    site.sign_in(NEW, None).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(heard(1), None);
+
+    // The application is busy, and before IAMS tries again, the server ends.
+    change(NEW, PASSWORD);
+    wait_for("second message", || heard(1));
+    let [_, others @ ..] = running.processes();
+    running.child.kill().unwrap();
+    running.ended();
+    others.into_iter().for_each(gone);
+    assert!(heard(2).is_some_and(|told| told != heard(1).unwrap()));
+    assert_eq!(site.count("logout.sent", "success"), 2);
+    assert_eq!(site.count("system.keeper_alarm", "failure"), 0);
+}
+
 /// The first start often shows what is wrong with the configuration file.
 #[test]
 fn a_first_start_that_failed_can_be_repeated() {

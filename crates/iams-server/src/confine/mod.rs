@@ -174,10 +174,12 @@ impl Needs {
             let url = url::Url::parse(&sec.breached_passwords_url).ok();
             names.extend(host(url.as_ref()));
             connect.extend(url.and_then(|u| u.port_or_known_default()));
-            if let Some(proxy) = ureq::Proxy::try_from_env() {
-                names.push(proxy.host().to_string());
-                connect.push(proxy.port());
-            }
+        }
+        connect.extend(&cfg.server.app_ports);
+        let uses_web = connect.len() > 1;
+        if uses_web && let Some(proxy) = ureq::Proxy::try_from_env() {
+            names.push(proxy.host().to_string());
+            connect.push(proxy.port());
         }
         if let Some(email) = &cfg.email {
             names.push(email.smtp_host.clone());
@@ -496,7 +498,7 @@ mod tests {
 
         // A list of its own: no need to talk to Have I Been Pwned.
         let n = needs(
-            "",
+            "app_ports = []",
             "[security]\nbreached_passwords_file = \"/srv/lists/pwned.list\"\n\
              [storage]\nbackend = \"postgres\"\ndatabase_url_env = \"IAMS_NO_SUCH_VARIABLE\"",
         );
@@ -504,8 +506,12 @@ mod tests {
         assert!(n.read.contains(&"/srv/lists".into()));
         assert!(n.write.is_empty());
 
-        let n = needs("", "[security]\nbreached_passwords = \"off\"");
-        assert_eq!(n.connect, [DNS]);
+        let off = "[security]\nbreached_passwords = \"off\"";
+        assert_eq!(needs("app_ports = []", off).connect, [DNS]);
+        // To tell applications who was signed out.
+        assert!(needs("", off).connect.contains(&443));
+        let n = needs("app_ports = [8443]", off);
+        assert!(n.connect.contains(&8443) && !n.connect.contains(&443));
     }
 
     #[test]

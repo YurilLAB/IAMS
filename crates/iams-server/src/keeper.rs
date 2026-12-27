@@ -33,6 +33,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use iams_audit::{AuditError, AuditLog, Bundle, Event, Outcome, Record, Recorder};
+use iams_core::model::{OAuthClient, User};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
 use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Signed};
@@ -46,6 +47,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::confine::{self, Confinement, Needs};
+use crate::logout::Signer;
 use crate::output;
 use crate::runtime::{self, Held, KeySettings, StartupError};
 
@@ -61,6 +63,8 @@ const MOST_LINES: usize = 128;
 /// How a server ends that has lost its keeper, or its porter. With the first, it
 /// has lost the way to the system's log.
 const LOST: i32 = 3;
+/// Events that only a porter knows of.
+const OF_THE_PORTER: [&str; 3] = ["alert.email", "logout.failed", "logout.sent"];
 /// Events that the authority records itself, when they are true.
 const ITS_OWN: [&str; 5] = [
     "auth.login",
@@ -86,6 +90,9 @@ enum Question {
     /// Only from the porter: what the security contacts should hear of. The
     /// server could keep it from them.
     Notices,
+    /// Only from the porter: something by which this application knows that this
+    /// person was signed out.
+    LogoutToken(Box<User>, Box<OAuthClient>),
     /// The server is about to end, as it should.
     Goodbye,
 }
@@ -97,6 +104,7 @@ enum Answer {
     Recorded(Box<Record>),
     MailKey([u8; 32]),
     Notices(Vec<Bundle>),
+    LogoutToken(Result<String, Refusal>),
     Goodbye,
     /// It did not work.
     Failed(String),
@@ -455,6 +463,16 @@ impl Reporter {
     }
 }
 
+impl Signer for Reporter {
+    fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal> {
+        let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
+        match self.0.ask(&Question::LogoutToken(user, client)) {
+            Answer::LogoutToken(token) => token,
+            other => Err(Refusal::Failed(no_answer(other))),
+        }
+    }
+}
+
 impl Recorder for Reporter {
     fn record(&self, event: Event) -> Result<Record, AuditError> {
         recorded(self.0.ask(&Question::Record(event)))
@@ -714,7 +732,9 @@ impl Keeper {
     /// something. So it can't have much, either.
     fn answer_porter(&self, question: Question) -> Answer {
         match question {
-            Question::Record(event) if event.action == "alert.email" => self.record(event),
+            Question::Record(event) if OF_THE_PORTER.contains(&event.action.as_str()) => {
+                self.record(event)
+            }
             Question::Alarm(tried_to) => {
                 self.authority.alarm(&tried_to);
                 Answer::Goodbye
@@ -727,6 +747,13 @@ impl Keeper {
                 Ok(Reply::Notices(new)) => Answer::Notices(new),
                 _ => Answer::Failed("there are no notices".into()),
             },
+            Question::LogoutToken(user, client) => {
+                match self.authority.ask(Ask::LogoutToken { user, client }) {
+                    Ok(Reply::LogoutToken(token)) => Answer::LogoutToken(Ok(token)),
+                    Err(why) => Answer::LogoutToken(Err(why)),
+                    Ok(_) => Answer::Refused,
+                }
+            }
             _ => {
                 self.authority.alarm("do more than a porter does");
                 Answer::Refused
@@ -744,21 +771,24 @@ impl Keeper {
     fn answer(&self, question: Question) -> Answer {
         let now = SystemClock.now();
         match question {
-            Question::Ask(ask)
-                if matches!(*ask, Ask::Notices {}) && self.has_porter.load(Ordering::SeqCst) =>
-            {
-                self.authority
-                    .alarm("keep a notice from the security contacts");
-                Answer::Refused
+            Question::Ask(ask) => {
+                if let Some(tried_to) = only_for_a_porter(&ask)
+                    && self.has_porter.load(Ordering::SeqCst)
+                {
+                    self.authority.alarm(tried_to);
+                    return Answer::Refused;
+                }
+                Answer::Reply(Box::new(self.authority.ask(*ask)))
             }
-            Question::Ask(ask) => Answer::Reply(Box::new(self.authority.ask(*ask))),
             Question::Record(event) => {
                 let its_own = match event.outcome {
                     Outcome::Success => ITS_OWN.contains(&event.action.as_str()),
                     // Would accuse somebody, or bury the real one.
                     _ => event.action == "decoy.used",
                 };
-                if its_own {
+                let of_the_porter = self.has_porter.load(Ordering::SeqCst)
+                    && OF_THE_PORTER.contains(&event.action.as_str());
+                if its_own || of_the_porter {
                     self.authority.alarm("record what did not happen");
                     return Answer::Refused;
                 }
@@ -780,11 +810,24 @@ impl Keeper {
                 self.authority.alarm("start again");
                 Answer::Refused
             }
-            Question::Alarm(_) | Question::MailKey | Question::Notices => {
+            Question::Alarm(_)
+            | Question::MailKey
+            | Question::Notices
+            | Question::LogoutToken(..) => {
                 self.authority.alarm("pretend to be the porter");
                 Answer::Refused
             }
         }
+    }
+}
+
+/// What the server asks itself if there is nobody else, and has no business
+/// asking otherwise. Says what it would be up to.
+fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
+    match ask {
+        Ask::Notices { .. } => Some("keep a notice from the security contacts"),
+        Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
+        _ => None,
     }
 }
 
@@ -905,6 +948,56 @@ mod tests {
         let told = format!("{new:?}");
         assert!(tried.iter().all(|t| told.contains(t)), "{told}");
         assert_eq!(alarms(&dir).len(), 2);
+    }
+
+    /// Applications sign out whoever IAMS says. Even for those who really were,
+    /// it is not the server that says so.
+    #[test]
+    fn the_server_cannot_speak_to_applications() {
+        let (k, dir) = keeper();
+        let authority = &k.held.authority;
+        let mut alice = User::new(iams_core::TenantId::generate(), "alice".into(), 1);
+        alice.tokens_valid_after = SystemClock.now();
+        let alice = authority.change_user(None, Box::new(alice), Proof::Setup);
+        let alice = alice.unwrap();
+        let app = OAuthClient {
+            client_id: "shop".into(),
+            tenant_id: alice.tenant_id,
+            name: "Shop".into(),
+            kind: iams_core::model::ClientKind::Public,
+            redirect_uris: vec!["https://shop.example/cb".into()],
+            allowed_scopes: ["openid".to_string()].into(),
+            backchannel_logout_uri: Some("https://shop.example/out".into()),
+            created_at: 1,
+            card: Default::default(),
+        };
+        let app = authority.change_client(None, app, Proof::Setup).unwrap();
+        let ask = || {
+            let (user, client) = (alice.clone(), Box::new(app.clone()));
+            k.answer(Question::Ask(Box::new(Ask::LogoutToken { user, client })))
+        };
+        // Unless there is nobody else.
+        assert!(matches!(ask(), Answer::Reply(r) if r.is_ok()));
+        k.expect_porter();
+        assert!(matches!(ask(), Answer::Refused));
+        let question = || Question::LogoutToken(alice.clone(), Box::new(app.clone()));
+        assert!(matches!(k.answer(question()), Answer::Refused));
+        let tried = [
+            "speak to an application in the name of IAMS",
+            "pretend to be the porter",
+        ];
+        assert_eq!(alarms(&dir), tried);
+        let said = k.answer_porter(question());
+        assert!(matches!(said, Answer::LogoutToken(Ok(_))), "{said:?}");
+        // What became of it is for the porter to say, too.
+        for action in OF_THE_PORTER {
+            let event = || Event::new("system", action, Outcome::Failure);
+            let said = k.answer(Question::Record(event()));
+            assert!(matches!(said, Answer::Refused), "{action}");
+            let said = k.answer_porter(Question::Record(event()));
+            assert!(matches!(said, Answer::Recorded(_)), "{action}");
+        }
+        assert_eq!(alarms(&dir)[2], "record what did not happen");
     }
 
     #[test]
