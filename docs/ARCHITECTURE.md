@@ -395,6 +395,10 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
   every password, and keeps a keyed fingerprint of the wrong ones in its memory, 20,000 at
   most (`authority/repeated.rs`). The key is made at the start and exists only there, so the
   fingerprints are worth nothing to anybody else. They are never written anywhere.
+- **One address that adds ways to sign in to several accounts** (`Watch::method_added`) is
+  reported, and nothing else happens: what it has added waits a day anyway, and a hotel with
+  a conference in it looks the same. Only what waits is counted, and only if the account
+  hasn't known the network for a day. An office with new laptops doesn't stand out.
 - **One page for every password** (`LoginStage::Undisclosed`). Without it, an attack would
   still find out which passwords are right, and use them later or elsewhere. Whatever
   differs behind it, a mail or the search in the list of leaked passwords, doesn't hold up

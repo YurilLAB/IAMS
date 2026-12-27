@@ -107,6 +107,7 @@ fn weight(record: &Record) -> usize {
         "attack.started",
         "authz.escalation_blocked",
         "oauth.code_replay",
+        "attack.methods_added",
         "logout.failed",
         "oauth.refresh_reuse",
         "emergency.used",
@@ -134,6 +135,7 @@ fn subject(worst: &Record) -> String {
         "authz.escalation_blocked" => "an administrator wanted more than they may have",
         "admin.approval_refused" => "an administrator has refused a change",
         "attack.ended" => "the attack is over",
+        "attack.methods_added" => "one address has added keys to several accounts",
         _ => "somebody is trying passwords",
     };
     format!("IAMS: {what}")
@@ -163,6 +165,15 @@ fn describe(thing: &Happened) -> String {
             "It has been quiet for a while: nobody seems to be trying passwords any more. There \
              were {} wrong ones.",
             detail("wrong_passwords"),
+        ),
+        "attack.methods_added" => format!(
+            "Within a day, a passkey, an authenticator app or recovery codes were added to {} \
+             accounts{from}, the last one {account}, each time in a browser and a network that \
+             the account had never been used in. If you don't know the address, it may be that \
+             of a fake sign-in page. What was added begins to work a day later. Until then, ask \
+             the owners, by a number that you have. If it wasn't them, reset their second \
+             factors and have them choose a new password.",
+            detail("accounts"),
         ),
         "auth.held_back" => format!(
             "Somebody entered the right password of {:?} (account {}) in a new browser{from}, \

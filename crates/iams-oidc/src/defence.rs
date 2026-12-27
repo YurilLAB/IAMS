@@ -63,6 +63,8 @@ const MOST_STOPPED_PER_ACCOUNT: usize = 10;
 const LONGEST_USER_AGENT: usize = 300;
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
+/// Two people may well be on the same trip.
+const METHODS_FROM_ONE_ADDRESS: usize = 3;
 
 /// When a password alone is not enough in a browser that is new to an account
 /// without a second factor.
@@ -121,6 +123,16 @@ pub enum Noticed {
         /// Until when.
         until: u64,
     },
+    /// One address has added ways to sign in to several accounts that didn't
+    /// know it.
+    MethodsAdded {
+        /// As in [`Self::SourcePaused`].
+        source: String,
+        /// The latest account.
+        user: UserId,
+        /// How many there are within a day.
+        accounts: usize,
+    },
 }
 
 impl Noticed {
@@ -150,6 +162,14 @@ impl Noticed {
                 .detail("reason", reason)
                 .detail("from", from)
                 .detail("until", until),
+            Self::MethodsAdded {
+                source,
+                user,
+                accounts,
+            } => Event::new("system", "attack.methods_added", Outcome::Failure)
+                .ip(Some(source.clone()))
+                .target(user)
+                .detail("accounts", accounts),
         }
     }
 }
@@ -376,6 +396,9 @@ struct State {
     /// Everybody seems to come from there, so nobody does.
     proxies: HashSet<String>,
     stopped: Vec<Stopped>,
+    /// Accounts that got a way to sign in from a browser that they didn't know,
+    /// by where that was, and since when.
+    methods: HashMap<String, (u64, HashSet<UserId>)>,
 }
 
 impl Default for State {
@@ -388,6 +411,7 @@ impl Default for State {
             sources: HashMap::new(),
             proxies: HashSet::new(),
             stopped: Vec::new(),
+            methods: HashMap::new(),
         }
     }
 }
@@ -519,6 +543,32 @@ impl Watch {
 
     fn browser(&self, visitor: &Visitor) -> Option<u64> {
         visitor.device.as_ref().map(|cookie| self.id(cookie))
+    }
+
+    /// Somebody has added a way to sign in to an account, from a browser and a
+    /// network that are new to it. If many come from one address within a day, it
+    /// may be that of a fake sign-in page that adds a key of its own to every
+    /// account it gets into.
+    pub fn method_added(&self, user: UserId, ip: Option<&str>, now: u64) -> Option<Noticed> {
+        let mut state = self.state.lock();
+        let source = state.source_of(ip)?;
+        if state.methods.len() >= MOST_NAMES {
+            state.methods.retain(|_, (since, _)| now < *since + DAY);
+        }
+        if state.methods.len() >= MOST_NAMES && !state.methods.contains_key(&source) {
+            return None;
+        }
+        let (since, accounts) = state.methods.entry(source.clone()).or_default();
+        if now >= *since + DAY {
+            (*since, *accounts) = (now, HashSet::new());
+        }
+        let is_new = accounts.insert(user);
+        let accounts = accounts.len();
+        (is_new && accounts >= METHODS_FROM_ONE_ADDRESS).then_some(Noticed::MethodsAdded {
+            source,
+            user,
+            accounts,
+        })
     }
 
     /// A wrong password, from a browser that is new to that account.
@@ -760,6 +810,7 @@ pub const NOTABLE: &[&str] = &[
     "admin.approval_refused",
     "attack.started",
     "attack.ended",
+    "attack.methods_added",
     "auth.held_back",
     "authz.escalation_blocked",
     "decoy.used",
@@ -807,6 +858,7 @@ pub fn kind_of(record: &Record) -> String {
         }
         "emergency.used" => and(record.target.as_deref()),
         "logout.failed" => and(detail("client_id")),
+        "attack.methods_added" => and(record.source_ip.as_deref()),
         _ => {}
     }
     kind

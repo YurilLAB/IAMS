@@ -854,3 +854,137 @@ async fn during_an_attack_it_does_not_say_which_password_was_right() {
         assert_eq!(error(&page), MSG_BAD_PASSKEY, "{password}");
     }
 }
+
+/// A fake sign-in page that adds a key of its own wherever it gets in does all of
+/// that from one address.
+#[tokio::test]
+async fn one_address_that_adds_keys_to_several_accounts_stands_out() {
+    let (h, _) = setup().await;
+    let person = |name: &str| {
+        let user = User::new(h.user.tenant_id, name.into(), START);
+        h.signed(user)
+    };
+    let (bob, carol, dave) = (person("bob"), person("carol"), person("dave"));
+    let added = |counts_from| AlertKind::PasskeyAdded {
+        name: "Phone".into(),
+        counts_from,
+    };
+    let at = |ip: &str| Visitor {
+        ip: Some(ip.into()),
+        ..from("new")
+    };
+    let page = "198.51.100.7";
+    let later = Some(h.p.now() + DAY);
+    let told = |h: &H| {
+        let records = h.audit.records();
+        let all = records
+            .iter()
+            .filter(|r| r.action == "attack.methods_added");
+        let what = all.map(|r| (r.source_ip.clone().unwrap(), r.target.clone().unwrap()));
+        what.collect::<Vec<_>>()
+    };
+
+    // Two on the same trip, one of them twice. In browsers that their accounts
+    // know, or an hour later somewhere else, it may be anybody.
+    for user in [&bob, &bob, &carol] {
+        h.p.alert(user, added(later), &at(page)).await;
+        h.p.alert(user, added(None), &at("192.0.2.1")).await;
+    }
+    for (user, ip) in [(&dave, "198.51.100.8"), (&bob, "203.0.113.9")] {
+        h.p.alert(user, added(later), &at(ip)).await;
+    }
+    h.p.alert(&dave, added(None), &at(page)).await;
+    assert_eq!(told(&h), []);
+    // The same with an app, or with codes.
+    let app = AlertKind::TotpEnabled { counts_from: later };
+    h.p.alert(&dave, app, &at(page)).await;
+    let first = (page.to_string(), dave.id.to_string());
+    assert!(told(&h).iter().eq([&first]));
+    h.p.alert(&dave, added(later), &at(page)).await;
+    assert_eq!(told(&h).len(), 1, "it is the same account");
+    let codes = AlertKind::RecoveryCodesReplaced { counts_from: later };
+    h.p.alert(&alice(&h).await, codes, &at(page)).await;
+    assert_eq!(told(&h), [first, (page.into(), h.user.id.to_string())]);
+
+    // An office, where people have been before.
+    let office = "192.0.2.80";
+    let mut used_there = Vec::new();
+    for user in [&bob, &carol, &dave] {
+        let mark =
+            h.p.authority
+                .network_mark(Box::new(user.clone()), office.into());
+        let mut user = user.clone();
+        user.remember_network(&mark.unwrap().unwrap(), h.p.now());
+        used_there.push(h.signed(user));
+    }
+    let tell_all = async |h: &H| {
+        for user in &used_there {
+            h.p.alert(user, added(later), &at(office)).await;
+        }
+    };
+    h.clock.advance(DAY);
+    tell_all(&h).await;
+    assert_eq!(told(&h).len(), 2);
+    // Everybody who comes back after that begins anew.
+    for user in [&bob, &carol] {
+        h.p.alert(user, added(later), &at(page)).await;
+    }
+    assert_eq!(told(&h).len(), 2);
+    h.p.alert(&dave, added(later), &at(page)).await;
+    assert_eq!(told(&h).len(), 3);
+}
+
+/// The same through the pages: it doesn't matter that signing in has made the
+/// network a known one a moment ago.
+#[tokio::test]
+async fn a_network_from_a_minute_ago_is_not_a_known_one() {
+    let (h, _) = setup().await;
+    let others =
+        ["bob", "carol"].map(|name| h.signed(User::new(h.user.tenant_id, name.into(), START)));
+    for user in &others {
+        let kind = AlertKind::TotpEnabled {
+            counts_from: Some(h.p.now() + DAY),
+        };
+        let elsewhere = Visitor {
+            ip: Some("198.51.100.7".into()),
+            ..from("new")
+        };
+        h.p.alert(user, kind, &elsewhere).await;
+    }
+    ask_for_a_passkey(&h).await;
+    let (_, challenge) = pkce();
+    let (id, cookie) = start(&h, "web", WEB_REDIRECT, "openid", &challenge).await;
+    let elsewhere = || Visitor {
+        ip: Some("198.51.100.7".into()),
+        ..from("thief")
+    };
+    let form = PasswordForm {
+        pending: id.clone(),
+        username: "alice".into(),
+        password: PASSWORD.into(),
+        sealed: String::new(),
+    };
+    let page = h.p.submit_password(form, Some(&cookie), elsewhere()).await;
+    assert!(is_offer(&page.unwrap()));
+    let key = Authenticator::new(ISSUER);
+    let made = key.create(
+        &h.raw
+            .pending(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .webauthn_challenge,
+    );
+    let form = PasskeySetupForm {
+        pending: id,
+        client_data: b64::encode(made.client_data),
+        attestation_object: b64::encode(made.attestation_object),
+        name: "Phone".into(),
+        transports: "internal".into(),
+    };
+    let done = h.p.register_passkey(form, Some(&cookie), elsewhere()).await;
+    assert!(matches!(done.unwrap(), LoginOutcome::PasskeyAdded { .. }));
+    let records = h.audit.records();
+    let noticed = records.iter().find(|r| r.action == "attack.methods_added");
+    assert_eq!(noticed.unwrap().target, Some(h.user.id.to_string()));
+}

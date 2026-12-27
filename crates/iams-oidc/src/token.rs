@@ -239,6 +239,17 @@ fn form_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// What a stranger calls themselves, for the audit log. A mistake in the settings
+/// of an application should be easy to find there, but nobody gets to write
+/// sentences into it, which a person or an AI might take for instructions.
+fn client_id_or_not(id: &str) -> &str {
+    let could_be = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if could_be { id } else { "not a client_id" }
+}
+
 fn valid_verifier(v: &str) -> bool {
     (43..=128).contains(&v.len())
         && v.bytes()
@@ -297,13 +308,9 @@ impl Provider {
             };
             let reason = if decoy { DECOY } else { reason };
             self.record(
-                Event::new(
-                    id.chars().take(128).collect::<String>(),
-                    "oauth.client_auth",
-                    Outcome::Failure,
-                )
-                .ip(from.map(String::from))
-                .detail("reason", reason),
+                Event::new(client_id_or_not(&id), "oauth.client_auth", Outcome::Failure)
+                    .ip(from.map(String::from))
+                    .detail("reason", reason),
             )?;
             Err(OAuthError::invalid_client(via_basic).into())
         };

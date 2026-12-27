@@ -37,7 +37,8 @@ pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const SUSPECT_SECS: u64 = 24 * 3600;
 /// Someone whose password has leaked is reminded this often.
 const BREACH_REMINDER_SECS: u64 = MONTH_SECS;
-const MONTH_SECS: u64 = 30 * 24 * 60 * 60;
+const MONTH_SECS: u64 = 30 * DAY;
+const DAY: u64 = 24 * 60 * 60;
 
 /// Who is making a request, as far as the server can tell.
 #[derive(Debug, Clone, Default)]
@@ -185,6 +186,24 @@ impl AlertKind {
             Self::SwitchedOff => "switched_off",
             Self::TriedWhileOff => "tried_while_off",
         }
+    }
+}
+
+impl AlertKind {
+    /// A new way to sign in that doesn't count yet, because the browser was new
+    /// to the account.
+    fn waits(&self) -> bool {
+        matches!(
+            self,
+            Self::PasskeyAdded {
+                counts_from: Some(_),
+                ..
+            } | Self::TotpEnabled {
+                counts_from: Some(_)
+            } | Self::RecoveryCodesReplaced {
+                counts_from: Some(_)
+            }
+        )
     }
 }
 
@@ -350,7 +369,27 @@ impl Provider {
     /// Tell the account's owner that something happened. Never fails: the
     /// event itself is already done and audited.
     pub async fn alert(&self, user: &User, kind: AlertKind, visitor: &Visitor) {
+        if kind.waits() {
+            self.note_method(user, visitor);
+        }
         self.try_alert(user, kind, visitor).await;
+    }
+
+    /// Notice if one address does that to several accounts.
+    fn note_method(&self, user: &User, visitor: &Visitor) {
+        let now = self.now();
+        let mark = self.network_mark(user, visitor);
+        let is_old =
+            |n: &KnownDevice| Some(&n.fingerprint) == mark.as_ref() && n.since + DAY <= now;
+        if user.known_networks.iter().any(is_old) {
+            return;
+        }
+        let ip = visitor.ip.as_deref();
+        if let Some(noticed) = self.watch.method_added(user.id, ip, now)
+            && let Err(e) = self.record(noticed.event())
+        {
+            tracing::error!(error = %e, "cannot write down what one address does");
+        }
     }
 
     /// The same, for those who promise a message. Returns whether it is on its

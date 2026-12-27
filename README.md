@@ -256,9 +256,9 @@ With `"never"`, a password is enough in every browser, also during an attack.
 
 People need to get at their mail for this without IAMS, at least from one browser
 that they have signed in with. Everything is also in the audit log
-(`attack.started`, `attack.source_paused`, `decoy.used`, `auth.held_back`) and,
-without `[email]`, in the log of the system. Behind a reverse proxy, set
-`trusted_proxies`, or everybody seems to have the same address.
+(`attack.started`, `attack.source_paused`, `attack.methods_added`, `decoy.used`,
+`auth.held_back`) and, without `[email]`, in the log of the system. Behind a reverse
+proxy, set `trusted_proxies`, or everybody seems to have the same address.
 
 During an attack, tell people who ask that "One more step" is the page for everybody
 in a new browser, and that no code arrives if the username or the password was wrong.
