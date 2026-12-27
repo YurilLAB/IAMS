@@ -1304,6 +1304,7 @@ impl Provider {
         let Some(mut user) = user.filter(counts) else {
             return Ok(CodeCheck::Over(MSG_EXPIRED));
         };
+        let before = user.clone();
 
         let (typed, flow) = (code.to_string(), pending.flow_fingerprint.clone());
         let shown = Shown::by(visitor);
@@ -1368,8 +1369,7 @@ impl Provider {
         // recovery code) together with the counter reset. If another request
         // used a factor concurrently this write loses, so a code can never be
         // accepted twice.
-        user.record_successful_login(browser, now);
-        let user = match self.save_signed_user(user).await {
+        let user = match self.save_after_code(&before, user, browser).await {
             Ok(user) => user,
             Err(ProviderError::Store(StoreError::Conflict(_))) => {
                 self.record(event(Outcome::Denied).detail("reason", "concurrent_use"))?;
@@ -1401,6 +1401,42 @@ impl Provider {
             ticket,
             extra,
         })))
+    }
+
+    /// Save an account after a code that was right. `before` is what it was like when
+    /// that was checked. Strangers who guess at the same moment change how many
+    /// tries are left, and that is no reason to turn its owner away. If anything else
+    /// is different, somebody may have used the same code.
+    async fn save_after_code(
+        &self,
+        before: &User,
+        mut user: User,
+        browser: Browser,
+    ) -> Result<User, ProviderError> {
+        for _ in 0..FLOW_RETRIES {
+            user.record_successful_login(browser, self.now());
+            match self.save_signed_user(user.clone()).await {
+                Err(ProviderError::Store(StoreError::Conflict(_))) => {}
+                done => return done,
+            }
+            let Some(current) = self.store.user(user.id).await? else {
+                break;
+            };
+            user.version = current.version;
+            user.attempts = current.attempts.clone();
+            user.known_attempts = current.known_attempts.clone();
+            let but_for_tries = User {
+                version: before.version,
+                attempts: before.attempts.clone(),
+                known_attempts: before.known_attempts.clone(),
+                updated_at: before.updated_at,
+                ..current
+            };
+            if but_for_tries != *before {
+                break;
+            }
+        }
+        Err(StoreError::Conflict("user".into()).into())
     }
 
     /// Every factor has passed, as `ticket` proves. Either go on to the passkey page, or issue a

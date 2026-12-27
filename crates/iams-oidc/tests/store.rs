@@ -386,9 +386,59 @@ async fn swapped() -> (H, Arc<Swapped>) {
         rows: Mutex::default(),
         names: Mutex::default(),
         more: Mutex::default(),
+        meanwhile: Mutex::default(),
     });
     let h = harness_with_arc(PasswordHasher::insecure_fast_for_tests(), raw.clone()).await;
     (h, raw)
+}
+
+/// The right code is right, whatever strangers try at that very moment. But if it
+/// was used in the meantime, it isn't.
+#[tokio::test]
+async fn guessing_at_the_same_moment_turns_nobody_away() {
+    let (h, raw) = swapped().await;
+    let seed = totp::generate_secret().to_vec();
+    let mut alice = h.user.clone();
+    alice.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: h.sealed_seed(alice.id, &seed),
+        last_used_step: None,
+        enrolled_at: START,
+        counts_from: 0,
+    });
+    h.put_user(alice).await;
+    let sign_in = async |meanwhile: &[Meanwhile]| {
+        h.clock.advance(30);
+        let page = page(&h).await;
+        password(&h, &page.id, &page.cookie, PASSWORD).await;
+        let code = totp::code_at(&seed, h.p.clock.now(), &totp::TotpConfig::default());
+        let form = SecondFactorForm {
+            pending: page.id.clone(),
+            code: code.as_str().into(),
+        };
+        *raw.meanwhile.lock() = meanwhile.to_vec();
+        let done = h.p.submit_second_factor(form, Some(&page.cookie), None);
+        let done = done.await.unwrap();
+        assert!(raw.meanwhile.lock().is_empty());
+        done
+    };
+    code_from(sign_in(&[]).await);
+    code_from(sign_in(&[Meanwhile::Guess]).await);
+    code_from(sign_in(&[Meanwhile::Guess; 3]).await);
+    let alice = h.raw.user(h.user.id).await.unwrap().unwrap();
+    assert_eq!(alice.attempts.pending_attempts, 0);
+    // The last one comes first.
+    for before in [&[][..], &[Meanwhile::Guess]] {
+        let step = (h.p.clock.now() + 30) / 30;
+        let done = sign_in(&[&[Meanwhile::Code(step)], before].concat()).await;
+        assert!(matches!(done, LoginOutcome::Failed(_)), "{done:?}");
+    }
+    let refused = h.audit.records().into_iter();
+    let refused = refused.filter(|r| {
+        r.details
+            .get("reason")
+            .is_some_and(|w| w == "concurrent_use")
+    });
+    assert_eq!(refused.count(), 2);
 }
 
 async fn boss(h: &H) -> User {
@@ -543,6 +593,16 @@ struct Swapped {
     names: Mutex<HashMap<String, String>>,
     /// What else is in the table of accounts.
     more: Mutex<Vec<User>>,
+    /// What somebody else does just before an account is saved.
+    meanwhile: Mutex<Vec<Meanwhile>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    /// Try a password in a new browser.
+    Guess,
+    /// Use the same code.
+    Code(u64),
 }
 
 impl Swapped {
@@ -583,6 +643,23 @@ impl Store for Swapped {
         self.inner.user_by_username(tenant, &username).await
     }
     async fn update_user(&self, user: User) -> Result<(), StoreError> {
+        let meanwhile = self.meanwhile.lock().pop();
+        match meanwhile {
+            Some(Meanwhile::Guess) => {
+                let (new, policy) = (Browser::New, LockoutPolicy::default());
+                let wrong = Wrong::Password;
+                let guess = self
+                    .inner
+                    .fail_login_attempt(user.id, new, wrong, START, &policy);
+                guess.await?;
+            }
+            Some(Meanwhile::Code(step)) => {
+                let mut row = self.inner.user(user.id).await?.unwrap();
+                row.mfa.totp.as_mut().unwrap().last_used_step = Some(step);
+                self.inner.update_user(row).await?;
+            }
+            None => {}
+        }
         self.inner.update_user(user).await
     }
     async fn reserve_login_attempt(
