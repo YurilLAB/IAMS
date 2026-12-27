@@ -69,6 +69,8 @@ struct Site {
     started_in: Option<PathBuf>,
     /// Where Alice's mail arrives.
     inbox: Mutex<Inbox>,
+    /// Everything that was sent to it, and every answer.
+    said: Mutex<String>,
     /// What people type, if that is not the port of this one but that of a load
     /// balancer.
     in_front: Option<u16>,
@@ -119,6 +121,7 @@ impl Site {
             relative_data: false,
             started_in: None,
             inbox: Mutex::default(),
+            said: Mutex::default(),
             in_front: None,
         };
         site.folder("");
@@ -322,6 +325,7 @@ impl Site {
         .unwrap();
         let mut text = String::new();
         stream.read_to_string(&mut text).unwrap();
+        *self.said.lock().unwrap() += &format!("{path}\n{headers}\n{body}\n{text}\n");
         let (head, body) = text.split_once("\r\n\r\n").expect("an answer");
         Reply {
             head: head.to_lowercase(),
@@ -518,10 +522,11 @@ impl Running {
         wait_for("end", || self.child.try_wait().unwrap())
     }
 
-    fn stop(self) {
+    fn stop(self) -> String {
         // Nothing that an honest server does looks like an intruder.
         let log = self.stop_after_attacks();
         assert!(!log.contains("the server tried something"), "{log}");
+        log
     }
 
     fn stop_after_attacks(mut self) -> String {
@@ -657,7 +662,7 @@ fn assert_confined(running: &Running) {
 }
 
 /// Everything a server does all day, on an isolated one.
-fn a_day_at_work(site: &Site, inbox: &Inbox) {
+fn a_day_at_work(site: &Site, inbox: &Inbox) -> String {
     *site.inbox.lock().unwrap() = inbox.clone();
     let running = site.start();
     assert_confined(&running);
@@ -698,7 +703,7 @@ fn a_day_at_work(site: &Site, inbox: &Inbox) {
     let page = site.send("GET", &format!("/security/alert?t={link}"), "", "");
     assert!(page.ok(), "{link} {}", page.head);
 
-    running.stop();
+    let mut logs = running.stop();
     assert_eq!(site.count("system.stop", "success"), 1);
 
     // The server passed the passwords on, but could not read them.
@@ -714,9 +719,56 @@ fn a_day_at_work(site: &Site, inbox: &Inbox) {
     let running = site.start();
     site.sign_in(PASSWORD, None).unwrap_err();
     site.sign_in(NEW, Some(&seed)).unwrap();
-    running.stop();
+    logs += &running.stop();
     let (ok, said) = site.run(&["audit", "verify"]);
     assert!(ok, "{said}");
+    logs
+}
+
+/// Whoever looks for a problem turns this on, and sends the log to somebody.
+/// The libraries that IAMS uses have a lot to say then.
+#[test]
+fn the_most_detailed_log_has_no_secrets() {
+    let url = std::env::var("IAMS_TEST_DATABASE_URL");
+    if url.is_err() {
+        eprintln!("note: without PostgreSQL, IAMS_TEST_DATABASE_URL is not set");
+    }
+    for url in [None, url.ok()] {
+        let (smtp, inbox) = mail_server();
+        let pwned = pwned_passwords(LEAKED);
+        let security = format!(
+            "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+             breached_passwords_url = \"http://localhost:{pwned}/range/\"\n{}",
+            email(smtp)
+        );
+        let mut site = Site::new("", &security);
+        site.env.insert("RUST_LOG".into(), "trace".into());
+        let mut secrets = vec![PASSWORD.to_string(), NEW.into(), LEAKED.into()];
+        if let Some(url) = url {
+            let password = url::Url::parse(&url).unwrap();
+            secrets.extend(password.password().map(Into::into));
+            site.sections += &format!(
+                "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"iso{}\"\n",
+                unique()
+            );
+            site.env.insert("DB".into(), url);
+        }
+        let logs = a_day_at_work(&site, &inbox);
+        assert!(logs.contains("TRACE") && logs.contains("DEBUG"), "{logs}");
+
+        // Whatever looks like a secret in what was said, or in the mail.
+        let said = site.said.lock().unwrap().clone() + &inbox.lock().unwrap().join("\n");
+        let word = |c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c);
+        let long = said.split(word).filter(|w| w.len() >= 20);
+        secrets.extend(long.map(Into::into));
+        // Those from an app have six digits, and so have fractions of a second. They
+        // are sent together with something longer.
+        let codes = said.split(|c: char| !c.is_ascii_digit());
+        secrets.extend(codes.filter(|c| c.len() == 8).map(Into::into));
+        assert!(secrets.len() > 50, "{secrets:?}");
+        let known: Vec<_> = secrets.iter().filter(|s| logs.contains(*s)).collect();
+        assert!(known.is_empty(), "{known:?}");
+    }
 }
 
 fn email(port: u16) -> String {
