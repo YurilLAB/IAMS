@@ -1139,6 +1139,13 @@ impl Watch {
         state.attack.as_ref().is_some_and(|a| !a.is_over(now))
     }
 
+    /// From how many networks nobody can sign in with a new browser.
+    pub fn paused(&self, now: u64) -> usize {
+        let state = self.state.lock();
+        let paused = state.sources.values().filter(|s| s.pause.is_on(now));
+        paused.count()
+    }
+
     /// Whether an attack has just ended. To be asked now and then.
     pub fn ended(&self, now: u64) -> Option<Noticed> {
         self.state.lock().ended(now)
@@ -1219,9 +1226,19 @@ pub const APPLICATION_ACCESS: &str = "access.application";
 /// The right secret or key of an application, but from a network that it isn't in.
 pub const APPLICATION_ELSEWHERE: &str = "access.application_elsewhere";
 
+/// The audit log has lost records, going by where it ended before.
+pub const AUDIT_LOG_CUT: &str = "system.audit_log_cut";
+/// There is a new audit log, and the store knows of others.
+pub const AUDIT_LOG_BEGUN: &str = "system.audit_log_begun";
+/// Somebody else has changed the file of the audit log while it was in use.
+pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
+
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
+    AUDIT_LOG_BEGUN,
+    AUDIT_LOG_CUT,
+    AUDIT_LOG_TOUCHED,
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
     APPLICATION_ELSEWHERE,
@@ -1965,6 +1982,8 @@ mod tests {
             "{paused:?}"
         );
         assert!(s.is_paused("203.0.113.9", 1001 + HOUR - 1));
+        assert_eq!(s.watch.paused(1001 + HOUR - 1), 1);
+        assert_eq!(s.watch.paused(1001 + HOUR), 0);
         // A decoy is worse. There is nothing new to say, but it takes longer.
         assert_eq!(s.watch.caught(Some("203.0.113.9"), 0, 1002), None);
         assert!(s.is_paused("203.0.113.9", 1002 + DAY - 1));

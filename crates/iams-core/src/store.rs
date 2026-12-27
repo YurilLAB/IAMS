@@ -68,6 +68,10 @@ pub struct IdleUsers {
     pub last: Option<UserId>,
 }
 
+/// Audit logs that a store has to say something about, at least. There is one for
+/// every instance that has ever been.
+pub const MOST_AUDIT_ENDS: u32 = 1_000;
+
 /// What one instance has told the others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceMessage {
@@ -288,6 +292,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         since: u64,
         most: u32,
     ) -> Result<Vec<InstanceMessage>, StoreError>;
+
+    /// Remember where the audit log with this name ends now, in place of where it
+    /// ended before.
+    async fn keep_audit_end(&self, log: &str, body: &str, now: u64) -> Result<(), StoreError>;
+    /// Where they ended, those first that were kept last. A store on the same
+    /// machine as the log may forget all of them when it ends.
+    async fn audit_ends(&self) -> Result<Vec<String>, StoreError>;
 
     // ---- housekeeping --------------------------------------------------
     /// Drop expired flows, codes, tokens, requests and messages. Returns how many

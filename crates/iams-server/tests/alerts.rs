@@ -19,6 +19,7 @@ use iams_oidc::alert::{Alert, AlertKind, AlertSink};
 use iams_oidc::authority::TYPED_PASSWORD;
 use iams_oidc::authority::decoy::{Decoys, Place};
 use iams_oidc::defence::NewBrowserCode;
+use iams_server::anchor::Anchor;
 use iams_server::config::{EmailConfig, SmtpSecurity};
 use iams_server::mail::Mailer;
 use iams_server::notices::Notices;
@@ -92,6 +93,7 @@ async fn mail_server(refuse: Option<&'static str>) -> MailServer {
 fn email_config(port: u16) -> EmailConfig {
     EmailConfig {
         security_contacts: Vec::new(),
+        audit_log_mail_days: 7,
         smtp_host: "127.0.0.1".into(),
         smtp_port: Some(port),
         security: SmtpSecurity::None,
@@ -888,7 +890,7 @@ async fn using_the_bait_does_not_hide_the_use_of_another_decoy() {
     .await;
     let (mailer, provider) = (mailer.unwrap(), provider.unwrap());
     let mut notices = Notices::default();
-    let mut tell = || notices.pass_on(provider.authority.notices(), Some(&mailer));
+    let mut tell = || notices.pass_on(provider.authority.notices(), Some(&mailer), None);
     let decoys = Decoys::new(DECOYS.into());
     let handed_to = |ip: &str| {
         let ip = ip.parse::<std::net::Ipv4Addr>().unwrap();
@@ -933,6 +935,52 @@ async fn using_the_bait_does_not_hide_the_use_of_another_decoy() {
     assert!(left.unwrap() < bait.unwrap(), "{text}");
     assert!(text.contains("25 times"), "{text}");
     assert!(text.contains("from 25 addresses"), "{text}");
+}
+
+/// Somebody who removes something from the audit log can't remove it from there.
+#[tokio::test]
+async fn security_contacts_know_where_the_audit_log_ended() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mail = mail_server(None).await;
+    let cfg = EmailConfig {
+        security_contacts: vec!["it@acme.example".into()],
+        ..email_config(mail.port)
+    };
+    let (mailer, ..) = lone_mailer(&cfg);
+    let t = setup_with(|s| s).await;
+    let flow = start_flow(&t, "openid").await;
+    submit_password(&t, &flow, "bob", "not the right one").await;
+    let authority = &t.state.provider.authority;
+    let mut anchor = Anchor::default();
+    let mut later = async |days: u64, every: u64| {
+        let now = START + days * DAY;
+        let end = authority.audit_end();
+        let store = t.store.as_ref();
+        let passed_on = anchor.pass_on(end, store, Some(&mailer), every * DAY, now);
+        passed_on.await;
+        mailer.drain(Duration::from_secs(5)).await;
+        let new = std::mem::take(&mut *mail.received.lock());
+        new.iter().map(|m| decode(m)).collect::<Vec<_>>()
+    };
+    // There is a first time, and then a week without anything to tell.
+    for days in 0..7 {
+        assert!(later(days, 7).await.is_empty(), "{days}");
+    }
+    let mails = later(7, 7).await;
+    assert_eq!(mails.len(), 1);
+    let end = authority.audit_end().unwrap().unwrap().end;
+    let records = t.audit.records().len();
+    let subject = format!("Subject: IAMS: the audit log has {records} records");
+    assert!(mails[0].contains(&subject), "{}", mails[0]);
+    assert!(mails[0].contains(&format!("--end {end}")), "{}", mails[0]);
+    assert!(later(8, 7).await.is_empty() && later(13, 7).await.is_empty());
+    assert_eq!(later(14, 7).await.len(), 1);
+    assert!(later(400, 0).await.is_empty(), "nobody wants it");
+
+    // The store has it as well, and can't tell what it is.
+    let kept = t.raw.audit_ends().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].contains(&end.to_string()));
 }
 
 /// Anybody with an account can make IAMS send messages. The people who are to

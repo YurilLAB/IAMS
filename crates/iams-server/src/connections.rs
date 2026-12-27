@@ -95,6 +95,11 @@ impl Limits {
         }
     }
 
+    /// For a listener that hardly anybody uses.
+    pub fn few() -> Self {
+        Self::of(16, Vec::new())
+    }
+
     /// Set some aside for another listener, which strangers can't use up then.
     #[must_use]
     pub fn set_aside(&mut self) -> Self {
@@ -246,6 +251,11 @@ impl Room {
 
     fn now(&self) -> u64 {
         u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// How many there are, and can be.
+    pub fn taken(&self) -> (usize, usize) {
+        (self.here.lock().all.len(), self.limits.most)
     }
 
     /// Close all of them.

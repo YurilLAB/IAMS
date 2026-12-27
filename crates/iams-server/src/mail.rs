@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::{Clock, UserId};
-use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_oidc::alert::{Alert, AlertKind, AlertSink, SECURITY_NOTICE};
 use jiff::tz::TimeZone;
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -48,9 +48,6 @@ const MAX_REPEATS: u32 = 20;
 /// Of the codes, so many are only for networks that the owner has signed in
 /// from. Whoever has a stolen password can ask for the others all day.
 const KEPT_CODES: u32 = 5;
-
-/// What messages to security contacts are called in the audit log.
-const SECURITY_NOTICE: &str = "security_notice";
 
 /// Mail set-up problem.
 #[derive(Debug, thiserror::Error)]

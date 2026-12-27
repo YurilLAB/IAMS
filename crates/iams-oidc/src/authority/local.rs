@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
-use iams_audit::{AuditLog, Event, Outcome};
+use iams_audit::{AuditLog, Event, Outcome, Outline};
 use iams_core::breached::{LookupHash, Near};
 use iams_core::model::{
     Browser, Card, ChangeRequest, ClientKind, KnownDevice, OAuthClient, Opening, Role, User,
@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
+use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported};
 use super::newest::{Newest, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
@@ -44,10 +45,10 @@ use super::{
     Possession, Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY,
     Tokens, TotpAccepted, Which, browsers, mail_code_context, network_of, off, reason,
 };
-use crate::alert::{LINK_TTL_SECS, is_suspect};
+use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
-use crate::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS};
+use crate::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED};
 use crate::logout::{self, LogoutClaims};
 use crate::seen::{Latest, Seen};
 use crate::{
@@ -620,6 +621,10 @@ pub struct LocalAuthority {
     codes: OnceLock<SealKey>,
     watch_key: [u8; 32],
     instances: Mutex<Instances>,
+    /// What was in the audit log at the start, until it has been compared.
+    outline: Mutex<Option<Outline>>,
+    /// Whether the security contacts have got mail, and when.
+    mailed_at: OnceLock<u64>,
 }
 
 impl Authority for LocalAuthority {
@@ -668,6 +673,8 @@ impl LocalAuthority {
             codes: OnceLock::new(),
             watch_key,
             instances: Mutex::default(),
+            outline: Mutex::default(),
+            mailed_at: OnceLock::new(),
         }
     }
 
@@ -682,6 +689,15 @@ impl LocalAuthority {
     /// were used, going by the audit log.
     #[must_use]
     pub fn with_history(self, log: &[iams_audit::Record]) -> Self {
+        *self.outline.lock() = Some(Outline::of(log));
+        let is_mail = |r: &&iams_audit::Record| {
+            r.action == "alert.email"
+                && r.outcome == Outcome::Success
+                && r.details.get("alert").is_some_and(|a| a == SECURITY_NOTICE)
+        };
+        if let Some(mail) = log.iter().rfind(is_mail) {
+            let _ = self.mailed_at.set(mail.ts);
+        }
         {
             let memory = &mut self.memory.lock();
             memory.newest = Newest::on_record(log);
@@ -1338,6 +1354,43 @@ impl LocalAuthority {
 
     pub(super) fn decoy_account(&self) -> Result<UserId, Refusal> {
         Ok(self.decoys.account())
+    }
+
+    pub(super) fn audit_end(&self) -> Result<Option<KeptEnd>, Refusal> {
+        // Whoever asks does so every few seconds.
+        match self.audit.is_all_there() {
+            Ok(true) => {}
+            Ok(false) => {
+                let event = Event::new("system", AUDIT_LOG_TOUCHED, Outcome::Failure);
+                self.record(event)?;
+            }
+            Err(e) => tracing::error!(error = %e, "cannot look at the audit log"),
+        }
+        let Some(end) = self.audit.end() else {
+            return Ok(None);
+        };
+        let sealed = ends::seal(&self.seal, end, self.now());
+        Ok(sealed.map(|sealed| KeptEnd {
+            end,
+            sealed,
+            mailed_at: self.mailed_at.get().copied(),
+        }))
+    }
+
+    pub(super) fn check_audit_ends(&self, kept: Vec<String>) -> Result<(), Refusal> {
+        let Some(outline) = self.outline.lock().take() else {
+            return Err(Refusal::forbidden(
+                "ask twice where the audit log has ended",
+            ));
+        };
+        for event in ends::compare(&self.seal, &outline, &kept) {
+            self.record(event)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tally(&self) -> Result<iams_audit::Tally, Refusal> {
+        Ok(self.audit.tally())
     }
 
     pub(super) fn notices(&self) -> Result<Vec<iams_audit::Bundle>, Refusal> {

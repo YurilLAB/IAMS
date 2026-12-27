@@ -36,8 +36,10 @@ use iams_audit::{AuditError, AuditLog, Bundle, Event, Outcome, Record, Recorder}
 use iams_core::model::{OAuthClient, User};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
-use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Signed};
-use iams_oidc::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS};
+use iams_oidc::authority::{Ask, Authority, KeptEnd, LocalAuthority, Refusal, Reply, Signed};
+use iams_oidc::defence::{
+    ADMINISTRATOR_ADDED, APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED,
+};
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -67,15 +69,19 @@ const LOST: i32 = 3;
 /// Events that only a porter knows of.
 const OF_THE_PORTER: [&str; 3] = ["alert.email", "logout.failed", "logout.sent"];
 /// Events that the authority records itself, when they are true.
-const ITS_OWN: [&str; 7] = [
+const ITS_OWN: [&str; 8] = [
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
+    AUDIT_LOG_BEGUN,
     "auth.login",
     "emergency.used",
     "oauth.token",
     "record.signed",
     "system.keeper_alarm",
 ];
+
+/// Events that only the authority can know of, whatever became of them.
+const NOT_FOR_THE_SERVER: [&str; 3] = ["decoy.used", AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED];
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Question {
@@ -93,6 +99,12 @@ enum Question {
     /// Only from the porter: what the security contacts should hear of. The
     /// server could keep it from them.
     Notices,
+    /// Only from the porter: where the audit log ends now. The server could tell
+    /// others something else.
+    AuditEnd,
+    /// Only from the porter, and only once: where logs have ended, going by the
+    /// store.
+    AuditEnds(Vec<String>),
     /// Only from the porter: something by which this application knows that this
     /// person was signed out.
     LogoutToken(Box<User>, Box<OAuthClient>),
@@ -107,6 +119,7 @@ enum Answer {
     Recorded(Box<Record>),
     MailKey([u8; 32]),
     Notices(Vec<Bundle>),
+    AuditEnd(Option<KeptEnd>),
     LogoutToken(Result<String, Refusal>),
     Goodbye,
     /// It did not work.
@@ -466,6 +479,25 @@ impl Reporter {
     }
 }
 
+impl Reporter {
+    /// Where the audit log ends now.
+    pub fn audit_end(&self) -> Result<Option<KeptEnd>, String> {
+        match self.0.ask(&Question::AuditEnd) {
+            Answer::AuditEnd(end) => Ok(end),
+            other => Err(no_answer(other)),
+        }
+    }
+
+    /// These are the ends that the store has. The keeper says so if there was more
+    /// in its log once.
+    pub fn audit_ends(&self, kept: Vec<String>) -> Result<(), String> {
+        match self.0.ask(&Question::AuditEnds(kept)) {
+            Answer::Goodbye => Ok(()),
+            other => Err(no_answer(other)),
+        }
+    }
+}
+
 impl Signer for Reporter {
     fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal> {
         let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
@@ -750,6 +782,14 @@ impl Keeper {
                 Ok(Reply::Notices(new)) => Answer::Notices(new),
                 _ => Answer::Failed("there are no notices".into()),
             },
+            Question::AuditEnd => match self.authority.ask(Ask::AuditEnd {}) {
+                Ok(Reply::AuditEnd(end)) => Answer::AuditEnd(end),
+                _ => Answer::Failed("nobody knows where the audit log ends".into()),
+            },
+            Question::AuditEnds(kept) => match self.authority.ask(Ask::CheckAuditEnds { kept }) {
+                Ok(_) => Answer::Goodbye,
+                Err(e) => Answer::Failed(e.to_string()),
+            },
             Question::LogoutToken(user, client) => {
                 match self.authority.ask(Ask::LogoutToken { user, client }) {
                     Ok(Reply::LogoutToken(token)) => Answer::LogoutToken(Ok(token)),
@@ -787,7 +827,7 @@ impl Keeper {
                 let its_own = match event.outcome {
                     Outcome::Success => ITS_OWN.contains(&event.action.as_str()),
                     // Would accuse somebody, or bury the real one.
-                    _ => event.action == "decoy.used",
+                    _ => NOT_FOR_THE_SERVER.contains(&event.action.as_str()),
                 };
                 let of_the_porter = self.has_porter.load(Ordering::SeqCst)
                     && OF_THE_PORTER.contains(&event.action.as_str());
@@ -816,6 +856,8 @@ impl Keeper {
             Question::Alarm(_)
             | Question::MailKey
             | Question::Notices
+            | Question::AuditEnd
+            | Question::AuditEnds(_)
             | Question::LogoutToken(..) => {
                 self.authority.alarm("pretend to be the porter");
                 Answer::Refused
@@ -829,6 +871,9 @@ impl Keeper {
 fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
     match ask {
         Ask::Notices { .. } => Some("keep a notice from the security contacts"),
+        Ask::AuditEnd { .. } | Ask::CheckAuditEnds { .. } => {
+            Some("say where the audit log has ended")
+        }
         Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
         _ => None,
     }
@@ -925,10 +970,76 @@ mod tests {
             let failed = k.answer(Question::Record(event(Outcome::Failure)));
             assert!(matches!(failed, Answer::Recorded(_)), "{action}");
         }
+        for action in NOT_FOR_THE_SERVER {
+            let (k, dir) = keeper();
+            let made_up = Event::new("system", action, Outcome::Failure);
+            let answer = k.answer(Question::Record(made_up));
+            assert!(matches!(answer, Answer::Refused), "{action}");
+            assert_eq!(alarms(&dir), ["record what did not happen"]);
+        }
+    }
+
+    /// It could say something else, or use up the only comparison there is.
+    #[test]
+    fn where_the_log_ends_goes_past_the_server() {
         let (k, dir) = keeper();
-        let decoy = Event::new("system", "decoy.used", Outcome::Denied);
-        assert!(matches!(k.answer(Question::Record(decoy)), Answer::Refused));
-        assert_eq!(alarms(&dir), ["record what did not happen"]);
+        k.expect_porter();
+        let events = |action: &str| records(&dir).iter().filter(|r| r.action == action).count();
+        for ask in [Ask::AuditEnd {}, Ask::CheckAuditEnds { kept: vec![] }] {
+            assert!(matches!(
+                k.answer(Question::Ask(Box::new(ask))),
+                Answer::Refused
+            ));
+        }
+        for question in [Question::AuditEnd, Question::AuditEnds(vec![])] {
+            assert!(matches!(k.answer(question), Answer::Refused));
+        }
+        // The same thing twice is one alarm.
+        let tried = [
+            "say where the audit log has ended",
+            "pretend to be the porter",
+        ];
+        assert_eq!(alarms(&dir), tried);
+
+        let Answer::AuditEnd(Some(end)) = k.answer_porter(Question::AuditEnd) else {
+            panic!("no end");
+        };
+        assert_eq!(end.end.records(), 2);
+        let kept = || Question::AuditEnds(vec![end.sealed.clone()]);
+        // This log was empty at the start, so what is known of it is about another.
+        assert!(matches!(k.answer_porter(kept()), Answer::Goodbye));
+        assert_eq!(events(AUDIT_LOG_BEGUN), 1);
+        // There is only one start.
+        assert!(matches!(k.answer_porter(kept()), Answer::Failed(_)));
+        assert_eq!(events(AUDIT_LOG_BEGUN), 1);
+    }
+
+    /// Or somebody who restarts IAMS every day would never get the weekly mail,
+    /// or one each time.
+    #[test]
+    fn a_restart_does_not_forget_when_there_was_mail() {
+        let (k, dir) = keeper();
+        k.expect_porter();
+        let mailed_at = |k: &Keeper| match k.answer_porter(Question::AuditEnd) {
+            Answer::AuditEnd(end) => end.and_then(|end| end.mailed_at),
+            other => panic!("{other:?}"),
+        };
+        let mail = |alert: &str, outcome| {
+            let mail = Event::new("system", "alert.email", outcome).detail("alert", alert);
+            match k.answer_porter(Question::Record(mail)) {
+                Answer::Recorded(record) => record.ts,
+                other => panic!("{other:?}"),
+            }
+        };
+        let at = mail("security_notice", Outcome::Success);
+        assert_eq!(mailed_at(&k), None, "the porter knows of that one itself");
+        std::thread::sleep(Duration::from_millis(1100));
+        mail("security_notice", Outcome::Failure);
+        mail("password_changed", Outcome::Success);
+        drop(k);
+        let k = Keeper::open(settings(&dir)).unwrap();
+        k.expect_porter();
+        assert_eq!(mailed_at(&k), Some(at));
     }
 
     #[test]
@@ -1155,10 +1266,10 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut second = settings(&folder);
         second.master_key = Some(master);
-        let same = Keeper::open(second).unwrap();
-        let (stranger, _dir) = keeper();
         let asks = |k: &Keeper| -> Arc<dyn Authority> { k.authority.clone() };
         let early = asks(&one).challenge().unwrap();
+        let same = Keeper::open(second).unwrap();
+        let (stranger, _dir) = keeper();
         std::thread::sleep(Duration::from_secs(1));
         let late = asks(&one).challenge().unwrap();
         let key = |k: &Keeper, challenge: &str| asks(k).typing_key(challenge.into());

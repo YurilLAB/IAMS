@@ -337,6 +337,7 @@ async fn a_mailbox_gets_no_more_from_several_than_from_one() {
         // Nobody listens there, but that is not what this is about.
         let config = EmailConfig {
             security_contacts: Vec::new(),
+            audit_log_mail_days: 7,
             smtp_host: "127.0.0.1".into(),
             smtp_port: Some(1),
             security: SmtpSecurity::None,

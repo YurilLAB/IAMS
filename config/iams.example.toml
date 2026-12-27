@@ -145,6 +145,14 @@ argon2_parallelism = 1
 # Created on first start if missing. Existing records are never overwritten,
 # so changes made through the admin API survive restarts.
 
+# (In [email], audit_log_mail_days = 7 is how often security_contacts get mail with the
+# end of the audit log if there is nothing else to tell them. 0 turns that off.)
+
+# Numbers for Prometheus at /metrics, on an address of their own. If other machines
+# can reach it, $IAMS_METRICS_TOKEN has to have a token of at least 24 characters.
+# [metrics]
+# bind = "127.0.0.1:9464"
+
 [[tenants]]
 slug = "acme"
 name = "Acme Pty Ltd"

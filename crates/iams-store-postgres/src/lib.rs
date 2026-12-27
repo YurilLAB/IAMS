@@ -26,8 +26,8 @@ use iams_core::model::{
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::store::{
-    ENDED_FAMILY_SECS, InstanceMessage, MESSAGES_KEPT_SECS, MOST_PENDING, USED_TOKENS_KEPT,
-    budget_in_ms,
+    ENDED_FAMILY_SECS, InstanceMessage, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING,
+    USED_TOKENS_KEPT, budget_in_ms,
 };
 use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
 use serde::Serialize;
@@ -44,6 +44,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../migrations/0002_change_requests.sql")),
     (3, include_str!("../migrations/0003_refresh_families.sql")),
     (4, include_str!("../migrations/0004_instances.sql")),
+    (5, include_str!("../migrations/0005_audit_ends.sql")),
 ];
 
 /// What a running server does with each table.
@@ -62,6 +63,7 @@ const RIGHTS: &[(&str, &str)] = &[
     ("used_once", "SELECT, INSERT, UPDATE, DELETE"),
     ("budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("instance_messages", "SELECT, INSERT, DELETE"),
+    ("audit_ends", "SELECT, INSERT, UPDATE"),
 ];
 
 /// Authorization codes are kept this long past expiry so a late replay is
@@ -1222,6 +1224,28 @@ impl Store for PostgresStore {
             })
         });
         messages.collect()
+    }
+
+    async fn keep_audit_end(&self, log: &str, body: &str, now: u64) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO audit_ends (log, kept_at, body) VALUES ($1, $2, $3)
+             ON CONFLICT (log) DO UPDATE SET kept_at = excluded.kept_at, body = excluded.body",
+        )
+        .bind(log)
+        .bind(ts(now))
+        .bind(body)
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
+        query_scalar("SELECT body FROM audit_ends ORDER BY kept_at DESC LIMIT $1")
+            .bind(i64::from(MOST_AUDIT_ENDS))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)
     }
 
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {

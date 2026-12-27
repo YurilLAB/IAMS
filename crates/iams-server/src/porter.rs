@@ -53,13 +53,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use tokio::time::MissedTickBehavior;
 
+use crate::anchor::Anchor;
 use crate::checks::{Checks, PublicKeys};
-use crate::config::Config;
+use crate::config::{Config, MetricsConfig};
 use crate::confine::{self, Needs};
 use crate::errands::{self, Client, Errands, arguments, result, use_store};
 use crate::keeper::{self, Reporter};
 use crate::logout::Messenger;
 use crate::mail::Mailer;
+use crate::metrics::{HASH_ENV, Token};
 use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
 use crate::{output, runtime};
 
@@ -94,8 +96,9 @@ enum Started {
 }
 
 /// Start a porter, and become a server that knows none of its secrets. Only
-/// returns if that is impossible. Call it while there is only one thread.
-pub fn launch(config: &Path) -> io::Result<Infallible> {
+/// returns if that is impossible. Call it while there is only one thread. Of the
+/// token for the metrics, the server only gets the hash, and the porter nothing.
+pub fn launch(config: &Path, metrics: Option<(&MetricsConfig, &Token)>) -> io::Result<Infallible> {
     let (ours, theirs) = UnixStream::pair()?;
     // This very program, even if a newer one has been put in its place.
     let program = || {
@@ -110,6 +113,7 @@ pub fn launch(config: &Path) -> io::Result<Infallible> {
         .arg(config)
         // It has nothing to do with the master key.
         .env_remove("CREDENTIALS_DIRECTORY")
+        .env_remove(metrics.map_or(HASH_ENV, |(cfg, _)| &cfg.token_env))
         // Ctrl-C is for the server, which then has things to finish.
         .process_group(0)
         .stdin(OwnedFd::from(theirs))
@@ -125,6 +129,7 @@ pub fn launch(config: &Path) -> io::Result<Infallible> {
         .arg(FLAG)
         .env_clear()
         .envs(std::env::vars_os().filter(kept))
+        .envs(metrics.map(|(_, token)| (HASH_ENV, token.hash())))
         .stdin(OwnedFd::from(ours))
         .exec();
     Err(error)
@@ -211,6 +216,7 @@ struct Porter {
     open: OnceCell<Result<Open, String>>,
     notices: Mutex<Notices>,
     unused: Mutex<UnusedReport>,
+    anchor: tokio::sync::Mutex<Anchor>,
 }
 
 /// The life of a porter process: `iams porter`, which only `iams serve` starts.
@@ -263,7 +269,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
             porter.keeper.alarm("confuse the porter");
         }
         // Somebody may have ended the server because of what it has noticed.
-        porter.tell_contacts();
+        porter.tell_contacts().await;
         if let Some(Ok(Open {
             mailer, messenger, ..
         })) = porter.open.get()
@@ -303,18 +309,26 @@ async fn look_around(porter: Arc<Porter>) {
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        porter.tell_contacts();
+        porter.tell_contacts().await;
     }
 }
 
 impl Porter {
-    fn tell_contacts(&self) {
+    async fn tell_contacts(&self) {
         // What the keeper hands out is gone there.
-        let Some(Ok(Open { mailer, .. })) = self.open.get() else {
+        let Some(Ok(Open { store, mailer, .. })) = self.open.get() else {
             return;
         };
+        let (mailer, now) = (mailer.as_ref(), SystemClock.now());
+        let anchor = &mut *self.anchor.lock().await;
+        let end = self.keeper.audit_end();
+        let mail_every = self.cfg.audit_log_mail_secs();
+        let passed_on = anchor.pass_on(end, store.as_ref(), mailer, mail_every, now);
+        passed_on.await;
         let new = self.keeper.notices();
-        self.notices.lock().pass_on(new, mailer.as_ref());
+        if self.notices.lock().pass_on(new, mailer, anchor.end()) {
+            anchor.was_mailed(now);
+        }
         if let Some(mailer) = mailer {
             self.unused.lock().pass_on(mailer);
         }
@@ -335,6 +349,7 @@ impl Porter {
             open: OnceCell::new(),
             notices: Mutex::default(),
             unused: Mutex::default(),
+            anchor: tokio::sync::Mutex::default(),
             cfg,
         })
     }
@@ -347,6 +362,9 @@ impl Porter {
             Mailer::new(email, &self.cfg.server.issuer, self.audit.clone(), clock)
         });
         let store = store.map_err(|e| e.to_string())?;
+        // Before any of this says something else.
+        let ends = store.audit_ends().await.map_err(|e| e.to_string())?;
+        self.keeper.audit_ends(ends)?;
         let messenger = (!self.cfg.server.app_ports.is_empty()).then(|| {
             Messenger::new(
                 store.clone(),

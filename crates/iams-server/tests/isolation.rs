@@ -725,6 +725,161 @@ fn a_day_at_work(site: &Site, inbox: &Inbox) -> String {
     logs
 }
 
+/// Somebody has the machine, but not the database or anybody's mail. They remove
+/// what they did from the audit log, while IAMS runs or in between.
+#[test]
+fn nobody_cuts_off_the_audit_log_unnoticed() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("skipping: IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let contacts = format!("{}security_contacts = [\"it@acme.example\"]\n", email(smtp));
+    let schema = format!("iso{}", unique());
+    let mut site = Site::new("", &format!("{QUICK}\n{contacts}"));
+    site.sections += &format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n"
+    );
+    site.env.insert("DB".into(), url);
+    let path = site.data().join("audit.jsonl");
+    let told = |what: &str| {
+        let mail = wait_for(what, || {
+            let inbox = inbox.lock().unwrap();
+            let about = |m: &&String| m.contains(&format!("Subject: IAMS: {what}"));
+            inbox.iter().find(about).cloned()
+        });
+        inbox.lock().unwrap().clear();
+        mail.replace("=\n", "").replace("=3D", "=")
+    };
+    let verify = |more: &[&str]| site.run(&[&["audit", "verify"], more].concat());
+    let nobody_was_told = |site: &Site| {
+        for action in ["cut", "begun", "touched"].map(|w| format!("system.audit_log_{w}")) {
+            let (failed, fine) = (
+                site.count(&action, "failure"),
+                site.count(&action, "success"),
+            );
+            assert_eq!(failed + fine, 0, "{action}");
+        }
+    };
+
+    // As it should be: nothing is said, however often it starts.
+    for _ in 0..2 {
+        let running = site.start();
+        site.guess(1);
+        std::thread::sleep(Duration::from_secs(6));
+        running.stop();
+    }
+    nobody_was_told(&site);
+    let (ok, said) = verify(&[]);
+    assert!(ok, "{said}");
+    let end = between(&said, "it ends at ", "\n").to_string();
+    let (ok, said) = verify(&["--end", &end]);
+    assert!(ok && said.contains("is part of it"), "{said}");
+
+    // The last four records go. What is left is a chain as good as any.
+    let all = fs::read_to_string(&path).unwrap();
+    let lines: Vec<_> = all.split_inclusive('\n').collect();
+    let left = lines.len() - 4;
+    fs::write(&path, lines[..left].concat()).unwrap();
+    let (ok, said) = verify(&[]);
+    assert!(ok, "{said}");
+    let (ok, said) = verify(&["--end", &end]);
+    let missing = format!("there were {} once, and now there are {left}", lines.len());
+    assert!(!ok && said.contains(&missing), "{said}");
+    let running = site.start();
+    let mail = told("the audit log has lost records");
+    assert!(mail.contains(&format!("there were only {left}")), "{mail}");
+    assert_eq!(site.count("system.audit_log_cut", "failure"), 1);
+    // Everybody who gets mail has another end to compare it with.
+    let next = between(&mail, "iams audit verify --end ", "\n")
+        .trim()
+        .to_string();
+    assert!(next.contains(':') && next != end, "{mail}");
+
+    // While it runs, in the middle of everything.
+    let all = fs::read_to_string(&path).unwrap();
+    let cut = all.trim_end().rfind('\n').unwrap() as u64 + 1;
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(cut)
+        .unwrap();
+    let mail = told("somebody has changed the audit log");
+    assert!(mail.contains("while IAMS was using it"), "{mail}");
+    running.stop_after_attacks();
+    let (ok, said) = site.run(&["serve"]);
+    assert!(!ok && said.contains("failed verification"), "{said}");
+
+    // All of it goes.
+    fs::remove_file(&path).unwrap();
+    let running = site.start();
+    let mail = told("there is another audit log");
+    assert!(mail.contains("The store knows of 1 other"), "{mail}");
+    assert_eq!(site.count("system.audit_log_begun", "success"), 1);
+    running.stop();
+}
+
+/// The key keeper counts, the server answers, at an address of its own.
+#[test]
+fn a_monitoring_system_gets_numbers() {
+    let mut site = Site::new("", QUICK);
+    let port = free_port();
+    site.sections += &format!("\n[metrics]\nbind = \"0.0.0.0:{port}\"\n");
+    // Not where everybody can ask, unless they need something for it.
+    let (ok, said) = site.run(&["serve"]);
+    assert!(
+        !ok && said.contains("$IAMS_METRICS_TOKEN must have"),
+        "{said}"
+    );
+    site.env.insert("IAMS_METRICS_TOKEN".into(), "short".into());
+    let (ok, said) = site.run(&["serve"]);
+    assert!(!ok && said.contains("at least 24 characters"), "{said}");
+    assert!(!said.contains("short"), "{said}");
+
+    let token = "eight-and-twenty-characters!";
+    site.env.insert("IAMS_METRICS_TOKEN".into(), token.into());
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    let ask = |headers: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let host = "host: monitoring\r\nconnection: close\r\n";
+        write!(stream, "GET /metrics HTTP/1.1\r\n{host}{headers}\r\n").unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    };
+    assert!(ask("").starts_with("HTTP/1.1 401"));
+    let text = ask(&format!("authorization: Bearer {token}\r\n"));
+    for line in [
+        "iams_store_up 1",
+        "iams_under_attack 0",
+        "iams_events_total{action=\"auth.login\",outcome=\"success\"} 1",
+        "iams_connections_max{listener=\"public\"}",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    // None of the three processes has it, once they are what they are.
+    for pid in running.processes() {
+        let known = match fs::read(format!("/proc/{pid}/environ")) {
+            Ok(known) => known,
+            // Only root may look.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && !root() => continue,
+            Err(e) => panic!("{pid}: {e}"),
+        };
+        let known = String::from_utf8_lossy(&known).into_owned();
+        assert!(!known.contains(token), "{pid}: {known}");
+    }
+    let records = between(&text, "\niams_audit_log_records ", "\n");
+    assert_eq!(records.parse::<usize>().unwrap(), site.events().len());
+    assert!(
+        site.send("GET", "/metrics", "", "")
+            .head
+            .starts_with("http/1.1 404")
+    );
+    running.stop();
+}
+
 /// Whoever looks for a problem turns this on, and sends the log to somebody.
 /// The libraries that IAMS uses have a lot to say then.
 #[test]

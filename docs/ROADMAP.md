@@ -65,29 +65,30 @@ property ships with a test proving it.
   well as for crashes.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
   emergencies, whose every use is reported.
+- **v0.3, Prometheus metrics** with alert rules, on an address of their own, counted by the key
+  keeper.
+- **v0.3, an anchor for the audit log**: whoever takes over the machine can't cut off what they did
+  without somebody noticing.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **Metrics and an anchor for the audit log.** Prometheus metrics, so that somebody sees an
-   attack while it goes on. The end of the audit log is sent somewhere else regularly, so that
-   whoever takes over the machine can't cut off what they did.
-2. **The key keepers tell each other** who was disabled, signed out or relieved of a role, so
+1. **The key keepers tell each other** who was disabled, signed out or relieved of a role, so
    that an older version of an account that somebody puts back into the database is refused at every
    instance.
-3. **SCIM 2.0 provisioning.** Accounts of people who have left are the ones that nobody
+2. **SCIM 2.0 provisioning.** Accounts of people who have left are the ones that nobody
    misses when they are stolen. The system that knows who works there disables them at once.
-4. **Keys in a KMS or HSM** for signing and sealing, so that a copy of the machine or its backup is
+3. **Keys in a KMS or HSM** for signing and sealing, so that a copy of the machine or its backup is
    worth nothing.
-5. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
+4. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
    `acr_values`, logout from all of them (`sid`), and a session that is bound to the device. The fewer
    passwords people type, the fewer a fake page gets.
-6. **An administrator console** in the browser, for organisations without programmers. It gets no
+5. **An administrator console** in the browser, for organisations without programmers. It gets no
    more rights than the admin API gives it, and comes after the sessions, because it depends on
    them.
-7. **Attribute-based policies** layered on roles: time, network, device posture.
-8. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+6. **Attribute-based policies** layered on roles: time, network, device posture.
+7. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later

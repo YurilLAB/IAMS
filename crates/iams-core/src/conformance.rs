@@ -51,6 +51,7 @@ where
     used_once(make().await).await;
     budgets(make().await).await;
     messages(make().await).await;
+    audit_ends(make().await).await;
     purge(make().await).await;
     concurrently_used_and_spent(make().await).await;
     concurrent_single_use(make().await).await;
@@ -938,6 +939,19 @@ async fn messages(s: S) {
     assert_eq!(read(0, 0, 10).await.0, [said(3)]);
     s.tell_instances("later", 9).await.unwrap();
     assert!(read(last, 0, 10).await.1.unwrap() > last);
+}
+
+async fn audit_ends(s: S) {
+    let kept = async || s.audit_ends().await.unwrap();
+    assert!(kept().await.is_empty());
+    s.keep_audit_end("one", "at 5", 100).await.unwrap();
+    s.keep_audit_end("two", "at 7", 101).await.unwrap();
+    assert_eq!(kept().await, ["at 7", "at 5"]);
+    s.keep_audit_end("one", "at 6", 102).await.unwrap();
+    assert_eq!(kept().await, ["at 6", "at 7"]);
+    // However long ago.
+    s.purge_expired(u64::from(u32::MAX)).await.unwrap();
+    assert_eq!(kept().await, ["at 6", "at 7"]);
 }
 
 /// At several instances in the same moment.

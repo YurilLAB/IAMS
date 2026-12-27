@@ -26,7 +26,7 @@
 
 use std::net::IpAddr;
 
-use iams_audit::Bundle;
+use iams_audit::{Bundle, Tally};
 use iams_core::UserId;
 use iams_core::breached::Near;
 use iams_core::model::{ChangeRequest, KnownDevice, LastUse, OAuthClient, Opening, Role, User};
@@ -40,6 +40,7 @@ use crate::alert::Visitor;
 mod browsers;
 mod configured;
 pub mod decoy;
+mod ends;
 mod guarded;
 mod instances;
 mod local;
@@ -78,6 +79,7 @@ pub mod off {
 }
 
 pub use configured::Configured;
+pub use ends::KeptEnd;
 pub use guarded::GuardedStore;
 pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Reported, Told};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
@@ -582,6 +584,17 @@ questions! {
 
     /// What has happened since the last time that people should hear of.
     Notices = notices() -> Vec<Bundle>;
+
+    /// How many records the audit log has, and of what.
+    Tally = tally() -> Tally;
+
+    /// Where the audit log ends now, if there is anything in it. Whoever asks keeps
+    /// it somewhere else.
+    AuditEnd = audit_end() -> Option<KeptEnd>;
+
+    /// Where this and other logs ended, going by the store. Good for one comparison
+    /// with what the log had at the start.
+    CheckAuditEnds = check_audit_ends(kept: Vec<String>) -> ();
 
     /// Something for this application, by which it knows that the user was
     /// signed out a moment ago (see [`crate::logout`]).

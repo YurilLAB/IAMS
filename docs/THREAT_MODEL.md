@@ -141,6 +141,8 @@ This document lists what IAMS defends against, how, and what it currently does
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
 | Passwords, codes and keys left in memory | Freed memory is always wiped (by the allocator, so parser and network buffers too); a connection ends after a submission, which frees what it had buffered | yes (the memory of the running program is searched for them) |
 | Reading secrets in the log of the program, or in one that was sent to somebody who should look for a problem | Passwords, codes, tokens and cookies are never logged, neither by IAMS nor by the libraries it uses, also not at the most detailed level (`RUST_LOG=trace`) | yes (the log of a whole day at work is searched for everything that was sent) |
+| Watching the numbers for the monitoring system to see whether an attack has been noticed | They are off by default, have an address of their own, and need a token if other machines can reach it. They have no names or addresses | yes |
+| Taking over the machine and removing the last records of the audit log, or all of it | IAMS has told the database, the security contacts and the system's log where it ended, and says so at the next start, or within five seconds if it is running | yes (with the real programs) |
 | Memory reaching the disk or other programs | On Linux: no crash dumps, no access for other processes of the same user, and no swapping where locking memory is allowed (otherwise a warning) | yes, except swapping |
 | Passwords seen by a proxy that ends TLS, in its log or in leaked memory, or by the server | The browser encrypts them for the key keeper, at sign-in and where they are changed (HPKE, RFC 9180), filled up so that the length says nothing. Browsers without JavaScript send them as they are, which the audit log shows | yes (real browsers through a proxy that records everything; the server's memory while it works on a sign-in or a change) |
 | Recorded sign-in sent again | What the browser encrypts is tied to the challenge of one page, which counts once and is bound to one browser | yes |
@@ -468,11 +470,12 @@ Tracked in the roadmap:
   `security_contacts`: it should come once.
 - **Organisations aren't signed.** Somebody who can write to the database can rename one, or
   add one, which has no accounts then.
-- **Audit tail truncation** isn't detectable on its own, and damage to the last line looks
-  like a record that was cut off, which `iams audit verify` mentions. Ship the `last MAC`
-  from `iams audit verify` to an external system, or use append-only storage.
-  External anchoring is planned. With several instances, each keeps its own
-  audit chain.
+- **Cutting off the audit log is noticed, not prevented.** Somebody who has the machine *and* can
+  write to the database can put an older end there. Then it takes the mail, the collected logs or
+  the monitoring system to notice, by hand (`iams audit verify --end`). What happened in the
+  last five seconds before somebody ends IAMS by force isn't known anywhere else. With the file
+  store, there is no comparison at the start at all. Damage to the last line looks like a record that was cut off, which
+  `iams audit verify` mentions. With several instances, each keeps its own audit chain.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
   accounts and re-MAC the audit log. Whoever loses it loses every password and
   authenticator app with it. A TPM chip keeps it from being copied with the disk or a backup, but root

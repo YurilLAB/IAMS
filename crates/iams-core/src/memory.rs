@@ -26,8 +26,8 @@ use crate::model::{
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{
-    ENDED_FAMILY_SECS, IdleUsers, InstanceMessage, LoginGate, MESSAGES_KEPT_SECS, MOST_PENDING,
-    Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
+    ENDED_FAMILY_SECS, IdleUsers, InstanceMessage, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS,
+    MOST_PENDING, Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
 };
 
 /// Codes are kept this long past expiry so a late replay is still detected.
@@ -160,6 +160,8 @@ struct Ephemeral {
     budgets: HashMap<String, u64>,
     messages: VecDeque<InstanceMessage>,
     last_message: i64,
+    /// By the name of the log. In a file next to the log they would be no use.
+    audit_ends: HashMap<String, (u64, String)>,
 }
 
 impl Ephemeral {
@@ -825,6 +827,19 @@ impl Store for MemoryStore {
         let mut new: Vec<_> = new.take(most as usize).cloned().collect();
         new.reverse();
         Ok(new)
+    }
+
+    async fn keep_audit_end(&self, log: &str, body: &str, now: u64) -> Result<(), StoreError> {
+        let ends = &mut self.ephemeral.lock().audit_ends;
+        ends.insert(log.to_string(), (now, body.to_string()));
+        Ok(())
+    }
+
+    async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
+        let mut ends: Vec<_> = self.ephemeral.lock().audit_ends.values().cloned().collect();
+        ends.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        ends.truncate(MOST_AUDIT_ENDS as usize);
+        Ok(ends.into_iter().map(|(_, body)| body).collect())
     }
 
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {

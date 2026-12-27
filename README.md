@@ -27,10 +27,10 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
-| **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
+| **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed** |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks and count requests **as one** |
 | **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
-| **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
+| **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
 wildcard redirect URIs, `alg` negotiation in tokens, request objects.
@@ -670,6 +670,74 @@ followed by a checksum. Other scanners can find them with
 `iams_(cs|rt)_[0-9A-Za-z]{49}`. Replace a secret that turned up somewhere with
 `POST /clients/{id}/rotate-secret`: deleting the file is not enough.
 
+### Let a monitoring system watch
+
+IAMS writes to the `security_contacts` when something happens. A monitoring system also
+notices when nothing comes any more: because the server is down, can't send mail or has lost
+its audit log. For Prometheus, or anything else that reads its format:
+
+```toml
+[metrics]
+bind = "10.0.0.5:9464"      # /metrics, and nothing else
+```
+
+If other machines can reach this address, IAMS needs a token of at least 24 characters in
+`$IAMS_METRICS_TOKEN`, for example from `openssl rand -hex 32`, which Prometheus then has to
+send. The numbers would tell attackers whether they have been noticed. On `127.0.0.1` it works without one.
+The token is sent as it is, so keep this address inside your own network.
+
+[deploy/prometheus-rules.yml](deploy/prometheus-rules.yml) has alarms for the server or its store not
+answering, an attack, somebody using a decoy or a stolen token, a new administrator, mail that
+doesn't go out, and **an audit log with fewer records than before**. To use it, call the job
+`iams`.
+
+| Number | What it says |
+| --- | --- |
+| `iams_events_total{action,outcome}` | What went into the audit log since the start: `auth.login`, `attack.started`, `decoy.used` and so on |
+| `iams_audit_log_records` | Records in the audit log. Nothing ever removes one |
+| `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](#when-somebody-attacks) right now |
+| `iams_store_up` | Whether the store answers |
+| `iams_connections`, `iams_connections_max` | Open connections, by listener |
+| `iams_http_requests_total{route,status}`, `iams_http_request_duration_seconds` | Requests, and how long they took |
+
+There are no names, addresses or organisations among them.
+
+### Notice when somebody cuts off the audit log
+
+Nobody can change, add or remove a record in the middle of the audit log without the master key: IAMS
+doesn't start then. But whoever takes over the machine could remove the last ones, which are about
+themselves. What is left looks fine. So IAMS tells others where its log ends, and they can't
+take that back:
+
+- **The database** gets it every five seconds, sealed. At each start, IAMS compares. If records are
+  missing, or there is a new log although the database knows of others, the `security_contacts` get
+  mail. Its [own role](#a-database-role-with-few-rights) can't remove what is there. With the file store there is no such place.
+- **Mail to the `security_contacts`** has it at the end. If there has been nothing to tell
+  for a week, there is mail with just that, which also shows that IAMS can still reach you.
+- **The log of the system** has it once an hour. If you collect logs in one place, it is there as well.
+- [**Prometheus**](#let-a-monitoring-system-watch) knows how many records there were, and has an alarm for
+  fewer.
+
+Somebody who changes the file while IAMS runs is noticed within five seconds.
+
+To check a log by hand, take the text from a message or the system's log:
+
+```sh
+iams audit verify -c iams.toml --end 1f0c22d0a1b2c3d4:10532:3f2a9c0d11e2f3a43f2a9c0d11e2f3a4
+```
+
+It says how many records are missing, or that they have been replaced, which is what it looks like if
+somebody has the master key as well.
+
+```toml
+[email]
+audit_log_mail_days = 7     # 0: only with other messages
+```
+
+IAMS can't tell why records are missing. Restoring a backup of the data folder looks the same, and so does
+a power failure with `audit_fsync = false`. If you move the log aside to begin a new one, the
+`security_contacts` hear of that, too.
+
 ### Limit what a break-in gets
 
 Every program can have a hole that nobody has found yet, in its own code or in a
@@ -1050,6 +1118,12 @@ off people who were there only yesterday.
     them: `rate_limit_per_minute`, `admin_changes_per_hour` and the mail that an account can get
     in an hour. Raise the first two if you had divided them by the number of instances. An
     instance that hasn't been updated yet neither hears of attacks nor tells.
+50. IAMS has [numbers for a monitoring system](#let-a-monitoring-system-watch). They are off
+    unless you add `[metrics]`.
+51. The `security_contacts` get mail once a week, even if nothing has happened, with
+    [where the audit log ends](#notice-when-somebody-cuts-off-the-audit-log). `audit_log_mail_days = 0`
+    turns that off. `iams audit verify` prints the end in another form than before. If the role of IAMS
+    can't create tables, run `iams prepare-database` before the first start.
 
 ### Connect an application
 

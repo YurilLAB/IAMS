@@ -647,6 +647,41 @@ itself.
 - Actions on another account (disable, enable, unlock, MFA reset, role
   removal, a new e-mail address) also require the caller to hold every permission the target holds.
 
+## Numbers for a monitoring system
+
+`metrics.rs` serves `/metrics` on a listener of its own, which has nothing else.
+
+- What went into the audit log is counted by the key keeper, where it is written. So the numbers are
+  right for whatever the server and the porter have recorded, and there is no second list of what to
+  count. A server that somebody has taken over could still tell the monitoring system something
+  else, which is why notices go through the porter and don't depend on this.
+- The first program that `iams serve` starts has the token. It leaves the server only a hash of it
+  (`IAMS_METRICS_TOKEN_HASH`), and takes it away from the porter.
+- Routes are counted by their pattern (`/admin/v1/users/{id}`), so nobody can make the list longer by
+  asking for something else. For the same reason, there is a limit to how many different events
+  are counted.
+- Events that alert rules look for are there from the start with 0. Otherwise the first one
+  would look as if it had always been there, and there would be no alarm.
+
+## Where the audit log ends
+
+A chain without its last records is still a chain. `iams_audit::End` is what others need to notice
+that: which log it is (the start of the first MAC), how many records it has, and 128 bits of the last MAC.
+It says nothing about what is in the log, so anybody may have it.
+
+- The key keeper hands it out, to the porter only: the server could say something else. For the store it
+  is sealed, so somebody who can write to the database can remove it or put an older one there, but not
+  cause a false alarm. `anchor.rs` passes it on.
+- At the start, the porter gives the keeper everything the store has, before it writes anything there. The keeper
+  compares that with the log as it was when it opened it, once, and records what it finds
+  (`system.audit_log_cut`, `system.audit_log_begun`). It goes on nevertheless: the records are gone, and an
+  attacker who can stop IAMS that way would have won something.
+- Every five seconds it looks whether the file still has the length that it has written, and a name
+  (`system.audit_log_touched`). It asks with `fstat`, which only works for a file that is open. The keeper may not
+  use `statx`, which can look at any other.
+- The weekly mail goes by when the audit log says that there was mail for the last time, so that
+  restarts neither delay it nor add another one.
+
 ## Changes that take two administrators
 
 ```text

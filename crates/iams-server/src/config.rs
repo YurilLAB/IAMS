@@ -31,6 +31,9 @@ pub struct Config {
     /// Security alerts by e-mail. Without this section none are sent.
     #[serde(default)]
     pub email: Option<EmailConfig>,
+    /// Numbers for a monitoring system. Without this section there are none.
+    #[serde(default)]
+    pub metrics: Option<MetricsConfig>,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
@@ -77,6 +80,10 @@ pub struct EmailConfig {
     /// Who is told when IAMS is attacked, e.g. `["it@acme.example"]`.
     #[serde(default)]
     pub security_contacts: Vec<String>,
+    /// The security contacts get mail with the end of the audit log after this many
+    /// days without any (0: never).
+    #[serde(default = "default_audit_log_mail_days")]
+    pub audit_log_mail_days: u32,
     /// Time zone for the times in messages, e.g. `Australia/Sydney`.
     #[serde(default = "default_time_zone")]
     pub time_zone: String,
@@ -90,6 +97,44 @@ impl EmailConfig {
             SmtpSecurity::Tls => 465,
             SmtpSecurity::None => 25,
         })
+    }
+}
+
+/// `[metrics]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Serve `/metrics` here, and nothing else.
+    pub bind: SocketAddr,
+    /// Environment variable holding the token that has to be sent along. It can
+    /// only be left out if no other machine can reach `bind`.
+    #[serde(default = "default_metrics_token_env")]
+    pub token_env: String,
+}
+
+/// Nobody is stopped from guessing it.
+const SHORTEST_TOKEN: usize = 24;
+
+impl MetricsConfig {
+    /// The token to ask for, if `is_set` finds one.
+    pub fn token(
+        &self,
+        is_set: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<Option<String>, ConfigError> {
+        let env = &self.token_env;
+        let bad = |why: String| Err(ConfigError::Invalid(why));
+        match is_set(env) {
+            Some(token) if token.len() < SHORTEST_TOKEN => bad(format!(
+                "metrics: the token in ${env} needs at least {SHORTEST_TOKEN} characters"
+            )),
+            None if !self.bind.ip().is_loopback() => bad(format!(
+                "metrics: other machines can reach {}, so ${env} must have a token of at least \
+                 {SHORTEST_TOKEN} characters: the numbers tell attackers whether they have been \
+                 noticed",
+                self.bind
+            )),
+            token => Ok(token),
+        }
     }
 }
 
@@ -446,6 +491,14 @@ fn default_bind() -> SocketAddr {
 fn default_app_ports() -> Vec<u16> {
     vec![443]
 }
+fn default_metrics_token_env() -> String {
+    "IAMS_METRICS_TOKEN".into()
+}
+
+fn default_audit_log_mail_days() -> u32 {
+    7
+}
+
 fn default_password_env() -> String {
     "IAMS_SMTP_PASSWORD".into()
 }
@@ -713,6 +766,12 @@ impl Config {
         out
     }
 
+    /// See [`EmailConfig::audit_log_mail_days`].
+    pub fn audit_log_mail_secs(&self) -> u64 {
+        let days = self.email.as_ref().map_or(0, |e| e.audit_log_mail_days);
+        u64::from(days) * 24 * 60 * 60
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_string()));
         let iss = &self.server.issuer;
@@ -734,6 +793,11 @@ impl Config {
         self.trusted_proxies()?;
         if self.server.admin_bind == Some(self.server.bind) {
             return bad("server.admin_bind must differ from server.bind");
+        }
+        if let Some(MetricsConfig { bind, .. }) = &self.metrics
+            && [Some(self.server.bind), self.server.admin_bind].contains(&Some(*bind))
+        {
+            return bad("metrics.bind must differ from server.bind and server.admin_bind");
         }
         if let Some(url) = &self.server.admin_url {
             let local =
@@ -1084,6 +1148,29 @@ mod tests {
         assert!(with("", "new_sign_in_method_wait_secs = 2592001").is_err());
         assert!(with("", "breached_passwords = \"off\"").is_ok());
         assert!(with("", "breached_passwords_url = \"http://example.com/range/\"").is_err());
+    }
+
+    #[test]
+    fn numbers_are_not_for_everybody() {
+        let with = |bind: &str| {
+            let toml = format!(
+                "[server]\nissuer = \"https://id.example.com\"\nadmin_bind = \"127.0.0.1:8081\"\n[metrics]\nbind = \"{bind}\""
+            );
+            Config::parse(&toml).map(|c| c.metrics.unwrap())
+        };
+        // One of the others is there.
+        assert!(with("127.0.0.1:8080").is_err() && with("127.0.0.1:8081").is_err());
+        let here = with("127.0.0.1:9464").unwrap();
+        let outside = with("10.0.0.5:9464").unwrap();
+        assert_eq!(here.token(|_| None).unwrap(), None);
+        assert!(outside.token(|_| None).is_err());
+        assert!(with("[::]:9464").unwrap().token(|_| None).is_err());
+        for metrics in [here, outside] {
+            let token =
+                |is: String| metrics.token(|env| (env == "IAMS_METRICS_TOKEN").then_some(is));
+            assert!(token("x".repeat(23)).is_err());
+            assert_eq!(token("x".repeat(24)).unwrap(), Some("x".repeat(24)));
+        }
     }
 
     #[test]

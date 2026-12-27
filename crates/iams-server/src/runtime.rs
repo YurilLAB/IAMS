@@ -273,6 +273,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         tracing::warn!("audit log: {note}");
     }
     let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref())
+        .begun_with(log.first())
         .watching(NOTABLE)
         .sharing(SHARED)
         .sorted_by(kind_of);

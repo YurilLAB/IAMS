@@ -824,6 +824,12 @@ impl Store for Swapped {
     async fn tell_instances(&self, body: &str, now: u64) -> Result<(), StoreError> {
         self.inner.tell_instances(body, now).await
     }
+    async fn keep_audit_end(&self, log: &str, body: &str, now: u64) -> Result<(), StoreError> {
+        self.inner.keep_audit_end(log, body, now).await
+    }
+    async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.audit_ends().await
+    }
     async fn told_instances(
         &self,
         after: i64,

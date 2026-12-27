@@ -1,0 +1,70 @@
+# Alert rules for Prometheus, for whoever has a monitoring system. Add to
+# prometheus.yml:
+#
+#   rule_files: ["iams-rules.yml"]
+#   scrape_configs:
+#     - job_name: iams
+#       authorization: { credentials_file: /etc/prometheus/iams-token }
+#       static_configs: [{ targets: ["10.0.0.5:9464"] }]
+#
+# "When somebody attacks" in the README says what to do about them.
+groups:
+  - name: iams
+    rules:
+      - alert: IamsDown
+        expr: up{job="iams"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: IAMS at {{ $labels.instance }} doesn't answer; nobody may be able to sign in.
+      - alert: IamsStoreDown
+        expr: iams_store_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: The store of IAMS at {{ $labels.instance }} doesn't answer; nobody can sign in.
+      - alert: IamsAuditLogCutOff
+        # Longer than any pause between two starts, and than most repairs.
+        expr: iams_audit_log_records < max_over_time(iams_audit_log_records[7d])
+        labels: { severity: critical }
+        annotations:
+          summary: The audit log of IAMS at {{ $labels.instance }} has fewer records than before.
+          description: >-
+            Nothing in IAMS removes any. Unless you have restored a backup or begun a new log,
+            somebody hides what they did. Prometheus knows how many there were, and when.
+      - alert: IamsUnderAttack
+        expr: iams_under_attack == 1
+        labels: { severity: warning }
+        annotations:
+          summary: Somebody is trying many passwords at IAMS ({{ $labels.instance }}).
+      - alert: IamsIntruder
+        # None of this happens by accident.
+        expr: >-
+          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.record_refused|system.record_missing|authz.escalation_blocked"}[10m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."
+      - alert: IamsNewPower
+        # Somebody should know why.
+        expr: >-
+          sum by (instance, action) (increase(iams_events_total{action=~"access.administrator_added|access.application|emergency.used"}[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."
+      - alert: IamsStolenToken
+        expr: >-
+          sum by (instance, action) (increase(iams_events_total{action=~"oauth.refresh_reuse|oauth.code_replay|access.application_elsewhere"}[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."
+      - alert: IamsMailFails
+        expr: increase(iams_events_total{action="alert.email", outcome="failure"}[30m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: IAMS at {{ $labels.instance }} can't send mail; nobody hears of strange sign-ins.
+      - alert: IamsManyConnections
+        expr: iams_connections / iams_connections_max > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: IAMS at {{ $labels.instance }} has hardly any connections left.

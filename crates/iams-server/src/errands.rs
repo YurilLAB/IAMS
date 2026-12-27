@@ -412,6 +412,8 @@ store! {
     tell_instances(body: &str, now: u64) -> () = [String, u64](&body, now);
     told_instances(after: i64, since: u64, most: u32) -> Vec<InstanceMessage> =
         [i64, u64, u32](after, since, most);
+    keep_audit_end(log: &str, body: &str, now: u64) -> () = [String, String, u64](&log, &body, now);
+    audit_ends() -> Vec<String> = []();
     purge_expired(now: u64) -> usize = [u64](now);
     ping() -> () = []();
 }

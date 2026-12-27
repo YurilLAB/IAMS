@@ -13,15 +13,17 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::time::Duration;
 
-use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
+use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, is_bait, sign,
+    ADMINISTRATOR_ADDED, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
+    AUDIT_LOG_TOUCHED, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
+use crate::anchor::how_to_check;
 use crate::mail::Mailer;
 use crate::when;
 
@@ -61,20 +63,23 @@ impl Notices {
         Some(std::mem::take(&mut self.waiting))
     }
 
-    /// Pass on what the key keeper has set aside. To be called every few seconds,
-    /// by the process that sends the mail.
+    /// Pass on what the key keeper has set aside, and where the audit log ends. To be
+    /// called every few seconds, by the process that sends the mail. Says whether
+    /// there was something to send.
     pub fn pass_on(
         &mut self,
         new: Result<Vec<Bundle>, impl fmt::Display>,
         mailer: Option<&Mailer>,
-    ) {
+        end: Option<End>,
+    ) -> bool {
         let new = match new {
             Ok(new) => new,
             Err(e) => {
                 tracing::error!(error = %e, "cannot ask for notices");
-                return;
+                return false;
             }
         };
+        let zone = mailer.map_or(TimeZone::UTC, |m| m.zone().clone());
         for thing in new.iter().flat_map(|bundle| &bundle.things) {
             // The others are logged where they happen, even if this process has
             // been taken over.
@@ -82,16 +87,21 @@ impl Notices {
             let is_news =
                 !["decoy.used", "system.keeper_alarm", "system.record_refused"].contains(&action);
             if is_news {
-                tracing::warn!(action, times = thing.times, "{}", describe(thing));
+                tracing::warn!(action, times = thing.times, "{}", describe(thing, &zone));
             }
         }
         let Some(mailer) = mailer.filter(|m| m.has_contacts()) else {
-            return;
+            return false;
         };
-        if let Some(bundles) = self.due(new, mailer.now()) {
-            let (subject, text) = message(bundles, mailer.issuer(), mailer.zone());
-            mailer.tell_contacts(&subject, &text);
+        let Some(bundles) = self.due(new, mailer.now()) else {
+            return false;
+        };
+        let (subject, mut text) = message(bundles, mailer.issuer(), mailer.zone());
+        if let Some(end) = end {
+            let _ = write!(text, "\n{}", how_to_check(&end));
         }
+        mailer.tell_contacts(&subject, &text);
+        true
     }
 }
 
@@ -116,10 +126,13 @@ fn weight(record: &Record) -> usize {
         "oauth.refresh_reuse",
         "emergency.used",
         "system.records_signed",
+        AUDIT_LOG_BEGUN,
         "system.record_missing",
         "system.record_refused",
         APPLICATION_ELSEWHERE,
         "decoy.used",
+        AUDIT_LOG_TOUCHED,
+        AUDIT_LOG_CUT,
         "system.keeper_alarm",
     ]
     .iter()
@@ -132,6 +145,9 @@ fn subject(worst: &Record) -> String {
         "system.keeper_alarm" => "the server may have been taken over",
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
+        AUDIT_LOG_BEGUN => "there is another audit log",
+        AUDIT_LOG_CUT => "the audit log has lost records",
+        AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
         "decoy.used" => "somebody has used a decoy",
         "emergency.used" => "an account for emergencies was used",
@@ -154,12 +170,16 @@ fn subject(worst: &Record) -> String {
 }
 
 /// What happened, in words. Names in it are other people's input.
-fn describe(thing: &Happened) -> String {
+fn describe(thing: &Happened, zone: &TimeZone) -> String {
     let record = &thing.record;
     let detail = |name: &str| {
         let value = record.details.get(name).map(String::as_str);
         let printable = value.unwrap_or("?").chars().filter(|c| !c.is_control());
         printable.take(100).collect::<String>()
+    };
+    let date = |name: &str| {
+        let at = record.details.get(name).and_then(|at| at.parse().ok());
+        at.map_or_else(|| "?".into(), |at| when::describe(at, zone))
     };
     let from = match &record.source_ip {
         Some(ip) if thing.addresses.len() > 1 => format!(" from {ip} and others"),
@@ -345,6 +365,32 @@ fn describe(thing: &Happened) -> String {
             detail("roles"),
             detail("clients"),
         ),
+        AUDIT_LOG_BEGUN => format!(
+            "This instance has begun a new audit log. The store knows of {} other(s); the latest \
+             had {} records ({}). If you have set up another instance, that is all. If not, \
+             somebody has removed the log, or has the master key and runs an IAMS of their own.",
+            detail("others"),
+            detail("records"),
+            date("at"),
+        ),
+        AUDIT_LOG_CUT => format!(
+            "The audit log has lost records: it had {} ({}), and at the start of IAMS {}. If you \
+             have restored a backup, or the power has failed, that may be why. If not, somebody \
+             has got at the machine that IAMS runs on, and hides what they did. Look at what else \
+             has a log of that time: the reverse proxy, the database, the system.",
+            detail("records"),
+            date("at"),
+            match detail("how").as_str() {
+                "rewritten" => "others were in their place".into(),
+                _ => format!("there were only {}", detail("left")),
+            },
+        ),
+        AUDIT_LOG_TOUCHED => {
+            "Somebody has changed or removed the file of the audit log while IAMS \
+             was using it. Nothing in IAMS does that. Whoever did can write to its data folder: \
+             they have got at the machine that it runs on."
+                .into()
+        }
         "system.keeper_alarm" => format!(
             "The server tried to {}, which it never does by itself. Somebody may have taken it \
              over: disconnect it from the network, and don't trust e-mail from it any more.",
@@ -395,11 +441,11 @@ fn occasions(thing: &Happened, zone: &TimeZone) -> String {
 }
 
 /// What reads the same is the same to whoever reads it.
-fn put_together(things: Vec<Happened>) -> Vec<Happened> {
+fn put_together(things: Vec<Happened>, zone: &TimeZone) -> Vec<Happened> {
     let words = |thing: &Happened| {
         let mut anywhere = thing.clone();
         anywhere.record.source_ip = None;
-        describe(&anywhere)
+        describe(&anywhere, zone)
     };
     let mut different: Vec<(String, Happened)> = Vec::new();
     for thing in things {
@@ -422,10 +468,10 @@ fn message(mut bundles: Vec<Bundle>, issuer: &str, zone: &TimeZone) -> (String, 
     let most = (MOST_LINES / bundles.len().max(1)).max(LEAST_LINES);
     let mut text = format!("This is IAMS at {issuer}.\n\n");
     for Bundle { things, more, .. } in bundles {
-        let mut things = put_together(things).into_iter();
+        let mut things = put_together(things, zone).into_iter();
         for thing in things.by_ref().take(most) {
             let when = occasions(&thing, zone);
-            let _ = writeln!(text, "{when}\n{}\n", describe(&thing));
+            let _ = writeln!(text, "{when}\n{}\n", describe(&thing, zone));
         }
         let more = more + things.map(|t| t.times).sum::<u64>();
         if more > 0 {
@@ -614,7 +660,7 @@ mod tests {
     }
 
     fn described(event: Event) -> String {
-        describe(&after([event])[0].things[0])
+        describe(&after([event])[0].things[0], &TimeZone::UTC)
     }
 
     fn in_words(bundles: Vec<Bundle>) -> (String, String) {
@@ -834,14 +880,19 @@ mod tests {
         assert_eq!(all.len(), NOTABLE.len() + 1);
         for bundle in &all {
             let thing = &bundle.things[0];
-            assert_ne!(describe(thing), thing.record.action, "{}", bundle.kind);
+            assert_ne!(
+                describe(thing, &TimeZone::UTC),
+                thing.record.action,
+                "{}",
+                bundle.kind
+            );
             assert!(subject(&thing.record).len() > 10);
         }
         let (subject, text) = in_words(all.clone());
         assert!(subject.contains("may have been taken over"));
         for bundle in &all {
             assert!(
-                text.contains(&describe(&bundle.things[0])),
+                text.contains(&describe(&bundle.things[0], &TimeZone::UTC)),
                 "{}",
                 bundle.kind
             );
@@ -924,7 +975,7 @@ mod tests {
             .detail("decoy", "account")
             .detail("username", "x\r\nBcc: evil@example.com")
             .detail("password", "right");
-        let text = describe(&after([event])[0].things[0]);
+        let text = describe(&after([event])[0].things[0], &TimeZone::UTC);
         assert!(!text.contains(['\r', '\n']), "{text}");
         assert!(text.contains("from 203.0.113.9, with the right password"));
     }

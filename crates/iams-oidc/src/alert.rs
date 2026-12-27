@@ -30,6 +30,8 @@ use crate::discovery::ALERT_PATH;
 use crate::login::{Extra, FLOW_RETRIES};
 use crate::{Provider, ProviderError, Replacement, SignInAlerts};
 
+/// What mail to the security contacts is called in the audit log.
+pub const SECURITY_NOTICE: &str = "security_notice";
 /// How long the link in an alert works.
 pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long before an alert something can have been added and still be the

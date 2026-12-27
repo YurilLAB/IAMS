@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::serve::ListenerExt;
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
-use iams_audit::{Event, Outcome};
+use iams_audit::{End, Event, Fit, Outcome, Outline};
 use iams_core::breached::{self, BreachedPasswords};
 use iams_core::model::Opening;
 use iams_core::password::{HashError, PasswordHasher};
@@ -26,6 +26,7 @@ use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::queue::NETWORKS;
+use iams_server::anchor::Anchor;
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
 };
@@ -39,6 +40,7 @@ use iams_server::instances::{self, Exchange};
 use iams_server::isolation::{self, Outside};
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
+use iams_server::metrics::{self, Token};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
@@ -266,6 +268,10 @@ enum AuditCommand {
         /// Configuration file.
         #[arg(short, long, default_value = "iams.toml")]
         config: PathBuf,
+        /// Where the log ended at some time, from an e-mail or the system's log. Fails
+        /// if it has lost records since. Can be given more than once.
+        #[arg(long)]
+        end: Vec<End>,
     },
 }
 
@@ -494,15 +500,20 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             with_porter,
         } => {
             let cfg = load(&config)?;
+            let is_set = |name: &str| std::env::var(name).ok();
+            let metrics = cfg.metrics.as_ref();
+            let token = metrics.map(|m| Token::configured(m, with_porter, is_set));
+            let token = token.transpose().map_err(|e| e.to_string())?.flatten();
             #[cfg(target_os = "linux")]
             if cfg.server.isolation != Isolation::Off && !with_porter {
-                let Err(e) = iams_server::porter::launch(&config);
+                let metrics = metrics.zip(token.as_ref());
+                let Err(e) = iams_server::porter::launch(&config, metrics);
                 tracing::warn!("cannot start a process for connections: {e}");
             }
             for problem in files::check(&config, &cfg.server.data_dir) {
                 tracing::warn!("{problem}");
             }
-            serve(cfg, protection, with_porter)
+            serve(cfg, token, protection, with_porter)
         }
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
@@ -832,23 +843,43 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .block_on(decoy_accounts(&cfg))
         }
         Command::Audit {
-            command: AuditCommand::Verify { config },
+            command: AuditCommand::Verify { config, end: ends },
         } => {
             let cfg = load_for_data(&config)?;
             let secrets = load_secrets(&cfg)?;
             let path = runtime::audit_path(&cfg.server.data_dir);
             std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let v = runtime::verify_audit_log(&path, &secrets.audit_key)
+            let (log, v) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             if v.count == 0 {
                 // Every start of the server is on record.
                 return Err(format!("there is nothing in {}", path.display()));
             }
+            let outline = Outline::of(&log);
+            for end in ends {
+                let had = end.records();
+                let problem = match outline.fits(&end) {
+                    Fit::Yes => {
+                        println!("ok: {end} is part of it");
+                        continue;
+                    }
+                    Fit::CutOff(left) => format!(
+                        "records are missing: there were {had} once, and now there are {left}"
+                    ),
+                    Fit::Rewritten => format!(
+                        "records were replaced: the one that was number {had} once is another one"
+                    ),
+                    Fit::AnotherLog => format!("{end} is about another log"),
+                };
+                return Err(format!("{}: {problem}", path.display()));
+            }
             println!(
-                "ok: {} record(s) in {} verified; last MAC {}",
+                "ok: {} record(s) in {} verified; it ends at {}",
                 v.count,
                 path.display(),
-                v.last.as_ref().map_or("-", |r| &r.mac)
+                outline
+                    .end()
+                    .map_or_else(|| "-".into(), |end| end.to_string())
             );
             if let Some(note) = runtime::unfinished_records(&v) {
                 println!("{note}");
@@ -1156,10 +1187,11 @@ fn in_brackets(text: &str) -> String {
 struct Listeners {
     public: std::net::TcpListener,
     admin: Option<std::net::TcpListener>,
+    metrics: Option<(std::net::TcpListener, Option<Token>)>,
 }
 
 /// Open the ports, which the server can't do any more once it is isolated.
-fn bind(cfg: &Config) -> Result<Listeners, String> {
+fn bind(cfg: &Config, metrics_token: Option<Token>) -> Result<Listeners, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()
@@ -1170,13 +1202,20 @@ fn bind(cfg: &Config) -> Result<Listeners, String> {
             .and_then(tokio::net::TcpListener::into_std)
             .map_err(|e| format!("cannot bind {addr}: {e}"))
     };
+    let metrics = cfg.metrics.as_ref().map(|m| bind(m.bind)).transpose()?;
     Ok(Listeners {
         public: bind(cfg.server.bind)?,
         admin: cfg.server.admin_bind.map(bind).transpose()?,
+        metrics: metrics.map(|listener| (listener, metrics_token)),
     })
 }
 
-fn serve(cfg: Config, protection: Protection, with_porter: bool) -> Result<(), String> {
+fn serve(
+    cfg: Config,
+    metrics_token: Option<Token>,
+    protection: Protection,
+    with_porter: bool,
+) -> Result<(), String> {
     if !cfg.is_https() {
         tracing::warn!("issuer is not HTTPS: development mode only (cookies are not Secure)");
     }
@@ -1190,7 +1229,7 @@ fn serve(cfg: Config, protection: Protection, with_porter: bool) -> Result<(), S
         );
     }
     let machine = Machine::look();
-    let listeners = bind(&cfg)?;
+    let listeners = bind(&cfg, metrics_token)?;
     let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
     let proxies = cfg.trusted_proxies().map_err(|e| e.to_string())?;
     let database = match cfg.storage.backend {
@@ -1238,6 +1277,14 @@ async fn run_server(
         }
     };
     let state = Arc::new(running.state);
+    if !with_porter {
+        // A porter has done that already.
+        let ends = state.provider.store.audit_ends().await;
+        let ends = ends.map_err(|e| e.to_string())?;
+        let checked = state.provider.authority.check_audit_ends(ends);
+        checked.map_err(|e| e.to_string())?;
+    }
+    let mail_every = cfg.audit_log_mail_secs();
 
     let purge_state = state.clone();
     // With a porter, only that gets to see the list, and says so itself.
@@ -1267,7 +1314,7 @@ async fn run_server(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(LOOK_AROUND_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut notices = Notices::default();
+        let (mut notices, mut anchor) = (Notices::default(), Anchor::default());
         loop {
             tick.tick().await;
             if let Err(e) = watching.provider.calm_down().await {
@@ -1277,8 +1324,13 @@ async fn run_server(
                 tracing::error!(error = %e, "cannot save accounts that have been changed");
             }
             if !with_porter {
-                let new = watching.provider.authority.notices();
-                notices.pass_on(new, mailer.as_ref().and_then(Post::here));
+                let p = &watching.provider;
+                let (mailer, now) = (mailer.as_ref().and_then(Post::here), p.now());
+                let (end, store) = (p.authority.audit_end(), p.store.as_ref());
+                anchor.pass_on(end, store, mailer, mail_every, now).await;
+                if notices.pass_on(p.authority.notices(), mailer, anchor.end()) {
+                    anchor.was_mailed(now);
+                }
             }
             watching.new_accounts.tell(&watching.provider, false).await;
         }
@@ -1338,11 +1390,22 @@ async fn run_server(
     let admin = listeners.admin.map(|l| listen(l, limits.set_aside()));
     let admin = admin.transpose()?;
     let public = listen(listeners.public, limits)?;
-    let rooms: Vec<_> = admin.iter().chain([&public]).map(|c| c.room()).collect();
+    let metrics = listeners.metrics.map(|(listener, token)| {
+        let app = metrics::router(state.clone(), token);
+        Ok::<_, String>((listen(listener, Limits::few())?, app))
+    });
+    let metrics = metrics.transpose()?;
+    let known = [("public", Some(&public)), ("admin", admin.as_ref())];
+    let known = known.into_iter();
+    let known = known.filter_map(|(name, c)| Some((name, Arc::downgrade(&c?.room()))));
+    state.metrics.watch(known.collect());
+    let others = admin.iter().chain(metrics.iter().map(|(c, _)| c));
+    let rooms: Vec<_> = others.chain([&public]).map(|c| c.room()).collect();
     tracing::info!(
         issuer = %cfg.server.issuer,
         bind = %cfg.server.bind,
         admin_bind = ?cfg.server.admin_bind,
+        metrics_bind = ?cfg.metrics.as_ref().map(|m| m.bind),
         "IAMS listening"
     );
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -1371,14 +1434,17 @@ async fn run_server(
         tokio::time::sleep(LAST_REQUESTS_WITHIN).await;
         rooms.iter().for_each(|room| room.close());
     });
-    let served = match admin {
-        Some(listener) => tokio::try_join!(
-            run(public, router(state.clone())).into_future(),
-            run(listener, admin_router(state.clone())).into_future(),
-        )
-        .map(|_| ()),
-        None => run(public, router(state.clone())).await,
+    let also = async |at: Option<(Connections, axum::Router)>| match at {
+        Some((listener, app)) => run(listener, app).await,
+        None => Ok(()),
     };
+    let admin = admin.map(|listener| (listener, admin_router(state.clone())));
+    let served = tokio::try_join!(
+        run(public, router(state.clone())).into_future(),
+        also(admin),
+        also(metrics),
+    )
+    .map(|_| ());
     // And those from the last requests.
     state.new_accounts.tell(&state.provider, true).await;
     let mails = async {

@@ -154,6 +154,8 @@ impl Checks {
                 now.map_or(Ok(()), is_now)
             }
             "tell_instances" => arguments(json).map_or(Ok(()), |(_, now): (Value, _)| is_now(now)),
+            // The porter does this itself.
+            "keep_audit_end" | "audit_ends" => Err("say where the audit log has ended"),
             _ if !self.is_open.load(Ordering::SeqCst) => Ok(()),
             "list_users" | "list_clients" | "list_change_requests" => {
                 arguments(json).map_or(Ok(()), |(tenant,)| self.lists(tenant))
@@ -518,6 +520,9 @@ mod tests {
         assert!(spend(now) && !spend(then) && !spend(1));
         let tell = |now| site.allows("tell_instances", &("sealed", now));
         assert!(tell(now) && !tell(then) && !tell(1));
+        // Not even at the start.
+        assert!(!site.allows("audit_ends", &()));
+        assert!(!site.allows("keep_audit_end", &("log", "sealed", now)));
     }
 
     #[tokio::test]

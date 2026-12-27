@@ -23,6 +23,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::created::NewAccounts;
 use crate::http::ApiError;
 use crate::limits::{Cidr, RateLimiter};
+use crate::metrics::{self, Metrics};
 use crate::routes::{account, admin, decoys, oidc, security};
 use crate::{html, http, sites};
 
@@ -53,6 +54,8 @@ pub struct AppState {
     pub time_zone: TimeZone,
     /// Administrators don't know of these yet.
     pub new_accounts: NewAccounts,
+    /// Requests that got an answer.
+    pub metrics: Metrics,
     /// The process that has the store, if that is another one.
     #[cfg(target_os = "linux")]
     pub porter: Option<crate::errands::Client>,
@@ -74,6 +77,7 @@ impl AppState {
             bait: false,
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
+            metrics: Metrics::default(),
             #[cfg(target_os = "linux")]
             porter: None,
         }
@@ -228,6 +232,10 @@ fn finish(routes: Router<Shared>, state: Shared) -> Router {
     answer_within(TIME_LIMIT, routes)
         // Last, so that it applies whatever the answer is.
         .layer(middleware::from_fn(http::close_after_submission))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics::count,
+        ))
         .with_state(state)
 }
 
