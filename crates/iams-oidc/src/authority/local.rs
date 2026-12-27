@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::breached::{LookupHash, Near};
-use iams_core::model::{ChangeRequest, ClientKind, OAuthClient, Opening, Role, User};
+use iams_core::model::{ChangeRequest, ClientKind, OAuthClient, Opening, Role, User, UserStatus};
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
@@ -28,10 +28,11 @@ use zeroize::Zeroizing;
 use super::decoy::{Decoys, Place};
 use super::records::{self, Change, Record, is_genuine};
 use super::typed::{Typed, TypingKeys};
+use super::unused::{self, Counting};
 use super::{
     Ask, Authority, Caller, Checked, CodeUsed, DECOY, Finished, FreshRefreshToken, Leak,
     LinkClaims, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Replacing, Reply, Requested, Sender, Tokens, TotpAccepted, Which, network_of, reason,
+    Replacing, Reply, Requested, Sender, Tokens, TotpAccepted, Which, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -72,6 +73,8 @@ pub struct Rules {
     passwords: PasswordPolicy,
     /// See [`ProviderConfig::sign_ins_since`].
     sign_ins_since: u64,
+    /// See [`ProviderConfig::unused_after`].
+    unused_after: u64,
     /// Changes one administrator can make in an hour.
     admin_changes: Option<u32>,
 }
@@ -110,8 +113,15 @@ impl Rules {
             ),
             passwords: config.password_policy.clone(),
             sign_ins_since: config.sign_ins_since,
+            unused_after: config.unused_after,
             admin_changes: admin_changes.map(|n| n.saturating_mul(2)),
         }
+    }
+
+    /// Accounts that nobody has used for this many seconds are switched off.
+    /// 0 for never.
+    pub fn unused_after(&self) -> u64 {
+        self.unused_after
     }
 }
 
@@ -263,6 +273,7 @@ impl About<'_> {
         match change {
             Change::Disabled => what == "disable",
             Change::Enabled => what == "enable",
+            Change::ForEmergencies | Change::NotForEmergencies => what == "for-emergencies",
             Change::Email | Change::LinksCut => what == "email",
             Change::TotpRemoved | Change::PasskeyRemoved | Change::RecoveryCodesCleared => {
                 what == "mfa/reset"
@@ -436,11 +447,13 @@ pub struct LocalAuthority {
     /// Proofs of possession that have been used for a change.
     seen: Seen,
     mark: Mutex<Option<Mark>>,
+    counting: Mutex<Counting>,
     memory: Mutex<Memory>,
 }
 
 impl Authority for LocalAuthority {
     fn ask(&self, question: Ask) -> Result<Reply, Refusal> {
+        self.counting.lock().wake(self.now());
         let answer = self.answer(question);
         if let Err(Refusal::Forbidden(attempt)) = &answer {
             self.alarm(attempt);
@@ -458,6 +471,7 @@ impl LocalAuthority {
         clock: Arc<dyn Clock>,
         audit: Arc<AuditLog>,
     ) -> Self {
+        let counting = Counting::from_now_on(rules.unused_after, clock.now());
         Self {
             tokens: keys.tokens,
             records: keys.records,
@@ -470,8 +484,16 @@ impl LocalAuthority {
             audit,
             seen: Seen::default(),
             mark: Mutex::default(),
+            counting: Mutex::new(counting),
             memory: Mutex::default(),
         }
+    }
+
+    /// Go on counting how long accounts are unused.
+    #[must_use]
+    pub fn with_counting(self, counting: Counting) -> Self {
+        *self.counting.lock() = counting;
+        self
     }
 
     /// Keep `mark` up to date: everything is signed once the server is about to
@@ -660,6 +682,47 @@ impl LocalAuthority {
         user.accepts_token_issued_at(at) && at >= self.rules.read().sign_ins_since
     }
 
+    // ---- accounts that nobody uses -------------------------------------
+
+    pub(super) fn counted_since(&self) -> Result<u64, Refusal> {
+        Ok(self.counting.lock().since())
+    }
+
+    pub(super) fn switched_off_at(&self, user: Box<User>) -> Result<Option<u64>, Refusal> {
+        self.current(&user)?;
+        let after = self.rules.read().unused_after;
+        if after == 0 || user.for_emergencies || !user.is_active() {
+            return Ok(None);
+        }
+        let used = unused::last_use(self.records_key(), &user).unwrap_or_default();
+        let last = used.max(self.no_earlier_than(&user));
+        Ok(Some(last.saturating_add(after)))
+    }
+
+    /// When it began to matter whether anybody uses `user`.
+    fn no_earlier_than(&self, user: &User) -> u64 {
+        let since = self.counting.lock().since();
+        since.max(user.created_at).max(user.enabled_at)
+    }
+
+    /// Whether nobody has used `user` for so long that nobody can any more,
+    /// even if the server hasn't got round to switching it off.
+    fn is_unused(&self, user: &User) -> bool {
+        let after = self.rules.read().unused_after;
+        if after == 0 || user.for_emergencies {
+            return false;
+        }
+        let is_over = |t: u64| self.now() >= t.saturating_add(after);
+        // Checking a signature takes a while. This is usually enough.
+        is_over(self.no_earlier_than(user))
+            && unused::last_use(self.records_key(), user).is_none_or(is_over)
+    }
+
+    /// Whether anybody can use `user` at all.
+    fn is_on(&self, user: &User) -> bool {
+        user.is_active() && !self.is_unused(user)
+    }
+
     fn new_ticket(&self, user: UserId, flow: String) -> Ticket {
         let now = self.now();
         Ticket {
@@ -750,6 +813,20 @@ impl LocalAuthority {
             self.log(event)?;
             // Whoever tries it learns nothing from the answer.
             return Err(Refusal::Wrong(DECOY.into()));
+        }
+        if !self.is_on(&user) {
+            let right = match found {
+                Ok(_) => true,
+                Err(Refusal::Wrong(_)) => false,
+                Err(e) => return Err(e),
+            };
+            let why = match (user.status, right) {
+                (UserStatus::Disabled, false) => off::DISABLED,
+                (UserStatus::Disabled, true) => off::DISABLED_BUT_RIGHT,
+                (_, false) => off::UNUSED,
+                (_, true) => off::UNUSED_BUT_RIGHT,
+            };
+            return Err(Refusal::Wrong(why.into()));
         }
         let (_, stored) = found?;
         let is_current = which == Which::Current;
@@ -1137,7 +1214,7 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("sign in to another organisation"));
         }
         let now = self.now();
-        if request.exp <= now || !user.is_active() || !self.still_counts(&user, ticket.at) {
+        if request.exp <= now || !self.is_on(&user) || !self.still_counts(&user, ticket.at) {
             return Err(Refusal::Expired);
         }
         let amr = how(&ticket);
@@ -1162,15 +1239,25 @@ impl LocalAuthority {
         self.log(
             Event::new(user.id.to_string(), "auth.login", Outcome::Success)
                 .tenant(user.tenant_id)
-                .ip(ip)
+                .ip(ip.clone())
                 .detail("client_id", &grant.client)
                 .detail("amr", amr.join(" ")),
         )?;
+        if user.for_emergencies {
+            self.log(
+                Event::new(user.id.to_string(), "emergency.used", Outcome::Success)
+                    .tenant(user.tenant_id)
+                    .target(user.id)
+                    .ip(ip)
+                    .detail("username", &user.username),
+            )?;
+        }
         Ok(Finished {
             grant: self.seal(CODE, &grant),
             redirect_uri: request.redirect_uri,
             auth_time: ticket.at,
             amr,
+            last_use: unused::use_now(&self.records, &user, now),
         })
     }
 
@@ -1198,7 +1285,7 @@ impl LocalAuthority {
         if !same {
             return Err(Refusal::forbidden("issue tokens for somebody else"));
         }
-        if !user.is_active() || !self.still_counts(user, grant.auth_time) {
+        if !self.is_on(user) || !self.still_counts(user, grant.auth_time) {
             return Err(Refusal::Expired);
         }
         Ok(())
@@ -1393,6 +1480,7 @@ impl LocalAuthority {
             id_token: id.map(|claims| jwt::encode(key, jwt::TYP_ID_TOKEN, &claims)),
             refresh,
             has_key: access.cnf.is_some(),
+            last_use: unused::use_now(&self.records, user, now),
         })
     }
 
@@ -1640,8 +1728,17 @@ impl LocalAuthority {
                 self.check_setup()?;
                 Ok("system".into())
             }
-            Proof::Nothing if changes.iter().all(tidying) => Ok("system".into()),
-            Proof::Nothing => too_far(),
+            Proof::Nothing => {
+                let unused = changes.contains(&Change::Unused) && self.is_unused(user);
+                let ok = |c: &Change| match c {
+                    Change::Unused | Change::SignedOut => unused,
+                    c => tidying(c),
+                };
+                if !changes.iter().all(ok) {
+                    return too_far();
+                }
+                Ok("system".into())
+            }
             Proof::Ticket(ticket) => {
                 let ticket = self.ticket(ticket, user.id)?;
                 let password = Self::proves_password(&ticket, user, false);
@@ -1835,6 +1932,8 @@ impl LocalAuthority {
                         | Change::LinksCut
                         | Change::Enabled
                         | Change::Disabled
+                        | Change::ForEmergencies
+                        | Change::NotForEmergencies
                         | Change::SignedOut
                         | Change::PreviousPasswordExpired
                 )

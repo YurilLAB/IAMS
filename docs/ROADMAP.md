@@ -44,11 +44,11 @@ property ships with a test proving it.
   secrets, mail to security contacts, and a setting that signs everybody out.
 - **v0.3, two administrators** for what opens a door to an account, with a say for its
   owner, enforced by the key keeper.
+- **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
+  emergencies, whose every use is reported.
 
 ## v0.3: stronger authentication
 
-- Accounts that nobody has used for 45 days are switched off, except for those kept
-  for emergencies.
 - Applications that sign in with a key instead of a secret (`private_key_jwt`), so
   that there is no secret to find.
 - Password reset by e-mail with single-use, short-lived tokens.

@@ -166,6 +166,14 @@ impl Store for GuardedStore {
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
         self.all(self.inner.list_users(tenant).await?)
     }
+    async fn idle_users(
+        &self,
+        then: u64,
+        after: Option<UserId>,
+        most: usize,
+    ) -> Result<Vec<User>, StoreError> {
+        self.all(self.inner.idle_users(then, after, most).await?)
+    }
 
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
         self.may_save(&role)?;

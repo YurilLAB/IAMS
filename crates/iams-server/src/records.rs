@@ -74,13 +74,23 @@ impl Unsigned {
         self.users.is_empty() && self.roles.is_empty() && self.clients.is_empty()
     }
 
-    /// Sign them all as they are.
-    pub async fn sign(self, raw: &dyn Store, authority: &dyn Authority) -> Result<(), SignError> {
+    /// Sign them all as they are, at the time of `now`.
+    pub async fn sign(
+        self,
+        raw: &dyn Store,
+        authority: &dyn Authority,
+        now: u64,
+    ) -> Result<(), SignError> {
         for role in self.roles {
             raw.update_role(authority.sign_role(role, Proof::Setup)?)
                 .await?;
         }
         for mut user in self.users {
+            // Nobody can tell when it was last used, as that was signed with the
+            // same key. It would be switched off at once.
+            if user.is_active() {
+                user.enabled_at = now;
+            }
             let sign =
                 |user: &User| authority.change_user(None, Box::new(user.clone()), Proof::Setup);
             let signed = match sign(&user) {

@@ -111,6 +111,14 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     ) -> Result<(), StoreError>;
     /// All users of a tenant.
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError>;
+    /// Up to `most` users of all tenants that are [idle](User::is_idle_since)
+    /// since `then`, by ID, starting after `after`.
+    async fn idle_users(
+        &self,
+        then: u64,
+        after: Option<UserId>,
+        most: usize,
+    ) -> Result<Vec<User>, StoreError>;
 
     // ---- roles ---------------------------------------------------------
     /// Insert a role. Names are unique per tenant.

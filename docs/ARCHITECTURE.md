@@ -420,6 +420,36 @@ be remembered for that.
 In the store, a request is also there in the clear (`ChangeRequest`), for the list.
 That part decides nothing.
 
+## Accounts that nobody uses
+
+```text
+sign-in or refresh ─► authority: passed ─► signed date of last use ─► store
+every hour ─► server: who is idle? ─► authority: really? ─► status "unused", signed ─► store, audit, mail
+```
+
+The authority decides, not the server. An account is unused when `unused_accounts_days` have
+passed since the latest of these: its last use, its creation, the last time it was enabled,
+and the start of counting. From that moment on, `check_password`, `finish` and
+`check_grant` refuse it, whether or not the server has got round to switching it off.
+
+- **`LastUse`** is a date that the authority signs for one account, at most once a day,
+  whenever it hands out tokens. The server keeps it with the account. It is not part of
+  the account's own signature, because the server writes it down without a proof. Without a
+  genuine one, the account counts as not used: a server that has been taken over can
+  let accounts look older than they are, never younger.
+- **`enabled_at`** and **`for_emergencies`** are part of the signature. While they are empty,
+  they are left out of it, so that signatures from before they existed stay valid.
+- **The start of counting** is in `data_dir/unused.since`, which only the key keeper can write.
+  It moves to now when the file is missing, the number of days changes, or
+  more than seven days lie between two signs of life, the last one before a start being
+  the latest record in the audit log. That way neither a server that was off nor a
+  clock that jumped switches everybody off.
+- **`Change::Unused`** is the only change to somebody's account that takes no proof, and
+  only passes when the authority agrees. It can't be used on an account that an
+  administrator has disabled, and nothing else can go along with it.
+- **`emergency.used`** is recorded by the key keeper itself. It refuses to take such a record
+  from the server, like all others that only it can know about.
+
 ## Tokens that go with something
 
 A bearer token works for whoever has it. Two things tie a token to its owner:

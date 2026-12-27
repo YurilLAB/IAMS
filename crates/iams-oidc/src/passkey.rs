@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
 use crate::authority::{PasskeyProof, Proof};
-use crate::login::{Expect, Extra, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired};
+use crate::login::{Expect, Extra, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired, why_off};
 use crate::{PasskeyPolicy, Provider, ProviderError, wrong_or};
 
 /// Passkey sign-in failed. Deliberately says nothing about why, or whether
@@ -368,8 +368,8 @@ impl Provider {
         let Some(user) = load().await? else {
             return refuse("unknown_user", None);
         };
-        if !user.is_active() {
-            return refuse("disabled", Some(user_id));
+        if let Some(why) = why_off(&user) {
+            return refuse(why, Some(user_id));
         }
         let accepted = wrong_or(self.authority.check_passkey(
             Box::new(user.clone()),
@@ -412,8 +412,10 @@ impl Provider {
                 Err(e) => return Err(e.into()),
             }
             match load().await? {
-                Some(u) if u.is_active() => user = u,
-                Some(_) => return refuse("disabled", Some(user_id)),
+                Some(u) => match why_off(&u) {
+                    None => user = u,
+                    Some(why) => return refuse(why, Some(user_id)),
+                },
                 None => return refuse("unknown_user", None),
             }
         }

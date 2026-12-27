@@ -80,6 +80,10 @@ new_browser_code = "always"
 # Wrong passwords for this many accounts within about 15 minutes are an attack.
 # New browsers then need more than a password. 0: don't look for attacks.
 attack_accounts = 30
+# Accounts that nobody has used for this many days are switched off, except those with
+# for_emergencies = true. The owner gets an e-mail a week before. 0: never.
+# See "Accounts that nobody uses" in the README.
+unused_accounts_days = 45
 # Hand a made-up secret to whoever looks for forgotten files such as /.env.
 # Using it raises an alarm. See "When somebody attacks" in the README.
 bait = false
@@ -162,6 +166,14 @@ display_name = "Acme Administrator"
 # Generate with:  echo 'your passphrase' | iams hash-password
 password_hash = "REPLACE_WITH_OUTPUT_OF_iams_hash-password"
 roles = ["iam-admin"]
+
+# For the day when no other administrator can get in. It stays on although nobody uses
+# it, and every sign-in is reported. Keep its password and a security key in a safe.
+# [[tenants.users]]
+# username = "emergency-1"
+# password_hash = "REPLACE_WITH_OUTPUT_OF_iams_hash-password"
+# roles = ["iam-admin"]
+# for_emergencies = true
 
 [[tenants.clients]]
 client_id = "acme-portal"

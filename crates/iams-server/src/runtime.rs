@@ -235,6 +235,9 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
     let mark = keystore::open_mark(data)?;
+    // The end of the audit log is the last sign of life.
+    let (awake, now) = (verified.last.map(|r| r.ts), SystemClock.now());
+    let counting = keystore::open_counting(data, settings.rules.unused_after(), awake, now)?;
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
     let authority = LocalAuthority::new(
@@ -250,7 +253,8 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         Arc::new(SystemClock),
         audit.clone(),
     )
-    .with_mark(mark);
+    .with_mark(mark)
+    .with_counting(counting);
     let authority = Arc::new(authority);
     let held = Held {
         keys,
@@ -356,6 +360,7 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.new_browser_code = sec.new_browser_code;
     pc.attack_accounts = sec.attack_accounts;
     pc.sign_ins_since = sec.sign_ins_since;
+    pc.unused_after = u64::from(sec.unused_accounts_days) * 24 * 60 * 60;
     if let Some(email) = &cfg.email {
         pc.sign_in_alerts = email.sign_in_alerts;
     }
@@ -409,7 +414,7 @@ pub async fn sign_records(
         .detail("users", unsigned.users.len())
         .detail("roles", unsigned.roles.len())
         .detail("clients", unsigned.clients.len());
-    let signed = unsigned.sign(raw, held.authority.as_ref()).await;
+    let signed = unsigned.sign(raw, held.authority.as_ref(), now).await;
     signed.map_err(|e| failed(&e))?;
     held.audit.record(now, event).map_err(|e| failed(&e))?;
     Ok(())

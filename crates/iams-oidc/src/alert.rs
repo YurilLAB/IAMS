@@ -123,6 +123,15 @@ pub enum AlertKind {
         /// Unix time.
         until: u64,
     },
+    /// Nobody uses the account, so it will be switched off.
+    SwitchedOffSoon {
+        /// Unix time.
+        at: u64,
+    },
+    /// Nobody has used the account for a long time, so it is off now.
+    SwitchedOff,
+    /// After that, somebody entered the right password.
+    TriedWhileOff,
 }
 
 impl AlertKind {
@@ -147,6 +156,9 @@ impl AlertKind {
             Self::MfaResetAsked => MFA_RESET_ASKED,
             Self::EmailChangeAsked { .. } => EMAIL_CHANGE_ASKED,
             Self::ApprovalWanted { .. } => "approval_wanted",
+            Self::SwitchedOffSoon { .. } => "switched_off_soon",
+            Self::SwitchedOff => "switched_off",
+            Self::TriedWhileOff => "tried_while_off",
         }
     }
 }

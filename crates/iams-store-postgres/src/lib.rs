@@ -616,6 +616,34 @@ impl Store for PostgresStore {
             .collect()
     }
 
+    async fn idle_users(
+        &self,
+        then: u64,
+        after: Option<UserId>,
+        most: usize,
+    ) -> Result<Vec<User>, StoreError> {
+        // `User::is_idle_since`, where the data is.
+        query(
+            "SELECT data, version FROM users
+             WHERE data->>'status' = 'active'
+               AND COALESCE(data->>'for_emergencies', 'false') = 'false'
+               AND (data->>'created_at')::numeric < $1
+               AND COALESCE((data->>'enabled_at')::numeric, 0) < $1
+               AND COALESCE((data->'last_use'->>'at')::numeric, 0) < $1
+               AND ($2::uuid IS NULL OR id > $2)
+             ORDER BY id LIMIT $3",
+        )
+        .bind(ts(then))
+        .bind(after.map(|id| id.0))
+        .bind(i64::try_from(most).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(Self::user_from)
+        .collect()
+    }
+
     // ---- roles ---------------------------------------------------------
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
         query("INSERT INTO roles (id, tenant_id, name, data) VALUES ($1, $2, $3, $4)")

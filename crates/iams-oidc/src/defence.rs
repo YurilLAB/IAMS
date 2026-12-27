@@ -440,6 +440,7 @@ pub const NOTABLE: &[&str] = &[
     "auth.held_back",
     "authz.escalation_blocked",
     "decoy.used",
+    "emergency.used",
     "oauth.code_replay",
     "oauth.refresh_reuse",
     "system.keeper_alarm",

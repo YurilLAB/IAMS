@@ -14,14 +14,16 @@
 
 use iams_audit::{Event, Outcome};
 use iams_core::breached::Screening;
-use iams_core::model::{AuthCode, Browser, LoginStage, PendingAuthorization, User};
+use iams_core::model::{AuthCode, Browser, LoginStage, PendingAuthorization, User, UserStatus};
 use iams_core::{LoginGate, StoreError, UserId, validate};
 use iams_crypto::{Secret, hash, random};
 use iams_mfa::recovery;
 use serde::Deserialize;
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{DECOY, Leak, Passwords, Proof, Refusal, Typed, Typing, UNREADABLE, Which};
+use crate::authority::{
+    DECOY, Leak, Passwords, Proof, Refusal, Typed, Typing, UNREADABLE, Which, off,
+};
 use crate::defence::Beyond;
 use crate::passkey::{PasskeyCreation, PasskeyRequest};
 use crate::{Provider, ProviderError, redirect_with, wrong_or};
@@ -33,7 +35,8 @@ pub const MSG_EXPIRED: &str =
 pub const MSG_TOO_MANY: &str =
     "Too many unsuccessful attempts. Go back to the application and start again.";
 /// Deliberately identical for unknown users, wrong passwords, locked and
-/// disabled accounts, so the form cannot be used to enumerate accounts.
+/// disabled accounts, and those that nobody has used for a long time, so the
+/// form cannot be used to enumerate accounts.
 pub const MSG_BAD_CREDENTIALS: &str = "Incorrect username or password.";
 /// The password was encrypted for another page, or this one was used before.
 pub const MSG_OLD_PAGE: &str = "This page was out of date. Please enter it again.";
@@ -65,6 +68,15 @@ pub(crate) fn or_expired(
             | ProviderError::Store(StoreError::Conflict(_)),
         ) => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
         other => other,
+    }
+}
+
+/// Why nobody can sign in to this account, for the log.
+pub(crate) fn why_off(user: &User) -> Option<&'static str> {
+    match user.status {
+        UserStatus::Active => None,
+        UserStatus::Disabled => Some(off::DISABLED),
+        UserStatus::Unused => Some(off::UNUSED),
     }
 }
 
@@ -552,10 +564,10 @@ impl Provider {
             return self.after_failure(&pending, page).await;
         }
 
-        // Who can't sign in, whatever the password is.
+        // Who can't sign in, whatever the password is. The authority says so for
+        // accounts that are off: it may be a decoy.
         let (hopeless, user) = match user {
             None => (Some("unknown_user"), None),
-            Some(u) if !u.is_active() => (Some("disabled"), Some(u)),
             Some(u) => match self
                 .store
                 .reserve_login_attempt(u.id, browser, now, &policy)
@@ -597,6 +609,9 @@ impl Provider {
                 };
                 let reason = checked.err().unwrap_or_default();
                 self.record(event(actor, Outcome::Failure).detail("reason", &reason))?;
+                if let Some(user) = user.as_ref().filter(|_| reason == off::UNUSED_BUT_RIGHT) {
+                    self.tell_that_it_is_off(user, visitor).await;
+                }
                 if let Some(u) = user.filter(|_| counted) {
                     let updated = self
                         .store
@@ -1006,6 +1021,7 @@ impl Provider {
                 grant: done.grant,
             })
             .await?;
+        self.note_use(user_id, done.last_use).await;
         let mut params = vec![("code", code.as_str())];
         if let Some(state) = pending.state.as_deref() {
             params.push(("state", state));

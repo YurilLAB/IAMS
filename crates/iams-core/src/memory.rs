@@ -298,6 +298,19 @@ impl Store for MemoryStore {
         Ok(users)
     }
 
+    async fn idle_users(
+        &self,
+        then: u64,
+        after: Option<UserId>,
+        most: usize,
+    ) -> Result<Vec<User>, StoreError> {
+        let durable = self.durable.read();
+        let idle = durable.users.values().filter(|u| u.is_idle_since(then));
+        let mut idle: Vec<&User> = idle.filter(|u| Some(u.id) > after).collect();
+        idle.sort_by_key(|u| u.id);
+        Ok(idle.into_iter().take(most).cloned().collect())
+    }
+
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
         self.mutate(|d| {
             if !d.tenants.contains_key(&role.tenant_id) {

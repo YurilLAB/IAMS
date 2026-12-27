@@ -5,6 +5,7 @@
 //!   master.key          (0600) 32 random bytes; every other key derives from it
 //!   signing/*.json      (0600) signing keys, sealed with a key derived from master
 //!   records.signed      (0600) says that the records in the store are signed
+//!   unused.since        (0600) since when unused days are counted
 //! ```
 //!
 //! The newest signing key is active; older ones stay trusted for verification
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, random};
-use iams_oidc::authority::Mark;
+use iams_oidc::authority::{Counting, Mark};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -208,6 +209,12 @@ pub fn load_secrets(data_dir: &Path, credential: Option<&Path>) -> Result<Secret
 /// yet.
 pub fn open_mark(data_dir: &Path) -> Result<Mark, KeystoreError> {
     let path = data_dir.join("records.signed");
+    let file = open_own(&path)?;
+    Mark::read(file).map_err(io(&path))
+}
+
+/// Open a file that only grows, or create it, for nobody else to read.
+fn open_own(path: &Path) -> Result<fs::File, KeystoreError> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true).append(true).create(true);
     #[cfg(unix)]
@@ -215,8 +222,20 @@ pub fn open_mark(data_dir: &Path) -> Result<Mark, KeystoreError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(&path).map_err(io(&path))?;
-    Mark::read(file).map_err(io(&path))
+    opts.open(path).map_err(io(path))
+}
+
+/// Open the file that says since when it has been counted how long accounts are
+/// unused. IAMS was last running at `awake`, if that is known.
+pub fn open_counting(
+    data_dir: &Path,
+    unused_after: u64,
+    awake: Option<u64>,
+    now: u64,
+) -> Result<Counting, KeystoreError> {
+    let path = data_dir.join("unused.since");
+    let file = open_own(&path)?;
+    Counting::read(file, unused_after, awake, now).map_err(io(&path))
 }
 
 /// Write a newly generated signing key. Returns its `kid`.

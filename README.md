@@ -24,6 +24,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
 | **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, and reacts within seconds by itself: new browsers then need more than a password, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
+| **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
@@ -73,6 +74,8 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
   register an application that collects tokens for IAMS itself. With
   `admin_require_approval`, one administrator alone can't reset a second factor,
   redirect somebody's mail, hand out a role or revive an account.
+- **Forgotten accounts are no way in.** The key keeper refuses an account that nobody
+  has used for 45 days, even with the right password and a valid refresh token.
 - **Owners can throw intruders out.** The button in an alert ends every session,
   including sign-ins that are half done. Reading the mail is not enough to take
   the account over: a new password also needs the current one, or the one before
@@ -456,6 +459,58 @@ Don't lock yourself out: if the second administrator is gone, switch the setting
 the configuration file and restart IAMS. That takes access to the server, and so
 can't be done over the phone.
 
+### Accounts that nobody uses
+
+Somebody has left, and nobody told IT. Their password still works, and nobody would
+notice if a stranger used it. Attackers look for exactly these accounts. The
+[Information Security Manual](https://github.com/AustralianCyberSecurityCentre/ism-oscal)
+of the Australian Signals Directorate therefore has access disabled after 45 days of
+inactivity (ISM-1404 and ISM-1648), and so does IAMS, by itself:
+
+```toml
+[security]
+unused_accounts_days = 45     # 14 to 3650; 0: never
+```
+
+- **What counts as use** is getting in: signing in completely, or an application that
+  renews its tokens. Trying a password doesn't.
+- **A week before**, the owner gets an e-mail. Signing in once is enough to keep the
+  account.
+- **After that**, nobody can sign in, applications can't renew their tokens, and the
+  owner and the `security_contacts` are told. Nothing is deleted. The sign-in page says
+  the same as for a wrong password. If somebody enters the right one, the owner is
+  told that, too: either they are back, or their password was stolen.
+- **To switch it on again**, an administrator uses `POST /admin/v1/users/{id}/enable`.
+  With `admin_require_approval`, that takes two.
+
+**Keep one or two accounts for emergencies**, for the day when the other administrators
+can't get in. Give each of them a long random password and a security key, keep
+both in a safe, try them every few months, and tell IAMS to leave them on: with
+`for_emergencies = true` for a user in the configuration file (before the first start), or
+`PUT /admin/v1/users/{id}/for-emergencies` with `{"for_emergencies": true}`. Every
+sign-in to one of them is reported to the `security_contacts` within seconds, and is
+`emergency.used` in the audit log.
+
+If nobody is left who could help, somebody with access to the server can:
+
+```sh
+systemctl stop iams
+iams enable-account -c iams.toml alice        # --tenant acme, if there are several
+systemctl start iams
+```
+
+Good to know:
+
+- **This is a net, not a procedure.** Disable the account of somebody who leaves on the
+  same day. Until then, they can sign in, and each time counts as use.
+- **Do you have customers who come back once a year?** Then use a larger number, or 0.
+- **Counting starts afresh for everybody** when you change the number, when IAMS didn't
+  run for more than a week, and when the clock has jumped. Nobody is switched off
+  because the server was.
+- [Decoys](#decoys) are switched off like every other account, or they would stand
+  out, and go on raising the alarm. To have one look alive, create it with
+  `"for_emergencies": true`.
+
 ### Find secrets before somebody else does
 
 Those who get into a network look for API keys, tokens and passwords in scripts,
@@ -612,12 +667,17 @@ store. Without it, nobody can sign in with a password or an authenticator app an
 more, and IAMS doesn't start: it never makes up a new key while something needs
 the old one. What remains are the accounts and their passkeys: move
 `data/signing` and `data/audit.jsonl` away, and have IAMS sign the accounts again
-with `iams sign-records --accept`.
+with `iams sign-records --accept`. How long nobody has [used them](#accounts-that-nobody-uses)
+is counted from that moment.
 
 After restoring a store from before version 0.3, or one that belongs to another
 master key, IAMS ignores what is in it. `iams sign-records` lists those accounts,
 roles and applications; with `--accept` it signs them. Stop IAMS first: only one
 process at a time writes to the audit log.
+
+If you restore a store that is more than a few weeks old, also delete
+`data/unused.since` before you start IAMS. Otherwise it goes by the old dates, and switches
+off people who were there only yesterday.
 
 ### Upgrading from v0.2
 
@@ -674,6 +734,11 @@ process at a time writes to the audit log.
 18. IAMS now sets the cookie `iams_device` in any case, not only with `[email]`.
 19. There is a new table for PostgreSQL. With a role of few rights, run
     `iams prepare-database` again, also if you come from an earlier build of v0.3.
+20. **Accounts that nobody uses for 45 days are switched off** from now on. Counting starts
+    with the first start of this version, so nobody is switched off earlier than 45 days
+    after it, and with `[email]` everybody concerned is told a week before. Is there an account
+    that has to work without ever being used? See
+    [Accounts that nobody uses](#accounts-that-nobody-uses).
 
 ### Connect an application
 
@@ -704,6 +769,7 @@ Every call needs the area's scope in the token **and** the permission.
 | --- | --- | --- |
 | `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read` |
 | `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write`; with `"decoy": true`, the new account is a [decoy](#decoys) |
+| `PUT /users/{id}/for-emergencies` | `iams:admin:users` | `iams:users:write`; the account [stays on when nobody uses it](#accounts-that-nobody-uses). Also `"for_emergencies": true` in `POST /users` |
 | `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
 | `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |
 | `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign` |
@@ -711,6 +777,9 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
 | `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+
+The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
+(switched off by IAMS). `last_used_at` is exact to the day.
 
 With `admin_require_approval`, resetting MFA, changing an address, giving a role and
 enabling an account answer `202` with `{"approval_required": true, "request": {"id",
@@ -757,6 +826,7 @@ iams keys rotate      -c iams.toml   new active signing key (old keys still veri
 iams audit verify     -c iams.toml   verify the audit hash chain
 iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm when somebody tries it
 iams decoy accounts   -c iams.toml   which accounts are decoys
+iams enable-account   -c iams.toml USERNAME   enable an account when no administrator can (IAMS must be stopped)
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files
@@ -807,7 +877,8 @@ The suite has four layers:
   against superiors, stale-token MFA takeover, cross-tenant access, passkey
   phishing, replay, cloning and downgrade, crossing between admin areas,
   account takeover through an alert link, password attacks spread over many
-  accounts and addresses, and guessing the codes that come by e-mail.
+  accounts and addresses, guessing the codes that come by e-mail, and using or
+  reviving accounts that nobody uses.
 - **Property tests** (proptest) for every parser and security invariant.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).

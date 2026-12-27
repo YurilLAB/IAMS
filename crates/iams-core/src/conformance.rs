@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    Attempts, AuthCode, Browser, ChangeRequest, ClientKind, LoginStage, OAuthClient, Opening,
-    Passkey, PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User, UserStatus,
+    Attempts, AuthCode, Browser, ChangeRequest, ClientKind, LastUse, LoginStage, OAuthClient,
+    Opening, Passkey, PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User,
+    UserStatus,
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
@@ -32,6 +33,7 @@ where
     users(make().await).await;
     user_versions(make().await).await;
     user_round_trip(make().await).await;
+    idle_users(make().await).await;
     counters(make().await).await;
     roles(make().await).await;
     clients(make().await).await;
@@ -236,8 +238,67 @@ async fn user_round_trip(s: S) {
         true,
     );
     u.alert_links_after = 15;
+    u.for_emergencies = true;
+    u.enabled_at = 16;
+    u.last_use = Some(LastUse {
+        at: 17,
+        signature: "c2ln".into(),
+    });
+    u.warned_of = 18;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
+}
+
+async fn idle_users(s: S) {
+    let (a, b) = (
+        with_tenant(&s, "acme").await,
+        with_tenant(&s, "globex").await,
+    );
+    let mut all = Vec::new();
+    let mut add = async |name: &str, change: fn(&mut User)| {
+        let tenant = if all.len() % 2 == 0 { a.id } else { b.id };
+        let mut u = User::new(tenant, name.into(), 10);
+        change(&mut u);
+        s.create_user(u.clone()).await.unwrap();
+        all.push(u);
+    };
+    add("never", |_| {}).await;
+    add("used", |u| u.last_use = last_use(20)).await;
+    add("lately", |u| u.last_use = last_use(30)).await;
+    add("new", |u| u.created_at = 30).await;
+    add("enabled", |u| u.enabled_at = 30).await;
+    add("enabled before", |u| u.enabled_at = 29).await;
+    add("spare", |u| u.for_emergencies = true).await;
+    add("disabled", |u| u.status = UserStatus::Disabled).await;
+    add("off", |u| u.status = UserStatus::Unused).await;
+    // Whoever writes this into the store has a big number to offer.
+    add("made up", |u| u.last_use = last_use(u64::MAX)).await;
+
+    let mut wanted: Vec<UserId> = all
+        .iter()
+        .filter(|u| u.is_idle_since(30))
+        .map(|u| u.id)
+        .collect();
+    wanted.sort();
+    assert_eq!(wanted.len(), 3);
+    let ids = async |then, after, most| -> Vec<UserId> {
+        let found = s.idle_users(then, after, most).await.unwrap();
+        found.into_iter().map(|u| u.id).collect()
+    };
+    assert_eq!(ids(30, None, 10).await, wanted);
+    assert_eq!(ids(30, None, 2).await, wanted[..2]);
+    assert_eq!(ids(30, Some(wanted[1]), 2).await, wanted[2..]);
+    assert!(ids(30, Some(wanted[2]), 2).await.is_empty());
+    assert!(ids(10, None, 10).await.is_empty());
+    let found = s.idle_users(30, None, 10).await.unwrap();
+    assert!(found.iter().all(|u| all.contains(u)), "complete");
+}
+
+fn last_use(at: u64) -> Option<LastUse> {
+    Some(LastUse {
+        at,
+        signature: "c2ln".into(),
+    })
 }
 
 async fn counters(s: S) {

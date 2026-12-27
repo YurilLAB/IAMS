@@ -724,6 +724,7 @@ async fn a_leaked_password_is_reported_once_a_month() {
     known.version = now.version;
     known.updated_at = now.updated_at;
     known.known_devices = now.known_devices.clone();
+    known.last_use = now.last_use.clone();
     assert_eq!(format!("{now:?}"), format!("{known:?}"));
     h.clock.advance(30 * 24 * 3600);
     sign_in(&h, PASSWORD, browser("home")).await;

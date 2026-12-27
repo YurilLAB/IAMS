@@ -22,7 +22,7 @@ use iams_mfa::{TotpConfig, recovery, totp};
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Rules, Sender, Tokens, Typed, Which,
+    Rules, Sender, Tokens, Typed, Which, off,
 };
 use iams_oidc::token::TokenResponse;
 
@@ -1747,4 +1747,202 @@ async fn signatures_of_another_key_are_worthless() {
     moved.tenant_id = tenant.id;
     s.raw.create_user(moved.clone()).await.unwrap();
     assert_eq!(s.p.store.user(moved.id).await.unwrap(), None);
+}
+
+const DAY: u64 = 24 * 3600;
+
+impl Site {
+    /// IAMS is running all the time.
+    fn pass(&self, days: u64) {
+        for _ in 0..days {
+            self.clock.advance(DAY);
+            self.asks().notices().unwrap();
+        }
+    }
+
+    async fn load(&self, user: &User) -> User {
+        self.p.store.user(user.id).await.unwrap().unwrap()
+    }
+}
+
+/// Accounts of people who have left are the best to have: nobody notices.
+#[tokio::test]
+async fn an_unused_account_cannot_be_kept_alive() {
+    let s = site().await;
+    // Mallory is there every day.
+    s.pass(40);
+    let done = |user: &User| {
+        let (request, _) = s.request(&["openid"]);
+        let ticket = s.password(user, FLOW);
+        let code = hash::fingerprint("mine");
+        let user = Box::new(user.clone());
+        s.asks().finish(request, ticket, user, code, None)
+    };
+    let mallory = User {
+        last_use: done(&s.mallory).unwrap().last_use,
+        ..s.mallory.clone()
+    };
+    assert_eq!(mallory.last_use.as_ref().unwrap().at, s.clock.now());
+    s.pass(4);
+    // A minute before, a sign-in as Alice has begun, but it can't be finished.
+    s.clock.advance(DAY - 60);
+    let ticket = s.password(&s.user, FLOW);
+    let (request, _) = s.request(&["openid"]);
+    s.clock.advance(60);
+    s.check(&mallory, Which::Current, PASSWORD).unwrap();
+
+    let mut alice = s.user.clone();
+    let other = SigningKey::from_secret_bytes(Algorithm::EdDSA, &[1; 32]).unwrap();
+    let made_up = b64::encode(other.sign(b"used"));
+    for (at, signature) in [
+        // The date of somebody else, with or without another time.
+        (
+            mallory.last_use.as_ref().unwrap().at,
+            mallory.last_use.as_ref().unwrap().signature.clone(),
+        ),
+        (
+            s.clock.now(),
+            mallory.last_use.as_ref().unwrap().signature.clone(),
+        ),
+        (s.clock.now(), made_up),
+        (u64::MAX, String::new()),
+        // The signature of the record itself.
+        (s.clock.now(), alice.card.signature.clone()),
+    ] {
+        alice.last_use = Some(iams_core::model::LastUse { at, signature });
+        let answer = s.check(&alice, Which::Current, PASSWORD);
+        assert_eq!(answer, Err(Refusal::Wrong(off::UNUSED_BUT_RIGHT.into())));
+        let at = s.asks().switched_off_at(Box::new(alice.clone())).unwrap();
+        assert_eq!(at, Some(s.clock.now()));
+    }
+    let code = hash::fingerprint("mine");
+    let late = s
+        .asks()
+        .finish(request, ticket, Box::new(alice.clone()), code, None);
+    assert_eq!(late.unwrap_err(), Refusal::Expired);
+    assert_eq!(s.alarms(), 0, "all of that can happen by itself");
+
+    // What would change the answer takes an administrator.
+    let now = s.clock.now();
+    for (what, change) in [
+        (
+            "change an account without the owner",
+            (|u, _| u.for_emergencies = true) as fn(&mut User, u64),
+        ),
+        ("change an account without the owner", |u, now| {
+            u.enabled_at = now;
+        }),
+        ("change what cannot change", |u, now| u.created_at = now),
+    ] {
+        let mut changed = alice.clone();
+        change(&mut changed, now);
+        // Neither with a record that nobody has signed ...
+        let answer = s.check(&changed, Which::Current, PASSWORD);
+        assert_eq!(forbidden(answer), "use an account it made up");
+        // ... nor will anybody sign it.
+        let answer = s.change(&alice, Proof::Nothing, |u| change(u, now));
+        assert_eq!(forbidden(answer), what);
+    }
+    // Nor can it be enabled, once it has been switched off.
+    let off = s
+        .change(&alice, Proof::Nothing, |u| {
+            u.status = UserStatus::Unused;
+            u.revoke_access_tokens(now);
+        })
+        .unwrap();
+    let answer = s.change(&off, Proof::Nothing, |u| u.enable(now));
+    assert_eq!(forbidden(answer), "change an account without the owner");
+}
+
+/// An application of somebody who has left has a token that would last longer.
+#[tokio::test]
+async fn an_unused_account_gets_no_tokens() {
+    let mut s = site().await;
+    s.h.p.config.refresh_token_ttl = 400 * DAY;
+    s.h.apply_settings();
+    let code = s.code(&s.user, &["openid", "offline_access"]);
+    let fresh = s.redeem(&code, &s.user, &s.console).unwrap();
+    let renew = |fresh: &FreshRefreshToken| {
+        s.asks().refresh(
+            fresh.grant.clone(),
+            fresh.token.clone(),
+            vec!["openid".into()],
+            Box::new(s.user.clone()),
+            s.console.clone(),
+            Sender::default(),
+        )
+    };
+    // The server doesn't pass on that it is being used.
+    let first = fresh.refresh.unwrap();
+    s.pass(44);
+    let second = renew(&first).unwrap();
+    assert_eq!(second.last_use.unwrap().at, s.clock.now());
+    s.pass(1);
+    let late = renew(&second.refresh.unwrap());
+    assert_eq!(late.unwrap_err(), Refusal::Expired);
+}
+
+/// Switching somebody off is a way to get rid of them, too.
+#[tokio::test]
+async fn an_account_in_use_cannot_be_switched_off() {
+    let s = site().await;
+    s.pass(44);
+    let switch_off = |user: &User, status| {
+        let now = s.clock.now();
+        s.change(user, Proof::Nothing, |u| {
+            u.status = status;
+            u.revoke_access_tokens(now);
+        })
+    };
+    let too_far = "change an account without the owner";
+    for status in [UserStatus::Unused, UserStatus::Disabled] {
+        assert_eq!(forbidden(switch_off(&s.admin, status)), too_far);
+    }
+    s.pass(1);
+    assert_eq!(
+        forbidden(switch_off(&s.admin, UserStatus::Disabled)),
+        too_far
+    );
+    // Nothing else goes along with it.
+    let more = s.change(&s.admin, Proof::Nothing, |u| {
+        u.status = UserStatus::Unused;
+        u.email = Some("mallory@evil.example".into());
+    });
+    assert_eq!(forbidden(more), too_far);
+    let off = switch_off(&s.admin, UserStatus::Unused).unwrap();
+    assert_eq!(off.status, UserStatus::Unused);
+    // One that is kept for emergencies, never.
+    let mut spare = s.load(&s.helpdesk).await;
+    spare.for_emergencies = true;
+    let spare = s.signed(spare);
+    let at = s.asks().switched_off_at(Box::new(spare.clone())).unwrap();
+    assert_eq!(at, None);
+    assert_eq!(
+        forbidden(switch_off(&spare, UserStatus::Unused)),
+        "change an account without the owner"
+    );
+}
+
+#[tokio::test]
+async fn keeping_an_account_for_emergencies_takes_an_administrator() {
+    let s = site().await;
+    let mark = |user: &User, proof| s.change(user, proof, |u| u.for_emergencies = true);
+    let roles = [&s.admin_role, &s.helpdesk_role];
+    let not_theirs = "do what an administrator may not do";
+    // For other areas there are other tokens.
+    let caller = s.caller(&s.admin, "iams:admin:roles", &roles);
+    assert_eq!(forbidden(mark(&s.user, proof(caller))), not_theirs);
+    let caller = s.caller(&s.mallory, "iams:admin:users", &roles);
+    assert_eq!(forbidden(mark(&s.user, proof(caller))), not_theirs);
+    // The help desk can't reach up.
+    let caller = s.caller(&s.helpdesk, "iams:admin:users", &roles);
+    assert_eq!(
+        forbidden(mark(&s.admin, proof(caller.clone()))),
+        "reach further than an administrator may"
+    );
+    let marked = mark(&s.user, proof(caller)).unwrap();
+    assert!(marked.for_emergencies && is_genuine(s.authority.records_key(), &*marked));
+    // Not even from now on, without anybody noticing.
+    let unmarked = s.change(&marked, Proof::Nothing, |u| u.for_emergencies = false);
+    assert_eq!(forbidden(unmarked), "change an account without the owner");
 }

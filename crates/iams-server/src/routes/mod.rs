@@ -21,7 +21,7 @@ pub struct UserView {
     pub email: Option<String>,
     /// Display name.
     pub display_name: Option<String>,
-    /// `active` or `disabled`.
+    /// `active`, `disabled`, or `unused`: switched off because nobody used it.
     pub status: UserStatus,
     /// Role IDs.
     pub roles: Vec<String>,
@@ -33,6 +33,10 @@ pub struct UserView {
     pub recovery_codes_remaining: usize,
     /// Currently locked out, at least with browsers that are new to the account.
     pub locked: bool,
+    /// Kept for emergencies: it stays on however long nobody uses it.
+    pub for_emergencies: bool,
+    /// Unix time, to the day. Nothing if that was before IAMS kept track of it.
+    pub last_used_at: Option<u64>,
     /// Unix time.
     pub created_at: u64,
 }
@@ -53,6 +57,8 @@ impl UserView {
             locked: [Browser::Known, Browser::New]
                 .iter()
                 .any(|b| u.is_locked(*b, now)),
+            for_emergencies: u.for_emergencies,
+            last_used_at: u.last_use.as_ref().map(|l| l.at),
             created_at: u.created_at,
         }
     }

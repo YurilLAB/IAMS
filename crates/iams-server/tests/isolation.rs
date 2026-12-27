@@ -1226,6 +1226,89 @@ fn what_somebody_else_wrote_into_the_store_is_ignored() {
     assert!(ok, "{said}");
 }
 
+/// Nobody has used the account of Alice for a hundred days, and then there is
+/// no administrator who could help her.
+#[test]
+fn an_unused_account_is_switched_off_and_can_be_enabled_here() {
+    use iams_core::Clock;
+    use iams_oidc::authority::Proof;
+    use iams_server::config::Config;
+    use iams_server::runtime::{KeySettings, open_keys};
+
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]\n";
+    let more = format!(
+        "{QUICK}\nnew_browser_code = \"never\"\n{}{contacts}",
+        email(smtp)
+    );
+    let site = Site::new("", &more);
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    let day = 24 * 3600;
+    let now = iams_core::SystemClock.now();
+    let then = now - 100 * day;
+    let since = site.path("data/unused.since");
+    let start = json!({"unused_after": 45 * day, "counted_since": then});
+    assert_eq!(fs::metadata(&since).unwrap().mode() & 0o777, 0o600);
+    fs::write(&since, start.to_string()).unwrap();
+
+    // The date of the last use speaks for her.
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    tamper(&site, |store| {
+        let alice = the(store, "users");
+        assert!(alice["last_use"]["at"].as_u64().unwrap() > now - 600);
+        // Without it, and with an account that is as old as all that.
+        alice["last_use"] = Value::Null;
+        let mut user: iams_core::model::User = serde_json::from_value(json!(alice)).unwrap();
+        user.created_at = then;
+        let mut cfg = Config::load(&site.path("iams.toml")).unwrap();
+        cfg.server.data_dir = site.data();
+        let settings = KeySettings::new(&cfg, None, std::num::NonZeroUsize::MIN);
+        let (held, _) = open_keys(settings).unwrap();
+        let signed = held.authority.change_user(None, user.into(), Proof::Setup);
+        *alice = json!(signed.unwrap()).as_object().unwrap().clone();
+    });
+    let running = site.start();
+    wait_for("the account to be switched off", || {
+        (site.count("account.unused", "success") == 1).then_some(())
+    });
+    // She hears of it, and so does whoever looks after all of this.
+    let mail = |to: &str, words: &str| {
+        wait_for("mail", || {
+            let all = inbox.lock().unwrap();
+            let is_it = |m: &&String| m.contains(&format!("To: {to}")) && m.contains(words);
+            all.iter().find(is_it).map(drop)
+        });
+    };
+    mail("alice@acme.example", "Your Acme account was switched off");
+    mail("it@acme.example", "  alice (");
+    site.sign_in(PASSWORD, None).unwrap_err();
+    mail("alice@acme.example", "Someone entered your Acme password");
+    let (ok, said) = site.run(&["enable-account", "alice"]);
+    assert!(!ok && said.contains("another IAMS is using it"), "{said}");
+    running.stop();
+
+    let (ok, said) = site.run(&["enable-account", "bob"]);
+    assert!(!ok && said.contains("there is no account"), "{said}");
+    let (ok, said) = site.run(&["enable-account", "alice", "--tenant", "other"]);
+    assert!(!ok && said.contains("there is no account"), "{said}");
+    let (ok, said) = site.run(&["enable-account", "Alice"]);
+    assert!(ok && said.contains("ok: enabled"), "{said}");
+    let (ok, said) = site.run(&["enable-account", "alice"]);
+    assert!(ok && said.contains("nothing was changed"), "{said}");
+    assert_eq!(site.count("system.account_enabled", "success"), 1);
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    assert_eq!(site.count("account.unused", "success"), 1);
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
 /// The README says how to go on after that.
 #[test]
 fn losing_the_master_key_loses_passwords_but_not_accounts() {
@@ -1256,6 +1339,31 @@ fn losing_the_master_key_loses_passwords_but_not_accounts() {
     });
     let (_, said) = site.run(&["sign-records"]);
     assert!(said.contains("every record in the store (3)"), "{said}");
+}
+
+/// Nor does it matter how long IAMS has been counting who uses their account:
+/// the dates of before can't be checked any more.
+#[test]
+fn accounts_that_were_just_signed_are_not_unused() {
+    let site = Site::new("", QUICK);
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    let day = 24 * 3600;
+    let then = iams_core::Clock::now(&iams_core::SystemClock) - 100 * day;
+    let start = json!({"unused_after": 45 * day, "counted_since": then});
+    fs::write(site.path("data/unused.since"), start.to_string()).unwrap();
+    tamper(&site, |store| {
+        let alice = the(store, "users");
+        alice["created_at"] = then.into();
+        alice["last_use"]["signature"] = "b2xk".into();
+    });
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(ok, "{said}");
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    assert_eq!(site.count("account.unused", "success"), 0);
 }
 
 /// How often each of `needles` is in the memory of a process.

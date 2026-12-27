@@ -55,8 +55,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Lines for hard questions at most. The kernel passes on no more than 253.
 const MOST_LINES: usize = 128;
 /// Events that the authority records itself, when they are true.
-const ITS_OWN: [&str; 4] = [
+const ITS_OWN: [&str; 5] = [
     "auth.login",
+    "emergency.used",
     "oauth.token",
     "record.signed",
     "system.keeper_alarm",

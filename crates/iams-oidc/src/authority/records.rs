@@ -60,6 +60,15 @@ struct UserFacts<'a> {
     tokens_valid_after: u64,
     alert_links_after: u64,
     created_at: u64,
+    // Added later, hence left out as long as they say nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    for_emergencies: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    enabled_at: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -109,6 +118,8 @@ impl Record for User {
             tokens_valid_after: self.tokens_valid_after,
             alert_links_after: self.alert_links_after,
             created_at: self.created_at,
+            for_emergencies: self.for_emergencies,
+            enabled_at: self.enabled_at,
         };
         message("user", serial, &facts)
     }
@@ -218,7 +229,11 @@ pub(super) enum Change {
     PreviousPasswordExpired,
     Email,
     Disabled,
+    /// Switched off because nobody uses it.
+    Unused,
     Enabled,
+    ForEmergencies,
+    NotForEmergencies,
     RoleGiven(RoleId),
     RoleTaken(RoleId),
     TotpAdded,
@@ -257,7 +272,10 @@ impl fmt::Display for Change {
             Self::PreviousPasswordExpired => "previous password expired",
             Self::Email => "e-mail address",
             Self::Disabled => "disabled",
+            Self::Unused => "switched off because nobody uses it",
             Self::Enabled => "enabled",
+            Self::ForEmergencies => "kept for emergencies",
+            Self::NotForEmergencies => "no longer kept for emergencies",
             Self::RoleGiven(id) => return write!(f, "role given: {id}"),
             Self::RoleTaken(id) => return write!(f, "role taken: {id}"),
             Self::TotpAdded => "authenticator app added",
@@ -312,8 +330,19 @@ pub(super) fn changes(
     }
     note(before.email != after.email, Change::Email);
     if before.status != after.status {
-        note(after.is_active(), Change::Enabled);
-        note(!after.is_active(), Change::Disabled);
+        note(after.status == UserStatus::Active, Change::Enabled);
+        note(after.status == UserStatus::Disabled, Change::Disabled);
+        note(after.status == UserStatus::Unused, Change::Unused);
+        if after.status == UserStatus::Unused && !before.is_active() {
+            return Err("switch off an account that is off");
+        }
+    }
+    if before.enabled_at != after.enabled_at && !after.is_active() {
+        return Err("make an account look enabled");
+    }
+    if before.for_emergencies != after.for_emergencies {
+        note(after.for_emergencies, Change::ForEmergencies);
+        note(!after.for_emergencies, Change::NotForEmergencies);
     }
     for role in after.roles.difference(&before.roles) {
         note(true, Change::RoleGiven(*role));
@@ -354,6 +383,7 @@ pub(super) fn changes(
             after.tokens_valid_after,
             Change::SignedOut,
         ),
+        (before.enabled_at, after.enabled_at, Change::Enabled),
         (
             before.alert_links_after,
             after.alert_links_after,
@@ -378,6 +408,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         tokens_valid_after,
         previous_password,
         alert_links_after,
+        enabled_at,
         ..
     } = user;
     *status == UserStatus::Active
@@ -386,12 +417,13 @@ pub(super) fn is_blank(user: &User) -> bool {
         && *tokens_valid_after == 0
         && previous_password.is_none()
         && *alert_links_after == 0
+        && *enabled_at == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iams_core::model::{Passkey, TotpEnrollment};
+    use iams_core::model::{LastUse, Passkey, TotpEnrollment};
     use iams_crypto::Algorithm;
 
     const NOW: u64 = 1_800_000_000;
@@ -450,6 +482,28 @@ mod tests {
                 |u| u.status = UserStatus::Disabled,
                 Some(Change::Disabled),
             ),
+            (
+                "unused",
+                |u| u.status = UserStatus::Unused,
+                Some(Change::Unused),
+            ),
+            ("enabled_at", |u| u.enabled_at = NOW, Some(Change::Enabled)),
+            (
+                "for_emergencies",
+                |u| u.for_emergencies = true,
+                Some(Change::ForEmergencies),
+            ),
+            (
+                "last_use",
+                |u| {
+                    u.last_use = Some(LastUse {
+                        at: NOW,
+                        signature: String::new(),
+                    });
+                },
+                None,
+            ),
+            ("warned_of", |u| u.warned_of = NOW, None),
             ("totp", |u| u.mfa.totp = None, Some(Change::TotpRemoved)),
             (
                 "recovery",
@@ -596,7 +650,7 @@ mod tests {
     #[test]
     fn some_things_cannot_be_changed_by_anybody() {
         let u = user();
-        let tries: [fn(&mut User); 10] = [
+        let tries: [fn(&mut User); 12] = [
             |u| u.id = UserId::generate(),
             |u| u.tenant_id = TenantId::generate(),
             |u| u.username = "bob".into(),
@@ -616,6 +670,12 @@ mod tests {
             },
             |u| u.tokens_valid_after = NOW * 2,
             |u| u.alert_links_after = NOW * 2,
+            |u| u.enabled_at = NOW * 2,
+            |u| {
+                // An account that has just been disabled wasn't enabled.
+                u.status = UserStatus::Disabled;
+                u.enabled_at = NOW;
+            },
             |u| u.mfa.passkeys.push(passkey("one")),
         ];
         for attempt in tries {
@@ -627,6 +687,28 @@ mod tests {
         let mut later = u.clone();
         later.tokens_valid_after = NOW;
         assert!(changes(&later, &u, NOW).is_err());
+        let mut later = u.clone();
+        later.enabled_at = NOW;
+        assert!(changes(&later, &u, NOW).is_err());
+        // Why an account is off matters: nobody may cover up the other reason.
+        let mut disabled = u.clone();
+        disabled.status = UserStatus::Disabled;
+        let mut unused = u;
+        unused.status = UserStatus::Unused;
+        assert!(changes(&disabled, &unused, NOW).is_err());
+        let found = changes(&unused, &disabled, NOW).unwrap();
+        assert_eq!(found, BTreeSet::from([Change::Disabled]));
+    }
+
+    /// Accounts signed before these properties existed stay genuine.
+    #[test]
+    fn what_was_added_later_is_only_covered_once_it_is_used() {
+        let (mut u, words) = (user(), ["for_emergencies", "enabled_at"]);
+        let text = |u: &User| String::from_utf8(u.message(1)).unwrap();
+        assert!(words.iter().all(|w| !text(&u).contains(w)), "{}", text(&u));
+        u.for_emergencies = true;
+        u.enabled_at = NOW;
+        assert!(words.iter().all(|w| text(&u).contains(w)), "{}", text(&u));
     }
 
     #[test]
@@ -702,6 +784,7 @@ mod tests {
                 None | Some(
                     Change::Email
                         | Change::Password
+                        | Change::ForEmergencies
                         | Change::TotpRemoved
                         | Change::PasskeyRemoved
                         | Change::RecoveryCodesCleared

@@ -10,6 +10,7 @@ use std::fmt::Write;
 
 use iams_audit::{MOST_NOTABLE, Record};
 use iams_oidc::Provider;
+use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 
 use crate::mail::Mailer;
@@ -89,6 +90,7 @@ fn weight(record: &Record) -> usize {
         "authz.escalation_blocked",
         "oauth.code_replay",
         "oauth.refresh_reuse",
+        "emergency.used",
         "system.record_refused",
         "decoy.used",
         "system.keeper_alarm",
@@ -104,6 +106,7 @@ fn subject(records: &[Record]) -> String {
         Some("system.keeper_alarm") => "the server may have been taken over",
         Some("system.record_refused") => "somebody has changed the store",
         Some("decoy.used") => "somebody has used a decoy",
+        Some("emergency.used") => "an account for emergencies was used",
         Some("oauth.refresh_reuse" | "oauth.code_replay") => "a sign-in may have been stolen",
         Some("authz.escalation_blocked") => "an administrator wanted more than they may have",
         Some("admin.approval_refused") => "an administrator has refused a change",
@@ -160,6 +163,12 @@ fn describe(record: &Record) -> String {
              there and is collecting secrets, so replace the real ones in the same place.",
             detail("left_at"),
         ),
+        "emergency.used" => format!(
+            "Somebody signed in to {:?}{from}, an account that is kept for emergencies. If you \
+             don't know of one, or of a test, find out who that was. Change its password \
+             afterwards if more people have seen it.",
+            detail("username"),
+        ),
         "oauth.refresh_reuse" | "oauth.code_replay" => format!(
             "A sign-in of account {account} to application {} was used a second time{from}. Two \
              have it, and one of them has stolen it. It was ended.",
@@ -211,6 +220,114 @@ fn message(records: &[Record], dropped: usize, issuer: &str, zone: &TimeZone) ->
          IAMS says what you can do. More of the same is told once an hour.\n",
     );
     text
+}
+
+/// Tells the security contacts about accounts that nobody uses, once a day at
+/// most.
+#[derive(Debug, Default)]
+pub struct UnusedReport {
+    off: Names,
+    soon: Names,
+    told: Option<u64>,
+}
+
+/// Some accounts, and how many more there are.
+#[derive(Debug, Default)]
+struct Names {
+    lines: Vec<String>,
+    more: usize,
+}
+
+impl Names {
+    fn add(&mut self, line: String) {
+        if self.lines.len() < MOST_LINES {
+            self.lines.push(line);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.lines.len() + self.more
+    }
+
+    fn write(&self, text: &mut String, title: &str) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let _ = writeln!(text, "{title}\n");
+        for line in &self.lines {
+            let _ = writeln!(text, "  {line}");
+        }
+        if self.more > 0 {
+            let _ = writeln!(text, "  and {} more", self.more);
+        }
+        text.push('\n');
+    }
+}
+
+impl UnusedReport {
+    /// Add what was found.
+    pub fn add(&mut self, found: &Unused, zone: &TimeZone) {
+        for user in &found.switched_off {
+            tracing::info!(user = %user.id, "switched off an account that nobody uses");
+            self.off.add(format!("{} ({})", user.username, user.id));
+        }
+        for (user, at) in &found.warned {
+            let at = when::describe(*at, zone);
+            tracing::info!(user = %user.id, %at, "nobody uses this account; it will be switched off");
+            self.soon
+                .add(format!("{} ({}): {at}", user.username, user.id));
+        }
+    }
+
+    /// Subject and text, if there is something to tell and it is time.
+    fn due(&mut self, issuer: &str, now: u64) -> Option<(String, String)> {
+        const DAY: u64 = 24 * 60 * 60;
+        let (off, soon) = (self.off.count(), self.soon.count());
+        if off + soon == 0 || self.told.is_some_and(|t| now < t + DAY) {
+            return None;
+        }
+        self.told = Some(now);
+        let subject = match (off, soon) {
+            (0, n) => format!("IAMS: unused accounts that will be switched off: {n}"),
+            (n, _) => format!("IAMS: unused accounts that were switched off: {n}"),
+        };
+        let mut text = format!("This is IAMS at {issuer}.\n\n");
+        let (off, soon) = (
+            std::mem::take(&mut self.off),
+            std::mem::take(&mut self.soon),
+        );
+        off.write(
+            &mut text,
+            "Nobody has used these accounts for a long time, so nobody can sign in to them any \
+             more:",
+        );
+        soon.write(
+            &mut text,
+            "These will be next, unless somebody signs in before:",
+        );
+        text.push_str(
+            "Has somebody left? Then disable their account, or anybody who gets it enabled again \
+             can go on where they stopped. Are they coming back? Then enable it, once you are sure \
+             that it is them who asks. An account that nobody is supposed to use before something \
+             goes wrong can be kept for emergencies. \"Accounts that nobody uses\" in the README \
+             of IAMS says how.\n",
+        );
+        Some((subject, text))
+    }
+
+    /// Pass it on. To be called now and then.
+    pub fn pass_on(&mut self, provider: &Provider, mailer: Option<&Mailer>) {
+        let Some(mailer) = mailer.filter(|m| m.has_contacts()) else {
+            // It is in the system's log.
+            (self.off, self.soon) = Default::default();
+            return;
+        };
+        if let Some((subject, text)) = self.due(&provider.config.issuer, provider.now()) {
+            mailer.tell_contacts(&subject, &text);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +384,43 @@ mod tests {
         }
         let worst = [some("attack.started"), some("decoy.used")];
         assert!(subject(&worst).contains("decoy"));
+    }
+
+    #[test]
+    fn unused_accounts_are_told_once_a_day() {
+        use iams_core::TenantId;
+        use iams_core::model::User;
+
+        let user = |name: &str| User::new(TenantId::generate(), name.into(), 0);
+        let mut report = UnusedReport::default();
+        let mut due = |found: Unused, now| {
+            report.add(&found, &TimeZone::UTC);
+            report.due("https://id.example.com", now)
+        };
+        let off = |names: &[&str]| Unused {
+            switched_off: names.iter().map(|n| user(n)).collect(),
+            warned: vec![],
+        };
+        assert!(due(Unused::default(), 1000).is_none());
+
+        let soon = Unused {
+            switched_off: vec![],
+            warned: vec![(user("carol"), 1_800_000_000)],
+        };
+        let id = soon.warned[0].0.id;
+        let (subject, text) = due(soon, 1000).unwrap();
+        assert!(subject.contains("will be switched off: 1"), "{subject}");
+        assert!(text.contains(&format!("  carol ({id}): 15 January 2027 at 8:00 am UTC\n")));
+        assert!(!text.contains("any more:"), "nothing is off yet: {text}");
+
+        // The others wait until tomorrow, and are not forgotten.
+        assert!(due(off(&["dave"]), 2000).is_none());
+        let many = vec!["x"; MOST_LINES + 4];
+        assert!(due(off(&many), 3000).is_none());
+        let (subject, text) = due(off(&["zoe"]), 1000 + 86_400).unwrap();
+        assert!(subject.contains("were switched off: 26"), "{subject}");
+        assert!(text.contains("  dave (") && text.contains("  and 6 more\n"));
+        assert!(due(Unused::default(), 999_999).is_none());
     }
 
     #[test]

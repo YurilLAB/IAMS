@@ -94,6 +94,8 @@ This document lists what IAMS defends against, how, and what it currently does
 | One hijacked administrator letting others in: roles, revived accounts, redirected mail | The same. The key keeper refuses, whatever the server says | yes (every such change, with requests of others, made-up, changed and outdated ones) |
 | Rogue application collecting IAMS tokens | Applications with `iams:` scopes can only be added in the configuration file; replacing the secret of one takes a permission of its own | yes |
 | Reaching the admin API from the internet | Optional separate listener; on the public one the admin paths don't exist | yes |
+| Accounts of people who have left, or that were never used | Switched off after 45 days without use, by the key keeper's own reckoning: passwords, passkeys, sign-ins that are half done and refresh tokens all stop. Enabling one again takes an administrator, or two | yes |
+| Misuse of an account for emergencies | Every sign-in is recorded by the key keeper and mailed to the security contacts at once | yes |
 | Lateral action against superiors | Disabling/enabling (and other actions *on* an account) require the caller to hold every permission the target holds | yes |
 | Stolen or refreshed token used to take over MFA | Enrolling, confirming, disabling TOTP, regenerating recovery codes and every change through the admin API require a sign-in within `step_up_max_age_secs`; refreshed tokens keep the original `auth_time` | yes |
 | Guessing secrets with a stolen token | Current-password and TOTP proofs in the account API use the same reserve-then-verify lockout | yes |
@@ -261,6 +263,13 @@ Tracked in the roadmap:
   along with the password. Then no code is asked for.
 - **What is noticed is kept in memory**, per instance, and lost on restart. Behind a load
   balancer, each instance sees its share of an attack.
+- **An account counts as used by whoever uses it.** Somebody who has left and signs in once a
+  month keeps their account, and so does a thief. Disabling accounts when people leave is
+  still up to the organisation. Administrators can see `last_used_at`.
+- **An intruder in the server can have accounts switched off early**, by dropping the dates of
+  their last use. It takes an administrator to enable them again. They can't do that to
+  accounts that are younger than 45 days, or for emergencies, or before counting has gone
+  on for that long, and they can't keep an account alive that nobody uses.
 - **Decoys only catch those who try them.** A careful intruder may not, and those who
   know that there are some try less. Whoever has `master.key` can tell them apart.
 - **Audit tail truncation** isn't detectable on its own. Ship the `last MAC`

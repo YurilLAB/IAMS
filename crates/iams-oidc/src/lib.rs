@@ -44,6 +44,7 @@ pub mod passkey;
 pub mod screened;
 pub mod seen;
 pub mod token;
+pub mod unused;
 
 /// Standard OIDC scope.
 pub const SCOPE_OPENID: &str = "openid";
@@ -160,6 +161,10 @@ pub struct ProviderConfig {
     pub attack_accounts: u32,
     /// Sign-ins, tokens and links from before this Unix time count for nothing.
     pub sign_ins_since: u64,
+    /// Accounts that nobody has used for this many seconds are switched off,
+    /// except for those [kept for emergencies](User::for_emergencies). 0 for
+    /// never.
+    pub unused_after: u64,
     /// TOTP parameters.
     pub totp: TotpConfig,
     /// Passkey enrolment.
@@ -207,6 +212,7 @@ impl ProviderConfig {
             new_browser_code: NewBrowserCode::default(),
             attack_accounts: 30,
             sign_ins_since: 0,
+            unused_after: 45 * 24 * 60 * 60,
             totp: TotpConfig::default(),
             passkeys: PasskeyPolicy::default(),
             sign_in_alerts: SignInAlerts::default(),

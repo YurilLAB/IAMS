@@ -229,6 +229,9 @@ pub struct SecurityConfig {
     /// signing everybody out after a break-in.
     #[serde(deserialize_with = "moment")]
     pub sign_ins_since: u64,
+    /// Accounts that nobody has used for this many days are switched off (0:
+    /// never), except for those kept for emergencies.
+    pub unused_accounts_days: u32,
     /// Whether users are offered, or must have, a passkey.
     pub passkeys: PasskeyPolicy,
     /// Minimum password length.
@@ -287,6 +290,7 @@ impl Default for SecurityConfig {
             attack_accounts: 30,
             bait: false,
             sign_ins_since: 0,
+            unused_accounts_days: 45,
             passkeys: PasskeyPolicy::Offer,
             password_min_length: 12,
             breached_passwords: BreachedPasswordsMode::Online,
@@ -381,6 +385,9 @@ pub struct UserSeed {
     /// Role names.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Kept for emergencies: it stays on however long nobody uses it.
+    #[serde(default)]
+    pub for_emergencies: bool,
 }
 
 /// `[[tenants.clients]]`
@@ -592,6 +599,12 @@ impl Config {
         if s.sign_ins_since > SystemClock.now() {
             // Nobody could sign in until then.
             return bad("security.sign_ins_since must not be in the future");
+        }
+        if s.unused_accounts_days != 0 && !(14..=3650).contains(&s.unused_accounts_days) {
+            // People are warned a week before.
+            return bad(
+                "security.unused_accounts_days must be between 14 and 3650, or 0 for never",
+            );
         }
         if s.password_min_length < 8 {
             return bad("security.password_min_length must be at least 8");
@@ -828,6 +841,18 @@ mod tests {
         assert!(with("new_browser_code = \"sometimes\"").is_err());
         assert!(with("attack_accounts = 0").is_ok());
         assert!(with("attack_accounts = 1").is_err());
+
+        assert_eq!(s.unused_accounts_days, 45);
+        for (days, ok) in [
+            (0, true),
+            (1, false),
+            (13, false),
+            (14, true),
+            (4000, false),
+        ] {
+            let parsed = with(&format!("unused_accounts_days = {days}"));
+            assert_eq!(parsed.is_ok(), ok, "{days}");
+        }
 
         let since = |t: &str| with(&format!("sign_ins_since = \"{t}\""));
         let s = since("2026-01-01T11:00:00+11:00").unwrap().security;

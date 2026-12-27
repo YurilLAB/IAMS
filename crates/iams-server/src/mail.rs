@@ -263,6 +263,7 @@ impl Inner {
                 | AlertKind::MfaResetAsked
                 | AlertKind::EmailChangeAsked { .. }
                 | AlertKind::ApprovalWanted { .. }
+                | AlertKind::TriedWhileOff
         ) {
             return false;
         }
@@ -537,6 +538,27 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             format!("{by} asks to {what}. That takes a second administrator, and you can be one."),
             false,
         ),
+        AlertKind::SwitchedOffSoon { .. } => (
+            format!("Do you still need your {org} account?"),
+            "Nobody has used your account for a while. If that doesn't change, it will be \
+             switched off, because attackers look for accounts that nobody misses."
+                .into(),
+            false,
+        ),
+        AlertKind::SwitchedOff => (
+            format!("Your {org} account was switched off"),
+            "Nobody has used your account for a long time, so nobody can sign in to it any more. \
+             Nothing was deleted."
+                .into(),
+            false,
+        ),
+        AlertKind::TriedWhileOff => (
+            format!("Someone entered your {org} password"),
+            "Someone just entered the correct password of your account. They did not get in, \
+             because the account is switched off: nobody had used it for a long time."
+                .into(),
+            true,
+        ),
     }
 }
 
@@ -560,6 +582,9 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
         rows[0].0 = "Your account";
         rows.push(("Decide before", when::describe(*until, zone)));
     }
+    if let AlertKind::SwitchedOffSoon { at } = &alert.kind {
+        rows[1] = ("Switched off on", when::describe(*at, zone));
+    }
     let (if_you, if_not, button) = if breached {
         (
             "",
@@ -573,6 +598,25 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
              and ways of writing can be imitated.",
             "Approve or refuse it with the tool you use to manage accounts. If you do nothing, \
              nothing will change.",
+            None,
+        )
+    } else if matches!(alert.kind, AlertKind::SwitchedOffSoon { .. }) {
+        (
+            "If you still need it, sign in before then, the way you always do.",
+            "If you don't, there is nothing to do.",
+            None,
+        )
+    } else if alert.kind == AlertKind::SwitchedOff {
+        (
+            "If you still need it, ask an administrator to enable it again.",
+            "If you don't, there is nothing to do.",
+            None,
+        )
+    } else if alert.kind == AlertKind::TriedWhileOff {
+        (
+            "If this was you, ask an administrator to enable the account again.",
+            "If it wasn't you, somebody knows your password. Tell an administrator, and change it \
+             everywhere else you use it.",
             None,
         )
     } else if matches!(
@@ -607,9 +651,12 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
              you type your password. Nobody from support will ask for your password or a recovery \
              code."
         ),
-        None => {
+        None if matches!(alert.kind, AlertKind::ApprovalWanted { .. }) => {
             "There is nothing to click in this message, on purpose: open the tool yourself.".into()
         }
+        None => "There is nothing to click in this message, on purpose. One that wants you to \
+                 click on something to keep your account is a fake."
+            .into(),
     };
 
     let list: String = rows.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
@@ -730,6 +777,9 @@ mod tests {
                 by: evil,
                 until: 1_800_086_400,
             },
+            AlertKind::SwitchedOffSoon { at: 1_800_000_000 },
+            AlertKind::SwitchedOff,
+            AlertKind::TriedWhileOff,
         ]
     }
 
@@ -738,8 +788,15 @@ mod tests {
         for kind in all_kinds() {
             let a = alert(kind.clone());
             let m = render(&a, "https://id.example.com", &TimeZone::UTC);
-            // An approval is the last thing to give by clicking on something.
-            let links = usize::from(!matches!(kind, AlertKind::ApprovalWanted { .. }));
+            // An approval is the last thing to give by clicking on something, and
+            // "click here to keep your account" is what every fake says.
+            let links = usize::from(!matches!(
+                kind,
+                AlertKind::ApprovalWanted { .. }
+                    | AlertKind::SwitchedOffSoon { .. }
+                    | AlertKind::SwitchedOff
+                    | AlertKind::TriedWhileOff
+            ));
             assert!(m.subject.contains("Acme"), "{kind:?}");
             for part in [&m.text, &m.html] {
                 assert!(part.contains("15 January 2027 at 8:00 am UTC"), "{kind:?}");

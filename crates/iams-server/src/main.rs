@@ -13,12 +13,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
+use iams_audit::{Event, Outcome};
 use iams_core::breached::{self, BreachedPasswords};
+use iams_core::model::Opening;
 use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
-use iams_core::{Clock, MemoryStore, SystemClock};
+use iams_core::{Clock, MemoryStore, Store, SystemClock, validate};
 use iams_crypto::issued::Kind;
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
+use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
@@ -29,7 +32,7 @@ use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::mail::Mailer;
-use iams_server::notices::Notices;
+use iams_server::notices::{Notices, UnusedReport};
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
 use iams_server::{admin_router, files, find, isolation, keystore, router, runtime, when};
@@ -141,6 +144,19 @@ enum Command {
         /// Sign all of them, so that they count again.
         #[arg(long)]
         accept: bool,
+    },
+    /// Let somebody sign in again whose account is disabled, or switched off
+    /// because nobody used it. For the day when there is no administrator left
+    /// who could do it. Stop the server first.
+    EnableAccount {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// The organisation (its `slug`), if there is more than one.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Whose account.
+        username: String,
     },
     /// Look for secrets where they don't belong: in logs, backups, scripts,
     /// source code. Finds those of IAMS, API keys and tokens of well-known
@@ -288,6 +304,58 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `iams enable-account`
+async fn enable_account(cfg: &Config, tenant: Option<&str>, name: &str) -> Result<(), String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let username = validate::username(name).map_err(|e| text(&e))?;
+    let master_key = master_key_credential(cfg)?;
+    let settings = KeySettings::new(cfg, master_key, NonZeroUsize::MIN);
+    let (held, _) = runtime::open_keys(settings).map_err(|e| text(&e))?;
+    if held.signed != Signed::Completely {
+        return Err("start the server first: it still has to prepare the store".into());
+    }
+    let raw = runtime::open_store(cfg, None).await;
+    let (raw, clock) = (raw.map_err(|e| text(&e))?, Arc::new(SystemClock));
+    let store = GuardedStore::new(raw, held.records.clone(), held.audit.clone(), clock);
+    let mut found = Vec::new();
+    for t in store.list_tenants().await.map_err(|e| text(&e))? {
+        if tenant.is_some_and(|slug| slug != t.slug) {
+            continue;
+        }
+        let user = store.user_by_username(t.id, &username).await;
+        found.extend(user.map_err(|e| text(&e))?.map(|u| (t.slug, u)));
+    }
+    let (slug, user) = match found.len() {
+        0 => return Err(format!("there is no account {username:?}")),
+        1 => found.remove(0),
+        _ => {
+            let slugs: Vec<_> = found.iter().map(|(slug, _)| slug.as_str()).collect();
+            return Err(format!(
+                "more than one organisation has an account {username:?}; say which with --tenant: {}",
+                slugs.join(", ")
+            ));
+        }
+    };
+    let (now, authority) = (SystemClock.now(), &held.authority);
+    let off_at = authority.switched_off_at(Box::new(user.clone()));
+    if user.is_active() && off_at.map_err(|e| text(&e))?.is_none_or(|at| now < at) {
+        println!("ok: {slug}/{username} is enabled already; nothing was changed");
+        return Ok(());
+    }
+    let mut enabled = user.clone();
+    Opening::Enable.apply(&mut enabled, now);
+    let signed = authority.change_user(Some(Box::new(user)), Box::new(enabled), Proof::Setup);
+    let user = signed.map_err(|e| text(&e))?;
+    let event = Event::new("system", "system.account_enabled", Outcome::Success)
+        .tenant(user.tenant_id)
+        .target(user.id)
+        .detail("username", &username);
+    held.audit.record(now, event).map_err(|e| text(&e))?;
+    store.update_user(*user).await.map_err(|e| text(&e))?;
+    println!("ok: enabled {slug}/{username}");
+    Ok(())
+}
+
 /// `iams decoy accounts`
 async fn decoy_accounts(cfg: &Config) -> Result<(), String> {
     let decoys = Decoys::new(load_secrets(cfg)?.decoys);
@@ -374,6 +442,18 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .block_on(sign_records(&cfg, accept))
         }
+        Command::EnableAccount {
+            config,
+            tenant,
+            username,
+        } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(enable_account(&cfg, tenant.as_deref(), &username))
+        }
         Command::FindSecrets { paths } => find_secrets(&paths),
         Command::CheckIsolation { config } => check_isolation(&config),
         Command::CheckHardware { config } => {
@@ -459,6 +539,12 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             if cfg.security.attack_accounts == 0 {
                 println!("warning: attack_accounts = 0; attacks on many accounts go unnoticed");
+            }
+            if cfg.security.unused_accounts_days == 0 {
+                println!(
+                    "warning: unused_accounts_days = 0; the accounts of people who have left work \
+                     until somebody disables them"
+                );
             }
             if cfg.security.new_browser_code == NewBrowserCode::Never {
                 println!("warning: a stolen password is enough to sign in from anywhere");
@@ -954,6 +1040,9 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
 /// How long it takes at most until somebody hears of an attack.
 const LOOK_AROUND_EVERY: Duration = Duration::from_secs(5);
 
+/// The key keeper doesn't wait for that: nobody can sign in to such an account.
+const LOOK_FOR_UNUSED_EVERY: Duration = Duration::from_secs(60 * 60);
+
 async fn run_server(
     cfg: Config,
     held: Held,
@@ -1004,6 +1093,21 @@ async fn run_server(
                 tracing::error!(error = %e, "cannot record the end of an attack");
             }
             notices.pass_on(&watching.provider, mailer.as_ref(), &watching.time_zone);
+        }
+    });
+
+    let (tidying, mailer) = (state.clone(), running.mailer.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LOOK_FOR_UNUSED_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut report = UnusedReport::default();
+        loop {
+            tick.tick().await;
+            match tidying.provider.switch_off_unused().await {
+                Ok(found) => report.add(&found, &tidying.time_zone),
+                Err(e) => tracing::error!(error = %e, "cannot look for unused accounts"),
+            }
+            report.pass_on(&tidying.provider, mailer.as_ref());
         }
     });
 

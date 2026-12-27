@@ -63,6 +63,7 @@ pub fn router() -> Router<Shared> {
         .route("/users/{id}", get(get_user))
         .route("/users/{id}/disable", post(disable_user))
         .route("/users/{id}/enable", post(enable_user))
+        .route("/users/{id}/for-emergencies", put(keep_for_emergencies))
         .route("/users/{id}/unlock", post(unlock_user))
         .route("/users/{id}/email", put(set_email))
         .route("/users/{id}/mfa/reset", post(reset_mfa))
@@ -311,6 +312,9 @@ struct CreateUser {
     /// Nobody is going to use it, so an attempt to sign in raises an alarm.
     #[serde(default)]
     decoy: bool,
+    /// See [`keep_for_emergencies`].
+    #[serde(default)]
+    for_emergencies: bool,
 }
 
 async fn create_user(
@@ -339,6 +343,7 @@ async fn create_user(
         let id = s.provider.authority.decoy_account();
         user.id = id.map_err(ProviderError::from)?;
     }
+    user.for_emergencies = req.for_emergencies;
     user.email = req
         .email
         .as_deref()
@@ -412,6 +417,50 @@ async fn enable_user(
     let user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user)?;
     admin.open_door(&s, &user, Opening::Enable).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForEmergencies {
+    for_emergencies: bool,
+}
+
+/// An account for the day when no administrator can sign in as usual. Nobody
+/// uses it until then, and it has to work all the same. Administrators hear of
+/// each time that somebody does use it.
+async fn keep_for_emergencies(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<ForEmergencies>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE)?;
+    let ForEmergencies { for_emergencies } = body(json)?;
+    let before = admin.user_in_tenant(&s, &id).await?;
+    admin.require_authority_over(&s, &before)?;
+    if before.for_emergencies == for_emergencies {
+        return Ok(Json(UserView::new(&before, s.provider.now())).into_response());
+    }
+    let mut user = before.clone();
+    user.for_emergencies = for_emergencies;
+    user.updated_at = s.provider.now();
+    let proof = admin.proof(Some(&before), None);
+    let user = s.provider.save_user(&before, user, proof).await?;
+    s.provider.record(
+        admin
+            .event("admin.user_for_emergencies", Outcome::Success)
+            .target(user.id)
+            .detail("for_emergencies", for_emergencies),
+    )?;
+    let what = if for_emergencies {
+        "marked as kept for emergencies, so that it stays on when nobody uses it, the account"
+    } else {
+        "stopped keeping for emergencies the account"
+    };
+    admin.report(&s, format!("{what} {}", user.username)).await;
+    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
 }
 
 #[derive(Debug, Deserialize)]

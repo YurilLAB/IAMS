@@ -28,7 +28,7 @@ use std::net::IpAddr;
 use iams_audit::Record;
 use iams_core::UserId;
 use iams_core::breached::Near;
-use iams_core::model::{ChangeRequest, OAuthClient, Opening, Role, User};
+use iams_core::model::{ChangeRequest, LastUse, OAuthClient, Opening, Role, User};
 use iams_core::policy::PasswordProblem;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ mod guarded;
 mod local;
 pub mod records;
 mod typed;
+mod unused;
 
 pub use local::UNREADABLE;
 
@@ -48,9 +49,23 @@ pub(crate) mod reason {
     pub(crate) const OTHER_NETWORK: &str = "another network";
 }
 
+/// Why nobody can sign in to an account, whatever they know. For the log, and
+/// never for whoever is trying.
+pub mod off {
+    /// An administrator has disabled it.
+    pub const DISABLED: &str = "disabled";
+    /// The same, and the password was right.
+    pub const DISABLED_BUT_RIGHT: &str = "disabled, right password";
+    /// Nobody has used it for a long time.
+    pub const UNUSED: &str = "unused";
+    /// The same, and the password was right.
+    pub const UNUSED_BUT_RIGHT: &str = "unused, right password";
+}
+
 pub use guarded::GuardedStore;
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
+pub use unused::Counting;
 
 /// Why the answer is no.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -301,6 +316,8 @@ pub struct Finished {
     pub auth_time: u64,
     /// How (RFC 8176).
     pub amr: Vec<String>,
+    /// To be saved with the account, if it isn't there yet for today.
+    pub last_use: Option<LastUse>,
 }
 
 /// What an application gets for a code or refresh token.
@@ -314,6 +331,8 @@ pub struct Tokens {
     pub refresh: Option<FreshRefreshToken>,
     /// They are no good without the application's key.
     pub has_key: bool,
+    /// To be saved with the account, if it isn't there yet for today.
+    pub last_use: Option<LastUse>,
 }
 
 /// A new refresh token.
@@ -535,6 +554,13 @@ questions! {
         change: Opening,
         proof: Proof,
     ) -> ChangeRequest;
+
+    /// Since when has it been counted how long accounts are unused?
+    CountedSince = counted_since() -> u64;
+
+    /// When will this account be switched off, if nobody uses it before? Once
+    /// that has passed, the server can do it with [`Proof::Nothing`].
+    SwitchedOffAt = switched_off_at(user: Box<User>) -> Option<u64>;
 
     /// An account has been saved: from now on, nothing older counts.
     Saved = saved(user: Box<User>) -> ();

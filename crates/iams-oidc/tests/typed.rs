@@ -288,7 +288,8 @@ async fn it_does_not_say_who_can_sign_in() {
         assert_eq!(message, MSG_BAD_CREDENTIALS, "{name:?}");
     }
     let reasons: Vec<_> = log(&h).into_iter().map(|(_, reason, _)| reason).collect();
-    assert_eq!(reasons, ["disabled", "unknown_user", "unknown_user"]);
+    let right = "disabled, right password";
+    assert_eq!(reasons, [right, "unknown_user", "unknown_user"]);
 }
 
 #[tokio::test]

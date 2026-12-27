@@ -47,6 +47,20 @@ pub enum UserStatus {
     Active,
     /// Blocked by an administrator. Existing refresh tokens are revoked.
     Disabled,
+    /// Switched off because nobody has used it for a long time. An
+    /// administrator can enable it again.
+    Unused,
+}
+
+/// When somebody last signed in to an account, or an application of theirs
+/// renewed its tokens. To the day: it isn't written down more often.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastUse {
+    /// Unix time.
+    pub at: u64,
+    /// The authority's, for this account and time. It only signs what it has
+    /// seen, so nobody else can keep an account alive.
+    pub signature: String,
 }
 
 /// A confirmed TOTP enrolment.
@@ -291,6 +305,20 @@ pub struct User {
     /// Passwords tried through such links.
     #[serde(default)]
     pub link_proofs: LinkProofs,
+    /// Kept for emergencies: it stays on however long nobody uses it, and
+    /// administrators hear of it when somebody does.
+    #[serde(default)]
+    pub for_emergencies: bool,
+    /// When it was last enabled again. Being unused counts from then on.
+    #[serde(default)]
+    pub enabled_at: u64,
+    /// Not covered by [`User::card`]: it has a signature of its own.
+    #[serde(default)]
+    pub last_use: Option<LastUse>,
+    /// The owner has been told that the account will be switched off at this
+    /// Unix time.
+    #[serde(default)]
+    pub warned_of: u64,
     /// Unix time.
     pub created_at: u64,
     /// Unix time.
@@ -326,6 +354,10 @@ impl User {
             previous_password: None,
             alert_links_after: 0,
             link_proofs: LinkProofs::default(),
+            for_emergencies: false,
+            enabled_at: 0,
+            last_use: None,
+            warned_of: 0,
             created_at: now,
             updated_at: now,
             version: 0,
@@ -424,6 +456,23 @@ impl User {
             last_seen: now,
         });
         (false, true)
+    }
+
+    /// Whether this is an ordinary account that is on, and that nobody seems to
+    /// have used since `then`. Goes by what is written down, whoever wrote it.
+    pub fn is_idle_since(&self, then: u64) -> bool {
+        let last_use = self.last_use.as_ref().map_or(0, |u| u.at);
+        self.is_active()
+            && !self.for_emergencies
+            && self.created_at.max(self.enabled_at).max(last_use) < then
+    }
+
+    /// Let somebody sign in again.
+    pub fn enable(&mut self, now: u64) {
+        self.status = UserStatus::Active;
+        self.enabled_at = now;
+        // They may have tried a few times before they asked for help.
+        self.unlock(now);
     }
 
     /// Clear lockout state (administrative unlock).
@@ -575,7 +624,7 @@ impl Opening {
             Self::Role { role } => {
                 user.roles.insert(*role);
             }
-            Self::Enable => user.status = UserStatus::Active,
+            Self::Enable => user.enable(now),
         }
         user.updated_at = now;
     }

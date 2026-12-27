@@ -400,7 +400,8 @@ impl Provider {
         let tokens = self.or_report(tokens, client, issued.user_id, &issued.code_hash, false, ip);
         let tokens = tokens.await?;
         let now = self.now();
-        self.respond(tokens, issued.scopes.join(" "), |fresh| RefreshToken {
+        let (user, scope) = (issued.user_id, issued.scopes.join(" "));
+        self.respond(tokens, user, scope, |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
             family_id: issued.code_hash,
             client_id: issued.client_id,
@@ -507,7 +508,8 @@ impl Provider {
         let tokens = self.or_report(tokens, client, rt.user_id, &rt.family_id, for_admins, ip);
         let tokens = tokens.await?;
         let now = self.now();
-        self.respond(tokens, scopes.join(" "), |fresh| RefreshToken {
+        let (user, scope) = (rt.user_id, scopes.join(" "));
+        self.respond(tokens, user, scope, |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
             issued_at: now,
             expires_at: fresh.expires_at,
@@ -568,12 +570,14 @@ impl Provider {
     async fn respond(
         &self,
         tokens: Tokens,
+        user: UserId,
         scope: String,
         refresh: impl FnOnce(&FreshRefreshToken) -> RefreshToken,
     ) -> Result<TokenResponse, TokenError> {
         if let Some(fresh) = &tokens.refresh {
             self.store.put_refresh(refresh(fresh)).await?;
         }
+        self.note_use(user, tokens.last_use).await;
         Ok(TokenResponse {
             access_token: tokens.access_token,
             token_type: if tokens.has_key { "DPoP" } else { "Bearer" }.into(),

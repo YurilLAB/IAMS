@@ -119,6 +119,7 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             .map(|d| validate::display_text("display_name", d))
             .transpose()?;
         user.password_hash = u.password_hash.clone();
+        user.for_emergencies = u.for_emergencies;
         for role_name in &u.roles {
             let role = store
                 .role_by_name(tenant.id, &validate::slug(role_name)?)
