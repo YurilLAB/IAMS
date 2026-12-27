@@ -41,6 +41,7 @@ mod browsers;
 mod configured;
 pub mod decoy;
 mod guarded;
+mod instances;
 mod local;
 mod newest;
 pub mod records;
@@ -78,6 +79,7 @@ pub mod off {
 
 pub use configured::Configured;
 pub use guarded::GuardedStore;
+pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Reported, Told};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use restart::Journal;
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
@@ -455,6 +457,15 @@ impl Ask {
     }
 }
 
+/// Something that is worth nothing the second time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Once {
+    /// Nothing else is called that.
+    pub what: String,
+    /// When it is worth nothing anyway.
+    pub until: u64,
+}
+
 /// Every question is a variant of [`Ask`], the answer to it one of [`Reply`],
 /// a method of `dyn Authority` for those who ask, and a method of the same
 /// name of [`LocalAuthority`] that knows the answer.
@@ -561,6 +572,14 @@ questions! {
     /// An ID for an account that is a decoy.
     DecoyAccount = decoy_account() -> UserId;
 
+    /// By this, all instances recognise the names and addresses that they tell
+    /// each other of. Nobody else can tell whose they are.
+    WatchKey = watch_key() -> [u8; 32];
+
+    /// This instance has something to tell the others, or `heard` what is in the
+    /// store.
+    Exchange = exchange(say: Option<String>, heard: Vec<String>) -> Exchanged;
+
     /// What has happened since the last time that people should hear of.
     Notices = notices() -> Vec<Bundle>;
 
@@ -581,11 +600,12 @@ questions! {
     ClientSecret = check_client_secret(client: OAuthClient, derived: String) -> bool;
 
     /// Has this application signed that to say who it is? If not, the answer is
-    /// why. It counts once.
+    /// why. It counts once here, and the server sees to it that it counts at no
+    /// other instance.
     ClientAssertion = check_client_assertion(
         client: OAuthClient,
         assertion: String,
-    ) -> Option<String>;
+    ) -> Result<Once, String>;
 
     /// The password was right, but anybody can have it: make a code to send to
     /// the owner of the account, and a ticket that waits for it.

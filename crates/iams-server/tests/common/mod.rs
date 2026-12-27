@@ -12,10 +12,10 @@ use http_body_util::BodyExt;
 use iams_audit::{AuditLog, MemorySink};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::PasswordHasher;
-use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
+use iams_core::{Clock, ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
-use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode, SHARED, kind_of};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
@@ -41,6 +41,10 @@ pub struct T {
     /// The authority as it was before the server listened: signs whatever a
     /// test needs.
     pub setup: LocalAuthority,
+    /// What the store has, whoever has signed it.
+    pub raw: Arc<dyn Store>,
+    pub keys: Arc<KeyRing>,
+    pub state: Arc<AppState>,
 }
 
 impl T {
@@ -85,34 +89,11 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         ..ProviderConfig::new(ISSUER)
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
-    let log = Arc::new(
-        AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None)
-            .watching(NOTABLE)
-            .sorted_by(kind_of),
-    );
     let hasher = PasswordHasher::insecure_fast_for_tests();
-    let authority = || {
-        LocalAuthority::new(
-            Keys {
-                tokens: keys.clone(),
-                records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[6; 32]).unwrap(),
-                seal: SealKey::new(&[5; 32]),
-                typing: [4; 32].into(),
-                decoys: DECOYS.into(),
-            },
-            hasher.clone(),
-            Rules::new(&config, false, None),
-            clock.clone(),
-            log.clone(),
-        )
-    };
-    let (setup, authority) = (authority(), Arc::new(authority()));
-    let store: Arc<dyn Store> = Arc::new(GuardedStore::new(
-        default_store().await,
-        authority.records_key().clone(),
-        log.clone(),
-        clock.clone(),
-    ));
+    let log = audit_log(&audit);
+    let setup = authority_of(&keys, &config, &clock, &log);
+    let raw = default_store().await;
+    let store = guarded(&raw, &setup, &clock, &log);
     let tenant = Tenant {
         id: TenantId::generate(),
         slug: "acme".into(),
@@ -196,20 +177,92 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
     );
     store.create_client(portal.unwrap()).await.unwrap();
 
+    let shared = (raw, clock, keys);
+    let known = (tenant.id, secret);
+    instance(shared, known, (audit, log), config, setup, customise)
+}
+
+/// Another instance with the same keys and the same database. It has a clock and
+/// an audit log of its own.
+pub fn another(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
+    let clock = Arc::new(ManualClock::new(t.clock.now()));
+    let config = t.state.provider.config.clone();
+    let audit = Arc::new(MemorySink::default());
+    let log = audit_log(&audit);
+    let setup = authority_of(&t.keys, &config, &clock, &log);
+    let shared = (t.raw.clone(), clock, t.keys.clone());
+    let known = (t.tenant, t.secret.clone());
+    instance(shared, known, (audit, log), config, setup, customise)
+}
+
+fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
+    Arc::new(
+        AuditLog::new(AUDIT_KEY, Box::new(sink.clone()), None)
+            .watching(NOTABLE)
+            .sharing(SHARED)
+            .sorted_by(kind_of),
+    )
+}
+
+fn authority_of(
+    keys: &Arc<KeyRing>,
+    config: &ProviderConfig,
+    clock: &Arc<ManualClock>,
+    log: &Arc<AuditLog>,
+) -> LocalAuthority {
+    LocalAuthority::new(
+        Keys {
+            tokens: keys.clone(),
+            records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[6; 32]).unwrap(),
+            seal: SealKey::new(&[5; 32]),
+            typing: [4; 32].into(),
+            decoys: DECOYS.into(),
+        },
+        PasswordHasher::insecure_fast_for_tests(),
+        Rules::new(config, false, None),
+        clock.clone(),
+        log.clone(),
+    )
+}
+
+fn guarded(
+    raw: &Arc<dyn Store>,
+    authority: &LocalAuthority,
+    clock: &Arc<ManualClock>,
+    log: &Arc<AuditLog>,
+) -> Arc<dyn Store> {
+    let key = authority.records_key().clone();
+    Arc::new(GuardedStore::new(
+        raw.clone(),
+        key,
+        log.clone(),
+        clock.clone(),
+    ))
+}
+
+fn instance(
+    (raw, clock, keys): (Arc<dyn Store>, Arc<ManualClock>, Arc<KeyRing>),
+    (tenant, secret): (TenantId, String),
+    (audit, log): (Arc<MemorySink>, Arc<AuditLog>),
+    config: ProviderConfig,
+    setup: LocalAuthority,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
+    let authority = Arc::new(authority_of(&keys, &config, &clock, &log));
+    let store = guarded(&raw, &authority, &clock, &log);
     let provider = Provider {
-        seen: Arc::default(),
         watch: Arc::default(),
         store: store.clone(),
         authority: authority.clone(),
         keys: keys.clone(),
         clock: clock.clone(),
-        hasher,
+        hasher: PasswordHasher::insecure_fast_for_tests(),
         queues: Arc::default(),
-        audit: log.clone(),
+        audit: log,
         breached: None,
         screened: Arc::default(),
         alerts: None,
-        config: config.clone(),
+        config,
     };
     let state = Arc::new(customise(AppState::new(provider)));
     // As in a deployment, where one configuration file is for both.
@@ -218,13 +271,16 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
     ask(&authority).open_for_business().unwrap();
     T {
         app: router(state.clone()),
-        admin_app: admin_router(state),
+        admin_app: admin_router(state.clone()),
         clock,
         audit,
         secret,
         store,
-        tenant: tenant.id,
+        tenant,
         setup,
+        raw,
+        keys,
+        state,
     }
 }
 

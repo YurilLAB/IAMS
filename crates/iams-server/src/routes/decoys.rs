@@ -47,7 +47,7 @@ pub async fn nowhere(
 ) -> StatusCode {
     // Nobody looks around with pictures on the page of somebody else.
     let looks_around = !sites::is_other_site(&headers);
-    if looks_around && let Err(e) = s.provider.wandered(uri.path(), ip.as_deref()) {
+    if looks_around && let Err(e) = s.provider.wandered(uri.path(), ip.as_deref()).await {
         tracing::error!(error = %e, "cannot record it");
     }
     StatusCode::NOT_FOUND

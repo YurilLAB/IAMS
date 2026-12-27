@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
+use super::instances::{self, Exchanged, Instances, Reported};
 use super::newest::{Newest, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
@@ -39,9 +40,9 @@ use super::typed::{Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
     Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
-    Leak, LinkClaims, MailCode, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession,
-    Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens,
-    TotpAccepted, Which, browsers, mail_code_context, network_of, off, reason,
+    Leak, LinkClaims, MailCode, NewPassword, Once, PasskeyAccepted, PasskeyProof, Passwords,
+    Possession, Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY,
+    Tokens, TotpAccepted, Which, browsers, mail_code_context, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -617,6 +618,8 @@ pub struct LocalAuthority {
     memory: Mutex<Memory>,
     /// For the codes in e-mails, if another process sends them.
     codes: OnceLock<SealKey>,
+    watch_key: [u8; 32],
+    instances: Mutex<Instances>,
 }
 
 impl Authority for LocalAuthority {
@@ -641,6 +644,7 @@ impl LocalAuthority {
     ) -> Self {
         let counting = Counting::from_now_on(rules.unused_after, clock.now());
         let run = Run::begin(clock.now());
+        let watch_key = *hash::derive_key(&*keys.decoys, "names between instances");
         Self {
             tokens: keys.tokens,
             records: keys.records,
@@ -662,6 +666,8 @@ impl LocalAuthority {
             journal: Mutex::default(),
             memory: Mutex::default(),
             codes: OnceLock::new(),
+            watch_key,
+            instances: Mutex::default(),
         }
     }
 
@@ -1551,9 +1557,9 @@ impl LocalAuthority {
         &self,
         client: OAuthClient,
         assertion: String,
-    ) -> Result<Option<String>, Refusal> {
+    ) -> Result<Result<Once, String>, Refusal> {
         self.genuine_client(&client)?;
-        let no = |why: &str| Ok(Some(why.to_string()));
+        let no = |why: &str| Ok(Err(why.to_string()));
         let ClientKind::Keys { keys } = &client.kind else {
             return no("assertion_without_registered_key");
         };
@@ -1579,7 +1585,38 @@ impl LocalAuthority {
         if !self.asserted.first_time(&signed.id, signed.expires, now) {
             return no("assertion_used_before");
         }
-        Ok(None)
+        Ok(Ok(Once {
+            what: signed.id,
+            until: signed.expires,
+        }))
+    }
+
+    pub(super) fn watch_key(&self) -> Result<[u8; 32], Refusal> {
+        Ok(self.watch_key)
+    }
+
+    pub(super) fn exchange(
+        &self,
+        say: Option<String>,
+        heard: Vec<String>,
+    ) -> Result<Exchanged, Refusal> {
+        let (now, instances) = (self.now(), &mut *self.instances.lock());
+        // This is not for the server to say: it could keep others quiet.
+        let reported = self.audit.take_shared(instances::MOST_REPORTED);
+        let reported: Vec<_> = reported.into_iter().map(Reported::from).collect();
+        let to_tell = if say.is_none() && reported.is_empty() {
+            None
+        } else {
+            let say = say.unwrap_or_default();
+            let sealed = instances.tell(&self.seal, say, reported, now);
+            Some(sealed.ok_or_else(|| Refusal::Failed("too much to tell".into()))?)
+        };
+        let (heard, strange) = instances.hear(&self.seal, &heard, now);
+        Ok(Exchanged {
+            to_tell,
+            heard,
+            strange,
+        })
     }
 
     /// Eight digits. With five tries for each, and five wrong ones for the account

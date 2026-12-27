@@ -459,6 +459,42 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
   that couldn't be sent is mentioned on the page, except on the one that everybody gets
   during an attack. Then, `StoppedAfterPassword` tells the owner once the page has expired.
 
+## Several instances
+
+```text
+instance A                                 PostgreSQL                          instance B
+server ─ signs, requests, mail ─► keeper ─► sealed ─► instance_messages ─► keeper ─► server
+server ─ "is this the first time?" ─────────────────► used_once, budgets ◄───────── server
+```
+
+There are two ways to share something, and what is exact takes the first:
+
+- **The database decides at that moment** (`Store::first_time`, `Store::spend`): one statement
+  each, so only one of two that ask at the same time gets a yes. That is for what counts once
+  (proofs, assertions, notices) and for the change budget. If there is no answer, a proof isn't
+  accepted, and a notice is sent. The names of these things are hashed with a key, so
+  whoever reads the table can't tell what was used, and nobody can use up something in advance.
+  That is one small write for each request that carries a proof.
+- **Instances tell each other every second** (`iams-server/src/instances.rs`): signs of an attack,
+  requests that count towards a limit, and mail that was sent. Each `Watch` learns from these
+  signs as from its own, so all come to the same conclusions. In them, accounts, browsers and
+  paths are numbers from a keyed hash. Only what matters is told: nobody hears of an address
+  that is far from its limit, or of the first page that somebody asked for in vain.
+
+The key keeper seals each message, numbers it, and opens those of the others
+(`iams-oidc/src/authority/instances.rs`). It passes each one on once, however often the store has
+it, and nothing older than 12 hours. An instance that starts reads all of these: what is
+older than a minute it only learns from, because somebody has said so already.
+
+When several notice the same attack, one of them claims in the database that it will report it.
+The others wait for up to a minute until they hear that it is in the audit log of that one. The
+key keeper there says so, which has written it, and not the server. So nobody can keep it
+from the security contacts: neither an instance that goes down at that moment, nor somebody who
+writes such a claim into the database, nor an intruder in one of the servers.
+
+A flood doesn't fill the database: 1,500 signs at once and 100 more a second from each instance, 500
+addresses a second, those with the most requests first. What nobody would act on is left out.
+
 ## Leaked passwords
 
 ```text
@@ -538,7 +574,7 @@ Two backends ship today:
 | Backend | Use | How the guarantees are met |
 | --- | --- | --- |
 | `MemoryStore` (`backend = "file"`) | single instance, home labs, tests | one lock; durable records written to `store/store.json` on a copy, fsynced (file + directory), then swapped in. A request that changes nothing writes nothing |
-| `PostgresStore` (`backend = "postgres"`) | production, several instances | conditional `UPDATE ... RETURNING` for single use, `WHERE version = $n` for optimistic updates, `SELECT ... FOR UPDATE` for counters; schema migrations under an advisory lock |
+| `PostgresStore` (`backend = "postgres"`) | production, several instances | conditional `UPDATE ... RETURNING` for single use, `WHERE version = $n` for optimistic updates, `SELECT ... FOR UPDATE` for counters; schema migrations under an advisory lock; `INSERT ... ON CONFLICT` for [what instances share](#several-instances) |
 
 The protocol, attack and HTTP test suites run against either backend
 (`IAMS_TEST_STORE=postgres`).
@@ -728,8 +764,9 @@ ones (`private_key_jwt`: OpenID Connect Core 1.0, section 9, RFC 7523 and RFC 10
 - **`aud` is the issuer and nobody else.** Otherwise a server that the application also trusts could
   name the address of IAMS as its own, and use here what it gets there. That is what RFC 10070
   is about.
-- **Each counts once**, for ten minutes at most, which the key keeper remembers by its `jti`. After a
-  restart it doesn't know which ones were used, so none from before count. It checks the
+- **Each counts once**, for ten minutes at most, by its `jti`. The store knows that for all
+  instances, and the key keeper for itself, in case the server or the store isn't to be trusted.
+  After a restart, that one doesn't know which ones were used, so none from before count. It checks the
   signature itself, against the application as it was signed, so no key gets there through the store.
 - **From a secret to keys, and never back.** The number of the version in which that happened is in
   the audit log, so an earlier version of the application, with keys or a secret that no longer

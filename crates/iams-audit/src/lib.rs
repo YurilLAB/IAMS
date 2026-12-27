@@ -14,7 +14,7 @@
 //! part. The action it was about has not happened then, and the next record
 //! begins on a new line. Such leftovers are counted and otherwise left alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -324,6 +324,9 @@ struct ChainState {
     sink: Box<dyn Sink>,
 }
 
+/// Records for other instances that are kept until somebody asks for them.
+const MOST_TO_SHARE: usize = 1_000;
+
 enum Log {
     Here {
         key: Zeroizing<[u8; 32]>,
@@ -332,6 +335,10 @@ enum Log {
         notable: Mutex<Notable>,
         /// Which actions that is.
         watched: &'static [&'static str],
+        /// The latest records that other instances should know of.
+        to_share: Mutex<VecDeque<Record>>,
+        /// Which actions that is.
+        shared: &'static [&'static str],
     },
     Elsewhere(Box<dyn Recorder>),
 }
@@ -367,6 +374,8 @@ impl AuditLog {
             }),
             notable: Mutex::default(),
             watched: &[],
+            to_share: Mutex::default(),
+            shared: &[],
         })
     }
 
@@ -377,6 +386,28 @@ impl AuditLog {
             *watched = actions;
         }
         self
+    }
+
+    /// Keep a copy of records with these actions for [`Self::take_shared`].
+    #[must_use]
+    pub fn sharing(mut self, actions: &'static [&'static str]) -> Self {
+        if let Log::Here { shared, .. } = &mut self.0 {
+            *shared = actions;
+        }
+        self
+    }
+
+    /// Up to so many records that other instances should know of, the earliest
+    /// first. If nobody asks for them, only the latest are kept.
+    pub fn take_shared(&self, most: usize) -> Vec<Record> {
+        match &self.0 {
+            Log::Here { to_share, .. } => {
+                let to_share = &mut *to_share.lock();
+                let most = most.min(to_share.len());
+                to_share.drain(..most).collect()
+            }
+            Log::Elsewhere(_) => Vec::new(),
+        }
     }
 
     /// What is of the same kind, if that is not the same as the action. Many of
@@ -414,13 +445,15 @@ impl AuditLog {
 
     /// Append an event. The chain only advances if the sink accepted it.
     pub fn record(&self, ts: u64, event: Event) -> Result<Record, AuditError> {
-        let (key, state, notable, watched) = match &self.0 {
+        let (key, state, notable, watched, to_share, shared) = match &self.0 {
             Log::Here {
                 key,
                 state,
                 notable,
                 watched,
-            } => (key, state, notable, watched),
+                to_share,
+                shared,
+            } => (key, state, notable, watched, to_share, shared),
             Log::Elsewhere(recorder) => return recorder.record(event),
         };
         let mut state = state.lock();
@@ -443,6 +476,13 @@ impl AuditLog {
         state.last_mac.clone_from(&record.mac);
         if watched.contains(&record.action.as_str()) {
             notable.lock().add(record.clone());
+        }
+        if shared.contains(&record.action.as_str()) {
+            let to_share = &mut *to_share.lock();
+            if to_share.len() >= MOST_TO_SHARE {
+                to_share.pop_front();
+            }
+            to_share.push_back(record.clone());
         }
         Ok(record)
     }
@@ -558,6 +598,30 @@ mod tests {
             Err(AuditError::Broken { index, .. }) => index,
             other => panic!("expected broken chain, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn records_for_other_instances_are_kept_until_somebody_asks() {
+        let log = AuditLog::new(KEY, Box::new(MemorySink::default()), None).sharing(&["fire"]);
+        let record = |action: &str, times: usize| {
+            for n in 0..times {
+                let event = Event::new("system", action, Outcome::Failure).target(n);
+                log.record(1, event).unwrap();
+            }
+        };
+        record("fire", 3);
+        record("knock", 3);
+        let targets = |most| {
+            let shared = log.take_shared(most).into_iter();
+            shared.map(|r| r.target.unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(targets(2), ["0", "1"]);
+        assert_eq!(targets(2), ["2"]);
+        assert!(targets(2).is_empty());
+        // Nobody may ever ask. The latest count.
+        record("fire", MOST_TO_SHARE + 5);
+        let kept = targets(usize::MAX);
+        assert_eq!((kept.len(), kept[0].as_str()), (MOST_TO_SHARE, "5"));
     }
 
     #[test]

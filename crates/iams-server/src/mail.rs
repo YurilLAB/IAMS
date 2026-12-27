@@ -21,6 +21,7 @@ use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::config::{EmailConfig, SmtpSecurity};
@@ -56,11 +57,52 @@ const SECURITY_NOTICE: &str = "security_notice";
 #[error("email: {0}")]
 pub struct MailError(String);
 
+/// Accounts and kinds that other instances can have counted, at most.
+const MOST_COUNTED: usize = 100_000;
+
 /// Repeatable alerts sent this hour, by account and kind.
 #[derive(Debug, Default)]
 struct Repeats {
     hour: u64,
-    sent: HashMap<(UserId, &'static str), u32>,
+    sent: HashMap<(UserId, String), u32>,
+    /// Those that other instances haven't heard of.
+    to_tell: HashMap<(UserId, String), u32>,
+}
+
+impl Repeats {
+    /// Begin again if it is another hour.
+    fn at(&mut self, hour: u64) -> &mut Self {
+        if self.hour != hour {
+            *self = Self {
+                hour,
+                ..Self::default()
+            };
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+impl Sent {
+    pub(crate) fn longest(times: usize) -> Vec<Self> {
+        let one = || Self {
+            user: UserId::generate(),
+            kind: "recovery_codes_replaced".into(),
+            hour: u64::from(u32::MAX),
+            times: u32::MAX,
+        };
+        (0..times).map(|_| one()).collect()
+    }
+}
+
+/// How many alerts of a kind an account got in an hour, from one instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    user: UserId,
+    kind: String,
+    /// Since 1970.
+    hour: u64,
+    times: u32,
 }
 
 /// Messages that wait behind each other, and behind no others.
@@ -178,6 +220,12 @@ impl Mailer {
                 "shutting down with alert e-mails unsent"
             );
         }
+    }
+
+    /// Take into account what other instances have sent, and get what they
+    /// haven't heard of: `most` of it, the rest the next time.
+    pub fn swap_counts(&self, elsewhere: Vec<Sent>, most: usize) -> Vec<Sent> {
+        self.0.swap_counts(elsewhere, most)
     }
 
     /// Tell the security contacts something, if there are any. In the
@@ -325,18 +373,11 @@ impl Inner {
         }
         let hour = self.clock.now() / 3600;
         let mut repeats = self.repeats.lock();
-        if repeats.hour != hour {
-            *repeats = Repeats {
-                hour,
-                sent: HashMap::new(),
-            };
-        }
+        let repeats = repeats.at(hour);
         // Counted by kind: signing in over and over must not hide what the
         // intruder does next.
-        let n = repeats
-            .sent
-            .entry((alert.user, alert.kind.code()))
-            .or_default();
+        let which = (alert.user, alert.kind.code().to_string());
+        let n = repeats.sent.entry(which.clone()).or_default();
         let is_code = matches!(alert.kind, AlertKind::SignInCode { .. });
         let most = match is_code && !alert.from_known_network {
             true => MAX_REPEATS - KEPT_CODES,
@@ -344,8 +385,34 @@ impl Inner {
         };
         // Only what is sent counts, or asking in vain would use up the rest.
         let is_too_many = *n >= most;
-        *n += u32::from(!is_too_many);
+        if !is_too_many {
+            *n += 1;
+            *repeats.to_tell.entry(which).or_default() += 1;
+        }
         is_too_many
+    }
+
+    fn swap_counts(&self, elsewhere: Vec<Sent>, most: usize) -> Vec<Sent> {
+        let hour = self.clock.now() / 3600;
+        let mut repeats = self.repeats.lock();
+        let repeats = repeats.at(hour);
+        for sent in elsewhere.into_iter().filter(|sent| sent.hour == hour) {
+            if repeats.sent.len() < MOST_COUNTED {
+                let n = repeats.sent.entry((sent.user, sent.kind)).or_default();
+                *n = n.saturating_add(sent.times);
+            }
+        }
+        let some: Vec<_> = repeats.to_tell.keys().take(most).cloned().collect();
+        let told = some.into_iter().filter_map(|which| {
+            let ((user, kind), times) = repeats.to_tell.remove_entry(&which)?;
+            Some(Sent {
+                user,
+                kind,
+                hour,
+                times,
+            })
+        });
+        told.collect()
     }
 
     fn message(&self, alert: &Alert) -> Result<Message, String> {
@@ -422,6 +489,15 @@ impl Post {
             Self::Here(mailer) => mailer.drain(limit).await,
             #[cfg(target_os = "linux")]
             Self::Porter(porter) => porter.drain(limit).await,
+        }
+    }
+
+    /// See [`Mailer::swap_counts`].
+    pub async fn swap_counts(&self, elsewhere: Vec<Sent>, most: usize) -> Vec<Sent> {
+        match self {
+            Self::Here(mailer) => mailer.swap_counts(elsewhere, most),
+            #[cfg(target_os = "linux")]
+            Self::Porter(porter) => porter.swap_counts(elsewhere, most).await,
         }
     }
 

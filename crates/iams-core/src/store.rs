@@ -68,6 +68,20 @@ pub struct IdleUsers {
     pub last: Option<UserId>,
 }
 
+/// What one instance has told the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceMessage {
+    /// Larger for later ones.
+    pub id: i64,
+    /// The time at the instance that it is from.
+    pub at: u64,
+    /// The store can't make anything of it.
+    pub body: String,
+}
+
+/// Messages between instances are kept for this long, for those that start.
+pub const MESSAGES_KEPT_SECS: u64 = 12 * 60 * 60;
+
 /// How many used refresh tokens of a family are kept. Older ones are recognised
 /// by their [mark](RefreshToken::mark).
 pub const USED_TOKENS_KEPT: u64 = 100;
@@ -79,6 +93,19 @@ pub const ENDED_FAMILY_SECS: u64 = 24 * 60 * 60;
 /// Unfinished sign-ins kept at most. [`PendingAuthorization::progress`] says who
 /// goes if there are more. They are 4 KB each at worst, so 200 MB in memory.
 pub const MOST_PENDING: usize = 50_000;
+
+/// What one of a budget costs, what it holds, and the time, all in milliseconds:
+/// a budget is nothing but the time when it is full again. Whoever takes one puts
+/// that off, and it is empty if it would take longer than the whole.
+pub fn budget_in_ms(most: u32, secs: u64, now: u64) -> (u64, u64, u64) {
+    let whole = secs.saturating_mul(1000);
+    let each = (whole / u64::from(most.max(1))).max(1);
+    (
+        each,
+        each * u64::from(most.max(1)),
+        now.saturating_mul(1000),
+    )
+}
 
 /// Persistence for everything IAMS needs.
 #[async_trait]
@@ -228,8 +255,43 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Remove a request. Only the caller that gets `true` has removed it.
     async fn delete_change_request(&self, id: &str) -> Result<bool, StoreError>;
 
+    // ---- what all instances have to know -------------------------------
+    /// Remember something until then that may happen only once, whichever
+    /// instance it happens at. Whether nobody had before. If somebody had, for the
+    /// same purpose, it may take more than one attempt; an empty purpose is never
+    /// the same.
+    async fn first_time(
+        &self,
+        what: &str,
+        purpose: &str,
+        until: u64,
+        now: u64,
+    ) -> Result<bool, StoreError>;
+    /// Take one from a budget. There are `most` at once, and as many more come in
+    /// evenly within `secs`. If there is none, the answer is in how many seconds
+    /// there will be.
+    async fn spend(
+        &self,
+        budget: &str,
+        most: u32,
+        secs: u64,
+        now: u64,
+    ) -> Result<Option<u64>, StoreError>;
+    /// Leave a message for the other instances.
+    async fn tell_instances(&self, body: &str, now: u64) -> Result<(), StoreError>;
+    /// Messages of all instances after the one with this ID and since that time,
+    /// the oldest first. If there are more than `most`, the latest of them. One
+    /// with a smaller ID may turn up a moment later.
+    async fn told_instances(
+        &self,
+        after: i64,
+        since: u64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError>;
+
     // ---- housekeeping --------------------------------------------------
-    /// Drop expired flows, codes, tokens and requests. Returns how many were removed.
+    /// Drop expired flows, codes, tokens, requests and messages. Returns how many
+    /// were removed.
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError>;
     /// Cheap liveness check of the backend (for readiness probes).
     async fn ping(&self) -> Result<(), StoreError>;

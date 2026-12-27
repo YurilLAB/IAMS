@@ -12,7 +12,7 @@ use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
-use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode, SHARED, Watch, kind_of};
 use iams_oidc::logout::SignOuts;
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
@@ -25,7 +25,6 @@ use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
 use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::isolation::Outside;
-use crate::limits::ChangeBudget;
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::records::{self, Unsigned};
@@ -275,6 +274,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     }
     let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref())
         .watching(NOTABLE)
+        .sharing(SHARED)
         .sorted_by(kind_of);
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
@@ -697,9 +697,16 @@ pub async fn build(
              enough in new browsers"
         );
     }
+    // Several instances can have the same database.
+    let has_others = cfg.storage.backend == Backend::Postgres;
+    let watch = if has_others {
+        let key = authority.watch_key();
+        Watch::among_others(key.map_err(|e| StartupError::Other(e.to_string()))?)
+    } else {
+        Watch::default()
+    };
     let provider = Provider {
-        seen: Arc::default(),
-        watch: Arc::default(),
+        watch: Arc::new(watch),
         breached: screen,
         screened: Arc::default(),
         alerts: mailer
@@ -738,9 +745,10 @@ pub async fn build(
     if sec.rate_limit_per_minute > 0 {
         state = state.with_rate_limit(sec.rate_limit_per_minute, sec.rate_limit_burst);
     }
-    if sec.admin_changes_per_hour > 0 {
-        state.admin_budget = Some(ChangeBudget::new(sec.admin_changes_per_hour));
+    if has_others {
+        state = state.among_others();
     }
+    state.admin_budget = (sec.admin_changes_per_hour > 0).then_some(sec.admin_changes_per_hour);
     state.separate_admin = cfg.server.admin_bind.is_some();
     state.bait = sec.bait;
     state.time_zone = time_zone(cfg);

@@ -9,22 +9,26 @@
 //! other, or have the password of an account that is a decoy.
 //!
 //! What follows is decided in advance, narrow, and ends by itself. People keep
-//! signing in with the browsers they know. All of this is in memory, and each
-//! instance sees what it is asked.
+//! signing in with the browsers they know.
+//!
+//! All of this is in memory. Several instances tell each other every [`Sign`] that
+//! they see, so that each of them has the whole picture a moment later. One that
+//! starts reads what the others have said within the last hours. Which of them
+//! writes to the security contacts is a matter of who is first, see
+//! [`Store::first_time`](iams_core::Store::first_time).
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv6Addr};
 
 use iams_audit::{Event, Outcome, Record};
 use iams_core::model::{Browser, User};
 use iams_core::{StoreError, TenantId, UserId};
-use iams_crypto::{issued, random};
+use iams_crypto::{b64, hash, issued, random};
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{Sender, Typed};
+use crate::authority::{Reported, Sender, Typed};
 use crate::login::{FLOW_RETRIES, MSG_NEEDS_SCRIPT, MSG_PAUSED};
 use crate::{Provider, ProviderError};
 
@@ -63,6 +67,18 @@ const MOST_STOPPED_PER_ACCOUNT: usize = 10;
 const LONGEST_USER_AGENT: usize = 300;
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
+/// Signs that wait to be told. There can only be more of them if the store is
+/// gone.
+const MOST_TO_TELL: usize = 20_000;
+/// It takes others a second or two to hear of something. After this time, somebody
+/// has written to the security contacts.
+const LATE_SECS: u64 = 60;
+/// No instance claims something for longer than this. An attack can't come back
+/// and be over again within that time.
+const LONGEST_CLAIM: u64 = QUIET_SECS / 2;
+/// What other instances say that they have reported, at most, and what they still
+/// have to say so of.
+const MOST_SAID: usize = 10_000;
 /// Two people may well be on the same trip.
 const METHODS_FROM_ONE_ADDRESS: usize = 3;
 
@@ -79,6 +95,75 @@ pub enum NewBrowserCode {
     DuringAttacks,
     /// It is enough.
     Never,
+}
+
+/// Something that says a little about who is at work. Names, browsers and
+/// addresses are numbers that all instances derive in the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sign {
+    /// A wrong password in a browser that is new to the account. If there is no
+    /// account of that name, `typed_in` is that browser.
+    #[allow(missing_docs)]
+    Failed {
+        name: u64,
+        typed_in: Option<u64>,
+        source: Option<String>,
+    },
+    /// Nobody has looked at the password.
+    #[allow(missing_docs)]
+    Refused { name: u64, typed_in: Option<u64> },
+    /// Somebody has signed in.
+    #[allow(missing_docs)]
+    Fine {
+        name: u64,
+        browser: Option<u64>,
+        is_new: bool,
+        source: Option<String>,
+    },
+    /// Nobody does that by mistake.
+    Certain(Certain),
+    /// Somebody has asked for a page that doesn't exist.
+    #[allow(missing_docs)]
+    Wandered { path: u64, source: String },
+    /// Somebody has used a decoy, for which new browsers can't sign in from there
+    /// in this time.
+    #[allow(missing_docs)]
+    Decoy {
+        source: String,
+        from: u64,
+        until: u64,
+    },
+    /// An account that didn't know that source has another way to sign in.
+    #[allow(missing_docs)]
+    MethodAdded { source: String, user: UserId },
+    /// Another instance has noticed an attack, and written to whoever should know.
+    /// It may have seen more than this one.
+    Attack,
+    /// In the same way, it has paused a source.
+    #[allow(missing_docs)]
+    Paused {
+        source: String,
+        from: u64,
+        until: u64,
+    },
+}
+
+/// Signs of an attack that are enough by themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Certain {
+    /// See [`sign::SAME_PASSWORD`].
+    SamePassword,
+    /// See [`sign::DECOY`].
+    Decoy,
+}
+
+impl Certain {
+    fn words(self) -> &'static str {
+        match self {
+            Self::SamePassword => sign::SAME_PASSWORD,
+            Self::Decoy => sign::DECOY,
+        }
+    }
 }
 
 /// What an attack was noticed by.
@@ -136,6 +221,15 @@ pub enum Noticed {
 }
 
 impl Noticed {
+    fn reported(&self) -> Reported {
+        let event = self.event();
+        Reported {
+            action: event.action,
+            source: event.source_ip,
+            target: event.target,
+        }
+    }
+
     /// For the audit log.
     pub fn event(&self) -> Event {
         match self {
@@ -171,6 +265,29 @@ impl Noticed {
                 .target(user)
                 .detail("accounts", accounts),
         }
+    }
+}
+
+/// These are told to other instances, so that they need not report the same.
+pub const SHARED: &[&str] = &[
+    "attack.started",
+    "attack.ended",
+    "attack.source_paused",
+    "attack.methods_added",
+];
+
+/// What to call it, so that only one instance reports it, and for how long. They
+/// notice it within seconds.
+fn once(reported: &Reported) -> (String, u64) {
+    let Reported {
+        action,
+        source,
+        target,
+    } = reported;
+    let what = format!("{action} {source:?} {target:?}");
+    match action.as_str() {
+        "attack.ended" => (what, LONGEST_CLAIM),
+        _ => (what, LATE_SECS),
     }
 }
 
@@ -399,6 +516,11 @@ struct State {
     /// Accounts that got a way to sign in from a browser that they didn't know,
     /// by where that was, and since when.
     methods: HashMap<String, (u64, HashSet<UserId>)>,
+    /// What other instances have reported, and when.
+    said: HashMap<u64, u64>,
+    /// What another one has claimed that it will report, and until when it has
+    /// time to say that it has.
+    unsaid: Vec<(u64, Noticed, u64)>,
 }
 
 impl Default for State {
@@ -412,16 +534,41 @@ impl Default for State {
             proxies: HashSet::new(),
             stopped: Vec::new(),
             methods: HashMap::new(),
+            said: HashMap::new(),
+            unsaid: Vec::new(),
         }
     }
 }
 
 /// Keeps an eye on everything at once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Watch {
     /// Nobody outside can choose names that end up in the same place.
-    hasher: RandomState,
+    key: [u8; 32],
     state: Mutex<State>,
+    /// What the other instances haven't heard yet, if there may be any.
+    to_tell: Option<Mutex<Vec<Sign>>>,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            key: *random::bytes(),
+            state: Mutex::default(),
+            to_tell: None,
+        }
+    }
+}
+
+/// A number for something, by which instances with the same key know it.
+fn id(key: &[u8; 32], parts: &[&[u8]]) -> u64 {
+    let mut text = Vec::new();
+    for part in parts {
+        text.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        text.extend_from_slice(part);
+    }
+    let [a, b, c, d, e, f, g, h, ..] = hash::hmac_sha256(key, &text);
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 impl State {
@@ -532,33 +679,71 @@ fn a_third(threshold: usize) -> usize {
     (threshold / 3).max(2).min(threshold)
 }
 
-impl Watch {
-    fn id(&self, of: impl std::hash::Hash) -> u64 {
-        self.hasher.hash_one(of)
-    }
-
-    fn name(&self, entered: Entered<'_>) -> u64 {
-        self.id((entered.tenant, entered.name))
-    }
-
-    fn browser(&self, visitor: &Visitor) -> Option<u64> {
-        visitor.device.as_ref().map(|cookie| self.id(cookie))
-    }
-
-    /// Somebody has added a way to sign in to an account, from a browser and a
-    /// network that are new to it. If many come from one address within a day, it
-    /// may be that of a fake sign-in page that adds a key of its own to every
-    /// account it gets into.
-    pub fn method_added(&self, user: UserId, ip: Option<&str>, now: u64) -> Option<Noticed> {
-        let mut state = self.state.lock();
-        let source = state.source_of(ip)?;
-        if state.methods.len() >= MOST_NAMES {
-            state.methods.retain(|_, (since, _)| now < *since + DAY);
+impl State {
+    /// Take in one more sign. `threshold` is how many accounts make an attack.
+    fn learn(&mut self, key: &[u8; 32], sign: Sign, threshold: u32, now: u64) -> Vec<Noticed> {
+        let threshold = threshold as usize;
+        match sign {
+            Sign::Failed {
+                name,
+                typed_in,
+                source,
+            } => self.failed(key, name, typed_in, source, threshold, now),
+            Sign::Refused { name, typed_in } => {
+                if let Some(attack) = &mut self.attack {
+                    attack.fail(name, typed_in, a_third(threshold), now);
+                }
+                Vec::new()
+            }
+            Sign::Fine {
+                name,
+                browser,
+                is_new,
+                source,
+            } => {
+                self.fine(name, browser, is_new, source, now);
+                Vec::new()
+            }
+            Sign::Certain(certain) => Vec::from_iter(self.is_certain(certain.words(), now)),
+            Sign::Wandered { path, source } => Vec::from_iter(self.wandered(path, source, now)),
+            Sign::Decoy {
+                source,
+                from,
+                until,
+            } => {
+                let pause = Pause { from, until };
+                Vec::from_iter(self.pause(source, "used a decoy", pause, now))
+            }
+            Sign::MethodAdded { source, user } => {
+                Vec::from_iter(self.method_added(source, user, now))
+            }
+            // Others have said so already.
+            Sign::Attack => {
+                if self.attack.is_none() {
+                    self.fast.advance(now);
+                    self.start(sign::MANY_ACCOUNTS, now);
+                }
+                Vec::new()
+            }
+            Sign::Paused {
+                source,
+                from,
+                until,
+            } => {
+                self.pause(source, "", Pause { from, until }, now);
+                Vec::new()
+            }
         }
-        if state.methods.len() >= MOST_NAMES && !state.methods.contains_key(&source) {
+    }
+
+    fn method_added(&mut self, source: String, user: UserId, now: u64) -> Option<Noticed> {
+        if self.methods.len() >= MOST_NAMES {
+            self.methods.retain(|_, (since, _)| now < *since + DAY);
+        }
+        if self.methods.len() >= MOST_NAMES && !self.methods.contains_key(&source) {
             return None;
         }
-        let (since, accounts) = state.methods.entry(source.clone()).or_default();
+        let (since, accounts) = self.methods.entry(source.clone()).or_default();
         if now >= *since + DAY {
             (*since, *accounts) = (now, HashSet::new());
         }
@@ -571,133 +756,302 @@ impl Watch {
         })
     }
 
-    /// A wrong password, from a browser that is new to that account.
-    /// `threshold` is how many accounts make an attack.
-    pub fn failed(&self, entered: Entered<'_>, threshold: u32, now: u64) -> Vec<Noticed> {
-        let threshold = threshold as usize;
-        if threshold == 0 {
-            return Vec::new();
-        }
-        let id = self.name(entered);
-        let typed_in = self.browser(entered.visitor);
-        let typed_in = typed_in.filter(|_| !entered.is_account);
-        let mut guard = self.state.lock();
-        let state = &mut *guard;
-        let source = state.source_of(entered.visitor.ip.as_deref());
-        let address = source.as_ref().map(|s| self.id(s));
-        for span in [&mut state.fast, &mut state.slow] {
+    fn failed(
+        &mut self,
+        key: &[u8; 32],
+        name: u64,
+        typed_in: Option<u64>,
+        source: Option<String>,
+        threshold: usize,
+        now: u64,
+    ) -> Vec<Noticed> {
+        let address = source.as_ref().map(|s| id(key, &[s.as_bytes()]));
+        for span in [&mut self.fast, &mut self.slow] {
             span.advance(now);
-            span.fail(id, typed_in, address);
+            span.fail(name, typed_in, address);
         }
         let mut noticed = Vec::new();
-        if let Some(attack) = &mut state.attack {
+        if let Some(attack) = &mut self.attack {
             attack.failures += 1;
-            attack.fail(id, typed_in, a_third(threshold), now);
+            attack.fail(name, typed_in, a_third(threshold), now);
         } else {
-            let most = match state.returns(now) {
+            let most = match self.returns(now) {
                 0 => threshold,
                 _ => a_third(threshold),
             };
-            let sign = if state.fast.is_attack(most) {
+            let sign = if self.fast.is_attack(most) {
                 Some(sign::MANY_ACCOUNTS)
             } else {
-                state.slow.is_attack(most).then_some(sign::SLOWLY)
+                self.slow.is_attack(most).then_some(sign::SLOWLY)
             };
-            noticed.extend(sign.map(|sign| state.start(sign, now)));
+            noticed.extend(sign.map(|sign| self.start(sign, now)));
         }
 
-        if let Some(name) = source {
-            let source = state.source(&name, now);
+        if let Some(address) = source {
+            let source = self.source(&address, now);
             if source.failed.len() < MOST_PER_SOURCE {
-                source.failed.insert(id, typed_in);
+                source.failed.insert(name, typed_in);
             }
             // An office behind one address has more people who get in.
             if is_unusual(source.failed.len(), source.fine.len(), NAMES_PER_SOURCE) {
                 let pause = from_now(source.pauses, now);
                 let reason = "wrong passwords for many accounts";
-                noticed.extend(state.pause(name, reason, pause, now));
+                noticed.extend(self.pause(address, reason, pause, now));
             }
         }
         noticed
     }
 
-    /// Nobody has looked at the password. That is no sign of an attack by
-    /// itself: one that is going on goes on with it.
-    pub fn refused(&self, entered: Entered<'_>, threshold: u32, now: u64) {
-        let id = self.name(entered);
-        let typed_in = self.browser(entered.visitor);
-        let typed_in = typed_in.filter(|_| !entered.is_account);
-        if let Some(attack) = &mut self.state.lock().attack {
-            attack.fail(id, typed_in, a_third(threshold as usize), now);
-        }
-    }
-
-    /// Something that nobody does by mistake.
-    pub fn is_attack(&self, sign: &'static str, now: u64) -> Option<Noticed> {
-        let mut state = self.state.lock();
-        if let Some(attack) = &mut state.attack {
+    fn is_certain(&mut self, sign: &'static str, now: u64) -> Option<Noticed> {
+        if let Some(attack) = &mut self.attack {
             attack.goes_on(now);
             return None;
         }
-        state.fast.advance(now);
-        Some(state.start(sign, now))
+        self.fast.advance(now);
+        Some(self.start(sign, now))
     }
 
-    /// Somebody has signed in. `is_new` says whether their browser was.
-    pub fn fine(&self, entered: Entered<'_>, is_new: bool, now: u64) {
-        let id = self.name(entered);
-        let browser = self.browser(entered.visitor);
-        let mut guard = self.state.lock();
-        let state = &mut *guard;
-        for span in [&mut state.fast, &mut state.slow] {
+    fn fine(
+        &mut self,
+        name: u64,
+        browser: Option<u64>,
+        is_new: bool,
+        source: Option<String>,
+        now: u64,
+    ) {
+        for span in [&mut self.fast, &mut self.slow] {
             span.advance(now);
-            span.fine(id, is_new, browser);
+            span.fine(name, is_new, browser);
         }
-        if let Some(attack) = &mut state.attack {
+        if let Some(attack) = &mut self.attack {
             forgive(&mut attack.fresh, browser);
             if is_new {
-                attack.fresh.remove(&id);
-                insert(&mut attack.fine, id, MOST_NAMES);
+                attack.fresh.remove(&name);
+                insert(&mut attack.fine, name, MOST_NAMES);
             }
         }
-        if let Some(source) = state.source_of(entered.visitor.ip.as_deref()) {
-            let source = state.source(&source, now);
+        if let Some(source) = source {
+            let source = self.source(&source, now);
             forgive(&mut source.failed, browser);
             if is_new {
-                source.failed.remove(&id);
-                insert(&mut source.fine, id, MOST_PER_SOURCE);
+                source.failed.remove(&name);
+                insert(&mut source.fine, name, MOST_PER_SOURCE);
             }
         }
     }
 
-    /// Somebody has asked for a page that doesn't exist.
-    pub fn wandered(&self, path: &str, ip: Option<&str>, now: u64) -> Option<Noticed> {
-        let id = self.id(path);
-        let mut state = self.state.lock();
-        let name = state.source_of(ip)?;
-        let source = state.source(&name, now);
+    fn wandered(&mut self, path: u64, name: String, now: u64) -> Option<Noticed> {
+        let source = self.source(&name, now);
         if now >= source.paths_since + WINDOW_SECS {
             source.paths_since = now;
             source.paths.clear();
         }
-        if source.paths.len() < PATHS_PER_SOURCE && !source.paths.contains(&id) {
-            source.paths.push(id);
+        if source.paths.len() < PATHS_PER_SOURCE && !source.paths.contains(&path) {
+            source.paths.push(path);
         }
         if source.paths.len() < PATHS_PER_SOURCE {
             return None;
         }
         let pause = from_now(source.pauses, now);
-        state.pause(name, "looking for pages that don't exist", pause, now)
+        self.pause(name, "looking for pages that don't exist", pause, now)
+    }
+
+    /// The latest pages that somebody there has asked for in vain.
+    fn paths_of(&self, name: &str, now: u64) -> &[u64] {
+        let source = self.sources.get(name);
+        let source = source.filter(|s| now < s.paths_since + WINDOW_SECS);
+        source.map_or(&[], |s| &s.paths)
+    }
+
+    fn ended(&mut self, now: u64) -> Option<Noticed> {
+        let over = self.attack.take_if(|attack| attack.is_over(now))?;
+        self.last = Some((now, over.returns));
+        // That has been told. Whatever comes next counts from here.
+        self.fast = Span::new(WINDOW_SECS);
+        self.slow = Span::new(SLOW_WINDOW_SECS);
+        Some(Noticed::AttackEnded {
+            since: over.since,
+            failures: over.failures,
+        })
+    }
+}
+
+impl Watch {
+    /// For one of several instances. All of them have the same `key`.
+    pub fn among_others(key: [u8; 32]) -> Self {
+        Self {
+            key,
+            state: Mutex::default(),
+            to_tell: Some(Mutex::default()),
+        }
+    }
+
+    /// Whether there may be other instances.
+    pub fn has_others(&self) -> bool {
+        self.to_tell.is_some()
+    }
+
+    fn id(&self, of: &str) -> u64 {
+        id(&self.key, &[of.as_bytes()])
+    }
+
+    fn name(&self, entered: Entered<'_>) -> u64 {
+        let tenant = entered.tenant.as_bytes();
+        id(&self.key, &[tenant, entered.name.as_bytes()])
+    }
+
+    fn browser(&self, visitor: &Visitor) -> Option<u64> {
+        visitor.device.as_ref().map(|cookie| self.id(cookie))
+    }
+
+    /// Where that comes from, if it says anything.
+    fn source(&self, ip: Option<&str>) -> Option<String> {
+        self.state.lock().source_of(ip)
+    }
+
+    fn see(&self, sign: Sign, threshold: u32, now: u64) -> Vec<Noticed> {
+        self.tell(sign.clone());
+        let mut state = self.state.lock();
+        state.learn(&self.key, sign, threshold, now)
+    }
+
+    /// Have the other instances hear of it, if there are any.
+    fn tell(&self, sign: Sign) {
+        if let Some(to_tell) = &self.to_tell {
+            let to_tell = &mut *to_tell.lock();
+            // Anybody can have as many of the first kind as they like.
+            let is_cheap = matches!(sign, Sign::Wandered { .. } | Sign::Refused { .. });
+            let most = MOST_TO_TELL / if is_cheap { 2 } else { 1 };
+            if to_tell.len() < most {
+                to_tell.push(sign);
+            }
+        }
+    }
+
+    /// Up to so many signs that the other instances should hear of now.
+    pub fn to_tell(&self, most: usize) -> Vec<Sign> {
+        let Some(to_tell) = &self.to_tell else {
+            return Vec::new();
+        };
+        let to_tell = &mut *to_tell.lock();
+        let most = most.min(to_tell.len());
+        to_tell.drain(..most).collect()
+    }
+
+    /// Other instances have seen this, at that time, the earliest first. What
+    /// happened long ago is only for whoever has just started: somebody has said
+    /// so already.
+    pub fn hear(
+        &self,
+        told: impl IntoIterator<Item = (u64, Vec<Sign>)>,
+        threshold: u32,
+        now: u64,
+    ) -> Vec<Noticed> {
+        let mut state = self.state.lock();
+        let (mut noticed, mut has_caught_up) = (Vec::new(), false);
+        for (at, signs) in told {
+            let is_news = now < at + LATE_SECS;
+            if !is_news {
+                state.ended(at);
+                has_caught_up = true;
+            }
+            for sign in signs {
+                let new = state.learn(&self.key, sign, threshold, at);
+                if is_news {
+                    noticed.extend(new);
+                }
+            }
+        }
+        if has_caught_up {
+            // An attack that was over a while ago. If it is only just over, that
+            // has yet to be said.
+            state.ended(now.saturating_sub(LATE_SECS));
+        }
+        noticed
+    }
+
+    /// Somebody has added a way to sign in to an account, from a browser and a
+    /// network that are new to it. If many come from one address within a day, it
+    /// may be that of a fake sign-in page that adds a key of its own to every
+    /// account it gets into.
+    pub fn method_added(&self, user: UserId, ip: Option<&str>, now: u64) -> Option<Noticed> {
+        let source = self.source(ip)?;
+        self.see(Sign::MethodAdded { source, user }, 0, now).pop()
+    }
+
+    /// A wrong password, from a browser that is new to that account.
+    /// `threshold` is how many accounts make an attack.
+    pub fn failed(&self, entered: Entered<'_>, threshold: u32, now: u64) -> Vec<Noticed> {
+        if threshold == 0 {
+            return Vec::new();
+        }
+        let typed_in = self.browser(entered.visitor);
+        let sign = Sign::Failed {
+            name: self.name(entered),
+            typed_in: typed_in.filter(|_| !entered.is_account),
+            source: self.source(entered.visitor.ip.as_deref()),
+        };
+        self.see(sign, threshold, now)
+    }
+
+    /// Nobody has looked at the password. That is no sign of an attack by
+    /// itself: one that is going on goes on with it.
+    pub fn refused(&self, entered: Entered<'_>, threshold: u32, now: u64) {
+        if self.state.lock().attack.is_none() {
+            return;
+        }
+        let typed_in = self.browser(entered.visitor);
+        let sign = Sign::Refused {
+            name: self.name(entered),
+            typed_in: typed_in.filter(|_| !entered.is_account),
+        };
+        self.see(sign, threshold, now);
+    }
+
+    /// Something that nobody does by mistake.
+    pub fn is_attack(&self, sign: Certain, now: u64) -> Option<Noticed> {
+        self.see(Sign::Certain(sign), 0, now).pop()
+    }
+
+    /// Somebody has signed in. `is_new` says whether their browser was.
+    pub fn fine(&self, entered: Entered<'_>, is_new: bool, now: u64) {
+        let sign = Sign::Fine {
+            name: self.name(entered),
+            browser: self.browser(entered.visitor),
+            is_new,
+            source: self.source(entered.visitor.ip.as_deref()),
+        };
+        self.see(sign, 0, now);
+    }
+
+    /// Somebody has asked for a page that doesn't exist.
+    pub fn wandered(&self, path: &str, ip: Option<&str>, now: u64) -> Option<Noticed> {
+        let (path, source) = (self.id(path), self.source(ip)?);
+        let mut state = self.state.lock();
+        // Tools ask for the same ones again and again.
+        let known = state.paths_of(&source, now);
+        if known.contains(&path) {
+            return None;
+        }
+        // One page is no news for anybody else.
+        if !known.is_empty() {
+            let source = source.clone();
+            self.tell(Sign::Wandered { path, source });
+        }
+        state.wandered(path, source, now)
     }
 
     /// Somebody has used a decoy. That is never a mistake. New browsers can't
     /// sign in from there for a day, in so many seconds from now.
     pub fn caught(&self, ip: Option<&str>, delay: u64, now: u64) -> Option<Noticed> {
-        let mut state = self.state.lock();
-        let name = state.source_of(ip)?;
-        let from = now + delay;
+        let (source, from) = (self.source(ip)?, now + delay);
         let until = from + DAY;
-        state.pause(name, "used a decoy", Pause { from, until }, now)
+        let sign = Sign::Decoy {
+            source,
+            from,
+            until,
+        };
+        self.see(sign, 0, now).pop()
     }
 
     /// Until when new browsers can't sign in from there.
@@ -706,6 +1060,69 @@ impl Watch {
         let name = state.source_of(ip)?;
         let pause = state.sources.get(&name)?.pause;
         pause.is_on(now).then_some(pause.until)
+    }
+
+    /// A name for the store, where nobody can tell what it stands for, or use it
+    /// before an instance does.
+    pub(crate) fn name_for_store(&self, what: &str) -> String {
+        b64::encode(hash::hmac_sha256(&self.key, what.as_bytes()))
+    }
+
+    /// It is on record at this instance. The key keeper tells the others so, and
+    /// this is what the server knows about it.
+    fn has_said(&self, noticed: Noticed) {
+        match noticed {
+            Noticed::AttackStarted { .. } => self.tell(Sign::Attack),
+            Noticed::SourcePaused {
+                source,
+                from,
+                until,
+                ..
+            } => self.tell(Sign::Paused {
+                source,
+                from,
+                until,
+            }),
+            Noticed::AttackEnded { .. } | Noticed::MethodsAdded { .. } => {}
+        }
+    }
+
+    /// Another instance has this in its audit log.
+    pub fn reported(&self, reported: Reported, at: u64) {
+        let (what, _) = once(&reported);
+        let what = self.id(&what);
+        let state = &mut *self.state.lock();
+        state.unsaid.retain(|(unsaid, ..)| *unsaid != what);
+        if state.said.len() >= MOST_SAID {
+            state.said.retain(|_, before| at < *before + LONGEST_CLAIM);
+        }
+        if state.said.len() < MOST_SAID {
+            state.said.insert(what, at);
+        }
+    }
+
+    /// The security contacts should hear of it from another instance. That one may
+    /// not have come that far, or somebody has made it up in the store: until its
+    /// key keeper says so, this one doesn't rely on it. False if there is no room.
+    fn is_said_elsewhere(&self, noticed: Noticed, now: u64) -> bool {
+        let (what, secs) = once(&noticed.reported());
+        let what = self.id(&what);
+        let state = &mut *self.state.lock();
+        if state.said.get(&what).is_some_and(|at| now < *at + secs) {
+            return true;
+        }
+        let has_room = state.unsaid.len() < MOST_SAID;
+        if has_room {
+            state.unsaid.push((what, noticed, now + LATE_SECS));
+        }
+        has_room
+    }
+
+    /// What nobody has reported in time, though somebody was about to.
+    fn unsaid(&self, now: u64) -> Vec<Noticed> {
+        let unsaid = &mut self.state.lock().unsaid;
+        let late = unsaid.extract_if(.., |(_, _, until)| *until <= now);
+        late.map(|(_, noticed, _)| noticed).collect()
     }
 
     /// This address passes on what others send, so it says nothing about them.
@@ -724,16 +1141,7 @@ impl Watch {
 
     /// Whether an attack has just ended. To be asked now and then.
     pub fn ended(&self, now: u64) -> Option<Noticed> {
-        let mut state = self.state.lock();
-        let over = state.attack.take_if(|attack| attack.is_over(now))?;
-        state.last = Some((now, over.returns));
-        // That has been told. Whatever comes next counts from here.
-        state.fast = Span::new(WINDOW_SECS);
-        state.slow = Span::new(SLOW_WINDOW_SECS);
-        Some(Noticed::AttackEnded {
-            since: over.since,
-            failures: over.failures,
-        })
+        self.state.lock().ended(now)
     }
 
     /// Somebody has entered the right password in a new browser, and has until
@@ -879,14 +1287,41 @@ pub fn kind_of(record: &Record) -> String {
 }
 
 impl Provider {
-    fn note(&self, noticed: impl IntoIterator<Item = Noticed>) -> Result<(), ProviderError> {
+    /// Put it on record. If another instance has noticed the same, only one of them
+    /// writes to the security contacts, and the others only make a note.
+    pub(crate) async fn note(
+        &self,
+        noticed: impl IntoIterator<Item = Noticed>,
+    ) -> Result<(), ProviderError> {
         for noticed in noticed {
             if let Noticed::SourcePaused { source, reason, .. } = &noticed {
                 tracing::info!(source, reason, "no sign-ins with new browsers from there");
             }
-            self.record(noticed.event())?;
+            let event = noticed.event();
+            if self.watch.has_others() {
+                let (what, secs) = once(&noticed.reported());
+                let now = self.now();
+                if !self.is_news(&what, now + secs).await
+                    && self.watch.is_said_elsewhere(noticed.clone(), now)
+                {
+                    let event = Event::new("system", "attack.noticed_elsewhere", event.outcome)
+                        .ip(event.source_ip)
+                        .detail("what", event.action);
+                    self.record(event)?;
+                    continue;
+                }
+            }
+            self.record(event)?;
+            self.watch.has_said(noticed);
         }
         Ok(())
+    }
+
+    /// Other instances have seen this, each at its time.
+    pub async fn hear(&self, told: Vec<(u64, Vec<Sign>)>) -> Result<(), ProviderError> {
+        let threshold = self.config.attack_accounts;
+        let noticed = self.watch.hear(told, threshold, self.now());
+        self.note(noticed).await
     }
 
     /// Whether somebody is trying passwords at this moment.
@@ -935,14 +1370,15 @@ impl Provider {
         }
     }
 
-    pub(crate) fn wrong_password(&self, entered: Entered<'_>) -> Result<(), ProviderError> {
+    pub(crate) async fn wrong_password(&self, entered: Entered<'_>) -> Result<(), ProviderError> {
         let name = entered.name.trim().to_lowercase();
         let entered = Entered {
             name: &name,
             ..entered
         };
         let threshold = self.config.attack_accounts;
-        self.note(self.watch.failed(entered, threshold, self.now()))
+        let noticed = self.watch.failed(entered, threshold, self.now());
+        self.note(noticed).await
     }
 
     /// Nobody has looked at the password.
@@ -956,12 +1392,12 @@ impl Provider {
         self.watch.refused(entered, threshold, self.now());
     }
 
-    /// This was no mistake, see [`sign`].
-    pub(crate) fn is_attack(&self, sign: &'static str) -> Result<(), ProviderError> {
+    /// This was no mistake.
+    pub(crate) async fn is_attack(&self, sign: Certain) -> Result<(), ProviderError> {
         if self.config.attack_accounts == 0 {
             return Ok(());
         }
-        self.note(self.watch.is_attack(sign, self.now()))
+        self.note(self.watch.is_attack(sign, self.now())).await
     }
 
     pub(crate) fn signed_in(&self, user: &User, is_new: bool, visitor: &Visitor) {
@@ -976,22 +1412,26 @@ impl Provider {
     }
 
     /// Somebody has used a decoy, and that is on record.
-    pub(crate) fn caught(&self, ip: Option<&str>) -> Result<(), ProviderError> {
-        self.note(self.watch.caught(ip, 0, self.now()))
+    pub(crate) async fn caught(&self, ip: Option<&str>) -> Result<(), ProviderError> {
+        self.note(self.watch.caught(ip, 0, self.now())).await
     }
 
     /// Somebody has tried a password on a decoy account, and was told that it is
     /// wrong, as for any other. If the next answer were different, they could
     /// tell. So it is a while until their network is paused, and nobody knows
     /// how long.
-    pub(crate) fn caught_with_account(&self, ip: Option<&str>) -> Result<(), ProviderError> {
+    pub(crate) async fn caught_with_account(&self, ip: Option<&str>) -> Result<(), ProviderError> {
         let random = u64::from_be_bytes(*random::bytes());
         let delay = SHORTEST_DELAY + random % (LONGEST_DELAY - SHORTEST_DELAY);
-        self.note(self.watch.caught(ip, delay, self.now()))
+        self.note(self.watch.caught(ip, delay, self.now())).await
     }
 
     /// Whether a secret that is no good was left lying around for thieves.
-    pub(crate) fn is_decoy(&self, secret: &str, sender: &Sender) -> Result<bool, ProviderError> {
+    pub(crate) async fn is_decoy(
+        &self,
+        secret: &str,
+        sender: &Sender,
+    ) -> Result<bool, ProviderError> {
         if issued::carried(secret).is_none() {
             return Ok(false);
         }
@@ -1001,23 +1441,27 @@ impl Provider {
             .check_decoy(secret.to_string(), from, by_other_site)?;
         // Those who opened that page have not been where the decoy was.
         if decoy && !by_other_site {
-            self.caught(sender.ip.as_deref())?;
+            self.caught(sender.ip.as_deref()).await?;
         }
         Ok(decoy)
     }
 
     /// Somebody has asked for a page that doesn't exist.
-    pub fn wandered(&self, path: &str, ip: Option<&str>) -> Result<(), ProviderError> {
+    pub async fn wandered(&self, path: &str, ip: Option<&str>) -> Result<(), ProviderError> {
         if self.config.attack_accounts == 0 {
             return Ok(());
         }
-        self.note(self.watch.wandered(path, ip, self.now()))
+        self.note(self.watch.wandered(path, ip, self.now())).await
     }
 
     /// To be called now and then: end what has gone on for long enough, and tell
     /// people whose password somebody else has.
     pub async fn calm_down(&self) -> Result<(), ProviderError> {
-        self.note(self.watch.ended(self.now()))?;
+        self.note(self.watch.ended(self.now())).await?;
+        for noticed in self.watch.unsaid(self.now()) {
+            self.record(noticed.event())?;
+            self.watch.has_said(noticed);
+        }
         for stopped in self.watch.stopped(self.now()) {
             self.has_stopped(stopped).await?;
         }
@@ -1066,12 +1510,14 @@ impl Provider {
                     self.was_not_told(user.id, told_before).await?;
                 }
             }
-            return self.wrong_password(Entered {
-                tenant: user.tenant_id,
-                name: &user.username,
-                is_account: true,
-                visitor: &stopped.visitor,
-            });
+            return self
+                .wrong_password(Entered {
+                    tenant: user.tenant_id,
+                    name: &user.username,
+                    is_account: true,
+                    visitor: &stopped.visitor,
+                })
+                .await;
         }
         Ok(())
     }
@@ -1271,6 +1717,184 @@ mod tests {
         );
     }
 
+    /// Two instances with the same key, for the same people.
+    fn pair() -> [Site; 2] {
+        let one = Site {
+            watch: Watch::among_others([7; 32]),
+            ..Site::new()
+        };
+        let two = Site {
+            watch: Watch::among_others([7; 32]),
+            ..one
+        };
+        [one, two]
+    }
+
+    fn told(site: &Site, at: u64) -> [(u64, Vec<Sign>); 1] {
+        [(at, site.watch.to_tell(usize::MAX))]
+    }
+
+    fn accounts(noticed: &[Noticed]) -> usize {
+        match noticed {
+            [Noticed::AttackStarted { accounts, .. }] => *accounts,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_others_have_seen_counts_as_if_it_had_been_here() {
+        let [one, two] = pair();
+        assert!(one.attack(0..15, 1000).is_empty() && two.attack(15..28, 1000).is_empty());
+        // Somebody has mistyped their password at the one, and got it right at
+        // the other.
+        assert!(one.fail("bob", "198.51.100.1", 1000).is_empty());
+        two.fine("bob", "198.51.100.1", 1001);
+        let (from_one, from_two) = (told(&one, 1000), told(&two, 1001));
+        let said = serde_json::to_string(&(&from_one, &from_two)).unwrap();
+        assert!(!said.contains("bob") && !said.contains("guess"), "{said}");
+        assert!(one.watch.to_tell(usize::MAX).is_empty(), "told once");
+        assert!(one.watch.hear(from_two, THRESHOLD, 1002).is_empty());
+        // Without that, it would be thirty now.
+        assert!(one.attack(28..29, 1002).is_empty());
+        assert_eq!(accounts(&one.attack(29..30, 1002)), 30);
+
+        // Those who have another key can't tell who is meant.
+        let stranger = Watch::among_others([8; 32]);
+        stranger.hear(from_one, THRESHOLD, 1002);
+        let visitor = at("198.51.100.1");
+        assert_ne!(
+            stranger.name(one.entered("bob", &visitor)),
+            one.watch.name(one.entered("bob", &visitor))
+        );
+        assert_ne!(
+            stranger.name_for_store("attack started"),
+            one.watch.name_for_store("attack started")
+        );
+    }
+
+    #[test]
+    fn whoever_starts_later_catches_up_and_keeps_quiet_about_it() {
+        let [one, two] = pair();
+        assert_eq!(accounts(&one.attack(0..30, 1000)), 30);
+        let said = told(&one, 1000);
+        let soon = 1000 + LATE_SECS;
+        assert!(two.watch.hear(said.clone(), THRESHOLD, soon).is_empty());
+        assert!(two.watch.under_attack(soon));
+        assert_eq!(two.watch.ended(soon), None);
+        let end = 1000 + QUIET_SECS;
+        assert!(two.watch.under_attack(end - 1));
+        assert!(matches!(
+            two.watch.ended(end),
+            Some(Noticed::AttackEnded { since: 1000, .. })
+        ));
+
+        // It is over long ago, which isn't worth a word. But if it comes back on
+        // the same day, that is noticed as early as at the others.
+        let [_, late] = pair();
+        let now = 1000 + 3 * HOUR;
+        assert!(late.watch.hear(said, THRESHOLD, now).is_empty());
+        assert!(!late.watch.under_attack(now));
+        assert_eq!(late.watch.ended(now), None);
+        assert_eq!(accounts(&late.attack(100..110, now)), 10);
+    }
+
+    #[test]
+    fn who_is_paused_elsewhere_is_paused_here() {
+        let [one, two] = pair();
+        let ip = "203.0.113.9";
+        assert!(one.watch.caught(Some(ip), 100, 1000).is_some());
+        let noticed = two.watch.hear(told(&one, 1000), THRESHOLD, 1001);
+        assert_eq!(noticed.len(), 1, "whoever comes first says so");
+        for site in [&one, &two] {
+            assert!(!site.is_paused(ip, 1099) && site.is_paused(ip, 1100));
+        }
+        // One has seen it alone, because the other has only just started.
+        let [one, two] = pair();
+        let paused = one.watch.caught(Some(ip), 0, 1000).unwrap();
+        one.watch.to_tell(usize::MAX);
+        one.watch.has_said(paused);
+        let said = told(&one, 1000);
+        assert!(two.watch.hear(said, THRESHOLD, 1001).is_empty());
+        assert!(two.is_paused(ip, 1001));
+        // A proxy stays one, whatever others make of it.
+        let [_, two] = pair();
+        two.watch.is_a_proxy(ip);
+        one.watch.caught(Some(ip), 0, 1000);
+        two.watch.hear(told(&one, 1000), THRESHOLD, 1001);
+        assert!(!two.is_paused(ip, 1001));
+    }
+
+    #[test]
+    fn a_claim_is_only_good_with_a_word_from_whoever_made_it() {
+        let [one, two] = pair();
+        let started = one.attack(0..30, 1000).pop().unwrap();
+        one.watch.to_tell(usize::MAX);
+        // Before and after it is said.
+        assert!(two.watch.is_said_elsewhere(started.clone(), 1000));
+        two.watch.reported(started.reported(), 1001);
+        assert_eq!(two.watch.unsaid(1000 + HOUR), []);
+        assert!(two.watch.is_said_elsewhere(started.clone(), 1001));
+        assert_eq!(two.watch.unsaid(1000 + HOUR), []);
+        // That was another time.
+        let later = 1001 + LATE_SECS;
+        assert!(two.watch.is_said_elsewhere(started.clone(), later));
+        assert_eq!(two.watch.unsaid(later + LATE_SECS - 1), []);
+        let unsaid = two.watch.unsaid(later + LATE_SECS);
+        assert_eq!(unsaid.first(), Some(&started));
+        assert_eq!(two.watch.unsaid(later + LATE_SECS), []);
+        // Nobody can fill this up to keep something quiet.
+        for n in 0..MOST_SAID {
+            let user = UserId::generate();
+            let source = address(u32::try_from(n).unwrap());
+            let noticed = Noticed::MethodsAdded {
+                source,
+                user,
+                accounts: 3,
+            };
+            assert!(two.watch.is_said_elsewhere(noticed, later));
+        }
+        assert!(!two.watch.is_said_elsewhere(started.clone(), later));
+        for n in 0..2 * MOST_SAID as u64 {
+            let mut other = started.reported();
+            other.target = Some(n.to_string());
+            two.watch.reported(other, later);
+        }
+        assert!(two.watch.state.lock().said.len() <= MOST_SAID);
+    }
+
+    #[test]
+    fn there_is_a_limit_to_what_waits_to_be_told() {
+        let [one, _] = pair();
+        for n in 0..u32::try_from(MOST_TO_TELL).unwrap() {
+            let ip = Some("203.0.113.9");
+            one.watch.wandered(&format!("/{n}"), ip, 1000);
+            one.watch
+                .wandered(&format!("/{n}/"), Some(&address(n)), 1000);
+        }
+        let waiting = || one.watch.to_tell.as_ref().unwrap().lock().len();
+        // Anybody can do that, and it must not keep what matters more out.
+        assert!(waiting() <= MOST_TO_TELL / 2, "{}", waiting());
+        one.fail("bob", "198.51.100.1", 1000);
+        let all = one.watch.to_tell(usize::MAX);
+        assert!(matches!(all.last(), Some(Sign::Failed { .. })));
+        // Somebody who asks for one page that isn't there says nothing.
+        let [one, _] = pair();
+        for _ in 0..10 {
+            one.watch
+                .wandered("/favicon.ico", Some("203.0.113.9"), 1000);
+        }
+        assert!(one.watch.to_tell(usize::MAX).is_empty());
+        for n in 0..10 {
+            one.fail(&format!("user{n}"), &address(n), 1000);
+        }
+        assert_eq!(one.watch.to_tell(7).len(), 7);
+        assert_eq!(one.watch.to_tell(7).len(), 3);
+        // Alone, nobody keeps anything for others.
+        let alone = Site::new();
+        alone.attack(0..100, 1000);
+        assert!(alone.watch.to_tell(usize::MAX).is_empty());
+    }
+
     #[test]
     fn an_office_is_not_paused_for_its_typos() {
         let s = Site::new();
@@ -1465,16 +2089,19 @@ mod tests {
 
     #[test]
     fn what_nobody_does_by_mistake_is_enough() {
-        for sign in [sign::DECOY, sign::SAME_PASSWORD] {
+        for (certain, sign) in [
+            (Certain::Decoy, sign::DECOY),
+            (Certain::SamePassword, sign::SAME_PASSWORD),
+        ] {
             let s = Site::new();
             let started = Noticed::AttackStarted {
                 sign,
                 accounts: 0,
                 addresses: 0,
             };
-            assert_eq!(s.watch.is_attack(sign, 1000), Some(started));
+            assert_eq!(s.watch.is_attack(certain, 1000), Some(started));
             assert!(s.watch.under_attack(1000));
-            assert_eq!(s.watch.is_attack(sign, 2000), None, "it goes on");
+            assert_eq!(s.watch.is_attack(certain, 2000), None, "it goes on");
             assert!(s.watch.under_attack(2000 + QUIET_SECS - 1));
             assert!(!s.watch.under_attack(2000 + QUIET_SECS));
         }

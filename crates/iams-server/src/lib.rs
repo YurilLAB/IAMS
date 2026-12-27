@@ -18,6 +18,7 @@ pub mod hardware;
 pub mod hibp;
 pub mod html;
 pub mod http;
+pub mod instances;
 pub mod isolation;
 pub mod keeper;
 pub mod keystore;

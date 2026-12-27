@@ -180,7 +180,11 @@ impl Admin {
 
     /// Everything a change needs on top of reading: the permission, a recent
     /// sign-in, and room in the hourly budget.
-    pub(super) fn require_change(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
+    pub(super) async fn require_change(
+        &self,
+        s: &Shared,
+        permission: &str,
+    ) -> Result<(), ApiError> {
         self.require(s, permission)?;
         let p = &s.provider;
         if !self
@@ -189,8 +193,10 @@ impl Admin {
         {
             return Err(ApiError::login_required());
         }
-        if let Some(budget) = &s.admin_budget
-            && let Err(wait) = budget.spend(self.auth.user.id)
+        // One for all instances, and it is still there after a restart.
+        let budget = format!("changes of {}", self.auth.user.id);
+        if let Some(most) = s.admin_budget
+            && let Some(wait) = p.store.spend(&budget, most, 3600, p.now()).await?
         {
             p.record(
                 self.event("authz.change_budget_spent", Outcome::Denied)
@@ -199,10 +205,7 @@ impl Admin {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_changes",
-                format!(
-                    "this account has made too many changes; try again in {} s",
-                    wait.as_secs().max(1)
-                ),
+                format!("this account has made too many changes; try again in {wait} s"),
             ));
         }
         Ok(())
@@ -341,7 +344,7 @@ async fn create_user(
     json: Result<Json<CreateUser>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
     let req = body(json)?;
     if !req.roles.is_empty() {
         // Would let a token for one area reach into another.
@@ -401,7 +404,7 @@ async fn disable_user(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
     let before = admin.user_in_tenant(&s, &id).await?;
     if before.id == admin.auth.user.id {
         return Err(ApiError::bad_request("you cannot disable your own account"));
@@ -433,7 +436,7 @@ async fn enable_user(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
     let user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user, true)?;
     admin.open_door(&s, &user, Opening::Enable).await
@@ -456,7 +459,7 @@ async fn keep_for_emergencies(
     json: Result<Json<ForEmergencies>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
     let ForEmergencies { for_emergencies } = body(json)?;
     let before = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &before, false)?;
@@ -503,7 +506,7 @@ async fn assign_role(
     json: Result<Json<AssignRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
-    admin.require_change(&s, builtin::ROLES_ASSIGN)?;
+    admin.require_change(&s, builtin::ROLES_ASSIGN).await?;
     let req = body(json)?;
     let role = admin
         .roles
@@ -590,7 +593,7 @@ async fn create_role(
     json: Result<Json<CreateRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
-    admin.require_change(&s, builtin::ROLES_WRITE)?;
+    admin.require_change(&s, builtin::ROLES_WRITE).await?;
     let req = body(json)?;
     let name = validate::slug(&req.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let permissions = req
@@ -705,7 +708,7 @@ async fn create_client(
     json: Result<Json<CreateClient>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
-    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
     let req = body(json)?;
     let bad = |e: validate::InvalidInput| ApiError::bad_request(e.to_string());
     if req.redirect_uris.is_empty() || req.redirect_uris.len() > 20 {
@@ -816,7 +819,7 @@ async fn unlock_user(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
     let user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user, false)?;
     let user = s.provider.unlock(user.id).await?;
@@ -844,7 +847,7 @@ async fn set_email(
     json: Result<Json<SetEmail>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
-    admin.require_change(&s, builtin::USERS_WRITE)?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
     let req = body(json)?;
     let email = validate::email(&req.email).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let user = admin.user_in_tenant(&s, &id).await?;
@@ -866,7 +869,7 @@ async fn reset_mfa(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_RECOVERY).await?;
-    admin.require_change(&s, builtin::USERS_MFA_RESET)?;
+    admin.require_change(&s, builtin::USERS_MFA_RESET).await?;
     let user = admin.user_in_tenant(&s, &id).await?;
     if user.id == admin.auth.user.id {
         return Err(ApiError::bad_request(
@@ -884,7 +887,7 @@ async fn remove_role(
     Path((id, role_name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
-    admin.require_change(&s, builtin::ROLES_ASSIGN)?;
+    admin.require_change(&s, builtin::ROLES_ASSIGN).await?;
     let role = admin
         .roles
         .iter()
@@ -986,7 +989,7 @@ async fn change_logout_uri(
     json: Result<Json<LogoutUri>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
-    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
     let req = body(json)?;
     let before = s
         .provider
@@ -1043,7 +1046,7 @@ async fn change_networks(
     json: Result<Json<Networks>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
-    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
     let req = body(json)?;
     let before = s
         .provider
@@ -1096,7 +1099,7 @@ async fn change_client_keys(
     json: Result<Json<Jwks>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
-    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
     let (kind, names) = body(json)?.read()?;
     let before = s
         .provider
@@ -1143,7 +1146,7 @@ async fn rotate_client_secret(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
-    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
     let mut client = s
         .provider
         .store

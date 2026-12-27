@@ -19,7 +19,10 @@ use crate::model::{
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
-use crate::store::{ENDED_FAMILY_SECS, LoginGate, Redemption, Store, StoreError, USED_TOKENS_KEPT};
+use crate::store::{
+    ENDED_FAMILY_SECS, LoginGate, MESSAGES_KEPT_SECS, Redemption, Store, StoreError,
+    USED_TOKENS_KEPT,
+};
 
 type S = Arc<dyn Store>;
 
@@ -45,7 +48,11 @@ where
     used_tokens(make().await).await;
     ended_families(make().await).await;
     change_requests(make().await).await;
+    used_once(make().await).await;
+    budgets(make().await).await;
+    messages(make().await).await;
     purge(make().await).await;
+    concurrently_used_and_spent(make().await).await;
     concurrent_single_use(make().await).await;
     concurrent_end_of_a_family(make().await).await;
     concurrent_reservations(make().await).await;
@@ -849,6 +856,111 @@ pub async fn too_many_sign_ins(s: Arc<dyn Store>, most: usize) {
         assert!(kept <= most + most / 50, "{kept} of the second flood");
         assert!(kept >= most / 3, "only {kept} are left");
     }
+}
+
+async fn used_once(s: S) {
+    let first = async |what: &str, purpose: &str, until, now| {
+        s.first_time(what, purpose, until, now).await.unwrap()
+    };
+    assert!(first("a", "", 10, 0).await);
+    assert!(!first("a", "", 99, 5).await);
+    assert!(!first("a", "", 10, 10).await, "until then, and no longer");
+    assert!(first("b", "", 10, 10).await);
+    assert!(first("a", "", 20, 11).await);
+    // For the same purpose, it can take more than one attempt.
+    assert!(first("c", "alice", 10, 0).await);
+    assert!(first("c", "alice", 99, 1).await);
+    assert!(!first("c", "bob", 10, 1).await);
+    assert!(!first("c", "", 10, 1).await);
+    // Which doesn't put off when it is over.
+    assert!(first("c", "bob", 20, 11).await);
+    // Whoever looks after the store has not forgotten anything too early.
+    s.purge_expired(20).await.unwrap();
+    assert!(!first("c", "", 30, 20).await);
+    assert_eq!(s.purge_expired(21).await.unwrap(), 2);
+    assert_eq!(s.purge_expired(21).await.unwrap(), 0);
+    assert!(first("c", "", 30, 21).await);
+}
+
+async fn budgets(s: S) {
+    let spend = async |who: &str, now| s.spend(who, 3, 3600, now).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(spend("alice", 1000).await, None);
+    }
+    assert_eq!(spend("alice", 1000).await, Some(1200));
+    assert_eq!(spend("alice", 1600).await, Some(600));
+    assert_eq!(spend("bob", 1000).await, None, "has one of their own");
+    // They come back one by one, and asking for more in vain costs nothing.
+    assert_eq!(spend("alice", 2199).await, Some(1));
+    assert_eq!(spend("alice", 2200).await, None);
+    assert_eq!(spend("alice", 2200).await, Some(1200));
+    s.purge_expired(2300).await.unwrap();
+    assert_eq!(spend("alice", 2300).await, Some(1100), "not full yet");
+    // Never more than there are at once.
+    s.purge_expired(1_000_000).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(spend("alice", 1_000_000).await, None);
+    }
+    assert!(spend("alice", 1_000_000).await.is_some());
+    // An instance whose clock is behind gets nothing for it.
+    assert!(
+        spend("alice", 999_000)
+            .await
+            .is_some_and(|wait| wait > 1200)
+    );
+    // More than one for each second.
+    for _ in 0..7000 / 100 {
+        assert_eq!(s.spend("many", 7000, 3600, 5).await.unwrap(), None);
+    }
+}
+
+async fn messages(s: S) {
+    let read = async |after, since, most| {
+        let read = s.told_instances(after, since, most).await.unwrap();
+        let ids: Vec<_> = read.iter().map(|m| m.id).collect();
+        assert!(ids.is_sorted_by(|a, b| a < b), "{ids:?}");
+        let bodies = read.into_iter().map(|m| (m.body, m.at));
+        (bodies.collect::<Vec<_>>(), ids.last().copied())
+    };
+    let said = |n: u64| (format!("message {n}"), n);
+    assert_eq!(read(0, 0, 10).await, (vec![], None));
+    for n in 1..=3 {
+        s.tell_instances(&said(n).0, n).await.unwrap();
+    }
+    let (all, last) = read(0, 0, 10).await;
+    assert_eq!(all, [said(1), said(2), said(3)]);
+    let last = last.unwrap();
+    assert_eq!(read(last, 0, 10).await.0, []);
+    assert_eq!(read(last - 1, 0, 10).await.0, [said(3)]);
+    assert_eq!(read(0, 2, 10).await.0, [said(2), said(3)]);
+    assert_eq!(read(0, 0, 2).await.0, [said(2), said(3)], "the latest");
+    s.purge_expired(MESSAGES_KEPT_SECS + 2).await.unwrap();
+    assert_eq!(read(0, 0, 10).await.0, [said(3)]);
+    s.tell_instances("later", 9).await.unwrap();
+    assert!(read(last, 0, 10).await.1.unwrap() > last);
+}
+
+/// At several instances in the same moment.
+async fn concurrently_used_and_spent(s: S) {
+    let tasks = (0..32).map(|n| {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let who = if n % 2 == 0 { "alice" } else { "bob" };
+            (
+                s.first_time("race", "", 100, 10).await.unwrap(),
+                s.first_time("for one", who, 100, 10).await.unwrap(),
+                s.spend("race", 5, 3600, 10).await.unwrap().is_none(),
+            )
+        })
+    });
+    let (mut first, mut for_one, mut spent) = (0, 0, 0);
+    for task in tasks.collect::<Vec<_>>() {
+        let (a, b, c) = task.await.unwrap();
+        first += u32::from(a);
+        for_one += u32::from(b);
+        spent += u32::from(c);
+    }
+    assert_eq!((first, for_one, spent), (1, 16, 5));
 }
 
 async fn purge(s: S) {

@@ -64,9 +64,9 @@ impl Provider {
     /// it. The page tells them nothing. If it is the owner, they have to know
     /// what to do, and if it isn't, they have to know as well.
     pub(crate) async fn tell_that_it_is_off(&self, user: &User, visitor: &Visitor) {
-        let now = self.now();
         let once = format!("password of an account that is off: {}", user.id);
-        if self.alerts.is_some() && self.seen.first_time(&once, now + TELL_AGAIN_SECS, now) {
+        let until = self.now() + TELL_AGAIN_SECS;
+        if self.alerts.is_some() && self.is_news(&once, until).await {
             self.alert(user, AlertKind::TriedWhileOff, visitor).await;
         }
     }

@@ -17,7 +17,6 @@ use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, hash, random};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
 use iams_oidc::authority::Proof;
-use iams_server::limits::ChangeBudget;
 use serde_json::{Value, json};
 
 const AREAS: [&str; 4] = ["users", "recovery", "roles", "clients"];
@@ -354,7 +353,7 @@ async fn an_old_sign_in_can_look_but_not_touch_and_later_not_even_look() {
 #[tokio::test]
 async fn a_hijacked_administrator_cannot_do_much_in_a_hurry() {
     let t = setup_with(|mut s| {
-        s.admin_budget = Some(ChangeBudget::new(4));
+        s.admin_budget = Some(4);
         s
     })
     .await;

@@ -23,7 +23,7 @@ use iams_core::model::{
     Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
-use iams_core::store::{IdleUsers, LoginGate, Redemption, Store, StoreError};
+use iams_core::store::{IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError};
 use iams_core::{TenantId, UserId};
 use iams_oidc::alert::{Alert, AlertSink};
 use parking_lot::Mutex;
@@ -34,6 +34,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use crate::mail::Sent;
 use crate::notices::UnusedAccounts;
 
 /// More than any question needs. It may be an intruder who asks.
@@ -211,6 +212,15 @@ impl Client {
         if let Err(e) = self.ask("unused", found) {
             tracing::error!(error = %e, "cannot write to the security contacts");
         }
+    }
+
+    /// See [`crate::mail::Mailer::swap_counts`].
+    pub async fn swap_counts(&self, elsewhere: Vec<Sent>, most: usize) -> Vec<Sent> {
+        let swapped = self.run("swap_counts", &(elsewhere, most)).await;
+        swapped.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "cannot count e-mails together with other instances");
+            Vec::new()
+        })
     }
 
     /// See [`crate::mail::Mailer::drain`].
@@ -395,6 +405,13 @@ store! {
     change_request(id: &str) -> Option<ChangeRequest> = [String](&id);
     list_change_requests(tenant: TenantId) -> Vec<ChangeRequest> = [TenantId](tenant);
     delete_change_request(id: &str) -> bool = [String](&id);
+    first_time(what: &str, purpose: &str, until: u64, now: u64) -> bool =
+        [String, String, u64, u64](&what, &purpose, until, now);
+    spend(budget: &str, most: u32, secs: u64, now: u64) -> Option<u64> =
+        [String, u32, u64, u64](&budget, most, secs, now);
+    tell_instances(body: &str, now: u64) -> () = [String, u64](&body, now);
+    told_instances(after: i64, since: u64, most: u32) -> Vec<InstanceMessage> =
+        [i64, u64, u32](after, since, most);
     purge_expired(now: u64) -> usize = [u64](now);
     ping() -> () = []();
 }

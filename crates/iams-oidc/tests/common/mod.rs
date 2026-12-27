@@ -217,7 +217,6 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
 
     ask(&authority).open_for_business().unwrap();
     let p = Provider {
-        seen: Arc::default(),
         watch: Arc::default(),
         store,
         authority: authority.clone(),

@@ -11,7 +11,9 @@ use iams_core::model::{
     Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
-use iams_core::{Clock, IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
+use iams_core::{
+    Clock, IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError, TenantId, UserId,
+};
 use iams_crypto::VerifyingKey;
 use parking_lot::Mutex;
 
@@ -345,6 +347,36 @@ impl Store for GuardedStore {
     }
     async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError> {
         self.inner.revoke_user_tokens(user).await
+    }
+
+    async fn first_time(
+        &self,
+        what: &str,
+        purpose: &str,
+        until: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        self.inner.first_time(what, purpose, until, now).await
+    }
+    async fn spend(
+        &self,
+        budget: &str,
+        most: u32,
+        secs: u64,
+        now: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        self.inner.spend(budget, most, secs, now).await
+    }
+    async fn tell_instances(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        self.inner.tell_instances(body, now).await
+    }
+    async fn told_instances(
+        &self,
+        after: i64,
+        since: u64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError> {
+        self.inner.told_instances(after, since, most).await
     }
 
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {

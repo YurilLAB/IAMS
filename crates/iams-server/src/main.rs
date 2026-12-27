@@ -35,6 +35,7 @@ use iams_server::connections::{Connections, Limits};
 use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
+use iams_server::instances::{self, Exchange};
 use iams_server::isolation::{self, Outside};
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
@@ -1282,6 +1283,28 @@ async fn run_server(
             watching.new_accounts.tell(&watching.provider, false).await;
         }
     });
+
+    if state.provider.watch.has_others() {
+        let (state, mailer) = (state.clone(), running.mailer.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(instances::EVERY);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let (mut exchange, mut works) = (Exchange::new(mailer), true);
+            loop {
+                tick.tick().await;
+                let done = exchange.go(&state).await;
+                match &done {
+                    Ok(()) if !works => tracing::info!("other instances can be heard again"),
+                    // Once, and not every second.
+                    Err(e) if works => {
+                        tracing::error!(error = %e, "cannot hear or tell other instances");
+                    }
+                    _ => {}
+                }
+                works = done.is_ok();
+            }
+        });
+    }
 
     let (tidying, mailer) = (state.clone(), running.mailer.clone());
     tokio::spawn(async move {

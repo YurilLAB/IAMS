@@ -159,7 +159,7 @@ impl Provider {
         let claims = match self.verify_access_token(token) {
             Ok(c) => c,
             Err(e) => {
-                self.is_decoy(token, &sender)?;
+                self.is_decoy(token, &sender).await?;
                 return Ok(Err(BearerError::InvalidToken(e)));
             }
         };
@@ -179,7 +179,7 @@ impl Provider {
         }
         // The token is genuine. Whether it was given to the caller is another
         // question.
-        if let Err(e) = self.belongs_to(&claims, token, has_key, &sender) {
+        if let Err(e) = self.belongs_to(&claims, token, has_key, &sender).await? {
             self.report_stolen(&claims, &user, &e, sender.ip).await?;
             return Ok(Err(e));
         }
@@ -199,25 +199,28 @@ impl Provider {
         ADMIN_SCOPES.into_iter().find(|s| claims.has_scope(s))
     }
 
-    fn belongs_to(
+    async fn belongs_to(
         &self,
         claims: &AccessClaims,
         token: &str,
         has_key: bool,
         sender: &Sender,
-    ) -> Result<(), BearerError> {
-        let refused = |e| Err(BearerError::Possession(e));
+    ) -> Result<Result<(), BearerError>, ProviderError> {
+        let refused = |e| Ok(Err(BearerError::Possession(e)));
         match (&claims.cnf, &sender.possession) {
             (Some(cnf), Some(possession)) if has_key => {
                 let now = self.now();
                 let (issuer, admin_url) = (&self.config.issuer, &self.config.admin_url);
-                let proof = possession
-                    .verify(issuer, admin_url.as_deref(), Some(token), now)
-                    .map_err(BearerError::Possession)?;
+                let admin_url = admin_url.as_deref();
+                let proof = match possession.verify(issuer, admin_url, Some(token), now) {
+                    Ok(proof) => proof,
+                    Err(e) => return refused(e),
+                };
                 if proof.key != cnf.jkt {
                     return refused(DpopError::BadSignature);
                 }
-                if !self.seen.first_time(&proof.id, proof.expires, now) {
+                let once = format!("proof {}", proof.id);
+                if !self.is_first(&once, proof.expires).await? {
                     return refused(DpopError::UsedBefore);
                 }
             }
@@ -232,9 +235,9 @@ impl Provider {
             && claims.net.is_some()
             && claims.net != here()
         {
-            return Err(BearerError::Elsewhere);
+            return Ok(Err(BearerError::Elsewhere));
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Someone has a genuine token that isn't theirs. The owner should know,
@@ -262,7 +265,7 @@ impl Provider {
         let once = format!("elsewhere {}", claims.jti);
         let until = claims.exp + self.config.leeway;
         let for_admins = ADMIN_SCOPES.iter().any(|s| claims.has_scope(s));
-        if for_admins && self.seen.first_time(&once, until, self.now()) {
+        if for_admins && self.is_news(&once, until).await {
             let kind = alert::AlertKind::TokenElsewhere;
             self.alert(user, kind, &alert::Visitor::from(ip)).await;
         }

@@ -5,7 +5,6 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
-use iams_core::UserId;
 pub use iams_core::network::Cidr;
 use iams_core::network::canonical;
 use parking_lot::Mutex;
@@ -64,31 +63,13 @@ pub(crate) fn bucket_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Whoever has less than this part of the limit left.
+const WORTH_TELLING: f64 = 0.75;
+
 #[derive(Debug)]
 struct Bucket {
     tokens: f64,
     last: Instant,
-}
-
-/// Changes an administrator may still make. Bounds the damage a hijacked
-/// administrator account (or a runaway script) does before someone notices.
-#[derive(Debug)]
-pub struct ChangeBudget(RateLimiter);
-
-impl ChangeBudget {
-    /// `per_hour` changes at once, regained evenly over an hour.
-    pub fn new(per_hour: u32) -> Self {
-        let mut buckets = RateLimiter::new(1, per_hour);
-        buckets.per_sec = f64::from(per_hour.max(1)) / 3600.0;
-        Self(buckets)
-    }
-
-    /// Spend one change. On refusal, returns how long to wait.
-    pub fn spend(&self, admin: UserId) -> Result<(), Duration> {
-        // User IDs are random 128-bit numbers, as wide as an IPv6 address.
-        let key = IpAddr::V6(Ipv6Addr::from(*admin.as_bytes()));
-        self.0.take(key, Instant::now())
-    }
 }
 
 /// Token-bucket rate limiter keyed by client network.
@@ -98,6 +79,8 @@ pub struct RateLimiter {
     burst: f64,
     max_entries: usize,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    /// Requests that other instances haven't heard of, if there may be any.
+    to_tell: Option<Mutex<HashMap<IpAddr, u32>>>,
 }
 
 impl RateLimiter {
@@ -108,6 +91,44 @@ impl RateLimiter {
             burst: f64::from(burst.max(1)),
             max_entries: 100_000,
             buckets: Mutex::new(HashMap::new()),
+            to_tell: None,
+        }
+    }
+
+    /// Other instances count for the same limit.
+    #[must_use]
+    pub fn among_others(self) -> Self {
+        Self {
+            to_tell: Some(Mutex::default()),
+            ..self
+        }
+    }
+
+    /// How many requests other instances should hear of, from those addresses that
+    /// have sent the most.
+    pub fn to_tell(&self, most: usize) -> HashMap<IpAddr, u32> {
+        let Some(to_tell) = &self.to_tell else {
+            return HashMap::new();
+        };
+        let all = std::mem::take(&mut *to_tell.lock());
+        if all.len() <= most {
+            return all;
+        }
+        let mut all: Vec<_> = all.into_iter().collect();
+        all.sort_unstable_by_key(|(_, requests)| std::cmp::Reverse(*requests));
+        all.into_iter().take(most).collect()
+    }
+
+    /// Another instance has had so many requests from there.
+    pub fn hear(&self, requests: HashMap<IpAddr, u32>) {
+        self.hear_at(requests, Instant::now());
+    }
+
+    fn hear_at(&self, requests: HashMap<IpAddr, u32>, now: Instant) {
+        let mut buckets = self.buckets.lock();
+        for (key, requests) in requests {
+            let bucket = self.bucket(&mut buckets, key, now);
+            bucket.tokens = (bucket.tokens - f64::from(requests)).max(0.0);
         }
     }
 
@@ -120,8 +141,13 @@ impl RateLimiter {
         self.take(bucket_key(ip), now)
     }
 
-    fn take(&self, key: IpAddr, now: Instant) -> Result<(), Duration> {
-        let mut buckets = self.buckets.lock();
+    /// With what it holds now.
+    fn bucket<'a>(
+        &self,
+        buckets: &'a mut HashMap<IpAddr, Bucket>,
+        key: IpAddr,
+        now: Instant,
+    ) -> &'a mut Bucket {
         if buckets.len() >= self.max_entries {
             // Forget clients whose bucket would be full again anyway.
             let full_after = Duration::from_secs_f64(self.burst / self.per_sec);
@@ -137,12 +163,26 @@ impl RateLimiter {
         let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
         b.tokens = (b.tokens + elapsed * self.per_sec).min(self.burst);
         b.last = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(Duration::from_secs_f64((1.0 - b.tokens) / self.per_sec))
+        b
+    }
+
+    fn take(&self, key: IpAddr, now: Instant) -> Result<(), Duration> {
+        let mut buckets = self.buckets.lock();
+        let b = self.bucket(&mut buckets, key, now);
+        if b.tokens < 1.0 {
+            return Err(Duration::from_secs_f64((1.0 - b.tokens) / self.per_sec));
         }
+        b.tokens -= 1.0;
+        // Most people are far from it, and nobody has to hear of them.
+        if let Some(to_tell) = &self.to_tell
+            && b.tokens < self.burst * WORTH_TELLING
+        {
+            let to_tell = &mut *to_tell.lock();
+            if to_tell.len() < self.max_entries {
+                *to_tell.entry(key).or_default() += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -153,22 +193,6 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
-    }
-
-    #[test]
-    fn change_budgets_are_per_administrator() {
-        let b = ChangeBudget::new(3);
-        // Same first 64 bits: an IPv6 rate limit would lump them together.
-        let mut id = [7; 16];
-        let one = UserId::from_slice(&id).unwrap();
-        id[15] = 8;
-        let two = UserId::from_slice(&id).unwrap();
-        for _ in 0..3 {
-            assert!(b.spend(one).is_ok());
-        }
-        let wait = b.spend(one).unwrap_err();
-        assert!(wait > Duration::from_secs(1190) && wait <= Duration::from_secs(1200));
-        assert!(b.spend(two).is_ok());
     }
 
     #[test]
@@ -232,6 +256,36 @@ mod tests {
         // One second later one more request is allowed.
         assert!(rl.check_at(a, t0 + Duration::from_secs(1)).is_ok());
         assert!(rl.check_at(a, t0 + Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn instances_count_together() {
+        let limiter = || RateLimiter::new(60, 20).among_others();
+        let (one, two, t0) = (limiter(), limiter(), Instant::now());
+        let (busy, quiet) = (ip("203.0.113.1"), ip("203.0.113.2"));
+        let ask = |of: &RateLimiter, ip, times| {
+            let allowed = (0..times).filter(|_| of.check_at(ip, t0).is_ok());
+            allowed.count()
+        };
+        // Whoever is far from it is nobody's business.
+        assert_eq!((ask(&one, busy, 12), ask(&one, quiet, 5)), (12, 5));
+        let told = one.to_tell(500);
+        assert_eq!(told, HashMap::from([(busy, 7)]));
+        assert!(one.to_tell(500).is_empty(), "told once");
+        two.hear_at(told, t0);
+        assert_eq!((ask(&two, busy, 30), ask(&two, quiet, 30)), (13, 20));
+
+        // Those who send the most come first, and nobody has to wait for longer
+        // than after a refusal here.
+        assert_eq!(two.to_tell(1), HashMap::from([(quiet, 15)]));
+        one.hear_at(HashMap::from([(busy, 1000)]), t0);
+        assert_eq!(ask(&one, busy, 1), 0);
+        assert!(one.check_at(busy, t0 + Duration::from_secs(1)).is_ok());
+
+        // Alone, there is nobody to tell.
+        let alone = RateLimiter::new(60, 20);
+        ask(&alone, busy, 20);
+        assert!(alone.to_tell(500).is_empty());
     }
 
     #[test]

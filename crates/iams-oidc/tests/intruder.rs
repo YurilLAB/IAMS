@@ -2123,11 +2123,11 @@ async fn only_administrators_give_an_application_another_key() {
         forbidden(change(&web, &with_key, proof));
     }
     assert_eq!(
-        says(&web, &key, "0").unwrap().unwrap(),
+        says(&web, &key, "0").unwrap().unwrap_err(),
         "assertion_without_registered_key"
     );
     let web = change(&web, &with_key, area("clients")).unwrap();
-    assert_eq!(says(&web, &key, "1"), Ok(None));
+    assert!(says(&web, &key, "1").unwrap().is_ok());
     // In the store, that's easy.
     let planted = with_keys(&web, &[&jwk_of(&key), &jwk_of(&mine)]);
     forbidden(says(&planted, &mine, "2"));
@@ -2180,14 +2180,14 @@ async fn only_administrators_give_an_application_another_key() {
     let mut hears = web.clone();
     hears.backchannel_logout_uri = Some("https://app.acme.example/out".into());
     let hears = change(&web, &hears, area("clients")).unwrap();
-    assert_eq!(says(&hears, &key, "3"), Ok(None));
-    assert_eq!(says(&web, &key, "4"), Ok(None));
+    assert!(says(&hears, &key, "3").unwrap().is_ok());
+    assert!(says(&web, &key, "4").unwrap().is_ok());
     // The next one ends the one before, also where the store still has that.
     let newer = change(&hears, &with_keys(&hears, &[&good]), area("clients")).unwrap();
-    assert_eq!(says(&newer, &next, "5"), Ok(None));
+    assert!(says(&newer, &next, "5").unwrap().is_ok());
     for (client, key) in [(&newer, &key), (&hears, &key), (&web, &key)] {
         let why = says(client, key, "6").unwrap();
-        assert_eq!(why.unwrap(), "assertion_with_unknown_key");
+        assert_eq!(why.unwrap_err(), "assertion_with_unknown_key");
     }
 }
 
@@ -2255,7 +2255,7 @@ async fn a_restart_brings_no_old_keys_back() {
     };
     let first = change(&s, &web, &key);
     let used = assertion_of(&s, &first, &key, "one");
-    assert_eq!(says(&s, &first, &used), Ok(None));
+    assert!(says(&s, &first, &used).unwrap().is_ok());
     let second = change(&s, &first, &next);
     let unused = assertion_of(&s, &second, &next, "two");
 
@@ -2263,19 +2263,19 @@ async fn a_restart_brings_no_old_keys_back() {
     s.h.p.authority = Arc::new(s.restarted());
     // Nobody knows any more which ones were used.
     for (client, assertion) in [(&first, &used), (&second, &unused)] {
-        assert!(says(&s, client, assertion).unwrap().is_some());
+        assert!(says(&s, client, assertion).unwrap().is_err());
     }
     assert_eq!(
-        says(&s, &second, &unused).unwrap().unwrap(),
+        says(&s, &second, &unused).unwrap().unwrap_err(),
         "assertion_from_before_the_start"
     );
     let now = assertion_of(&s, &first, &key, "three");
     assert_eq!(
-        says(&s, &first, &now).unwrap().unwrap(),
+        says(&s, &first, &now).unwrap().unwrap_err(),
         "assertion_with_unknown_key"
     );
     let now = assertion_of(&s, &second, &next, "three");
-    assert_eq!(says(&s, &second, &now), Ok(None));
+    assert!(says(&s, &second, &now).unwrap().is_ok());
     // Nor does the secret from before count again.
     let ClientKind::Confidential { secret_hash } = &web.kind else {
         panic!()

@@ -375,11 +375,24 @@ Tracked in the roadmap:
   on at once. The same goes for codes of authenticator apps. Passkeys help.
 - **Malicious software on a computer** takes the cookie by which its browser is known
   along with the password. Then no code is asked for.
-- **What is noticed is kept in memory**, per instance, and lost on restart. That includes
-  attacks and pauses that are going on, right passwords that led nowhere and that the owner
-  hasn't heard of yet, how many codes and alerts an account has got in this hour, and what the
+- **What is noticed is kept in memory.** With the file store, a restart forgets attacks and
+  pauses that are going on, and how many codes and alerts an account has got in this hour. With
+  PostgreSQL, instances tell each other and read that again when they start. In both cases, right
+  passwords that led nowhere and that the owner hasn't heard of yet are forgotten, and what the
   `security_contacts` were to hear of with the next message. The audit log has all of that but the
-  pauses. Behind a load balancer, each instance sees its share of an attack.
+  pauses.
+- **Instances tell each other of an attack a second or two late.** In that time, each of them
+  allows what it would allow alone. Three things stay with the instance that has seen them:
+  many accounts with the same wrong password, because nothing that is made from a password
+  leaves the key keeper; when to write to the `security_contacts` again about the same kind of
+  thing, because whoever can write to the database could otherwise keep them from hearing of it;
+  and who comes first when there are more passwords than can be checked.
+- **An intruder in one of several servers can mislead the others** about what happens outside: have
+  them pause addresses, use up limits, or believe that people sign in who don't, so that an attack
+  looks like an ordinary morning. They can't keep the others from reporting one that is
+  noticed, and none of it opens an account.
+- **Whoever can write to the database can keep instances from hearing each other**, by deleting
+  their messages. Then each defends itself, as before, and each writes to the `security_contacts`.
 - **Whoever can write to the store can open accounts that were held back**, and end pauses after
   wrong passwords. Those marks are counters and not signed. The password is still needed, and
   the key keeper has its own count.
@@ -468,13 +481,9 @@ Tracked in the roadmap:
 - **What the network check can't tell.** Somebody in the administrator's own
   network, or on their computer, passes it. That takes an application with a key,
   and against malicious software on the computer nothing here helps.
-- **Several instances** also each remember the proofs (DPoP) that they have seen. One
-  that was copied on the way could be used once more, for the same request, at
-  another instance, within a minute. The same goes for what an application with a key has
-  signed, for as long as that is good. The application decides that; a minute is usual.
-- **After a restart, a copied request that only reads something can be sent once more**, within
-  a minute, even if it carries a proof (DPoP): the server keeps the list of those itself, and
-  in memory. For tokens and for everything that changes something, the key keeper takes no
+- **With the file store, a copied request that only reads something can be sent once more after a
+  restart**, within a minute, even if it carries a proof (DPoP): the list of those is in
+  memory. PostgreSQL keeps it. For tokens and for everything that changes something, the key keeper takes no
   proof from before the start.
 - **Services without a file.** Before Linux 6.12, and only if IAMS reaches its database through
   a socket file, the porter can also connect to services that have an abstract socket.
@@ -535,13 +544,11 @@ Tracked in the roadmap:
   With it, both can still be fooled, and nobody can tell two accounts of one person
   from two people. New applications, new secrets for them, new accounts and new roles
   still take one.
-- **The change budget is per instance** and starts afresh when IAMS restarts.
+- **With the file store, the change budget starts afresh when IAMS restarts.**
 - **No post-quantum key exchange** on connections to the mail server and Have I
   Been Pwned. Neither carries anything worth decrypting years later.
 - **Passkey attestation is not evaluated**, so IAMS can't enforce particular
   authenticator models.
-- **Rate limits are per instance.** Behind a load balancer, the effective
-  limit is multiplied by the number of instances.
 
 ## Reporting
 

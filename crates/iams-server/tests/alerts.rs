@@ -566,6 +566,50 @@ async fn repeated_sign_ins_cannot_flood_a_mailbox_or_hide_what_matters() {
     assert_eq!(mail.received.lock().len(), 24);
 }
 
+#[tokio::test]
+async fn instances_count_together_what_an_account_gets() {
+    let mail = mail_server(None).await;
+    let config = email_config(mail.port);
+    let ((one, _, clock), (two, ..)) = (lone_mailer(&config), lone_mailer(&config));
+    let bob = UserId::generate();
+    let (sign_in, code) = (
+        || AlertKind::NewSignIn,
+        || AlertKind::SignInCode {
+            code: "123456".to_string().into(),
+        },
+    );
+    let send = |mailer: &Mailer, times, kind: &dyn Fn() -> AlertKind| {
+        let sent = (0..times).filter(|_| mailer.take(some_alert(bob, kind())));
+        sent.count()
+    };
+    assert_eq!(send(&one, 15, &sign_in), 15);
+    assert_eq!(send(&one, 10, &code), 10);
+    let told = one.swap_counts(Vec::new(), 500);
+    assert_eq!(told.len(), 2);
+    assert!(one.swap_counts(Vec::new(), 500).is_empty(), "only once");
+    assert!(two.swap_counts(told.clone(), 500).is_empty(), "not its own");
+    // Together they send as many as one would, and keep some codes for networks
+    // that the owner has signed in from.
+    assert_eq!(send(&two, 30, &sign_in), 5);
+    assert_eq!(send(&two, 30, &code), 5);
+    let at_home = Alert {
+        from_known_network: true,
+        ..some_alert(bob, code())
+    };
+    assert!(two.take(at_home));
+    // A little at a time, if there is much of it.
+    let parts = [(); 3].map(|()| two.swap_counts(Vec::new(), 1).len());
+    assert_eq!(parts, [1, 1, 0]);
+
+    // What was sent in another hour doesn't matter.
+    clock.advance(3600);
+    one.swap_counts(told, 500);
+    assert_eq!(send(&one, 30, &sign_in), 20);
+    for mailer in [&one, &two] {
+        mailer.drain(Duration::from_secs(10)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Too many messages
 // ---------------------------------------------------------------------------

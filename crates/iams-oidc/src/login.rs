@@ -29,7 +29,7 @@ use crate::authority::{
     DECOY, DECOY_BUT_RIGHT, Leak, MailCode, Passwords, Proof, REPEATED, Refusal, Shown, Typed,
     Typing, UNREADABLE, off, reason,
 };
-use crate::defence::{Beyond, Entered, sign};
+use crate::defence::{Beyond, Certain, Entered};
 use crate::passkey::{ContinueForm, PasskeyCreation, PasskeyRequest};
 use crate::queue::{Busy, Turn};
 use crate::{Provider, ProviderError, redirect_with, wrong_or};
@@ -773,16 +773,16 @@ impl Provider {
                         .await?;
                 }
                 if browser == Browser::New {
-                    self.wrong_password(entered)?;
+                    self.wrong_password(entered).await?;
                 }
                 match reason.as_str() {
-                    REPEATED => self.is_attack(sign::SAME_PASSWORD)?,
-                    DECOY => self.caught_with_account(ip.as_deref())?,
+                    REPEATED => self.is_attack(Certain::SamePassword).await?,
+                    DECOY => self.caught_with_account(ip.as_deref()).await?,
                     // Wrong ones may come from a list of usual names. This one
                     // was left somewhere, and somebody has been there.
                     DECOY_BUT_RIGHT => {
-                        self.caught_with_account(ip.as_deref())?;
-                        self.is_attack(sign::DECOY)?;
+                        self.caught_with_account(ip.as_deref()).await?;
+                        self.is_attack(Certain::Decoy).await?;
                     }
                     _ => {}
                 }
@@ -984,7 +984,8 @@ impl Provider {
                     name: &user.username,
                     is_account: true,
                     visitor,
-                })?;
+                })
+                .await?;
             }
         }
         Ok(true)

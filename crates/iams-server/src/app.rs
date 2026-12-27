@@ -22,7 +22,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::created::NewAccounts;
 use crate::http::ApiError;
-use crate::limits::{ChangeBudget, Cidr, RateLimiter};
+use crate::limits::{Cidr, RateLimiter};
 use crate::routes::{account, admin, decoys, oidc, security};
 use crate::{html, http, sites};
 
@@ -43,7 +43,7 @@ pub struct AppState {
     /// Reverse proxies allowed to set `X-Forwarded-For`.
     pub trusted_proxies: Vec<Cidr>,
     /// Limit on changes per administrator (`None` disables).
-    pub admin_budget: Option<ChangeBudget>,
+    pub admin_budget: Option<u32>,
     /// The admin API has a listener of its own ([`admin_router`]) and is not
     /// part of [`router`].
     pub separate_admin: bool,
@@ -94,6 +94,14 @@ impl AppState {
     pub fn with_rate_limit(mut self, per_minute: u32, burst: u32) -> Self {
         self.limiter = Some(RateLimiter::new(per_minute, burst));
         self.page_limiter = Some(RateLimiter::new(per_minute, burst));
+        self
+    }
+
+    /// Requests at other instances count for the same limits.
+    #[must_use]
+    pub fn among_others(mut self) -> Self {
+        self.limiter = self.limiter.map(RateLimiter::among_others);
+        self.page_limiter = self.page_limiter.map(RateLimiter::among_others);
         self
     }
 

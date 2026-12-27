@@ -10,7 +10,7 @@
 //! first, and don't write if nothing changes, because strangers can ask for
 //! that as often as they like; and keep little of what was used.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,12 +26,18 @@ use crate::model::{
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{
-    ENDED_FAMILY_SECS, IdleUsers, LoginGate, MOST_PENDING, Redemption, Store, StoreError,
-    USED_TOKENS_KEPT,
+    ENDED_FAMILY_SECS, IdleUsers, InstanceMessage, LoginGate, MESSAGES_KEPT_SECS, MOST_PENDING,
+    Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
 };
 
 /// Codes are kept this long past expiry so a late replay is still detected.
 const CODE_REPLAY_WINDOW: u64 = 10 * 60;
+
+/// Things that may happen only once are remembered up to this number. Most of
+/// them are requests that carry a signature, and are forgotten after two minutes.
+const MOST_USED: usize = 100_000;
+/// Nobody but tests reads them here: a file is for one instance.
+const MOST_MESSAGES: usize = 10_000;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Durable {
@@ -148,6 +154,12 @@ impl Durable {
 struct Ephemeral {
     pending: HashMap<String, PendingAuthorization>,
     codes: HashMap<String, AuthCode>,
+    /// What it was for, and until when it matters.
+    used: HashMap<String, (String, u64)>,
+    /// When each will be full again, in milliseconds.
+    budgets: HashMap<String, u64>,
+    messages: VecDeque<InstanceMessage>,
+    last_message: i64,
 }
 
 impl Ephemeral {
@@ -746,6 +758,75 @@ impl Store for MemoryStore {
         self.mutate(|d| Ok(d.requests.remove(id).is_some()))
     }
 
+    async fn first_time(
+        &self,
+        what: &str,
+        purpose: &str,
+        until: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let used = &mut self.ephemeral.lock().used;
+        if let Some((before, last)) = used.get(what)
+            && now <= *last
+        {
+            return Ok(before == purpose && !purpose.is_empty());
+        }
+        if used.len() >= MOST_USED {
+            used.retain(|_, (_, last)| now <= *last);
+        }
+        // What doesn't fit in counts as old.
+        if used.len() >= MOST_USED {
+            return Ok(false);
+        }
+        used.insert(what.to_string(), (purpose.to_string(), until));
+        Ok(true)
+    }
+
+    async fn spend(
+        &self,
+        budget: &str,
+        most: u32,
+        secs: u64,
+        now: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let budgets = &mut self.ephemeral.lock().budgets;
+        let (each, whole, now) = budget_in_ms(most, secs, now);
+        let full_at = budgets.get(budget).copied().unwrap_or_default().max(now) + each;
+        if full_at > now + whole {
+            return Ok(Some((full_at - now - whole).div_ceil(1000)));
+        }
+        budgets.insert(budget.to_string(), full_at);
+        Ok(None)
+    }
+
+    async fn tell_instances(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        let e = &mut *self.ephemeral.lock();
+        e.last_message += 1;
+        if e.messages.len() >= MOST_MESSAGES {
+            e.messages.pop_front();
+        }
+        e.messages.push_back(InstanceMessage {
+            id: e.last_message,
+            at: now,
+            body: body.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn told_instances(
+        &self,
+        after: i64,
+        since: u64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError> {
+        let messages = &self.ephemeral.lock().messages;
+        let all = messages.iter().rev();
+        let new = all.filter(|m| m.id > after && m.at >= since);
+        let mut new: Vec<_> = new.take(most as usize).cloned().collect();
+        new.reverse();
+        Ok(new)
+    }
+
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let mut removed = 0;
         {
@@ -755,6 +836,12 @@ impl Store for MemoryStore {
             e.codes
                 .retain(|_, c| c.expires_at.saturating_add(CODE_REPLAY_WINDOW) > now);
             removed += before - (e.pending.len() + e.codes.len());
+            let before = e.used.len() + e.budgets.len() + e.messages.len();
+            e.used.retain(|_, (_, until)| *until >= now);
+            e.budgets.retain(|_, full_at| *full_at > now * 1000);
+            e.messages
+                .retain(|m| m.at.saturating_add(MESSAGES_KEPT_SECS) > now);
+            removed += before - (e.used.len() + e.budgets.len() + e.messages.len());
         }
         // Every minute, and there is rarely anything.
         if !self.durable.read().has_expired(now) {

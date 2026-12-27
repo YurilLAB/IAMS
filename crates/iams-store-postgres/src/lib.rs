@@ -25,7 +25,10 @@ use iams_core::model::{
     Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
-use iams_core::store::{ENDED_FAMILY_SECS, MOST_PENDING, USED_TOKENS_KEPT};
+use iams_core::store::{
+    ENDED_FAMILY_SECS, InstanceMessage, MESSAGES_KEPT_SECS, MOST_PENDING, USED_TOKENS_KEPT,
+    budget_in_ms,
+};
 use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -40,6 +43,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_change_requests.sql")),
     (3, include_str!("../migrations/0003_refresh_families.sql")),
+    (4, include_str!("../migrations/0004_instances.sql")),
 ];
 
 /// What a running server does with each table.
@@ -55,6 +59,9 @@ const RIGHTS: &[(&str, &str)] = &[
     ("refresh_tokens", "SELECT, INSERT, UPDATE, DELETE"),
     ("refresh_families", "SELECT, INSERT, UPDATE, DELETE"),
     ("change_requests", "SELECT, INSERT, DELETE"),
+    ("used_once", "SELECT, INSERT, UPDATE, DELETE"),
+    ("budgets", "SELECT, INSERT, UPDATE, DELETE"),
+    ("instance_messages", "SELECT, INSERT, DELETE"),
 ];
 
 /// Authorization codes are kept this long past expiry so a late replay is
@@ -1120,6 +1127,103 @@ impl Store for PostgresStore {
     }
 
     // ---- housekeeping --------------------------------------------------
+    async fn first_time(
+        &self,
+        what: &str,
+        purpose: &str,
+        until: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        // One statement, so that only one of two at the same moment gets the row.
+        let mine = query(
+            "INSERT INTO used_once (what, purpose, expires_at) VALUES ($1, $2, $3)
+             ON CONFLICT (what) DO UPDATE
+             SET purpose = EXCLUDED.purpose,
+                 expires_at = CASE WHEN used_once.expires_at < $4 THEN EXCLUDED.expires_at
+                                   ELSE used_once.expires_at END
+             WHERE used_once.expires_at < $4
+                OR (used_once.purpose = EXCLUDED.purpose AND used_once.purpose <> '')",
+        )
+        .bind(what)
+        .bind(purpose)
+        .bind(ts(until))
+        .bind(ts(now))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(mine.rows_affected() > 0)
+    }
+
+    async fn spend(
+        &self,
+        budget: &str,
+        most: u32,
+        secs: u64,
+        now: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let (each, whole, now) = budget_in_ms(most, secs, now);
+        let spent = query(
+            "INSERT INTO budgets (name, full_at) VALUES ($1, $2 + $3)
+             ON CONFLICT (name) DO UPDATE SET full_at = GREATEST(budgets.full_at, $2) + $3
+             WHERE GREATEST(budgets.full_at, $2) + $3 <= $2 + $4",
+        )
+        .bind(budget)
+        .bind(ts(now))
+        .bind(ts(each))
+        .bind(ts(whole))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        if spent.rows_affected() > 0 {
+            return Ok(None);
+        }
+        let full_at = query_scalar::<_, i64>("SELECT full_at FROM budgets WHERE name = $1")
+            .bind(budget)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        let full_at = full_at.and_then(|at| u64::try_from(at).ok()).unwrap_or(now);
+        let wait = (full_at.max(now) + each).saturating_sub(now + whole);
+        Ok(Some(wait.div_ceil(1000).max(1)))
+    }
+
+    async fn tell_instances(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        query("INSERT INTO instance_messages (sent_at, body) VALUES ($1, $2)")
+            .bind(ts(now))
+            .bind(body)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn told_instances(
+        &self,
+        after: i64,
+        since: u64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError> {
+        let rows = query(
+            "SELECT id, sent_at, body FROM instance_messages
+             WHERE id > $1 AND sent_at >= $2 ORDER BY id DESC LIMIT $3",
+        )
+        .bind(after)
+        .bind(ts(since))
+        .bind(i64::from(most))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        let messages = rows.iter().rev().map(|row| {
+            let at: i64 = row.try_get("sent_at").map_err(db)?;
+            Ok(InstanceMessage {
+                id: row.try_get("id").map_err(db)?,
+                at: u64::try_from(at).unwrap_or_default(),
+                body: row.try_get("body").map_err(db)?,
+            })
+        });
+        messages.collect()
+    }
+
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let now = ts(now);
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -1137,6 +1241,15 @@ impl Store for PostgresStore {
             ("DELETE FROM refresh_families WHERE expires_at <= $1", now),
             ("DELETE FROM refresh_tokens WHERE expires_at <= $1", now),
             ("DELETE FROM change_requests WHERE expires_at <= $1", now),
+            ("DELETE FROM used_once WHERE expires_at < $1", now),
+            (
+                "DELETE FROM budgets WHERE full_at <= $1",
+                now.saturating_mul(1000),
+            ),
+            (
+                "DELETE FROM instance_messages WHERE sent_at <= $1",
+                now - ts(MESSAGES_KEPT_SECS),
+            ),
         ] {
             removed += query(sql)
                 .bind(cutoff)

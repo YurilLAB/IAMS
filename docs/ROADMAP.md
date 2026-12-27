@@ -58,6 +58,9 @@ property ships with a test proving it.
 - **v0.3, administrators for some hours**: roles that end by themselves, on request or as a rule.
 - **v0.3, applications in their own networks**: a stolen secret or key is no good elsewhere, and
   whoever tries it there gives themselves away.
+- **v0.3, several instances as one**: they share what they notice about an attack, pauses, request
+  limits, the change budget, mail limits and everything that counts once, through PostgreSQL and
+  sealed by the key keepers.
 - **v0.3, fuzzing** of requests, tokens, passkeys and fields, which looks for wrong answers as
   well as for crashes.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
@@ -68,8 +71,9 @@ property ships with a test proving it.
 - Password reset by e-mail with single-use, short-lived tokens.
 - Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
   stop offering it.
-- Share what one instance notices about an attack with the others, and which
-  signed requests of applications were used.
+- Have the key keepers of several instances tell each other who was disabled, signed out or
+  relieved of a role, so that an older version of an account that somebody puts back into the
+  database is refused everywhere.
 - Published container images for x86-64 and ARM64. Prometheus metrics.
 
 ## v0.4: sessions and federation
@@ -80,7 +84,6 @@ property ships with a test proving it.
 - Resource indicators (RFC 8707) so access tokens can target other APIs.
 - Upstream identity providers (OIDC/SAML federation) per tenant.
 - SCIM 2.0 provisioning API.
-- Shared rate-limit state across instances (PostgreSQL or Redis).
 
 ## v0.5: governance
 

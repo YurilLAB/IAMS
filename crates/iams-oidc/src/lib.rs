@@ -343,8 +343,6 @@ pub struct Provider {
     pub breached: Option<Arc<dyn PasswordScreen>>,
     /// Answers from `breached` that are still good.
     pub screened: Arc<screened::Screened>,
-    /// Proofs that have been used, and stolen tokens that were reported.
-    pub seen: Arc<seen::Seen>,
     /// Notices attacks on many accounts at once.
     pub watch: Arc<defence::Watch>,
     /// Where security alerts go, if anywhere.
@@ -362,6 +360,22 @@ impl Provider {
     /// Whether something that somebody did at `at` still counts for `user`.
     pub(crate) fn still_counts(&self, user: &User, at: u64) -> bool {
         user.accepts_token_issued_at(at) && at >= self.config.sign_ins_since
+    }
+
+    /// Whether this is the first time, at any instance, that something happens
+    /// which is worth nothing afterwards. To be remembered until then.
+    pub(crate) async fn is_first(&self, what: &str, until: u64) -> Result<bool, ProviderError> {
+        let what = self.watch.name_for_store(what);
+        Ok(self.store.first_time(&what, "", until, self.now()).await?)
+    }
+
+    /// Whether to tell somebody about it: once, until then. If nobody knows, once
+    /// more is better than never.
+    pub(crate) async fn is_news(&self, what: &str, until: u64) -> bool {
+        self.is_first(what, until).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "cannot tell whether that was reported before");
+            true
+        })
     }
 
     /// Record an audit event. Failure is an error: no audit, no action.

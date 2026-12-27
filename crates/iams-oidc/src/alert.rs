@@ -370,13 +370,13 @@ impl Provider {
     /// event itself is already done and audited.
     pub async fn alert(&self, user: &User, kind: AlertKind, visitor: &Visitor) {
         if kind.waits() {
-            self.note_method(user, visitor);
+            self.note_method(user, visitor).await;
         }
         self.try_alert(user, kind, visitor).await;
     }
 
     /// Notice if one address does that to several accounts.
-    fn note_method(&self, user: &User, visitor: &Visitor) {
+    async fn note_method(&self, user: &User, visitor: &Visitor) {
         let now = self.now();
         let mark = self.network_mark(user, visitor);
         let is_old =
@@ -385,9 +385,8 @@ impl Provider {
             return;
         }
         let ip = visitor.ip.as_deref();
-        if let Some(noticed) = self.watch.method_added(user.id, ip, now)
-            && let Err(e) = self.record(noticed.event())
-        {
+        let noticed = self.watch.method_added(user.id, ip, now);
+        if let Err(e) = self.note(noticed).await {
             tracing::error!(error = %e, "cannot write down what one address does");
         }
     }
@@ -594,7 +593,7 @@ impl Provider {
         let mark = self.network_mark(&user, visitor).unwrap_or_default();
         let is_known = user.known_networks.iter().any(|n| n.fingerprint == mark);
         let (now, once) = (self.now(), format!("code used in {mark} for {id}"));
-        if !is_known && self.seen.first_time(&once, now + MONTH_SECS, now) {
+        if !is_known && self.is_news(&once, now + MONTH_SECS).await {
             let kind = AlertKind::CodeElsewhere {
                 name: client.name.clone(),
                 stopped: false,

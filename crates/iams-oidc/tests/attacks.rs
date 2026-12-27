@@ -550,7 +550,9 @@ async fn an_attack_can_be_ignored() {
     h.p.config.attack_accounts = 0;
     spray(&h, 60).await;
     for n in 0..30 {
-        h.p.wandered(&format!("/{n}.php"), Some(HOME)).unwrap();
+        h.p.wandered(&format!("/{n}.php"), Some(HOME))
+            .await
+            .unwrap();
     }
     assert!(recorded(&h, "attack.started").is_empty());
     assert!(recorded(&h, "attack.source_paused").is_empty());
@@ -616,7 +618,7 @@ async fn looking_for_holes_has_consequences() {
     let (h, _inbox) = site(NewBrowserCode::Never).await;
     for n in 0..20 {
         let path = format!("/backup-{n}.zip");
-        h.p.wandered(&path, Some(SOMEWHERE)).unwrap();
+        h.p.wandered(&path, Some(SOMEWHERE)).await.unwrap();
     }
     let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
     assert_eq!(says(&r), MSG_PAUSED);

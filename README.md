@@ -28,7 +28,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
-| **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
+| **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks and count requests **as one** |
 | **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
@@ -128,6 +128,23 @@ Run several instances against one database by giving each a `data_dir` of its ow
 copies of `master.key` and `signing/`, and nothing else in it. Each keeps its own audit log.
 Start the first one alone: it creates what is in the configuration file. An instance that
 finds a database in use creates and signs nothing.
+
+They defend themselves as one, with nothing to set up:
+
+- **At once, through the database:** a code, a page, a proof of an application with a key and
+  what an application has signed count once, whichever instance gets it. An administrator has one
+  `admin_changes_per_hour` for all of them.
+- **Within a second or two:** signs of an attack, addresses that are paused, requests that
+  count towards `rate_limit_per_minute`, and how much mail an account got in this hour. The
+  key keepers seal and number these messages, so whoever can read or write the database can
+  neither read them nor make one up. An instance that has just started reads those of the last
+  12 hours, so a restart forgets no attack.
+- **One of them writes to the `security_contacts`** about an attack, and the others have
+  `attack.noticed_elsewhere` in their audit logs. If the one that wanted to doesn't say
+  within a minute that it has, another one does.
+
+If these messages don't get through, each of them defends itself. Their clocks should agree to
+a few seconds, as for codes of authenticator apps.
 
 ### Passkeys
 
@@ -1027,6 +1044,12 @@ off people who were there only yesterday.
     IAMS, which wouldn't understand it.
 48. Roles can be [given for some hours](#administrators-for-some-hours). Nothing changes for those that
     people have. An earlier version of IAMS doesn't let anybody in who has been given one with an end.
+49. **Several instances with one database [defend themselves as one](#postgresql).** The new tables
+    come with the first start of the new version, or with `iams prepare-database` if the role
+    of IAMS can't make any. Limits that used to count for each instance now count for all of
+    them: `rate_limit_per_minute`, `admin_changes_per_hour` and the mail that an account can get
+    in an hour. Raise the first two if you had divided them by the number of instances. An
+    instance that hasn't been updated yet neither hears of attacks nor tells.
 
 ### Connect an application
 

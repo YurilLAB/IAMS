@@ -36,6 +36,9 @@ use crate::notices::{MOST_LINES, UnusedAccounts};
 const LEEWAY_SECS: u64 = 5 * 60;
 /// After a token of an administrator was shown, or until that expires.
 const LISTS_FOR_SECS: u64 = 5 * 60;
+/// A month is the longest that anything counts once for, and a day more is
+/// enough.
+const LONGEST_ONCE_SECS: u64 = 32 * 24 * 60 * 60;
 /// The former address of an account hears of what happens there for that long.
 const FORMER_FOR_SECS: u64 = 60 * 60;
 /// So many of them are remembered for one account.
@@ -137,6 +140,20 @@ impl Checks {
                 let now = all.and_then(|all| all.iter().find_map(Value::as_u64));
                 now.map_or(Ok(()), is_now)
             }
+            "first_time" => {
+                let all = arguments(json).map(|(_, _, until, now): (Value, Value, u64, _)| {
+                    is_now(now)?;
+                    // Nothing has to be remembered for longer.
+                    let is_soon = until <= SystemClock.now() + LONGEST_ONCE_SECS;
+                    is_soon.then_some(()).ok_or("remember something for years")
+                });
+                all.unwrap_or(Ok(()))
+            }
+            "spend" => {
+                let now = arguments(json).map(|(_, _, _, now): (Value, Value, Value, _)| now);
+                now.map_or(Ok(()), is_now)
+            }
+            "tell_instances" => arguments(json).map_or(Ok(()), |(_, now): (Value, _)| is_now(now)),
             _ if !self.is_open.load(Ordering::SeqCst) => Ok(()),
             "list_users" | "list_clients" | "list_change_requests" => {
                 arguments(json).map_or(Ok(()), |(tenant,)| self.lists(tenant))
@@ -486,6 +503,21 @@ mod tests {
         async fn send(&self, alert: Alert) -> Result<Option<Alert>, Attempt> {
             self.checks.alert(self.store.as_ref(), alert).await
         }
+    }
+
+    /// Otherwise, whoever has taken over the server could fill the store for good,
+    /// or have what is still needed forgotten.
+    #[tokio::test]
+    async fn what_instances_share_has_the_time_of_now() {
+        let site = site().await;
+        let (now, then) = (site.now, site.now + DAY);
+        let first = |until, now| site.allows("first_time", &("x", "", until, now));
+        assert!(first(now + 60, now) && first(now + 31 * DAY, now));
+        assert!(!first(now + 60, then) && !first(now + 366 * DAY, now));
+        let spend = |now| site.allows("spend", &("changes of alice", 5, 3600, now));
+        assert!(spend(now) && !spend(then) && !spend(1));
+        let tell = |now| site.allows("tell_instances", &("sealed", now));
+        assert!(tell(now) && !tell(then) && !tell(1));
     }
 
     #[tokio::test]

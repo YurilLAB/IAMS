@@ -302,9 +302,9 @@ impl Provider {
             (None, Some(id)) => id.to_string(),
             (None, None) => return Err(OAuthError::invalid_client(false).into()),
         };
-        let fail = |reason: &str, shown: Shown<'_>| -> Result<OAuthClient, TokenError> {
+        let fail = async |reason: &str, shown: Shown<'_>| -> Result<OAuthClient, TokenError> {
             let decoy = match shown {
-                Shown::Secret(secret) => self.is_decoy(&secret, sender)?,
+                Shown::Secret(secret) => self.is_decoy(&secret, sender).await?,
                 Shown::Assertion(_) | Shown::Nothing => false,
             };
             let reason = if decoy { DECOY } else { reason };
@@ -322,28 +322,35 @@ impl Provider {
             {
                 self.check_no_secret(secret, from).await?;
             }
-            return fail("unknown_client", shown);
+            return fail("unknown_client", shown).await;
         };
         match (&client.kind, shown) {
             (ClientKind::Public, Shown::Nothing) => return Ok(client),
-            (ClientKind::Public, shown) => return fail("secret_sent_by_public_client", shown),
+            (ClientKind::Public, shown) => {
+                return fail("secret_sent_by_public_client", shown).await;
+            }
             (ClientKind::Confidential { secret_hash }, Shown::Secret(s)) => {
                 let is_right = self.check_client_secret(&client, secret_hash, &s, from);
                 if !is_right.await? {
-                    return fail("bad_secret", Shown::Secret(s));
+                    return fail("bad_secret", Shown::Secret(s)).await;
                 }
             }
-            (ClientKind::Confidential { .. }, shown) => return fail("missing_secret", shown),
+            (ClientKind::Confidential { .. }, shown) => return fail("missing_secret", shown).await,
             (ClientKind::Keys { .. }, Shown::Assertion(assertion)) => {
                 let asked = self
                     .authority
                     .check_client_assertion(client.clone(), assertion.into());
-                if let Some(why) = asked.map_err(ProviderError::from)? {
-                    return fail(&why, Shown::Nothing);
+                let once = match asked.map_err(ProviderError::from)? {
+                    Ok(once) => once,
+                    Err(why) => return fail(&why, Shown::Nothing).await,
+                };
+                let what = format!("assertion {}", once.what);
+                if !self.is_first(&what, once.until).await? {
+                    return fail("assertion_used_before", Shown::Nothing).await;
                 }
             }
             // A secret from before it had a key, for example.
-            (ClientKind::Keys { .. }, shown) => return fail("missing_assertion", shown),
+            (ClientKind::Keys { .. }, shown) => return fail("missing_assertion", shown).await,
         }
         if !client.may_be_at(from) {
             // Somebody has it who shouldn't. They hear the same as if it were
@@ -355,7 +362,7 @@ impl Provider {
                     .ip(from.map(String::from))
                     .detail("application", &client.name),
             )?;
-            return fail("wrong_network", Shown::Nothing);
+            return fail("wrong_network", Shown::Nothing).await;
         }
         Ok(client)
     }
@@ -548,7 +555,7 @@ impl Provider {
             Redemption::Missing => match self.family_of(presented).await? {
                 Some(t) => Err(t),
                 None => {
-                    self.is_decoy(presented, &sender)?;
+                    self.is_decoy(presented, &sender).await?;
                     return Err(OAuthError::invalid_grant("unknown refresh token").into());
                 }
             },

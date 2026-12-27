@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileExt, MetadataExt, chown, symlink};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, chown, symlink};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,7 @@ use ports::free_port;
 const PASSWORD: &str = "correct-horse-7f3a91c2e8";
 const NEW: &str = "replacement-phrase-c61e90d7";
 const LEAKED: &str = "sunshine and lollipops";
+const WRONG: &str = "Incorrect username or password";
 const FORM: &str = "content-type: application/x-www-form-urlencoded\r\n";
 /// Nobody in particular.
 const ORDINARY_USER: u32 = 65534;
@@ -68,6 +69,9 @@ struct Site {
     started_in: Option<PathBuf>,
     /// Where Alice's mail arrives.
     inbox: Mutex<Inbox>,
+    /// What people type, if that is not the port of this one but that of a load
+    /// balancer.
+    in_front: Option<u16>,
 }
 
 /// Messages, as they were sent.
@@ -115,6 +119,7 @@ impl Site {
             relative_data: false,
             started_in: None,
             inbox: Mutex::default(),
+            in_front: None,
         };
         site.folder("");
         site
@@ -168,7 +173,7 @@ impl Site {
         let config = format!(
             r#"
             [server]
-            issuer = "http://localhost:{port}"
+            issuer = "http://localhost:{in_front}"
             bind = "127.0.0.1:{port}"
             data_dir = {data:?}
             {server}
@@ -191,6 +196,7 @@ impl Site {
             {more}
             "#,
             port = self.port,
+            in_front = self.in_front.unwrap_or(self.port),
             server = self.server,
             sections = self.sections,
             more = self.more,
@@ -409,6 +415,26 @@ impl Site {
         );
         let tokens = self.send("POST", "/token", FORM, &exchange).json();
         Ok(tokens["access_token"].as_str().unwrap().to_string())
+    }
+
+    /// Somebody tries a password for `user{n}`, each from an address of their own,
+    /// and without encrypting it.
+    fn guess(&self, n: u8) -> Reply {
+        let from = format!("x-forwarded-for: 192.0.2.{n}\r\n");
+        let page = self.send(
+            "GET",
+            "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+             &scope=openid&code_challenge_method=S256\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            &from,
+            "",
+        );
+        let cookie = page.header("set-cookie").unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
+        let login = format!("pending={flow}&username=user{n}&password=Summer2026!");
+        let headers = format!("cookie: {cookie}\r\n{FORM}{from}");
+        self.send("POST", "/login", &headers, &login)
     }
 
     fn account(&self, path: &str, token: &str, body: &Value) -> Reply {
@@ -2542,28 +2568,10 @@ fn an_attack_is_noticed_and_reported() {
         });
         mail.replace("=\n", "")
     };
-    let form = "content-type: application/x-www-form-urlencoded\r\n";
+    let form = FORM;
     for n in 0..30 {
-        let from = format!("x-forwarded-for: 192.0.2.{n}\r\n");
-        let page = site.send(
-            "GET",
-            "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
-             &scope=openid&code_challenge_method=S256\
-             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-            &from,
-            "",
-        );
-        let cookie = page.header("set-cookie").unwrap();
-        let cookie = cookie.split(';').next().unwrap().to_string();
-        let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
-        let login = format!("pending={flow}&username=user{n}&password=Summer2026!");
-        let headers = format!("cookie: {cookie}\r\n{form}{from}");
-        let r = site.send("POST", "/login", &headers, &login);
-        assert!(
-            r.body.contains("Incorrect username or password"),
-            "{}",
-            r.body
-        );
+        let r = site.guess(n);
+        assert!(r.body.contains(WRONG), "{}", r.body);
     }
     let mail = told("somebody is trying passwords");
     assert!(
@@ -2607,6 +2615,126 @@ fn an_attack_is_noticed_and_reported() {
     assert_eq!(site.count("decoy.used", "denied"), 1);
     let (ok, said) = site.run(&["audit", "verify"]);
     assert!(ok, "{said}");
+}
+
+/// Two servers with one database, behind a load balancer that sends everybody to
+/// the one or the other. Each has a key keeper and a porter of its own. They also
+/// share the limit on requests, which would be in the way here.
+#[test]
+fn two_servers_defend_themselves_as_one() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let schema = format!("iso{}", unique());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\nrate_limit_per_minute = 0\n{}security_contacts = [\"it@acme.example\"]\n",
+        email(smtp)
+    );
+    let site = |in_front| {
+        let mut site = Site::new("trusted_proxies = [\"127.0.0.1\"]", &sections);
+        site.in_front = in_front;
+        site.env.insert("DB".into(), url.clone());
+        *site.inbox.lock().unwrap() = inbox.clone();
+        site
+    };
+    let one = site(None);
+    let two = site(Some(one.port));
+    let first = one.start();
+    // As the README says.
+    two.folder("data");
+    two.folder("data/signing");
+    let copy = |name: &str| {
+        let copy = two.file(
+            &format!("data/{name}"),
+            fs::read(one.data().join(name)).unwrap(),
+        );
+        fs::set_permissions(copy, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    copy("master.key");
+    for key in fs::read_dir(one.data().join("signing")).unwrap().flatten() {
+        copy(&format!("signing/{}", key.file_name().to_str().unwrap()));
+    }
+    let second = two.start();
+    let subjects = |what: &str| {
+        let inbox = inbox.lock().unwrap();
+        inbox.iter().filter(|m| m.contains(what)).count()
+    };
+
+    // Somebody with Alice's password asks for codes. Fifteen in an hour are for
+    // networks that are new to her, wherever they come from.
+    let ask = |site: &Site| {
+        let (page, _) = site.type_password("app", "iams:account", "alice", PASSWORD, "");
+        page.body.contains("/login/code")
+    };
+    for _ in 0..12 {
+        assert!(ask(&one));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    let more = (0..12).filter(|_| ask(&two)).count();
+    assert_eq!(more, 3);
+    wait_for("all codes", || (subjects("Code: ") == 15).then_some(()));
+
+    // Thirty accounts from thirty addresses, half of them here. For a while, the
+    // servers can't tell each other, but nothing of it is lost.
+    let rename = |from: &str, to: &str| {
+        let renamed = sql(&url, &format!("ALTER TABLE {schema}.{from} RENAME TO {to}"));
+        renamed.unwrap();
+    };
+    rename("instance_messages", "gone");
+    for n in 0..30 {
+        let r = [&one, &two][usize::from(n % 2)].guess(n);
+        assert!(r.body.contains(WRONG), "{}", r.body);
+    }
+    for running in [&first, &second] {
+        running.says("cannot hear or tell other instances");
+    }
+    rename("gone", "instance_messages");
+    for running in [&first, &second] {
+        running.says("other instances can be heard again");
+        let complaints = running.log().matches("cannot hear or tell").count();
+        assert_eq!(complaints, 1);
+    }
+    // Both have noticed it.
+    let is_careful = |site: &Site| site.guess(100).body.contains("Turn on JavaScript");
+    for site in [&one, &two] {
+        wait_for("attack", || is_careful(site).then_some(()));
+    }
+    let trying = "Subject: IAMS: somebody is trying passwords";
+    wait_for("mail", || (subjects(trying) > 0).then_some(()));
+
+    // One of them goes down, and knows about it when it is back.
+    let log = second.stop_after_attacks();
+    assert!(!log.contains("the server tried something"), "{log}");
+    let second = two.start();
+    wait_for("attack", || is_careful(&two).then_some(()));
+    // What another one was going to say would have been said by now.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(subjects(trying), 1);
+    first.stop();
+    second.stop();
+    let count = |action, outcome| one.count(action, outcome) + two.count(action, outcome);
+    assert_eq!(count("attack.started", "failure"), 1);
+    // By the other one, and once more by the one that had to catch up.
+    assert_eq!(count("attack.noticed_elsewhere", "failure"), 2);
+    for site in [&one, &two] {
+        let (ok, said) = site.run(&["audit", "verify"]);
+        assert!(ok, "{said}");
+    }
+
+    // Nobody can read in the database who was where.
+    let said = sql(
+        &url,
+        &format!("SELECT body FROM {schema}.instance_messages"),
+    );
+    let said = said.unwrap();
+    assert!(said.lines().count() >= 3);
+    for secret in ["192.0.2", "user1", "sign_in_code"] {
+        assert!(!said.contains(secret), "{secret}");
+    }
+    sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
 }
 
 /// Somebody does the same harmless thing hundreds of times. What matters is told

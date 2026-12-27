@@ -392,7 +392,7 @@ async fn approve(
             "you asked for this yourself; somebody else has to approve it",
         ));
     }
-    admin.require_change(&s, area(change).1)?;
+    admin.require_change(&s, area(change).1).await?;
     match (change, given(change, &admin.roles)) {
         (Opening::Role { until, .. }, Some(role)) => {
             still_to_come(&s, *until)?;

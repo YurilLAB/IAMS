@@ -26,4 +26,4 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use ids::{RoleId, TenantId, UserId};
 pub use memory::MemoryStore;
 pub use permission::Permission;
-pub use store::{IdleUsers, LoginGate, Redemption, Store, StoreError};
+pub use store::{IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError};

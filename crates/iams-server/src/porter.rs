@@ -429,6 +429,12 @@ impl Porter {
                 self.unused.lock().add(&found, more, &zone);
                 result(&())
             }
+            "swap_counts" => {
+                let (Some(mailer), Some((elsewhere, most))) = (mailer, arguments(json)) else {
+                    return Ok(None);
+                };
+                result(&mailer.swap_counts(elsewhere, most))
+            }
             "drain" => {
                 let (Some(mailer), Some(millis)) = (mailer, arguments(json)) else {
                     return Ok(None);
