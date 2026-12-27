@@ -87,11 +87,11 @@ proptest! {
         let mut user = User::new(home, "u".into(), 0);
         if assigned { user.roles.insert(role.id); }
         if !active { user.status = UserStatus::Disabled; }
-        let allowed = rbac::authorize(&user, &[role], home, &required).is_allowed();
+        let allowed = rbac::authorize(&user, &[role], home, &required, 0).is_allowed();
         let expected = same_tenant && assigned && active && grants.iter().any(|g| g.grants(&required));
         prop_assert_eq!(allowed, expected);
         // And never in a foreign tenant.
-        prop_assert!(!rbac::authorize(&user, &[], TenantId::generate(), &required).is_allowed());
+        prop_assert!(!rbac::authorize(&user, &[], TenantId::generate(), &required, 0).is_allowed());
     }
 
     /// However attempts interleave, failures since the last complete sign-in

@@ -75,6 +75,8 @@ pub struct Rules {
     admin_requires_passkey: bool,
     admin_requires_dpop: bool,
     admin_requires_approval: bool,
+    /// See [`ProviderConfig::admin_role_max`].
+    admin_role_max: u64,
     admin_same_network: SameNetwork,
     localhost_codes: LocalhostCodes,
     admin_idle_max: u64,
@@ -118,6 +120,7 @@ impl Rules {
             admin_requires_passkey: config.admin_requires_passkey,
             admin_requires_dpop: config.admin_requires_dpop,
             admin_requires_approval: config.admin_requires_approval,
+            admin_role_max: config.admin_role_max,
             admin_same_network: config.admin_same_network,
             localhost_codes: config.localhost_codes,
             admin_idle_max: config.admin_idle_max,
@@ -331,7 +334,7 @@ impl About<'_> {
             Change::TotpRemoved | Change::PasskeyRemoved | Change::RecoveryCodesCleared => {
                 what == "mfa/reset"
             }
-            Change::RoleGiven(_) => what == "roles",
+            Change::RoleGiven(_) | Change::RoleLent(..) => what == "roles",
             Change::RoleTaken(id) => what.strip_prefix("roles/").is_some_and(|role| {
                 let named = |r: &Role| r.id == *id && r.name == role;
                 role == id.to_string() || roles.iter().any(named)
@@ -352,14 +355,6 @@ impl About<'_> {
             Self::Approval(id) => format!("approval of {id}"),
         }
     }
-}
-
-/// Whether somebody with this role can change anything in IAMS itself, or read
-/// what others can't.
-fn opens_the_admin_api(role: &Role) -> bool {
-    let all = builtin::ALL.iter().flat_map(|p| Permission::parse(p));
-    all.into_iter()
-        .any(|p| role.permissions.iter().any(|has| has.covers(&p)))
 }
 
 /// What has changed about an application, for the audit log and in the address of
@@ -2372,7 +2367,8 @@ impl LocalAuthority {
             return Err(Refusal::Expired);
         }
         let permission = Permission::parse(permission).expect("built in");
-        if !rbac::authorize(&caller.user, &caller.roles, claims.tid, &permission).is_allowed() {
+        let (user, roles, now) = (&caller.user, &caller.roles, self.now());
+        if !rbac::authorize(user, roles, claims.tid, &permission, now).is_allowed() {
             return Err(Refusal::forbidden("do what an administrator may not do"));
         }
         if let Some(most) = budget {
@@ -2384,11 +2380,12 @@ impl LocalAuthority {
         Ok(())
     }
 
-    /// The caller must hold every permission that `roles` add up to.
+    /// The caller must hold every permission that `roles` add up to, and still at
+    /// that Unix time.
     fn check_covers<'a>(
-        &self,
         caller: &Caller,
-        roles: impl IntoIterator<Item = &'a iams_core::RoleId>,
+        roles: impl IntoIterator<Item = &'a RoleId>,
+        at: u64,
     ) -> Result<(), Refusal> {
         for id in roles {
             let known = caller.roles.iter().find(|r| r.id == *id);
@@ -2396,11 +2393,27 @@ impl LocalAuthority {
             let role = known.ok_or_else(|| Refusal::forbidden("hide a role"))?;
             let tenant = caller.user.tenant_id;
             let wanted = role.permissions.iter();
-            if rbac::first_uncovered(&caller.user, &caller.roles, tenant, wanted).is_some() {
+            if rbac::first_uncovered(&caller.user, &caller.roles, tenant, wanted, at).is_some() {
                 return Err(Refusal::forbidden(
                     "reach further than an administrator may",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Whether administrators may give this role to somebody, until then or for
+    /// good.
+    fn may_give(&self, caller: &Caller, id: RoleId, until: Option<u64>) -> Result<(), Refusal> {
+        Self::check_covers(caller, [&id], rbac::last_second(until))?;
+        let most = self.rules.read().admin_role_max;
+        let latest = self.now().saturating_add(most);
+        let is_for_admins = |r: &Role| r.id == id && rbac::is_for_admins(r);
+        if most > 0
+            && until.is_none_or(|end| end > latest)
+            && caller.roles.iter().any(is_for_admins)
+        {
+            return Err(Refusal::forbidden("make an administrator for that long"));
         }
         Ok(())
     }
@@ -2612,6 +2625,7 @@ impl LocalAuthority {
         if now.saturating_sub(request.at) >= APPROVAL_TTL_SECS
             || request.at < self.rules.read().sign_ins_since
             || (request.serial, request.by_serial) != (user.card.serial, asked_by.card.serial)
+            || asked_by.role_has_ended(request.at, now)
         {
             return Err(Refusal::Outdated);
         }
@@ -2673,14 +2687,16 @@ impl LocalAuthority {
         if target.tenant_id != claims.tid {
             return too_far();
         }
+        let now = self.now();
         let all = |ok: fn(&Change) -> bool| changes.iter().all(ok);
         if claims.has_scope(SCOPE_ADMIN_ROLES) {
             self.check_admin(caller, claims, SCOPE_ADMIN_ROLES, builtin::ROLES_ASSIGN)?;
             for change in changes {
                 match change {
-                    Change::RoleGiven(role) => self.check_covers(caller, [role])?,
+                    Change::RoleGiven(role) => self.may_give(caller, *role, None)?,
+                    Change::RoleLent(role, end) => self.may_give(caller, *role, Some(*end))?,
                     // The account's other roles matter, too.
-                    Change::RoleTaken(_) => self.check_covers(caller, &target.roles)?,
+                    Change::RoleTaken(_) => Self::check_covers(caller, target.roles_at(now), now)?,
                     Change::PreviousPasswordExpired => {}
                     _ => return too_far(),
                 }
@@ -2722,7 +2738,12 @@ impl LocalAuthority {
             return too_far();
         }
         self.check_admin(caller, claims, scope, permission)?;
-        self.check_covers(caller, &target.roles)
+        Self::check_covers(caller, target.roles_at(now), now)?;
+        let opens = changes.iter().any(Change::opens_a_door);
+        match rbac::out_of_reach(&caller.user, &caller.roles, target, opens, now) {
+            Some(_) => Err(Refusal::forbidden("become an administrator for longer")),
+            None => Ok(()),
+        }
     }
 
     /// An administrator who may do this, for records other than accounts.
@@ -2871,12 +2892,19 @@ impl LocalAuthority {
         else {
             return None;
         };
-        let is_for_admins = |role: &&Role| {
-            changes.contains(&Change::RoleGiven(role.id))
-                && is_genuine(self.records_key(), *role)
-                && opens_the_admin_api(role)
-        };
-        let role = caller.roles.iter().find(is_for_admins)?;
+        // For how long is said below.
+        let given = changes.iter().find_map(|change| {
+            let (id, end) = match change {
+                Change::RoleGiven(id) => (id, None),
+                Change::RoleLent(id, end) => (id, Some(*end)),
+                _ => return None,
+            };
+            let is_it = |role: &&Role| {
+                role.id == *id && is_genuine(self.records_key(), *role) && rbac::is_for_admins(role)
+            };
+            Some((caller.roles.iter().find(is_it)?, end))
+        });
+        let (role, end) = given?;
         let event = Event::new(
             caller.user.id.to_string(),
             ADMINISTRATOR_ADDED,
@@ -2887,6 +2915,13 @@ impl LocalAuthority {
         .detail("by", &caller.user.username)
         .detail("username", &user.username)
         .detail("role", &role.name);
+        let event = match end {
+            Some(end) => {
+                let hours = end.saturating_sub(self.now()).div_ceil(3600);
+                event.detail("hours", hours)
+            }
+            None => event,
+        };
         Some(match proof {
             Proof::Approval { asked_by, .. } => event.detail("asked_by", &asked_by.username),
             _ => event,
@@ -2961,8 +2996,9 @@ impl LocalAuthority {
             let caller = self.administrator(&proof, &About::New("roles"), scope, permission)?;
             let tenant = caller.user.tenant_id;
             let wanted = role.permissions.iter();
+            let (user, roles, now) = (&caller.user, &caller.roles, self.now());
             if role.tenant_id != tenant
-                || rbac::first_uncovered(&caller.user, &caller.roles, tenant, wanted).is_some()
+                || rbac::first_uncovered(user, roles, tenant, wanted, now).is_some()
             {
                 return Err(Refusal::forbidden(
                     "reach further than an administrator may",

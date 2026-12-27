@@ -415,6 +415,7 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.admin_requires_passkey = sec.admin_require_passkey;
     pc.admin_requires_dpop = sec.admin_require_dpop;
     pc.admin_requires_approval = sec.admin_require_approval;
+    pc.admin_role_max = u64::from(sec.admin_role_max_hours) * 3600;
     pc.admin_idle_max = sec.admin_idle_max_secs;
     pc.admin_url.clone_from(&cfg.server.admin_url);
     pc.app_ports.clone_from(&cfg.server.app_ports);

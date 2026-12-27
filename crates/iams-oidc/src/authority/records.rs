@@ -4,7 +4,7 @@
 //! and what they may do. Counters, last-used times and the like are left out:
 //! they change with every sign-in, and lying about them gets nobody in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use iams_core::model::{
@@ -73,6 +73,8 @@ struct UserFacts<'a> {
     totp_counts_from: u64,
     #[serde(skip_serializing_if = "is_zero")]
     codes_count_from: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    role_ends: &'a BTreeMap<RoleId, u64>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -134,6 +136,7 @@ impl Record for User {
             browsers_since: self.browsers_since,
             totp_counts_from: totp.map_or(0, |t| t.counts_from),
             codes_count_from: self.mfa.codes_count_from,
+            role_ends: &self.role_ends,
         };
         message("user", serial, &facts)
     }
@@ -275,6 +278,8 @@ pub(super) enum Change {
     ForEmergencies,
     NotForEmergencies,
     RoleGiven(RoleId),
+    /// Until this Unix time.
+    RoleLent(RoleId, u64),
     RoleTaken(RoleId),
     TotpAdded,
     TotpRemoved,
@@ -292,6 +297,7 @@ pub(super) enum Change {
 
 impl Change {
     pub(super) const ROLE_GIVEN: &str = "role given: ";
+    pub(super) const ROLE_LENT: &str = "role given until ";
     pub(super) const ROLE_TAKEN: &str = "role taken: ";
 
     /// Whether this closes a door. An older version of the account would open
@@ -330,6 +336,7 @@ impl Change {
                 | Self::RecoveryCodesCleared
                 | Self::Email
                 | Self::RoleGiven(_)
+                | Self::RoleLent(..)
                 | Self::Enabled
         )
     }
@@ -348,6 +355,7 @@ impl fmt::Display for Change {
             Self::ForEmergencies => "kept for emergencies",
             Self::NotForEmergencies => "no longer kept for emergencies",
             Self::RoleGiven(id) => return write!(f, "{}{id}", Self::ROLE_GIVEN),
+            Self::RoleLent(id, end) => return write!(f, "{}{end}: {id}", Self::ROLE_LENT),
             Self::RoleTaken(id) => return write!(f, "{}{id}", Self::ROLE_TAKEN),
             Self::TotpAdded => "authenticator app added",
             Self::TotpRemoved => "authenticator app removed",
@@ -441,11 +449,27 @@ pub(super) fn changes(
         note(after.for_emergencies, Change::ForEmergencies);
         note(!after.for_emergencies, Change::NotForEmergencies);
     }
-    for role in after.roles.difference(&before.roles) {
-        note(true, Change::RoleGiven(*role));
+    if after.role_ends.keys().any(|r| !after.roles.contains(r)) {
+        return Err("end a role that nobody has");
     }
-    for role in before.roles.difference(&after.roles) {
-        note(true, Change::RoleTaken(*role));
+    for role in before.roles.union(&after.roles).copied() {
+        let end = |u: &User| {
+            let has = u.roles.contains(&role);
+            has.then(|| u.role_ends.get(&role).copied())
+        };
+        let (had, has) = (end(before), end(after));
+        if had == has {
+            continue;
+        }
+        if had.is_some() && has.is_some() && before.has_role(role, now) {
+            // Going by an older version, it would still be the other way.
+            return Err("change when a role ends");
+        }
+        note(has == Some(None), Change::RoleGiven(role));
+        if let Some(Some(end)) = has {
+            note(true, Change::RoleLent(role, end));
+        }
+        note(has.is_none(), Change::RoleTaken(role));
     }
 
     let totp = |u: &User| {
@@ -509,6 +533,7 @@ pub(super) fn is_blank(user: &User) -> bool {
     let User {
         status,
         roles,
+        role_ends,
         mfa,
         tokens_valid_after,
         previous_password,
@@ -519,6 +544,7 @@ pub(super) fn is_blank(user: &User) -> bool {
     } = user;
     *status == UserStatus::Active
         && roles.is_empty()
+        && role_ends.is_empty()
         && *mfa == MfaState::default()
         && *tokens_valid_after == 0
         && previous_password.is_none()
@@ -923,6 +949,80 @@ mod tests {
             client.networks = networks;
             assert!(!is_genuine(public, &client));
         }
+    }
+
+    #[test]
+    fn a_role_ends_when_it_was_said_to() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let public = key.verifying_key();
+        let mut before = user();
+        let (old, new) = (*before.roles.first().unwrap(), RoleId::generate());
+        let facts = String::from_utf8(before.message(1)).unwrap();
+        assert!(
+            !facts.contains("role_ends"),
+            "earlier accounts stay genuine"
+        );
+        let found = |before: &User, change: &dyn Fn(&mut User)| {
+            let mut after = before.clone();
+            change(&mut after);
+            let found = changes(before, &after, NOW);
+            found.map(|all| all.into_iter().collect::<Vec<_>>())
+        };
+        let lend = |role, end| move |u: &mut User| u.give_role(role, Some(end));
+        let lent = found(&before, &lend(new, NOW + 9)).unwrap();
+        assert_eq!(lent, [Change::RoleLent(new, NOW + 9)]);
+        assert!(lent[0].opens_a_door() && !lent[0].takes_away());
+        assert_eq!(
+            lent[0].to_string(),
+            format!("role given until {}: {new}", NOW + 9)
+        );
+
+        // While somebody has a role, that is all there is to it: a version from
+        // before would say something else, and be as genuine.
+        let later = Err("change when a role ends");
+        assert_eq!(found(&before, &lend(old, NOW + 9)), later);
+        before.give_role(new, Some(NOW + 9));
+        sign(&key, &mut before, NOW);
+        for end in [NOW + 8, NOW + 10] {
+            assert_eq!(found(&before, &lend(new, end)), later);
+        }
+        assert_eq!(found(&before, &|u| u.give_role(new, None)), later);
+        let made_up = |u: &mut User| {
+            u.role_ends.insert(RoleId::generate(), NOW);
+        };
+        assert_eq!(found(&before, &made_up), Err("end a role that nobody has"));
+        assert_eq!(
+            found(&before, &|u| {
+                u.roles.remove(&new);
+            }),
+            Err("end a role that nobody has")
+        );
+        let taken = found(&before, &|u| {
+            u.take_role(new);
+        });
+        assert_eq!(taken.unwrap(), [Change::RoleTaken(new)]);
+
+        // Nobody can put it off by writing to the store.
+        assert!(is_genuine(public, &before));
+        for change in [
+            (&|u: &mut User| u.give_role(new, None)) as &dyn Fn(&mut User),
+            &lend(new, NOW + 10),
+        ] {
+            let mut other = before.clone();
+            change(&mut other);
+            assert!(!is_genuine(public, &other));
+        }
+
+        // Once it has ended, it can be given again.
+        before.give_role(new, Some(NOW));
+        assert_eq!(
+            found(&before, &lend(new, NOW + 5)).unwrap(),
+            [Change::RoleLent(new, NOW + 5)]
+        );
+        assert_eq!(
+            found(&before, &|u| u.give_role(new, None)).unwrap(),
+            [Change::RoleGiven(new)]
+        );
     }
 
     #[test]

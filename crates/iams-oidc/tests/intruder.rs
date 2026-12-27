@@ -1353,7 +1353,10 @@ async fn doors_take_two_administrators() {
     let (alice, _) = s.with_totp().await;
     let roles = [&s.admin_role, &s.helpdesk_role];
     let area = |user: &User, area: &str| s.caller(user, &format!("iams:admin:{area}"), &roles);
-    let role = |role: &Role| Opening::Role { role: role.id };
+    let role = |role: &Role| Opening::Role {
+        role: role.id,
+        until: None,
+    };
     let to = |email: &str| Opening::Email {
         email: email.into(),
     };
@@ -1391,7 +1394,7 @@ async fn doors_take_two_administrators() {
         );
         let request = ask(area(&s.admin, name), user, change.clone()).unwrap();
         assert_eq!((request.user_id, request.asked_by), (user.id, s.admin.id));
-        assert!(request.is_up_to_date(user, &s.admin));
+        assert!(request.is_up_to_date(user, &s.admin, s.clock.now()));
         let yes = |asked_by: &User, by: Caller, user: &User, change: &Opening| {
             approve(&request.sealed, asked_by, by, user, change)
         };
@@ -1945,6 +1948,10 @@ async fn new_accounts_and_applications_come_without_rights() {
     }
     let elsewhere = |u: &mut User| u.tenant_id = TenantId::generate();
     forbidden(create(&elsewhere, proof(caller.clone())));
+    let with_an_end = |u: &mut User| {
+        u.role_ends.insert(s.admin_role.id, START + 3600);
+    };
+    forbidden(create(&with_an_end, proof(caller.clone())));
     forbidden(create(&|_| {}, Proof::Nothing));
     forbidden(create(&|_| {}, Proof::Setup));
     forbidden(create(&|_| {}, shown(s.password(&s.admin, FLOW))));
@@ -3723,4 +3730,115 @@ async fn an_account_knows_only_browsers_that_have_signed_in() {
     }
     let late = know(&s.mallory, "thief", Proof::Setup);
     assert_eq!(forbidden(late), "set itself up again");
+}
+
+/// An administrator until tonight, whose token the intruder has. That must not
+/// be worth anything tomorrow.
+#[tokio::test]
+async fn who_is_an_administrator_until_tonight_is_none_tomorrow() {
+    let mut s = site().await;
+    let end = s.clock.now() + 8 * 3600;
+    let mut temp = User::new(s.admin.tenant_id, "temp".into(), START);
+    temp.password_hash = Some(s.p.hasher.hash(PASSWORD).unwrap());
+    temp.give_role(s.admin_role.id, Some(end));
+    let temp = s.signed(temp);
+    let all = [&s.admin_role, &s.helpdesk_role];
+    let area = |s: &Site, name: &str| {
+        let scope = format!("iams:admin:{name}");
+        proof(s.caller(&temp, &scope, &all))
+    };
+    let give = |s: &Site, user: &User, role: &Role, until: Option<u64>| {
+        let id = role.id;
+        s.change(user, area(s, "roles"), |u| u.give_role(id, until))
+    };
+    // Somebody else, or the same one, for longer.
+    let too_far = "reach further than an administrator may";
+    for until in [None, Some(end + 1), Some(u64::MAX)] {
+        let friend = give(&s, &s.mallory, &s.helpdesk_role, until);
+        assert_eq!(forbidden(friend), too_far, "{until:?}");
+        let own = give(&s, &temp, &s.helpdesk_role, until);
+        assert_eq!(forbidden(own), too_far, "{until:?}");
+        let own = give(&s, &temp, &s.admin_role, until);
+        assert_eq!(forbidden(own), "change when a role ends", "{until:?}");
+    }
+    let friend = give(&s, &s.mallory, &s.helpdesk_role, Some(end)).unwrap();
+    assert!(friend.has_role(s.helpdesk_role.id, end - 1));
+    assert!(!friend.has_role(s.helpdesk_role.id, end));
+    let records = s.h.audit.records();
+    let told = records
+        .iter()
+        .find(|r| r.action == "access.administrator_added");
+    assert_eq!(told.unwrap().details["hours"], "8");
+
+    // Nor through the account of one who stays.
+    let own_mail = |u: &mut User| u.email = Some("mallory@evil.example".into());
+    let taken_over = s.change(&s.helpdesk, area(&s, "users"), own_mail);
+    assert_eq!(forbidden(taken_over), "become an administrator for longer");
+    s.change(&friend, area(&s, "users"), own_mail).unwrap();
+    let closed = s.change(&s.helpdesk, area(&s, "users"), |u| {
+        u.status = UserStatus::Disabled;
+    });
+    closed.unwrap();
+
+    // What they have asked for ends with it.
+    s.h.p.config.admin_requires_approval = true;
+    s.h.apply_settings();
+    let Proof::Token(caller) = area(&s, "users") else {
+        panic!()
+    };
+    let mail = Opening::Email {
+        email: "mallory@evil.example".into(),
+    };
+    let request = s
+        .asks()
+        .ask_for_change(Box::new(s.mallory.clone()), mail, Proof::Token(caller))
+        .unwrap();
+    let approve = |s: &Site| {
+        let proof = Proof::Approval {
+            request: request.sealed.clone(),
+            asked_by: Box::new(temp.clone()),
+            approved_by: Box::new(s.caller(&s.admin, "iams:admin:users", &all)),
+        };
+        s.change(&s.mallory, proof, own_mail)
+    };
+    let now = s.clock.now();
+    assert!(request.is_up_to_date(&s.mallory, &temp, end - 1));
+    assert!(!request.is_up_to_date(&s.mallory, &temp, end));
+    approve(&s).unwrap();
+    s.clock.advance(end - now);
+    assert_eq!(approve(&s).unwrap_err(), Refusal::Outdated);
+    s.h.p.config.admin_requires_approval = false;
+    s.h.apply_settings();
+
+    // The server can't put off the end, nor say that nobody has noticed it.
+    let mut longer = temp.clone();
+    longer.give_role(s.admin_role.id, None);
+    let token = s.token(&temp, "iams:admin:users");
+    let caller = |user: &User| Caller {
+        token: token.clone(),
+        user: user.clone(),
+        roles: vec![s.admin_role.clone()],
+        ticket: None,
+        possession: None,
+    };
+    let made_up = s.change(&s.mallory, proof(caller(&longer)), own_mail);
+    forbidden(made_up);
+    let late = s.caller(&temp, "iams:admin:users", &all);
+    let late = s.change(&s.mallory, proof(late), own_mail);
+    assert_eq!(forbidden(late), "do what an administrator may not do");
+
+    // With a limit, nobody becomes an administrator for longer than that.
+    s.h.p.config.admin_role_max = 4 * 3600;
+    s.h.apply_settings();
+    let now = s.clock.now();
+    let by_root = |s: &Site, role: &Role, until: Option<u64>| {
+        let caller = s.caller(&s.admin, "iams:admin:roles", &[&s.admin_role, role]);
+        let id = role.id;
+        s.change(&s.user, proof(caller), |u| u.give_role(id, until))
+    };
+    for until in [None, Some(now + 4 * 3600 + 1)] {
+        let refused = by_root(&s, &s.helpdesk_role, until);
+        assert_eq!(forbidden(refused), "make an administrator for that long");
+    }
+    by_root(&s, &s.helpdesk_role, Some(now + 4 * 3600)).unwrap();
 }

@@ -70,7 +70,9 @@ impl Taken {
         if self.disabled {
             left.status = UserStatus::Disabled;
         }
-        left.roles.retain(|r| !self.roles.contains(r));
+        for role in &self.roles {
+            left.take_role(*role);
+        }
         left.tokens_valid_after = left.tokens_valid_after.max(self.signed_out);
         left.alert_links_after = left.alert_links_after.max(self.links_cut);
         left.browsers_since = left.browsers_since.max(self.browsers_since);
@@ -143,6 +145,8 @@ impl Newest {
                 taken.roles.insert(role);
                 taken.serial = serial;
             } else if let Some(role) = role(Change::ROLE_GIVEN) {
+                // Not if it was only lent: in a version from before it was taken,
+                // the account may have it for good.
                 taken.roles.remove(&role);
             }
             account.on_record = Some(taken).filter(|t| t.serial > 0);
@@ -239,12 +243,21 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     if new.for_emergencies == before.for_emergencies {
         new.for_emergencies = newer.for_emergencies;
     }
-    let kept = newer.roles.iter().filter(|r| {
-        let was_taken = before.roles.contains(r) && !new.roles.contains(r);
-        !was_taken
-    });
-    let given = new.roles.difference(&before.roles);
-    new.roles = kept.chain(given).copied().collect();
+    let role = |u: &User, r: &RoleId| {
+        let has = u.roles.contains(r);
+        has.then(|| u.role_ends.get(r).copied())
+    };
+    let mut roles = newer.clone();
+    for r in before.roles.union(&new.roles) {
+        match (role(before, r), role(&new, r)) {
+            (had, has) if had == has => {}
+            (_, Some(until)) => roles.give_role(*r, until),
+            (_, None) => {
+                roles.take_role(*r);
+            }
+        }
+    }
+    (new.roles, new.role_ends) = (roles.roles, roles.role_ends);
     new.tokens_valid_after = new.tokens_valid_after.max(newer.tokens_valid_after);
     new.alert_links_after = new.alert_links_after.max(newer.alert_links_after);
     if new.browsers_since != before.browsers_since {
@@ -370,6 +383,13 @@ mod tests {
             account(7, &[Change::Enabled, Change::RoleGiven(helpdesk)]),
         ]);
         assert_eq!(back, shown);
+        // For good before, and until tonight after that. A version from before
+        // must not say that it is for good.
+        let lent = now(vec![
+            account(6, &[Change::RoleTaken(helpdesk)]),
+            account(7, &[Change::RoleLent(helpdesk, 999)]),
+        ]);
+        assert_eq!(lent.roles, [auditor].into());
         // Before the version that the store has.
         assert_eq!(now(vec![account(5, &[Change::Disabled])]), shown);
         // Somebody may have used the account at the last moment.
@@ -476,6 +496,27 @@ mod tests {
         let ids = more.mfa.passkeys.iter().map(|p| &*p.credential_id);
         assert_eq!(ids.collect::<Vec<_>>(), ["two", "three"]);
         assert_eq!(more.tokens_valid_after, 50);
+
+        // Each role comes with its end.
+        let lent = make(&|u| {
+            u.give_role(given, Some(70));
+            u.take_role(old);
+        });
+        assert_eq!(lent.roles, [given].into());
+        assert_eq!(lent.role_ends, [(given, 70)].into());
+        let mut newest = newer.clone();
+        newest.give_role(given, Some(70));
+        let kept = on_top_of(&newest, &before, before.clone());
+        assert_eq!(kept.roles, [old, given].into());
+        assert_eq!(kept.role_ends, [(given, 70)].into());
+        // Given again after it had ended.
+        let mut ended = before.clone();
+        ended.give_role(old, Some(40));
+        let mut again = ended.clone();
+        again.give_role(old, Some(80));
+        newest.give_role(old, Some(40));
+        let again = on_top_of(&newest, &ended, again);
+        assert_eq!(again.role_ends, [(given, 70), (old, 80)].into());
 
         // Browsers that both, one or none of them had forgotten.
         let with = |user: &User, since: u64, browser: &str| {

@@ -209,7 +209,8 @@ impl Checks {
         roles.retain(|role| is_genuine(&self.records, role));
         let is_admin = |permission: &&str| {
             let permission = Permission::parse(permission).ok();
-            permission.is_some_and(|p| rbac::authorize(&user, &roles, claims.tid, &p).is_allowed())
+            permission
+                .is_some_and(|p| rbac::authorize(&user, &roles, claims.tid, &p, now).is_allowed())
         };
         let is_their_own = (user.id, user.tenant_id) == (claims.sub, claims.tid);
         if !is_their_own || !is_genuine(&self.records, &user) {

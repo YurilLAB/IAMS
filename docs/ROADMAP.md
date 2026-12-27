@@ -55,6 +55,7 @@ property ships with a test proving it.
   computers, are noticed in another network.
 - **v0.3, applications with a key** instead of a secret (`private_key_jwt`), so that there is no
   secret to find.
+- **v0.3, administrators for some hours**: roles that end by themselves, on request or as a rule.
 - **v0.3, applications in their own networks**: a stolen secret or key is no good elsewhere, and
   whoever tries it there gives themselves away.
 - **v0.3, fuzzing** of requests, tokens, passkeys and fields, which looks for wrong answers as
@@ -85,7 +86,7 @@ property ships with a test proving it.
 
 - Admin web console.
 - Attribute-based policies layered on RBAC (time, network, device posture).
-- Access reviews and expiring role grants.
+- Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM), a database-backed audit chain
   for multi-instance deployments, and external MAC anchoring.
 - KMS / HSM-backed signing and sealing keys.

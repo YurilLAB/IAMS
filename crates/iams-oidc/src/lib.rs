@@ -218,6 +218,9 @@ pub struct ProviderConfig {
     pub admin_requires_dpop: bool,
     /// Changes that open a door (see [`Opening`]) take two administrators.
     pub admin_requires_approval: bool,
+    /// Seconds for which administrators can make somebody an administrator.
+    /// 0 is for good.
+    pub admin_role_max: u64,
     /// Whether tokens for the admin API are tied to a network.
     pub admin_same_network: SameNetwork,
     /// Codes for programs on people's own computers, used somewhere else. Those
@@ -262,6 +265,7 @@ impl ProviderConfig {
             admin_requires_passkey: false,
             admin_requires_dpop: false,
             admin_requires_approval: false,
+            admin_role_max: 0,
             admin_same_network: SameNetwork::Always,
             localhost_codes: LocalhostCodes::default(),
             admin_idle_max: 15 * 60,

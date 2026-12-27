@@ -207,6 +207,9 @@ pub struct SecurityConfig {
     /// them a role and enabling a disabled account take two administrators: one
     /// who asks and another one who approves.
     pub admin_require_approval: bool,
+    /// For how many hours administrators can make somebody an administrator
+    /// through the API (0 allows it for good).
+    pub admin_role_max_hours: u32,
     /// Tokens for the admin API only work in the network where the
     /// administrator got them. With `admin_bind`, which is reached another way,
     /// they are only *renewed* there.
@@ -295,6 +298,7 @@ impl Default for SecurityConfig {
             admin_require_passkey: false,
             admin_require_dpop: false,
             admin_require_approval: false,
+            admin_role_max_hours: 0,
             admin_same_network: true,
             localhost_codes: LocalhostCodes::Notice,
             admin_idle_max_secs: 15 * 60,

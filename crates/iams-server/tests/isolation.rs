@@ -2761,7 +2761,69 @@ fn a_change_that_takes_two_administrators() {
     assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
 }
 
-/// After a break-in, one line signs everybody out.
+/// Somebody stands in for a colleague, and nobody has to remember it afterwards.
+#[test]
+fn administrators_can_be_made_for_some_hours_only() {
+    let (smtp, inbox) = mail_server();
+    let contacts = email(smtp).replace(
+        "[email]\n",
+        "[email]\nsecurity_contacts = [\"it@acme.example\"]\n",
+    );
+    let settings = format!(
+        "{QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n\
+         admin_role_max_hours = 4\n{contacts}"
+    );
+    let mut site = Site::new("", &settings);
+    let hash = plain_hash(PASSWORD);
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"staff\"\npermissions = [\"iams:roles:*\"]\n\
+         [[tenants.users]]\nusername = \"helen\"\nemail = \"helen@acme.example\"\n\
+         password_hash = {hash}\nroles = [\"staff\"]\n\
+         [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+         redirect_uris = [\"http://localhost:9/cb\"]\n\
+         scopes = [\"openid\", \"iams:admin\"]\n"
+    );
+    let running = site.start();
+    let own = site.sign_in(PASSWORD, None).unwrap();
+    let me = format!("authorization: Bearer {own}\r\n");
+    let me = site.send("GET", "/account/v1/me", &me, "").json();
+    let path = format!("/admin/v1/users/{}/roles", me["id"].as_str().unwrap());
+    let token = site.sign_in_to("console", "iams:admin:roles", "helen", PASSWORD, None);
+    let headers = format!(
+        "content-type: application/json\r\nauthorization: Bearer {}\r\n",
+        token.unwrap()
+    );
+    let give = |body: Value| site.send("POST", &path, &headers, &body.to_string());
+    for wrong in [
+        json!({ "role": "staff" }),
+        json!({ "role": "staff", "hours": 5 }),
+    ] {
+        let refused = give(wrong);
+        assert!(refused.body.contains("up to 4 hours"), "{}", refused.body);
+    }
+    let given = give(json!({ "role": "staff", "hours": 4 }));
+    assert!(given.ok(), "{}", given.body);
+    let ends = given.json()["role_ends"].clone();
+    let end = ends.as_object().unwrap().values().next().unwrap();
+    let end = end.as_u64().unwrap();
+    assert!((now() + 4 * 3600 - 60..=now() + 4 * 3600).contains(&end));
+    let told = wait_for("mail", || {
+        let all = inbox.lock().unwrap();
+        let mail = all.iter().map(|m| m.replace("=\n", ""));
+        let mut about = mail.filter(|m| m.contains("there is another administrator"));
+        about.next()
+    });
+    let words = told.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("of them for up to 4 h."), "{words}");
+    // They are one after a restart, too.
+    running.stop();
+    let running = site.start();
+    site.sign_in_to("console", "iams:admin:roles", "alice", PASSWORD, None)
+        .unwrap();
+    running.stop();
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}
+
 /// Whoever has created accounts in the name of an administrator keeps a request
 /// open while IAMS is stopped, so that it takes longer than others may wait
 /// before they kill it. The administrator hears of the accounts before that.

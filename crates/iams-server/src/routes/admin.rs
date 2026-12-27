@@ -164,7 +164,8 @@ impl Admin {
     /// Require a built-in permission; audit denials.
     pub(super) fn require(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
         let p = Permission::parse(permission).map_err(|e| ApiError::internal(&e))?;
-        match rbac::authorize(&self.auth.user, &self.roles, self.tenant(), &p) {
+        let now = s.provider.now();
+        match rbac::authorize(&self.auth.user, &self.roles, self.tenant(), &p, now) {
             rbac::Decision::Allow(_) => Ok(()),
             rbac::Decision::Deny(reason) => {
                 s.provider.record(
@@ -228,23 +229,28 @@ impl Admin {
             .await;
     }
 
-    /// Escalation guard: the caller must already hold everything in `wanted`.
+    /// Escalation guard: the caller must already hold everything in `wanted`, and
+    /// still at that Unix time.
     pub(super) fn require_covers<'a>(
         &self,
         s: &Shared,
         wanted: impl IntoIterator<Item = &'a Permission>,
+        at: u64,
     ) -> Result<(), ApiError> {
-        if let Some(p) = rbac::first_uncovered(&self.auth.user, &self.roles, self.tenant(), wanted)
-        {
+        let (user, roles, tenant) = (&self.auth.user, &self.roles, self.tenant());
+        let wanted: Vec<_> = wanted.into_iter().collect();
+        let missing = |at| rbac::first_uncovered(user, roles, tenant, wanted.clone(), at);
+        if let Some(p) = missing(at) {
             s.provider.record(
                 self.event("authz.escalation_blocked", Outcome::Denied)
                     .detail("permission", p),
             )?;
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                format!("you cannot grant {p}, which you do not hold yourself"),
-            ));
+            let why = if missing(s.provider.now()).is_none() {
+                format!("you cannot grant {p} for longer than you hold it yourself")
+            } else {
+                format!("you cannot grant {p}, which you do not hold yourself")
+            };
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", why));
         }
         Ok(())
     }
@@ -252,14 +258,15 @@ impl Admin {
     /// Privilege boundary for actions *on* another account (disable, enable,
     /// MFA reset): the caller must already hold every permission the target
     /// holds, so a helpdesk role cannot lock out or re-enable its superiors.
-    pub(super) fn require_authority_over(&self, s: &Shared, target: &User) -> Result<(), ApiError> {
-        let target_perms: Vec<&Permission> =
-            rbac::effective_roles(target, &self.roles, self.tenant())
-                .flat_map(|r| r.permissions.iter())
-                .collect();
-        if let Some(p) =
-            rbac::first_uncovered(&self.auth.user, &self.roles, self.tenant(), target_perms)
-        {
+    /// See [`rbac::out_of_reach`] for changes that open a door.
+    pub(super) fn require_authority_over(
+        &self,
+        s: &Shared,
+        target: &User,
+        opens_a_door: bool,
+    ) -> Result<(), ApiError> {
+        let (me, now) = (&self.auth.user, s.provider.now());
+        if let Some(p) = rbac::out_of_reach(me, &self.roles, target, opens_a_door, now) {
             s.provider.record(
                 self.event("authz.target_out_of_reach", Outcome::Denied)
                     .target(target.id)
@@ -268,7 +275,8 @@ impl Admin {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                "you cannot manage an account that holds permissions you do not",
+                "you cannot manage an account that holds permissions you do not, or let anybody \
+                 into that of an administrator who stays one for longer than you",
             ));
         }
         Ok(())
@@ -398,7 +406,7 @@ async fn disable_user(
     if before.id == admin.auth.user.id {
         return Err(ApiError::bad_request("you cannot disable your own account"));
     }
-    admin.require_authority_over(&s, &before)?;
+    admin.require_authority_over(&s, &before, false)?;
     let mut user = before.clone();
     user.status = UserStatus::Disabled;
     user.revoke_access_tokens(s.provider.now());
@@ -427,7 +435,7 @@ async fn enable_user(
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let user = admin.user_in_tenant(&s, &id).await?;
-    admin.require_authority_over(&s, &user)?;
+    admin.require_authority_over(&s, &user, true)?;
     admin.open_door(&s, &user, Opening::Enable).await
 }
 
@@ -451,7 +459,7 @@ async fn keep_for_emergencies(
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let ForEmergencies { for_emergencies } = body(json)?;
     let before = admin.user_in_tenant(&s, &id).await?;
-    admin.require_authority_over(&s, &before)?;
+    admin.require_authority_over(&s, &before, false)?;
     if before.for_emergencies == for_emergencies {
         return Ok(Json(UserView::new(&before, s.provider.now())).into_response());
     }
@@ -479,7 +487,13 @@ async fn keep_for_emergencies(
 #[serde(deny_unknown_fields)]
 struct AssignRole {
     role: String,
+    /// For how long. It ends by itself.
+    #[serde(default)]
+    hours: Option<u32>,
 }
+
+/// Ten years.
+const MOST_HOURS: u32 = 10 * 366 * 24;
 
 async fn assign_role(
     State(s): State<Shared>,
@@ -496,11 +510,39 @@ async fn assign_role(
         .iter()
         .find(|r| r.name == req.role)
         .ok_or_else(|| ApiError::not_found("role"))?;
-    admin.require_covers(&s, role.permissions.iter())?;
+    let now = s.provider.now();
+    let until = match req.hours {
+        None => None,
+        Some(hours @ 1..=MOST_HOURS) => Some(now + u64::from(hours) * 3600),
+        Some(_) => {
+            return Err(ApiError::bad_request(format!(
+                "hours must be between 1 and {MOST_HOURS}"
+            )));
+        }
+    };
+    let most = s.provider.config.admin_role_max;
+    if most > 0 && rbac::is_for_admins(role) && until.is_none_or(|end| end > now + most) {
+        return Err(ApiError::bad_request(format!(
+            "this role makes an administrator; here, it can only be given for up to {} hours, for \
+             example with \"hours\": 8",
+            most / 3600
+        )));
+    }
+    admin.require_covers(&s, &role.permissions, rbac::last_second(until))?;
     let user = admin.user_in_tenant(&s, &id).await?;
-    admin
-        .open_door(&s, &user, Opening::Role { role: role.id })
-        .await
+    if user.has_role(role.id, now) && user.role_ends.get(&role.id) != until.as_ref() {
+        // In a version from before that, it would still end at another time.
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "has_role",
+            "the account has this role already; to change when it ends, take it away first",
+        ));
+    }
+    let change = Opening::Role {
+        role: role.id,
+        until,
+    };
+    admin.open_door(&s, &user, change).await
 }
 
 #[derive(Debug, Serialize)]
@@ -556,7 +598,7 @@ async fn create_role(
         .iter()
         .map(|p| Permission::parse(p).map_err(|e| ApiError::bad_request(e.to_string())))
         .collect::<Result<BTreeSet<_>, _>>()?;
-    admin.require_covers(&s, permissions.iter())?;
+    admin.require_covers(&s, &permissions, s.provider.now())?;
     let role = Role {
         id: RoleId::generate(),
         tenant_id: admin.tenant(),
@@ -776,7 +818,7 @@ async fn unlock_user(
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
     let user = admin.user_in_tenant(&s, &id).await?;
-    admin.require_authority_over(&s, &user)?;
+    admin.require_authority_over(&s, &user, false)?;
     let user = s.provider.unlock(user.id).await?;
     s.provider.record(
         admin
@@ -806,7 +848,7 @@ async fn set_email(
     let req = body(json)?;
     let email = validate::email(&req.email).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let user = admin.user_in_tenant(&s, &id).await?;
-    admin.require_authority_over(&s, &user)?;
+    admin.require_authority_over(&s, &user, true)?;
     let change = Opening::Email { email };
     if !change.matters_to(&user) {
         return Ok(Json(UserView::new(&user, s.provider.now())).into_response());
@@ -831,7 +873,7 @@ async fn reset_mfa(
             "use the account API to change your own MFA",
         ));
     }
-    admin.require_authority_over(&s, &user)?;
+    admin.require_authority_over(&s, &user, true)?;
     admin.open_door(&s, &user, Opening::MfaReset).await
 }
 
@@ -848,11 +890,11 @@ async fn remove_role(
         .iter()
         .find(|r| r.name == role_name)
         .ok_or_else(|| ApiError::not_found("role"))?;
-    admin.require_covers(&s, role.permissions.iter())?;
+    admin.require_covers(&s, &role.permissions, s.provider.now())?;
     let before = admin.user_in_tenant(&s, &id).await?;
     let mut user = before.clone();
-    admin.require_authority_over(&s, &user)?;
-    if !user.roles.remove(&role.id) {
+    admin.require_authority_over(&s, &user, false)?;
+    if !user.take_role(role.id) {
         return Err(ApiError::not_found("role assignment"));
     }
     user.updated_at = s.provider.now();

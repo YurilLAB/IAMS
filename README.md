@@ -482,6 +482,7 @@ These limits apply to everybody, including full administrators:
 | `admin_require_passkey` | `false` | The admin API only accepts sign-ins with a passkey |
 | `admin_require_dpop` | `false` | Admin tokens only go to applications with a key of their own |
 | `admin_require_approval` | `false` | What opens a door takes [two administrators](#two-administrators-for-what-opens-doors) |
+| `admin_role_max_hours` | 0 (no limit) | For how long the admin API can make somebody [an administrator](#administrators-for-some-hours) |
 
 ### Make stolen administrator sign-ins useless
 
@@ -542,6 +543,35 @@ of one administrator.
 Don't lock yourself out: if the second administrator is gone, switch the setting off in
 the configuration file and restart IAMS. That takes access to the server, and so
 can't be done over the phone.
+
+### Administrators for some hours
+
+Rights that somebody has all year round are there for a thief all year round, too, and AI agents try
+every account that they get hold of within minutes. Most people need them for a day: to stand in for
+the help desk, or to set something up. So a role can have an end:
+
+```sh
+curl -X POST https://id.example.com/admin/v1/users/$ID/roles \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"role": "helpdesk", "hours": 8}'
+```
+
+- **When the time is up, the role is worth nothing**, within the same second and also for somebody who
+  is signed in. Nobody has to remember to take it away. The key keeper goes by its own clock, so an
+  intruder in the server can't put off the end.
+- **It leaves nothing behind.** Whoever is an administrator until tonight can't make anybody one for
+  longer, and can't get into the account of an administrator who stays: no new address for it, no reset
+  of its second factor. What they have asked a second administrator for ends as well.
+- **To make that the rule**, set the limit below. From then on, the admin API gives roles that make an
+  administrator only with an end. Those in the configuration file stay as they are: keep them few, and
+  use `admin_require_approval` with it, so that it takes two people and ends by itself.
+
+```toml
+[security]
+admin_role_max_hours = 24     # 0 (default): also for good
+```
+
+It can't be changed how long somebody has a role: take it away, and give it anew.
 
 ### Accounts that nobody uses
 
@@ -995,6 +1025,8 @@ off people who were there only yesterday.
 47. Applications can be [kept in their own networks](#keep-applications-in-their-own-networks). Nothing
     changes for those that you have. Once one has networks, you can't go back to an earlier version of
     IAMS, which wouldn't understand it.
+48. Roles can be [given for some hours](#administrators-for-some-hours). Nothing changes for those that
+    people have. An earlier version of IAMS doesn't let anybody in who has been given one with an end.
 
 ### Connect an application
 
@@ -1141,12 +1173,14 @@ Every call needs the area's scope in the token **and** the permission.
 | `PUT /users/{id}/for-emergencies` | `iams:admin:users` | `iams:users:write`; the account [stays on when nobody uses it](#accounts-that-nobody-uses). Also `"for_emergencies": true` in `POST /users` |
 | `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
 | `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |
-| `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign` |
+| `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign`; with `"hours": 8`, the role [ends by itself](#administrators-for-some-hours) |
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
 | `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
+`role_ends` of a user has the Unix time for each role that ends by itself; one that has ended isn't
+in `roles` any more.
 The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
 (switched off by IAMS). `last_used_at` is exact to the day. `held_back_at` is there if somebody
 has entered the right password [during an attack](#when-somebody-attacks) and could not be told

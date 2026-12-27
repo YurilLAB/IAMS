@@ -635,6 +635,20 @@ be remembered for that.
 In the store, a request is also there in the clear (`ChangeRequest`), for the list.
 That part decides nothing.
 
+## Roles that end
+
+`User::role_ends` says when some of the `roles` end. It is part of what the key keeper signs, and
+nothing happens at that moment: every check of a permission (`rbac::authorize` and the others in that
+module) takes the time that it is about, so that no process has to clean up in time.
+
+- **Handing on.** `first_uncovered` is asked about the last second of what is to be given, not about
+  now. `out_of_reach` does the same for changes that open a door to the account of an administrator.
+- **No other end while it lasts.** An earlier version of the account is as genuine as the current one
+  and would still say the other thing. So a role is taken first, which the key keeper remembers, and
+  the audit log for it. After a restart, a role that was given with an end after that
+  (`Change::RoleLent`) doesn't bring back one that was for good.
+- **The configuration file** gives roles for good. `admin_role_max_hours` is for the admin API.
+
 ## Accounts that nobody uses
 
 ```text

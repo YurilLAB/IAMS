@@ -57,7 +57,7 @@ fn area(change: &Opening) -> (&'static str, &'static str) {
 }
 
 /// A change in words: to do it, and having done it.
-fn words(change: &Opening, user: &User, roles: &[Role]) -> (String, String) {
+fn words(change: &Opening, user: &User, roles: &[Role], now: u64) -> (String, String) {
     let name = &user.username;
     match change {
         Opening::MfaReset => {
@@ -68,11 +68,17 @@ fn words(change: &Opening, user: &User, roles: &[Role]) -> (String, String) {
             format!("change the e-mail address of {name} to {email}"),
             format!("changed the e-mail address of {name}"),
         ),
-        Opening::Role { .. } => {
+        Opening::Role { until, .. } => {
             let role = given(change, roles).map_or("?", |r| &r.name);
+            let how_long = until.map_or(String::new(), |end| {
+                match end.saturating_sub(now).div_ceil(3600) {
+                    1 => " for up to an hour".into(),
+                    hours => format!(" for up to {hours} hours"),
+                }
+            });
             (
-                format!("give {name} the role {role}"),
-                format!("gave {name} the role {role}"),
+                format!("give {name} the role {role}{how_long}"),
+                format!("gave {name} the role {role}{how_long}"),
             )
         }
         Opening::Enable => (
@@ -85,31 +91,32 @@ fn words(change: &Opening, user: &User, roles: &[Role]) -> (String, String) {
 /// The role that comes with a change.
 fn given<'a>(change: &Opening, roles: &'a [Role]) -> Option<&'a Role> {
     match change {
-        Opening::Role { role } => roles.iter().find(|r| r.id == *role),
+        Opening::Role { role, .. } => roles.iter().find(|r| r.id == *role),
         _ => None,
     }
 }
 
 /// Whether `who` could make or approve this change: the rules of the endpoints
 /// themselves, without a record of it.
-fn is_up_to(who: &User, roles: &[Role], change: &Opening, target: &User) -> bool {
+fn is_up_to(who: &User, roles: &[Role], change: &Opening, target: &User, now: u64) -> bool {
     let tenant = target.tenant_id;
     let Ok(permission) = Permission::parse(area(change).1) else {
         return false;
     };
-    let wanted: Vec<&Permission> = match change {
-        Opening::Role { .. } => match given(change, roles) {
-            Some(role) => role.permissions.iter().collect(),
-            None => return false,
-        },
-        _ => rbac::effective_roles(target, roles, tenant)
-            .flat_map(|r| &r.permissions)
-            .collect(),
+    let missing = match change {
+        Opening::Role { until, .. } => {
+            let Some(role) = given(change, roles) else {
+                return false;
+            };
+            let last = rbac::last_second(*until);
+            rbac::first_uncovered(who, roles, tenant, &role.permissions, last)
+        }
+        _ => rbac::out_of_reach(who, roles, target, true, now),
     };
     who.is_active()
         && !(*change == Opening::MfaReset && who.id == target.id)
-        && rbac::authorize(who, roles, tenant, &permission).is_allowed()
-        && rbac::first_uncovered(who, roles, tenant, wanted).is_none()
+        && rbac::authorize(who, roles, tenant, &permission, now).is_allowed()
+        && missing.is_none()
 }
 
 #[derive(Debug, Serialize)]
@@ -129,11 +136,11 @@ struct RequestView {
 }
 
 impl RequestView {
-    fn new(request: &ChangeRequest, user: &User, asked_by: &User, admin: &Admin) -> Self {
+    fn new(request: &ChangeRequest, user: &User, asked_by: &User, admin: &Admin, now: u64) -> Self {
         Self {
             id: request.id.clone(),
             change: request.change.clone(),
-            description: words(&request.change, user, &admin.roles).0,
+            description: words(&request.change, user, &admin.roles, now).0,
             user_id: user.id.to_string(),
             username: user.username.clone(),
             asked_by: asked_by.username.clone(),
@@ -186,6 +193,12 @@ impl Admin {
         if let Some(role) = given(change, &self.roles) {
             event = event.detail("role", &role.name);
         }
+        if let Opening::Role {
+            until: Some(end), ..
+        } = change
+        {
+            event = event.detail("until", end);
+        }
         if let Some(first) = asked_by {
             event = event.detail("asked_by", first.id);
         }
@@ -198,7 +211,7 @@ impl Admin {
             }
             _ => {}
         }
-        let (what, mut done) = words(change, before, &self.roles);
+        let (what, mut done) = words(change, before, &self.roles, p.now());
         if let Some(first) = asked_by {
             done = format!("{done}, which {} had asked for", first.username);
             let approved = &self.auth.user.username;
@@ -216,7 +229,7 @@ impl Admin {
         let proof = self.proof(Some(user), given(&change, &self.roles).map(|r| r.id));
         let request = p.ask_for_change(user, change, proof).await?;
         let me = &self.auth.user;
-        let (what, _) = words(&request.change, user, &self.roles);
+        let (what, _) = words(&request.change, user, &self.roles, p.now());
         p.record(
             self.event("admin.approval_asked", Outcome::Success)
                 .target(user.id)
@@ -238,7 +251,7 @@ impl Admin {
         let all = p.store.list_users(self.tenant()).await?;
         let others: Vec<&User> = all
             .iter()
-            .filter(|u| u.id != me.id && is_up_to(u, &self.roles, &request.change, user))
+            .filter(|u| u.id != me.id && is_up_to(u, &self.roles, &request.change, user, p.now()))
             .collect();
         for other in others.iter().take(MOST_TOLD) {
             let wanted = AlertKind::ApprovalWanted {
@@ -250,7 +263,7 @@ impl Admin {
         }
         let answer = json!({
             "approval_required": true,
-            "request": RequestView::new(&request, user, me, self),
+            "request": RequestView::new(&request, user, me, self, p.now()),
             "approvers": others.len(),
             "note": if others.is_empty() {
                 "nobody else is able to approve this; another administrator needs the same permissions"
@@ -273,7 +286,7 @@ impl Admin {
         let asked_by = p.store.user(request.asked_by).await?;
         if let (Some(user), Some(asked_by)) = (user, asked_by)
             && request.expires_at > p.now()
-            && request.is_up_to_date(&user, &asked_by)
+            && request.is_up_to_date(&user, &asked_by, p.now())
         {
             return Ok(Some((user, asked_by)));
         }
@@ -310,6 +323,19 @@ impl Admin {
     }
 }
 
+/// Approving something that is over already would only look as if it did
+/// anything.
+fn still_to_come(s: &Shared, until: Option<u64>) -> Result<(), ApiError> {
+    if until.is_some_and(|end| end <= s.provider.now()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "outdated",
+            "the role would have ended by now; ask again if it is still wanted",
+        ));
+    }
+    Ok(())
+}
+
 /// Stable identifier, for the audit log.
 fn kind(change: &Opening) -> &'static str {
     match change {
@@ -338,7 +364,13 @@ async fn list(
     {
         admin.require(&s, area(&request.change).1)?;
         if let Some((user, asked_by)) = admin.accounts(&s, request).await? {
-            views.push(RequestView::new(request, &user, &asked_by, &admin));
+            views.push(RequestView::new(
+                request,
+                &user,
+                &asked_by,
+                &admin,
+                s.provider.now(),
+            ));
         }
     }
     Ok(Json(views).into_response())
@@ -361,11 +393,20 @@ async fn approve(
         ));
     }
     admin.require_change(&s, area(change).1)?;
-    match given(change, &admin.roles) {
-        Some(role) => admin.require_covers(&s, role.permissions.iter())?,
-        None => admin.require_authority_over(&s, &user)?,
+    match (change, given(change, &admin.roles)) {
+        (Opening::Role { until, .. }, Some(role)) => {
+            still_to_come(&s, *until)?;
+            admin.require_covers(&s, &role.permissions, rbac::last_second(*until))?;
+        }
+        _ => admin.require_authority_over(&s, &user, true)?,
     }
-    if !is_up_to(&admin.auth.user, &admin.roles, change, &user) {
+    if !is_up_to(
+        &admin.auth.user,
+        &admin.roles,
+        change,
+        &user,
+        s.provider.now(),
+    ) {
         return Err(ApiError::bad_request(
             "use the account API to change your own MFA",
         ));

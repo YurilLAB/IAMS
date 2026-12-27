@@ -4,7 +4,7 @@
 //! Argon2id PHC strings, TOTP seeds are sealed (encrypted) by the caller, and
 //! codes, tokens and recovery codes are stored as SHA-256 fingerprints.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,9 @@ use crate::ids::{RoleId, TenantId, UserId};
 use crate::network::Cidr;
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
+
+/// Later than the end of any role.
+pub const FOR_GOOD: u64 = u64::MAX;
 
 /// Seconds after which an unfinished credential check is considered abandoned.
 pub const PENDING_ATTEMPT_TTL: u64 = 60;
@@ -399,6 +402,10 @@ pub struct User {
     pub status: UserStatus,
     /// Assigned roles (must belong to the same tenant).
     pub roles: BTreeSet<RoleId>,
+    /// When some of them end, as Unix time. From then on, they are worth nothing;
+    /// see [`User::has_role`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_ends: BTreeMap<RoleId, u64>,
     /// Second factors.
     pub mfa: MfaState,
     /// Attempts from browsers that this user has never signed in with.
@@ -484,6 +491,7 @@ impl User {
             password_hash: None,
             status: UserStatus::Active,
             roles: BTreeSet::new(),
+            role_ends: BTreeMap::new(),
             mfa: MfaState::default(),
             attempts: Attempts::default(),
             known_attempts: Attempts::default(),
@@ -505,6 +513,39 @@ impl User {
             version: 0,
             card: Card::default(),
         }
+    }
+
+    /// Whether the account has this role at that Unix time. [`FOR_GOOD`] asks for
+    /// one that doesn't end.
+    pub fn has_role(&self, role: RoleId, at: u64) -> bool {
+        let ends = self.role_ends.get(&role);
+        self.roles.contains(&role) && ends.is_none_or(|end| at < *end)
+    }
+
+    /// The roles that it has at that Unix time.
+    pub fn roles_at(&self, at: u64) -> impl Iterator<Item = &RoleId> {
+        self.roles.iter().filter(move |r| self.has_role(**r, at))
+    }
+
+    /// Whether it had a role after `since` that has ended by itself by now.
+    pub fn role_has_ended(&self, since: u64, now: u64) -> bool {
+        let ends = self.role_ends.values();
+        ends.into_iter().any(|end| since < *end && *end <= now)
+    }
+
+    /// Give it a role, until then or for good.
+    pub fn give_role(&mut self, role: RoleId, until: Option<u64>) {
+        self.roles.insert(role);
+        match until {
+            Some(end) => self.role_ends.insert(role, end),
+            None => self.role_ends.remove(&role),
+        };
+    }
+
+    /// Take a role away. Whether it had that one, even if it has ended.
+    pub fn take_role(&mut self, role: RoleId) -> bool {
+        self.role_ends.remove(&role);
+        self.roles.remove(&role)
     }
 
     /// Whether the account is enabled.
@@ -758,6 +799,9 @@ pub enum Opening {
     Role {
         /// Which.
         role: RoleId,
+        /// When it ends, as Unix time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
     },
     /// Let a disabled account sign in again.
     Enable,
@@ -769,7 +813,9 @@ impl Opening {
         match self {
             Self::MfaReset => user.mfa != MfaState::default(),
             Self::Email { email } => user.email.as_ref() != Some(email),
-            Self::Role { role } => !user.roles.contains(role),
+            Self::Role { role, until } => {
+                !user.roles.contains(role) || user.role_ends.get(role) != until.as_ref()
+            }
             Self::Enable => !user.is_active(),
         }
     }
@@ -787,9 +833,7 @@ impl Opening {
                 // working.
                 user.alert_links_after = now;
             }
-            Self::Role { role } => {
-                user.roles.insert(*role);
-            }
+            Self::Role { role, until } => user.give_role(*role, *until),
             Self::Enable => user.enable(now),
         }
         user.updated_at = now;
@@ -822,8 +866,9 @@ pub struct ChangeRequest {
 
 impl ChangeRequest {
     /// Whether the two accounts are as they were when this was asked for.
-    pub fn is_up_to_date(&self, user: &User, asked_by: &User) -> bool {
+    pub fn is_up_to_date(&self, user: &User, asked_by: &User, now: u64) -> bool {
         self.serials == (user.card.serial, asked_by.card.serial)
+            && !asked_by.role_has_ended(self.asked_at, now)
     }
 }
 

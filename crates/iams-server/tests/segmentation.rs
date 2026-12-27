@@ -627,3 +627,142 @@ async fn administrators_hear_about_what_their_account_does() {
     let r = send(&t, api(Method::PUT, &path, &helen, body)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
+
+/// From the admin API, as somebody uses it who stands in for the help desk for a
+/// day.
+#[tokio::test]
+async fn a_role_for_some_hours_ends_by_itself() {
+    let t = setup_with(|mut s| {
+        s.provider.config.admin_role_max = 24 * 3600;
+        s
+    })
+    .await;
+    let roles = access(&sign_in(&t, "admin", "openid iams:admin:roles").await);
+    let bob = user_id(&t, "bob").await;
+    let path = format!("/admin/v1/users/{bob}/roles");
+    let give = |body: Value| api(Method::POST, &path, &roles, Some(body));
+    let lent = |hours: Value| give(json!({ "role": "helpdesk", "hours": hours }));
+    for (request, why) in [
+        (give(json!({ "role": "helpdesk" })), "up to 24 hours"),
+        (lent(json!(25)), "up to 24 hours"),
+        (lent(json!(0)), "between 1 and"),
+        (lent(json!(99_999_999)), "between 1 and"),
+        (lent(json!(-1)), "hours"),
+    ] {
+        let r = send(&t, request).await;
+        assert!(r.status.is_client_error(), "{}", r.body);
+        assert!(r.body.contains(why), "{why}: {}", r.body);
+    }
+    let r = send(&t, lent(json!(8))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let helpdesk = r.json()["roles"][0].as_str().unwrap().to_string();
+    assert_eq!(r.json()["role_ends"][&helpdesk], START + 8 * 3600);
+    // Before it ends, it can't be put off by mistake.
+    t.clock.advance(60);
+    let r = send(&t, lent(json!(9))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.json()["error"], "has_role");
+
+    let look = async || {
+        let token = access(&sign_in(&t, "bob", "openid iams:admin:users").await);
+        let r = send(&t, api(Method::GET, "/admin/v1/users", &token, None)).await;
+        (r.status, token)
+    };
+    t.clock.advance(8 * 3600 - 120);
+    let (status, token) = look().await;
+    assert_eq!(status, StatusCode::OK);
+    // Within that very minute, also for somebody who is signed in.
+    t.clock.advance(60);
+    let r = send(&t, api(Method::GET, "/admin/v1/users", &token, None)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(look().await.0, StatusCode::FORBIDDEN);
+
+    // It doesn't look as if it were still there, and can be given again.
+    let roles = access(&sign_in(&t, "admin", "openid iams:admin:roles").await);
+    let users = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
+    let shown = async || {
+        let path = format!("/admin/v1/users/{bob}");
+        send(&t, api(Method::GET, &path, &users, None)).await.json()
+    };
+    let bob = shown().await;
+    assert_eq!(bob["roles"], json!([]));
+    assert!(bob.get("role_ends").is_none(), "{bob}");
+    let again = json!({ "role": "helpdesk", "hours": 1 });
+    let r = send(&t, api(Method::POST, &path, &roles, Some(again))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(shown().await["roles"], json!([helpdesk]));
+    let gone = format!("{path}/helpdesk");
+    let r = send(&t, api(Method::DELETE, &gone, &roles, None)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(shown().await["roles"], json!([]));
+    let alarms = t.audit.records();
+    let alarms = alarms.iter().filter(|r| r.action == "system.keeper_alarm");
+    assert_eq!(alarms.count(), 0);
+}
+
+/// The server says so itself. The key keeper would refuse all of this, too, but
+/// takes a server that asks for it for one that has been broken into.
+#[tokio::test]
+async fn whoever_stands_in_can_not_stay_with_the_help_of_others() {
+    let t = setup_with(|mut s| {
+        s.provider.config.admin_role_max = 24 * 3600;
+        s
+    })
+    .await;
+    let roles = access(&sign_in(&t, "admin", "openid iams:admin:roles").await);
+    let (bob, helen) = (user_id(&t, "bob").await, user_id(&t, "helen").await);
+    // The limit is for roles that make administrators, not for others.
+    let guest = json!({ "name": "guest", "permissions": [] });
+    let r = send(
+        &t,
+        api(Method::POST, "/admin/v1/roles", &roles, Some(guest)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    for role in [
+        json!({ "role": "guest" }),
+        json!({ "role": "helpdesk", "hours": 8 }),
+    ] {
+        let path = format!("/admin/v1/users/{bob}/roles");
+        let r = send(&t, api(Method::POST, &path, &roles, Some(role))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    // Bob stands in for eight hours.
+    let roles = access(&sign_in(&t, "bob", "openid iams:admin:roles").await);
+    let recovery = access(&sign_in(&t, "bob", "openid iams:admin:recovery").await);
+    let users = access(&sign_in(&t, "bob", "openid iams:admin:users").await);
+    let friend = json!({ "username": "friend" });
+    let r = send(
+        &t,
+        api(Method::POST, "/admin/v1/users", &users, Some(friend)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let friend = r.json()["id"].as_str().unwrap().to_string();
+    let path = format!("/admin/v1/users/{friend}/roles");
+    let give = |hours: u64| {
+        let body = json!({ "role": "helpdesk", "hours": hours });
+        api(Method::POST, &path, &roles, Some(body))
+    };
+    let r = send(&t, give(9)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(r.body.contains("for longer than you hold it"), "{}", r.body);
+    let r = send(&t, give(8)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Helen can do the same as he, but for good.
+    let reset = format!("/admin/v1/users/{helen}/mfa/reset");
+    let r = send(&t, api(Method::POST, &reset, &recovery, None)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(r.body.contains("for longer than you"), "{}", r.body);
+    // To stop her, if that isn't her any more, is another matter.
+    let disable = format!("/admin/v1/users/{helen}/disable");
+    let r = send(&t, api(Method::POST, &disable, &users, None)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let records = t.audit.records();
+    let count = |action: &str| records.iter().filter(|r| r.action == action).count();
+    assert_eq!(count("authz.escalation_blocked"), 1);
+    assert_eq!(count("authz.target_out_of_reach"), 1);
+    assert_eq!(count("system.keeper_alarm"), 0);
+}

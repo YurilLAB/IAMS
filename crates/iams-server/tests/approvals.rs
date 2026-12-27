@@ -544,3 +544,35 @@ async fn two_who_approve_at_once_change_it_once() {
     assert_eq!(ok, 1, "{} {}", a.body, b.body);
     assert_eq!(recorded(&t, "admin.mfa_reset").len(), 1);
 }
+
+#[tokio::test]
+async fn an_approved_role_ends_when_it_was_asked_to() {
+    let (t, inbox) = site().await;
+    let helen = token(&t, "helen", "roles").await;
+    let path = format!("/users/{}/roles", user_id(&t, "bob").await);
+    let role = |hours: u32| Some(json!({ "role": "helpdesk", "hours": hours }));
+    let short = ask(&t, Method::POST, &path, &helen, role(1)).await;
+    let id = ask(&t, Method::POST, &path, &helen, role(8)).await;
+    let what = "give bob the role helpdesk for up to 8 hours";
+    let told = inbox.take();
+    assert!(told.contains(&("helen".into(), did(&format!("asked to {what}")))));
+    t.clock.advance(3600);
+    let admin = token(&t, "admin", "roles").await;
+    let all = list(&t, &admin).await;
+    let of = |id: &str| all.iter().find(|r| r["id"] == *id).unwrap();
+    assert_eq!(of(&id)["until"], START + 8 * 3600);
+    assert_eq!(
+        of(&id)["description"],
+        "give bob the role helpdesk for up to 7 hours"
+    );
+    // This one would have ended by now.
+    let r = decide(&t, &short, "approve", &admin).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    let r = decide(&t, &id, "approve", &admin).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let role = r.json()["roles"][0].as_str().unwrap().to_string();
+    assert_eq!(r.json()["role_ends"][role], START + 8 * 3600);
+    let done = recorded(&t, "admin.role_assigned");
+    assert_eq!(done[0].details["until"], (START + 8 * 3600).to_string());
+    assert_eq!(recorded(&t, "system.keeper_alarm").len(), 0);
+}

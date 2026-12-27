@@ -7,6 +7,8 @@ pub mod decoys;
 pub mod oidc;
 pub mod security;
 
+use std::collections::BTreeMap;
+
 use iams_core::model::{Browser, User, UserStatus};
 use serde::Serialize;
 
@@ -25,6 +27,9 @@ pub struct UserView {
     pub status: UserStatus,
     /// Role IDs.
     pub roles: Vec<String>,
+    /// When some of them end (Unix time), by ID.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_ends: BTreeMap<String, u64>,
     /// A password alone is not enough to sign in.
     pub mfa_enabled: bool,
     /// Registered passkeys.
@@ -54,7 +59,11 @@ impl UserView {
             email: u.email.clone(),
             display_name: u.display_name.clone(),
             status: u.status,
-            roles: u.roles.iter().map(ToString::to_string).collect(),
+            roles: u.roles_at(now).map(ToString::to_string).collect(),
+            role_ends: u
+                .roles_at(now)
+                .filter_map(|r| Some((r.to_string(), *u.role_ends.get(r)?)))
+                .collect(),
             mfa_enabled: u.mfa.enabled(now),
             passkeys: u.mfa.passkeys.len(),
             recovery_codes_remaining: u.mfa.recovery_hashes.len(),

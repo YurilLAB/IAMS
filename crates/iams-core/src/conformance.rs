@@ -563,7 +563,15 @@ async fn change_requests(s: S) {
     };
     let role = RoleId::generate();
     let email = "new@acme.example".to_string();
-    let later = mk("a", &t, 20, Opening::Role { role });
+    let later = mk(
+        "a",
+        &t,
+        20,
+        Opening::Role {
+            role,
+            until: Some(99),
+        },
+    );
     let first = mk("b", &t, 10, Opening::Email { email });
     let theirs = mk("c", &other, 5, Opening::MfaReset);
     let enable = mk("d", &t, 20, Opening::Enable);

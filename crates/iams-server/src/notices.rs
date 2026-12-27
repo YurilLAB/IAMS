@@ -189,12 +189,16 @@ fn describe(thing: &Happened) -> String {
         ),
         ADMINISTRATOR_ADDED => format!(
             "Administrator {:?} has given {:?} (account {account}) the role {:?}, which makes an \
-             administrator of them{}. If nobody planned that, somebody else may be using the \
+             administrator of them{}{}. If nobody planned that, somebody else may be using the \
              sign-in of {:?} and wants to keep a way in: take the role away and disable both \
              accounts until you know.",
             detail("by"),
             detail("username"),
             detail("role"),
+            match record.details.contains_key("hours") {
+                true => format!(" for up to {} h", detail("hours")),
+                false => String::new(),
+            },
             match record.details.contains_key("asked_by") {
                 true => format!(", as {:?} had asked for", detail("asked_by")),
                 false => String::new(),
@@ -784,6 +788,19 @@ mod tests {
         assert!(in_words(both.unwrap()).0.contains("another administrator"));
         assert!(n.due(after([admin("b")]), 1003).is_some());
         assert!(n.due(after([admin("b")]), 1004).is_none());
+    }
+
+    #[test]
+    fn it_says_for_how_long_somebody_is_an_administrator() {
+        let new = event(ADMINISTRATOR_ADDED)
+            .detail("by", "helen")
+            .detail("username", "bob")
+            .detail("role", "helpdesk");
+        let text = described(new.clone());
+        assert!(text.contains("an administrator of them. If"), "{text}");
+        let text = described(new.detail("hours", 8).detail("asked_by", "root"));
+        let words = "an administrator of them for up to 8 h, as \"root\" had asked for. If";
+        assert!(text.contains(words), "{text}");
     }
 
     #[test]
