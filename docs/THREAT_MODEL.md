@@ -55,6 +55,8 @@ This document lists what IAMS defends against, how, and what it currently does
 | Waiting until an instance starts with a new data folder, which could take planted records for those of an earlier version | A folder without an audit log signs nothing that it finds, and creates nothing in a store that is in use. Signing it takes `iams sign-records --accept` | yes (also with the real program) |
 | Putting back a browser or a network that the owner has had forgotten with "This wasn't me" | The signature of a browser and the fingerprint of a network are only good until then. This is part of the signed account, and the audit log has it as well, so neither an older version of the account nor a restart brings them back | yes |
 | Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used | yes |
+| The same at another instance than the one that made the change | The key keepers tell each other within five seconds, past the servers. Replaced passwords and removed keys count as soon as the store has the new version, and until a restart, as above | yes (also with two real servers) |
+| Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
@@ -468,6 +470,10 @@ Tracked in the roadmap:
   Somebody who can write to the database at that moment could take away all signatures and add
   something. Each time, `system.records_signed` is recorded and mailed to the
   `security_contacts`: it should come once.
+- **Keeping instances apart.** Somebody who can write to the database can remove *everything* that an
+  instance says, from its start on or from some moment on. To the others, it looks as if that one were off: only
+  `iams_instances` and its alarm show it. An instance that was off for more than 30 days doesn't hear what the others
+  have said before that.
 - **Organisations aren't signed.** Somebody who can write to the database can rename one, or
   add one, which has no accounts then.
 - **Cutting off the audit log is noticed, not prevented.** Somebody who has the machine *and* can

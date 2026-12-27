@@ -2824,6 +2824,28 @@ fn an_attack_is_noticed_and_reported() {
     assert!(ok, "{said}");
 }
 
+/// A second server for the database of the first one, which has been running.
+fn another_one(one: &Site, sections: &str) -> Site {
+    let mut two = Site::new("trusted_proxies = [\"127.0.0.1\"]", sections);
+    two.in_front = Some(one.port);
+    two.env.clone_from(&one.env);
+    // As the README says.
+    two.folder("data");
+    two.folder("data/signing");
+    let copy = |name: &str| {
+        let copy = two.file(
+            &format!("data/{name}"),
+            fs::read(one.data().join(name)).unwrap(),
+        );
+        fs::set_permissions(copy, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    copy("master.key");
+    for key in fs::read_dir(one.data().join("signing")).unwrap().flatten() {
+        copy(&format!("signing/{}", key.file_name().to_str().unwrap()));
+    }
+    two
+}
+
 /// Two servers with one database, behind a load balancer that sends everybody to
 /// the one or the other. Each has a key keeper and a porter of its own. They also
 /// share the limit on requests, which would be in the way here.
@@ -2840,30 +2862,12 @@ fn two_servers_defend_themselves_as_one() {
          {QUICK}\nrate_limit_per_minute = 0\n{}security_contacts = [\"it@acme.example\"]\n",
         email(smtp)
     );
-    let site = |in_front| {
-        let mut site = Site::new("trusted_proxies = [\"127.0.0.1\"]", &sections);
-        site.in_front = in_front;
-        site.env.insert("DB".into(), url.clone());
-        *site.inbox.lock().unwrap() = inbox.clone();
-        site
-    };
-    let one = site(None);
-    let two = site(Some(one.port));
+    let mut one = Site::new("trusted_proxies = [\"127.0.0.1\"]", &sections);
+    one.env.insert("DB".into(), url.clone());
+    *one.inbox.lock().unwrap() = inbox.clone();
     let first = one.start();
-    // As the README says.
-    two.folder("data");
-    two.folder("data/signing");
-    let copy = |name: &str| {
-        let copy = two.file(
-            &format!("data/{name}"),
-            fs::read(one.data().join(name)).unwrap(),
-        );
-        fs::set_permissions(copy, fs::Permissions::from_mode(0o600)).unwrap();
-    };
-    copy("master.key");
-    for key in fs::read_dir(one.data().join("signing")).unwrap().flatten() {
-        copy(&format!("signing/{}", key.file_name().to_str().unwrap()));
-    }
+    let two = another_one(&one, &sections);
+    *two.inbox.lock().unwrap() = inbox.clone();
     let second = two.start();
     let subjects = |what: &str| {
         let inbox = inbox.lock().unwrap();
@@ -2942,6 +2946,102 @@ fn two_servers_defend_themselves_as_one() {
         assert!(!said.contains(secret), "{secret}");
     }
     sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
+}
+
+/// Somebody can write to the database, and has kept what was in it. They know the
+/// password that Alice had until a moment ago.
+#[test]
+fn an_older_account_is_no_use_at_any_server() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let schema = format!("iso{}", unique());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\nnew_browser_code = \"never\"\n{}security_contacts = [\"it@acme.example\"]\n",
+        email(smtp)
+    );
+    let ask = |statement: String| sql(&url, &statement).unwrap();
+    let mut one = Site::new("trusted_proxies = [\"127.0.0.1\"]", &sections);
+    one.env.insert("DB".into(), url.clone());
+    let first = one.start();
+    let two = another_one(&one, &sections);
+    let second = two.start();
+
+    let token = one.sign_in(PASSWORD, None).unwrap();
+    ask(format!(
+        "CREATE TABLE {schema}.kept AS SELECT id, data FROM {schema}.users"
+    ));
+    // For a while, nobody can hear or tell anything. That must not matter.
+    ask(format!(
+        "ALTER TABLE {schema}.keeper_messages RENAME TO gone"
+    ));
+    let change = json!({ "current_password": PASSWORD, "new_password": NEW });
+    assert!(one.account("/password", &token, &change).ok());
+    for running in [&first, &second] {
+        running.says("cannot hear or tell the key keepers");
+    }
+    ask(format!(
+        "ALTER TABLE {schema}.gone RENAME TO keeper_messages"
+    ));
+    for running in [&first, &second] {
+        running.says("the key keepers of other instances can be heard again");
+        assert_eq!(
+            running.log().matches("cannot hear or tell the key").count(),
+            1
+        );
+    }
+    let messages = || ask(format!("SELECT count(*) FROM {schema}.keeper_messages"));
+    wait_for("message", || (messages() != "0").then_some(()));
+    // The other one looks every five seconds.
+    std::thread::sleep(Duration::from_secs(6));
+
+    let put_back = |from: &str| {
+        ask(format!(
+            "UPDATE {schema}.users u SET data = jsonb_set(k.data, '{{version}}', to_jsonb(u.version)) \
+             FROM {schema}.{from} k WHERE k.id = u.id"
+        ));
+    };
+    ask(format!(
+        "CREATE TABLE {schema}.newest AS SELECT id, data FROM {schema}.users"
+    ));
+    put_back("kept");
+    for site in [&two, &one] {
+        site.sign_in(PASSWORD, None).unwrap_err();
+    }
+    put_back("newest");
+    for site in [&two, &one] {
+        site.sign_in(NEW, None).unwrap();
+    }
+
+    // Then they remove what the key keepers tell each other.
+    second.stop();
+    let before = messages();
+    let token = one.sign_in(NEW, None).unwrap();
+    assert!(one.account("/sessions/revoke", &token, &json!({})).ok());
+    wait_for("message", || (messages() != before).then_some(()));
+    ask(format!("DELETE FROM {schema}.keeper_messages"));
+    let second = two.start();
+    let mail = wait_for("mail", || {
+        let inbox = inbox.lock().unwrap();
+        let about = "Subject: IAMS: somebody has removed messages from the database";
+        inbox.iter().find(|m| m.contains(about)).cloned()
+    });
+    let mail = mail.replace("=\n", "");
+    assert!(mail.contains(" of these messages are gone"), "{mail}");
+    assert_eq!(two.count("system.messages_missing", "failure"), 1);
+    assert_eq!(one.count("system.messages_missing", "failure"), 0);
+    first.stop();
+    second.stop();
+    // The server has not come near any of it.
+    for site in [&one, &two] {
+        assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+        let (ok, said) = site.run(&["audit", "verify"]);
+        assert!(ok, "{said}");
+    }
+    ask(format!("DROP SCHEMA {schema} CASCADE"));
 }
 
 /// Somebody does the same harmless thing hundreds of times. What matters is told

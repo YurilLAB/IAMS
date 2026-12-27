@@ -376,6 +376,22 @@ impl Store for GuardedStore {
     async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
         self.inner.audit_ends().await
     }
+    async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        self.inner.tell_keepers(body, now).await
+    }
+    async fn told_keepers(
+        &self,
+        after: i64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError> {
+        self.inner.told_keepers(after, most).await
+    }
+    async fn show_keeper(&self, name: &str, body: &str, now: u64) -> Result<(), StoreError> {
+        self.inner.show_keeper(name, body, now).await
+    }
+    async fn keepers(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.keepers().await
+    }
     async fn told_instances(
         &self,
         after: i64,

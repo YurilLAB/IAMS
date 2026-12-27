@@ -34,11 +34,14 @@ use std::time::{Duration, Instant};
 
 use iams_audit::{AuditError, AuditLog, Bundle, Event, Outcome, Record, Recorder};
 use iams_core::model::{OAuthClient, User};
-use iams_core::{Clock, SystemClock};
+use iams_core::{Clock, SystemClock, UserId};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
-use iams_oidc::authority::{Ask, Authority, KeptEnd, LocalAuthority, Refusal, Reply, Signed};
+use iams_oidc::authority::{
+    Ask, Authority, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply, Signed,
+};
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED,
+    MESSAGES_MISSING,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -51,6 +54,7 @@ use zeroize::Zeroizing;
 
 use crate::confine::{self, Confinement, Needs};
 use crate::logout::Signer;
+use crate::others::AmongKeepers;
 use crate::output;
 use crate::runtime::{self, Held, KeySettings, StartupError};
 
@@ -81,7 +85,13 @@ const ITS_OWN: [&str; 8] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 3] = ["decoy.used", AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED];
+const NOT_FOR_THE_SERVER: [&str; 5] = [
+    "decoy.used",
+    "record.signed_elsewhere",
+    AUDIT_LOG_CUT,
+    AUDIT_LOG_TOUCHED,
+    MESSAGES_MISSING,
+];
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Question {
@@ -105,6 +115,11 @@ enum Question {
     /// Only from the porter, and only once: where logs have ended, going by the
     /// store.
     AuditEnds(Vec<String>),
+    /// Only from the porter: what there is for the keepers of other instances. The
+    /// store has got this message, and these versions of accounts.
+    TellKeepers(Option<u64>, Vec<(UserId, u64)>),
+    /// Only from the porter: what those had to say.
+    HearKeepers(Vec<String>, Option<Vec<String>>),
     /// Only from the porter: something by which this application knows that this
     /// person was signed out.
     LogoutToken(Box<User>, Box<OAuthClient>),
@@ -120,6 +135,8 @@ enum Answer {
     MailKey([u8; 32]),
     Notices(Vec<Bundle>),
     AuditEnd(Option<KeptEnd>),
+    ForKeepers(ForKeepers),
+    HeardKeepers(HeardKeepers),
     LogoutToken(Result<String, Refusal>),
     Goodbye,
     /// It did not work.
@@ -498,6 +515,26 @@ impl Reporter {
     }
 }
 
+impl AmongKeepers for Reporter {
+    fn tell(&self, got: Option<u64>, saved: Vec<(UserId, u64)>) -> Result<ForKeepers, String> {
+        match self.0.ask(&Question::TellKeepers(got, saved)) {
+            Answer::ForKeepers(news) => Ok(news),
+            other => Err(no_answer(other)),
+        }
+    }
+
+    fn hear(
+        &self,
+        messages: Vec<String>,
+        signs: Option<Vec<String>>,
+    ) -> Result<HeardKeepers, String> {
+        match self.0.ask(&Question::HearKeepers(messages, signs)) {
+            Answer::HeardKeepers(heard) => Ok(heard),
+            other => Err(no_answer(other)),
+        }
+    }
+}
+
 impl Signer for Reporter {
     fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal> {
         let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
@@ -790,6 +827,19 @@ impl Keeper {
                 Ok(_) => Answer::Goodbye,
                 Err(e) => Answer::Failed(e.to_string()),
             },
+            Question::TellKeepers(got, saved) => {
+                match self.authority.ask(Ask::TellKeepers { got, saved }) {
+                    Ok(Reply::TellKeepers(news)) => Answer::ForKeepers(news),
+                    _ => Answer::Failed("there is nothing for other instances".into()),
+                }
+            }
+            Question::HearKeepers(messages, signs) => {
+                match self.authority.ask(Ask::HearKeepers { messages, signs }) {
+                    Ok(Reply::HearKeepers(heard)) => Answer::HeardKeepers(heard),
+                    Err(e) => Answer::Failed(e.to_string()),
+                    Ok(_) => Answer::Refused,
+                }
+            }
             Question::LogoutToken(user, client) => {
                 match self.authority.ask(Ask::LogoutToken { user, client }) {
                     Ok(Reply::LogoutToken(token)) => Answer::LogoutToken(Ok(token)),
@@ -824,11 +874,11 @@ impl Keeper {
                 Answer::Reply(Box::new(self.authority.ask(*ask)))
             }
             Question::Record(event) => {
-                let its_own = match event.outcome {
-                    Outcome::Success => ITS_OWN.contains(&event.action.as_str()),
-                    // Would accuse somebody, or bury the real one.
-                    _ => NOT_FOR_THE_SERVER.contains(&event.action.as_str()),
-                };
+                // Would accuse somebody, bury the real one, or be believed after the
+                // next start.
+                let its_own = NOT_FOR_THE_SERVER.contains(&event.action.as_str())
+                    || event.outcome == Outcome::Success
+                        && ITS_OWN.contains(&event.action.as_str());
                 let of_the_porter = self.has_porter.load(Ordering::SeqCst)
                     && OF_THE_PORTER.contains(&event.action.as_str());
                 if its_own || of_the_porter {
@@ -858,6 +908,8 @@ impl Keeper {
             | Question::Notices
             | Question::AuditEnd
             | Question::AuditEnds(_)
+            | Question::TellKeepers(..)
+            | Question::HearKeepers(..)
             | Question::LogoutToken(..) => {
                 self.authority.alarm("pretend to be the porter");
                 Answer::Refused
@@ -874,6 +926,7 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
         Ask::AuditEnd { .. } | Ask::CheckAuditEnds { .. } => {
             Some("say where the audit log has ended")
         }
+        Ask::TellKeepers { .. } | Ask::HearKeepers { .. } => Some("come between the key keepers"),
         Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
         _ => None,
     }
@@ -970,12 +1023,20 @@ mod tests {
             let failed = k.answer(Question::Record(event(Outcome::Failure)));
             assert!(matches!(failed, Answer::Recorded(_)), "{action}");
         }
-        for action in NOT_FOR_THE_SERVER {
-            let (k, dir) = keeper();
-            let made_up = Event::new("system", action, Outcome::Failure);
-            let answer = k.answer(Question::Record(made_up));
-            assert!(matches!(answer, Answer::Refused), "{action}");
-            assert_eq!(alarms(&dir), ["record what did not happen"]);
+        for action in [
+            "decoy.used",
+            "record.signed_elsewhere",
+            "system.audit_log_cut",
+            "system.audit_log_touched",
+            "system.messages_missing",
+        ] {
+            for outcome in [Outcome::Success, Outcome::Denied, Outcome::Failure] {
+                let (k, dir) = keeper();
+                let made_up = Event::new("system", action, outcome);
+                let answer = k.answer(Question::Record(made_up));
+                assert!(matches!(answer, Answer::Refused), "{action} {outcome:?}");
+                assert_eq!(alarms(&dir), ["record what did not happen"]);
+            }
         }
     }
 
@@ -1012,6 +1073,62 @@ mod tests {
         // There is only one start.
         assert!(matches!(k.answer_porter(kept()), Answer::Failed(_)));
         assert_eq!(events(AUDIT_LOG_BEGUN), 1);
+    }
+
+    /// Whoever has taken it over would like to be the only one who knows that an
+    /// account was disabled.
+    #[test]
+    fn what_keepers_tell_each_other_goes_past_the_server() {
+        let (k, dir) = keeper();
+        k.expect_porter();
+        let (tell, hear) = (
+            Ask::TellKeepers {
+                got: None,
+                saved: vec![],
+            },
+            Ask::HearKeepers {
+                messages: vec![],
+                signs: None,
+            },
+        );
+        for ask in [tell, hear] {
+            assert!(matches!(
+                k.answer(Question::Ask(Box::new(ask))),
+                Answer::Refused
+            ));
+        }
+        let tell = || Question::TellKeepers(None, vec![]);
+        for question in [tell(), Question::HearKeepers(vec![], None)] {
+            assert!(matches!(k.answer(question), Answer::Refused));
+        }
+        let tried = ["come between the key keepers", "pretend to be the porter"];
+        assert_eq!(alarms(&dir), tried);
+        assert!(matches!(k.answer_porter(tell()), Answer::ForKeepers(_)));
+        // How many there are is no secret.
+        let count = k.answer(Question::Ask(Box::new(Ask::Instances {})));
+        assert!(matches!(count, Answer::Reply(r) if matches!(*r, Ok(Reply::Instances(1)))));
+    }
+
+    /// It was disabled, and then somebody pulled the plug.
+    #[test]
+    fn others_hear_what_was_signed_right_before_the_end() {
+        let (k, dir) = keeper();
+        for (account, changes) in [("one", "disabled"), ("two", "passkey added")] {
+            let event = Event::new("system", "record.signed", Outcome::Success)
+                .target(account)
+                .detail("kind", "account")
+                .detail("changes", changes)
+                .detail("serial", 7);
+            k.held.audit.record(SystemClock.now(), event).unwrap();
+        }
+        drop(k);
+        let k = Keeper::open(settings(&dir)).unwrap();
+        k.expect_porter();
+        let told = |got| match k.answer_porter(Question::TellKeepers(got, vec![])) {
+            Answer::ForKeepers(ForKeepers { message, .. }) => message.map(|(number, _)| number),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((told(None), told(Some(1))), (Some(1), None));
     }
 
     /// Or somebody who restarts IAMS every day would never get the weekly mail,

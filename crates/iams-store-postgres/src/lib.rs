@@ -26,8 +26,9 @@ use iams_core::model::{
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::store::{
-    ENDED_FAMILY_SECS, InstanceMessage, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING,
-    USED_TOKENS_KEPT, budget_in_ms,
+    ENDED_FAMILY_SECS, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS,
+    MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_KEEPERS, MOST_PENDING, USED_TOKENS_KEPT,
+    budget_in_ms,
 };
 use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
 use serde::Serialize;
@@ -45,6 +46,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("../migrations/0003_refresh_families.sql")),
     (4, include_str!("../migrations/0004_instances.sql")),
     (5, include_str!("../migrations/0005_audit_ends.sql")),
+    (6, include_str!("../migrations/0006_keepers.sql")),
 ];
 
 /// What a running server does with each table.
@@ -64,6 +66,8 @@ const RIGHTS: &[(&str, &str)] = &[
     ("budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("instance_messages", "SELECT, INSERT, DELETE"),
     ("audit_ends", "SELECT, INSERT, UPDATE"),
+    ("keeper_messages", "SELECT, INSERT, DELETE"),
+    ("keepers", "SELECT, INSERT, UPDATE, DELETE"),
 ];
 
 /// Authorization codes are kept this long past expiry so a late replay is
@@ -179,6 +183,15 @@ fn statements(sql: &str) -> Vec<String> {
 
 fn ts(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn message_of(row: &PgRow) -> Result<InstanceMessage, StoreError> {
+    let at: i64 = row.try_get("sent_at").map_err(db)?;
+    Ok(InstanceMessage {
+        id: row.try_get("id").map_err(db)?,
+        at: u64::try_from(at).unwrap_or_default(),
+        body: row.try_get("body").map_err(db)?,
+    })
 }
 
 fn version(v: i64) -> u64 {
@@ -1215,15 +1228,7 @@ impl Store for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        let messages = rows.iter().rev().map(|row| {
-            let at: i64 = row.try_get("sent_at").map_err(db)?;
-            Ok(InstanceMessage {
-                id: row.try_get("id").map_err(db)?,
-                at: u64::try_from(at).unwrap_or_default(),
-                body: row.try_get("body").map_err(db)?,
-            })
-        });
-        messages.collect()
+        rows.iter().rev().map(message_of).collect()
     }
 
     async fn keep_audit_end(&self, log: &str, body: &str, now: u64) -> Result<(), StoreError> {
@@ -1243,6 +1248,55 @@ impl Store for PostgresStore {
     async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
         query_scalar("SELECT body FROM audit_ends ORDER BY kept_at DESC LIMIT $1")
             .bind(i64::from(MOST_AUDIT_ENDS))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)
+    }
+
+    async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        query("INSERT INTO keeper_messages (sent_at, body) VALUES ($1, $2)")
+            .bind(ts(now))
+            .bind(body)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn told_keepers(
+        &self,
+        after: i64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError> {
+        let rows = query(
+            "SELECT id, sent_at, body FROM keeper_messages
+             WHERE id > $1 ORDER BY id LIMIT $2",
+        )
+        .bind(after)
+        .bind(i64::from(most))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter().map(message_of).collect()
+    }
+
+    async fn show_keeper(&self, name: &str, body: &str, now: u64) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO keepers (name, seen_at, body) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET seen_at = excluded.seen_at, body = excluded.body",
+        )
+        .bind(name)
+        .bind(ts(now))
+        .bind(body)
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn keepers(&self) -> Result<Vec<String>, StoreError> {
+        query_scalar("SELECT body FROM keepers ORDER BY seen_at DESC LIMIT $1")
+            .bind(i64::from(MOST_KEEPERS))
             .fetch_all(&self.pool)
             .await
             .map_err(db)
@@ -1273,6 +1327,14 @@ impl Store for PostgresStore {
             (
                 "DELETE FROM instance_messages WHERE sent_at <= $1",
                 now - ts(MESSAGES_KEPT_SECS),
+            ),
+            (
+                "DELETE FROM keeper_messages WHERE sent_at <= $1",
+                now - ts(KEEPER_MESSAGES_KEPT_SECS),
+            ),
+            (
+                "DELETE FROM keepers WHERE seen_at <= $1",
+                now - ts(KEEPERS_KEPT_SECS),
             ),
         ] {
             removed += query(sql)

@@ -17,7 +17,7 @@ use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
-    AUDIT_LOG_TOUCHED, is_bait, sign,
+    AUDIT_LOG_TOUCHED, MESSAGES_MISSING, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -131,6 +131,7 @@ fn weight(record: &Record) -> usize {
         "system.record_refused",
         APPLICATION_ELSEWHERE,
         "decoy.used",
+        MESSAGES_MISSING,
         AUDIT_LOG_TOUCHED,
         AUDIT_LOG_CUT,
         "system.keeper_alarm",
@@ -148,6 +149,7 @@ fn subject(worst: &Record) -> String {
         AUDIT_LOG_BEGUN => "there is another audit log",
         AUDIT_LOG_CUT => "the audit log has lost records",
         AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
+        MESSAGES_MISSING => "somebody has removed messages from the database",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
         "decoy.used" => "somebody has used a decoy",
         "emergency.used" => "an account for emergencies was used",
@@ -391,6 +393,13 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              they have got at the machine that it runs on."
                 .into()
         }
+        MESSAGES_MISSING => format!(
+            "The instances of IAMS tell each other by way of the database whose account was \
+             disabled or signed out. {} of these messages are gone. If you have restored a \
+             backup of the database, that is why. If not, somebody has removed them who can write \
+             to it, perhaps to use an account that was disabled.",
+            detail("missing"),
+        ),
         "system.keeper_alarm" => format!(
             "The server tried to {}, which it never does by itself. Somebody may have taken it \
              over: disconnect it from the network, and don't trust e-mail from it any more.",

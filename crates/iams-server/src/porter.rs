@@ -55,7 +55,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::anchor::Anchor;
 use crate::checks::{Checks, PublicKeys};
-use crate::config::{Config, MetricsConfig};
+use crate::config::{Backend, Config, MetricsConfig};
 use crate::confine::{self, Needs};
 use crate::errands::{self, Client, Errands, arguments, result, use_store};
 use crate::keeper::{self, Reporter};
@@ -63,6 +63,7 @@ use crate::logout::Messenger;
 use crate::mail::Mailer;
 use crate::metrics::{HASH_ENV, Token};
 use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
+use crate::others::{Others, Saved};
 use crate::{output, runtime};
 
 /// Tells a server that its porter is waiting at its standard input.
@@ -217,6 +218,9 @@ struct Porter {
     notices: Mutex<Notices>,
     unused: Mutex<UnusedReport>,
     anchor: tokio::sync::Mutex<Anchor>,
+    others: tokio::sync::Mutex<Others>,
+    /// What the keepers of other instances should know.
+    saved: Mutex<Saved>,
 }
 
 /// The life of a porter process: `iams porter`, which only `iams serve` starts.
@@ -332,6 +336,12 @@ impl Porter {
         if let Some(mailer) = mailer {
             self.unused.lock().pass_on(mailer);
         }
+        // Even if the keeper has already ended: nothing here waits for long.
+        if self.cfg.storage.backend == Backend::Postgres {
+            let saved = self.saved.lock().take();
+            let others = &mut *self.others.lock().await;
+            others.go(&self.keeper, store.as_ref(), saved, now).await;
+        }
     }
 
     /// Everything that takes files which are out of reach later.
@@ -350,6 +360,8 @@ impl Porter {
             notices: Mutex::default(),
             unused: Mutex::default(),
             anchor: tokio::sync::Mutex::default(),
+            others: tokio::sync::Mutex::default(),
+            saved: Mutex::default(),
             cfg,
         })
     }
@@ -467,6 +479,9 @@ impl Porter {
                 };
                 let before = self.checks.before_update(store, &user).await;
                 let saved = store.update_user(user.clone()).await;
+                if saved.is_ok() {
+                    self.saved.lock().add(&user);
+                }
                 if let (Ok(()), Some(messenger)) = (&saved, messenger)
                     && is_news(before.as_ref(), &user, SystemClock.now())
                 {

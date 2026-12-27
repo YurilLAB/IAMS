@@ -42,6 +42,7 @@ use iams_server::mail::Mailer;
 use iams_server::mail::Post;
 use iams_server::metrics::{self, Token};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
+use iams_server::others::Others;
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
 use iams_server::{admin_router, bootstrap, files, find, keystore, router, runtime, when};
@@ -1315,6 +1316,7 @@ async fn run_server(
         let mut tick = tokio::time::interval(LOOK_AROUND_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (mut notices, mut anchor) = (Notices::default(), Anchor::default());
+        let mut others = Others::default();
         loop {
             tick.tick().await;
             if let Err(e) = watching.provider.calm_down().await {
@@ -1330,6 +1332,10 @@ async fn run_server(
                 anchor.pass_on(end, store, mailer, mail_every, now).await;
                 if notices.pass_on(p.authority.notices(), mailer, anchor.end()) {
                     anchor.was_mailed(now);
+                }
+                if p.watch.has_others() {
+                    // Whether the store has got a version is for a porter to say.
+                    others.go(&&*p.authority, store, vec![], now).await;
                 }
             }
             watching.new_accounts.tell(&watching.provider, false).await;

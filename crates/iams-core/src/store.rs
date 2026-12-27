@@ -83,8 +83,16 @@ pub struct InstanceMessage {
     pub body: String,
 }
 
+/// Key keepers that a store has something to say about, at most.
+pub const MOST_KEEPERS: u32 = 10_000;
+
 /// Messages between instances are kept for this long, for those that start.
 pub const MESSAGES_KEPT_SECS: u64 = 12 * 60 * 60;
+/// Messages between key keepers are kept longer: an instance that was off should
+/// still hear whose account was disabled.
+pub const KEEPER_MESSAGES_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
+/// How long a key keeper that has shown itself is remembered.
+pub const KEEPERS_KEPT_SECS: u64 = 24 * 60 * 60;
 
 /// How many used refresh tokens of a family are kept. Older ones are recognised
 /// by their [mark](RefreshToken::mark).
@@ -299,6 +307,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Where they ended, those first that were kept last. A store on the same
     /// machine as the log may forget all of them when it ends.
     async fn audit_ends(&self) -> Result<Vec<String>, StoreError>;
+
+    /// Leave a message for the key keepers of the other instances.
+    async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError>;
+    /// Messages of all key keepers after the one with this ID, the oldest first, and
+    /// `most` of them at most. One with a smaller ID may turn up a moment later.
+    async fn told_keepers(&self, after: i64, most: u32)
+    -> Result<Vec<InstanceMessage>, StoreError>;
+    /// The key keeper with this name is there, and has this to say, in place of
+    /// what it said before.
+    async fn show_keeper(&self, name: &str, body: &str, now: u64) -> Result<(), StoreError>;
+    /// What all of them have to say.
+    async fn keepers(&self) -> Result<Vec<String>, StoreError>;
 
     // ---- housekeeping --------------------------------------------------
     /// Drop expired flows, codes, tokens, requests and messages. Returns how many

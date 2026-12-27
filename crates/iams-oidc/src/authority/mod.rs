@@ -43,6 +43,7 @@ pub mod decoy;
 mod ends;
 mod guarded;
 mod instances;
+mod keepers;
 mod local;
 mod newest;
 pub mod records;
@@ -82,6 +83,7 @@ pub use configured::Configured;
 pub use ends::KeptEnd;
 pub use guarded::GuardedStore;
 pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Reported, Told};
+pub use keepers::{ForKeepers, HeardKeepers};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use restart::Journal;
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
@@ -595,6 +597,18 @@ questions! {
     /// Where this and other logs ended, going by the store. Good for one comparison
     /// with what the log had at the start.
     CheckAuditEnds = check_audit_ends(kept: Vec<String>) -> ();
+
+    /// What there is for the key keepers of the other instances, by way of the
+    /// store. That has `got` the message with this number, and `saved` these
+    /// versions of accounts.
+    TellKeepers = tell_keepers(got: Option<u64>, saved: Vec<(UserId, u64)>) -> ForKeepers;
+
+    /// This is what the store has from other key keepers. If there are `signs`,
+    /// there are no other messages in it.
+    HearKeepers = hear_keepers(messages: Vec<String>, signs: Option<Vec<String>>) -> HeardKeepers;
+
+    /// How many instances there are, as far as this one knows.
+    Instances = count_instances() -> usize;
 
     /// Something for this application, by which it knows that the user was
     /// signed out a moment ago (see [`crate::logout`]).

@@ -11,7 +11,7 @@ use common::*;
 use iams_core::model::{User, UserStatus};
 use iams_core::{Clock, StoreError};
 use iams_oidc::ProviderError;
-use iams_oidc::authority::{Passwords, Proof, Shown, Typed};
+use iams_oidc::authority::{LocalAuthority, Passwords, Proof, Shown, Typed};
 use iams_oidc::login::LoginOutcome;
 
 const NEW: &str = "something new entirely";
@@ -184,4 +184,44 @@ async fn a_restored_backup_locks_nobody_out() {
     let (after, proof) = new_password(&h, &now);
     h.p.save_user(&now, after, proof).await.unwrap();
     assert!(signs_in(&h, NEW).await && !signs_in(&h, PASSWORD).await);
+}
+
+/// The store keeps what the key keepers tell each other for a while, and each
+/// start is a new one that hears all of it.
+#[tokio::test]
+async fn a_restart_does_not_look_like_another_instance() {
+    let h = harness().await;
+    let alice = Box::new(alice(&h).await);
+    let sign_out = |authority: &LocalAuthority| {
+        let out = Box::new(signed_out(&h, &alice));
+        let signed = ask(authority).change_user(Some(alice.clone()), out, wasnt_me(&h));
+        signed.unwrap();
+        let told = ask(authority).tell_keepers(None, vec![]).unwrap();
+        told.message.unwrap().1
+    };
+    let on_record = || {
+        let records = h.audit.records();
+        let all = records.iter();
+        let all = all.filter(|r| r.action == "record.signed_elsewhere");
+        all.count()
+    };
+    let hear = |authority: &LocalAuthority, message: &String| {
+        let heard = ask(authority).hear_keepers(vec![message.clone()], None);
+        assert_eq!(heard.unwrap().strange, 0);
+    };
+    let own = sign_out(&h.authority);
+    hear(&h.restarted(), &own);
+    assert_eq!(on_record(), 0, "it has signed that itself");
+
+    // What another one has signed is on record once, however often it is heard.
+    h.clock.advance(60);
+    let (other, log) = h.elsewhere();
+    let news = sign_out(&other);
+    for _ in 0..3 {
+        hear(&h.restarted(), &news);
+        assert_eq!(on_record(), 1);
+    }
+    hear(&other, &own);
+    let records = log.records();
+    assert_eq!(records.last().unwrap().action, "record.signed_elsewhere");
 }

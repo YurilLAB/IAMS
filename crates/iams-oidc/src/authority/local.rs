@@ -33,7 +33,8 @@ use super::configured::Configured;
 use super::decoy::{Decoys, Place};
 use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported};
-use super::newest::{Newest, on_top_of};
+use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
+use super::newest::{Newest, SIGNED, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
@@ -621,6 +622,7 @@ pub struct LocalAuthority {
     codes: OnceLock<SealKey>,
     watch_key: [u8; 32],
     instances: Mutex<Instances>,
+    keepers: Mutex<Keepers>,
     /// What was in the audit log at the start, until it has been compared.
     outline: Mutex<Option<Outline>>,
     /// Whether the security contacts have got mail, and when.
@@ -648,7 +650,8 @@ impl LocalAuthority {
         audit: Arc<AuditLog>,
     ) -> Self {
         let counting = Counting::from_now_on(rules.unused_after, clock.now());
-        let run = Run::begin(clock.now());
+        let began = clock.now();
+        let run = Run::begin(began);
         let watch_key = *hash::derive_key(&*keys.decoys, "names between instances");
         Self {
             tokens: keys.tokens,
@@ -673,6 +676,7 @@ impl LocalAuthority {
             codes: OnceLock::new(),
             watch_key,
             instances: Mutex::default(),
+            keepers: Mutex::new(Keepers::new(began)),
             outline: Mutex::default(),
             mailed_at: OnceLock::new(),
         }
@@ -690,6 +694,7 @@ impl LocalAuthority {
     #[must_use]
     pub fn with_history(self, log: &[iams_audit::Record]) -> Self {
         *self.outline.lock() = Some(Outline::of(log));
+        self.keepers.lock().say_again(log);
         let is_mail = |r: &&iams_audit::Record| {
             r.action == "alert.email"
                 && r.outcome == Outcome::Success
@@ -1387,6 +1392,58 @@ impl LocalAuthority {
             self.record(event)?;
         }
         Ok(())
+    }
+
+    pub(super) fn tell_keepers(
+        &self,
+        got: Option<u64>,
+        saved: Vec<(UserId, u64)>,
+    ) -> Result<ForKeepers, Refusal> {
+        let keepers = &mut *self.keepers.lock();
+        for (account, serial) in saved {
+            if self.memory.lock().newest.is_saved_here(account, serial) {
+                keepers.add(News::Saved { account, serial });
+            }
+        }
+        Ok(keepers.tell(&self.seal, got, self.now()))
+    }
+
+    pub(super) fn hear_keepers(
+        &self,
+        messages: Vec<String>,
+        signs: Option<Vec<String>>,
+    ) -> Result<HeardKeepers, Refusal> {
+        let now = self.now();
+        let mut keepers = self.keepers.lock();
+        let heard = keepers.hear(&self.seal, &messages, signs.as_deref(), now);
+        drop(keepers);
+        for event in heard.missing_events() {
+            self.record(event)?;
+        }
+        for (target, serial, changes, event) in heard.signed {
+            let is_known = {
+                let newest = &self.memory.lock().newest;
+                newest.has_heard(&target, serial, &changes)
+            };
+            if is_known {
+                continue;
+            }
+            // For the next start as well.
+            let recorded = self.audit.record(now, event);
+            let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
+            self.memory.lock().newest.hear(&recorded);
+        }
+        for (account, serial) in heard.saved {
+            let newest = &mut self.memory.lock().newest;
+            newest.is_saved_elsewhere(account, serial);
+        }
+        Ok(HeardKeepers {
+            strange: heard.strange,
+        })
+    }
+
+    pub(super) fn count_instances(&self) -> Result<usize, Refusal> {
+        Ok(self.keepers.lock().count(self.now()))
     }
 
     pub(super) fn tally(&self) -> Result<iams_audit::Tally, Refusal> {
@@ -2299,12 +2356,17 @@ impl LocalAuthority {
         if let Some(id) = asked_by {
             event = event.detail("asked_by", id);
         }
-        self.record(event)
+        let recorded = self.audit.record(self.now(), event);
+        let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
+        if let Some(news) = News::of(&recorded) {
+            self.keepers.lock().add(news);
+        }
+        Ok(())
     }
 
     fn signed_event(by: String, record: &impl Record, what: &str) -> Event {
         let (kind, id) = record.describe();
-        Event::new(by, "record.signed", Outcome::Success)
+        Event::new(by, SIGNED, Outcome::Success)
             .target(id)
             .detail("kind", kind)
             .detail("changes", what)
@@ -3028,7 +3090,7 @@ impl LocalAuthority {
     }
 
     pub(super) fn unsaved(&self) -> Result<Vec<UserId>, Refusal> {
-        Ok(self.memory.lock().newest.take_unsaved())
+        Ok(self.memory.lock().newest.take_unsaved(self.now()))
     }
 
     pub(super) fn ask_for_change(

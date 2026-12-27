@@ -16,8 +16,12 @@
 //! lost a role, whose browsers were forgotten and which application got a new
 //! secret. It doesn't say which password was replaced or which passkey removed:
 //! after the store was restored from a backup, their owners may have no other.
+//!
+//! The authorities of other instances say what they have signed, see
+//! [`super::keepers`]. That is in the audit log here as well. It can come in any
+//! order, so each part of an account has a serial number of its own.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iams_audit::{Outcome, Record};
 use iams_core::model::{Passkey, User, UserStatus};
@@ -25,8 +29,47 @@ use iams_core::{RoleId, UserId};
 
 use super::records::Change;
 
+/// In the audit log: something was signed here.
+pub(super) const SIGNED: &str = "record.signed";
+/// In the audit log: something was signed by another instance.
+pub(super) const ELSEWHERE: &str = "record.signed_elsewhere";
 /// The server gets so many accounts at once to look after.
 const AT_ONCE: usize = 500;
+/// Without other instances, nobody ever asks for these.
+const MOST_REPLACED: usize = 100_000;
+/// What another instance has signed should be in the store by then.
+const SAVED_WITHIN_SECS: u64 = 30;
+
+/// Whether the store may not go back to before these `changes` of a record of
+/// this `kind`, as the audit log has them.
+pub(super) fn matters_elsewhere(kind: &str, changes: &str) -> bool {
+    let is = |change: &str, what: Change| change == what.to_string();
+    let mut changes = changes.split(", ");
+    match kind {
+        "application" => changes.any(|c| NEW_SECRET.contains(&c)),
+        "account" => {
+            let all: Vec<_> = changes.collect();
+            // Somebody may have used it at the last moment.
+            !all.iter().any(|c| is(c, Change::Unused))
+                && all.iter().any(|c| {
+                    [
+                        Change::Disabled,
+                        Change::Enabled,
+                        Change::SignedOut,
+                        Change::LinksCut,
+                        Change::BrowsersForgotten,
+                    ]
+                    .into_iter()
+                    .any(|what| is(c, what))
+                        || c.starts_with(Change::ROLE_TAKEN)
+                        || c.starts_with(Change::ROLE_GIVEN)
+                })
+        }
+        _ => false,
+    }
+}
+
+const NEW_SECRET: [&str; 3] = ["secret", "keys", "networks"];
 
 /// Versions of accounts and applications.
 #[derive(Debug, Default)]
@@ -35,10 +78,18 @@ pub(super) struct Newest {
     /// Versions that take something away and that nobody has saved yet, as far
     /// as the server says.
     unsaved: HashMap<UserId, User>,
+    /// Which version took something away for the last time, until the store has
+    /// got it and other instances can be told.
+    replaced: HashMap<UserId, u64>,
     /// Applications with a new secret, and the serial number it came with.
     secrets: HashMap<String, u64>,
-    /// Accounts in the audit log that may have to be brought up to date.
-    behind: Vec<UserId>,
+    /// Accounts that may have to be brought up to date, going by the audit log,
+    /// and when.
+    behind: Vec<(u64, UserId)>,
+    /// What other instances have said that they signed, and what this one did
+    /// before the start: it hears that again, too. Two can sign in the same second,
+    /// so the serial number doesn't say which it was.
+    heard: HashSet<(String, u64, String)>,
 }
 
 /// What is known about the versions of an account.
@@ -51,27 +102,39 @@ struct Account {
     on_record: Option<Taken>,
 }
 
+impl Account {
+    /// Going by the audit log.
+    fn has_lost_something(&self) -> bool {
+        self.on_record.as_ref().is_some_and(|t| t.serial > 0)
+    }
+}
+
 /// What was taken away from an account, going by the audit log.
 #[derive(Debug, Default)]
 struct Taken {
-    /// Later versions say so themselves.
+    /// Later versions say so themselves. Nothing was taken if this is 0.
     serial: u64,
-    disabled: bool,
+    /// Whether it was disabled at last, and by which version.
+    disabled: (u64, bool),
     signed_out: u64,
     links_cut: u64,
     /// Larger than what any browser from before was signed for.
     browsers_since: u64,
-    roles: BTreeSet<RoleId>,
+    /// Whether each was taken at last, and by which version.
+    roles: BTreeMap<RoleId, (u64, bool)>,
 }
 
 impl Taken {
     fn from(&self, shown: &User) -> User {
         let mut left = shown.clone();
-        if self.disabled {
+        let is_gone = |(serial, gone): (u64, bool)| gone && shown.card.serial < serial;
+        if is_gone(self.disabled) {
             left.status = UserStatus::Disabled;
         }
-        for role in &self.roles {
-            left.take_role(*role);
+        for (role, since) in &self.roles {
+            if is_gone(*since) {
+                left.take_role(*role);
+            }
         }
         left.tokens_valid_after = left.tokens_valid_after.max(self.signed_out);
         left.alert_links_after = left.alert_links_after.max(self.links_cut);
@@ -88,15 +151,43 @@ impl Newest {
             newest.learn_from(record);
         }
         let behind = newest.accounts.iter();
-        let behind = behind.filter(|(_, a)| a.on_record.is_some());
-        newest.behind = behind.map(|(id, _)| *id).collect();
+        let behind = behind.filter(|(_, a)| a.has_lost_something());
+        newest.behind = behind.map(|(id, _)| (0, *id)).collect();
         newest
+    }
+
+    /// Whether it is in the log already that somebody has signed this.
+    pub(super) fn has_heard(&self, target: &str, serial: u64, changes: &str) -> bool {
+        self.heard
+            .contains(&(target.to_string(), serial, changes.to_string()))
+    }
+
+    /// Another instance has signed that.
+    pub(super) fn hear(&mut self, record: &Record) {
+        self.learn_from(record);
+        let id = record.target.as_ref().and_then(|t| t.parse().ok());
+        if let Some(id) = id
+            && self
+                .accounts
+                .get(&id)
+                .is_some_and(Account::has_lost_something)
+        {
+            // If its server is up to something, this one saves it.
+            self.behind.push((record.ts + SAVED_WITHIN_SECS, id));
+        }
+    }
+
+    /// The store has got this version of an account from another instance.
+    pub(super) fn is_saved_elsewhere(&mut self, id: UserId, serial: u64) {
+        let account = self.accounts.entry(id).or_default();
+        account.saved = account.saved.max(serial);
+        account.signed = account.signed.max(serial);
     }
 
     fn learn_from(&mut self, record: &Record) {
         // The server can record that something went wrong, but not that a
         // record was signed.
-        if record.action != "record.signed" || record.outcome != Outcome::Success {
+        if ![SIGNED, ELSEWHERE].contains(&&*record.action) || record.outcome != Outcome::Success {
             return;
         }
         let detail = |name: &str| record.details.get(name).map(String::as_str);
@@ -106,18 +197,31 @@ impl Newest {
         let (Some(target), Some(serial)) = (&record.target, serial) else {
             return;
         };
-        let changes = || detail("changes").unwrap_or_default().split(", ");
+        let mut at = record.ts;
+        let (kind, changes) = (
+            detail("kind").unwrap_or_default(),
+            detail("changes").unwrap_or_default(),
+        );
+        let is_elsewhere = record.action == ELSEWHERE;
+        if is_elsewhere {
+            at = detail("at").and_then(|at| at.parse().ok()).unwrap_or(at);
+        }
+        if is_elsewhere || matters_elsewhere(kind, changes) {
+            let what = (target.clone(), serial, changes.to_string());
+            self.heard.insert(what);
+        }
+        let changes = || changes.split(", ");
         let is = |change: &str, what: Change| change == what.to_string();
-        if detail("kind") == Some("application") {
-            if changes().any(|c| ["secret", "keys", "networks"].contains(&c)) {
-                self.secrets.insert(target.clone(), serial);
+        if kind == "application" {
+            if changes().any(|c| NEW_SECRET.contains(&c)) {
+                self.has_new_secret(target, serial);
             }
             return;
         }
         let Ok(id) = target.parse::<UserId>() else {
             return;
         };
-        if detail("kind") != Some("account") {
+        if kind != "account" {
             return;
         }
         let account = self.accounts.entry(id).or_default();
@@ -127,29 +231,37 @@ impl Newest {
         if changes().any(|c| is(c, Change::Unused)) {
             return;
         }
+        let taken = account.on_record.get_or_insert_default();
         for change in changes() {
-            let mut taken = account.on_record.take().unwrap_or_default();
             let role = |prefix| change.strip_prefix(prefix)?.parse::<RoleId>().ok();
+            let set = |since: &mut (u64, bool), gone| {
+                if serial >= since.0 {
+                    *since = (serial, gone);
+                }
+            };
             if is(change, Change::Disabled) {
-                (taken.disabled, taken.serial) = (true, serial);
+                set(&mut taken.disabled, true);
             } else if is(change, Change::Enabled) {
-                taken.disabled = false;
+                set(&mut taken.disabled, false);
+                continue;
             } else if is(change, Change::SignedOut) {
                 // Including tokens of that very second.
-                (taken.signed_out, taken.serial) = (record.ts.saturating_add(1), serial);
+                taken.signed_out = taken.signed_out.max(at.saturating_add(1));
             } else if is(change, Change::LinksCut) {
-                (taken.links_cut, taken.serial) = (record.ts, serial);
+                taken.links_cut = taken.links_cut.max(at);
             } else if is(change, Change::BrowsersForgotten) {
-                (taken.browsers_since, taken.serial) = (serial, serial);
+                taken.browsers_since = taken.browsers_since.max(serial);
             } else if let Some(role) = role(Change::ROLE_TAKEN) {
-                taken.roles.insert(role);
-                taken.serial = serial;
+                set(taken.roles.entry(role).or_default(), true);
             } else if let Some(role) = role(Change::ROLE_GIVEN) {
                 // Not if it was only lent: in a version from before it was taken,
                 // the account may have it for good.
-                taken.roles.remove(&role);
+                set(taken.roles.entry(role).or_default(), false);
+                continue;
+            } else {
+                continue;
             }
-            account.on_record = Some(taken).filter(|t| t.serial > 0);
+            taken.serial = taken.serial.max(serial);
         }
     }
 
@@ -184,6 +296,15 @@ impl Newest {
     /// one counts.
     pub(super) fn has_taken_away(&mut self, user: &User) {
         self.unsaved.insert(user.id, user.clone());
+        if self.replaced.len() < MOST_REPLACED || self.replaced.contains_key(&user.id) {
+            self.replaced.insert(user.id, user.card.serial);
+        }
+    }
+
+    /// Whoever saves it says that the store has got this version. Whether that is
+    /// news for other instances.
+    pub(super) fn is_saved_here(&mut self, id: UserId, serial: u64) -> bool {
+        self.replaced.get(&id).is_some_and(|s| *s <= serial) && self.replaced.remove(&id).is_some()
     }
 
     /// The server says that it has saved this version.
@@ -199,17 +320,18 @@ impl Newest {
 
     /// Accounts that the server has not saved, or may not have saved before the
     /// start.
-    pub(super) fn take_unsaved(&mut self) -> Vec<UserId> {
+    pub(super) fn take_unsaved(&mut self, now: u64) -> Vec<UserId> {
         let mut accounts: Vec<_> = self.unsaved.keys().copied().take(AT_ONCE).collect();
-        let rest = self.behind.len().saturating_sub(AT_ONCE);
-        accounts.extend(self.behind.split_off(rest));
+        let due = self.behind.extract_if(.., |(at, _)| *at <= now);
+        accounts.extend(due.take(AT_ONCE).map(|(_, id)| id));
         accounts
     }
 
     /// The secret or the keys of an application were replaced, or are only good in
     /// other networks from now on.
     pub(super) fn has_new_secret(&mut self, client_id: &str, serial: u64) {
-        self.secrets.insert(client_id.to_string(), serial);
+        let since = self.secrets.entry(client_id.to_string()).or_default();
+        *since = (*since).max(serial);
     }
 
     /// Since which version an application has its secret or its keys, and where
@@ -413,8 +535,91 @@ mod tests {
         for other in others {
             let mut newest = learn([other]);
             assert_eq!(newest.version_of(&shown), Some(shown.clone()));
-            assert!(newest.take_unsaved().is_empty());
+            assert!(newest.take_unsaved(100).is_empty());
         }
+    }
+
+    /// Another instance has signed these. What it says can come in any order.
+    #[test]
+    fn what_others_have_signed_counts_in_any_order() {
+        let [helpdesk, auditor] = [(); 2].map(|()| RoleId::generate());
+        let shown = |serial| version(serial, |u| u.roles = [helpdesk, auditor].into());
+        let id = shown(5).id;
+        let elsewhere = |serial: u64, at: u64, changes: &[Change]| {
+            let mut event = signed(Some(serial), &id.to_string(), "account", changes);
+            event.action = ELSEWHERE.into();
+            event.detail("at", at)
+        };
+        let events = [
+            elsewhere(6, 50, &[Change::Disabled, Change::RoleTaken(helpdesk)]),
+            elsewhere(7, 60, &[Change::Enabled]),
+            elsewhere(8, 70, &[Change::SignedOut, Change::LinksCut]),
+            elsewhere(9, 80, &[Change::RoleGiven(helpdesk)]),
+            elsewhere(10, 90, &[Change::RoleTaken(auditor)]),
+        ];
+        let orders = [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 4, 0, 3, 1]];
+        for order in orders {
+            let newest = learn(order.map(|n: usize| events[n].clone()));
+            let now = |serial| newest.version_of(&shown(serial)).unwrap();
+            assert_eq!(now(5).status, UserStatus::Active, "{order:?}");
+            assert_eq!(now(5).roles, [helpdesk].into(), "{order:?}");
+            // By the clock of whoever signed it.
+            assert_eq!(
+                (now(7).tokens_valid_after, now(7).alert_links_after),
+                (71, 70)
+            );
+            assert_eq!(now(10), shown(10));
+            let has_heard = |n, what: &str| newest.has_heard(&id.to_string(), n, what);
+            assert!(has_heard(7, "enabled"));
+            assert!(!has_heard(7, "disabled") && !has_heard(5, "enabled"));
+        }
+        let first = learn([events[0].clone()]);
+        let now = first.version_of(&shown(5)).unwrap();
+        assert_eq!(now.status, UserStatus::Disabled);
+        assert_eq!(now.roles, [auditor].into());
+        // The next version here is newer than that.
+        let mut first = first;
+        assert_eq!(first.next_serial(id, 0), 7);
+    }
+
+    /// The server of the instance that signed it may have been taken over, and not
+    /// save it. But it needs a moment.
+    #[test]
+    fn others_see_to_it_that_it_is_saved() {
+        let log = AuditLog::new([1; 32], Box::new(MemorySink::default()), None);
+        let hear = |newest: &mut Newest, changes: &[Change]| {
+            let id = version(5, |_| {}).id.to_string();
+            let mut event = signed(Some(6), &id, "account", changes);
+            event.action = ELSEWHERE.into();
+            newest.hear(&log.record(100, event.detail("at", 90)).unwrap());
+        };
+        let mut newest = Newest::default();
+        hear(&mut newest, &[Change::Enabled]);
+        assert!(newest.take_unsaved(999).is_empty());
+        hear(&mut newest, &[Change::Disabled]);
+        assert!(newest.take_unsaved(100 + SAVED_WITHIN_SECS - 1).is_empty());
+        let user = version(5, |_| {}).id;
+        assert_eq!(newest.take_unsaved(100 + SAVED_WITHIN_SECS), [user]);
+        assert!(newest.take_unsaved(999).is_empty());
+        // If the store has got it, nobody needs an older one, whatever was in it.
+        newest.is_saved_elsewhere(user, 6);
+        assert_eq!(newest.version_of(&version(5, |_| {})), None);
+        assert!(newest.version_of(&version(6, |_| {})).is_some());
+    }
+
+    /// Others are told of a version when the store has got it, and once.
+    #[test]
+    fn it_knows_what_others_should_not_accept_any_more() {
+        let mut newest = Newest::default();
+        let id = version(6, |_| {}).id;
+        assert!(!newest.is_saved_here(id, 6), "it took nothing away");
+        newest.has_taken_away(&version(6, |_| {}));
+        assert!(!newest.is_saved_here(id, 5));
+        assert!(newest.is_saved_here(id, 6));
+        assert!(!newest.is_saved_here(id, 6));
+        // Something else was changed at the same moment, on top of it.
+        newest.has_taken_away(&version(7, |_| {}));
+        assert!(newest.is_saved_here(id, 8));
     }
 
     #[test]
@@ -424,18 +629,18 @@ mod tests {
             signed(Some(n + 1), &id, "account", &[Change::Disabled])
         });
         let mut newest = learn(events);
-        let counts = [(); 3].map(|()| newest.take_unsaved().len());
+        let counts = [(); 3].map(|()| newest.take_unsaved(100).len());
         assert_eq!(counts, [AT_ONCE, 100, 0]);
         // Until it has saved what was signed since the start.
         let user = version(9, |u| u.status = UserStatus::Disabled);
         newest.has_taken_away(&user);
         for _ in 0..2 {
-            assert_eq!(newest.take_unsaved(), [user.id]);
+            assert_eq!(newest.take_unsaved(100), [user.id]);
         }
         newest.note_saved(&version(8, |_| {}));
-        assert_eq!(newest.take_unsaved(), [user.id]);
+        assert_eq!(newest.take_unsaved(100), [user.id]);
         newest.note_saved(&user);
-        assert!(newest.take_unsaved().is_empty());
+        assert!(newest.take_unsaved(100).is_empty());
         assert_eq!(newest.version_of(&version(8, |_| {})), None);
     }
 

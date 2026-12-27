@@ -32,6 +32,16 @@ groups:
           description: >-
             Nothing in IAMS removes any. Unless you have restored a backup or begun a new log,
             somebody hides what they did. Prometheus knows how many there were, and when.
+      - alert: IamsInstanceUnheard
+        # An hour after you have taken one away on purpose, this is over.
+        expr: iams_instances < max_over_time(iams_instances[1h])
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: IAMS at {{ $labels.instance }} doesn't hear all other instances any more.
+          description: >-
+            One of them is down, or somebody keeps them from telling each other whose account was
+            disabled.
       - alert: IamsUnderAttack
         expr: iams_under_attack == 1
         labels: { severity: warning }
@@ -40,7 +50,7 @@ groups:
       - alert: IamsIntruder
         # None of this happens by accident.
         expr: >-
-          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.record_refused|system.record_missing|authz.escalation_blocked"}[10m])) > 0
+          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.record_refused|system.record_missing|system.audit_log_cut|system.audit_log_touched|system.messages_missing|authz.escalation_blocked"}[10m])) > 0
         labels: { severity: critical }
         annotations:
           summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."

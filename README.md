@@ -28,7 +28,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed** |
-| **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks and count requests **as one** |
+| **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks, count requests and remember disabled accounts **as one** |
 | **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
@@ -139,11 +139,20 @@ They defend themselves as one, with nothing to set up:
   key keepers seal and number these messages, so whoever can read or write the database can
   neither read them nor make one up. An instance that has just started reads those of the last
   12 hours, so a restart forgets no attack.
+- **Within five seconds:** whose account was disabled or signed out, who lost a role, which password
+  or sign-in method was replaced, and which application got another secret. The new version is in the
+  database in any case. But if somebody who can write to it puts an older one back, every instance
+  refuses it, and not just the one that made the change. These messages go from key keeper to key
+  keeper, past the servers, and stay in the database for 30 days, for instances that were off.
 - **One of them writes to the `security_contacts`** about an attack, and the others have
   `attack.noticed_elsewhere` in their audit logs. If the one that wanted to doesn't say
   within a minute that it has, another one does.
 
-If these messages don't get through, each of them defends itself. Their clocks should agree to
+If somebody removes messages between the key keepers, the `security_contacts` get mail: they are
+numbered, and each says every minute what its last one was. `iams_instances` among the
+[numbers](#let-a-monitoring-system-watch) is how many instances hear each other.
+
+If messages don't get through, each of them defends itself. Their clocks should agree to
 a few seconds, as for codes of authenticator apps.
 
 ### Passkeys
@@ -688,7 +697,8 @@ The token is sent as it is, so keep this address inside your own network.
 
 [deploy/prometheus-rules.yml](deploy/prometheus-rules.yml) has alarms for the server or its store not
 answering, an attack, somebody using a decoy or a stolen token, a new administrator, mail that
-doesn't go out, and **an audit log with fewer records than before**. To use it, call the job
+doesn't go out, an instance that the others don't hear any more, and **an audit log with fewer
+records than before**. To use it, call the job
 `iams`.
 
 | Number | What it says |
@@ -697,6 +707,7 @@ doesn't go out, and **an audit log with fewer records than before**. To use it, 
 | `iams_audit_log_records` | Records in the audit log. Nothing ever removes one |
 | `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](#when-somebody-attacks) right now |
 | `iams_store_up` | Whether the store answers |
+| `iams_instances` | How many instances with the same database this one hears of, with itself |
 | `iams_connections`, `iams_connections_max` | Open connections, by listener |
 | `iams_http_requests_total{route,status}`, `iams_http_request_duration_seconds` | Requests, and how long they took |
 
@@ -1124,6 +1135,9 @@ off people who were there only yesterday.
     [where the audit log ends](#notice-when-somebody-cuts-off-the-audit-log). `audit_log_mail_days = 0`
     turns that off. `iams audit verify` prints the end in another form than before. If the role of IAMS
     can't create tables, run `iams prepare-database` before the first start.
+52. Instances with one database tell each other [whose account was disabled, signed out or relieved of
+    a role](#postgresql). There are two more tables for that. Instances of an earlier version don't take part, so
+    update all of them.
 
 ### Connect an application
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::http::{Method, StatusCode, header};
 use common::*;
-use iams_core::model::{ClientKind, OAuthClient};
+use iams_core::model::{ClientKind, OAuthClient, User, UserStatus};
 use iams_core::{Clock, UserId};
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::dpop::testing::App;
@@ -19,6 +19,7 @@ use iams_server::AppState;
 use iams_server::config::{EmailConfig, SmtpSecurity};
 use iams_server::instances::Exchange;
 use iams_server::mail::{Mailer, Post};
+use iams_server::others::{Others, Saved};
 use serde_json::json;
 
 const ACCOUNTS: u32 = 10;
@@ -408,4 +409,185 @@ async fn nothing_is_lost_or_believed() {
     }
     meet(&mut [(&one, &mut a), (&two, &mut b)]).await;
     assert!(!is_attacked(&one) && !is_attacked(&two));
+}
+
+/// An instance, what it knows of the others, and what the store has got from it.
+type Teller<'a> = (&'a T, &'a mut Others, Vec<(UserId, u64)>);
+
+/// What their key keepers have for each other, as every few seconds.
+async fn tell_keepers(all: &mut [Teller<'_>]) {
+    for (t, others, saved) in &mut *all {
+        let (keeper, now) = (&*t.state.provider.authority, t.clock.now());
+        others
+            .go(&keeper, &*t.raw, std::mem::take(saved), now)
+            .await;
+    }
+    for (t, others, _) in &mut *all {
+        let (keeper, now) = (&*t.state.provider.authority, t.clock.now());
+        others.go(&keeper, &*t.raw, vec![], now).await;
+    }
+}
+
+/// Somebody who can write to the database has kept what was in it.
+async fn put_back(t: &T, mut old: User) {
+    let now = t.raw.user(old.id).await.unwrap().unwrap();
+    old.version = now.version;
+    t.raw.update_user(old).await.unwrap();
+}
+
+/// Bob was dismissed, by way of one instance. Somebody puts the old record back
+/// into the database, which is as genuine as the new one, and tries the other
+/// instance.
+#[tokio::test]
+async fn an_account_that_was_disabled_stays_so_at_every_instance() {
+    let one = setup_with(one_of_several).await;
+    let [two, unaware] = [(); 2].map(|()| another(&one, one_of_several));
+    let (mut a, mut b) = (Others::default(), Others::default());
+    let gets_in = async |t: &T, name: &str| {
+        let flow = start_flow(t, "openid").await;
+        let answer = submit_password(t, &flow, name, PASSWORD).await;
+        answer.status == StatusCode::SEE_OTHER
+    };
+    assert!(gets_in(&two, "bob").await);
+    let id: UserId = user_id(&one, "bob").await.parse().unwrap();
+    let old = one.raw.user(id).await.unwrap().unwrap();
+    let token = access(&sign_in(&one, "admin", "openid iams:admin:users").await);
+    let path = format!("/admin/v1/users/{id}/disable");
+    let answer = send(&one, api(Method::POST, &path, &token, None)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    assert_eq!(recorded(&two, "record.signed_elsewhere"), 1);
+    assert_eq!(recorded(&one, "record.signed_elsewhere"), 0);
+
+    put_back(&one, old.clone()).await;
+    assert!(gets_in(&unaware, "bob").await, "or this test is no use");
+    put_back(&one, old).await;
+    for t in [&one, &two] {
+        assert!(!gets_in(t, "bob").await);
+    }
+    // Others are not affected.
+    assert!(gets_in(&two, "admin").await);
+    // Even if the first one never saves it again, another does.
+    let status = async || one.raw.user(id).await.unwrap().unwrap().status;
+    two.state.provider.catch_up().await.unwrap();
+    assert_eq!(
+        status().await,
+        UserStatus::Active,
+        "that one may still do it"
+    );
+    two.clock.advance(31);
+    two.state.provider.catch_up().await.unwrap();
+    assert_eq!(status().await, UserStatus::Disabled);
+
+    // One that starts later finds it out, and one that starts again still knows.
+    let new = another(&one, one_of_several);
+    tell_keepers(&mut [(&new, &mut Others::default(), vec![])]).await;
+    assert_eq!(recorded(&new, "record.signed_elsewhere"), 1);
+    // Hearing it again changes nothing.
+    tell_keepers(&mut [(&two, &mut Others::default(), vec![])]).await;
+    assert_eq!(recorded(&two, "record.signed_elsewhere"), 1);
+}
+
+/// Bob has another password because somebody knows the old one.
+#[tokio::test]
+async fn a_replaced_password_is_no_use_at_any_instance() {
+    let one = setup_with(one_of_several).await;
+    let [two, unaware] = [(); 2].map(|()| another(&one, one_of_several));
+    let (mut a, mut b) = (Others::default(), Others::default());
+    let id: UserId = user_id(&one, "bob").await.parse().unwrap();
+    let old = one.raw.user(id).await.unwrap().unwrap();
+    let token = access(&sign_in(&one, "bob", "openid iams:account").await);
+    let new = "correct horse battery staple, or so";
+    let body = json!({ "current_password": PASSWORD, "new_password": new });
+    let answer = send(
+        &one,
+        api(Method::POST, "/account/v1/password", &token, Some(body)),
+    )
+    .await;
+    assert!(
+        answer.status.is_success(),
+        "{} {}",
+        answer.status,
+        answer.body
+    );
+    // Whoever has the store to itself says what it has got.
+    let mut saved = Saved::default();
+    saved.add(&one.raw.user(id).await.unwrap().unwrap());
+    let saved = saved.take();
+    assert_eq!(saved.len(), 1);
+    tell_keepers(&mut [(&one, &mut a, saved), (&two, &mut b, vec![])]).await;
+
+    // Right after signing out, nobody can sign in with any password.
+    for t in [&one, &two, &unaware] {
+        t.clock.advance(5);
+    }
+    put_back(&one, old).await;
+    for (t, gets_in) in [(&two, false), (&unaware, true)] {
+        let flow = start_flow(t, "openid").await;
+        let answer = submit_password(t, &flow, "bob", PASSWORD).await;
+        assert_eq!(answer.status == StatusCode::SEE_OTHER, gets_in);
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_secret_is_no_use_at_any_instance() {
+    let one = setup_with(one_of_several).await;
+    let two = another(&one, one_of_several);
+    let (mut a, mut b) = (Others::default(), Others::default());
+    let ask = async |t: &T| {
+        let headers = [(header::AUTHORIZATION, basic(&one))];
+        let fields = [("grant_type", "refresh_token"), ("refresh_token", "x")];
+        let answer = send(t, post_form("/token", form(&fields), &headers)).await;
+        answer.json()["error"].as_str().unwrap().to_string()
+    };
+    assert_eq!(ask(&two).await, "invalid_grant");
+    let old = one.raw.client("portal").await.unwrap().unwrap();
+    one.clock.advance(1);
+    let token = access(&sign_in(&one, "admin", "openid iams:admin:clients").await);
+    let path = "/admin/v1/clients/portal/rotate-secret";
+    let answer = send(&one, api(Method::POST, path, &token, None)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    one.raw.update_client(old).await.unwrap();
+    assert_eq!(ask(&two).await, "invalid_grant", "nobody has told it");
+    tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    assert_eq!(ask(&two).await, "invalid_client");
+}
+
+/// Somebody who can write to the database removes what the key keepers say.
+#[tokio::test]
+async fn nobody_comes_between_the_key_keepers() {
+    let one = setup_with(one_of_several).await;
+    let two = another(&one, one_of_several);
+    let (mut a, mut b) = (Others::default(), Others::default());
+    let now = one.clock.now();
+    for body in ["", "x", "{\"from\":\"me\"}"] {
+        one.raw.tell_keepers(body, now).await.unwrap();
+        one.raw.show_keeper(body, body, now).await.unwrap();
+    }
+    let count = |t: &T| t.state.provider.authority.count_instances().unwrap();
+    tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    assert_eq!((count(&one), count(&two)), (2, 2));
+
+    let id = user_id(&one, "bob").await;
+    let token = access(&sign_in(&one, "admin", "openid iams:admin:users").await);
+    let path = format!("/admin/v1/users/{id}/disable");
+    let answer = send(&one, api(Method::POST, &path, &token, None)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    tell_keepers(&mut [(&one, &mut a, vec![])]).await;
+    // Longer than anything is kept.
+    let gone = one.raw.purge_expired(now + 99 * 24 * 3600).await.unwrap();
+    assert!(gone >= 5, "{gone}");
+    let missing = |t: &T| recorded(t, "system.messages_missing");
+    // The first one goes on saying what it has said.
+    for (wait, expected) in [(60, 0), (60, 1), (60, 1)] {
+        for t in [&one, &two] {
+            t.clock.advance(wait);
+        }
+        tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+        assert_eq!((missing(&two), missing(&one)), (expected, 0), "{wait}");
+    }
+    assert_eq!(recorded(&two, "record.signed_elsewhere"), 0);
+    // It is told to people.
+    let told = two.state.provider.audit.take_bundles();
+    assert!(format!("{told:?}").contains("system.messages_missing"));
 }

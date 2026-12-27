@@ -73,6 +73,7 @@ async fn they_say_what_has_happened() {
     assert_eq!(before[&event("decoy.used", "denied")], 0.0);
     assert_eq!(before[&event("auth.login", "success")], 0.0);
     assert_eq!(before["iams_store_up"], 1.0);
+    assert_eq!(before["iams_instances"], 1.0);
     assert_eq!(before["iams_under_attack"], 0.0);
     assert_eq!(before["iams_paused_networks"], 0.0);
 

@@ -141,12 +141,17 @@ pub async fn page(s: &Shared) -> String {
 
     // If it doesn't answer, this server is about to end.
     let authority = p.authority.clone();
-    let tally = tokio::task::spawn_blocking(move || authority.tally()).await;
-    if let Ok(Ok(Tally {
-        records,
-        since_start,
-    })) = tally
+    let ask = move || (authority.tally(), authority.count_instances());
+    if let Ok((
+        Ok(Tally {
+            records,
+            since_start,
+        }),
+        Ok(instances),
+    )) = tokio::task::spawn_blocking(ask).await
     {
+        let help = "Instances of IAMS that this one hears of, with itself.";
+        page.one("iams_instances", "gauge", help, instances);
         let help = "Records in the audit log. If there are ever fewer, somebody has cut it off.";
         page.one("iams_audit_log_records", "gauge", help, records);
         let name = "iams_events_total";

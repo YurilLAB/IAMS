@@ -1232,6 +1232,9 @@ pub const AUDIT_LOG_CUT: &str = "system.audit_log_cut";
 pub const AUDIT_LOG_BEGUN: &str = "system.audit_log_begun";
 /// Somebody else has changed the file of the audit log while it was in use.
 pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
+/// Messages of another instance, by which it says whose account was disabled, are
+/// not in the store.
+pub const MESSAGES_MISSING: &str = "system.messages_missing";
 
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
@@ -1239,6 +1242,7 @@ pub const NOTABLE: &[&str] = &[
     AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
+    MESSAGES_MISSING,
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
     APPLICATION_ELSEWHERE,

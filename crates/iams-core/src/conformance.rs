@@ -20,8 +20,8 @@ use crate::model::{
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
 use crate::store::{
-    ENDED_FAMILY_SECS, LoginGate, MESSAGES_KEPT_SECS, Redemption, Store, StoreError,
-    USED_TOKENS_KEPT,
+    ENDED_FAMILY_SECS, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS, LoginGate, MESSAGES_KEPT_SECS,
+    Redemption, Store, StoreError, USED_TOKENS_KEPT,
 };
 
 type S = Arc<dyn Store>;
@@ -52,6 +52,7 @@ where
     budgets(make().await).await;
     messages(make().await).await;
     audit_ends(make().await).await;
+    keepers(make().await).await;
     purge(make().await).await;
     concurrently_used_and_spent(make().await).await;
     concurrent_single_use(make().await).await;
@@ -952,6 +953,44 @@ async fn audit_ends(s: S) {
     // However long ago.
     s.purge_expired(u64::from(u32::MAX)).await.unwrap();
     assert_eq!(kept().await, ["at 6", "at 7"]);
+}
+
+async fn keepers(s: S) {
+    let read = async |after, most| {
+        let read = s.told_keepers(after, most).await.unwrap();
+        let ids: Vec<_> = read.iter().map(|m| m.id).collect();
+        assert!(ids.is_sorted_by(|a, b| a < b), "{ids:?}");
+        let bodies = read.into_iter().map(|m| (m.body, m.at));
+        (bodies.collect::<Vec<_>>(), ids.last().copied())
+    };
+    let said = |n: u64| (format!("message {n}"), n);
+    assert_eq!(read(0, 10).await, (vec![], None));
+    for n in 1..=3 {
+        s.tell_keepers(&said(n).0, n).await.unwrap();
+    }
+    s.tell_instances("something else", 4).await.unwrap();
+    let (some, last) = read(0, 2).await;
+    assert_eq!(some, [said(1), said(2)], "none is left out");
+    assert_eq!(read(last.unwrap(), 2).await.0, [said(3)]);
+    // Long after messages between servers are gone.
+    s.purge_expired(KEEPER_MESSAGES_KEPT_SECS + 2)
+        .await
+        .unwrap();
+    assert_eq!(read(0, 10).await.0, [said(3)]);
+
+    let there = async || {
+        let mut there = s.keepers().await.unwrap();
+        there.sort();
+        there
+    };
+    assert!(there().await.is_empty());
+    s.show_keeper("one", "one at 5", 5).await.unwrap();
+    s.show_keeper("two", "two at 6", 6).await.unwrap();
+    assert_eq!(there().await, ["one at 5", "two at 6"]);
+    s.show_keeper("one", "one at 7", 7).await.unwrap();
+    assert_eq!(there().await, ["one at 7", "two at 6"]);
+    s.purge_expired(KEEPERS_KEPT_SECS + 6).await.unwrap();
+    assert_eq!(there().await, ["one at 7"]);
 }
 
 /// At several instances in the same moment.

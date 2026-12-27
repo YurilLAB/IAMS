@@ -26,8 +26,9 @@ use crate::model::{
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{
-    ENDED_FAMILY_SECS, IdleUsers, InstanceMessage, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS,
-    MOST_PENDING, Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
+    ENDED_FAMILY_SECS, IdleUsers, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS,
+    LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING, Redemption, Store, StoreError,
+    USED_TOKENS_KEPT, budget_in_ms,
 };
 
 /// Codes are kept this long past expiry so a late replay is still detected.
@@ -162,6 +163,9 @@ struct Ephemeral {
     last_message: i64,
     /// By the name of the log. In a file next to the log they would be no use.
     audit_ends: HashMap<String, (u64, String)>,
+    keeper_messages: VecDeque<InstanceMessage>,
+    /// By name, with what they say and when they did.
+    keepers: HashMap<String, (u64, String)>,
 }
 
 impl Ephemeral {
@@ -842,6 +846,41 @@ impl Store for MemoryStore {
         Ok(ends.into_iter().map(|(_, body)| body).collect())
     }
 
+    async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        let e = &mut *self.ephemeral.lock();
+        e.last_message += 1;
+        if e.keeper_messages.len() >= MOST_MESSAGES {
+            e.keeper_messages.pop_front();
+        }
+        e.keeper_messages.push_back(InstanceMessage {
+            id: e.last_message,
+            at: now,
+            body: body.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn told_keepers(
+        &self,
+        after: i64,
+        most: u32,
+    ) -> Result<Vec<InstanceMessage>, StoreError> {
+        let messages = &self.ephemeral.lock().keeper_messages;
+        let new = messages.iter().filter(|m| m.id > after);
+        Ok(new.take(most as usize).cloned().collect())
+    }
+
+    async fn show_keeper(&self, name: &str, body: &str, now: u64) -> Result<(), StoreError> {
+        let keepers = &mut self.ephemeral.lock().keepers;
+        keepers.insert(name.to_string(), (now, body.to_string()));
+        Ok(())
+    }
+
+    async fn keepers(&self) -> Result<Vec<String>, StoreError> {
+        let keepers = &self.ephemeral.lock().keepers;
+        Ok(keepers.values().map(|(_, body)| body.clone()).collect())
+    }
+
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let mut removed = 0;
         {
@@ -851,12 +890,20 @@ impl Store for MemoryStore {
             e.codes
                 .retain(|_, c| c.expires_at.saturating_add(CODE_REPLAY_WINDOW) > now);
             removed += before - (e.pending.len() + e.codes.len());
-            let before = e.used.len() + e.budgets.len() + e.messages.len();
+            let count = |e: &Ephemeral| {
+                let messages = e.messages.len() + e.keeper_messages.len() + e.keepers.len();
+                e.used.len() + e.budgets.len() + messages
+            };
+            let before = count(&e);
             e.used.retain(|_, (_, until)| *until >= now);
             e.budgets.retain(|_, full_at| *full_at > now * 1000);
             e.messages
                 .retain(|m| m.at.saturating_add(MESSAGES_KEPT_SECS) > now);
-            removed += before - (e.used.len() + e.budgets.len() + e.messages.len());
+            e.keeper_messages
+                .retain(|m| m.at.saturating_add(KEEPER_MESSAGES_KEPT_SECS) > now);
+            e.keepers
+                .retain(|_, (at, _)| at.saturating_add(KEEPERS_KEPT_SECS) > now);
+            removed += before - count(&e);
         }
         // Every minute, and there is rarely anything.
         if !self.durable.read().has_expired(now) {

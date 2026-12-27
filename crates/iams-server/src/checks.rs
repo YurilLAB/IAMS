@@ -156,6 +156,9 @@ impl Checks {
             "tell_instances" => arguments(json).map_or(Ok(()), |(_, now): (Value, _)| is_now(now)),
             // The porter does this itself.
             "keep_audit_end" | "audit_ends" => Err("say where the audit log has ended"),
+            "tell_keepers" | "told_keepers" | "show_keeper" | "keepers" => {
+                Err("come between the key keepers")
+            }
             _ if !self.is_open.load(Ordering::SeqCst) => Ok(()),
             "list_users" | "list_clients" | "list_change_requests" => {
                 arguments(json).map_or(Ok(()), |(tenant,)| self.lists(tenant))
@@ -523,6 +526,10 @@ mod tests {
         // Not even at the start.
         assert!(!site.allows("audit_ends", &()));
         assert!(!site.allows("keep_audit_end", &("log", "sealed", now)));
+        // These would like to hear of an account that was disabled.
+        assert!(!site.allows("told_keepers", &(0, 10)) && !site.allows("keepers", &()));
+        assert!(!site.allows("tell_keepers", &("sealed", now)));
+        assert!(!site.allows("show_keeper", &("name", "sealed", now)));
     }
 
     #[tokio::test]

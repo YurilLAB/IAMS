@@ -92,6 +92,18 @@ impl H {
         authority
     }
 
+    /// The authority of another instance, and its audit log.
+    pub fn elsewhere(&self) -> (LocalAuthority, Arc<MemorySink>) {
+        let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
+        let rules = Rules::new(&self.p.config, false, None);
+        let sink = Arc::new(MemorySink::default());
+        let log = Arc::new(AuditLog::new([7; 32], Box::new(sink.clone()), None));
+        let clock = self.clock.clone();
+        let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, log);
+        ask(&authority).open_for_business().unwrap();
+        (authority, sink)
+    }
+
     /// The seed of an authenticator app, as it is stored.
     pub fn sealed_seed(&self, user: iams_core::UserId, seed: &[u8]) -> String {
         let seed = b64::encode(seed);

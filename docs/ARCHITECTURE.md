@@ -492,6 +492,34 @@ key keeper there says so, which has written it, and not the server. So nobody ca
 from the security contacts: neither an instance that goes down at that moment, nor somebody who
 writes such a claim into the database, nor an intruder in one of the servers.
 
+### What was taken away stays away everywhere
+
+```text
+instance A                                 PostgreSQL                          instance B
+keeper ─ "disabled, version 7" ─► porter ─► keeper_messages ─► porter ─► keeper: refuses version 6
+server                                                                   server
+```
+
+An older version of an account has a signature as good as the newest one. The key keeper that signed the
+newer one remembers it (`iams-oidc/src/authority/newest.rs`), and tells the others
+(`iams-oidc/src/authority/keepers.rs`). They need two things:
+
+- **What was taken away** (`disabled`, `signed out`, a role, known browsers, links in alerts, the secret of an
+  application), as soon as it is signed, whether or not the store has it. Each keeper writes it to its own
+  audit log as `record.signed_elsewhere`, so it still knows after a restart, and leaves it out of
+  every older version that it is shown. If the store still has an older one after 30 seconds, the
+  others save the right one: the server of the first may have been taken over.
+- **That the store has got a version** that replaced a password or a way to sign in. The porter says that, which
+  has saved it. From then on, no keeper takes an older one. That is only for those that are running: after a
+  restart, the store may have been restored from a backup, and people have nothing but the old ones.
+
+Messages arrive in any order, so each part of an account has the number of the version that changed it
+last. `iams-server/src/others.rs` carries them, in the porter: a server that has been taken over
+would keep them to itself, and an alarm goes off if it asks for them. A message comes again until the
+store has got it, so the numbers of a keeper have no gaps. Each keeper says once a minute, sealed, which numbers the
+store should still have. If another one doesn't find them within 15 seconds, that is
+`system.messages_missing`, and the `security_contacts` hear of it.
+
 A flood doesn't fill the database: 1,500 signs at once and 100 more a second from each instance, 500
 addresses a second, those with the most requests first. What nobody would act on is left out.
 

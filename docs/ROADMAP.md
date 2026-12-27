@@ -69,26 +69,25 @@ property ships with a test proving it.
   keeper.
 - **v0.3, an anchor for the audit log**: whoever takes over the machine can't cut off what they did
   without somebody noticing.
+- **v0.3, key keepers tell each other** who was disabled, signed out or relieved of a role, so that an older
+  version of an account is refused at every instance.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **The key keepers tell each other** who was disabled, signed out or relieved of a role, so
-   that an older version of an account that somebody puts back into the database is refused at every
-   instance.
-2. **SCIM 2.0 provisioning.** Accounts of people who have left are the ones that nobody
+1. **SCIM 2.0 provisioning.** Accounts of people who have left are the ones that nobody
    misses when they are stolen. The system that knows who works there disables them at once.
-3. **Keys in a KMS or HSM** for signing and sealing, so that a copy of the machine or its backup is
+2. **Keys in a KMS or HSM** for signing and sealing, so that a copy of the machine or its backup is
    worth nothing.
-4. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
+3. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
    `acr_values`, logout from all of them (`sid`), and a session that is bound to the device. The fewer
    passwords people type, the fewer a fake page gets.
-5. **An administrator console** in the browser, for organisations without programmers. It gets no
+4. **An administrator console** in the browser, for organisations without programmers. It gets no
    more rights than the admin API gives it, and comes after the sessions, because it depends on
    them.
-6. **Attribute-based policies** layered on roles: time, network, device posture.
-7. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+5. **Attribute-based policies** layered on roles: time, network, device posture.
+6. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later
