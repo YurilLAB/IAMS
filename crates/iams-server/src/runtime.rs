@@ -408,6 +408,7 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
         lock_secs: sec.lockout_secs,
     };
     pc.new_browser_code = sec.new_browser_code;
+    pc.new_method_wait = sec.new_sign_in_method_wait_secs;
     pc.attack_accounts = sec.attack_accounts;
     pc.network_tries_per_minute = network_tries(sec.rate_limit_per_minute);
     pc.sign_ins_since = sec.sign_ins_since;

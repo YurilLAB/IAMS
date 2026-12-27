@@ -261,6 +261,7 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     if new.mfa.recovery_hashes == before.mfa.recovery_hashes {
         let codes = &newer.mfa.recovery_hashes;
         new.mfa.recovery_hashes.clone_from(codes);
+        new.mfa.codes_count_from = newer.mfa.codes_count_from;
     }
     new.mfa.passkeys = passkeys(newer, before, &new.mfa.passkeys);
     new.card.clone_from(&newer.card);
@@ -315,6 +316,7 @@ mod tests {
             transports: Vec::new(),
             created_at: 1,
             last_used_at: None,
+            counts_from: 0,
         }
     }
 
@@ -457,6 +459,7 @@ mod tests {
             sealed_secret: "app".into(),
             last_used_step: None,
             enrolled_at: 1,
+            counts_from: 0,
         };
         let more = make(&|u| {
             u.roles.remove(&old);

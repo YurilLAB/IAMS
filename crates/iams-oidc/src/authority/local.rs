@@ -83,6 +83,8 @@ pub struct Rules {
     sign_ins_since: u64,
     /// See [`ProviderConfig::unused_after`].
     unused_after: u64,
+    /// See [`ProviderConfig::new_method_wait`].
+    new_method_wait: u64,
     /// Changes one administrator can make in an hour.
     admin_changes: Option<u32>,
 }
@@ -122,6 +124,7 @@ impl Rules {
             passwords: config.password_policy.clone(),
             sign_ins_since: config.sign_ins_since,
             unused_after: config.unused_after,
+            new_method_wait: config.new_method_wait,
             admin_changes: admin_changes.map(|n| n.saturating_mul(2)),
         }
     }
@@ -195,6 +198,9 @@ struct Ticket {
     recovery: bool,
     /// Whether it can be synced.
     passkey: Option<bool>,
+    /// Since when the account has known the browser, if it does.
+    #[serde(default)]
+    known_since: Option<u64>,
     /// It waits for this code, which went to the owner of the account.
     #[serde(default)]
     mail_code: Option<String>,
@@ -225,6 +231,9 @@ struct Grant {
     /// A refresh token for the admin API has to be used by then.
     #[serde(default)]
     idle_until: Option<u64>,
+    /// See [`AccessClaims::settled`].
+    #[serde(default)]
+    settled: bool,
 }
 
 impl Grant {
@@ -947,7 +956,7 @@ impl LocalAuthority {
     fn who_tries(&self, user: &User, shown: &Shown) -> Browser {
         let is_known = match shown {
             Shown::Nothing => false,
-            Shown::Browser(cookie) => browsers::is_known(self.records_key(), user, cookie),
+            Shown::Browser(_) => self.known_since(user, shown).is_some(),
             Shown::Token(token) => self.access_claims(token).is_ok_and(|c| {
                 c.sub == user.id && c.has_scope(SCOPE_ACCOUNT) && self.still_counts(user, c.iat)
             }),
@@ -960,6 +969,38 @@ impl LocalAuthority {
         } else {
             Browser::New
         }
+    }
+
+    /// Since when `user` has known the browser, if that is what was shown.
+    fn known_since(&self, user: &User, shown: &Shown) -> Option<u64> {
+        match shown {
+            Shown::Browser(cookie) => browsers::known_since(self.records_key(), user, cookie),
+            _ => None,
+        }
+    }
+
+    /// Whether this sign-in is more than a thief could have with a password and
+    /// one code that they talked the owner into giving them.
+    fn is_settled(&self, ticket: &Ticket) -> bool {
+        let wait = self.rules.read().new_method_wait;
+        let is_old = |since: u64| since.saturating_add(wait) <= self.now();
+        ticket.passkey.is_some() || ticket.known_since.is_some_and(is_old)
+    }
+
+    /// From when on the ways to sign in count that somebody has just added to
+    /// `user`. They could be a thief who wants to stay, so the owner gets some
+    /// time to read their mail and put an end to it.
+    fn new_counts_from(&self, user: &User, proof: &Proof) -> Result<u64, Refusal> {
+        let is_settled = match proof {
+            Proof::Ticket { ticket, flow } => self.is_settled(&self.ticket(ticket, user.id, flow)?),
+            Proof::Token(caller) => self.check_caller(caller)?.1.settled,
+            _ => false,
+        };
+        let (now, wait) = (self.now(), self.rules.read().new_method_wait);
+        // Nobody has much to lose in an account that has only just been made.
+        let is_new = user.created_at.saturating_add(wait) > now;
+        let at_once = wait == 0 || is_settled || is_new;
+        Ok(if at_once { 0 } else { now + wait })
     }
 
     // ---- accounts that nobody uses -------------------------------------
@@ -1016,6 +1057,7 @@ impl LocalAuthority {
             otp: false,
             recovery: false,
             passkey: None,
+            known_since: None,
             mail_code: None,
             complete: false,
         }
@@ -1057,6 +1099,7 @@ impl LocalAuthority {
         Ok(Ticket {
             id: before.id,
             password: before.password,
+            known_since: before.known_since,
             ..self.new_ticket(user.id, before.flow)
         })
     }
@@ -1136,7 +1179,7 @@ impl LocalAuthority {
             None
         };
         Ok(Checked {
-            ticket: self.password_ticket(&user, which, stored, flow),
+            ticket: self.password_ticket(&user, which, stored, flow, &shown),
             leak: is_current.then(|| self.offer_lookup(&password)).flatten(),
             upgraded,
         })
@@ -1263,7 +1306,7 @@ impl LocalAuthority {
             }),
         };
         Ok(Replacing {
-            ticket: self.password_ticket(&user, which, stored, flow),
+            ticket: self.password_ticket(&user, which, stored, flow, &shown),
             new,
         })
     }
@@ -1314,10 +1357,18 @@ impl LocalAuthority {
         Ok(hash)
     }
 
-    fn password_ticket(&self, user: &User, which: Which, stored: &str, flow: String) -> String {
+    fn password_ticket(
+        &self,
+        user: &User,
+        which: Which,
+        stored: &str,
+        flow: String,
+        shown: &Shown,
+    ) -> String {
         let ticket = Ticket {
             password: Some((which, hash::fingerprint(stored))),
-            complete: which == Which::Current && !user.mfa.enabled(),
+            known_since: self.known_since(user, shown),
+            complete: which == Which::Current && !user.mfa.enabled(self.now()),
             ..self.new_ticket(user.id, flow)
         };
         self.seal(TICKET, &ticket)
@@ -1422,7 +1473,7 @@ impl LocalAuthority {
                 .ok_or_else(|| Refusal::Wrong("bad_code".into()))
         })?;
         let ticket = Ticket {
-            complete: !user.mfa.enabled(),
+            complete: !user.mfa.enabled(self.now()),
             ..next
         };
         Ok(self.seal(TICKET, &ticket))
@@ -1433,7 +1484,7 @@ impl LocalAuthority {
         user: Box<User>,
         fingerprint: String,
         proof: Proof,
-    ) -> Result<String, Refusal> {
+    ) -> Result<KnownDevice, Refusal> {
         let user = self.current(&user)?;
         let is_enough = match proof {
             Proof::Setup => {
@@ -1455,7 +1506,13 @@ impl LocalAuthority {
         if !is_enough {
             return Err(Refusal::forbidden("make a browser known"));
         }
-        Ok(browsers::sign(&self.records, &user, &fingerprint))
+        let now = self.now();
+        Ok(KnownDevice {
+            signature: browsers::sign(&self.records, &user, &fingerprint, now),
+            fingerprint,
+            last_seen: now,
+            since: now,
+        })
     }
 
     pub(super) fn is_known_browser(
@@ -1508,7 +1565,7 @@ impl LocalAuthority {
         let ticket = match ticket {
             Some(password) => {
                 let ticket = self.after_password(&password, &user, &flow)?;
-                if user.mfa.has_passkey() {
+                if user.mfa.has_passkey(self.now()) {
                     // No downgrade: a code can be phished, a passkey can't.
                     return Err(Refusal::Wrong("passkey_required".into()));
                 }
@@ -1521,6 +1578,9 @@ impl LocalAuthority {
         };
         let app = user.mfa.totp.as_ref();
         let app = app.ok_or_else(|| Refusal::Wrong("no_app".into()))?;
+        if app.counts_from > self.now() {
+            return Err(Refusal::Wrong(reason::TOO_NEW.into()));
+        }
         let (seed, last) = (&app.sealed_secret, app.last_used_step);
         let step = self.use_totp(user.id, seed, &code, last, browser)?;
         let ticket = Ticket {
@@ -1563,6 +1623,9 @@ impl LocalAuthority {
             let used = before.into_iter().find(|h| !left.contains(h));
             let used = used.filter(|_| right);
             let used = used.ok_or_else(|| Refusal::Wrong("bad_code".into()))?;
+            if user.mfa.codes_count_from > self.now() {
+                return Err(Refusal::Wrong(reason::TOO_NEW.into()));
+            }
             // An older copy of the account still has it.
             let codes = &mut self.memory.lock().recovery_codes;
             let with = codes.entry(used.clone());
@@ -1630,6 +1693,9 @@ impl LocalAuthority {
                 },
             )
             .map_err(|e| wrong(e.code()))?;
+        if passkey.counts_from > self.now() {
+            return Err(wrong(reason::TOO_NEW));
+        }
         let ticket = Ticket {
             passkey: Some(passkey.synced),
             complete: true,
@@ -1697,6 +1763,7 @@ impl LocalAuthority {
             key: None,
             network: None,
             idle_until: None,
+            settled: self.is_settled(&ticket),
         };
         self.record(
             Event::new(user.id.to_string(), "auth.login", Outcome::Success)
@@ -1899,6 +1966,7 @@ impl LocalAuthority {
             amr: grant.amr.clone(),
             cnf: grant.key.clone().map(|jkt| Confirmation { jkt }),
             net: grant.network.clone(),
+            settled: grant.settled && has(SCOPE_ACCOUNT),
         };
         let id = has(SCOPE_OPENID).then(|| IdClaims {
             iss: rules.issuer.clone(),
@@ -2202,9 +2270,16 @@ impl LocalAuthority {
         let number = before.card.serial.max(before.browsers_since);
         after.browsers_since = self.next_serial(after.id, number.saturating_add(1));
         let mut known = std::mem::take(&mut after.known_devices);
-        known.retain(|b| is_owner || browsers::is_signed(self.records_key(), before, b));
+        known.retain_mut(|browser| {
+            let was_known = browsers::is_signed(self.records_key(), before, browser);
+            if !was_known {
+                browser.since = self.now();
+            }
+            was_known || is_owner
+        });
         for browser in &mut known {
-            browser.signature = browsers::sign(&self.records, after, &browser.fingerprint);
+            let (fingerprint, since) = (&browser.fingerprint, browser.since);
+            browser.signature = browsers::sign(&self.records, after, fingerprint, since);
         }
         after.known_devices = known;
         Ok(())
@@ -2224,9 +2299,9 @@ impl LocalAuthority {
             let mut left = after.mfa.passkeys.iter();
             !left.any(|l| l.credential_id == p.credential_id)
         });
-        let added = app.map(|t| t.enrolled_at);
-        let mut added = added.chain(passkeys.map(|p| p.created_at));
-        added.all(|at| is_suspect(at, alert_at))
+        let added = app.map(|t| (t.enrolled_at, t.counts_from));
+        let mut added = added.chain(passkeys.map(|p| (p.created_at, p.counts_from)));
+        added.all(|(at, counts_from)| is_suspect(at, counts_from, alert_at))
     }
 
     /// Whether `proof` allows all these changes to `user`, which make it into
@@ -2394,7 +2469,9 @@ impl LocalAuthority {
                 Change::SignedOut | Change::PreviousPasswordExpired => continue,
                 Change::TotpAdded | Change::PasskeyRemoved | Change::RecoveryCodesCleared => true,
                 Change::RecoveryCodesReplaced => otp || changes.contains(&Change::TotpAdded),
-                Change::TotpRemoved => otp,
+                // Nobody signs in with one that doesn't count yet, so the owner
+                // has no code to show if somebody else has added it.
+                Change::TotpRemoved => otp || !user.mfa.totp_enabled(self.now()),
                 _ => false,
             };
             if !ok {
@@ -2529,6 +2606,7 @@ impl LocalAuthority {
                 *after = on_top_of(&before, &shown, *after);
             }
             after.card = before.card.clone();
+            records::set_counts_from(&before, &mut after, 0);
             let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
             if changes.is_empty() {
                 if is_behind && !is_genuine(self.records_key(), &*after) {
@@ -2540,6 +2618,10 @@ impl LocalAuthority {
             takes_away =
                 changes.iter().any(Change::takes_away) && !changes.contains(&Change::Unused);
             let by = self.may_change(&before, &after, &changes, &proof)?;
+            if changes.iter().any(Change::lets_in) {
+                let from = self.new_counts_from(&before, &proof)?;
+                records::set_counts_from(&before, &mut after, from);
+            }
             if changes.contains(&Change::BrowsersForgotten) {
                 self.sign_browsers(&before, &mut after, &proof)?;
             }

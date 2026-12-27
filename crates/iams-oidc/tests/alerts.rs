@@ -9,6 +9,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use iams_core::Clock;
 use iams_core::breached::{Near, PasswordScreen};
 use iams_core::model::{Browser, Passkey, TotpEnrollment, User};
 use iams_core::policy::PasswordProblem;
@@ -168,6 +169,7 @@ fn passkey(id: &str, created_at: u64) -> Passkey {
         transports: vec![],
         created_at,
         last_used_at: None,
+        counts_from: 0,
     }
 }
 
@@ -237,6 +239,7 @@ async fn enrol_totp(h: &H, at: u64) -> (Vec<u8>, Vec<String>) {
             sealed_secret: sealed,
             last_used_step: None,
             enrolled_at: at,
+            counts_from: 0,
         });
         u.mfa.recovery_hashes = codes.hashes;
     })
@@ -291,7 +294,10 @@ async fn a_stolen_recovery_code_is_reported_and_undone() {
         }
     );
     let u = load(&h.p, &h).await;
-    assert!(u.mfa.totp_enabled(), "the owner's own app stays");
+    assert!(
+        u.mfa.totp_enabled(h.clock.now()),
+        "the owner's own app stays"
+    );
     assert!(u.mfa.recovery_hashes.is_empty());
     assert!(u.mfa.passkey_requested, "new codes come with a passkey");
     assert!(password_is(&h, NEW).await);
@@ -494,7 +500,7 @@ async fn an_intruder_who_changed_the_password_can_be_thrown_out() {
     let u = load(&h.p, &h).await;
     assert_eq!(u.mfa.passkeys.len(), 1);
     assert_eq!(u.mfa.passkeys[0].name, "owner's");
-    assert!(!u.mfa.totp_enabled());
+    assert!(u.mfa.totp.is_none());
     assert!(u.previous_password.is_none(), "leaked: never proof again");
     assert!(password_is(&h, NEW).await);
 }
@@ -521,6 +527,7 @@ async fn any_of_the_alerts_uncovers_everything_the_intruder_added() {
     let user = load(&h.p, &h).await;
     let kind = AlertKind::PasskeyAdded {
         name: "thief's".into(),
+        counts_from: None,
     };
     h.p.alert(&user, kind, &browser("thief")).await;
     let link = inbox.token();
@@ -531,7 +538,7 @@ async fn any_of_the_alerts_uncovers_everything_the_intruder_added() {
         Secured::Done { .. }
     ));
     let u = load(&h.p, &h).await;
-    assert!(!u.mfa.totp_enabled());
+    assert!(u.mfa.totp.is_none());
     assert_eq!(u.mfa.passkeys.len(), 1);
     assert_eq!(u.mfa.passkeys[0].name, "owner's");
 }

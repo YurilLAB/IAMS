@@ -54,6 +54,7 @@ async fn site() -> (T, Arc<Inbox>) {
         sealed_secret: "seed".into(),
         last_used_step: None,
         enrolled_at: START,
+        counts_from: 0,
     });
     t.put_user(bob).await;
     (t, inbox)
@@ -115,7 +116,7 @@ async fn a_reset_takes_somebody_who_asks_and_somebody_who_approves() {
     inbox.take();
     let id = ask_for_reset(&t, "bob", &helen).await;
     let bob = user(&t, "bob").await;
-    assert!(bob.mfa.totp_enabled(), "nothing has happened yet");
+    assert!(bob.mfa.totp.is_some(), "nothing has happened yet");
     assert!(recorded(&t, "admin.mfa_reset").is_empty());
     let what = "reset two-step verification for bob";
     let day = START + 24 * 3600;
@@ -161,7 +162,7 @@ async fn a_reset_takes_somebody_who_asks_and_somebody_who_approves() {
     let r = decide(&t, &id, "approve", &admin).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["mfa_enabled"], false);
-    assert!(!user(&t, "bob").await.mfa.enabled());
+    assert!(user(&t, "bob").await.mfa.is_empty());
     assert_eq!(
         inbox.take(),
         [
@@ -296,7 +297,7 @@ async fn the_owner_can_stop_it_with_one_button() {
 
     let r = decide(&t, &id, "approve", &admin).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
-    assert!(user(&t, "bob").await.mfa.totp_enabled());
+    assert!(user(&t, "bob").await.mfa.totp.is_some());
     assert!(list(&t, &admin).await.is_empty());
 }
 
@@ -318,7 +319,7 @@ async fn a_request_can_be_refused_or_withdrawn() {
             assert_eq!(r.status, StatusCode::NOT_FOUND);
         }
     }
-    assert!(user(&t, "bob").await.mfa.totp_enabled());
+    assert!(user(&t, "bob").await.mfa.totp.is_some());
 
     // Nobody decides in time.
     ask_for_reset(&t, "bob", &helen).await;

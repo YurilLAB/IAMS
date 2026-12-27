@@ -163,8 +163,10 @@ pub async fn sign_browsers(
             let count = unsigned.len();
             for browser in unsigned {
                 let fingerprint = browser.fingerprint.clone();
-                browser.signature =
-                    authority.know_browser(account.clone(), fingerprint, Proof::Setup)?;
+                let last_seen = browser.last_seen;
+                // Known since now. An intruder could have added it before.
+                *browser = authority.know_browser(account.clone(), fingerprint, Proof::Setup)?;
+                browser.last_seen = last_seen;
             }
             match raw.update_user(user).await {
                 Ok(()) => {

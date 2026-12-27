@@ -20,6 +20,8 @@ pub const LOGIN_PASSKEY_PATH: &str = "/login/passkey";
 pub const PASSKEY_REGISTER_PATH: &str = "/login/passkey/register";
 /// "Not now" / "Continue" on the passkey registration pages.
 pub const PASSKEY_CONTINUE_PATH: &str = "/login/passkey/continue";
+/// "It was me" on the page about a new way to sign in.
+pub const NOTICE_CONTINUE_PATH: &str = "/login/notice/continue";
 /// The page a security alert links to.
 pub const ALERT_PATH: &str = "/security/alert";
 /// "This wasn't me: sign everyone out" form target.

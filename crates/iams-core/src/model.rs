@@ -72,6 +72,13 @@ pub struct TotpEnrollment {
     pub last_used_step: Option<u64>,
     /// Unix time.
     pub enrolled_at: u64,
+    /// See [`Passkey::counts_from`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub counts_from: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Most passkeys one account can hold.
@@ -92,10 +99,13 @@ pub struct KnownDevice {
     pub fingerprint: String,
     /// Unix time.
     pub last_seen: u64,
-    /// The authority's, for this account and browser, and for its
-    /// [`User::browsers_since`]. It only signs what somebody uses who has shown
-    /// all that it takes to sign in, so nobody else can add one. Networks have
-    /// none: nobody else can make up their fingerprints.
+    /// The first time, going by the authority's clock.
+    #[serde(default)]
+    pub since: u64,
+    /// The authority's, for this account and browser, for [`since`](Self::since)
+    /// and for the account's [`User::browsers_since`]. It only signs what somebody
+    /// uses who has shown all that it takes to sign in, so nobody else can add
+    /// one. Networks have none: nobody else can make up their fingerprints.
     #[serde(default)]
     pub signature: String,
 }
@@ -119,6 +129,7 @@ fn note_use(known: &mut Vec<KnownDevice>, fingerprint: &str, now: u64) -> (bool,
     known.push(KnownDevice {
         fingerprint: fingerprint.to_string(),
         last_seen: now,
+        since: now,
         signature: String::new(),
     });
     (false, true)
@@ -294,6 +305,11 @@ pub struct Passkey {
     pub created_at: u64,
     /// Unix time.
     pub last_used_at: Option<u64>,
+    /// It is as if it weren't there before this Unix time. The authority says
+    /// so if whoever added it may be a thief, which leaves the owner time to
+    /// read their mail. 0 if there was no reason for it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub counts_from: u64,
 }
 
 /// Multi-factor state for a user.
@@ -305,6 +321,9 @@ pub struct MfaState {
     pub pending_totp: Option<String>,
     /// Hashes of unused recovery codes.
     pub recovery_hashes: Vec<String>,
+    /// See [`Passkey::counts_from`]. For all of the codes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub codes_count_from: u64,
     /// Registered passkeys.
     #[serde(default)]
     pub passkeys: Vec<Passkey>,
@@ -317,27 +336,42 @@ pub struct MfaState {
 }
 
 impl MfaState {
-    /// Whether a password alone is not enough to sign in.
-    pub fn enabled(&self) -> bool {
-        self.totp_enabled() || self.has_passkey()
+    /// Whether a password alone is not enough to sign in. What was added and
+    /// doesn't count yet makes no difference.
+    pub fn enabled(&self, now: u64) -> bool {
+        self.totp_enabled(now) || self.has_passkey(now)
     }
 
-    /// Whether an authenticator app is enrolled.
-    pub fn totp_enabled(&self) -> bool {
-        self.totp.is_some()
+    /// Whether codes from an authenticator app count.
+    pub fn totp_enabled(&self, now: u64) -> bool {
+        self.totp.as_ref().is_some_and(|t| t.counts_from <= now)
     }
 
-    /// Whether at least one passkey is registered. Such an account no longer
-    /// accepts TOTP codes at sign-in: they can be phished, so honouring them
-    /// would let an attacker sidestep the passkey.
-    pub fn has_passkey(&self) -> bool {
-        !self.passkeys.is_empty()
+    /// Whether at least one passkey counts. Such an account no longer accepts
+    /// TOTP codes at sign-in: they can be phished, so honouring them would let
+    /// an attacker sidestep the passkey.
+    pub fn has_passkey(&self, now: u64) -> bool {
+        self.passkeys.iter().any(|p| p.counts_from <= now)
+    }
+
+    /// Whether nobody has added anything, not even something that doesn't count
+    /// yet.
+    pub fn is_empty(&self) -> bool {
+        self.totp.is_none() && self.passkeys.is_empty()
+    }
+
+    /// When the first of what doesn't count yet does, if there is anything.
+    pub fn waits_until(&self, now: u64) -> Option<u64> {
+        let all = self.passkeys.iter().map(|p| p.counts_from);
+        let all = all.chain(self.totp.iter().map(|t| t.counts_from));
+        let all = all.chain([self.codes_count_from]);
+        all.filter(|from| *from > now).min()
     }
 
     /// Recovery codes stand in for another factor; without one they must not
     /// linger.
     pub fn drop_orphaned_recovery_codes(&mut self) {
-        if !self.enabled() {
+        if self.is_empty() {
             self.recovery_hashes.clear();
         }
     }
@@ -897,6 +931,16 @@ pub enum LoginStage {
         #[serde(default)]
         ticket: String,
     },
+    /// Fully signed in, and somebody has added a way to sign in that doesn't
+    /// count yet; the owner is being asked whether it was them.
+    Notice {
+        /// The authenticated user.
+        user_id: UserId,
+        /// When they signed in.
+        auth_time: u64,
+        /// Proof of the sign-in, from whoever checked it.
+        ticket: String,
+    },
 }
 
 impl PendingAuthorization {
@@ -943,6 +987,18 @@ impl LoginStage {
                     ..
                 },
             ) => (a, when_a, must_a) == (b, when_b, must_b),
+            (
+                Self::Notice {
+                    user_id: a,
+                    auth_time: when_a,
+                    ..
+                },
+                Self::Notice {
+                    user_id: b,
+                    auth_time: when_b,
+                    ..
+                },
+            ) => (a, when_a) == (b, when_b),
             _ => self == other,
         }
     }

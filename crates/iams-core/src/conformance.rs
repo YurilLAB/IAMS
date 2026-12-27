@@ -224,6 +224,7 @@ async fn user_round_trip(s: S) {
         sealed_secret: "v1.abc".into(),
         last_used_step: Some(42),
         enrolled_at: 9,
+        counts_from: 0,
     });
     u.mfa.recovery_hashes = vec!["h1".into(), "h2".into()];
     u.mfa.passkeys = vec![Passkey {
@@ -235,6 +236,7 @@ async fn user_round_trip(s: S) {
         transports: vec!["internal".into(), "hybrid".into()],
         created_at: 10,
         last_used_at: Some(11),
+        counts_from: 0,
     }];
     u.mfa.passkey_offer_after = 12;
     u.tokens_valid_after = 99;

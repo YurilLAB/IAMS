@@ -18,7 +18,7 @@
 //! [`LINK_TTL_SECS`], and securing the account kills all earlier ones.
 
 use iams_audit::{Event, Outcome};
-use iams_core::model::{Browser, KnownDevice, LinkProofs, User};
+use iams_core::model::{Browser, KnownDevice, LinkProofs, Passkey, User};
 use iams_core::policy::PasswordProblem;
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::{Secret, hash};
@@ -85,6 +85,8 @@ pub enum AlertKind {
     PasskeyAdded {
         /// Its label (chosen by whoever added it).
         name: String,
+        /// Unix time, if it doesn't count at once.
+        counts_from: Option<u64>,
     },
     /// A passkey was removed.
     PasskeyRemoved {
@@ -92,11 +94,17 @@ pub enum AlertKind {
         name: String,
     },
     /// An authenticator app was added.
-    TotpEnabled,
+    TotpEnabled {
+        /// Unix time, if it doesn't count at once.
+        counts_from: Option<u64>,
+    },
     /// The authenticator app was removed.
     TotpDisabled,
     /// New recovery codes replaced the old ones.
-    RecoveryCodesReplaced,
+    RecoveryCodesReplaced {
+        /// Unix time, if they don't count at once.
+        counts_from: Option<u64>,
+    },
     /// An administrator removed every second factor.
     MfaReset,
     /// An administrator changed the e-mail address. Sent to the old one.
@@ -150,9 +158,9 @@ impl AlertKind {
             Self::PasswordChanged => "password_changed",
             Self::PasskeyAdded { .. } => "passkey_added",
             Self::PasskeyRemoved { .. } => "passkey_removed",
-            Self::TotpEnabled => "totp_enabled",
+            Self::TotpEnabled { .. } => "totp_enabled",
             Self::TotpDisabled => "totp_disabled",
-            Self::RecoveryCodesReplaced => RECOVERY_CODES_REPLACED,
+            Self::RecoveryCodesReplaced { .. } => RECOVERY_CODES_REPLACED,
             Self::MfaReset => "mfa_reset",
             Self::EmailChanged => "email_changed",
             Self::AdminAction { .. } => "admin_action",
@@ -171,6 +179,8 @@ const RECOVERY_CODE_USED: &str = "recovery_code_used";
 const RECOVERY_CODES_REPLACED: &str = "recovery_codes_replaced";
 const MFA_RESET_ASKED: &str = "mfa_reset_asked";
 const EMAIL_CHANGE_ASKED: &str = "email_change_asked";
+/// Not an alert, but a page after signing in.
+pub(crate) const NEW_METHOD_WAITS: &str = "new_method_waits";
 
 /// An alert ready to be delivered.
 #[derive(Clone)]
@@ -246,10 +256,7 @@ impl AlertLink {
 
     /// Sign-in methods an intruder may have added.
     pub fn added_methods(&self) -> Vec<SignInMethod> {
-        methods(&self.user)
-            .into_iter()
-            .filter(|m| m.is_suspect(self.at))
-            .collect()
+        suspects(&self.user, self.at)
     }
 
     /// Whether the account has a password that can prove who the owner is.
@@ -267,19 +274,26 @@ pub struct SignInMethod {
     pub added_at: u64,
 }
 
-impl SignInMethod {
-    /// Whether whoever caused an alert at `at` could have added this. Looks
-    /// back a while: people open the latest of several alerts, and the first
-    /// thing an intruder added must not go unmentioned.
-    fn is_suspect(&self, at: u64) -> bool {
-        is_suspect(self.added_at, at)
-    }
+/// Whether something that was added at `added_at` and counts from `counts_from`
+/// on can be the work of whoever caused the alert. Looks back a while: people open
+/// the latest of several alerts, and the first thing an intruder added must not go
+/// unmentioned.
+pub(crate) fn is_suspect(added_at: u64, counts_from: u64, alert_at: u64) -> bool {
+    added_at >= alert_at.saturating_sub(SUSPECT_SECS) || counts_from > alert_at
 }
 
-/// Whether something added at `added_at` can be the work of whoever caused the
-/// alert.
-pub(crate) fn is_suspect(added_at: u64, alert_at: u64) -> bool {
-    added_at >= alert_at.saturating_sub(SUSPECT_SECS)
+fn suspects(user: &User, at: u64) -> Vec<SignInMethod> {
+    let mut only = user.clone();
+    only.mfa.passkeys = suspects_among(&user.mfa.passkeys, at);
+    let app = only.mfa.totp.take();
+    only.mfa.totp = app.filter(|t| is_suspect(t.enrolled_at, t.counts_from, at));
+    methods(&only)
+}
+
+fn suspects_among(passkeys: &[Passkey], at: u64) -> Vec<Passkey> {
+    let all = passkeys.iter();
+    let suspects = all.filter(|p| is_suspect(p.created_at, p.counts_from, at));
+    suspects.cloned().collect()
 }
 
 fn methods(user: &User) -> Vec<SignInMethod> {
@@ -377,6 +391,37 @@ impl Provider {
         if known { Browser::Known } else { Browser::New }
     }
 
+    /// Whether `user` has known this browser for so long that a thief would have
+    /// been found out.
+    pub(crate) fn is_at_home(&self, user: &User, visitor: &Visitor) -> bool {
+        let then = self.now().saturating_sub(self.config.new_method_wait);
+        visitor.device.as_ref().is_some_and(|cookie| {
+            let fingerprint = device_fingerprint(user.id, cookie);
+            let mut known = user.known_devices.iter();
+            known.any(|d| {
+                d.fingerprint == fingerprint && d.since <= then && self.is_genuine(user, d)
+            })
+        })
+    }
+
+    /// What somebody has added to `user` that doesn't count yet.
+    pub(crate) fn waiting_methods(&self, user: &User) -> Vec<SignInMethod> {
+        let (now, mut only) = (self.now(), user.clone());
+        only.mfa.passkeys.retain(|p| p.counts_from > now);
+        only.mfa.totp = only.mfa.totp.filter(|t| t.counts_from > now);
+        let mut waiting = methods(&only);
+        let codes = &user.mfa;
+        if codes.codes_count_from > now && !codes.recovery_hashes.is_empty() {
+            waiting.push(SignInMethod {
+                name: "New recovery codes".into(),
+                added_at: codes
+                    .codes_count_from
+                    .saturating_sub(self.config.new_method_wait),
+            });
+        }
+        waiting
+    }
+
     /// Somebody else may have added it to the account in the store.
     fn is_genuine(&self, user: &User, browser: &KnownDevice) -> bool {
         let (user, browser) = (Box::new(user.clone()), browser.clone());
@@ -402,8 +447,8 @@ impl Provider {
             (Extra::RecoveryCode { left }, _) => AlertKind::RecoveryCodeUsed { remaining: left },
             // They have just had mail about it.
             (Extra::EmailCode, _) => return Ok(()),
-            (Extra::Nothing, SignInAlerts::Every) => AlertKind::NewSignIn,
-            (Extra::Nothing, SignInAlerts::NewDevice) if !known => AlertKind::NewSignIn,
+            (_, SignInAlerts::Every) => AlertKind::NewSignIn,
+            (_, SignInAlerts::NewDevice) if !known => AlertKind::NewSignIn,
             _ => return Ok(()),
         };
         self.alert(user, kind, visitor).await;
@@ -444,9 +489,9 @@ impl Provider {
             if !known {
                 let (browser, proof) = (fingerprint.clone(), proof.clone());
                 let account = Box::new(account);
-                let signature = self.authority.know_browser(account, browser, proof)?;
+                let signed = self.authority.know_browser(account, browser, proof)?;
                 let new = user.known_devices.iter_mut().find(|d| is_it(d));
-                new.expect("just added").signature = signature;
+                *new.expect("just added") = signed;
             }
             let before = user.clone();
             user.expire_previous_password(now);
@@ -634,11 +679,12 @@ impl Provider {
             user.unlock(now);
             user.revoke_access_tokens(now.saturating_add(1));
             let removed = if remove_added {
-                let mut removed = methods(&user);
-                removed.retain(|m| m.is_suspect(link.at));
-                let keep = |added_at| !is_suspect(added_at, link.at);
-                user.mfa.passkeys.retain(|p| keep(p.created_at));
-                user.mfa.totp = user.mfa.totp.take().filter(|t| keep(t.enrolled_at));
+                let removed = suspects(&user, link.at);
+                let keep = |added_at, from| !is_suspect(added_at, from, link.at);
+                let passkeys = &mut user.mfa.passkeys;
+                passkeys.retain(|p| keep(p.created_at, p.counts_from));
+                let app = user.mfa.totp.take();
+                user.mfa.totp = app.filter(|t| keep(t.enrolled_at, t.counts_from));
                 user.mfa.pending_totp = None;
                 removed
             } else {
@@ -648,6 +694,7 @@ impl Provider {
             // and adding a passkey can hand out new ones.
             let voided = !user.mfa.recovery_hashes.is_empty()
                 && (!removed.is_empty()
+                    || user.mfa.codes_count_from > link.at
                     || matches!(
                         link.code.as_str(),
                         RECOVERY_CODE_USED | RECOVERY_CODES_REPLACED
@@ -656,7 +703,7 @@ impl Provider {
                 user.mfa.recovery_hashes.clear();
             }
             // Offered at the next sign-in, with new recovery codes.
-            user.mfa.passkey_requested = voided && user.mfa.enabled();
+            user.mfa.passkey_requested = voided && user.mfa.enabled(self.now());
             user.mfa.passkey_offer_after = 0;
             let proof = Proof::Link {
                 token: token.to_string(),

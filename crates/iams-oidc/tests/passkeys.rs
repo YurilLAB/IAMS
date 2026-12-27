@@ -173,6 +173,7 @@ async fn give_passkey(h: &H, a: &Authenticator) {
         created_at: START,
         last_used_at: None,
         transports: vec![],
+        counts_from: 0,
     });
     h.put_user(u).await;
 }
@@ -250,7 +251,7 @@ async fn register_at_sign_in_then_sign_in_without_a_password() {
         other => panic!("{other:?}"),
     }
     let codes = match register(&h, &f, &a, &setup_challenge(&page)).await {
-        LoginOutcome::RecoveryCodes { codes, .. } => codes,
+        LoginOutcome::PasskeyAdded { codes, .. } => codes,
         other => panic!("{other:?}"),
     };
     assert_eq!(codes.len(), 10);
@@ -352,7 +353,7 @@ async fn required_means_no_code_without_a_passkey() {
     ));
 
     let done = register(&h, &f, &a, &setup_challenge(&page)).await;
-    assert!(matches!(done, LoginOutcome::RecoveryCodes { .. }));
+    assert!(matches!(done, LoginOutcome::PasskeyAdded { .. }));
     code_from(proceed(&h, &f).await);
 }
 
@@ -406,7 +407,7 @@ async fn a_recovery_code_gets_in_and_offers_a_replacement() {
     let new = Authenticator::new(ISSUER);
     // Only one old code left: replaced by a fresh set.
     let fresh = match register(&h, &f, &new, &setup_challenge(&page)).await {
-        LoginOutcome::RecoveryCodes { codes, .. } => codes,
+        LoginOutcome::PasskeyAdded { codes, .. } => codes,
         other => panic!("{other:?}"),
     };
     let done = proceed(&h, &f).await;
@@ -433,6 +434,7 @@ async fn totp_cannot_be_used_to_get_around_a_passkey() {
         sealed_secret: h.sealed_seed(u.id, &secret),
         last_used_step: None,
         enrolled_at: START,
+        counts_from: 0,
     });
     h.put_user(u).await;
 
@@ -604,7 +606,7 @@ async fn the_registration_page_belongs_to_one_browser() {
         LoginOutcome::Failed(MSG_EXPIRED)
     );
     assert_eq!(proceed(&h, &thief).await, LoginOutcome::Failed(MSG_EXPIRED));
-    assert!(!user(&h.p, h.user.id).await.mfa.has_passkey());
+    assert!(user(&h.p, h.user.id).await.mfa.passkeys.is_empty());
 }
 
 #[tokio::test]
@@ -669,6 +671,7 @@ async fn someone_elses_passkey_is_no_use() {
         created_at: START,
         last_used_at: None,
         transports: vec![],
+        counts_from: 0,
     });
     let mallory = h.signed(mallory);
     h.p.store.create_user(mallory.clone()).await.unwrap();
@@ -721,6 +724,7 @@ async fn passkeys_do_not_cross_tenants() {
         created_at: START,
         last_used_at: None,
         transports: vec![],
+        counts_from: 0,
     });
     let eve = h.signed(eve);
     h.p.store.create_user(eve.clone()).await.unwrap();
@@ -795,7 +799,7 @@ async fn revoking_sessions_reaches_a_waiting_registration_page() {
                 proceed(&h, &f).await
             };
             assert_eq!(out, LoginOutcome::Failed(MSG_EXPIRED));
-            assert!(!user(&h.p, h.user.id).await.mfa.has_passkey());
+            assert!(user(&h.p, h.user.id).await.mfa.passkeys.is_empty());
         }
     }
 }

@@ -46,6 +46,8 @@ property ships with a test proving it.
   more passwords arrive than can be checked, and nothing that pages of other sites could use.
 - **v0.3, two administrators** for what opens a door to an account, with a say for its
   owner, enforced by the key keeper.
+- **v0.3, a day's wait** for passkeys, authenticator apps and recovery codes that are added
+  from a new browser, so that a thief with a password and a code can't stay.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
   emergencies, whose every use is reported.
 

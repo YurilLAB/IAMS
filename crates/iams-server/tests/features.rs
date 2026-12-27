@@ -239,6 +239,39 @@ async fn admin_unlocks_a_locked_out_user() {
     sign_in(&t, "bob", "openid").await;
 }
 
+#[tokio::test]
+async fn an_app_from_a_new_browser_waits_and_the_owner_can_remove_it() {
+    let t = setup().await;
+    t.clock.advance(30 * 24 * 60 * 60);
+    let now = || iams_core::Clock::now(&*t.clock);
+    let token = access(&sign_in(&t, "bob", "openid iams:account").await);
+    let post = |path: &str, body: serde_json::Value| {
+        let path = format!("/account/v1/mfa/{path}");
+        api(Method::POST, &path, &token, Some(body))
+    };
+    let e = send(&t, post("totp/enroll", json!({}))).await.json();
+    let secret = totp::decode_secret(e["secret"].as_str().unwrap()).unwrap();
+    let code = |at| totp::code_at(&secret, at, &totp::TotpConfig::default());
+    let r = send(&t, post("totp/confirm", json!({"code": code(now())}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["counts_from"], now() + 24 * 60 * 60);
+    assert!(r.json()["status"].as_str().unwrap().contains("yet"));
+
+    // Nobody is asked for a code, and it is good for nothing.
+    sign_in(&t, "bob", "openid").await;
+    t.clock.advance(30);
+    let r = send(&t, post("recovery-codes", json!({"code": code(now())}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = send(&t, post("totp/enroll", json!({}))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // Whoever it belongs to: the owner has another one, or none.
+    let r = send(&t, post("totp/disable", json!({"code": "000000"}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let me = api(Method::GET, "/account/v1/me", &token, None);
+    let me = send(&t, me).await.json();
+    assert_eq!(me["recovery_codes_remaining"], 0);
+}
+
 /// Enrol TOTP for `user`; returns the secret and the session token used.
 async fn enrol_totp(t: &T, user: &str) -> (Vec<u8>, String) {
     let token = access(&sign_in(t, user, "openid iams:account").await);

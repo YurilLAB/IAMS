@@ -36,6 +36,11 @@ pub struct AccessClaims {
     /// For administrators: the network that the token was issued to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// For the account API: the sign-in was with a passkey, or in a browser
+    /// that the account has known for a while. What is added with it counts at
+    /// once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
 }
 
 /// Which key goes with a token (RFC 7800).

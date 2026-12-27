@@ -269,6 +269,7 @@ impl Site {
             sealed_secret: self.sealed_seed(user.id, &seed),
             last_used_step: None,
             enrolled_at: START - 90 * 24 * 3600,
+            counts_from: 0,
         });
         user.mfa.recovery_hashes = recovery::generate(3).hashes;
         self.put_user(user.clone()).await;
@@ -292,13 +293,9 @@ impl Site {
         let account = Box::new(user.clone());
         let known = self
             .asks()
-            .know_browser(account, fingerprint.clone(), shown(ticket));
+            .know_browser(account, fingerprint, shown(ticket));
         let mut user = user.clone();
-        user.known_devices.push(KnownDevice {
-            fingerprint,
-            last_seen: self.clock.now(),
-            signature: known.unwrap(),
-        });
+        user.known_devices.push(known.unwrap());
         user
     }
 
@@ -335,6 +332,7 @@ fn passkey(id: &str) -> Passkey {
         transports: Vec::new(),
         created_at: START,
         last_used_at: None,
+        counts_from: 0,
     }
 }
 
@@ -802,6 +800,7 @@ async fn the_server_cannot_pass_itself_off_as_the_owner() {
         sealed_secret: seed.clone(),
         last_used_step: None,
         enrolled_at: START,
+        counts_from: 0,
     });
     let with_app = Box::new(s.signed(*with_app));
     let ticket = s.password(&mallory, FLOW);
@@ -991,6 +990,7 @@ fn takeovers(s: &Site) -> Vec<(&'static str, Change)> {
                     sealed_secret: "v1.mine".into(),
                     last_used_step: None,
                     enrolled_at: START,
+                    counts_from: 0,
                 });
             }),
         ),
@@ -2216,6 +2216,7 @@ async fn one_sign_in_opens_one_area() {
         sealed_secret: s.sealed_seed(admin.id, &seed),
         last_used_step: None,
         enrolled_at: START - 90 * 24 * 3600,
+        counts_from: 0,
     });
     let admin = s.signed(admin);
     let password = s.password(&admin, FLOW);
@@ -3058,12 +3059,7 @@ async fn an_account_knows_only_browsers_that_have_signed_in() {
     let s = site().await;
     let know = |user: &User, browser: &str, proof: Proof| {
         let user = Box::new(user.clone());
-        let signature = s.asks().know_browser(user.clone(), browser.into(), proof)?;
-        let browser = KnownDevice {
-            fingerprint: browser.into(),
-            last_seen: s.clock.now(),
-            signature,
-        };
+        let browser = s.asks().know_browser(user.clone(), browser.into(), proof)?;
         s.asks().is_known_browser(user, browser)
     };
     let ticket = s.password(&s.mallory, FLOW);

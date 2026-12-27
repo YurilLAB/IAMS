@@ -329,7 +329,7 @@ async fn the_page_offers_to_remove_what_was_added() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!bob.mfa.enabled() && bob.mfa.recovery_hashes.is_empty());
+    assert!(bob.mfa.is_empty() && bob.mfa.recovery_hashes.is_empty());
 }
 
 #[tokio::test]

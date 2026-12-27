@@ -8,6 +8,9 @@
 //! The owner can have them forgotten. Whoever has copied them from the store
 //! before that could put them back, so each signature is also for a number that
 //! the account has at the time, and gets another one for then.
+//!
+//! It also says since when: what somebody adds to the account in a browser that
+//! came along a moment ago has to wait.
 
 use iams_core::UserId;
 use iams_core::model::{KnownDevice, User};
@@ -22,27 +25,36 @@ pub fn fingerprint(user: UserId, cookie: &str) -> String {
     hash::fingerprint(&format!("iams-device:{user}:{cookie}"))
 }
 
-fn message(user: &User, fingerprint: &str) -> Vec<u8> {
+fn message(user: &User, fingerprint: &str, since: u64) -> Vec<u8> {
     let facts = (PURPOSE, user.id, user.browsers_since, fingerprint);
+    // The first ones that were signed didn't say since when. Nobody can leave it
+    // out of one that does, because then the signature is for something else.
+    if since == 0 {
+        return serde_json::to_vec(&facts).expect("texts serialize");
+    }
+    let (purpose, user, number, fingerprint) = facts;
+    let facts = (purpose, user, number, fingerprint, since);
     serde_json::to_vec(&facts).expect("texts serialize")
 }
 
-pub(super) fn sign(key: &SigningKey, user: &User, fingerprint: &str) -> String {
-    b64::encode(key.sign(&message(user, fingerprint)))
+/// `user` has known it since then.
+pub(super) fn sign(key: &SigningKey, user: &User, fingerprint: &str, since: u64) -> String {
+    b64::encode(key.sign(&message(user, fingerprint, since)))
 }
 
 /// Whether `user` knows the browser, whoever has it.
 pub(super) fn is_signed(key: &VerifyingKey, user: &User, browser: &KnownDevice) -> bool {
-    b64::decode(&browser.signature)
-        .is_some_and(|signature| key.verify(&message(user, &browser.fingerprint), &signature))
+    let message = message(user, &browser.fingerprint, browser.since);
+    b64::decode(&browser.signature).is_some_and(|signature| key.verify(&message, &signature))
 }
 
-/// Whether `user` knows the browser with this cookie. The store doesn't have that,
-/// so nobody can make it up.
-pub(super) fn is_known(key: &VerifyingKey, user: &User, cookie: &str) -> bool {
+/// Since when `user` knows the browser with this cookie, if at all. The store
+/// doesn't have that, so nobody can make it up.
+pub(super) fn known_since(key: &VerifyingKey, user: &User, cookie: &str) -> Option<u64> {
     let this = fingerprint(user.id, cookie);
     let mut browsers = user.known_devices.iter();
-    browsers.any(|b| b.fingerprint == this && is_signed(key, user, b))
+    let known = browsers.find(|b| b.fingerprint == this && is_signed(key, user, b));
+    known.map(|b| b.since)
 }
 
 #[cfg(test)]
@@ -55,6 +67,7 @@ mod tests {
         KnownDevice {
             fingerprint: fingerprint(user.id, cookie),
             last_seen: 1,
+            since: 1,
             signature,
         }
     }
@@ -64,19 +77,39 @@ mod tests {
         let key = SigningKey::generate(Algorithm::EdDSA);
         let user = |name: &str| User::new(TenantId::generate(), name.into(), 1);
         let (mut alice, mut bob) = (user("alice"), user("bob"));
-        let signature = sign(&key, &alice, &fingerprint(alice.id, "laptop"));
-        let is_known = |user: &User, cookie| is_known(key.verifying_key(), user, cookie);
+        let signature = sign(&key, &alice, &fingerprint(alice.id, "laptop"), 1);
+        let known_since = |user: &User, cookie| known_since(key.verifying_key(), user, cookie);
+        let is_known = |user: &User, cookie| known_since(user, cookie).is_some();
         alice.known_devices = vec![browser("laptop", &alice, signature.clone())];
         bob.known_devices = vec![browser("laptop", &bob, signature.clone())];
         assert!(is_known(&alice, "laptop"));
         assert!(!is_known(&alice, "phone"));
         assert!(!is_known(&bob, "laptop"));
-        // It says nothing about when, so that nobody has to sign it every day.
+        // It says nothing about the last time, so that nobody has to sign it
+        // every day, but a lot about the first.
         alice.known_devices[0].last_seen = 2;
-        assert!(is_known(&alice, "laptop"));
+        assert_eq!(known_since(&alice, "laptop"), Some(1));
+        alice.known_devices[0].since = 0;
+        assert!(!is_known(&alice, "laptop"));
         for signature in ["", "b2xk", &signature] {
             alice.known_devices = vec![browser("phone", &alice, signature.into())];
             assert!(!is_known(&alice, "phone"));
+        }
+    }
+
+    /// Accounts would otherwise forget them all when IAMS is updated.
+    #[test]
+    fn those_signed_without_a_date_stay_known() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let mut alice = User::new(TenantId::generate(), "alice".into(), 1);
+        let this = fingerprint(alice.id, "laptop");
+        let facts = ("iams/known-browser/v1", alice.id, 0, &this);
+        let signature = b64::encode(key.sign(&serde_json::to_vec(&facts).unwrap()));
+        let mut laptop = browser("laptop", &alice, signature);
+        for (since, expected) in [(0, Some(0)), (1, None)] {
+            laptop.since = since;
+            alice.known_devices = vec![laptop.clone()];
+            assert_eq!(known_since(key.verifying_key(), &alice, "laptop"), expected);
         }
     }
 
@@ -84,14 +117,15 @@ mod tests {
     fn a_browser_that_was_forgotten_stays_so() {
         let key = SigningKey::generate(Algorithm::EdDSA);
         let mut alice = User::new(TenantId::generate(), "alice".into(), 1);
-        let signature = sign(&key, &alice, &fingerprint(alice.id, "laptop"));
+        let signature = sign(&key, &alice, &fingerprint(alice.id, "laptop"), 1);
+        let known_since = |user: &User| known_since(key.verifying_key(), user, "laptop");
         let laptop = browser("laptop", &alice, signature);
         alice.known_devices.push(laptop.clone());
-        assert!(is_known(key.verifying_key(), &alice, "laptop"));
+        assert_eq!(known_since(&alice), Some(1));
         alice.forget_places_but(None);
         assert_eq!(alice.known_devices, []);
         // Somebody puts it back into the store.
         alice.known_devices.push(laptop);
-        assert!(!is_known(key.verifying_key(), &alice, "laptop"));
+        assert_eq!(known_since(&alice), None);
     }
 }

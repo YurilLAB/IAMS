@@ -69,7 +69,7 @@ fn with_context<R>(
 
 /// Sign-in methods with the time they were added, which is often how their
 /// owner tells which ones are theirs.
-fn named(s: &Shared, methods: &[SignInMethod]) -> Vec<String> {
+pub(super) fn named(s: &Shared, methods: &[SignInMethod]) -> Vec<String> {
     let when = |m: &SignInMethod| when::describe(m.added_at, &s.time_zone);
     let name = |m: &SignInMethod| format!("{} (added {})", m.name, when(m));
     methods.iter().map(name).collect()

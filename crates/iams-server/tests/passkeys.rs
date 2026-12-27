@@ -13,6 +13,10 @@ use iams_oidc::PasskeyPolicy;
 use iams_webauthn::testing::Authenticator;
 use serde_json::{Value, json};
 
+fn now(t: &T) -> u64 {
+    iams_core::Clock::now(&*t.clock)
+}
+
 async fn setup_passkeys(policy: PasskeyPolicy) -> T {
     setup_with(|mut s| {
         s.provider.config.passkeys = policy;
@@ -215,6 +219,7 @@ async fn passkey_endpoints_are_rate_limited() {
         "/login/passkey",
         "/login/passkey/register",
         "/login/passkey/continue",
+        "/login/notice/continue",
     ] {
         let t = setup_with(|s| s.with_rate_limit(60, 3)).await;
         let mut last = StatusCode::OK;
@@ -237,7 +242,7 @@ async fn removing_a_passkey() {
     t.clock.advance(601);
     let r = send(&t, api(Method::DELETE, &path, &token, None)).await;
     assert_ne!(r.status, StatusCode::OK);
-    assert!(load(&t, "bob").await.mfa.has_passkey());
+    assert!(load(&t, "bob").await.mfa.has_passkey(now(&t)));
 
     let (f, page) = start_page(&t).await;
     let bob = load(&t, "bob").await;
@@ -252,7 +257,7 @@ async fn removing_a_passkey() {
     let r = send(&t, api(Method::DELETE, &path, &token, None)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let bob = load(&t, "bob").await;
-    assert!(!bob.mfa.enabled());
+    assert!(bob.mfa.is_empty());
     assert!(bob.mfa.recovery_hashes.is_empty(), "no orphaned codes");
     let r = sign_in_with(&t, "bob", &a).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "removed key is dead");
@@ -285,7 +290,7 @@ async fn the_last_passkey_stays_when_one_is_required() {
     let path = format!("/account/v1/mfa/passkeys/{}", b64::encode(&a.credential_id));
     let r = send(&t, api(Method::DELETE, &path, &token, None)).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
-    assert!(load(&t, "bob").await.mfa.has_passkey());
+    assert!(load(&t, "bob").await.mfa.has_passkey(now(&t)));
 }
 
 #[tokio::test]
@@ -335,7 +340,7 @@ async fn totp_changes_leave_passkeys_alone() {
     call("/account/v1/mfa/totp/disable", Some(code(START + 30))).await;
     let bob = load(&t, "bob").await;
     assert_eq!(bob.mfa.passkeys.len(), 1);
-    assert!(!bob.mfa.totp_enabled());
+    assert!(bob.mfa.totp.is_none());
     assert_eq!(bob.mfa.recovery_hashes.len(), 10, "still needed");
 }
 
@@ -351,4 +356,83 @@ async fn an_admin_mfa_reset_removes_passkeys() {
     assert_eq!(r.json()["passkeys"], 0);
     let r = sign_in_with(&t, "bob", &a).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+/// What the page and the account API say about a passkey that waits.
+#[tokio::test]
+async fn a_passkey_from_a_new_browser_waits_and_says_so() {
+    let t = setup_passkeys(PasskeyPolicy::Offer).await;
+    t.clock.advance(30 * 24 * 60 * 60);
+    let a = Authenticator::new(ISSUER);
+    let (f, _) = start_page(&t).await;
+    let page = submit_password(&t, &f, "bob", PASSWORD).await;
+    let added = register(&t, &f, &page, &a).await;
+    assert!(added.body.contains("Passkey added"), "{}", added.body);
+    assert!(added.body.contains("Your passkey starts working on"));
+    assert!(added.body.contains("They start working at the same time."));
+    let r = post(&t, &f, "/login/passkey/continue", &[]).await;
+    let token = access(&exchange(&t, &f, r.header(header::LOCATION)).await);
+    let get = |path: &str| api(Method::GET, path, &token, None);
+    let list = send(&t, get("/account/v1/mfa/passkeys")).await.json();
+    let tomorrow = now(&t) + 24 * 60 * 60;
+    assert_eq!(list[0]["counts_from"], tomorrow);
+    let me = send(&t, get("/account/v1/me")).await.json();
+    assert_eq!(
+        (&me["passkeys"], &me["mfa_enabled"]),
+        (&json!(1), &json!(false))
+    );
+
+    // It is on the phone, so people will try it.
+    let bob = load(&t, "bob").await;
+    let (f, page) = start_page(&t).await;
+    let r = use_passkey(&t, &f, &page, &bob, &a).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.body.contains("so it doesn&#x27;t work yet"), "{}", r.body);
+    t.clock.set(tomorrow);
+    let (f, page) = start_page(&t).await;
+    let r = use_passkey(&t, &f, &page, &bob, &a).await;
+    assert!(r.header(header::LOCATION).contains("code="), "{}", r.body);
+}
+
+/// The owner hears about it without any mail.
+#[tokio::test]
+async fn the_owner_sees_what_was_added_and_can_stop_it_from_there() {
+    let t = setup_passkeys(PasskeyPolicy::Offer).await;
+    let device = |cookie: &str| (header::COOKIE, format!("iams_device={cookie}"));
+    let enter = async |who: &str| {
+        let (f, _) = start_page(&t).await;
+        let body = form(&[
+            ("pending", &f.pending),
+            ("username", "bob"),
+            ("password", PASSWORD),
+        ]);
+        let mut cookies = device(who);
+        cookies.1 = format!("{}; {}", f.cookie, cookies.1);
+        let page = send(&t, post_form("/login", body, &[cookies])).await;
+        (f, page)
+    };
+    let home = "h".repeat(43);
+    let (f, page) = enter(&home).await;
+    assert!(page.body.contains("Not now"), "{}", page.body);
+    post(&t, &f, "/login/passkey/continue", &[]).await;
+    t.clock.advance(31 * 24 * 60 * 60);
+    let (f, page) = enter(&"t".repeat(43)).await;
+    let a = Authenticator::new(ISSUER);
+    let r = register(&t, &f, &page, &a).await;
+    assert!(r.body.contains("starts working on"), "{}", r.body);
+
+    let (f, page) = enter(&home).await;
+    assert!(page.body.contains("Did you add this?"), "{}", page.body);
+    assert!(page.body.contains("Bob&#x27;s phone"), "{}", page.body);
+    assert_eq!(page.header(header::CACHE_CONTROL), "no-store");
+    let r = post(&t, &f, "/login/notice/continue", &[]).await;
+    assert!(r.header(header::LOCATION).contains("code="), "{}", r.body);
+    let (_, page) = enter(&home).await;
+    let token = page.body.split("name=\"t\" value=\"").nth(1).unwrap();
+    let token = token.split('"').next().unwrap();
+    let body = form(&[("t", token)]);
+    let r = send(&t, post_form("/security/alert/sign-out", body, &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Everyone is signed out"));
+    assert!(r.body.contains("Bob&#x27;s phone"), "{}", r.body);
 }

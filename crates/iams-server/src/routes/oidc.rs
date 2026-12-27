@@ -19,6 +19,8 @@ use serde_json::json;
 use crate::app::Shared;
 use crate::html;
 use crate::http::{ApiError, ClientIp, Credentials, SentBy, Who, authorization, cookie};
+use crate::routes::security;
+use crate::when;
 
 /// When to come back if there are too many.
 const RETRY_SECS: &str = "5";
@@ -225,11 +227,34 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
             )
                 .into_response()
         }
-        LoginOutcome::RecoveryCodes {
+        LoginOutcome::PasskeyAdded {
             pending_id,
             client_name,
             codes,
-        } => Html(html::recovery_codes(&client_name, &pending_id, &codes)).into_response(),
+            counts_from,
+        } => {
+            let from = counts_from.map(|at| when::describe(at, &s.time_zone));
+            let page = html::passkey_added(&client_name, &pending_id, &codes, from.as_deref());
+            Html(page).into_response()
+        }
+        LoginOutcome::Notice {
+            pending_id,
+            client_name,
+            username,
+            added,
+            counts_from,
+            token,
+        } => {
+            let page = html::notice(&html::Notice {
+                client_name: &client_name,
+                pending_id: &pending_id,
+                username: &username,
+                added: &security::named(s, &added),
+                from: &when::describe(counts_from, &s.time_zone),
+                token: &token,
+            });
+            Html(page).into_response()
+        }
         LoginOutcome::Failed(msg) => error_page(StatusCode::BAD_REQUEST, msg),
     }
 }
@@ -380,6 +405,28 @@ pub async fn continue_after_passkey(
         .continue_after_setup(form, flow.as_deref(), ip)
         .await
     {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
+/// `POST /login/notice/continue`
+pub async fn continue_after_notice(
+    State(s): State<Shared>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    form: Result<Form<ContinueForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    let done = s
+        .provider
+        .continue_after_notice(form, flow.as_deref(), ip)
+        .await;
+    match done {
         Ok(outcome) => login_response(&s, outcome),
         Err(e) => internal_page(&e),
     }

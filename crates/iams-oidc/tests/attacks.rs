@@ -15,12 +15,12 @@ use iams_core::UserId;
 use iams_core::breached::{Near, PasswordScreen};
 use iams_core::model::{Browser, LoginStage, Passkey, TotpEnrollment, User, UserStatus};
 use iams_crypto::issued::Kind;
-use iams_crypto::{b64, hash, hpke};
+use iams_crypto::{b64, hash};
 use iams_mfa::totp;
 use iams_oidc::PasskeyPolicy;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, Visitor};
 use iams_oidc::authority::decoy::{Decoys, Place};
-use iams_oidc::authority::{DECOY_BUT_RIGHT, Refusal, Sender, TOO_MANY, TYPED_PASSWORD, Typing};
+use iams_oidc::authority::{DECOY_BUT_RIGHT, Refusal, Sender, TOO_MANY, Typing};
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::bearer::{BearerError, Presented};
 use iams_oidc::defence::{Entered, NewBrowserCode, sign};
@@ -34,7 +34,6 @@ use iams_oidc::passkey::{MSG_BAD_PASSKEY, PasskeyForm};
 use iams_oidc::queue::{Queue, Queues};
 use iams_oidc::token::{BasicCredentials, TokenRequest, TokenResponse};
 use iams_webauthn::testing::Authenticator;
-use serde_json::json;
 use tokio::task::JoinHandle;
 
 const HOUR: u64 = 3600;
@@ -105,14 +104,6 @@ async fn begin(h: &H) -> Flow {
         },
         other => panic!("{other:?}"),
     }
-}
-
-fn encrypt(typing: &Typing, password: &str) -> String {
-    let key = b64::decode(&typing.key).unwrap();
-    let text = json!({ "password": password }).to_string();
-    let challenge = typing.challenge.as_bytes();
-    let sealed = hpke::testing::seal(&key, TYPED_PASSWORD, challenge, text.as_bytes());
-    b64::encode(sealed)
 }
 
 /// Like a browser: encrypted.
@@ -962,6 +953,7 @@ async fn with_app(h: &H) -> Vec<u8> {
             sealed_secret,
             last_used_step: None,
             enrolled_at: START,
+            counts_from: 0,
         });
     })
     .await;
@@ -985,6 +977,7 @@ fn registered(key: &Authenticator) -> Passkey {
         transports: Vec::new(),
         created_at: START,
         last_used_at: None,
+        counts_from: 0,
     }
 }
 

@@ -636,6 +636,7 @@ async fn enroll_totp(h: &H) -> (Vec<u8>, Vec<String>) {
         sealed_secret: h.sealed_seed(user.id, &secret),
         last_used_step: None,
         enrolled_at: START,
+        counts_from: 0,
     });
     user.mfa.recovery_hashes = codes.hashes;
     h.put_user(user).await;

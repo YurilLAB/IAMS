@@ -472,6 +472,14 @@ struct Rendered {
     html: String,
 }
 
+fn in_new_browser(counts_from: Option<u64>) -> &'static str {
+    if counts_from.is_some() {
+        ", in a browser that is new to your account"
+    } else {
+        ""
+    }
+}
+
 /// Subject, what happened, and whether where it came from means anything to
 /// the reader (it doesn't when an administrator did it).
 fn wording(alert: &Alert) -> (String, String, bool) {
@@ -533,11 +541,17 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             "The password of your account was just changed.".into(),
             true,
         ),
-        AlertKind::PasskeyAdded { name } => (
+        AlertKind::PasskeyAdded { name, counts_from } => (
             about("A passkey was added to"),
             format!(
-                "A passkey named \u{201c}{name}\u{201d} was just added. It can sign in to your \
-                 account without a password."
+                "A passkey named \u{201c}{name}\u{201d} was just added{}. {} can sign in to your \
+                 account without a password.",
+                in_new_browser(*counts_from),
+                if counts_from.is_some() {
+                    "Once it starts working, it"
+                } else {
+                    "It"
+                },
             ),
             true,
         ),
@@ -546,9 +560,17 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             format!("The passkey named \u{201c}{name}\u{201d} was just removed."),
             true,
         ),
-        AlertKind::TotpEnabled => (
+        AlertKind::TotpEnabled { counts_from } => (
             about("An authenticator app was added to"),
-            "Signing in to your account now takes a code from an authenticator app.".into(),
+            if counts_from.is_some() {
+                format!(
+                    "An authenticator app was just added{}. Once it starts working, signing in to \
+                     your account takes a code from it.",
+                    in_new_browser(*counts_from)
+                )
+            } else {
+                "Signing in to your account now takes a code from an authenticator app.".into()
+            },
             true,
         ),
         AlertKind::TotpDisabled => (
@@ -556,9 +578,12 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             "Signing in to your account no longer takes a code from an authenticator app.".into(),
             true,
         ),
-        AlertKind::RecoveryCodesReplaced => (
+        AlertKind::RecoveryCodesReplaced { counts_from } => (
             about("New recovery codes for"),
-            "New recovery codes were just created. The old ones have stopped working.".into(),
+            format!(
+                "New recovery codes were just created{}. The old ones have stopped working.",
+                in_new_browser(*counts_from)
+            ),
             true,
         ),
         AlertKind::MfaReset => (
@@ -657,7 +682,25 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     if let AlertKind::SwitchedOffSoon { at } = &alert.kind {
         rows[1] = ("Switched off on", when::describe(*at, zone));
     }
-    let (if_you, if_not, button) = if breached {
+    let counts_from = match &alert.kind {
+        AlertKind::PasskeyAdded { counts_from, .. }
+        | AlertKind::TotpEnabled { counts_from }
+        | AlertKind::RecoveryCodesReplaced { counts_from } => *counts_from,
+        _ => None,
+    };
+    if let Some(from) = counts_from {
+        rows.push(("Starts working", when::describe(from, zone)));
+    }
+    let (if_you, if_not, button) = if counts_from.is_some() {
+        (
+            "If you did this yourself, there is nothing to do. Until then, sign in as you did \
+             before.",
+            "If you didn't, or if somebody on the phone or in a chat told you that this message \
+             would come, stop it before then: press the button, sign everyone out, and remove \
+             what was added. Support never needs you to add anything while they wait.",
+            Some("This wasn't me"),
+        )
+    } else if breached {
         (
             "",
             "Change it now. Everyone signed in to your account, including you, will be signed out.",
@@ -836,11 +879,24 @@ mod tests {
             AlertKind::ProofLockout,
             AlertKind::BreachedPassword,
             AlertKind::PasswordChanged,
-            AlertKind::PasskeyAdded { name: evil.clone() },
+            AlertKind::PasskeyAdded {
+                name: evil.clone(),
+                counts_from: None,
+            },
+            AlertKind::PasskeyAdded {
+                name: evil.clone(),
+                counts_from: Some(1_800_086_400),
+            },
             AlertKind::PasskeyRemoved { name: evil.clone() },
-            AlertKind::TotpEnabled,
+            AlertKind::TotpEnabled { counts_from: None },
+            AlertKind::TotpEnabled {
+                counts_from: Some(1_800_086_400),
+            },
             AlertKind::TotpDisabled,
-            AlertKind::RecoveryCodesReplaced,
+            AlertKind::RecoveryCodesReplaced { counts_from: None },
+            AlertKind::RecoveryCodesReplaced {
+                counts_from: Some(1_800_086_400),
+            },
             AlertKind::MfaReset,
             AlertKind::EmailChanged,
             AlertKind::AdminAction { what: evil.clone() },
@@ -891,6 +947,33 @@ mod tests {
         // The administrator's address is none of the user's business.
         let m = render(&alert(AlertKind::MfaReset), "i", &TimeZone::UTC);
         assert!(!m.text.contains("203.0.113.7"));
+    }
+
+    #[test]
+    fn what_waits_says_until_when_and_warns_of_callers() {
+        for kind in all_kinds() {
+            let waits = matches!(
+                kind,
+                AlertKind::PasskeyAdded {
+                    counts_from: Some(_),
+                    ..
+                } | AlertKind::TotpEnabled {
+                    counts_from: Some(_)
+                } | AlertKind::RecoveryCodesReplaced {
+                    counts_from: Some(_)
+                }
+            );
+            let m = render(&alert(kind.clone()), "i", &TimeZone::UTC);
+            for part in [&m.text, &m.html] {
+                let says = |s: &str| assert_eq!(part.contains(s), waits, "{s}: {kind:?}");
+                says("Starts working");
+                says("on the phone or in a chat");
+                says("in a browser that is new to your account");
+            }
+            // The day after it was added.
+            let when = "16 January 2027 at 8:00 am UTC";
+            assert!(!waits || m.text.contains(when), "{}", m.text);
+        }
     }
 
     #[test]

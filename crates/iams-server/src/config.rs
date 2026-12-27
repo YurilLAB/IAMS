@@ -223,6 +223,10 @@ pub struct SecurityConfig {
     /// When a password alone is not enough in a browser that is new to an
     /// account without a second factor.
     pub new_browser_code: NewBrowserCode,
+    /// How long a passkey, authenticator app or recovery codes don't count after
+    /// somebody has added them in a browser that is new to the account (0
+    /// disables this).
+    pub new_sign_in_method_wait_secs: u64,
     /// Wrong passwords for this many accounts within about 15 minutes are an
     /// attack (0: never).
     pub attack_accounts: u32,
@@ -290,6 +294,7 @@ impl Default for SecurityConfig {
             lockout_max_failures: 5,
             lockout_secs: 900,
             new_browser_code: NewBrowserCode::Always,
+            new_sign_in_method_wait_secs: 24 * 3600,
             attack_accounts: 30,
             bait: false,
             sign_ins_since: 0,
@@ -787,6 +792,9 @@ impl Config {
         if !(3600..=365 * 24 * 3600).contains(&s.password_recheck_secs) {
             return bad("security.password_recheck_secs must be between an hour and a year");
         }
+        if s.new_sign_in_method_wait_secs > 30 * 24 * 3600 {
+            return bad("security.new_sign_in_method_wait_secs must be at most 30 days");
+        }
         if s.login_min_response_ms > 5000 {
             return bad("security.login_min_response_ms must be at most 5000");
         }
@@ -1006,6 +1014,9 @@ mod tests {
         assert!(with("", "password_recheck_secs = 0").is_err());
         assert!(with("", "password_recheck_secs = 99999999").is_err());
         assert!(with("", "password_recheck_secs = 86400").is_ok());
+        assert!(with("", "new_sign_in_method_wait_secs = 0").is_ok());
+        assert!(with("", "new_sign_in_method_wait_secs = 2592000").is_ok());
+        assert!(with("", "new_sign_in_method_wait_secs = 2592001").is_err());
         assert!(with("", "breached_passwords = \"off\"").is_ok());
         assert!(with("", "breached_passwords_url = \"http://example.com/range/\"").is_err());
     }

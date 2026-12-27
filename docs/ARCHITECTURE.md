@@ -266,7 +266,7 @@ sequenceDiagram
 
 ```text
 Password ──password ok──► SecondFactor ──passkey / recovery code──►┐
-   │  └──password ok, no second factor────────────────────────────►├─► PasskeySetup? ──► code
+   │  └──password ok, no second factor────────────────────────────►├─► Notice? ─► PasskeySetup? ─► code
    └──passkey (nothing typed)─────────────────────────────────────►┘
 ```
 
@@ -285,6 +285,16 @@ disabling the user or revoking their sessions takes effect on an open page.
 - `amr` is `hwk` for a device-bound key or `swk` for a synced one, plus `user`
   and `mfa` (and `pwd` when a password came first). Without attestation this
   is what the authenticator says about itself.
+- **A new way to sign in waits** (`new_sign_in_method_wait_secs`). The keeper sets
+  `counts_from` on each new passkey, authenticator app and set of recovery codes, whatever
+  the server has written there, and signs it with the record. It is now if the sign-in
+  behind the change used a passkey, came from a browser whose signed `since` is old enough,
+  or if the account is younger than the wait. Tokens for the account API carry the same
+  answer (`settled`). Until then, the keeper refuses it, no page asks for it, and it doesn't
+  count as a second factor. The first page after a wrong password says no more than before.
+- `Notice` is a stage of its own, between signing in and the code for the application. It
+  carries a link like the ones in alerts, so it is shown only after a passkey or in a browser
+  known for as long as the wait: a thief must not get one.
 - Browsers offer passkeys only to JavaScript. The one script
   (`iams-server/src/passkey.js`) is a constant allowed by hash; page data
   reaches it through an escaped attribute. Password, TOTP and recovery-code

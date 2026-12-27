@@ -14,8 +14,8 @@ use iams_oidc::Provider;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
     INTROSPECT_PATH, JWKS_PATH, LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH,
-    LOGIN_PASSKEY_PATH, LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH,
-    TOKEN_PATH, USERINFO_PATH,
+    LOGIN_PASSKEY_PATH, LOGIN_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
+    PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
 };
 use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
@@ -154,6 +154,7 @@ pub fn router(state: Shared) -> Router {
         .route(LOGIN_PASSKEY_PATH, post(oidc::login_passkey))
         .route(PASSKEY_REGISTER_PATH, post(oidc::register_passkey))
         .route(PASSKEY_CONTINUE_PATH, post(oidc::continue_after_passkey))
+        .route(NOTICE_CONTINUE_PATH, post(oidc::continue_after_notice))
         .route(ALERT_PATH, get(security::alert))
         .route(ALERT_SIGN_OUT_PATH, post(security::sign_out))
         .route(ALERT_SECURE_PATH, post(security::secure));

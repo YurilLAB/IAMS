@@ -73,6 +73,7 @@ async fn nobody_registers_a_passkey_with_a_ticket_from_the_store() {
         sealed_secret: h.sealed_seed(alice.id, &seed),
         last_used_step: None,
         enrolled_at: START,
+        counts_from: 0,
     });
     h.put_user(alice).await;
     let theirs = page(&h).await;

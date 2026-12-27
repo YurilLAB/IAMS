@@ -110,6 +110,7 @@ async fn nothing_that_a_page_sends_uses_up_what_the_office_has() {
                 "/login/passkey",
                 "/login/passkey/register",
                 "/login/passkey/continue",
+                "/login/notice/continue",
                 "/security/alert/sign-out",
                 "/security/alert/secure",
             ] {

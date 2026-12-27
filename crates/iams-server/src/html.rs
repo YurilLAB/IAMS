@@ -11,7 +11,8 @@ use iams_crypto::hash::sha256;
 use iams_oidc::authority::Typing;
 use iams_oidc::discovery::{
     ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH,
-    LOGIN_PASSKEY_PATH, LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
+    LOGIN_PASSKEY_PATH, LOGIN_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
+    PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
@@ -366,24 +367,102 @@ pub fn passkey_setup(
 }
 
 /// New recovery codes, shown once after registering a passkey.
-pub fn recovery_codes(client_name: &str, pending_id: &str, codes: &[String]) -> String {
-    let items: String = codes
-        .iter()
-        .map(|c| format!("<li>{}</li>", esc(c)))
-        .collect();
+pub fn passkey_added(
+    client_name: &str,
+    pending_id: &str,
+    codes: &[String],
+    from: Option<&str>,
+) -> String {
+    let wait = from.map_or(String::new(), |from| {
+        format!(
+            "<p class=\"note\"><strong>Your passkey starts working on {from}.</strong> Until then, \
+             sign in as you did today. This browser is new to your account, and the wait gives you the \
+             time to stop a passkey that somebody else has added.</p>",
+            from = esc(from),
+        )
+    });
+    let (title, saved, list) = if codes.is_empty() {
+        ("Passkey added", "Continue", String::new())
+    } else {
+        let items: String = codes
+            .iter()
+            .map(|c| format!("<li>{}</li>", esc(c)))
+            .collect();
+        let too = if from.is_some() {
+            " They start working at the same time."
+        } else {
+            ""
+        };
+        let list = format!(
+            "<p class=\"note\">Save these recovery codes somewhere safe and offline. Each one works \
+             once if you lose your passkey.{too} <strong>They won't be shown again</strong>, and \
+             any older codes have stopped working. Nobody from support will ever ask for one.</p>\
+             <ul class=\"codes\">{items}</ul>"
+        );
+        (
+            "Save your recovery codes",
+            "I've saved them, continue",
+            list,
+        )
+    };
     page(
-        "Save your recovery codes",
+        title,
         &format!(
-            "<h1>Passkey added</h1>\
-             <p class=\"note\">Save these recovery codes somewhere safe and offline. Each one works \
-             once if you lose your passkey. <strong>They won't be shown again</strong>, and any \
-             older codes have stopped working. Nobody from support will ever ask for one.</p>\
-             <ul class=\"codes\">{items}</ul>\
+            "<h1>Passkey added</h1>{wait}{list}\
              <form method=\"post\" action=\"{PASSKEY_CONTINUE_PATH}\">\
              <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
-             <button type=\"submit\">I've saved them, continue to {client}</button></form>",
+             <button type=\"submit\">{saved} to {client}</button></form>",
             pending = esc(pending_id),
             client = esc(client_name),
+        ),
+    )
+}
+
+/// What was added to an account, for whoever has just signed in to it.
+#[derive(Debug, Clone, Copy)]
+pub struct Notice<'a> {
+    /// Client display name.
+    pub client_name: &'a str,
+    /// Flow handle.
+    pub pending_id: &'a str,
+    /// Account.
+    pub username: &'a str,
+    /// What, with the time it was added.
+    pub added: &'a [String],
+    /// When it begins to work, in words.
+    pub from: &'a str,
+    /// The secret of a link to stop it with.
+    pub token: &'a str,
+}
+
+/// "Was it you?", for the owner of an account whose mail may be read, and
+/// deleted, by whoever it was.
+pub fn notice(n: &Notice<'_>) -> String {
+    let added: String = n
+        .added
+        .iter()
+        .map(|m| format!("<p><strong>{}</strong></p>", esc(m)))
+        .collect();
+    page(
+        "Did you add this?",
+        &format!(
+            "<h1>Did you add this?</h1>\
+             <p class=\"sub\">Account <strong>{user}</strong></p>\
+             <p>Somebody has added a way to sign in to your account, in a browser that was new to \
+             it. It starts working on {from}.</p>{added}\
+             <form method=\"post\" action=\"{NOTICE_CONTINUE_PATH}\">\
+             <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
+             <button type=\"submit\">It was me, continue to {client}</button></form>\
+             <form method=\"post\" action=\"{ALERT_SIGN_OUT_PATH}\">\
+             <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <button class=\"stop\" type=\"submit\">It wasn't me. Stop it</button></form>\
+             <p class=\"note\">Stop it as well if somebody on the phone or in a chat asked you to \
+             add it. Support never needs that.</p>",
+            user = esc(n.username),
+            from = esc(n.from),
+            pending = esc(n.pending_id),
+            client = esc(n.client_name),
+            token = esc(n.token),
         ),
     )
 }

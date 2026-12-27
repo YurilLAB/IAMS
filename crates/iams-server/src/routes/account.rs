@@ -277,7 +277,7 @@ async fn totp_enroll(
     let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let mut user = auth.user;
-    if user.mfa.totp_enabled() {
+    if user.mfa.totp.is_some() {
         return Err(ApiError::conflict(
             "TOTP is already enabled; disable it first",
         ));
@@ -361,19 +361,30 @@ async fn totp_confirm(
         sealed_secret: sealed,
         last_used_step: Some(step),
         enrolled_at: now,
+        // For the authority to say.
+        counts_from: 0,
     });
     user.mfa.pending_totp = None;
     user.mfa.recovery_hashes = codes.hashes;
     user.updated_at = now;
     let proof = auth.proof(Vec::new(), None);
     let user = s.provider.save_user(&before, user, proof).await?;
+    let counts_from = user.mfa.totp.as_ref().map(|t| t.counts_from);
+    let counts_from = counts_from.filter(|from| *from > now);
+    let enrolled = event(&user, "mfa.totp_enrolled", Outcome::Success, ip);
     s.provider
-        .record(event(&user, "mfa.totp_enrolled", Outcome::Success, ip))?;
+        .record(enrolled.detail("counts_from", counts_from.unwrap_or(now)))?;
     s.provider
-        .alert(&user, AlertKind::TotpEnabled, &visitor)
+        .alert(&user, AlertKind::TotpEnabled { counts_from }, &visitor)
         .await;
+    let status = if counts_from.is_some() {
+        "TOTP added; it doesn't count yet, because it was added in a browser that is new to the account"
+    } else {
+        "TOTP enabled"
+    };
     Ok(Json(json!({
-        "status": "TOTP enabled",
+        "status": status,
+        "counts_from": counts_from.unwrap_or(now),
         "recovery_codes": codes.plaintext,
         "note": "each recovery code works once; store them somewhere safe - they will not be shown again",
     }))
@@ -390,21 +401,28 @@ async fn totp_disable(
     let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
-    if !auth.user.mfa.totp_enabled() {
+    if auth.user.mfa.totp.is_none() {
         return Err(ApiError::bad_request("TOTP is not enabled"));
     }
     let before = reserve_proof(&s, &auth.user).await?;
     let mut user = before.clone();
-    let Some(accepted) = check_totp(&s, &auth, &user, &req.code)? else {
-        failed_proof(&s, &user, "mfa.totp_disable", Wrong::Code, &visitor).await?;
-        return Err(ApiError::bad_request("code is not valid"));
+    // Whoever finds one that somebody else has added has no code from it, and
+    // needs none as long as nobody can sign in with it.
+    let ticket = if user.mfa.totp_enabled(s.provider.now()) {
+        let Some(accepted) = check_totp(&s, &auth, &user, &req.code)? else {
+            failed_proof(&s, &user, "mfa.totp_disable", Wrong::Code, &visitor).await?;
+            return Err(ApiError::bad_request("code is not valid"));
+        };
+        Some(accepted.ticket)
+    } else {
+        None
     };
     user.release_attempt(OWNER);
     user.mfa.totp = None;
     user.mfa.pending_totp = None;
     user.mfa.drop_orphaned_recovery_codes();
     user.updated_at = s.provider.now();
-    let proof = auth.proof(Vec::new(), Some(accepted.ticket));
+    let proof = auth.proof(Vec::new(), ticket);
     let user = s.provider.save_user(&before, user, proof).await?;
     s.provider
         .record(event(&user, "mfa.totp_disabled", Outcome::Success, ip))?;
@@ -424,7 +442,7 @@ async fn regenerate_recovery_codes(
     let auth = caller(&s, &credentials).await?;
     require_recent_sign_in(&s, &auth)?;
     let req = body(json)?;
-    if !auth.user.mfa.totp_enabled() {
+    if !auth.user.mfa.totp_enabled(s.provider.now()) {
         return Err(ApiError::bad_request("TOTP is not enabled"));
     }
     let before = reserve_proof(&s, &auth.user).await?;
@@ -444,17 +462,21 @@ async fn regenerate_recovery_codes(
     user.updated_at = s.provider.now();
     let proof = auth.proof(Vec::new(), Some(accepted.ticket));
     let user = s.provider.save_user(&before, user, proof).await?;
-    s.provider.record(event(
+    let now = s.provider.now();
+    let counts_from = Some(user.mfa.codes_count_from).filter(|from| *from > now);
+    let done = event(
         &user,
         "mfa.recovery_codes_regenerated",
         Outcome::Success,
         ip,
-    ))?;
+    );
     s.provider
-        .alert(&user, AlertKind::RecoveryCodesReplaced, &visitor)
-        .await;
+        .record(done.detail("counts_from", counts_from.unwrap_or(now)))?;
+    let kind = AlertKind::RecoveryCodesReplaced { counts_from };
+    s.provider.alert(&user, kind, &visitor).await;
     Ok(Json(json!({
         "recovery_codes": codes.plaintext,
+        "counts_from": counts_from.unwrap_or(now),
         "note": "all previous recovery codes are now invalid",
     }))
     .into_response())
@@ -475,6 +497,7 @@ async fn list_passkeys(
                 "name": p.name,
                 "synced": p.synced,
                 "created_at": p.created_at,
+                "counts_from": p.counts_from.max(p.created_at),
                 "last_used_at": p.last_used_at,
             })
         })

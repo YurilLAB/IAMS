@@ -28,14 +28,16 @@ use iams_webauthn::{ALGORITHMS, RelyingParty};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{PasskeyProof, Proof, Refusal};
-use crate::login::{Expect, Extra, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired, why_off};
+use crate::authority::{PasskeyProof, Proof, Refusal, reason};
+use crate::login::{
+    Expect, Extra, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, MSG_TOO_NEW, or_expired, why_off,
+};
 use crate::{PasskeyPolicy, Provider, ProviderError, wrong_or};
 
 /// Passkey sign-in failed. Deliberately says nothing about why, or whether
 /// the passkey is known.
 ///
-/// Deliberately the same for every reason. Phones keep offering a passkey that
+/// The same for every reason but [`MSG_TOO_NEW`]. Phones keep offering a passkey that
 /// was removed from the account, so it has to say what to do then.
 pub const MSG_BAD_PASSKEY: &str = "That passkey didn't work. If it was removed from your account, \
     delete it from this device too and sign in another way.";
@@ -194,7 +196,8 @@ impl Provider {
         flow: &PendingAuthorization,
         user: &User,
     ) -> Option<PasskeyRequest> {
-        let ids = credential_refs(user);
+        let now = self.now();
+        let ids = credential_refs(user, |p| p.counts_from <= now);
         (!ids.is_empty())
             .then(|| self.passkey_request(flow, ids))
             .flatten()
@@ -222,10 +225,12 @@ impl Provider {
         {
             return None;
         }
-        if !mfa.has_passkey() && self.config.passkeys == PasskeyPolicy::Require {
+        // One that doesn't count yet is on its way.
+        let has_passkey = !mfa.passkeys.is_empty();
+        if !has_passkey && self.config.passkeys == PasskeyPolicy::Require {
             return Some(true);
         }
-        let offer = if mfa.has_passkey() {
+        let offer = if has_passkey {
             // Someone signing in with a recovery code has probably lost the
             // device their passkey was on.
             mfa.passkey_requested || used_recovery_code
@@ -265,7 +270,7 @@ impl Provider {
                     .clone()
                     .unwrap_or_else(|| user.username.clone()),
                 algorithms: ALGORITHMS.to_vec(),
-                exclude_credentials: credential_refs(user),
+                exclude_credentials: credential_refs(user, |_| true),
             }),
         })
     }
@@ -336,26 +341,32 @@ impl Provider {
                     .user
                     .map_or_else(|| "unknown".to_string(), |u| u.to_string());
                 self.record(event(actor, Outcome::Failure).detail("reason", &refused.reason))?;
+                let message = if refused.reason == reason::TOO_NEW {
+                    MSG_TOO_NEW
+                } else {
+                    MSG_BAD_PASSKEY
+                };
                 let page = match after_password {
+                    // Always the same there. Otherwise somebody with a passkey
+                    // of their own that is new could tell whether the password
+                    // was right.
                     _ if matches!(flow.stage, LoginStage::Undisclosed { .. }) => {
                         self.undisclosed_form(&flow, client_name, Some(MSG_BAD_PASSKEY))
                     }
                     Some((id, _)) => match self.store.user(id).await? {
-                        Some(u) => {
-                            self.second_factor_form(&flow, client_name, &u, Some(MSG_BAD_PASSKEY))
-                        }
+                        Some(u) => self.second_factor_form(&flow, client_name, &u, Some(message)),
                         None => LoginOutcome::Failed(MSG_EXPIRED),
                     },
                     None if refused.reason == OLD_PAGE => {
                         self.password_form(&flow, client_name, Some(MSG_AGAIN))?
                     }
-                    None => self.password_form(&flow, client_name, Some(MSG_BAD_PASSKEY))?,
+                    None => self.password_form(&flow, client_name, Some(message))?,
                 };
                 return self.after_failure(&flow, page).await;
             }
         };
         self.record(event(user.id.to_string(), Outcome::Success).detail("name", &passkey.name))?;
-        self.finish_sign_in(&flow, &user, ticket, Extra::Nothing, visitor)
+        self.finish_sign_in(&flow, &user, ticket, Extra::Passkey, visitor)
             .await
     }
 
@@ -470,7 +481,7 @@ impl Provider {
 
     /// Reload the user of a finished sign-in, unless something since then
     /// (disabled, password changed, signed out everywhere) has undone it.
-    async fn still_signed_in(
+    pub(crate) async fn still_signed_in(
         &self,
         user_id: UserId,
         auth_time: u64,
@@ -553,6 +564,7 @@ impl Provider {
                     return self.after_failure(&flow, page).await;
                 }
             };
+            let added = credential_id.clone();
             user.mfa.passkeys.push(Passkey {
                 credential_id,
                 public_key: b64::encode(&r.public_key),
@@ -562,6 +574,8 @@ impl Provider {
                 transports: parse_transports(&form.transports),
                 created_at: now,
                 last_used_at: None,
+                // For the authority to say.
+                counts_from: 0,
             });
             user.mfa.passkey_requested = false;
             let codes = (user.mfa.recovery_hashes.len() < MIN_RECOVERY_CODES).then(|| {
@@ -579,19 +593,26 @@ impl Provider {
                 Err(ProviderError::Store(StoreError::Conflict(_))) => continue,
                 Err(e) => return or_expired(Err(e)),
             };
+            let mut passkeys = user.mfa.passkeys.iter();
+            let added = passkeys.find(|p| p.credential_id == added);
+            let counts_from = added.map(|p| p.counts_from).filter(|from| *from > now);
             self.record(
                 event(Outcome::Success)
                     .detail("name", &name)
                     .detail("synced", r.backup_eligible)
-                    .detail("new_recovery_codes", codes.is_some()),
+                    .detail("new_recovery_codes", codes.is_some())
+                    .detail("counts_from", counts_from.unwrap_or(now)),
             )?;
-            let added = AlertKind::PasskeyAdded { name: name.clone() };
+            let added = AlertKind::PasskeyAdded {
+                name: name.clone(),
+                counts_from,
+            };
             self.alert(&user, added, &visitor).await;
 
-            let Some(codes) = codes else {
+            if codes.is_none() && counts_from.is_none() {
                 return self.complete_setup(&flow, &user, ip).await;
-            };
-            // Show the codes once, then let the user continue.
+            }
+            // Say what there is to say once, then let the user continue.
             let done = LoginStage::PasskeySetup {
                 user_id,
                 auth_time,
@@ -599,10 +620,11 @@ impl Provider {
                 ticket,
             };
             return Ok(match self.advance(&flow.id, &flow.stage, done).await? {
-                Some(flow) => LoginOutcome::RecoveryCodes {
+                Some(flow) => LoginOutcome::PasskeyAdded {
                     client_name: self.client_name(&flow.client_id).await?,
                     pending_id: flow.id,
-                    codes,
+                    codes: codes.unwrap_or_default(),
+                    counts_from,
                 },
                 None => LoginOutcome::Failed(MSG_EXPIRED),
             });
@@ -638,7 +660,7 @@ impl Provider {
                 .passkey_setup_page(&flow, &user, required, Some(MSG_SETUP_REQUIRED))
                 .await;
         }
-        if !user.mfa.has_passkey() || user.mfa.passkey_requested {
+        if user.mfa.passkeys.is_empty() || user.mfa.passkey_requested {
             user.mfa.passkey_requested = false;
             user.mfa.passkey_offer_after = self.now().saturating_add(OFFER_SNOOZE_SECS);
             match self.store.update_user(user.clone()).await {
@@ -669,7 +691,7 @@ impl Provider {
                 required,
                 ticket,
                 ..
-            } if user_id == user.id && (!required || user.mfa.has_passkey()) => {
+            } if user_id == user.id && (!required || !user.mfa.passkeys.is_empty()) => {
                 let browser = flow.flow_fingerprint.clone();
                 or_expired(self.complete(taken, browser, user_id, ticket, ip).await)
             }
@@ -678,10 +700,10 @@ impl Provider {
     }
 }
 
-fn credential_refs(user: &User) -> Vec<CredentialRef> {
-    user.mfa
-        .passkeys
-        .iter()
+fn credential_refs(user: &User, which: impl Fn(&Passkey) -> bool) -> Vec<CredentialRef> {
+    let passkeys = user.mfa.passkeys.iter();
+    passkeys
+        .filter(|p| which(p))
         .map(|p| CredentialRef {
             id: p.credential_id.clone(),
             transports: p.transports.clone(),

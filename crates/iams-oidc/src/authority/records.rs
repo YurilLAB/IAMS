@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use iams_core::model::{
-    Card, ClientKind, MfaState, OAuthClient, PREVIOUS_PASSWORD_SECS, PreviousPassword, Role, User,
-    UserStatus,
+    Card, ClientKind, MfaState, OAuthClient, PREVIOUS_PASSWORD_SECS, Passkey, PreviousPassword,
+    Role, User, UserStatus,
 };
 use iams_core::{Permission, RoleId, TenantId, UserId};
 use iams_crypto::{SigningKey, VerifyingKey, b64};
@@ -69,6 +69,10 @@ struct UserFacts<'a> {
     enabled_at: u64,
     #[serde(skip_serializing_if = "is_zero")]
     browsers_since: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    totp_counts_from: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    codes_count_from: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -82,6 +86,8 @@ struct PasskeyFacts<'a> {
     name: &'a str,
     synced: bool,
     created_at: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    counts_from: u64,
 }
 
 fn passkeys(mfa: &MfaState) -> impl Iterator<Item = PasskeyFacts<'_>> {
@@ -91,6 +97,7 @@ fn passkeys(mfa: &MfaState) -> impl Iterator<Item = PasskeyFacts<'_>> {
         name: &p.name,
         synced: p.synced,
         created_at: p.created_at,
+        counts_from: p.counts_from,
     })
 }
 
@@ -125,6 +132,8 @@ impl Record for User {
             for_emergencies: self.for_emergencies,
             enabled_at: self.enabled_at,
             browsers_since: self.browsers_since,
+            totp_counts_from: totp.map_or(0, |t| t.counts_from),
+            codes_count_from: self.mfa.codes_count_from,
         };
         message("user", serial, &facts)
     }
@@ -295,6 +304,14 @@ impl Change {
         )
     }
 
+    /// Whether somebody can sign in with it from now on.
+    pub(super) fn lets_in(&self) -> bool {
+        matches!(
+            self,
+            Self::TotpAdded | Self::PasskeyAdded | Self::RecoveryCodesReplaced
+        )
+    }
+
     /// Whether an administrator can be made to do this for somebody else, who
     /// then goes on from there. See [`Opening`](iams_core::model::Opening).
     pub(super) fn opens_a_door(&self) -> bool {
@@ -335,6 +352,31 @@ impl fmt::Display for Change {
             Self::BrowsersForgotten => "known browsers forgotten",
         })
     }
+}
+
+/// From when on the ways to sign in count that `before` had is not for the server
+/// to say. Those that are new in `after` count from `new` on.
+pub(super) fn set_counts_from(before: &User, after: &mut User, new: u64) {
+    let (had, has) = (&before.mfa, &mut after.mfa);
+    if let Some(app) = &mut has.totp {
+        let old = had.totp.as_ref();
+        let old = old.filter(|t| t.sealed_secret == app.sealed_secret);
+        app.counts_from = old.map_or(new, |t| t.counts_from);
+    }
+    for passkey in &mut has.passkeys {
+        let mut old = had.passkeys.iter();
+        let same = |p: &&Passkey| {
+            (&p.credential_id, &p.public_key) == (&passkey.credential_id, &passkey.public_key)
+        };
+        passkey.counts_from = old.find(same).map_or(new, |p| p.counts_from);
+    }
+    has.codes_count_from = if has.recovery_hashes == had.recovery_hashes {
+        had.codes_count_from
+    } else if has.recovery_hashes.is_empty() {
+        0
+    } else {
+        new
+    };
 }
 
 /// What is different between two versions of an account. `Err` for things that
@@ -403,8 +445,8 @@ pub(super) fn changes(
         t.map(|t| (t.sealed_secret.clone(), t.enrolled_at))
     };
     if totp(before) != totp(after) {
-        note(before.mfa.totp_enabled(), Change::TotpRemoved);
-        note(after.mfa.totp_enabled(), Change::TotpAdded);
+        note(before.mfa.totp.is_some(), Change::TotpRemoved);
+        note(after.mfa.totp.is_some(), Change::TotpAdded);
     }
     let keys = |u: &User| -> BTreeSet<String> {
         let whole = |p| serde_json::to_string(&p).expect("facts serialize");
@@ -480,7 +522,7 @@ pub(super) fn is_blank(user: &User) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iams_core::model::{LastUse, Passkey, TotpEnrollment};
+    use iams_core::model::{LastUse, TotpEnrollment};
     use iams_crypto::Algorithm;
 
     const NOW: u64 = 1_800_000_000;
@@ -494,6 +536,7 @@ mod tests {
             sealed_secret: "seed".into(),
             last_used_step: None,
             enrolled_at: NOW - 900,
+            counts_from: 0,
         });
         u.mfa.passkeys.push(passkey("one"));
         u.roles.insert(RoleId::generate());
@@ -510,6 +553,7 @@ mod tests {
             transports: Vec::new(),
             created_at: NOW - 900,
             last_used_at: None,
+            counts_from: 0,
         }
     }
 

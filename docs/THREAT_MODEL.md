@@ -59,6 +59,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, every lockout with a wrong code in it, a right password in a new browser that leads nowhere, too many wrong proofs in the account API, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
 | Intruder staying in after the owner reacts | "This wasn't me" ends access and refresh tokens, unredeemed codes, refreshes in flight and half-finished sign-ins; browser and network are forgotten for good; new passkeys and authenticator apps are listed and removed; used or replaced recovery codes are voided as a set | yes |
 | Intruder changing the password first | The password from before the change proves ownership on that page for 7 days, however often the intruder changes it. It never signs anybody in | yes |
+| Adding a passkey, an authenticator app or recovery codes right after breaking in, to stay for good; the same, by talking the owner through it on the phone | From a new browser, they work a day later, by the reckoning of the key keeper. The owner gets mail and is asked at each sign-in from a browser that is known or with a passkey, in case somebody has deleted the mail. One button stops it, for as long as it waits | yes, in real browsers as well |
 | Alert link stolen, guessed or leaked | Sealed, bound to its purpose, 7-day life, dead once the account is secured. On its own it can only sign the account out. Setting a password needs a password too, with 5 tries an hour, reserved before checking | yes |
 | Mail scanners and link previews | Opening the link changes nothing; actions are POST forms | yes |
 | Keeping the owner out by triggering lockouts | Tries on the alert page have their own budget, and securing the account lifts the lockout | yes |
@@ -191,7 +192,8 @@ most, so one entry can stand for many attempts.
 
 - **The people who sign in during that time.** The intruder is between them and
   the keeper: they can use that sign-in or a refresh token that passes through, and
-  can add passkeys to that account while they are at it. Reading along doesn't show
+  can add passkeys to that account while they are at it, which work a day later unless
+  that person used a passkey or a browser the account has long known. Reading along doesn't show
   them the password. Sending people a page of their own does, one that doesn't
   encrypt it or also sends it to them. The audit log shows the first
   (`auth.password` with `"sent": "readable"`), not the second. The same goes for
@@ -462,10 +464,14 @@ Tracked in the roadmap:
   to be done again for each request. They pass through there anyway.
 - **Outside Linux**, crash dumps, swapping and access by other programs are up to the
   operating system.
-- **First passkey on a password-only account.** Whoever signs in first with the
-  password can register a passkey, the owner or somebody who stole the
-  password. The owner is e-mailed and can undo it for as long as the link works;
-  after that, an administrator can reset MFA.
+- **First passkey on a password-only account.** Whoever signs in with the
+  password, and the code from an e-mail if there is an address, can register a
+  passkey, the owner or somebody who stole both. From a new browser, it works a day
+  later. The owner is e-mailed and is asked about it at each sign-in until then. If they
+  do neither in that time, it works, and the thief is in until the owner uses the link, for a
+  week, or an administrator resets their sign-in methods.
+- **What malware does in the owner's own browser** looks like the owner. A passkey that is
+  added there works at once.
 - **Recovery codes can be phished**, unlike passkeys. Each works once, and the
   owner is told every time.
 - **Alerts need e-mail to work.** They are off until `[email]` is configured,
@@ -476,7 +482,7 @@ Tracked in the roadmap:
 - **Someone with both the mailbox and a password** of an account can take it
   over through an alert link. A second factor doesn't stop that person setting a
   new password, but signing in afterwards still needs it, unless it was added within
-  a day before the alert.
+  a day before the alert or doesn't work yet.
 - **A full administrator** (`iams:*`) can still reach every area, by signing in
   for each. Use narrow roles, and keep these accounts few.
 - **Two administrators are off by default**, because many small organisations have one.

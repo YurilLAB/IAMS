@@ -55,7 +55,7 @@ impl UserView {
             display_name: u.display_name.clone(),
             status: u.status,
             roles: u.roles.iter().map(ToString::to_string).collect(),
-            mfa_enabled: u.mfa.enabled(),
+            mfa_enabled: u.mfa.enabled(now),
             passkeys: u.mfa.passkeys.len(),
             recovery_codes_remaining: u.mfa.recovery_hashes.len(),
             locked: [Browser::Known, Browser::New]

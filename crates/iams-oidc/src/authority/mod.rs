@@ -57,6 +57,8 @@ pub(crate) mod reason {
     pub(crate) const NO_KEY: &str = "no key";
     pub(crate) const OTHER_KEY: &str = "another key";
     pub(crate) const OTHER_NETWORK: &str = "another network";
+    /// Right, but added so recently that it doesn't count yet.
+    pub(crate) const TOO_NEW: &str = "too_new";
 }
 
 /// Why nobody can sign in to an account, whatever they know. For the log, and
@@ -575,7 +577,7 @@ questions! {
 
     /// The account is to know the browser with this fingerprint from now on. That
     /// takes a complete sign-in. The answer is the signature to keep with it.
-    KnowBrowser = know_browser(user: Box<User>, fingerprint: String, proof: Proof) -> String;
+    KnowBrowser = know_browser(user: Box<User>, fingerprint: String, proof: Proof) -> KnownDevice;
 
     /// Has the authority signed that the account knows this browser, and hasn't
     /// it been forgotten since then?

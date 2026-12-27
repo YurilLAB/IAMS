@@ -152,6 +152,31 @@ name (or `localhost`), and **changing the issuer's host name later makes every
 registered passkey stop working**, so settle on it first. IAMS shows ten
 single-use recovery codes when someone registers their first passkey.
 
+**What is added from a new browser waits a day.** Whoever steals a password, or
+talks somebody on the phone out of a code, adds a passkey of their own next: tools do
+that within seconds, and it would let them in for good. So a passkey, an authenticator
+app or new recovery codes work
+
+- **at once** when they were added in a browser that the account has known for a day,
+  after signing in with a passkey, or while the account itself is younger than a day,
+- **a day later** otherwise. Until then, people sign in as they did before.
+
+The page says from when on it works, and so does the mail to the owner. As thieves
+delete such mail, IAMS also asks the owner, "Did you add this?", each time they sign in
+until it works: with a passkey, or in a browser that the account has known for a day. One
+button stops it and signs everybody out. The key keeper decides about the wait, so
+taking over the server doesn't shorten it.
+
+```toml
+[security]
+new_sign_in_method_wait_secs = 86400     # up to 30 days; 0: everything works at once
+```
+
+Administrators can't shorten the wait for one person, because callers who pretend to
+have lost their phone would ask for just that. Somebody who really has no other way in needs
+their sign-in methods reset, which takes [two administrators](#two-administrators-for-what-opens-doors)
+if you have set that up, and can use their password until the new passkey works.
+
 ### Security alerts by e-mail
 
 Tell people when something happens to their account that an intruder would do:
@@ -918,6 +943,11 @@ off people who were there only yesterday.
     systemd unit from here, add `LimitNOFILE=16384`.
 40. **A refresh token counts once for the key keeper, too.** Nothing changes for applications, which
     have never been able to use one twice.
+41. **A passkey, an authenticator app or recovery codes from a new browser work a day later**, see
+    [Passkeys](#passkeys). For the first day after the upgrade, every browser counts as new,
+    unless people sign in with a passkey. The mail and the page say when it begins to work. Is
+    everybody about to add a passkey on one day? Then set `new_sign_in_method_wait_secs = 0`
+    until that is done. What people already have goes on working.
 
 ### Connect an application
 

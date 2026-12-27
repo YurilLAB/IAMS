@@ -250,6 +250,7 @@ async fn known_browsers_and_passkeys_take_no_code() {
         transports: Vec::new(),
         created_at: START,
         last_used_at: None,
+        counts_from: 0,
     });
     h.put_user(user).await;
     let f = begin(&h).await;

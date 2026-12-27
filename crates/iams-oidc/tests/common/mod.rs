@@ -8,8 +8,10 @@ use iams_audit::{AuditLog, MemorySink};
 use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, MemoryStore, Store, TenantId};
-use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash};
-use iams_oidc::authority::{Authority, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules};
+use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash, hpke};
+use iams_oidc::authority::{
+    Authority, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules, TYPED_PASSWORD, Typing,
+};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
@@ -385,4 +387,12 @@ pub async fn default_store() -> std::sync::Arc<dyn iams_core::Store> {
     } else {
         std::sync::Arc::new(iams_core::MemoryStore::new())
     }
+}
+
+pub fn encrypt(typing: &Typing, password: &str) -> String {
+    let key = b64::decode(&typing.key).unwrap();
+    let text = serde_json::json!({ "password": password }).to_string();
+    let challenge = typing.challenge.as_bytes();
+    let sealed = hpke::testing::seal(&key, TYPED_PASSWORD, challenge, text.as_bytes());
+    b64::encode(sealed)
 }

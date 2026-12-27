@@ -24,13 +24,13 @@ use iams_crypto::{Secret, hash, random};
 use iams_mfa::recovery;
 use serde::Deserialize;
 
-use crate::alert::{AlertKind, Visitor};
+use crate::alert::{AlertKind, NEW_METHOD_WAITS, SignInMethod, Visitor};
 use crate::authority::{
     DECOY, DECOY_BUT_RIGHT, Leak, MailCode, Passwords, Proof, REPEATED, Refusal, Shown, Typed,
-    Typing, UNREADABLE, off,
+    Typing, UNREADABLE, off, reason,
 };
 use crate::defence::{Beyond, Entered, sign};
-use crate::passkey::{PasskeyCreation, PasskeyRequest};
+use crate::passkey::{ContinueForm, PasskeyCreation, PasskeyRequest};
 use crate::queue::{Busy, Turn};
 use crate::{Provider, ProviderError, redirect_with, wrong_or};
 
@@ -74,6 +74,9 @@ pub const MSG_BAD_CODE: &str = "That code is not valid. Try again.";
 /// An authenticator-app code on an account that has moved on to passkeys.
 pub const MSG_USE_PASSKEY: &str =
     "This account is protected by a passkey. Use your passkey or a recovery code.";
+/// Right, but somebody has added it a short time ago.
+pub const MSG_TOO_NEW: &str = "That was added a short time ago, from a browser that was new to this \
+    account, so it doesn't work yet. For now, sign in as you did before.";
 
 /// The account changed under a sign-in, or it took too long.
 fn is_over(e: &ProviderError) -> bool {
@@ -185,6 +188,8 @@ enum CodeCheck {
 pub(crate) enum Extra {
     /// Nothing out of the ordinary.
     Nothing,
+    /// A passkey, by itself or after the password.
+    Passkey,
     /// A recovery code. So many are left.
     RecoveryCode { left: usize },
     /// A code that was sent by e-mail, so the owner has heard of it.
@@ -257,14 +262,33 @@ pub enum LoginOutcome {
         /// Input for the browser.
         creation: Box<PasskeyCreation>,
     },
-    /// Passkey registered; show new recovery codes (once), then continue.
-    RecoveryCodes {
+    /// Passkey registered, and there is something to say about it. Continue
+    /// after that.
+    PasskeyAdded {
         /// Flow handle.
         pending_id: String,
         /// Client display name.
         client_name: String,
-        /// Plaintext codes.
+        /// New recovery codes, if any, in plaintext. This is the only time.
         codes: Vec<String>,
+        /// When the passkey and the codes begin to work, if that isn't now.
+        counts_from: Option<u64>,
+    },
+    /// Signed in, but somebody has added a way to sign in to this account that
+    /// doesn't count yet. Ask whether it was them.
+    Notice {
+        /// Flow handle.
+        pending_id: String,
+        /// Client display name.
+        client_name: String,
+        /// The account's name.
+        username: String,
+        /// What was added.
+        added: Vec<SignInMethod>,
+        /// When the first of them begins to work.
+        counts_from: u64,
+        /// The secret of a link as in an alert, to stop it with.
+        token: String,
     },
     /// The flow is over; show this message.
     Failed(&'static str),
@@ -421,12 +445,13 @@ impl Provider {
         user: &User,
         error: Option<&'static str>,
     ) -> LoginOutcome {
+        let now = self.now();
         LoginOutcome::SecondFactorForm {
             pending_id: flow.id.clone(),
             client_name,
             error,
             passkey: self.second_factor_request(flow, user),
-            totp: user.mfa.totp_enabled() && !user.mfa.has_passkey(),
+            totp: user.mfa.totp_enabled(now) && !user.mfa.has_passkey(now),
         }
     }
 
@@ -522,7 +547,7 @@ impl Provider {
             Event::new(user.id.to_string(), "auth.breached_password", outcome)
                 .tenant(user.tenant_id)
                 .ip(visitor.ip.clone())
-                .detail("mfa_enabled", user.mfa.enabled()),
+                .detail("mfa_enabled", user.mfa.enabled(self.now())),
         )?;
         if outcome == Outcome::Success {
             self.alert_breached_password(user, visitor).await;
@@ -798,7 +823,7 @@ impl Provider {
             };
             self.upgrade_hash(&user, new_hash, proof).await?;
         }
-        let beyond = if user.mfa.enabled() {
+        let beyond = if user.mfa.enabled(now) {
             Beyond::SecondFactor
         } else {
             self.beyond_the_password(&user, browser, undisclosed)
@@ -1269,8 +1294,9 @@ impl Provider {
         }
         // Load *after* reserving so the version is current for the write below.
         let user = self.store.user(user_id).await?;
-        let counts =
-            |u: &User| u.is_active() && u.mfa.enabled() && self.still_counts(u, after.password_at);
+        let counts = |u: &User| {
+            u.is_active() && u.mfa.enabled(now) && self.still_counts(u, after.password_at)
+        };
         let Some(mut user) = user.filter(counts) else {
             return Ok(CodeCheck::Over(MSG_EXPIRED));
         };
@@ -1287,7 +1313,7 @@ impl Provider {
                 used.ticket
             });
             (used, "recovery_code")
-        } else if user.mfa.has_passkey() {
+        } else if user.mfa.has_passkey(now) {
             // No downgrade: a phished authenticator-app code must not get
             // around the passkey, whether or not the code is right.
             (Err("passkey_required".into()), "totp")
@@ -1317,10 +1343,10 @@ impl Provider {
         let ticket = match checked {
             Ok(ticket) => ticket,
             Err(reason) => {
-                let message = if reason == "passkey_required" {
-                    MSG_USE_PASSKEY
-                } else {
-                    MSG_BAD_CODE
+                let message = match reason.as_str() {
+                    "passkey_required" => MSG_USE_PASSKEY,
+                    reason::TOO_NEW => MSG_TOO_NEW,
+                    _ => MSG_BAD_CODE,
                 };
                 self.record(event(Outcome::Failure).detail("reason", reason))?;
                 let is_locked = self
@@ -1389,7 +1415,69 @@ impl Provider {
             flow: flow.flow_fingerprint.clone(),
         };
         self.alert_sign_in(user, &proof, extra, visitor).await?;
+        // The mail about it may have been deleted by whoever has added it.
+        if let Some(counts_from) = user.mfa.waits_until(self.now())
+            && (extra == Extra::Passkey || self.is_at_home(user, visitor))
+        {
+            let next = LoginStage::Notice {
+                user_id: user.id,
+                auth_time: self.now(),
+                ticket,
+            };
+            let Some(flow) = self.advance(&flow.id, &flow.stage, next).await? else {
+                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+            };
+            let token = self
+                .authority
+                .alert_link(user.id, NEW_METHOD_WAITS.into())?;
+            return Ok(LoginOutcome::Notice {
+                client_name: self.client_name(&flow.client_id).await?,
+                pending_id: flow.id,
+                username: user.username.clone(),
+                added: self.waiting_methods(user),
+                counts_from,
+                token,
+            });
+        }
         let with_recovery_code = matches!(extra, Extra::RecoveryCode { .. });
+        let ip = visitor.ip.clone();
+        self.after_sign_in(flow, user, ticket, with_recovery_code, ip)
+            .await
+    }
+
+    /// "It was me", on the page about a new way to sign in.
+    pub async fn continue_after_notice(
+        &self,
+        form: ContinueForm,
+        flow_cookie: Option<&str>,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let Some(flow) = self.load_flow(&form.pending, flow_cookie).await? else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let LoginStage::Notice {
+            user_id,
+            auth_time,
+            ticket,
+        } = flow.stage.clone()
+        else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let Some(user) = self.still_signed_in(user_id, auth_time).await? else {
+            self.store.take_pending(&flow.id).await?;
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        or_expired(self.after_sign_in(&flow, &user, ticket, false, ip).await)
+    }
+
+    async fn after_sign_in(
+        &self,
+        flow: &PendingAuthorization,
+        user: &User,
+        ticket: String,
+        with_recovery_code: bool,
+        ip: Option<String>,
+    ) -> Result<LoginOutcome, ProviderError> {
         if let Some(required) = self.passkey_offer(user, with_recovery_code) {
             let next = LoginStage::PasskeySetup {
                 user_id: user.id,
@@ -1407,8 +1495,7 @@ impl Provider {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
         let browser = flow.flow_fingerprint.clone();
-        self.complete(taken, browser, user.id, ticket, visitor.ip.clone())
-            .await
+        self.complete(taken, browser, user.id, ticket, ip).await
     }
 
     /// Issue an authorization code for a flow the caller has taken, and build
