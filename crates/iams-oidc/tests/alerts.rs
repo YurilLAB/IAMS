@@ -21,7 +21,7 @@ use iams_oidc::alert::{
 use iams_oidc::authority::{Passwords, Shown, Typed, Which};
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
 use iams_oidc::token::TokenRequest;
-use iams_oidc::{Provider, SignInAlerts};
+use iams_oidc::{LocalhostCodes, Provider, SignInAlerts};
 
 const DAY: u64 = 24 * 3600;
 const NEW: &str = "a brand new passphrase";
@@ -815,4 +815,138 @@ async fn signing_everybody_out_is_no_way_to_be_known() {
     let link = h.p.sign_out_from_alert(&token, browser("somebody's"));
     link.await.unwrap().unwrap();
     assert!(load(&h.p, &h).await.known_devices.is_empty());
+}
+
+const BROWSER: &str = "203.0.113.9";
+const SAME_HOUSE: &str = "203.0.113.77";
+const ELSEWHERE: &str = "198.51.100.1";
+
+/// Somebody signs in for a program on their own computer, but the code arrives
+/// from `from`: they were talked into copying it out of the address bar.
+async fn copied_code(h: &H, client: &str, redirect: &str, from: Option<&str>) -> Copied {
+    let (verifier, challenge) = pkce();
+    let (pending, cookie) = start(h, client, redirect, "openid", &challenge).await;
+    let code = code_from(password(h, &pending, &cookie, PASSWORD).await);
+    let request = TokenRequest {
+        client_id: (client == "spa").then(|| client.into()),
+        ..code_request(&code, &verifier, redirect)
+    };
+    let basic = (client == "web").then(|| web_creds(h).unwrap());
+    h.p.token(request, basic, from.map(String::from)).await
+}
+type Copied = Result<iams_oidc::token::TokenResponse, iams_oidc::token::TokenError>;
+
+#[tokio::test]
+async fn the_owner_hears_of_a_code_that_was_copied_to_another_network() {
+    let (mut h, inbox) = setup().await;
+    h.p.config.sign_in_alerts = SignInAlerts::Off;
+    let count = |h: &H, action: &str| {
+        let records = h.audit.records();
+        records.iter().filter(|r| r.action == action).count()
+    };
+    // From the same computer, or as far as anybody can tell.
+    for from in [Some(BROWSER), Some(SAME_HOUSE), None] {
+        copied_code(&h, "spa", SPA_REDIRECT, from).await.unwrap();
+    }
+    // A server of the application's own is somewhere else, of course.
+    copied_code(&h, "web", WEB_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds(), []);
+    assert_eq!(count(&h, "oauth.code_elsewhere"), 0);
+
+    let told = |stopped| AlertKind::CodeElsewhere {
+        name: "Acme SPA".into(),
+        stopped,
+    };
+    let stolen = copied_code(&h, "spa", SPA_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds(), [told(false)]);
+    // Those who work like that all the time hear of it once a month, for each
+    // network. The log has it every time.
+    copied_code(&h, "spa", SPA_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds().len(), 1);
+    copied_code(&h, "spa", SPA_REDIRECT, Some("2001:db8::1"))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds().len(), 2);
+    assert_eq!(count(&h, "oauth.code_elsewhere"), 3);
+    h.clock.advance(31 * DAY);
+    copied_code(&h, "spa", SPA_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds().len(), 3);
+
+    // The button in it ends what they got.
+    let bearer = format!("Bearer {}", stolen.access_token);
+    let stolen = copied_code(&h, "spa", SPA_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    let new = format!("Bearer {}", stolen.access_token);
+    assert!(
+        h.p.userinfo(Some(bearer.as_str())).await.unwrap().is_err(),
+        "too old"
+    );
+    assert!(h.p.userinfo(Some(new.as_str())).await.unwrap().is_ok());
+    let done = h.p.sign_out_from_alert(&inbox.token(), None).await.unwrap();
+    assert!(done.is_some());
+    assert!(h.p.userinfo(Some(new.as_str())).await.unwrap().is_err());
+
+    h.clock.advance(2);
+
+    // Somebody who switches between two networks of their own hears nothing.
+    let home = "192.0.2.4";
+    let user = h.p.store.user(h.user.id).await.unwrap().unwrap();
+    let mark =
+        h.p.authority
+            .network_mark(Box::new(user.clone()), home.into());
+    let mut knows = user;
+    knows.remember_network(&mark.unwrap().unwrap(), h.p.now());
+    h.put_user(knows).await;
+    let before = inbox.kinds().len();
+    copied_code(&h, "spa", SPA_REDIRECT, Some(home))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds().len(), before);
+}
+
+#[tokio::test]
+async fn a_copied_code_can_be_made_worthless() {
+    let (mut h, inbox) = setup().await;
+    h.p.config.sign_in_alerts = SignInAlerts::Off;
+    h.p.config.localhost_codes = LocalhostCodes::SameNetwork;
+    h.apply_settings();
+    for from in [Some(SAME_HOUSE), None] {
+        copied_code(&h, "spa", SPA_REDIRECT, from).await.unwrap();
+    }
+    copied_code(&h, "web", WEB_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds(), []);
+    for (n, from) in [ELSEWHERE, "2001:db8::1", ELSEWHERE]
+        .into_iter()
+        .enumerate()
+    {
+        let refused = copied_code(&h, "spa", SPA_REDIRECT, Some(from)).await;
+        assert_eq!(oauth_error(refused), "invalid_grant");
+        let stopped = matches!(
+            inbox.kinds().last(),
+            Some(AlertKind::CodeElsewhere { stopped: true, .. })
+        );
+        assert!(stopped && inbox.kinds().len() == n + 1, "{from}");
+    }
+    let records = h.audit.records();
+    let denied = records.iter().filter(|r| r.action == "oauth.token");
+    let why: Vec<_> = denied.filter_map(|r| r.details.get("reason")).collect();
+    assert_eq!(why, ["code from another network"; 3]);
+
+    h.p.config.localhost_codes = LocalhostCodes::Anywhere;
+    h.apply_settings();
+    copied_code(&h, "spa", SPA_REDIRECT, Some(ELSEWHERE))
+        .await
+        .unwrap();
+    assert_eq!(inbox.kinds().len(), 3);
 }

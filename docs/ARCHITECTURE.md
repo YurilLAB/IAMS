@@ -677,6 +677,11 @@ A bearer token works for whoever has it. Two things tie a token to its owner:
   authority whenever the token is renewed. A claim and not a session record,
   because access tokens aren't stored.
 
+A code for a program on somebody's own computer, which is one whose `redirect_uri` leads to
+`localhost`, `127.0.0.1` or `[::1]`, says in which network the browser was that got it. The key
+keeper compares that with where the code comes from. PKCE is no help against somebody who began
+the sign-in themselves and only wants the code from its address: the `code_verifier` is theirs.
+
 When an administrator creates an account, `created.rs` tells them: the first one at once,
 the others together after ten minutes, or when the server stops.
 

@@ -19,7 +19,7 @@
 
 use async_trait::async_trait;
 use iams_audit::{Event, Outcome};
-use iams_core::model::{Browser, KnownDevice, LinkProofs, Passkey, User};
+use iams_core::model::{Browser, KnownDevice, LinkProofs, OAuthClient, Passkey, User};
 use iams_core::policy::PasswordProblem;
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::{Secret, hash};
@@ -36,7 +36,8 @@ pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// work of whoever caused it.
 const SUSPECT_SECS: u64 = 24 * 3600;
 /// Someone whose password has leaked is reminded this often.
-const BREACH_REMINDER_SECS: u64 = 30 * 24 * 60 * 60;
+const BREACH_REMINDER_SECS: u64 = MONTH_SECS;
+const MONTH_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Who is making a request, as far as the server can tell.
 #[derive(Debug, Clone, Default)]
@@ -119,6 +120,14 @@ pub enum AlertKind {
     },
     /// Somebody else used the tokens of this account, an administrator's.
     TokenElsewhere,
+    /// Somebody in another network has the code for a program on the owner's
+    /// own computer.
+    CodeElsewhere {
+        /// The application.
+        name: String,
+        /// They got nothing for it.
+        stopped: bool,
+    },
     /// An administrator has asked for a reset of every second factor, and
     /// another one has to approve it.
     MfaResetAsked,
@@ -168,6 +177,7 @@ impl AlertKind {
             Self::EmailChanged => "email_changed",
             Self::AdminAction { .. } => "admin_action",
             Self::TokenElsewhere => "token_elsewhere",
+            Self::CodeElsewhere { .. } => "code_elsewhere",
             Self::MfaResetAsked => MFA_RESET_ASKED,
             Self::EmailChangeAsked { .. } => EMAIL_CHANGE_ASKED,
             Self::ApprovalWanted { .. } => "approval_wanted",
@@ -522,6 +532,37 @@ impl Provider {
             user.remember_network(&network, self.now());
             self.store.update_user(user).await.ok();
         }
+    }
+
+    /// The code for a program on somebody's own computer was used in another
+    /// network, where they have never signed in. Once a month is enough for
+    /// those who work on another machine all the time.
+    pub(crate) async fn tell_that_code_was_elsewhere(
+        &self,
+        id: UserId,
+        client: &OAuthClient,
+        visitor: &Visitor,
+    ) -> Result<(), ProviderError> {
+        self.record(
+            Event::new(&client.client_id, "oauth.code_elsewhere", Outcome::Success)
+                .tenant(client.tenant_id)
+                .target(id)
+                .ip(visitor.ip.clone()),
+        )?;
+        let Some(user) = self.store.user(id).await? else {
+            return Ok(());
+        };
+        let mark = self.network_mark(&user, visitor).unwrap_or_default();
+        let is_known = user.known_networks.iter().any(|n| n.fingerprint == mark);
+        let (now, once) = (self.now(), format!("code used in {mark} for {id}"));
+        if !is_known && self.seen.first_time(&once, now + MONTH_SECS, now) {
+            let kind = AlertKind::CodeElsewhere {
+                name: client.name.clone(),
+                stopped: false,
+            };
+            self.alert(&user, kind, visitor).await;
+        }
+        Ok(())
     }
 
     /// Tell the owner, now and then, that attackers know their password.

@@ -485,6 +485,11 @@ impl Provider {
             ip.clone(),
         );
         let tokens = tokens.await?;
+        if tokens.elsewhere {
+            let visitor = Visitor::from(ip.clone());
+            self.tell_that_code_was_elsewhere(issued.user_id, client, &visitor)
+                .await?;
+        }
         let now = self.now();
         let (user, scope) = (issued.user_id, issued.scopes.join(" "));
         self.respond(tokens, client, user, scope, ip, |fresh| RefreshToken {
@@ -657,9 +662,17 @@ impl Provider {
                 .ip(ip.clone())
                 .detail("reason", &why),
         )?;
-        if tell_owner && let Some(user) = self.store.user(user).await? {
-            let visitor = Visitor::from(ip);
-            self.alert(&user, AlertKind::TokenElsewhere, &visitor).await;
+        let kind = match why.as_str() {
+            reason::NOT_THIS_COMPUTER => Some(AlertKind::CodeElsewhere {
+                name: client.name.clone(),
+                stopped: true,
+            }),
+            _ => tell_owner.then_some(AlertKind::TokenElsewhere),
+        };
+        if let Some(kind) = kind
+            && let Some(user) = self.store.user(user).await?
+        {
+            self.alert(&user, kind, &Visitor::from(ip)).await;
         }
         let error = match why.as_str() {
             reason::NO_KEY => OAuthError {
@@ -669,6 +682,9 @@ impl Provider {
             reason::OTHER_NETWORK => {
                 OAuthError::invalid_grant("administrators have to sign in again in another network")
             }
+            reason::NOT_THIS_COMPUTER => OAuthError::invalid_grant(
+                "this application has to run on the computer that the browser runs on",
+            ),
             _ => OAuthError::invalid_grant("the refresh token goes with another key"),
         };
         Err(error.into())

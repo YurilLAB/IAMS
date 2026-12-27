@@ -139,6 +139,16 @@ pub fn backchannel_logout_uri(
     Ok(input.to_string())
 }
 
+fn is_this_computer(url: &url::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// Whether the browser is sent on to a program on the computer that it runs on
+/// (RFC 8252, section 7.3).
+pub fn is_on_this_computer(redirect_uri: &str) -> bool {
+    url::Url::parse(redirect_uri).is_ok_and(|url| is_this_computer(&url))
+}
+
 fn address_of_app(field: &'static str, input: &str) -> Result<url::Url, InvalidInput> {
     let err = |reason: &str| invalid(field, reason);
     if input.len() > 2048 {
@@ -154,10 +164,9 @@ fn address_of_app(field: &'static str, input: &str) -> Result<url::Url, InvalidI
     if url.fragment().is_some() {
         return Err(err("must not contain a fragment"));
     }
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     match url.scheme() {
         "https" => {}
-        "http" if loopback => {}
+        "http" if is_this_computer(&url) => {}
         _ => {
             return Err(err(
                 "must use https (http is only allowed for loopback hosts)",

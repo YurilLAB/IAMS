@@ -84,6 +84,11 @@ password_min_length = 12
 # without a second factor: "always" (default) takes a code from an e-mail, too,
 # "during-attacks" only while one is going on, "never" not at all. Needs [email].
 new_browser_code = "always"
+# The code for a program on somebody's own computer (redirect_uri with localhost)
+# arrives from another network than their browser is in: "notice" lets it through and
+# tells the owner of the account, "same-network" refuses it as well, "anywhere" does
+# nothing.
+localhost_codes = "notice"
 # A passkey, an authenticator app or recovery codes that somebody adds from a browser
 # which is new to the account work only after this time, so that thieves can't add
 # their own and stay. 0: at once.

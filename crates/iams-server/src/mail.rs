@@ -315,6 +315,7 @@ impl Inner {
                 | AlertKind::SignInCode { .. }
                 | AlertKind::AdminAction { .. }
                 | AlertKind::TokenElsewhere
+                | AlertKind::CodeElsewhere { .. }
                 | AlertKind::MfaResetAsked
                 | AlertKind::EmailChangeAsked { .. }
                 | AlertKind::ApprovalWanted { .. }
@@ -687,6 +688,26 @@ fn wording(alert: &Alert) -> (String, String, bool) {
                 .into(),
             true,
         ),
+        AlertKind::CodeElsewhere { name, stopped } => (
+            format!("Did you finish signing in to {org} on another computer?"),
+            format!(
+                "You signed in to {name}, which runs on your own computer. But {} in another \
+                 network. If somebody has asked you to copy an address that begins with \
+                 “localhost” out of your browser, that was a trick{}. This is normal if you use \
+                 {name} on another machine, or if a VPN is on.",
+                if *stopped {
+                    "somebody tried to use that sign-in"
+                } else {
+                    "it was finished"
+                },
+                if *stopped {
+                    ", and they know how to reach you"
+                } else {
+                    ", and they are in your account now"
+                },
+            ),
+            true,
+        ),
         AlertKind::MfaResetAsked => (
             format!("Did you ask for help signing in to {org}?"),
             "An administrator has been asked to remove the passkeys, authenticator app and \
@@ -974,6 +995,14 @@ mod tests {
             AlertKind::EmailChanged,
             AlertKind::AdminAction { what: evil.clone() },
             AlertKind::TokenElsewhere,
+            AlertKind::CodeElsewhere {
+                name: evil.clone(),
+                stopped: true,
+            },
+            AlertKind::CodeElsewhere {
+                name: evil.clone(),
+                stopped: false,
+            },
             AlertKind::MfaResetAsked,
             AlertKind::EmailChangeAsked { to: evil.clone() },
             AlertKind::ApprovalWanted {

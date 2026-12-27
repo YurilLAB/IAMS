@@ -109,6 +109,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Stolen admin token used elsewhere in IAMS | One token opens one admin area; a request for two `iams:` scopes is refused, and refreshing can't switch | yes |
 | Stolen administrator password | The admin API refuses sign-ins without a second factor, and with `admin_require_passkey` everything that could be typed into a fake page | yes |
 | Stolen administrator token used from somewhere else | Tied to the network it was issued to, when it is used and when it is renewed; the owner is e-mailed, the attempt recorded, a refresh token ends | yes |
+| Talking somebody into copying the address with the code for a program on their own computer (`localhost`) | It is noticed that the code comes from another network than the browser is in. The owner is told and can end it with one click, or it doesn't work at all (`localhost_codes`). For the admin API, it never does. There is no device flow, which is used for the same trick | yes |
 | Copied token of an application with a key (DPoP, RFC 9449) | Useless without a proof signed with that key for this method, address, minute and token; each proof counts once; the refresh token takes the same key | yes (also with a client library that is not ours) |
 | Administrator walks away | A refresh token for the admin API ends after 15 minutes without use and after the longest admin session | yes |
 | Secrets of IAMS lying around in files and logs | They have a prefix and a checksum, so that scanners find them without false alarms; `iams find-secrets` looks for them and for well-known API keys | yes |
@@ -329,6 +330,10 @@ Tracked in the roadmap:
   `backchannel_logout_uri`, or if they ignore what comes, a session there goes on after a
   sign-out here. They aren't told when `sign_ins_since` signs everybody out, nor when only one
   sign-in has ended, for example because a refresh token was used twice.
+- **A copied code for a program on the owner's own computer** still works for somebody in the same
+  network, behind the same VPN for example. With `localhost_codes = "notice"`, which is the default,
+  it works everywhere, until the owner reads the e-mail: people do use such programs on other
+  machines, and nobody can tell the two apart.
 - **Behind a proxy for outgoing connections**, IAMS can't see which address a name leads to. The
   proxy has to keep it away from what is inside.
 - **Strangers can still keep an owner from using a new browser** for `lockout_secs`, by

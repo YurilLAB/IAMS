@@ -49,9 +49,9 @@ use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::logout::{self, LogoutClaims};
 use crate::seen::{Latest, Seen};
 use crate::{
-    ADMIN_SCOPES, PasskeyPolicy, ProviderConfig, SCOPE_ACCOUNT, SCOPE_ADMIN_CLIENTS,
-    SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL, SCOPE_OFFLINE_ACCESS,
-    SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
+    ADMIN_SCOPES, LocalhostCodes, PasskeyPolicy, ProviderConfig, SCOPE_ACCOUNT,
+    SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL,
+    SCOPE_OFFLINE_ACCESS, SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
 };
 
 /// What the authority goes by. It learns this once, when it starts.
@@ -75,6 +75,7 @@ pub struct Rules {
     admin_requires_dpop: bool,
     admin_requires_approval: bool,
     admin_same_network: SameNetwork,
+    localhost_codes: LocalhostCodes,
     admin_idle_max: u64,
     admin_url: Option<String>,
     /// Wrong passwords and codes per account that are more than the lockout
@@ -117,6 +118,7 @@ impl Rules {
             admin_requires_dpop: config.admin_requires_dpop,
             admin_requires_approval: config.admin_requires_approval,
             admin_same_network: config.admin_same_network,
+            localhost_codes: config.localhost_codes,
             admin_idle_max: config.admin_idle_max,
             admin_url: config.admin_url.clone(),
             // The lockout is what users notice; an administrator may lift it
@@ -280,6 +282,9 @@ struct CodeGrant {
     /// The run that made it, see [`Run::counts`].
     #[serde(default)]
     by: String,
+    /// Where the browser was, if it is for a program on the same computer.
+    #[serde(default)]
+    network: Option<String>,
 }
 
 /// What a request to an API is for, going by its address.
@@ -1898,6 +1903,9 @@ impl LocalAuthority {
                 nonce: request.nonce,
                 at: now,
                 by: self.run.id().into(),
+                network: validate::is_on_this_computer(&request.redirect_uri)
+                    .then(|| ip.as_deref().and_then(network_of))
+                    .flatten(),
             }),
             key: None,
             network: None,
@@ -1986,6 +1994,20 @@ impl LocalAuthority {
         if !self.used.first_time(&grant.secret, grant.exp, self.now()) {
             return Err(Refusal::forbidden("use a code twice"));
         }
+        let network = sender.ip.as_deref().and_then(network_of);
+        let mut elsewhere = for_code
+            .network
+            .is_some_and(|was| network.is_some_and(|is| is != was));
+        if elsewhere {
+            let rules = self.rules.read();
+            let admins_may = rules.admin_same_network == SameNetwork::Off;
+            elsewhere = rules.localhost_codes != LocalhostCodes::Anywhere;
+            if rules.localhost_codes == LocalhostCodes::SameNetwork
+                || grant.is_for_admins() && !admins_may
+            {
+                return Err(Refusal::Wrong(reason::NOT_THIS_COMPUTER.into()));
+            }
+        }
         grant.exp = self.now() + self.rules.read().refresh_token_ttl;
         grant.key = self.key_of(&sender)?;
         if grant.is_for_admins() {
@@ -2001,7 +2023,8 @@ impl LocalAuthority {
             }
         }
         let scopes = grant.scopes.clone();
-        self.issue(grant, scopes, for_code.nonce, &user, sender.ip, None)
+        let tokens = self.issue(grant, scopes, for_code.nonce, &user, sender.ip, None);
+        tokens.map(|t| Tokens { elsewhere, ..t })
     }
 
     pub(super) fn refresh(
@@ -2152,6 +2175,7 @@ impl LocalAuthority {
             access_token: jwt::encode(key, jwt::TYP_ACCESS_TOKEN, &access),
             id_token: id.map(|claims| jwt::encode(key, jwt::TYP_ID_TOKEN, &claims)),
             refresh,
+            elsewhere: false,
             has_key: access.cnf.is_some(),
             last_use: unused::use_now(&self.records, user, now),
         })

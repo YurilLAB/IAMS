@@ -17,7 +17,7 @@ use iams_crypto::hash::fingerprint;
 use iams_crypto::issued::{Kind, at_start};
 use iams_crypto::{Algorithm, b64};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
-use iams_oidc::{ProviderConfig, SameNetwork};
+use iams_oidc::{LocalhostCodes, ProviderConfig, SameNetwork};
 use serde_json::{Value, json};
 
 const DPOP: HeaderName = HeaderName::from_static("dpop");
@@ -313,6 +313,55 @@ async fn the_network_check_can_be_relaxed() {
         let r = send(&t, from_peer(request, ELSEWHERE)).await;
         assert_eq!(r.status.is_success(), refresh_ok, "{setting:?}");
     }
+}
+
+/// Somebody has talked an administrator into copying the address that their
+/// browser ended up at. The tool that it was for runs on their own computer.
+#[tokio::test]
+async fn a_copied_code_does_not_open_the_admin_api() {
+    let sign_in = async |t: &T, user: &str, scope: &str, from: &str| {
+        let f = start_flow(t, scope).await;
+        let login = [
+            ("pending", f.pending.as_str()),
+            ("username", user),
+            ("password", PASSWORD),
+        ];
+        let login = post_form(
+            "/login",
+            form(&login),
+            &[(header::COOKIE, f.cookie.clone())],
+        );
+        let r = send(t, from_peer(login, OFFICE)).await;
+        let request = exchange_request(t, &f, r.header(header::LOCATION));
+        send(t, from_peer(request, from)).await
+    };
+    let (t, inbox) = setup_config(|_| {}).await;
+    let stopped = |inbox: &Inbox, wanted: bool| {
+        let alerts = inbox.0.lock().unwrap();
+        let about = |a: &&Alert| matches!(a.kind, AlertKind::CodeElsewhere { stopped, .. } if stopped == wanted);
+        alerts.iter().filter(about).count()
+    };
+    let area = "openid iams:admin:users";
+    let r = sign_in(&t, "admin", area, SAME_OFFICE).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = sign_in(&t, "admin", area, ELSEWHERE).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.json()["error"], "invalid_grant");
+    assert_eq!((stopped(&inbox, true), stopped(&inbox, false)), (1, 0));
+    // For everything else, it is up to the settings.
+    let r = sign_in(&t, "admin", "openid", ELSEWHERE).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!((stopped(&inbox, true), stopped(&inbox, false)), (1, 1));
+    // Not even if nothing is to happen otherwise.
+    let anywhere = |c: &mut ProviderConfig| c.localhost_codes = LocalhostCodes::Anywhere;
+    let (t, _) = setup_config(anywhere).await;
+    let r = sign_in(&t, "admin", area, ELSEWHERE).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    // Unless administrators may use their tokens anywhere, too.
+    let (t, inbox) = setup_config(|c| c.admin_same_network = SameNetwork::Off).await;
+    let r = sign_in(&t, "admin", area, ELSEWHERE).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!((stopped(&inbox, true), stopped(&inbox, false)), (0, 1));
 }
 
 #[tokio::test]

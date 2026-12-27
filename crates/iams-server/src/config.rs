@@ -10,7 +10,7 @@ use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
 use iams_crypto::client_key::ClientKey;
 use iams_oidc::defence::NewBrowserCode;
-use iams_oidc::{PasskeyPolicy, SignInAlerts};
+use iams_oidc::{LocalhostCodes, PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -211,6 +211,9 @@ pub struct SecurityConfig {
     /// administrator got them. With `admin_bind`, which is reached another way,
     /// they are only *renewed* there.
     pub admin_same_network: bool,
+    /// What happens if the code for a program on somebody's own computer
+    /// (`localhost`) is used in another network than their browser is in.
+    pub localhost_codes: LocalhostCodes,
     /// An administrator whose application asks for no new token for this long
     /// has to sign in again.
     pub admin_idle_max_secs: u64,
@@ -293,6 +296,7 @@ impl Default for SecurityConfig {
             admin_require_dpop: false,
             admin_require_approval: false,
             admin_same_network: true,
+            localhost_codes: LocalhostCodes::Notice,
             admin_idle_max_secs: 15 * 60,
             admin_changes_per_hour: 60,
             login_min_response_ms: 400,
@@ -1141,6 +1145,10 @@ mod tests {
             .security;
         assert_eq!(s.new_browser_code, NewBrowserCode::DuringAttacks);
         assert!(with("new_browser_code = \"sometimes\"").is_err());
+        assert_eq!(s.localhost_codes, LocalhostCodes::Notice);
+        let s = with("localhost_codes = \"same-network\"").unwrap().security;
+        assert_eq!(s.localhost_codes, LocalhostCodes::SameNetwork);
+        assert!(with("localhost_codes = \"off\"").is_err());
         assert!(with("attack_accounts = 0").is_ok());
         assert!(with("attack_accounts = 1").is_err());
 

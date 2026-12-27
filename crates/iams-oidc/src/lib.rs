@@ -114,6 +114,22 @@ pub enum SignInAlerts {
     Every,
 }
 
+/// What happens if a code for a program on somebody's own computer is used in
+/// another network than the browser that it went to. Such programs run where the
+/// browser runs. If they don't, somebody was talked into copying the code
+/// out of the address bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalhostCodes {
+    /// Nothing.
+    Anywhere,
+    /// It works, and the owner of the account is told.
+    #[default]
+    Notice,
+    /// It doesn't work, and they are told.
+    SameNetwork,
+}
+
 /// Whether an administrator's tokens are good in one network only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SameNetwork {
@@ -204,6 +220,9 @@ pub struct ProviderConfig {
     pub admin_requires_approval: bool,
     /// Whether tokens for the admin API are tied to a network.
     pub admin_same_network: SameNetwork,
+    /// Codes for programs on people's own computers, used somewhere else. Those
+    /// for the admin API never are, unless [`Self::admin_same_network`] is off.
+    pub localhost_codes: LocalhostCodes,
     /// A refresh token for the admin API that isn't used for this many seconds
     /// expires.
     pub admin_idle_max: u64,
@@ -244,6 +263,7 @@ impl ProviderConfig {
             admin_requires_dpop: false,
             admin_requires_approval: false,
             admin_same_network: SameNetwork::Always,
+            localhost_codes: LocalhostCodes::default(),
             admin_idle_max: 15 * 60,
             admin_url: None,
         }

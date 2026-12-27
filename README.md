@@ -974,6 +974,10 @@ off people who were there only yesterday.
 44. **Applications can have [a key instead of a secret](#give-applications-a-key-instead-of-a-secret).**
     Nothing changes for those that you have. Once one has a key, you can't go back to an earlier
     version of IAMS, which wouldn't understand it.
+45. **Codes for [programs on people's own computers](#programs-on-peoples-own-computers)** that are used
+    in another network cause an e-mail to the owner of the account. For the admin API, they don't work
+    any more. If you administrate IAMS with a program on another machine that you reach over SSH, sign
+    in with a browser there, or set `admin_same_network = false`.
 
 ### Connect an application
 
@@ -1031,6 +1035,27 @@ curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/jwks \
   you can get its public part as a JWK.
 - **A new key**: register both, let the application change over, then register only the new one.
 - **There is no way back** to a secret for that application. Register it again if you need one.
+
+### Programs on people's own computers
+
+Command-line tools and desktop programs have the browser come back to an address that begins with
+`http://localhost`. There is a trick with that: a fake page starts such a sign-in, the browser ends up
+at an address that nobody answers, with a code in it, and the page asks to copy that address "to
+prove that you are human". Whoever gets it signs in as that person. A passkey doesn't help, because
+the sign-in itself is genuine.
+
+Program and browser are on the same computer, so IAMS notices when the code comes from another
+network. What happens then is up to you:
+
+| `localhost_codes` in `[security]` | |
+| --- | --- |
+| `"notice"` (default) | It works, and the owner of the account gets an e-mail with the button "This wasn't me", once a month for each network that they have never signed in from |
+| `"same-network"` | It doesn't work, and they get the e-mail. Best if nobody uses such programs over SSH, or with a VPN that only one of the two goes through |
+| `"anywhere"` | Nothing. The audit log doesn't have it, either |
+
+Codes for the admin API never work in another network, unless `admin_same_network` is `false`.
+IAMS doesn't offer sign-ins with a code to type in on another device (device flow), which is used for
+the same trick.
 
 ### Tell applications when somebody is signed out
 

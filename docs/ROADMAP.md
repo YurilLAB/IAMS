@@ -51,6 +51,8 @@ property ships with a test proving it.
 - **v0.3, a third process**, the porter: it has the store and makes every connection. The one
   that faces the internet has no files, no way out and no passwords, and what security contacts
   should hear goes past it.
+- **v0.3, codes that were copied** out of the address bar, for programs on people's own
+  computers, are noticed in another network.
 - **v0.3, applications with a key** instead of a secret (`private_key_jwt`), so that there is no
   secret to find.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for

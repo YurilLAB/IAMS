@@ -57,6 +57,8 @@ pub(crate) mod reason {
     pub(crate) const NO_KEY: &str = "no key";
     pub(crate) const OTHER_KEY: &str = "another key";
     pub(crate) const OTHER_NETWORK: &str = "another network";
+    /// The code was for a program on the computer that the browser runs on.
+    pub(crate) const NOT_THIS_COMPUTER: &str = "code from another network";
     /// Right, but added so recently that it doesn't count yet.
     pub(crate) const TOO_NEW: &str = "too_new";
 }
@@ -374,6 +376,9 @@ pub struct Tokens {
     pub refresh: Option<FreshRefreshToken>,
     /// They are no good without the application's key.
     pub has_key: bool,
+    /// They went to another network than the browser is in, although the
+    /// application is on the same computer.
+    pub elsewhere: bool,
     /// To be saved with the account, if it isn't there yet for today.
     pub last_use: Option<LastUse>,
 }
