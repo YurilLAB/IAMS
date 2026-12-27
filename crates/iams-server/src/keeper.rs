@@ -609,7 +609,7 @@ impl Keeper {
 mod tests {
     use super::*;
     use iams_core::UserId;
-    use iams_core::model::User;
+    use iams_core::model::{Browser, User};
     use iams_core::password::PasswordHasher;
     use iams_crypto::{Algorithm, jwt};
     use iams_oidc::ProviderConfig;
@@ -751,7 +751,14 @@ mod tests {
         assert!(!stored.contains(result), "{stored}");
         let check = |password: &str| {
             let user = Some(user.clone());
-            authority.check_password(user, Which::Current, password.into(), "f".into(), None)
+            authority.check_password(
+                user,
+                Which::Current,
+                password.into(),
+                "f".into(),
+                None,
+                Browser::New,
+            )
         };
         assert!(check("a password").is_ok());
         let wrong = check("another").unwrap_err();

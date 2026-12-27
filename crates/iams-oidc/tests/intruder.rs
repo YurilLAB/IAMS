@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iams_core::model::{
-    Card, ClientKind, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant,
+    Browser, Card, ClientKind, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant,
     TotpEnrollment, User, UserStatus,
 };
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
@@ -25,7 +25,7 @@ use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Rules, Sender, Tokens, Typed, Which, off,
+    Rules, Sender, TOO_MANY, Tokens, Typed, Which, off,
 };
 use iams_oidc::token::TokenResponse;
 
@@ -150,17 +150,27 @@ impl Site {
 
     fn check(&self, user: &User, which: Which, password: &str) -> Result<String, Refusal> {
         let user = Some(Box::new(user.clone()));
-        let checked = self
-            .asks()
-            .check_password(user, which, password.into(), FLOW.into(), None);
+        let checked = self.asks().check_password(
+            user,
+            which,
+            password.into(),
+            FLOW.into(),
+            None,
+            Browser::New,
+        );
         checked.map(|c| c.ticket)
     }
 
     fn password(&self, user: &User, flow: &str) -> String {
         let user = Some(Box::new(user.clone()));
-        let checked =
-            self.asks()
-                .check_password(user, Which::Current, PASSWORD.into(), flow.into(), None);
+        let checked = self.asks().check_password(
+            user,
+            Which::Current,
+            PASSWORD.into(),
+            flow.into(),
+            None,
+            Browser::New,
+        );
         checked.unwrap().ticket
     }
 
@@ -633,37 +643,66 @@ async fn older_versions_of_an_account_do_not_come_back() {
 async fn passwords_and_codes_cannot_be_tried_without_end() {
     let s = site().await;
     let (alice, seed) = s.with_totp().await;
-    let guess = |password: &str| s.check(&alice, Which::Current, password);
-    // An honest server locks the account after five.
-    let limit = 20;
-    for n in 0..limit {
-        let wrong = Err(Refusal::Wrong("bad_password".into()));
-        assert_eq!(guess(&format!("guess {n}")), wrong);
-    }
-    assert_eq!(forbidden(guess(PASSWORD)), "guess a password or code");
-    // One budget for everything about an account: codes count as well.
-    let code = |code: String| {
-        let user = Box::new(alice.clone());
-        s.asks().check_totp(user, code, None, FLOW.into())
+    let guess = |password: &str, browser: Browser| {
+        let (user, flow) = (Some(Box::new(alice.clone())), FLOW.to_string());
+        let which = Which::Current;
+        let checked = s
+            .asks()
+            .check_password(user, which, password.into(), flow, None, browser);
+        checked.map(|c| c.ticket)
     };
-    let refused = code(s.code_now(&seed)).map(|a| a.step);
-    assert_eq!(forbidden(refused), "guess a password or code");
+    let code = |code: String, browser: Browser| {
+        let user = Box::new(alice.clone());
+        let checked = s.asks().check_totp(user, code, None, FLOW.into(), browser);
+        checked.map(|a| a.step)
+    };
+    // An honest server locks the account after five.
+    let limit = 10;
+    let too_many = Refusal::Wrong(TOO_MANY.into());
+    for browser in [Browser::New, Browser::Known] {
+        for n in 0..limit {
+            let wrong = Refusal::Wrong("bad_password".into());
+            assert_eq!(guess(&format!("guess {n}"), browser), Err(wrong));
+        }
+        // From here on, nothing is checked. That can still be an accident, of an
+        // administrator who lifts one lockout after the other.
+        assert_eq!(guess(PASSWORD, browser), Err(too_many.clone()));
+        // One budget for everything about an account: codes count as well.
+        let refused = code(s.code_now(&seed), browser);
+        assert_eq!(refused, Err(too_many.clone()));
+        for _ in 2..limit {
+            assert_eq!(guess(PASSWORD, browser), Err(too_many.clone()));
+        }
+        assert!(s.count("system.keeper_alarm") == usize::from(browser == Browser::Known));
+        // Whoever goes on after that has not been counting.
+        let refused = forbidden(guess(PASSWORD, browser));
+        assert_eq!(refused, "guess a password or code");
+        let refused = forbidden(code(s.code_now(&seed), browser));
+        assert_eq!(refused, "guess a password or code");
+    }
     // Others are not affected, and Alice only for a while.
     s.password(&s.mallory, FLOW);
     s.clock.advance(s.p.config.lockout.lock_secs);
-    let ticket = guess(PASSWORD).unwrap();
+    let ticket = guess(PASSWORD, Browser::New).unwrap();
     // Being right does not use anything up.
     for _ in 0..2 * limit {
-        guess(PASSWORD).unwrap();
+        guess(PASSWORD, Browser::New).unwrap();
     }
-    for n in 0..limit {
+    let recovery = |n: u32| {
         let user = Box::new(alice.clone());
         let codes = (format!("{n:06}"), ticket.clone(), FLOW.to_string());
-        let used = s.asks().use_recovery_code(user, codes.0, codes.1, codes.2);
-        assert_eq!(used.unwrap_err(), Refusal::Wrong("bad_code".into()));
+        let used = s
+            .asks()
+            .use_recovery_code(user, codes.0, codes.1, codes.2, Browser::New);
+        used.unwrap_err()
+    };
+    for n in 0..limit {
+        assert_eq!(recovery(n), Refusal::Wrong("bad_code".into()));
     }
-    let refused = code(s.code_now(&seed)).map(|a| a.step);
-    assert_eq!(forbidden(refused), "guess a password or code");
+    assert_eq!(recovery(0), too_many);
+    // Whatever strangers do, the owner has their own tries.
+    guess(PASSWORD, Browser::Known).unwrap();
+    code(s.code_now(&seed), Browser::Known).unwrap();
 }
 
 #[tokio::test]
@@ -685,8 +724,13 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
     // A code on its own is not enough either.
     let check = |ticket: Option<String>, flow: &str, user: &User| {
         let code = s.code_now(&seed);
-        s.asks()
-            .check_totp(Box::new(user.clone()), code, ticket, flow.into())
+        s.asks().check_totp(
+            Box::new(user.clone()),
+            code,
+            ticket,
+            flow.into(),
+            Browser::New,
+        )
     };
     let alone = check(None, FLOW, &alice).unwrap();
     assert_eq!(forbidden(finish(alone.ticket)), "skip the second factor");
@@ -719,9 +763,13 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
     assert_eq!(downgraded.unwrap_err(), wrong);
     // Codes of later are not to be had today.
     let later = totp::code_at(&seed, s.clock.now() + 3600, &TotpConfig::default());
-    let early = s
-        .asks()
-        .check_totp(Box::new(alice.clone()), later, None, FLOW.into());
+    let early = s.asks().check_totp(
+        Box::new(alice.clone()),
+        later,
+        None,
+        FLOW.into(),
+        Browser::New,
+    );
     assert_eq!(early.unwrap_err(), Refusal::Wrong("bad_code".into()));
 }
 
@@ -739,7 +787,7 @@ async fn a_recovery_code_seen_once_is_of_no_use_later() {
         let (user, ticket) = (Box::new(alice.clone()), ticket.to_string());
         let used = s
             .asks()
-            .use_recovery_code(user, code.into(), ticket, FLOW.into());
+            .use_recovery_code(user, code.into(), ticket, FLOW.into(), Browser::New);
         used.map(|used| used.user.mfa.recovery_hashes.len())
     };
     let (one, another) = (s.password(&alice, FLOW), s.password(&alice, FLOW));
@@ -920,6 +968,7 @@ async fn a_signed_request_is_good_for_what_it_says() {
             Sender {
                 ip: None,
                 possession: sent(&app, "POST", "/token", None),
+                by_other_site: false,
             },
         );
         let tokens = tokens.unwrap();
@@ -1402,6 +1451,7 @@ async fn a_signed_approval_is_good_for_one_request() {
         Sender {
             ip: None,
             possession: sent("/token", None),
+            by_other_site: false,
         },
     );
     let token = tokens.unwrap().access_token.to_string();
@@ -1466,7 +1516,7 @@ async fn a_token_alone_does_not_remove_the_second_factor() {
     assert_eq!(forbidden(remove(Some(password))), refused);
     let user = Box::new(alice.clone());
     let code = s.code_now(&seed);
-    let ticket = s.asks().check_totp(user, code, None, with);
+    let ticket = s.asks().check_totp(user, code, None, with, Browser::Known);
     remove(Some(ticket.unwrap().ticket)).unwrap();
 }
 
@@ -2038,9 +2088,13 @@ async fn one_sign_in_opens_one_area() {
     let password = s.password(&admin, FLOW);
     let check = |password: &str| {
         let user = Box::new(admin.clone());
-        let checked =
-            s.asks()
-                .check_totp(user, s.code_now(&seed), Some(password.into()), FLOW.into());
+        let checked = s.asks().check_totp(
+            user,
+            s.code_now(&seed),
+            Some(password.into()),
+            FLOW.into(),
+            Browser::New,
+        );
         checked.unwrap().ticket
     };
     let ticket = check(&password);
@@ -2231,9 +2285,13 @@ async fn what_was_taken_away_stays_away() {
         u.mfa.recovery_hashes.clear();
     })
     .unwrap();
-    let used = s
-        .asks()
-        .check_totp(Box::new(alice), s.code_now(&seed), None, FLOW.into());
+    let used = s.asks().check_totp(
+        Box::new(alice),
+        s.code_now(&seed),
+        None,
+        FLOW.into(),
+        Browser::New,
+    );
     assert_eq!(used.unwrap_err(), Refusal::Wrong("no_app".into()));
 }
 

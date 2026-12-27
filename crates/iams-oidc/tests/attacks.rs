@@ -6,26 +6,36 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use common::*;
 use iams_audit::{Outcome, Record};
-use iams_core::model::{Browser, LoginStage, User};
+use iams_core::UserId;
+use iams_core::breached::{Near, PasswordScreen};
+use iams_core::model::{Browser, LoginStage, Passkey, TotpEnrollment, User, UserStatus};
 use iams_crypto::issued::Kind;
 use iams_crypto::{b64, hash, hpke};
+use iams_mfa::totp;
+use iams_oidc::PasskeyPolicy;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, Visitor};
 use iams_oidc::authority::decoy::{Decoys, Place};
-use iams_oidc::authority::{Refusal, Sender, TYPED_PASSWORD, Typing};
+use iams_oidc::authority::{DECOY_BUT_RIGHT, Refusal, Sender, TYPED_PASSWORD, Typing};
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::bearer::{BearerError, Presented};
-use iams_oidc::defence::NewBrowserCode;
+use iams_oidc::defence::{Entered, NewBrowserCode, sign};
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{
-    EmailCodeForm, LoginOutcome, MSG_BAD_CREDENTIALS, MSG_BAD_EMAIL_CODE, MSG_EXPIRED,
-    MSG_HELD_BACK, MSG_NEEDS_SCRIPT, MSG_PAUSED, MSG_TOO_MANY, PasswordForm,
+    AgainForm, EmailCodeForm, LoginOutcome, MSG_BAD_CODE, MSG_BAD_CREDENTIALS, MSG_BAD_EMAIL_CODE,
+    MSG_BUSY, MSG_EXPIRED, MSG_HELD_BACK, MSG_NEEDS_SCRIPT, MSG_PAUSED, MSG_TOO_MANY, PasswordForm,
+    SecondFactorForm,
 };
+use iams_oidc::passkey::{MSG_BAD_PASSKEY, PasskeyForm};
+use iams_oidc::queue::{Queue, Queues};
 use iams_oidc::token::{BasicCredentials, TokenRequest, TokenResponse};
+use iams_webauthn::testing::Authenticator;
 use serde_json::json;
+use tokio::task::JoinHandle;
 
 const HOUR: u64 = 3600;
 const HOME: &str = "203.0.113.9";
@@ -161,6 +171,11 @@ fn says(outcome: &LoginOutcome) -> &'static str {
 
 fn is_in(outcome: &LoginOutcome) -> bool {
     matches!(outcome, LoginOutcome::Redirect(_))
+}
+
+/// The page that everybody gets in a new browser during an attack.
+fn says_nothing(outcome: &LoginOutcome) -> bool {
+    matches!(outcome, LoginOutcome::UndisclosedForm { error: None, .. })
 }
 
 fn asks_for_code(outcome: &LoginOutcome) -> bool {
@@ -451,12 +466,12 @@ async fn an_attack_on_many_accounts_is_noticed_and_answered() {
     // A stolen password isn't enough any more.
     let sent = inbox.kinds().len();
     let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
-    assert!(asks_for_code(&r), "{r:?}");
+    assert!(says_nothing(&r), "{r:?}");
     assert_eq!(inbox.kinds()[sent..], ["sign_in_code"]);
-    // Nobody can be asked for a code without an address. They wait.
+    // Nobody can be asked for a code without an address.
     change(&h, |u| u.email = None).await;
     let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
-    assert_eq!(says(&r), MSG_HELD_BACK);
+    assert!(says_nothing(&r), "{r:?}");
     let held = recorded(&h, "auth.held_back").pop().unwrap();
     assert_eq!(held.actor, h.user.id.to_string());
     assert!(h.p.audit.take_notable().contains(&held));
@@ -464,17 +479,23 @@ async fn an_attack_on_many_accounts_is_noticed_and_answered() {
 
     // It ends by itself.
     h.clock.advance(HOUR / 2 - 1);
-    h.p.calm_down().unwrap();
+    h.p.calm_down().await.unwrap();
     assert!(recorded(&h, "attack.ended").is_empty());
     h.clock.advance(1);
-    h.p.calm_down().unwrap();
-    h.p.calm_down().unwrap();
+    h.p.calm_down().await.unwrap();
+    h.p.calm_down().await.unwrap();
     let ended = recorded(&h, "attack.ended");
     assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].details["wrong_passwords"], "30");
-    assert!(is_in(
-        &enter_readable(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await
-    ));
+    // And one that was right, but led nowhere.
+    assert_eq!(ended[0].details["wrong_passwords"], "31");
+    // Whoever had the password then still has it. The owner puts that right by
+    // signing in as ever.
+    let r = enter_readable(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    assert_eq!(says(&r), MSG_HELD_BACK);
+    let r = enter_readable(&h, "alice", PASSWORD, from(HOME, "home")).await;
+    assert!(is_in(&r));
+    let r = enter_readable(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    assert!(is_in(&r));
 }
 
 #[tokio::test]
@@ -523,6 +544,27 @@ async fn one_address_that_tries_many_accounts_is_paused() {
     ));
 }
 
+/// A passkey can't be guessed, so nobody has to be kept from trying.
+#[tokio::test]
+async fn a_passkey_works_where_passwords_are_paused() {
+    let (mut h, _inbox) = site(NewBrowserCode::Always).await;
+    passkeys_are_on(&mut h).await;
+    let key = with_passkey(&h).await;
+    for n in 0..10 {
+        let name = format!("user{n}");
+        try_it(&h, &name, "Summer2026!", from(SOMEWHERE, "")).await;
+    }
+    for _ in 0..5 {
+        try_it(&h, "alice", "wrong", from(HOME, "")).await;
+    }
+    let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    assert_eq!(says(&r), MSG_PAUSED);
+    assert!(alice(&h).await.is_locked(Browser::New, h.p.now()));
+    let f = begin(&h).await;
+    let r = use_passkey(&h, &f, &key, from(SOMEWHERE, "phone")).await;
+    assert!(is_in(&r), "{r:?}");
+}
+
 #[tokio::test]
 async fn looking_for_holes_has_consequences() {
     let (h, _inbox) = site(NewBrowserCode::Never).await;
@@ -552,10 +594,20 @@ async fn decoy_account(h: &H) -> User {
 
 #[tokio::test]
 async fn a_decoy_account_tells_on_whoever_tries_it() {
-    let (h, inbox) = site(NewBrowserCode::Never).await;
+    let (h, inbox) = site(NewBrowserCode::DuringAttacks).await;
     let decoy = decoy_account(&h).await;
-    assert!(is_in(&try_it(&h, "alice", PASSWORD, from(HOME, "")).await));
+    assert!(is_in(
+        &try_it(&h, "alice", PASSWORD, from(HOME, "home")).await
+    ));
     let sent = inbox.kinds().len();
+    // Whoever knows no more than the name may have it from a list of usual ones.
+    let r = try_it(&h, "backup-admin", "wrong", from("192.0.2.1", "")).await;
+    assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
+    let used = recorded(&h, "decoy.used").pop().unwrap();
+    assert_eq!(used.details["password"], "wrong");
+    assert_eq!(recorded(&h, "attack.started").len(), 0);
+    assert_eq!(recorded(&h, "attack.source_paused").len(), 1);
+
     let r = try_it(&h, "backup-admin", "backup-2019!xy", from(SOMEWHERE, "")).await;
     // They think that the password is an old one.
     assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
@@ -565,27 +617,37 @@ async fn a_decoy_account_tells_on_whoever_tries_it() {
     assert_eq!(used.target, Some(decoy.id.to_string()));
     assert_eq!(used.details["password"], "right");
     assert!(h.p.audit.take_notable().contains(&used));
-    assert_eq!(last_reason(&h), "decoy");
-    // What they have collected elsewhere is of no use to them for a day.
+    assert_eq!(last_reason(&h), DECOY_BUT_RIGHT);
+    // That one was left somewhere, and somebody has been there: everybody is on
+    // guard at once.
+    let started = recorded(&h, "attack.started").pop().unwrap();
+    assert_eq!(started.details["sign"], sign::DECOY);
+
+    // What they have collected elsewhere is of no use to them for a day. When
+    // that begins says nothing about what it was that gave them away.
+    let paused = recorded(&h, "attack.source_paused").pop().unwrap();
+    assert_eq!(paused.source_ip.as_deref(), Some(SOMEWHERE));
+    let begins: u64 = paused.details["from"].parse().unwrap();
+    let after = begins - h.p.now();
+    assert!((120..720).contains(&after), "{after}");
+    let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    assert!(says_nothing(&r), "{r:?}");
+    h.clock.advance(after);
     let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
     assert_eq!(says(&r), MSG_PAUSED);
     h.clock.advance(24 * HOUR - 1);
     let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
     assert_eq!(says(&r), MSG_PAUSED);
+    // Nobody who has been there before is affected, or anywhere else.
+    let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "home")).await;
+    assert!(is_in(&r));
+    h.p.calm_down().await.unwrap();
     assert!(is_in(&try_it(&h, "alice", PASSWORD, from(HOME, "")).await));
 
-    // Knowing the name is suspicious, too.
-    let r = try_it(&h, "backup-admin", "wrong", from("192.0.2.1", "")).await;
-    assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
-    let used = recorded(&h, "decoy.used").pop().unwrap();
-    assert_eq!(used.details["password"], "wrong");
     // Nobody writes to it.
-    let kinds = inbox.kinds();
-    assert!(
-        kinds[sent..].iter().all(|k| *k == "new_sign_in"),
-        "{kinds:?}"
-    );
-    assert!(recorded(&h, "auth.login").len() == 2);
+    let messages = inbox.0.lock().unwrap();
+    let to_decoy = |a: &&Alert| a.username == "backup-admin";
+    assert_eq!(messages.iter().skip(sent).filter(to_decoy).count(), 0);
 }
 
 /// Whether a password is right shows neither in the answer nor in what is
@@ -599,7 +661,11 @@ async fn a_decoy_account_behaves_like_any_other() {
         for (net, name, password) in [(2, "backup-admin", password), (3, "alice", "wrong")] {
             let ip = format!("192.0.{net}.{n}");
             let r = try_it(&h, name, password, from(&ip, "")).await;
-            assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
+            // The first right one is enough to put everybody on guard.
+            match (n, name) {
+                (0, "backup-admin") => assert_eq!(says(&r), MSG_BAD_CREDENTIALS),
+                _ => assert!(says_nothing(&r), "{r:?}"),
+            }
         }
         let now = h.p.store.user(decoy.id).await.unwrap().unwrap();
         assert_eq!(now.attempts, alice(&h).await.attempts, "{n}");
@@ -617,10 +683,7 @@ async fn a_decoy_secret_tells_on_whoever_tries_it_anywhere() {
     let place = Place::named("old-wiki").unwrap();
     let secret = decoys.secret(Kind::ClientSecret, &place);
     let refresh = decoys.secret(Kind::RefreshToken, &place);
-    let sender = || Sender {
-        ip: Some(SOMEWHERE.into()),
-        possession: None,
-    };
+    let sender = || Sender::from(Some(SOMEWHERE.to_string()));
     let creds = |client: &str, secret: &str| {
         Some(BasicCredentials {
             client_id: client.into(),
@@ -721,7 +784,7 @@ async fn bait_says_who_took_it() {
     // Tried later, from another address.
     assert!(
         h.p.authority
-            .check_decoy(secret, Some(SOMEWHERE.into()))
+            .check_decoy(secret, Some(SOMEWHERE.into()), false)
             .unwrap()
     );
     let used = recorded(&h, "decoy.used").pop().unwrap();
@@ -817,4 +880,988 @@ async fn the_authority_knows_who_was_signed_out() {
         h.p.authority
             .change_user(before, Box::new(after), caller.proof(vec![], None));
     assert!(matches!(r, Err(Refusal::Expired)), "{r:?}");
+}
+
+// ---------------------------------------------------------------------------
+// What an attacker learns, and what the owner hears
+// ---------------------------------------------------------------------------
+
+const MINUTE: u64 = 60;
+const DAY: u64 = 24 * HOUR;
+
+/// A colleague with nothing but a password.
+async fn bob(h: &H) -> User {
+    let mut bob = User::new(h.user.tenant_id, "bob".into(), START);
+    bob.password_hash = Some(h.p.hasher.hash(PASSWORD).unwrap());
+    let bob = h.signed(bob);
+    h.p.store.create_user(bob.clone()).await.unwrap();
+    bob
+}
+
+/// Gives alice an authenticator app.
+async fn with_app(h: &H) -> Vec<u8> {
+    let secret = totp::generate_secret();
+    let sealed_secret = h.sealed_seed(h.user.id, &secret);
+    change(h, |u| {
+        u.mfa.totp = Some(TotpEnrollment {
+            sealed_secret,
+            last_used_step: None,
+            enrolled_at: START,
+        });
+    })
+    .await;
+    secret.to_vec()
+}
+
+/// Anybody can have one, and alice isn't asked.
+async fn passkeys_are_on(h: &mut H) {
+    h.p.config.passkeys = PasskeyPolicy::Offer;
+    h.apply_settings();
+    change(h, |u| u.mfa.passkey_offer_after = u64::MAX).await;
+}
+
+fn registered(key: &Authenticator) -> Passkey {
+    Passkey {
+        credential_id: b64::encode(&key.credential_id),
+        public_key: b64::encode(key.cose_key()),
+        name: "phone".into(),
+        sign_count: 0,
+        synced: false,
+        transports: Vec::new(),
+        created_at: START,
+        last_used_at: None,
+    }
+}
+
+async fn with_passkey(h: &H) -> Authenticator {
+    let key = Authenticator::new(ISSUER);
+    change(h, |u| u.mfa.passkeys = vec![registered(&key)]).await;
+    key
+}
+
+async fn use_passkey(h: &H, f: &Flow, key: &Authenticator, who: Visitor) -> LoginOutcome {
+    use_passkey_of(h.user.id, h, f, key, who).await
+}
+
+async fn use_passkey_of(
+    owner: UserId,
+    h: &H,
+    f: &Flow,
+    key: &Authenticator,
+    who: Visitor,
+) -> LoginOutcome {
+    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let got = key.get(&pending.webauthn_challenge);
+    let form = PasskeyForm {
+        pending: f.id.clone(),
+        credential_id: b64::encode(&key.credential_id),
+        client_data: b64::encode(&got.client_data),
+        authenticator_data: b64::encode(&got.authenticator_data),
+        signature: b64::encode(&got.signature),
+        user_handle: b64::encode(owner.as_bytes()),
+    };
+    let done = h.p.submit_passkey(form, Some(&f.cookie), who);
+    done.await.unwrap()
+}
+
+async fn enter_second(h: &H, f: &Flow, code: &str, who: Visitor) -> LoginOutcome {
+    let form = SecondFactorForm {
+        pending: f.id.clone(),
+        code: code.into(),
+    };
+    let done = h.p.submit_second_factor(form, Some(&f.cookie), who);
+    done.await.unwrap()
+}
+
+fn address(n: usize) -> String {
+    format!("198.51.{}.{}", 101 + n / 250, 1 + n % 250)
+}
+
+/// So many wrong passwords that everybody is on guard.
+async fn attack(h: &H) {
+    spray(h, 30).await;
+    assert!(!recorded(h, "attack.started").is_empty());
+}
+
+async fn wait(h: &H, secs: u64) {
+    for _ in 0..secs / MINUTE {
+        h.clock.advance(MINUTE);
+        h.p.calm_down().await.unwrap();
+    }
+}
+
+/// Everything that a page shows, but not what is random on every page.
+fn shown(h: &H, f: &Flow, outcome: &LoginOutcome) -> String {
+    let mut text = format!("{outcome:?}").replace(&f.id, "PENDING");
+    if let LoginOutcome::UndisclosedForm {
+        passkey: Some(p), ..
+    }
+    | LoginOutcome::PasswordForm {
+        passkey: Some(p), ..
+    } = outcome
+    {
+        text = text.replace(&p.challenge, "CHALLENGE");
+    }
+    if let LoginOutcome::PasswordForm { typing, .. } = outcome {
+        text = text.replace(&typing.challenge, "TYPING");
+    }
+    assert!(!text.contains(&h.user.id.to_string()));
+    text
+}
+
+/// Everything that somebody gets to see who enters this, and then goes on with
+/// one code after the other until it is over.
+async fn whole_story(h: &H, name: &str, password: &str, ip: &str) -> Vec<String> {
+    let f = begin(h).await;
+    let who = || from(ip, "thief");
+    let mut story = vec![shown(h, &f, &enter(h, &f, name, password, who()).await)];
+    for code in [
+        "000000",
+        "00000000",
+        "AAAA-BBBB-CCCC-DDDD",
+        "",
+        "1",
+        "2",
+        "3",
+    ] {
+        let r = enter_code(h, &f, code, who()).await;
+        story.push(shown(h, &f, &r));
+    }
+    story
+}
+
+#[tokio::test]
+async fn an_attack_does_not_find_out_which_passwords_are_right() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    bob(&h).await;
+    for (name, change) in [
+        (
+            "carol",
+            (|u| u.status = UserStatus::Disabled) as fn(&mut User),
+        ),
+        ("dave", |u| u.email = Some("dave@acme.example".into())),
+        ("erin", |u| u.mfa.recovery_hashes = vec!["x".into()]),
+    ] {
+        let mut user = User::new(h.user.tenant_id, name.into(), START);
+        user.password_hash = Some(h.p.hasher.hash(PASSWORD).unwrap());
+        change(&mut user);
+        h.p.store.create_user(h.signed(user)).await.unwrap();
+    }
+    with_app(&h).await;
+    decoy_account(&h).await;
+    attack(&h).await;
+    let nobody = whole_story(&h, "nobody", "wrong", "192.0.2.100").await;
+    assert!(nobody[0].starts_with("UndisclosedForm"), "{nobody:?}");
+    assert!(nobody[1].contains(MSG_BAD_CODE), "{nobody:?}");
+    assert!(
+        nobody.last().unwrap().contains(MSG_TOO_MANY)
+            || nobody.last().unwrap().contains(MSG_EXPIRED)
+    );
+    let tries = [
+        ("alice", PASSWORD),
+        ("alice", "wrong"),
+        ("bob", PASSWORD),
+        ("bob", PASSWORD),
+        ("bob", "wrong"),
+        ("carol", PASSWORD),
+        ("dave", PASSWORD),
+        ("dave", "wrong"),
+        ("erin", PASSWORD),
+        ("backup-admin", "backup-2019!xy"),
+        ("backup-admin", "wrong"),
+        ("", "wrong"),
+    ];
+    for (n, (name, password)) in tries.into_iter().enumerate() {
+        let story = whole_story(&h, name, password, &address(n)).await;
+        assert_eq!(story, nobody, "{name} {password}");
+    }
+    // Nor when the account is locked: after ten more, all of them are.
+    for n in 0..10 {
+        for name in ["alice", "bob", "dave"] {
+            try_it(&h, name, "wrong", from(&address(100 + n), "")).await;
+        }
+    }
+    for name in ["alice", "bob", "dave"] {
+        let story = whole_story(&h, name, PASSWORD, &address(200)).await;
+        assert_eq!(story, nobody, "{name}, locked");
+    }
+}
+
+/// A list of leaked passwords that is far away.
+#[derive(Debug, Default)]
+struct Slow {
+    has_answered: Mutex<bool>,
+    answer: Condvar,
+}
+
+impl PasswordScreen for Slow {
+    fn near(&self, prefix: u32) -> std::io::Result<Option<Near>> {
+        let has_answered = self.has_answered.lock().unwrap();
+        let long = Duration::from_secs(20);
+        let waited = self
+            .answer
+            .wait_timeout_while(has_answered, long, |done| !*done);
+        drop(waited.unwrap());
+        Ok(Some(Near::of(&[PASSWORD], prefix)))
+    }
+    fn edition(&self) -> std::io::Result<Option<String>> {
+        Ok(Some("monday".into()))
+    }
+}
+
+/// Only right passwords are looked up, so the time that it takes must not show.
+#[tokio::test]
+async fn nobody_waits_for_the_list_of_leaked_passwords_during_an_attack() {
+    let (mut h, _inbox) = site(NewBrowserCode::Always).await;
+    let list = Arc::new(Slow::default());
+    h.p.breached = Some(list.clone());
+    h.apply_settings();
+    attack(&h).await;
+    let answer = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, ""));
+    let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+    assert!(says_nothing(&answer.expect("it waits")));
+    assert!(recorded(&h, "auth.breached_password").is_empty());
+    *list.has_answered.lock().unwrap() = true;
+    list.answer.notify_all();
+    let is_known = async || recorded(&h, "auth.breached_password").len() == 1;
+    until("it is found all the same", is_known).await;
+}
+
+#[tokio::test]
+async fn people_get_in_with_a_new_browser_during_an_attack() {
+    let (mut h, inbox) = site(NewBrowserCode::Always).await;
+    passkeys_are_on(&mut h).await;
+    attack(&h).await;
+    let new = |n: u32| from(HOME, &format!("new {n}"));
+    // With a code by e-mail.
+    let f = begin(&h).await;
+    assert!(says_nothing(
+        &enter(&h, &f, "alice", PASSWORD, new(1)).await
+    ));
+    let done = enter_code(&h, &f, &inbox.code(), new(1)).await;
+    tokens(&h, &f, done).await;
+    // With an app, although somebody mistypes the password first.
+    let secret = with_app(&h).await;
+    let f = begin(&h).await;
+    assert!(says_nothing(&enter(&h, &f, "alice", "wrong", new(2)).await));
+    let code = totp::code_at(&secret, h.p.now(), &h.p.config.totp);
+    let r = enter_code(&h, &f, &code, new(2)).await;
+    assert!(matches!(r, LoginOutcome::UndisclosedForm { error: Some(m), .. } if m == MSG_BAD_CODE));
+    let again = AgainForm {
+        pending: f.id.clone(),
+    };
+    let r = h.p.start_again(again, Some(&f.cookie)).await.unwrap();
+    let LoginOutcome::PasswordForm {
+        error: None,
+        typing,
+        ..
+    } = r
+    else {
+        panic!("{r:?}")
+    };
+    let f = Flow { typing, ..f };
+    assert!(says_nothing(
+        &enter(&h, &f, "alice", PASSWORD, new(2)).await
+    ));
+    tokens(&h, &f, enter_code(&h, &f, &code, new(2)).await).await;
+    // With a passkey as the second step, by itself, and after a wrong password.
+    let key = with_passkey(&h).await;
+    for (n, password) in [(6, Some(PASSWORD)), (7, Some("wrong")), (8, None)] {
+        let f = begin(&h).await;
+        if let Some(password) = password {
+            let r = enter(&h, &f, "alice", password, new(n)).await;
+            assert!(says_nothing(&r), "{r:?}");
+            // The page has a button for it, right or wrong.
+            assert!(
+                matches!(r, LoginOutcome::UndisclosedForm { passkey, .. } if passkey.is_some())
+            );
+        }
+        tokens(&h, &f, use_passkey(&h, &f, &key, new(n)).await).await;
+    }
+    // Bob has mistyped his name, and it is his passkey that counts.
+    let key_of_bob = Authenticator::new(ISSUER);
+    let mut bob = bob(&h).await;
+    bob.mfa.passkeys = vec![registered(&key_of_bob)];
+    bob.mfa.passkey_offer_after = u64::MAX;
+    h.put_user(bob.clone()).await;
+    let f = begin(&h).await;
+    assert!(says_nothing(
+        &enter(&h, &f, "alice", PASSWORD, new(11)).await
+    ));
+    let r = use_passkey_of(bob.id, &h, &f, &key_of_bob, new(11)).await;
+    tokens(&h, &f, r).await;
+    let used = recorded(&h, "auth.passkey").pop().unwrap();
+    assert_eq!(used.actor, bob.id.to_string());
+    // Where passkeys are only for the second step, that is the one.
+    h.p.config.passkeys = PasskeyPolicy::Off;
+    h.apply_settings();
+    for (n, password, is_right) in [(9, PASSWORD, true), (10, "wrong", false)] {
+        let f = begin(&h).await;
+        assert!(says_nothing(
+            &enter(&h, &f, "alice", password, new(n)).await
+        ));
+        let r = use_passkey(&h, &f, &key, new(n)).await;
+        assert_eq!(is_in(&r), is_right, "{r:?}");
+    }
+    // The passkey of somebody else is none.
+    let f = begin(&h).await;
+    enter(&h, &f, "alice", PASSWORD, new(5)).await;
+    let other = Authenticator::new(ISSUER);
+    let r = use_passkey(&h, &f, &other, new(5)).await;
+    let is_common = |r: &LoginOutcome| matches!(r, LoginOutcome::UndisclosedForm { error: Some(m), .. } if *m == MSG_BAD_PASSKEY);
+    assert!(is_common(&r), "{r:?}");
+}
+
+/// People in the browser they always use don't notice that there is an attack.
+#[tokio::test]
+async fn an_attack_changes_nothing_in_browsers_that_are_known() {
+    let (mut h, _inbox) = site(NewBrowserCode::Never).await;
+    passkeys_are_on(&mut h).await;
+    let home = || from(HOME, "home");
+    assert!(is_in(&try_it(&h, "alice", PASSWORD, home()).await));
+    h.p.config.new_browser_code = NewBrowserCode::Always;
+    attack(&h).await;
+    let r = try_it(&h, "alice", "wrong", home()).await;
+    assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
+    assert!(is_in(&try_it(&h, "alice", PASSWORD, home()).await));
+    with_app(&h).await;
+    let r = try_it(&h, "alice", PASSWORD, home()).await;
+    assert!(matches!(r, LoginOutcome::SecondFactorForm { .. }), "{r:?}");
+}
+
+#[tokio::test]
+async fn the_common_page_is_only_for_its_own_stage() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    with_app(&h).await;
+    let f = begin(&h).await;
+    let again = AgainForm {
+        pending: f.id.clone(),
+    };
+    let r = h.p.start_again(again.clone(), Some(&f.cookie)).await;
+    assert_eq!(says(&r.unwrap()), MSG_EXPIRED);
+    // Whoever is at the second step can't put it off either.
+    enter(&h, &f, "alice", PASSWORD, from(HOME, "")).await;
+    let r = h.p.start_again(again, Some(&f.cookie)).await;
+    assert_eq!(says(&r.unwrap()), MSG_EXPIRED);
+    // The way to the second step is closed for those who come from that page.
+    attack(&h).await;
+    let f = begin(&h).await;
+    enter(&h, &f, "alice", PASSWORD, from(HOME, "")).await;
+    let r = enter_second(&h, &f, "000000", from(HOME, "")).await;
+    assert_eq!(says(&r), MSG_EXPIRED);
+    // Another password takes going back, and a code without the right password
+    // is on record.
+    let f = begin(&h).await;
+    enter(&h, &f, "alice", "wrong", from(HOME, "")).await;
+    let r = enter(&h, &f, "alice", PASSWORD, from(HOME, "")).await;
+    assert_eq!(says(&r), MSG_EXPIRED);
+    enter_code(&h, &f, "12345678", from(HOME, "")).await;
+    let tried = recorded(&h, "auth.code_for_nothing");
+    assert_eq!(tried.len(), 1);
+    assert_eq!(tried[0].actor, h.user.id.to_string());
+    // Going back and forth is no way to more tries.
+    let mut f = begin(&h).await;
+    let mut tries = 0;
+    let end = loop {
+        // Each time another name from another network, so that no other limit
+        // ends it.
+        let (name, ip) = (format!("somebody{tries}"), format!("10.{tries}.0.1"));
+        let r = enter(&h, &f, &name, "wrong", from(&ip, "")).await;
+        assert!(says_nothing(&r), "{r:?}");
+        tries += 1;
+        let again = AgainForm {
+            pending: f.id.clone(),
+        };
+        match h.p.start_again(again, Some(&f.cookie)).await.unwrap() {
+            LoginOutcome::PasswordForm { typing, .. } if tries < 50 => f.typing = typing,
+            other => break other,
+        }
+    };
+    assert_eq!(tries, h.p.config.max_attempts_per_login);
+    assert_eq!(says(&end), MSG_TOO_MANY);
+}
+
+#[tokio::test]
+async fn a_password_found_in_an_attack_is_no_good_afterwards() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    let bob = bob(&h).await;
+    let get_in = async |ip: &str, device: &str| try_it(&h, "bob", PASSWORD, from(ip, device)).await;
+    assert!(is_in(&get_in(HOME, "bob's").await));
+    assert!(is_in(&get_in(HOME, "his phone").await));
+    attack(&h).await;
+    for _ in 0..3 {
+        assert!(says_nothing(&get_in("192.0.2.200", "").await));
+    }
+    assert_eq!(recorded(&h, "auth.held_back").len(), 1, "said once");
+    let held = recorded(&h, "auth.held_back").pop().unwrap();
+    assert_eq!(held.details["username"], "bob");
+    // Days later, the thief is still a thief.
+    for _ in 0..3 {
+        wait(&h, DAY).await;
+        assert!(!recorded(&h, "attack.ended").is_empty());
+        assert_eq!(says(&get_in("192.0.2.200", "").await), MSG_HELD_BACK);
+    }
+    // Strangers can't bring this about, because it takes the password.
+    assert_eq!(alice(&h).await.held_back, None);
+    // Bob turns up, and everything is as before.
+    let load = async || h.p.store.user(bob.id).await.unwrap().unwrap();
+    assert!(load().await.held_back.is_some());
+    assert!(is_in(&get_in(HOME, "bob's").await));
+    assert_eq!(load().await.held_back, None);
+    assert!(is_in(&get_in(HOME, "his tablet").await));
+
+    // An administrator can help, even while somebody goes on trying.
+    attack_again(&h).await;
+    assert!(says_nothing(&get_in("192.0.2.200", "").await));
+    assert!(load().await.held_back.is_some());
+    h.p.unlock(bob.id).await.unwrap();
+    assert_eq!(load().await.held_back, None);
+    // So does a new password.
+    assert!(says_nothing(&get_in("192.0.2.200", "").await));
+    let mut changed = load().await;
+    let hash = h.p.hasher.hash("another one 77").unwrap();
+    changed.change_password(hash, h.p.now(), false);
+    assert_eq!(changed.held_back, None);
+}
+
+async fn attack_again(h: &H) {
+    let before = recorded(h, "attack.started").len();
+    for n in 0..30 {
+        let (name, ip) = (format!("again{n}"), address(n));
+        try_it(h, &name, "Autumn2026!", from(&ip, "")).await;
+    }
+    assert_eq!(recorded(h, "attack.started").len(), before + 1);
+}
+
+/// Where nobody is asked for codes, a password is enough as before. All that
+/// the page then says is how to go on.
+#[tokio::test]
+async fn an_attack_changes_nothing_where_codes_are_switched_off() {
+    let (h, _inbox) = site(NewBrowserCode::Never).await;
+    bob(&h).await;
+    attack(&h).await;
+    assert!(is_in(&try_it(&h, "bob", PASSWORD, from(HOME, "")).await));
+    assert!(says_nothing(
+        &try_it(&h, "bob", "wrong", from(HOME, "")).await
+    ));
+}
+
+#[tokio::test]
+async fn an_attack_is_not_over_while_it_goes_on() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    bob(&h).await;
+    attack(&h).await;
+    // Then one a minute for two hours, each from another address, by a tool that
+    // knows nothing about IAMS.
+    for minute in 0..120 {
+        let (name, who) = (format!("name{minute}"), from(&address(minute), ""));
+        let r = enter_readable(&h, &name, "Spring2026!", who).await;
+        assert_eq!(says(&r), MSG_NEEDS_SCRIPT, "in minute {minute}");
+        wait(&h, MINUTE).await;
+    }
+    let r = enter_readable(&h, "bob", PASSWORD, from("192.0.2.1", "")).await;
+    assert_eq!(says(&r), MSG_NEEDS_SCRIPT);
+    assert!(recorded(&h, "attack.ended").is_empty());
+    wait(&h, HOUR).await;
+    assert_eq!(recorded(&h, "attack.ended").len(), 1);
+}
+
+#[tokio::test]
+async fn an_attack_does_not_hide_behind_people_who_sign_in_as_ever() {
+    let (h, _inbox) = site(NewBrowserCode::Never).await;
+    for n in 0..60 {
+        let (name, visitor) = (format!("person{n}"), from(&address(n), &format!("own {n}")));
+        let entered = Entered {
+            tenant: h.user.tenant_id,
+            name: &name,
+            is_account: true,
+            visitor: &visitor,
+        };
+        h.p.watch.fine(entered, false, h.p.now());
+    }
+    for _ in 0..200 {
+        let r = try_it(&h, "alice", PASSWORD, from(HOME, "home")).await;
+        assert!(is_in(&r));
+    }
+    attack(&h).await;
+}
+
+/// People at the same address have signed in all day, or the intruder has some
+/// accounts of their own.
+#[tokio::test]
+async fn no_address_is_above_suspicion() {
+    let (h, _inbox) = site(NewBrowserCode::Never).await;
+    let own = |n: usize| (format!("own{n}"), from(SOMEWHERE, &format!("own {n}")));
+    for is_new in [true, false] {
+        for n in 0..12 {
+            let (name, visitor) = own(n);
+            let entered = Entered {
+                tenant: h.user.tenant_id,
+                name: &name,
+                is_account: true,
+                visitor: &visitor,
+            };
+            h.p.watch.fine(entered, is_new, h.p.now());
+        }
+    }
+    for n in 0..13 {
+        try_it(&h, &format!("user{n}"), "Summer2026!", from(SOMEWHERE, "")).await;
+    }
+    assert_eq!(recorded(&h, "attack.source_paused").len(), 1);
+}
+
+/// 29 accounts in twenty minutes, all day.
+#[tokio::test]
+async fn a_slow_attack_is_noticed() {
+    let (h, _inbox) = site(NewBrowserCode::Never).await;
+    let mut tried = 0;
+    while recorded(&h, "attack.started").is_empty() {
+        for _ in 0..29 {
+            tried += 1;
+            let ip = address(tried);
+            try_it(
+                &h,
+                &format!("victim{tried}"),
+                &format!("Guess {tried}"),
+                from(&ip, ""),
+            )
+            .await;
+        }
+        let r = try_it(&h, "alice", PASSWORD, from(HOME, "home")).await;
+        assert!(is_in(&r));
+        assert!(tried < 100, "{tried} accounts, and nobody has noticed");
+        wait(&h, 20 * MINUTE).await;
+    }
+    let started = recorded(&h, "attack.started").pop().unwrap();
+    assert_eq!(started.details["sign"], sign::SLOWLY);
+}
+
+/// Nobody shares a typing error with nine others.
+#[tokio::test]
+async fn the_same_wrong_password_on_many_accounts_gives_an_attack_away() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    let mut names = Vec::new();
+    for n in 0..12 {
+        let mut user = User::new(h.user.tenant_id, format!("staff{n}"), START);
+        user.password_hash = Some(h.p.hasher.hash(PASSWORD).unwrap());
+        h.p.store.create_user(h.signed(user)).await.unwrap();
+        names.push(format!("staff{n}"));
+    }
+    let count = || recorded(&h, "attack.started").len();
+    // Names that don't exist are no accounts, and an empty field no password.
+    for (n, name) in names.iter().enumerate() {
+        let gone = format!("former-{name}");
+        try_it(&h, &gone, "Winter-2026!", from(&address(n), "")).await;
+        try_it(&h, name, "", from(&address(50 + n), "")).await;
+        wait(&h, 90 * MINUTE).await;
+    }
+    assert_eq!(count(), 0);
+    // Nor is it an attack if they do it where they always sign in: perhaps they
+    // all had the same one to begin with.
+    for (n, name) in names.iter().enumerate() {
+        let desk = || from(&address(n), &format!("desk {n}"));
+        assert!(is_in(&try_it(&h, name, PASSWORD, desk()).await));
+        try_it(&h, name, "Welcome-2026!", desk()).await;
+    }
+    assert_eq!(count(), 0);
+    // One account every two hours, and other passwords in between.
+    for (n, name) in names.iter().take(10).enumerate() {
+        assert_eq!(count(), 0, "after {n}");
+        try_it(&h, name, &format!("only here {n}"), from(&address(n), "")).await;
+        try_it(&h, name, "Winter-2026!", from(&address(100 + n), "")).await;
+        wait(&h, 2 * HOUR).await;
+    }
+    let started = recorded(&h, "attack.started").pop().unwrap();
+    assert_eq!(started.details["sign"], sign::SAME_PASSWORD);
+    // Nothing of it is written down.
+    let all = format!("{:?}", h.audit.records());
+    assert!(!all.contains("Winter-2026"));
+}
+
+#[tokio::test]
+async fn the_owner_hears_that_somebody_has_the_password() {
+    let (h, inbox) = site(NewBrowserCode::Always).await;
+    let secret = with_app(&h).await;
+    let told = || {
+        inbox
+            .kinds()
+            .iter()
+            .filter(|k| **k == "stopped_after_password")
+            .count()
+    };
+    let stop = async |n: usize| {
+        let r = try_it(&h, "alice", PASSWORD, from(&address(n), "")).await;
+        assert!(matches!(r, LoginOutcome::SecondFactorForm { .. }), "{r:?}");
+    };
+    for day in 1..=3 {
+        for n in 0..3 {
+            stop(10 * day + n).await;
+        }
+        // They could still go on.
+        wait(&h, h.p.config.login_ttl - MINUTE).await;
+        assert_eq!(told(), day - 1);
+        wait(&h, 2 * MINUTE).await;
+        assert_eq!(told(), day, "once a day");
+        stop(10 * day + 5).await;
+        wait(&h, DAY).await;
+        assert_eq!(told(), day);
+    }
+    let alert = inbox.0.lock().unwrap().last().unwrap().clone();
+    assert!(!alert.link.is_empty());
+    assert!(alert.ip.is_some());
+
+    // The owner themselves takes a while, or begins again.
+    let f = begin(&h).await;
+    enter(&h, &f, "alice", PASSWORD, from(HOME, "laptop")).await;
+    let f = begin(&h).await;
+    enter(&h, &f, "alice", PASSWORD, from(HOME, "laptop")).await;
+    wait(&h, 2 * MINUTE).await;
+    let code = totp::code_at(&secret, h.p.now(), &h.p.config.totp);
+    assert!(is_in(
+        &enter_second(&h, &f, &code, from(HOME, "laptop")).await
+    ));
+    wait(&h, DAY).await;
+    assert_eq!(told(), 3);
+    // Known browsers are no news.
+    try_it(&h, "alice", PASSWORD, from(HOME, "laptop")).await;
+    wait(&h, DAY).await;
+    assert_eq!(told(), 3);
+    // Nor is a password that is another one by now.
+    stop(50).await;
+    wait(&h, MINUTE).await;
+    let (hash, now) = (h.p.hasher.hash("another one").unwrap(), h.p.now());
+    change(&h, |u| {
+        u.change_password(hash, now, false);
+        u.revoke_access_tokens(now);
+    })
+    .await;
+    wait(&h, DAY).await;
+    assert_eq!(told(), 3);
+}
+
+/// Whoever gets a code by e-mail knows already.
+#[tokio::test]
+async fn the_owner_hears_it_once() {
+    let (h, inbox) = site(NewBrowserCode::Always).await;
+    try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    wait(&h, DAY).await;
+    assert_eq!(inbox.kinds(), ["sign_in_code"]);
+}
+
+/// A list of passwords that are right, and an app on every account: nobody gets
+/// in, and nothing is wrong. That is an attack all the same.
+#[tokio::test]
+async fn right_passwords_that_lead_nowhere_count() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    for n in 0..30 {
+        let mut user = User::new(h.user.tenant_id, format!("staff{n}"), START);
+        user.password_hash = Some(h.p.hasher.hash(PASSWORD).unwrap());
+        user.email = Some(format!("staff{n}@acme.example"));
+        h.p.store.create_user(h.signed(user)).await.unwrap();
+        let r = try_it(&h, &format!("staff{n}"), PASSWORD, from(&address(n), "")).await;
+        assert!(asks_for_code(&r));
+    }
+    assert!(recorded(&h, "attack.started").is_empty());
+    wait(&h, h.p.config.login_ttl + MINUTE).await;
+    assert_eq!(recorded(&h, "attack.started").len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Codes
+// ---------------------------------------------------------------------------
+
+/// Tries codes for a day, as many as it can. With `quietly`, the wrong answer
+/// that locks the account is a password. Returns how many codes were checked.
+async fn guess_codes_for_a_day(h: &H, secret: &[u8], quietly: bool) -> usize {
+    let thief = || from("192.0.2.1", "");
+    let end = h.p.now() + DAY;
+    let mut checked = 0;
+    while h.p.now() < end {
+        let f = begin(h).await;
+        let r = enter(h, &f, "alice", PASSWORD, thief()).await;
+        if !matches!(r, LoginOutcome::SecondFactorForm { .. }) {
+            h.clock.advance(15 * MINUTE);
+            continue;
+        }
+        for _ in 0..if quietly { 4 } else { 5 } {
+            // Any but the right ones.
+            let right = totp::code_at(secret, h.p.now(), &h.p.config.totp);
+            let code = if right.starts_with('0') {
+                "999999"
+            } else {
+                "000000"
+            };
+            enter_second(h, &f, code, thief()).await;
+            checked += 1;
+        }
+        if quietly {
+            try_it(h, "alice", "wrong", thief()).await;
+        }
+    }
+    checked
+}
+
+/// Whoever has the password can try codes, and the owner should know, whatever
+/// the last try was.
+#[tokio::test]
+async fn trying_codes_is_never_a_secret() {
+    let (h, inbox) = site(NewBrowserCode::Always).await;
+    let secret = with_app(&h).await;
+    let checked = guess_codes_for_a_day(&h, &secret, true).await;
+    let kinds = inbox.kinds();
+    let told = kinds.iter().filter(|k| **k == "second_factor_lockout");
+    assert!(told.count() >= checked / 4, "{checked} codes: {kinds:?}");
+}
+
+#[tokio::test]
+async fn trying_codes_from_the_mail_is_no_secret_either() {
+    let (h, inbox) = site(NewBrowserCode::Always).await;
+    let f = begin(&h).await;
+    enter(&h, &f, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    for _ in 0..4 {
+        enter_code(&h, &f, "1", from(SOMEWHERE, "")).await;
+    }
+    try_it(&h, "alice", "wrong", from(SOMEWHERE, "")).await;
+    assert_eq!(inbox.kinds(), ["sign_in_code", "second_factor_lockout"]);
+}
+
+/// NIST SP 800-63B: no more than 100 wrong ones in a row for one account.
+#[tokio::test]
+async fn codes_cannot_be_tried_forever() {
+    let (h, _inbox) = site(NewBrowserCode::Always).await;
+    let secret = with_app(&h).await;
+    for (day, most) in [(1, 35), (2, 10), (3, 10)] {
+        let checked = guess_codes_for_a_day(&h, &secret, day % 2 == 0).await;
+        assert!(checked <= most, "{checked} on day {day}");
+    }
+}
+
+/// The pauses get longer for whoever has the password, and for nobody else.
+#[tokio::test]
+async fn longer_pauses_never_keep_the_owner_out() {
+    let (mut h, _inbox) = site(NewBrowserCode::Never).await;
+    passkeys_are_on(&mut h).await;
+    let secret = with_app(&h).await;
+    let sign_in = async |device: &str| {
+        let f = begin(&h).await;
+        let r = enter(&h, &f, "alice", PASSWORD, from(HOME, device)).await;
+        if !matches!(r, LoginOutcome::SecondFactorForm { .. }) {
+            return r;
+        }
+        h.clock.advance(MINUTE);
+        let code = totp::code_at(&secret, h.p.now(), &h.p.config.totp);
+        enter_second(&h, &f, &code, from(HOME, device)).await
+    };
+    assert!(is_in(&sign_in("home").await));
+    // Strangers with wrong passwords: always as long as before.
+    for _ in 0..10 {
+        for _ in 0..5 {
+            try_it(&h, "alice", "wrong", from(SOMEWHERE, "")).await;
+        }
+        let user = alice(&h).await;
+        let until = user.attempts.locked_until.unwrap();
+        assert_eq!(until - h.p.now(), h.p.config.lockout.lock_secs);
+        h.clock.advance(h.p.config.lockout.lock_secs);
+    }
+    // A thief with the password, and codes.
+    let thief = async || {
+        let f = begin(&h).await;
+        enter(&h, &f, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+        for _ in 0..5 {
+            enter_second(&h, &f, "1", from(SOMEWHERE, "")).await;
+        }
+        alice(&h).await.attempts.locked_until.unwrap() - h.p.now()
+    };
+    for pause in [900, 900, 900, HOUR, 4 * HOUR, DAY, DAY] {
+        assert_eq!(thief().await, pause);
+        // The owner has their own tries in the browser they use.
+        assert!(is_in(&sign_in("home").await));
+        h.clock.advance(pause - MINUTE);
+    }
+    assert_eq!(thief().await, DAY);
+    // A passkey has nothing to do with any of this.
+    let key = with_passkey(&h).await;
+    let f = begin(&h).await;
+    let r = use_passkey(&h, &f, &key, from(HOME, "phone")).await;
+    assert!(is_in(&r), "{r:?}");
+    change(&h, |u| u.mfa.passkeys.clear()).await;
+    // A new password ends it: the thief's is no good any more.
+    let mut user = alice(&h).await;
+    assert!(user.is_locked(Browser::New, h.p.now()));
+    user.change_password("x".into(), h.p.now(), false);
+    assert!(!user.is_locked(Browser::New, h.p.now()));
+    // In a browser that is known, wrong codes take no longer than ever.
+    h.clock.advance(DAY);
+    for _ in 0..6 {
+        let f = begin(&h).await;
+        enter(&h, &f, "alice", PASSWORD, from(HOME, "home")).await;
+        for _ in 0..5 {
+            enter_second(&h, &f, "1", from(HOME, "home")).await;
+        }
+        let user = alice(&h).await;
+        let until = user.known_attempts.locked_until.unwrap();
+        assert_eq!(until - h.p.now(), h.p.config.lockout.lock_secs);
+        h.clock.advance(h.p.config.lockout.lock_secs);
+    }
+    assert!(is_in(&sign_in("home").await));
+}
+
+// ---------------------------------------------------------------------------
+// More than can be checked
+// ---------------------------------------------------------------------------
+
+/// More than would have their turn within two seconds.
+const CROWD: usize = 60;
+
+async fn until(what: &str, is_so: impl AsyncFn() -> bool) {
+    for _ in 0..3000 {
+        if is_so().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("this takes too long: {what}");
+}
+
+/// Until each of the crowd is in line or was sent away. Then the line is as long
+/// as it gets.
+async fn until_full<T>(queue: &Queue, crowd: &[JoinHandle<T>]) {
+    let is_settled = async || {
+        let sent_away = crowd.iter().filter(|t| t.is_finished()).count();
+        sent_away > 0 && sent_away + queue.waiting().1 == CROWD
+    };
+    until("the crowd", is_settled).await;
+}
+
+#[tokio::test]
+async fn when_too_many_come_owners_go_first_and_nothing_is_counted() {
+    let (mut h, _inbox) = site(NewBrowserCode::Never).await;
+    h.p.config.attack_accounts = 0;
+    let one = std::num::NonZeroUsize::MIN;
+    h.p.queues = Arc::new(Queues::new(one, one));
+    let h = Arc::new(h);
+    assert!(is_in(
+        &try_it(&h, "alice", PASSWORD, from(HOME, "home")).await
+    ));
+    let busy = h.p.queues.passwords.turn(None).await.unwrap();
+    let (before, records) = (alice(&h).await, h.audit.records().len());
+    // Some wait. The next ones are told at once.
+    let mut strangers = Vec::new();
+    for n in 0..CROWD {
+        let (h, f) = (h.clone(), begin(&h).await);
+        let who = from(&address(n), "");
+        strangers.push(tokio::spawn(async move {
+            enter(&h, &f, "nobody", "wrong", who).await
+        }));
+    }
+    until_full(&h.p.queues.passwords, &strangers).await;
+    let f = begin(&h).await;
+    for name in ["alice", "nobody"] {
+        for password in [PASSWORD, "wrong"] {
+            for _ in 0..10 {
+                let r = enter(&h, &f, name, password, from(SOMEWHERE, "")).await;
+                assert_eq!(says(&r), MSG_BUSY);
+            }
+        }
+    }
+    assert_eq!(alice(&h).await, before, "nothing has been counted");
+    assert_eq!(h.audit.records().len(), records);
+    let owner = {
+        let h = h.clone();
+        tokio::spawn(async move { try_it(&h, "alice", PASSWORD, from(HOME, "home")).await })
+    };
+    let is_first = async || h.p.queues.passwords.waiting().0 == 1;
+    until("the owner is in line", is_first).await;
+    drop(busy);
+    assert!(is_in(&owner.await.unwrap()));
+    let mut order = Vec::new();
+    let mut sent_away = 0;
+    for r in strangers {
+        sent_away += usize::from(says(&r.await.unwrap()) == MSG_BUSY);
+    }
+    assert!((1..CROWD).contains(&sent_away), "{sent_away}");
+    for r in &h.audit.records()[records..] {
+        if r.action == "auth.password" {
+            order.push(r.outcome);
+        }
+    }
+    // One or two others may be faster with what comes after their turn.
+    let owner_was = order.iter().position(|o| *o == Outcome::Success);
+    assert!(owner_was.unwrap() < 3 && order.len() > 20, "{order:?}");
+    // The page that said so is still good.
+    let r = enter(&h, &f, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+    assert!(is_in(&r), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_whole_network_of_addresses_is_no_way_around_the_limit() {
+    let (mut h, _inbox) = site(NewBrowserCode::Never).await;
+    h.p.config.network_tries_per_minute = 10;
+    h.p.config.attack_accounts = 0;
+    passkeys_are_on(&mut h).await;
+    let key = Authenticator::new(ISSUER);
+    let inside = |n: usize| format!("2001:db8:77:{n:x}::1");
+    assert!(is_in(
+        &try_it(&h, "alice", PASSWORD, from(&inside(0), "home")).await
+    ));
+    let mut checked = 0;
+    for n in 0..200 {
+        let r = try_it(&h, &format!("user{n}"), "wrong", from(&inside(n * 64), "")).await;
+        checked += usize::from(says(&r) != MSG_BUSY);
+    }
+    assert!((39..=40).contains(&checked), "{checked}");
+    // The owner lives there, too.
+    assert!(is_in(
+        &try_it(&h, "alice", PASSWORD, from(&inside(1), "home")).await
+    ));
+    change(&h, |u| u.mfa.passkeys = vec![registered(&key)]).await;
+    let f = begin(&h).await;
+    assert!(is_in(
+        &use_passkey(&h, &f, &key, from(&inside(2), "")).await
+    ));
+    // Nobody else is affected, and it is over in a minute.
+    let r = try_it(&h, "nobody", "wrong", from("2001:db8:78::1", "")).await;
+    assert_ne!(says(&r), MSG_BUSY);
+    h.clock.advance(MINUTE);
+    let r = try_it(&h, "nobody", "wrong", from(&inside(3), "")).await;
+    assert_ne!(says(&r), MSG_BUSY);
+}
+
+/// Whoever sends wrong secrets of applications keeps neither people nor
+/// applications waiting.
+#[tokio::test]
+async fn wrong_secrets_use_up_nothing_but_their_own_share() {
+    let (mut h, _inbox) = site(NewBrowserCode::Never).await;
+    let one = std::num::NonZeroUsize::MIN;
+    h.p.queues = Arc::new(Queues::new(one, one));
+    let h = Arc::new(h);
+    let ask = async |secret: &str| {
+        let creds = BasicCredentials {
+            client_id: "web".into(),
+            client_secret: secret.into(),
+        };
+        let request = code_request("no code", &pkce().0, WEB_REDIRECT);
+        oauth_error(h.p.token(request, Some(creds), None).await)
+    };
+    // The secret is right, though the code is not.
+    assert_eq!(ask(&h.web_secret).await, "invalid_grant");
+    let _busy = h.p.queues.secrets.turn(None).await.unwrap();
+    let waiting: Vec<_> = (0..CROWD)
+        .map(|n| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                let creds = BasicCredentials {
+                    client_id: "web".into(),
+                    client_secret: format!("wrong {n}").as_str().into(),
+                };
+                let request = code_request("no code", &pkce().0, WEB_REDIRECT);
+                h.p.token(request, Some(creds), None).await
+            })
+        })
+        .collect();
+    until_full(&h.p.queues.secrets, &waiting).await;
+    assert_eq!(ask("wrong").await, "temporarily_unavailable");
+    assert_eq!(ask(&h.web_secret).await, "invalid_grant");
+    assert!(is_in(&try_it(&h, "alice", PASSWORD, from(HOME, "")).await));
+    drop(waiting);
 }

@@ -17,7 +17,7 @@ use iams_oidc::bearer::{BearerError, Presented};
 use serde_json::json;
 
 use crate::app::Shared;
-use crate::limits;
+use crate::{limits, sites};
 
 /// The client address after trusted-proxy resolution (set by [`resolve_ip`]).
 #[derive(Debug, Clone, Copy)]
@@ -87,7 +87,11 @@ impl<S: Send + Sync> FromRequestParts<S> for SentBy {
             method: parts.method.to_string(),
             path: uri.path().to_string(),
         });
-        Ok(Self(Sender { ip, possession }))
+        Ok(Self(Sender {
+            ip,
+            possession,
+            by_other_site: sites::is_other_site(&parts.headers),
+        }))
     }
 }
 
@@ -145,7 +149,11 @@ pub async fn resolve_ip(State(state): State<Shared>, mut req: Request, next: Nex
 /// Middleware: per-client rate limit for sensitive endpoints.
 pub async fn rate_limit(State(state): State<Shared>, req: Request, next: Next) -> Response {
     let ip = req.extensions().get::<ResolvedIp>().map(|r| r.0);
-    if let (Some(limiter), Some(ip)) = (&state.limiter, ip)
+    let limiter = match req.extensions().get::<sites::ByAPage>() {
+        Some(_) => &state.page_limiter,
+        None => &state.limiter,
+    };
+    if let (Some(limiter), Some(ip)) = (limiter, ip)
         && let Err(wait) = limiter.check(ip)
     {
         tracing::warn!(%ip, path = %req.uri().path(), "rate limited");
@@ -181,6 +189,21 @@ pub fn authorization(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
+}
+
+/// Middleware: whoever hangs up doesn't stop what their request has started.
+///
+/// Otherwise a guess could be checked and never counted, an account changed and
+/// nobody told, or a code used up with nothing to show for it: whoever sends the
+/// request would choose where it ends.
+pub async fn finish_what_has_begun(req: Request, next: Next) -> Response {
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    match tokio::spawn(next.run(req)).await {
+        Ok(res) => res,
+        Err(e) => ApiError::internal(&e).into_response(),
+    }
 }
 
 /// End the connection after a request that brings something with it.
@@ -339,6 +362,11 @@ impl From<ProviderError> for ApiError {
         match e {
             ProviderError::Store(s) => s.into(),
             ProviderError::Refused(Refusal::Expired) => Self::login_required(),
+            ProviderError::Busy => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "too many passwords are being checked; try again in a moment",
+            ),
             other => Self::internal(&other),
         }
     }

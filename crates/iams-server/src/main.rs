@@ -23,6 +23,7 @@ use iams_crypto::issued::Kind;
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
+use iams_oidc::queue::NETWORKS;
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
 };
@@ -588,6 +589,28 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             if cfg.security.new_browser_code == NewBrowserCode::Never {
                 println!("warning: a stolen password is enough to sign in from anywhere");
+            } else if cfg.email.is_none() && cfg.security.attack_accounts > 0 {
+                println!(
+                    "note: without [email], new browsers get no codes. If somebody has the \
+                     password of an account without a second factor during an attack, the account \
+                     only opens in browsers that it knows until an administrator unlocks it"
+                );
+            }
+            match cfg.security.rate_limit_per_minute {
+                0 => println!(
+                    "warning: rate_limit_per_minute = 0; one address can keep the server busy"
+                ),
+                n => {
+                    let most = |(bits, times): (u32, u32)| {
+                        let tries = runtime::network_tries(n).saturating_mul(times);
+                        format!("{tries} from a /{bits}")
+                    };
+                    println!(
+                        "limits: {n} requests a minute from one address; passwords from new \
+                         browsers in larger IPv6 networks: {}",
+                        NETWORKS.map(most).join(", ")
+                    );
+                }
             }
             if !cfg.security.admin_require_mfa {
                 println!("warning: the admin API accepts sign-ins with only a password");
@@ -1132,8 +1155,8 @@ async fn run_server(
         let mut notices = Notices::default();
         loop {
             tick.tick().await;
-            if let Err(e) = watching.provider.calm_down() {
-                tracing::error!(error = %e, "cannot record the end of an attack");
+            if let Err(e) = watching.provider.calm_down().await {
+                tracing::error!(error = %e, "cannot finish what is left of an attack");
             }
             if let Err(e) = watching.provider.catch_up().await {
                 tracing::error!(error = %e, "cannot save accounts that have been changed");

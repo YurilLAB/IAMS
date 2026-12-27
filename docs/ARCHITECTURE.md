@@ -231,6 +231,9 @@ sequenceDiagram
     alt TOTP enrolled
         I->>B: second-factor page
         B->>I: POST /login/mfa (code) + cookie
+    else code by e-mail, or an attack is going on
+        I->>B: page for a code
+        B->>I: POST /login/code (code) + cookie
     end
     I->>I: issue single-use code (stored as SHA-256 fingerprint)
     I->>B: 303 redirect_uri?code&state&iss
@@ -285,37 +288,80 @@ owner opens link ─► question ─POST► everyone signed out ─POST + passwo
 - A browser is recognised by a random cookie (`HttpOnly`, `SameSite=Lax`). The
   store keeps a hash of it per user, so it can't tell which accounts share a
   browser. The cookie signs nobody in. It decides whether a sign-in is worth a
-  message, whether a password is enough, and which tries a wrong one uses up.
+  message, whether a password is enough, which tries a wrong one uses up, and who goes
+  first when there are more passwords than can be checked.
+- **A right password that leads nowhere** in a new browser is worth a message, too.
+  `Watch` remembers the sign-in until its page has expired; if nobody has gone on by then,
+  the owner is told, once a day at most, and it counts like a wrong password. That is in
+  memory, so a restart forgets it.
 
 ## Attacks on many accounts at once
 
 ```text
 sign-in ─► known browser? ─ yes ─► password ─────────────────────────► as always
               │ no
+              ├─ too many are waiting ─► try again in a moment, nothing is counted
               ├─ source paused, or readable during an attack ─► refused, unchecked
               ├─ password wrong ─► Watch: accounts, addresses ─► attack.started ...
-              └─ password right ─► second factor, or code by e-mail, or wait
+              └─ password right ─► second factor, or code by e-mail, or held back
+
+during an attack, in new browsers: right or wrong ─► the same page, "One more step"
 
 decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► security_contacts
                   └► Watch: source paused for a day
 ```
 
 - `defence.rs` has the rules, `Watch` what they are applied to. It counts accounts
-  and not requests, compares them with the people who get in, and forgets after 20
-  minutes. What it does is decided in advance, limited to browsers that are new to an
-  account, and ends by itself, which is also what the Australian Cyber Security
-  Centre [asks of automatic
+  and not requests, and compares them with the people who sign in with new browsers.
+  Those who come with the browser they always use say nothing about what is usual, and
+  there are always many of them. It looks at the last 10 to 20 minutes and at the last 6 to
+  12 hours, with the same threshold. What it does is decided in advance, limited to
+  browsers that are new to an account, and ends by itself, which is also what the
+  Australian Cyber Security Centre [asks of automatic
   answers](https://www.cyber.gov.au/publication/defending-against-ai-enabled-cyber-attacks-guidance-for-government-critical-infrastructure-and-large-enterprises).
+- **An attack is over** when it has been quiet for half an hour. Tries that are refused
+  unchecked count as well, or an attack would end because it is being stopped. A third of
+  the threshold is enough to go on, or to begin again within a day, and each time it comes
+  back the quiet time doubles, up to 8 hours. One person who tries again and again doesn't
+  make it go on. A name that doesn't exist is forgiven when somebody signs in with the
+  same browser afterwards: it was a typing error.
+- **Two signs are enough by themselves.** The right password of a decoy account is one. The
+  same wrong password for 10 accounts within a day is the other: the key keeper sees
+  every password, and keeps a keyed fingerprint of the wrong ones in its memory, 20,000 at
+  most (`authority/repeated.rs`). The key is made at the start and exists only there, so the
+  fingerprints are worth nothing to anybody else. They are never written anywhere.
+- **One page for every password** (`LoginStage::Undisclosed`). Without it, an attack would
+  still find out which passwords are right, and use them later or elsewhere. Whatever
+  differs behind it, a mail or the search in the list of leaked passwords, doesn't hold up
+  the answer, and wrong codes get the same answers whether there is a right one or not.
+- **Held back.** If the password was right and the account has no way to go on, `held_back`
+  is set on the user and stays when the attack is over: the attacker doesn't know that the
+  password is right, but still has it. It is part of the counters and not signed, like
+  they are.
 - **Two budgets for wrong passwords**, as OWASP's [device
   cookies](https://owasp.org/www-community/Slow_Down_Online_Guessing_Attacks_with_Device_Cookies)
   have them: `attempts` for browsers that are new to the account, `known_attempts`
-  for the others. Strangers use up only the first.
+  for the others. Strangers use up only the first. The key keeper has two budgets as well,
+  because the server may be the attacker: twice `lockout_max_failures`, at least 10, for each
+  kind of browser in 15 minutes. After that it calls every password wrong, and only
+  when that doesn't stop the questions does it raise the alarm. An honest server never gets
+  that far.
+- **Longer pauses** follow wrong codes, not wrong passwords. Whoever gets to enter a code
+  knows the password, so strangers can't use that to keep an owner out. The browsers that
+  the owner has used before, and passkeys, never have to wait for it.
 - **The code from an e-mail** is a stage of the sign-in flow (`LoginStage::EmailCode`).
   The store keeps a fingerprint of the code together with the flow cookie, which only
   that browser has, because eight digits alone could be found by trying. The password's
   ticket stays with the flow. The keeper doesn't know about the code: it is a hurdle for
   people with a stolen password, not for an intruder in the server, who can read mail
   before it is sent.
+- **More passwords than can be checked** (`queue.rs`). As many are checked at once as the
+  machine can do. Whoever comes with a browser they have used before is next, five for each
+  account at most. Strangers wait in a line of two seconds at most, and are told at once if
+  it is longer; that happens before anything is reserved or counted. Secrets of
+  applications have a line of their own, with a quarter of the machine. The hard part
+  of checking one that was right is remembered in memory, so it isn't done again for each
+  request; the key keeper still says each time whether it is the current one.
 - **Decoys** (`authority/decoy.rs`) are recognised by the key keeper, without a list of
   them anywhere. A secret carries the name of the place where it was left, encrypted
   and authenticated under a key derived from `master.key`; the ID of an account has a
@@ -397,10 +443,20 @@ The protocol, attack and HTTP test suites run against either backend
 ## Request handling
 
 ```text
-client ─► body limit / timeout ─► resolve client IP ─► rate limit* ─► handler ─► security headers
-                                   (X-Forwarded-For only    (* sign-in, token,
-                                    from trusted proxies)     revoke, introspect)
+client ─► body limit / timeout ─► resolve client IP ─► from another site? ─► rate limit* ─► handler ─► security headers
+                                   (X-Forwarded-For only    (Sec-Fetch-*)     (* sign-in, token,
+                                    from trusted proxies)                      revoke, introspect)
 ```
+
+- **What has begun is finished.** A request that can change something runs in a task of its
+  own (`finish_what_has_begun`), so it goes on when the client hangs up or the time is up.
+  Otherwise somebody could have a password checked and leave before it is counted.
+- **Other sites** (`sites.rs`). Browsers say in `Sec-Fetch-*` where a request comes from and
+  what for, and no page can change that. What the page of another site has a browser do here
+  is refused before it uses up the rate limit of the person who looks at it, except what
+  applications need: coming to the sign-in page, and a hidden frame with `prompt=none` or a
+  script that uses `/token`. These two have a limit of their own. IAMS doesn't let scripts of
+  other sites read the answer; a proxy in front of it can.
 
 ## Keys and secrets
 

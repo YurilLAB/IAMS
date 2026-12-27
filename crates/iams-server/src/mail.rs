@@ -448,6 +448,21 @@ fn wording(alert: &Alert) -> (String, String, bool) {
                 .into(),
             true,
         ),
+        AlertKind::StoppedAfterPassword => (
+            format!("Someone may know your {org} password"),
+            "Someone entered your correct password in a browser that has not been used with your \
+             account before, and went no further. They did not get in. If that was not you, they \
+             know your password."
+                .into(),
+            true,
+        ),
+        AlertKind::ProofLockout => (
+            format!("Someone is trying to change your {org} account"),
+            "Someone who is signed in to your account wanted to change how you sign in, and \
+             entered a wrong password or code too many times. Nothing was changed."
+                .into(),
+            true,
+        ),
         AlertKind::BreachedPassword => (
             format!("Your {org} password has been leaked"),
             "The password you use here is on a public list of leaked passwords, so attackers \
@@ -759,6 +774,8 @@ mod tests {
             },
             AlertKind::RecoveryCodeUsed { remaining: 9 },
             AlertKind::SecondFactorLockout,
+            AlertKind::StoppedAfterPassword,
+            AlertKind::ProofLockout,
             AlertKind::BreachedPassword,
             AlertKind::PasswordChanged,
             AlertKind::PasskeyAdded { name: evil.clone() },

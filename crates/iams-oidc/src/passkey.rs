@@ -173,6 +173,16 @@ impl Provider {
             .flatten()
     }
 
+    /// Request for a page that doesn't say whose passkey it wants. It is there
+    /// for people without one, too, and where nobody can sign in with nothing
+    /// else.
+    pub(crate) fn any_passkey_request(
+        &self,
+        flow: &PendingAuthorization,
+    ) -> Option<PasskeyRequest> {
+        self.passkey_request(flow, Vec::new())
+    }
+
     /// Request for the second-factor page, if `user` has a passkey.
     pub(crate) fn second_factor_request(
         &self,
@@ -283,11 +293,18 @@ impl Provider {
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
         let flow = attempt.flow;
+        let claimed = b64::decode(&form.user_handle).and_then(|h| UserId::from_slice(&h));
         // Set when a password was already accepted for this account.
         let after_password = match &flow.stage {
             LoginStage::SecondFactor {
                 user_id, ticket, ..
             } => Some((*user_id, ticket.clone())),
+            // Nobody has been told, so anybody's passkey may come.
+            LoginStage::Undisclosed {
+                user_id: Some(user_id),
+                ticket: Some(ticket),
+                ..
+            } if claimed == Some(*user_id) => Some((*user_id, ticket.clone())),
             _ => None,
         };
         let client_name = self.client_name(&flow.client_id).await?;
@@ -315,6 +332,9 @@ impl Provider {
                     .map_or_else(|| "unknown".to_string(), |u| u.to_string());
                 self.record(event(actor, Outcome::Failure).detail("reason", refused.reason))?;
                 let page = match after_password {
+                    _ if matches!(flow.stage, LoginStage::Undisclosed { .. }) => {
+                        self.undisclosed_form(&flow, client_name, Some(MSG_BAD_PASSKEY))
+                    }
                     Some((id, _)) => match self.store.user(id).await? {
                         Some(u) => {
                             self.second_factor_form(&flow, client_name, &u, Some(MSG_BAD_PASSKEY))

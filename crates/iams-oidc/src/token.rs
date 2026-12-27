@@ -143,7 +143,15 @@ impl From<OAuthError> for TokenError {
 
 impl From<ProviderError> for TokenError {
     fn from(e: ProviderError) -> Self {
-        Self::Internal(e)
+        match e {
+            ProviderError::Busy => Self::OAuth(OAuthError {
+                error: "temporarily_unavailable",
+                description: "too many secrets are being checked; try again in a moment",
+                status: 503,
+                basic_challenge: false,
+            }),
+            e => Self::Internal(e),
+        }
     }
 }
 
@@ -212,8 +220,9 @@ impl Provider {
         client_id: Option<&str>,
         client_secret: Option<&str>,
         basic: Option<BasicCredentials>,
-        from: Option<&str>,
+        sender: &Sender,
     ) -> Result<OAuthClient, TokenError> {
+        let from = sender.ip.as_deref();
         let via_basic = basic.is_some();
         let (id, secret) = match (basic, client_secret) {
             (Some(_), Some(_)) => {
@@ -236,7 +245,7 @@ impl Provider {
         };
         let fail = |reason: &str, secret: Option<Secret>| -> Result<OAuthClient, TokenError> {
             let decoy = match secret {
-                Some(secret) => self.is_decoy(&secret, from)?,
+                Some(secret) => self.is_decoy(&secret, sender)?,
                 None => false,
             };
             let reason = if decoy { DECOY } else { reason };
@@ -252,6 +261,12 @@ impl Provider {
             Err(OAuthError::invalid_client(via_basic).into())
         };
         let Some(client) = self.store.client(&id).await? else {
+            let decoy = self.authority.decoy_client().map_err(ProviderError::from)?;
+            if let Some(secret) = &secret
+                && id == decoy
+            {
+                self.check_no_secret(secret, from).await?;
+            }
             return fail("unknown_client", secret);
         };
         match (&client.kind, secret) {
@@ -259,7 +274,8 @@ impl Provider {
             (ClientKind::Public, secret) => fail("secret_sent_by_public_client", secret),
             (ClientKind::Confidential { .. }, None) => fail("missing_secret", None),
             (ClientKind::Confidential { secret_hash }, Some(s)) => {
-                if self.check_client_secret(&client, secret_hash, &s).await? {
+                let is_right = self.check_client_secret(&client, secret_hash, &s, from);
+                if is_right.await? {
                     Ok(client)
                 } else {
                     fail("bad_secret", Some(s))
@@ -298,7 +314,7 @@ impl Provider {
                 req.client_id.as_deref(),
                 req.client_secret.as_deref(),
                 basic,
-                sender.ip.as_deref(),
+                &sender,
             )
             .await?;
         match req.grant_type.as_deref() {
@@ -436,7 +452,7 @@ impl Provider {
         {
             Redemption::Fresh(t) => t,
             Redemption::Missing => {
-                self.is_decoy(presented, ip.as_deref())?;
+                self.is_decoy(presented, &sender)?;
                 return Err(OAuthError::invalid_grant("unknown refresh token").into());
             }
             Redemption::Replayed(t) => {
@@ -595,16 +611,18 @@ impl Provider {
         &self,
         req: RevokeRequest,
         basic: Option<BasicCredentials>,
-        ip: Option<String>,
+        sender: impl Into<Sender>,
     ) -> Result<(), TokenError> {
+        let sender = sender.into();
         let client = self
             .authenticate_client(
                 req.client_id.as_deref(),
                 req.client_secret.as_deref(),
                 basic,
-                ip.as_deref(),
+                &sender,
             )
             .await?;
+        let ip = sender.ip;
         let Some(token) = req.token.as_deref() else {
             return Err(OAuthError::new("invalid_request", "token is required").into());
         };

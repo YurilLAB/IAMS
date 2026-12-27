@@ -198,6 +198,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         keys: keys.clone(),
         clock: clock.clone(),
         hasher,
+        queues: Arc::default(),
         audit: log.clone(),
         breached: None,
         screened: Arc::default(),

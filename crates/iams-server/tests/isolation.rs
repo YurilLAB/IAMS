@@ -1858,6 +1858,28 @@ fn the_server_does_not_have_the_keys() {
     assert_eq!(server, [0; 4], "copies of the keys");
 }
 
+#[test]
+fn the_configuration_check_says_what_attacks_lead_to() {
+    let said = |settings: &str, email: &str| {
+        let site = Site::new("", &format!("{QUICK}\n{settings}\n{email}"));
+        let (ok, said) = site.run(&["check-config"]);
+        assert!(ok, "{said}");
+        said
+    };
+    let text = said("rate_limit_per_minute = 50", "");
+    assert!(text.contains("50 requests a minute from one address"));
+    assert!(
+        text.contains("100 from a /56, 400 from a /48"),
+        "as many as the program allows: {text}"
+    );
+    assert!(text.contains("note: without [email], new browsers get no codes"));
+    let text = said("rate_limit_per_minute = 0", &email(25));
+    assert!(text.contains("warning: rate_limit_per_minute = 0"));
+    assert!(!text.contains("without [email]"), "{text}");
+    let text = said("new_browser_code = \"never\"", "");
+    assert!(text.contains("a stolen password is enough") && !text.contains("without [email]"));
+}
+
 /// The whole way with the real program: passwords are tried on many accounts
 /// from many addresses, then a secret that was left as a decoy. The key keeper
 /// sees it, and the right people get mail.
@@ -1923,7 +1945,7 @@ fn an_attack_is_noticed_and_reported() {
     }
     let mail = told("somebody is trying passwords");
     assert!(
-        mail.contains("wrong ones for 30 accounts, from 30 addresses"),
+        mail.contains("wrong passwords for 30 accounts, from 30 addresses"),
         "{mail}"
     );
 

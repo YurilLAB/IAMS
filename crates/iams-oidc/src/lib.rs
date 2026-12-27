@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
 use iams_core::breached::{PasswordScreen, Screening};
-use iams_core::model::{ChangeRequest, OAuthClient, Opening, User};
+use iams_core::model::{Browser, ChangeRequest, OAuthClient, Opening, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy, PasswordProblem};
 use iams_core::{Clock, Store, StoreError, UserId};
@@ -41,6 +41,7 @@ pub mod discovery;
 pub mod introspect;
 pub mod login;
 pub mod passkey;
+pub mod queue;
 pub mod screened;
 pub mod seen;
 pub mod token;
@@ -163,6 +164,10 @@ pub struct ProviderConfig {
     /// Wrong passwords for this many accounts within minutes are an attack.
     /// 0 for not looking.
     pub attack_accounts: u32,
+    /// Passwords per minute that new browsers in one IPv6 network of the usual
+    /// size (/56) may send, and applications that aren't known yet. Four times
+    /// as many for a /48. 0 for no limit.
+    pub network_tries_per_minute: u32,
     /// Sign-ins, tokens and links from before this Unix time count for nothing.
     pub sign_ins_since: u64,
     /// Accounts that nobody has used for this many seconds are switched off,
@@ -215,6 +220,7 @@ impl ProviderConfig {
             password_policy: PasswordPolicy::default(),
             new_browser_code: NewBrowserCode::default(),
             attack_accounts: 30,
+            network_tries_per_minute: 120,
             sign_ins_since: 0,
             unused_after: 45 * 24 * 60 * 60,
             totp: TotpConfig::default(),
@@ -244,6 +250,9 @@ pub enum ProviderError {
     /// The authority said no.
     #[error("key keeper: {0}")]
     Refused(Refusal),
+    /// Too many others are waiting for the same.
+    #[error("too busy")]
+    Busy,
     /// Hashing failed or a background task panicked.
     #[error("internal error: {0}")]
     Internal(String),
@@ -270,8 +279,14 @@ pub(crate) fn wrong_or<T>(answer: Result<T, Refusal>) -> Result<Result<T, String
     }
 }
 
+impl From<queue::Busy> for ProviderError {
+    fn from(_: queue::Busy) -> Self {
+        Self::Busy
+    }
+}
+
 /// The identity provider.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Provider {
     /// Storage backend. In a deployment this is a
     /// [`authority::GuardedStore`].
@@ -282,8 +297,10 @@ pub struct Provider {
     pub keys: Arc<KeyRing>,
     /// Time source.
     pub clock: Arc<dyn Clock>,
-    /// Password / client secret hasher.
+    /// For the secrets of applications.
     pub hasher: PasswordHasher,
+    /// Who goes first when more come than can be checked.
+    pub queues: Arc<queue::Queues>,
     /// Tamper-evident audit log.
     pub audit: Arc<AuditLog>,
     /// Passwords known to attackers, if a list is configured.
@@ -319,19 +336,21 @@ impl Provider {
 
     /// Have a password checked, off the async runtime. Returns what follows from
     /// it, or what is wrong. Without a user it is wrong, and takes as long to
-    /// find out.
-    pub async fn check_password(
+    /// find out. `turn` is over once that is done.
+    pub(crate) async fn check_password(
         &self,
         user: Option<&User>,
-        which: Which,
         typed: Typed,
         flow: &str,
         from: Option<String>,
+        browser: Browser,
+        turn: queue::Turn,
     ) -> Result<Result<Checked, String>, ProviderError> {
         let authority = self.authority.clone();
         let (user, flow) = (user.cloned().map(Box::new), flow.to_string());
         let answer = tokio::task::spawn_blocking(move || {
-            authority.check_password(user, which, typed, flow, from)
+            let _turn = turn;
+            authority.check_password(user, Which::Current, typed, flow, from, browser)
         });
         wrong_or(
             answer
@@ -350,10 +369,15 @@ impl Provider {
         typed: Typed,
         flow: &str,
     ) -> Result<Result<Replacement, String>, ProviderError> {
+        // They are signed in, or have a link from an alert.
+        let turn = self.password_turn(Some(user.id), None).await?;
         let (authority, list) = (self.authority.clone(), self.breached.clone());
         let (user, flow) = (Box::new(user.clone()), flow.to_string());
         let answer = tokio::task::spawn_blocking(move || {
-            let checked = authority.check_new_password(user, or_previous, typed, flow)?;
+            let checked = authority.check_new_password(user, or_previous, typed, flow);
+            // What follows is a question to somebody else.
+            drop(turn);
+            let checked = checked?;
             let hash = match (checked.new, list) {
                 (Err(problem), _) => Err(problem),
                 (
@@ -398,18 +422,48 @@ impl Provider {
         client: &OAuthClient,
         secret_hash: &str,
         secret: &str,
+        from: Option<&str>,
     ) -> Result<bool, ProviderError> {
+        // It comes with every request. Whoever has it doesn't have to wait
+        // behind those who only try.
+        let known = self.queues.derived(secret_hash, secret);
+        let turn = match known {
+            Some(_) => None,
+            None => Some(self.secret_turn(from).await?),
+        };
         let (hasher, authority) = (self.hasher.clone(), self.authority.clone());
         let (client, stored) = (client.clone(), secret_hash.to_string());
-        let secret = Secret::from(secret);
+        let typed = Secret::from(secret);
         let answer = tokio::task::spawn_blocking(move || {
-            let derived = hasher.derive(&secret, &stored);
-            let derived = derived.map(|d| b64::encode(&*d)).unwrap_or_default();
-            authority.check_client_secret(client, derived)
+            let derived = known.unwrap_or_else(|| {
+                let derived = hasher.derive(&typed, &stored);
+                derived.map(|d| b64::encode(&*d)).unwrap_or_default().into()
+            });
+            drop(turn);
+            let is_right = authority.check_client_secret(client, derived.to_string())?;
+            Ok::<_, Refusal>(is_right.then_some(derived))
         });
-        Ok(answer
+        let derived = answer
             .await
-            .map_err(|e| ProviderError::Internal(e.to_string()))??)
+            .map_err(|e| ProviderError::Internal(e.to_string()))??;
+        let is_right = derived.is_some();
+        if let Some(derived) = derived {
+            self.queues.remember(secret_hash, secret, derived);
+        }
+        Ok(is_right)
+    }
+
+    /// Take as long as that, for an application that doesn't exist.
+    async fn check_no_secret(&self, secret: &str, from: Option<&str>) -> Result<(), ProviderError> {
+        let turn = self.secret_turn(from).await?;
+        let (hasher, secret) = (self.hasher.clone(), Secret::from(secret));
+        let answer = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            hasher.verify_dummy(&secret);
+        });
+        answer
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))
     }
 
     /// Have a change to an account signed, and save it. Returns the account as
@@ -442,6 +496,20 @@ impl Provider {
                     next = with_newer(signed.clone(), before, stored);
                 }
                 _ => return Err(conflict.into()),
+            }
+        }
+        Err(StoreError::Conflict("user".into()).into())
+    }
+
+    /// Lift a lockout, and let the password be used in new browsers again.
+    pub async fn unlock(&self, id: UserId) -> Result<User, ProviderError> {
+        for _ in 0..SAVE_RETRIES {
+            let mut user = self.store.user(id).await?.ok_or(StoreError::NotFound)?;
+            user.unlock(self.now());
+            // Whoever has locked it may still be trying.
+            match self.store.update_user(user.clone()).await {
+                Err(StoreError::Conflict(_)) => {}
+                done => return Ok(done.map(|()| user)?),
             }
         }
         Err(StoreError::Conflict("user".into()).into())
@@ -646,6 +714,12 @@ fn with_newer(mut signed: User, before: &User, stored: User) -> User {
     }
     if signed.warned_of == before.warned_of {
         signed.warned_of = stored.warned_of;
+    }
+    if signed.held_back == before.held_back {
+        signed.held_back = stored.held_back;
+    }
+    if signed.told_of_password == before.told_of_password {
+        signed.told_of_password = stored.told_of_password;
     }
     if signed.mfa == before.mfa {
         signed.mfa = stored.mfa;

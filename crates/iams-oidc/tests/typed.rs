@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use iams_audit::Outcome;
 use iams_core::breached::{LookupHash, Near, PasswordScreen};
-use iams_core::model::{User, UserStatus};
+use iams_core::model::{Browser, User, UserStatus};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordProblem;
 use iams_crypto::{b64, hpke, random};
 use iams_oidc::authority::{
-    Passwords, Proof, Refusal, Replacing, TYPED_PASSWORD, Typed, Typing, Which,
+    Passwords, Proof, Refusal, Replacing, TOO_MANY, TYPED_PASSWORD, Typed, Typing, Which,
 };
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::login::{
@@ -313,7 +313,7 @@ async fn outdated_hashes_are_replaced_without_showing_the_new_one() {
     let typed = PASSWORD.into();
     let checked =
         h.p.authority
-            .check_password(user, Which::Current, typed, "f".into(), None);
+            .check_password(user, Which::Current, typed, "f".into(), None, Browser::New);
     assert!(checked.unwrap().upgraded.unwrap().starts_with("$iams$"));
 }
 
@@ -365,7 +365,7 @@ async fn an_intruder_learns_no_more_than_the_server() {
     let asks = h.p.authority.clone();
     let check = |typed: Typed| {
         let user = Some(Box::new(h.user.clone()));
-        asks.check_password(user, Which::Current, typed, "f".into(), None)
+        asks.check_password(user, Which::Current, typed, "f".into(), None, Browser::New)
     };
     // Without a list there is no reason to look anything up.
     assert!(check(PASSWORD.into()).unwrap().leak.is_none());
@@ -373,7 +373,7 @@ async fn an_intruder_learns_no_more_than_the_server() {
     h.apply_settings();
     let check = |typed: Typed| {
         let user = Some(Box::new(h.user.clone()));
-        asks.check_password(user, Which::Current, typed, "f".into(), None)
+        asks.check_password(user, Which::Current, typed, "f".into(), None, Browser::New)
     };
     let prefix = LookupHash::of(PASSWORD).prefix();
     let everything = || Near::of(&[PASSWORD], prefix);
@@ -557,10 +557,14 @@ async fn a_new_password_is_for_one_account() {
 async fn changing_a_password_is_no_way_to_guess_it() {
     let h = harness().await;
     let alice = alice(&h).await;
-    let most = (h.p.config.lockout.max_failures * 4).max(20);
+    let most = (h.p.config.lockout.max_failures * 2).max(10);
     for _ in 0..most {
         let answer = replace(&h, &alice, "not my password", NEW);
         assert_eq!(answer.unwrap_err(), Refusal::Wrong("bad_password".into()));
+    }
+    for _ in 0..most {
+        let answer = replace(&h, &alice, PASSWORD, NEW);
+        assert_eq!(answer.unwrap_err(), Refusal::Wrong(TOO_MANY.into()));
     }
     let answer = replace(&h, &alice, PASSWORD, NEW);
     assert!(matches!(answer, Err(Refusal::Forbidden(_))), "{answer:?}");

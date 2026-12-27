@@ -24,6 +24,7 @@ pub mod output;
 pub mod records;
 pub mod routes;
 pub mod runtime;
+pub mod sites;
 pub mod when;
 
 pub use app::{AppState, Shared, admin_router, router};

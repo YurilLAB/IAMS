@@ -699,21 +699,14 @@ async fn unlock_user(
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require_change(&s, builtin::USERS_WRITE)?;
-    let mut user = admin.user_in_tenant(&s, &id).await?;
+    let user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user)?;
-    user.unlock(s.provider.now());
-    s.provider.store.update_user(user.clone()).await?;
+    let user = s.provider.unlock(user.id).await?;
     s.provider.record(
         admin
             .event("admin.user_unlocked", Outcome::Success)
             .target(user.id),
     )?;
-    let user = s
-        .provider
-        .store
-        .user(user.id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("user"))?;
     Ok(Json(UserView::new(&user, s.provider.now())).into_response())
 }
 

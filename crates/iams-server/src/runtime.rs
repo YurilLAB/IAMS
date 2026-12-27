@@ -13,6 +13,7 @@ use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
 use iams_oidc::defence::NOTABLE;
+use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use jiff::tz::TimeZone;
@@ -344,6 +345,13 @@ async fn check_database_role(pg: &PostgresStore, isolation: Isolation) -> Result
     Ok(())
 }
 
+/// Passwords from new browsers in one IPv6 network of the usual size, in a
+/// minute. There may be a whole site behind it, so it is twice as many as one
+/// address may send.
+pub fn network_tries(rate_limit_per_minute: u32) -> u32 {
+    rate_limit_per_minute.saturating_mul(2)
+}
+
 /// The settings of the provider.
 fn provider_config(cfg: &Config) -> ProviderConfig {
     let sec = &cfg.security;
@@ -380,6 +388,7 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     };
     pc.new_browser_code = sec.new_browser_code;
     pc.attack_accounts = sec.attack_accounts;
+    pc.network_tries_per_minute = network_tries(sec.rate_limit_per_minute);
     pc.sign_ins_since = sec.sign_ins_since;
     pc.unused_after = u64::from(sec.unused_accounts_days) * 24 * 60 * 60;
     if let Some(email) = &cfg.email {
@@ -532,7 +541,11 @@ pub async fn build(
     bootstrap::apply(target, cfg, now).await?;
 
     let sec = &cfg.security;
-    let hasher = Hashing::new(cfg, passwords_at_once).hasher()?;
+    // Secrets of applications take no more than a part of the machine, whoever
+    // sends them.
+    let secrets_at_once = NonZeroUsize::new(passwords_at_once.get() / 4);
+    let secrets_at_once = secrets_at_once.unwrap_or(NonZeroUsize::MIN);
+    let hasher = Hashing::new(cfg, secrets_at_once).hasher()?;
 
     let pc = provider_config(cfg);
     if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
@@ -567,6 +580,7 @@ pub async fn build(
         keys,
         clock,
         hasher,
+        queues: Arc::new(Queues::new(passwords_at_once, secrets_at_once)),
         audit,
         config: pc,
     };

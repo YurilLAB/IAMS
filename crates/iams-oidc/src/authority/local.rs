@@ -10,7 +10,7 @@ use std::sync::Arc;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::breached::{LookupHash, Near};
 use iams_core::model::{
-    Card, ChangeRequest, ClientKind, OAuthClient, Opening, Role, User, UserStatus,
+    Browser, Card, ChangeRequest, ClientKind, OAuthClient, Opening, Role, User, UserStatus,
 };
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
@@ -31,12 +31,14 @@ use super::configured::Configured;
 use super::decoy::{Decoys, Place};
 use super::newest::{Newest, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
+use super::repeated::Repeated;
 use super::typed::{Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
-    Ask, Authority, Caller, Checked, CodeUsed, DECOY, Finished, FreshRefreshToken, Leak,
-    LinkClaims, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Replacing, Reply, Requested, Sender, Tokens, TotpAccepted, Which, network_of, off, reason,
+    Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
+    Leak, LinkClaims, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof,
+    REPEATED, Refusal, Replacing, Reply, Requested, Sender, TOO_MANY, Tokens, TotpAccepted, Which,
+    network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -112,7 +114,7 @@ impl Rules {
             // The lockout is what users notice; an administrator may lift it
             // now and then. This is for a server that has stopped counting.
             guesses: (
-                lockout.max_failures.saturating_mul(4).max(20),
+                lockout.max_failures.saturating_mul(2).max(10),
                 lockout.lock_secs.max(60),
             ),
             passwords: config.password_policy.clone(),
@@ -316,15 +318,20 @@ struct Tally {
     since: u64,
 }
 
-type Tallies = HashMap<UserId, Tally>;
+type Tallies<K> = HashMap<K, Tally>;
 
-/// Counts one for `user`, unless there have been too many already.
-fn count(tallies: &mut Tallies, user: UserId, (most, within): (u32, u64), now: u64) -> bool {
+/// Counts one for `whom`, unless there have been too many already.
+fn count<K: Eq + std::hash::Hash>(
+    tallies: &mut Tallies<K>,
+    whom: K,
+    (most, within): (u32, u64),
+    now: u64,
+) -> bool {
     let is_over = |t: &Tally| now.saturating_sub(t.since) >= within;
     if tallies.len() >= 10_000 {
         tallies.retain(|_, t| !is_over(t));
     }
-    let tally = tallies.entry(user).or_insert(Tally {
+    let tally = tallies.entry(whom).or_insert(Tally {
         count: 0,
         since: now,
     });
@@ -345,8 +352,12 @@ struct Memory {
     /// Nobody can reach the server before that.
     open: bool,
     newest: Newest,
-    guesses: Tallies,
-    changes: Tallies,
+    /// For each kind of browser, so that strangers use up nothing but their own.
+    guesses: Tallies<(UserId, Browser)>,
+    /// What was asked for after that.
+    refused: Tallies<(UserId, Browser)>,
+    repeated: Repeated,
+    changes: Tallies<UserId>,
     /// The last code of each authenticator app.
     steps: HashMap<UserId, u64>,
     /// Hashes of used recovery codes, with the ticket they were used with. It
@@ -648,19 +659,30 @@ impl LocalAuthority {
     }
 
     /// Checks a password or code, but not more of them for one account than an
-    /// honest server would.
+    /// honest server would. Known browsers have as many as all others, whatever
+    /// happens there. The server says which it is: if it lies, that gives it both
+    /// and no more.
     fn guess<T>(
         &self,
         user: UserId,
+        browser: Browser,
         check: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let (limit, now) = (self.rules.read().guesses, self.now());
+        let (limit, now, whom) = (self.rules.read().guesses, self.now(), (user, browser));
         // Counted first, or many at once would get around it.
-        if !count(&mut self.memory.lock().guesses, user, limit, now) {
-            return Err(Refusal::forbidden("guess a password or code"));
+        {
+            let memory = &mut *self.memory.lock();
+            if !count(&mut memory.guesses, whom, limit, now) {
+                // An honest server hears this once or twice, if at all, and then
+                // stops by itself. Only one that goes on is up to something.
+                if !count(&mut memory.refused, whom, limit, now) {
+                    return Err(Refusal::forbidden("guess a password or code"));
+                }
+                return Err(Refusal::Wrong(TOO_MANY.into()));
+            }
         }
         let checked = check()?;
-        if let Some(tally) = self.memory.lock().guesses.get_mut(&user) {
+        if let Some(tally) = self.memory.lock().guesses.get_mut(&whom) {
             tally.count = tally.count.saturating_sub(1);
         }
         Ok(checked)
@@ -873,17 +895,21 @@ impl LocalAuthority {
         typed: Typed,
         flow: String,
         from: Option<String>,
+        browser: Browser,
     ) -> Result<Checked, Refusal> {
         let Passwords { password, .. } = self.read(typed)?;
         let Some(user) = user else {
             return Err(self.wrong_anyway(&password, "unknown_user"));
         };
         let user = self.current(&user)?;
-        let found = self.find_password(&user, &[which], &password);
+        let found = self.find_password(&user, &[which], &password, browser);
+        let is_wrong = matches!(&found, Err(Refusal::Wrong(why)) if why != TOO_MANY);
+        let is_everywhere =
+            is_wrong && browser == Browser::New && self.is_everywhere(&password, user.id);
         if self.decoys.is_account(user.id) {
-            let password = match &found {
-                Ok(_) => "right",
-                Err(Refusal::Wrong(_)) => "wrong",
+            let (password, why) = match &found {
+                Ok(_) => ("right", DECOY_BUT_RIGHT),
+                Err(Refusal::Wrong(_)) => ("wrong", DECOY),
                 Err(e) => return Err(e.clone()),
             };
             self.decoy_used("account", from, |event| {
@@ -894,7 +920,7 @@ impl LocalAuthority {
                     .detail("password", password)
             })?;
             // Whoever tries it learns nothing from the answer.
-            return Err(Refusal::Wrong(DECOY.into()));
+            return Err(Refusal::Wrong(why.into()));
         }
         if !self.is_on(&user) {
             let right = match found {
@@ -910,7 +936,12 @@ impl LocalAuthority {
             };
             return Err(Refusal::Wrong(why.into()));
         }
-        let (_, stored) = found?;
+        let (_, stored) = match found {
+            Err(Refusal::Wrong(_)) if is_everywhere => {
+                return Err(Refusal::Wrong(REPEATED.into()));
+            }
+            found => found?,
+        };
         let is_current = which == Which::Current;
         let upgraded = if is_current && self.hasher.needs_rehash(stored) {
             Some(self.hash_password(user.id, &password)?)
@@ -922,6 +953,13 @@ impl LocalAuthority {
             leak: is_current.then(|| self.offer_lookup(&password)).flatten(),
             upgraded,
         })
+    }
+
+    /// Whether this wrong password has been tried on many accounts.
+    fn is_everywhere(&self, password: &str, user: UserId) -> bool {
+        let now = self.now();
+        let repeated = &mut self.memory.lock().repeated;
+        repeated.is_everywhere(password, user, now)
     }
 
     fn decoy_used(
@@ -945,11 +983,19 @@ impl LocalAuthority {
         &self,
         secret: String,
         from: Option<String>,
+        by_other_site: bool,
     ) -> Result<bool, Refusal> {
         let Some(place) = self.decoys.place_of(&secret) else {
             return Ok(false);
         };
-        self.decoy_used("secret", from, |event| event.detail("left_at", &place))?;
+        self.decoy_used("secret", from, |event| {
+            let event = event.detail("left_at", &place);
+            if by_other_site {
+                event.detail("sent_by", "the page of another site")
+            } else {
+                event
+            }
+        })?;
         Ok(true)
     }
 
@@ -962,6 +1008,10 @@ impl LocalAuthority {
             IpAddr::V6(ip) => ip,
         };
         Ok(self.decoys.secret(Kind::ClientSecret, &Place::Given(ip)))
+    }
+
+    pub(super) fn decoy_client(&self) -> Result<String, Refusal> {
+        Ok(self.decoys.client_id())
     }
 
     pub(super) fn decoy_account(&self) -> Result<UserId, Refusal> {
@@ -986,7 +1036,9 @@ impl LocalAuthority {
         let user = self.current(&user)?;
         let which = [Which::Current, Which::Previous];
         let which = if or_previous { &which[..] } else { &which[..1] };
-        let (which, stored) = self.find_password(&user, which, &password)?;
+        // Only somebody who is signed in or has a link from an alert gets here.
+        let found = self.find_password(&user, which, &password, Browser::Known);
+        let (which, stored) = found?;
         let new = new_password.unwrap_or_else(|| "".into());
         let problem = match self.rules.read().passwords.check(&new, &user.username) {
             Ok(()) if new == password => Some(PasswordProblem::Same),
@@ -1013,6 +1065,7 @@ impl LocalAuthority {
         user: &'a User,
         which: &[Which],
         password: &str,
+        browser: Browser,
     ) -> Result<(Which, &'a str), Refusal> {
         let now = self.now();
         let context = password_context(user.id);
@@ -1032,7 +1085,7 @@ impl LocalAuthority {
         if known.is_empty() {
             return Err(self.wrong_anyway(password, "no_password"));
         }
-        self.guess(user.id, || {
+        self.guess(user.id, browser, || {
             let mut known = known.into_iter();
             let found = known.find(|(_, stored, result)| {
                 let derived = self.hasher.derive(password, stored).unwrap_or_default();
@@ -1124,13 +1177,14 @@ impl LocalAuthority {
         sealed_seed: &str,
         code: &str,
         last_used_step: Option<u64>,
+        browser: Browser,
     ) -> Result<u64, Refusal> {
         let seed = self
             .seal
             .open(&totp_context(user), sealed_seed)
             .map_err(|_| Refusal::Failed("the seed of an app could not be opened".into()))?;
         let (cfg, now) = (self.rules.read().totp, self.now());
-        self.guess(user, || {
+        self.guess(user, browser, || {
             let steps = &mut self.memory.lock().steps;
             let last = last_used_step.max(steps.get(&user).copied());
             // The time is what the clock here says. Otherwise an intruder could
@@ -1148,6 +1202,7 @@ impl LocalAuthority {
         code: String,
         ticket: Option<String>,
         flow: String,
+        browser: Browser,
     ) -> Result<TotpAccepted, Refusal> {
         let user = self.current(&user)?;
         let ticket = match ticket {
@@ -1166,7 +1221,8 @@ impl LocalAuthority {
         };
         let app = user.mfa.totp.as_ref();
         let app = app.ok_or_else(|| Refusal::Wrong("no_app".into()))?;
-        let step = self.use_totp(user.id, &app.sealed_secret, &code, app.last_used_step)?;
+        let (seed, last) = (&app.sealed_secret, app.last_used_step);
+        let step = self.use_totp(user.id, seed, &code, last, browser)?;
         let ticket = Ticket {
             otp: true,
             ..ticket
@@ -1184,7 +1240,8 @@ impl LocalAuthority {
         code: String,
     ) -> Result<u64, Refusal> {
         let user = self.current(&user)?;
-        self.use_totp(user.id, &sealed_seed, &code, None)
+        // Whoever sets one up is signed in.
+        self.use_totp(user.id, &sealed_seed, &code, None, Browser::Known)
     }
 
     pub(super) fn use_recovery_code(
@@ -1193,10 +1250,11 @@ impl LocalAuthority {
         code: String,
         ticket: String,
         flow: String,
+        browser: Browser,
     ) -> Result<CodeUsed, Refusal> {
         let mut user = self.current(&user)?;
         let ticket = self.after_password(&ticket, &user, &flow)?;
-        self.guess(user.id, || {
+        self.guess(user.id, browser, || {
             let before = user.mfa.recovery_hashes.clone();
             let right = recovery::consume(&mut user.mfa.recovery_hashes, &code);
             let left = &user.mfa.recovery_hashes;

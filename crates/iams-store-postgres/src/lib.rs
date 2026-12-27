@@ -18,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iams_core::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, User,
+    Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
@@ -570,12 +570,13 @@ impl Store for PostgresStore {
         &self,
         user: UserId,
         from: Browser,
+        wrong: Wrong,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
         Ok(self
             .with_user_locked(user, |u| {
-                u.fail_attempt(from, now, policy);
+                u.fail_attempt(from, wrong, now, policy);
                 (true, ())
             })
             .await?
@@ -589,6 +590,11 @@ impl Store for PostgresStore {
         })
         .await?;
         Ok(())
+    }
+
+    async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
+        let changed = self.with_user_locked(user, |u| (true, u.hold_back(now)));
+        Ok(changed.await?.is_some_and(|(_, is_new)| is_new))
     }
 
     async fn record_login_success(

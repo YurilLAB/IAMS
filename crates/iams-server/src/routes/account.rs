@@ -15,10 +15,10 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
-use iams_core::model::{Browser, MAX_PASSKEYS, TotpEnrollment, User};
+use iams_core::model::{Browser, MAX_PASSKEYS, TotpEnrollment, User, Wrong};
 use iams_crypto::{Secret, b64, hash};
 use iams_mfa::{recovery, totp};
-use iams_oidc::alert::AlertKind;
+use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::{
     Passwords, Proof, Refusal, TYPED_PASSWORD, TotpAccepted, Typed, UNREADABLE,
 };
@@ -108,13 +108,19 @@ async fn failed_proof(
     s: &Shared,
     user: &User,
     action: &str,
-    ip: Option<String>,
+    wrong: Wrong,
+    visitor: &Visitor,
 ) -> Result<(), ApiError> {
-    let p = &s.provider;
-    p.store
-        .fail_login_attempt(user.id, OWNER, p.now(), &p.config.lockout)
+    let (p, now) = (&s.provider, s.provider.now());
+    let after = p
+        .store
+        .fail_login_attempt(user.id, OWNER, wrong, now, &p.config.lockout)
         .await?;
-    p.record(event(user, action, Outcome::Failure, ip))?;
+    p.record(event(user, action, Outcome::Failure, visitor.ip.clone()))?;
+    if after.is_some_and(|u| u.is_locked(OWNER, now)) {
+        // Whoever this is has a sign-in of the owner, or is the owner.
+        p.alert(user, AlertKind::ProofLockout, visitor).await;
+    }
     Ok(())
 }
 
@@ -137,7 +143,8 @@ fn check_totp(
 ) -> Result<Option<TotpAccepted>, ApiError> {
     let (account, code) = (Box::new(user.clone()), code.to_string());
     let with = hash::fingerprint(&auth.token);
-    right(s.provider.authority.check_totp(account, code, None, with))
+    let authority = &s.provider.authority;
+    right(authority.check_totp(account, code, None, with, OWNER))
 }
 
 async fn me(State(s): State<Shared>, credentials: Credentials) -> Result<Response, ApiError> {
@@ -221,7 +228,7 @@ async fn change_password(
             ));
         }
         Err(_) => {
-            failed_proof(&s, &user, action, ip).await?;
+            failed_proof(&s, &user, action, Wrong::Password, &visitor).await?;
             return Err(ApiError::bad_request("current password is incorrect"));
         }
     };
@@ -337,7 +344,8 @@ async fn totp_confirm(
         req.code.to_string(),
     );
     let Some(step) = right(step)? else {
-        failed_proof(&s, &user, "mfa.totp_enrollment_confirm", ip).await?;
+        let action = "mfa.totp_enrollment_confirm";
+        failed_proof(&s, &user, action, Wrong::Code, &visitor).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
     let codes = recovery::generate(recovery::COUNT);
@@ -383,7 +391,7 @@ async fn totp_disable(
     let before = reserve_proof(&s, &auth.user).await?;
     let mut user = before.clone();
     let Some(accepted) = check_totp(&s, &auth, &user, &req.code)? else {
-        failed_proof(&s, &user, "mfa.totp_disable", ip).await?;
+        failed_proof(&s, &user, "mfa.totp_disable", Wrong::Code, &visitor).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
     user.release_attempt(OWNER);
@@ -417,7 +425,8 @@ async fn regenerate_recovery_codes(
     let before = reserve_proof(&s, &auth.user).await?;
     let mut user = before.clone();
     let Some(accepted) = check_totp(&s, &auth, &user, &req.code)? else {
-        failed_proof(&s, &user, "mfa.recovery_codes_regenerated", ip).await?;
+        let action = "mfa.recovery_codes_regenerated";
+        failed_proof(&s, &user, action, Wrong::Code, &visitor).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
     let codes = recovery::generate(recovery::COUNT);

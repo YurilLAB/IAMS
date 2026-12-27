@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use common::*;
 use iams_core::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, TotpEnrollment, User, UserStatus,
+    Tenant, TotpEnrollment, User, UserStatus, Wrong,
 };
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
@@ -335,13 +335,19 @@ impl Store for Swapped {
         &self,
         user: UserId,
         from: Browser,
+        wrong: Wrong,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
-        self.inner.fail_login_attempt(user, from, now, policy).await
+        let inner = &self.inner;
+        let changed = inner.fail_login_attempt(user, from, wrong, now, policy);
+        changed.await
     }
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
         self.inner.release_login_attempt(user, from).await
+    }
+    async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
+        self.inner.hold_back(user, now).await
     }
     async fn record_login_success(
         &self,

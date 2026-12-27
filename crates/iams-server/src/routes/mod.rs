@@ -33,6 +33,10 @@ pub struct UserView {
     pub recovery_codes_remaining: usize,
     /// Currently locked out, at least with browsers that are new to the account.
     pub locked: bool,
+    /// Somebody else had the password during an attack (Unix time). Until its
+    /// owner signs in with a browser that is known, or an administrator unlocks
+    /// it, the password is no good in new ones.
+    pub held_back_at: Option<u64>,
     /// Kept for emergencies: it stays on however long nobody uses it.
     pub for_emergencies: bool,
     /// Unix time, to the day. Nothing if that was before IAMS kept track of it.
@@ -57,6 +61,7 @@ impl UserView {
             locked: [Browser::Known, Browser::New]
                 .iter()
                 .any(|b| u.is_locked(*b, now)),
+            held_back_at: u.held_back,
             for_emergencies: u.for_emergencies,
             last_used_at: u.last_use.as_ref().map(|l| l.at),
             created_at: u.created_at,

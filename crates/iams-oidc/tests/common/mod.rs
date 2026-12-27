@@ -201,6 +201,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
         keys,
         clock: clock.clone(),
         hasher,
+        queues: Arc::default(),
         audit: log,
         breached: None,
         screened: Arc::default(),

@@ -54,7 +54,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
-| Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, a second-factor lockout after a correct password, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
+| Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, every lockout with a wrong code in it, a right password in a new browser that leads nowhere, too many wrong proofs in the account API, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
 | Intruder staying in after the owner reacts | "This wasn't me" ends access and refresh tokens, unredeemed codes, refreshes in flight and half-finished sign-ins; the browser is forgotten; new passkeys and authenticator apps are listed and removed; used or replaced recovery codes are voided as a set | yes |
 | Intruder changing the password first | The password from before the change proves ownership on that page for 7 days, however often the intruder changes it. It never signs anybody in | yes |
 | Alert link stolen, guessed or leaked | Sealed, bound to its purpose, 7-day life, dead once the account is secured. On its own it can only sign the account out. Setting a password needs a password too, with 5 tries an hour, reserved before checking | yes |
@@ -69,11 +69,18 @@ This document lists what IAMS defends against, how, and what it currently does
 | Mix-up attacks | `iss` returned in authorization responses (RFC 9207) | yes |
 | Login CSRF / session fixation | Flow handle bound to an HttpOnly, SameSite=Strict cookie | yes |
 | Credential stuffing / brute force | Per-flow attempt limit; per-account lockout; Argon2id cost; generic errors | yes |
-| Password attack spread over many accounts and addresses, each used once or twice (as AI agents do it) | Counted across all accounts. While it goes on, new browsers need the code from an e-mail or have to wait, and passwords that no page has encrypted are refused unchecked | yes (also with the real program) |
+| Password attack spread over many accounts and addresses, each used once or twice (as AI agents do it) | Counted across all accounts, over minutes and over hours, and compared with the people who sign in with new browsers. While it goes on, new browsers need more than a password, and passwords that no page has encrypted are refused unchecked | yes (also with the real program) |
+| The same password on one account after the other | The key keeper notices the tenth account within a day, by fingerprints that exist only in its memory | yes |
+| Waiting until an attack seems to be over, or hiding it behind other people | Refused tries keep it going, a third of the accounts is enough when it comes back, and it takes longer to end each time. People in browsers they have used before don't count, and no address is above suspicion | yes |
+| Finding out which passwords are right during an attack, to use them later | In a new browser, the page after the password is the same for right and wrong ones, and for names that don't exist, and so are the answers to codes. An account that has nothing but a password stays closed to new browsers afterwards, and the security contacts are told | yes (byte for byte, apart from random values) |
 | Stolen password, tried from the thief's own browser | An account without a second factor takes an 8-digit code from an e-mail in a browser that is new to it. Five wrong ones, over any number of sign-ins and requests at once, lock new browsers out. The store doesn't give the code away | yes |
+| Trying codes for weeks, with a right password and a wrong one in between | Each lockout with a wrong code in it is mailed to the owner, whatever came last. After three in a row, new browsers wait 1, 4, then 24 hours: about 5 codes a day are left | yes |
 | One address working through a list of accounts, or looking for holes | Passwords from new browsers aren't accepted from there for an hour, longer each time; the answer is the same for right and wrong ones | yes |
-| Keeping people out by typing wrong passwords for them | Browsers that an account has used before have tries of their own | yes |
-| Intruder elsewhere who collects secrets and tries them, unnoticed | Decoy secrets and accounts raise an alarm when they are used, say where they were left, and look like the real thing to everybody without the key, in answers, in the store and in the audit log | yes |
+| Keeping people out by typing wrong passwords for them | Browsers that an account has used before have tries of their own, and wrong passwords alone never lead to longer pauses | yes |
+| Keeping people out by sending more passwords than the server can check | Known browsers go first. The line for the others is short and says so, larger IPv6 networks have a limit as well, and secrets of applications can use a quarter of the machine at most | yes (also with the real program) |
+| Hanging up before the answer, so that a try isn't counted, or stays reserved and keeps the owner out | What has begun is finished, whoever is still there | yes (also with the real program) |
+| A page elsewhere that has its visitors use up the limits of their office, or use a decoy in their name | Browsers say when another site is behind a request. Such requests are refused before they are counted, except coming to the sign-in page, and hidden frames with `prompt=none` and scripts that use `/token`, which have a limit of their own | yes (also in a real browser) |
+| Intruder elsewhere who collects secrets and tries them, unnoticed | Decoy secrets and accounts raise an alarm when they are used, say where they were left, and look like the real thing to everybody without the key, in answers, in the store and in the audit log. The pause after a decoy account begins some random minutes later | yes |
 | Nobody looking while it happens | `security_contacts` get mail within seconds about attacks, decoys, reused tokens, changes to the store and alarms of the key keeper; the same is in the system's log | yes (also with the real program) |
 | Sessions of an intruder after a break-in that concerned many | `sign_ins_since` ends all sign-ins, tokens and alert links from before; the key keeper enforces it as well | yes |
 | Talking people into reading out a code | The page and the message say that nobody will ever ask for it. Passkeys have nothing to read out | the words are |
@@ -108,7 +115,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Lost updates (e.g. re-enabling a disabled user) | Optimistic concurrency on users; atomic counter operations | yes |
 | Partial writes | Snapshot writes are all-or-nothing: a change is applied to a copy, fsynced (file and directory) and only then made visible | yes |
 | XSS on sign-in pages | Two constant scripts (passkeys, encrypting passwords), allowed by hash; all output HTML-escaped; CSP `default-src 'none'` with a hashed stylesheet | yes |
-| Clickjacking | `frame-ancestors 'none'` + `X-Frame-Options: DENY` | yes |
+| Clickjacking | `frame-ancestors 'none'` + `X-Frame-Options: DENY`; pages of other sites can't load the sign-in page into a frame at all | yes |
 | Secrets at rest | Argon2id, SHA-256 fingerprints, XChaCha20-Poly1305 sealing bound to owner; files 0600, dir 0700 | yes |
 | Passwords, codes and keys left in memory | Freed memory is always wiped (by the allocator, so parser and network buffers too); a connection ends after a submission, which frees what it had buffered | yes (the memory of the running program is searched for them) |
 | Memory reaching the disk or other programs | On Linux: no crash dumps, no access for other processes of the same user, and no swapping where locking memory is allowed (otherwise a warning) | yes, except swapping |
@@ -119,7 +126,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | A full disk or a power failure in the middle of a record | The line that was cut off stays where it is, and the next record goes on after it. The start and `iams audit verify` say how many there are. Whatever can't be recorded doesn't happen | yes (also with the real program) |
 | Request flooding (body) | 64 KiB body limit; 30 s request timeout | yes |
 | Online guessing / credential stuffing at volume | Per-client token-bucket rate limit on sign-in, token, revoke and introspection endpoints (IPv6 keyed per /64) | yes |
-| Spoofed client address | `X-Forwarded-For` honoured only from configured trusted proxies, read right-to-left; client-written entries cannot influence the result | yes |
+| Spoofed client address | `X-Forwarded-For` honoured only from configured trusted proxies, read right-to-left; client-written entries cannot influence the result, also when they aren't text | yes |
 | Stolen access token after revocation | Per-user `tokens_valid_after`; enforced by IAMS APIs and introspection | yes |
 | Token probing by other tenants | Introspection requires a confidential client and only describes same-tenant tokens; refresh tokens only to their own client | yes |
 | Vulnerable dependencies | `cargo audit` in CI | CI |
@@ -139,7 +146,7 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Sign in as somebody else | The keeper makes tokens itself, and only for a sign-in whose factors it has checked itself. There is no question that makes it issue one for an account of the intruder's choice | yes (tokens, codes, refresh tokens and proofs of others, made-up ones, swapped ones) |
 | Use a sign-in several times, for another application or another area of the admin API, or in another browser | One sign-in is for one request, and a code counts once, for the keeper too. What it hands out for a password, a passkey or a code is only good together with the browser, the token or the alert link that it was made for | yes |
 | Skip or remove a second factor, also with a password that leaked | The keeper asks for it, checks it, and lets each code count once. An alert link removes only what was added within a day before the alert | yes |
-| Try passwords or codes against the keeper | About 20 wrong ones per account in 15 minutes, for all of its passwords and codes together, then an alarm | yes |
+| Try passwords or codes against the keeper | 10 wrong ones per account in 15 minutes, for all of its passwords and codes together, and 10 more if the server calls the browser a known one. After that, every answer is "wrong", and soon there is an alarm | yes |
 | Make themselves an administrator, or plant an account, a role, a passkey or an application | The keeper signs a change only for somebody who may make it: the owner, right after signing in, or an administrator with a fresh token for that area, a second factor and every permission involved | yes (every kind of change with every kind of proof) |
 | Have an administrator create a role, an account or an application that takes the place of another one, or that looks old | The keeper chooses the ID and the time of everything new, and begins a new signature | yes |
 | Keep an account, a role or a passkey that was taken away, by not saving the change or by showing the version from before | What the keeper has taken away stays away, whatever the server says about saving. Further changes are made to the newest version. An honest server that couldn't save it does so within seconds | yes |
@@ -238,8 +245,11 @@ only change the store, not against somebody inside the program.
   changed messages and keys of other days, and what somebody with a direct line to
   the authority could learn.
 - **Attacks on many** (`tests/attacks.rs` in `iams-oidc` and `iams-server`): passwords
-  sprayed over accounts and addresses, stolen passwords, guessed codes, decoys, and that
-  everybody else can go on meanwhile.
+  sprayed over accounts and addresses, quickly and slowly, stolen passwords, guessed codes,
+  decoys, more passwords than can be checked, clients that hang up, what the pages give away,
+  and that everybody else can go on meanwhile.
+- **Pages of other sites** (`tests/other_sites.rs` in `iams-server`): what they can have a
+  browser send, and that applications go on working.
 - **An intruder in the server** (`tests/intruder.rs` in `iams-oidc`): has the
   store, every record and a direct line to the keeper's authority, and tries to
   get tokens, rights and changes from it that they shouldn't.
@@ -269,19 +279,41 @@ Tracked in the roadmap:
   themselves (without `/introspect`) accept a revoked token until `exp`
   (10 minutes by default). Use introspection where that matters.
 - **Strangers can still keep an owner from using a new browser** for `lockout_secs`, by
-  typing wrong passwords. The browsers they have used before, and passkeys, go on
+  typing wrong passwords. Somebody who knows the password can do so for a day at a time, by
+  typing wrong codes as well. The browsers they have used before, and passkeys, go on
   working.
-- **A slow attack is not noticed**: fewer than `attack_accounts` accounts in 10 to 20
-  minutes, or fewer than ten from one address in an hour. The code for new browsers and
-  the lockout still stand in its way. Without `[email]` or an address, an account whose
-  password was stolen elsewhere is open to a thief who is patient, unless it has a
-  second factor.
+- **A very slow attack is not noticed**: fewer than `attack_accounts` accounts in 6 to 12
+  hours, and different passwords for all of them. Nor is one that hides among twice as many
+  people who sign in with new browsers at the same time. The code for new browsers and the
+  lockout still stand in its way.
+- **Without `[email]` or an address, and without a second factor, a stolen password is enough**
+  until an attack is noticed. That is for a thief who is patient, or for one who is lucky with
+  the first `attack_accounts` tries (30 by default). In our own campaigns with 1,500 stolen
+  passwords, that is how one of them got in.
+- **The same password only means exactly the same one.** Somebody who adds another digit for
+  each account is noticed by the number of accounts, or not at all.
+- **An attack makes things harder for people with new browsers**, and that is something an
+  attacker can bring about: they need a code or a passkey, and if somebody has the password of an
+  account with nothing else, its owner needs a browser they have used before, or an
+  administrator. Give every account an address or a second factor.
+- **When an attack is over, the pages differ again**: whoever enters a right password in a new
+  browser is asked for a code, or told that somebody else may know it. A wrong one is called
+  wrong. Attackers who are patient enough to stay below the thresholds learn that much, though it
+  doesn't let them in.
 - **A code can be talked out of somebody, or typed into a fake page** that passes it
   on at once. The same goes for codes of authenticator apps. Passkeys help.
 - **Malicious software on a computer** takes the cookie by which its browser is known
   along with the password. Then no code is asked for.
-- **What is noticed is kept in memory**, per instance, and lost on restart. Behind a load
-  balancer, each instance sees its share of an attack.
+- **What is noticed is kept in memory**, per instance, and lost on restart. That includes
+  attacks and pauses that are going on, and right passwords that led nowhere and that the owner
+  hasn't heard of yet. Behind a load balancer, each instance sees its share of an attack.
+- **Whoever can write to the store can open accounts that were held back**, and end pauses after
+  wrong passwords. Those marks are counters and not signed. The password is still needed, and
+  the key keeper has its own count.
+- **Old browsers don't say who is behind a request** (before Chrome 76, Firefox 90 and Safari
+  16.4). In those, pages of other sites can still use up the limits of the network that their
+  visitors are in. Programs can say what they like, so a scanner that calls itself the page of
+  another site isn't paused for what it looks for. Using a decoy raises the alarm in any case.
 - **An account counts as used by whoever uses it.** Somebody who has left and signs in once a
   month keeps their account, and so does a thief. Disabling accounts when people leave is
   still up to the organisation. Administrators can see `last_used_at`.
@@ -360,7 +392,9 @@ Tracked in the roadmap:
   today, and has a quantum computer one day, could then read the passwords.
 - **Passwords are in memory while they are checked**, for a fraction of a second.
   Someone who controls the machine as root can catch them then, or change the
-  program. The signing keys and the master key are there all the time.
+  program. The signing keys and the master key are there all the time. So is what Argon2id
+  makes of the secrets of applications that have been used, in the server, or it would have
+  to be done again for each request. They pass through there anyway.
 - **Outside Linux**, crash dumps, swapping and access by other programs are up to the
   operating system.
 - **First passkey on a password-only account.** Whoever signs in first with the

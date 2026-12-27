@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, User,
+    Tenant, User, Wrong,
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{IdleUsers, LoginGate, Redemption, Store, StoreError};
@@ -264,15 +264,22 @@ impl Store for MemoryStore {
         &self,
         user: UserId,
         from: Browser,
+        wrong: Wrong,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
-        self.update_counters(user, |u| u.fail_attempt(from, now, policy))
+        self.update_counters(user, |u| u.fail_attempt(from, wrong, now, policy))
     }
 
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
         self.update_counters(user, |u| u.release_attempt(from))
             .map(|_| ())
+    }
+
+    async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
+        let mut is_new = false;
+        self.update_counters(user, |u| is_new = u.hold_back(now))?;
+        Ok(is_new)
     }
 
     async fn record_login_success(
@@ -702,7 +709,7 @@ mod tests {
             LoginGate::Locked
         );
         let after = s
-            .fail_login_attempt(u.id, Browser::New, 11, &policy)
+            .fail_login_attempt(u.id, Browser::New, Wrong::Password, 11, &policy)
             .await
             .unwrap()
             .unwrap();
@@ -711,7 +718,7 @@ mod tests {
             "one failure + one check in flight"
         );
         let after = s
-            .fail_login_attempt(u.id, Browser::New, 11, &policy)
+            .fail_login_attempt(u.id, Browser::New, Wrong::Password, 11, &policy)
             .await
             .unwrap()
             .unwrap();

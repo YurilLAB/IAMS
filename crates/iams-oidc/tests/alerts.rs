@@ -152,10 +152,10 @@ async fn secure(h: &H, token: &str, proof: &str, remove: bool) -> Secured {
 
 async fn password_is(h: &H, pw: &str) -> bool {
     let u = load(&h.p, h).await;
-    let checked =
-        h.p.check_password(Some(&u), Which::Current, pw.into(), "test", None)
-            .await;
-    checked.unwrap().is_ok()
+    let (user, which, browser) = (Some(Box::new(u)), Which::Current, Browser::Known);
+    let authority = &h.p.authority;
+    let checked = authority.check_password(user, which, pw.into(), "test".into(), None, browser);
+    checked.is_ok()
 }
 
 fn passkey(id: &str, created_at: u64) -> Passkey {
@@ -738,4 +738,61 @@ async fn only_the_browser_is_remembered_when_alerts_are_off() {
     let u = load(&h.p, &h).await;
     assert_eq!(u.known_devices.len(), 1);
     assert!(u.previous_password.is_none());
+}
+
+/// Whoever gets the alert presses the button, which forgets their browsers. If
+/// that were all of them, strangers could keep them out from now on.
+#[tokio::test]
+async fn the_owner_can_come_back_after_signing_everybody_out() {
+    for with_new_password in [false, true] {
+        for was_known in [true, false] {
+            // Whoever changes the password shows that they are the owner. The
+            // button alone could be pressed by anybody who reads the mail.
+            if !with_new_password && !was_known {
+                continue;
+            }
+            let (h, inbox) = setup().await;
+            sign_in(&h, PASSWORD, browser("laptop")).await;
+            h.clock.advance(DAY);
+            sign_in(&h, PASSWORD, browser("thief")).await;
+            let token = inbox.token();
+            h.clock.advance(300);
+            let here = if was_known { "laptop" } else { "a friend's" };
+            let link = h.p.sign_out_from_alert(&token, browser(here));
+            link.await.unwrap().unwrap();
+            let mut password = PASSWORD;
+            if with_new_password {
+                password = NEW;
+                let typed = Typed::Readable(Passwords {
+                    password: PASSWORD.into(),
+                    new_password: Some(NEW.into()),
+                });
+                let done = h.p.secure_account(&token, typed, true, browser(here));
+                assert!(matches!(done.await.unwrap(), Secured::Done { .. }));
+            }
+            h.clock.advance(60);
+            // The thief is out, and can only type wrong passwords.
+            let known = load(&h.p, &h).await;
+            assert_eq!(known.known_devices.len(), 1);
+            for _ in 0..5 {
+                let f = begin(&h).await;
+                let r = enter_password(&h, &f, "wrong", browser("thief")).await;
+                assert!(!matches!(r, LoginOutcome::Redirect(_)));
+            }
+            let now = h.p.now();
+            assert!(load(&h.p, &h).await.is_locked(Browser::New, now));
+            sign_in(&h, password, browser(here)).await;
+        }
+    }
+}
+
+/// The button is for everybody who gets the mail, so it makes no browser known.
+#[tokio::test]
+async fn signing_everybody_out_is_no_way_to_be_known() {
+    let (h, inbox) = setup().await;
+    sign_in(&h, PASSWORD, browser("laptop")).await;
+    let token = inbox.token();
+    let link = h.p.sign_out_from_alert(&token, browser("somebody's"));
+    link.await.unwrap().unwrap();
+    assert!(load(&h.p, &h).await.known_devices.is_empty());
 }

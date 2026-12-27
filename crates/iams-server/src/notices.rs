@@ -10,6 +10,7 @@ use std::fmt::Write;
 
 use iams_audit::{MOST_NOTABLE, Record};
 use iams_oidc::Provider;
+use iams_oidc::defence::sign;
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 
@@ -133,20 +134,22 @@ fn describe(record: &Record) -> String {
     let account = record.target.as_deref().unwrap_or("?");
     match record.action.as_str() {
         "attack.started" => format!(
-            "Somebody is trying passwords: wrong ones for {} accounts, from {} addresses, within \
-             a few minutes. New browsers now need more than a password; the ones people have used \
-             before keep working.",
-            detail("accounts"),
-            detail("addresses"),
+            "Somebody is trying passwords. {} New browsers now need more than a password; the ones \
+             people have used before keep working.",
+            how_it_shows(&detail("sign"), &detail("accounts"), &detail("addresses")),
         ),
         "attack.ended" => format!(
-            "Nobody has been trying passwords for half an hour. There were {} wrong ones.",
+            "It has been quiet for a while: nobody seems to be trying passwords any more. There \
+             were {} wrong ones.",
             detail("wrong_passwords"),
         ),
         "auth.held_back" => format!(
-            "Somebody entered the right password for account {} in a new browser{from}, during an \
-             attack. They were not let in, but they know it. Give the account an e-mail address, \
-             and a new password.",
+            "Somebody entered the right password of {:?} (account {}) in a new browser{from}, \
+             during an attack. They were not let in, but they know it. From now on it only works \
+             in browsers that its owner has used before. Ask them whether it was them. If so, \
+             unlock the account; if not, give it a new password. An e-mail address, a passkey or \
+             an authenticator app protects it from now on.",
+            detail("username"),
             record.actor,
         ),
         "decoy.used" if record.details.contains_key("changed_by") => format!(
@@ -161,11 +164,18 @@ fn describe(record: &Record) -> String {
             detail("username"),
             detail("password"),
         ),
-        "decoy.used" => format!(
-            "Somebody used a decoy secret{from}. It was left at: {}. Whoever that is has been \
-             there and is collecting secrets, so replace the real ones in the same place.",
-            detail("left_at"),
-        ),
+        "decoy.used" => {
+            let mut text = format!(
+                "Somebody used a decoy secret{from}. It was left at: {}. Whoever that is has been \
+                 there and is collecting secrets, so replace the real ones in the same place.",
+                detail("left_at"),
+            );
+            if record.details.contains_key("sent_by") {
+                text += " The page of another site has sent it, so the address may be that of \
+                         somebody who only looked at that page.";
+            }
+            text
+        }
         "emergency.used" => format!(
             "Somebody signed in to {:?}{from}, an account that is kept for emergencies. If you \
              don't know of one, or of a test, find out who that was. Change its password \
@@ -228,6 +238,26 @@ fn describe(record: &Record) -> String {
             detail("tried_to"),
         ),
         other => other.to_string(),
+    }
+}
+
+/// What gave an attack away.
+fn how_it_shows(sign: &str, accounts: &str, addresses: &str) -> String {
+    match sign {
+        sign::SLOWLY => format!(
+            "There were wrong passwords for {accounts} accounts, from {addresses} addresses, \
+             within a few hours."
+        ),
+        sign::SAME_PASSWORD => {
+            "They have tried the same wrong password on one account after the other.".into()
+        }
+        sign::DECOY => "They have the password of a decoy account, so they have been where you \
+             left it."
+            .into(),
+        _ => format!(
+            "There were wrong passwords for {accounts} accounts, from {addresses} addresses, \
+             within a few minutes."
+        ),
     }
 }
 
@@ -409,6 +439,38 @@ mod tests {
         }
         let worst = [some("attack.started"), some("decoy.used")];
         assert!(subject(&worst).contains("decoy"));
+    }
+
+    #[test]
+    fn it_says_what_gave_an_attack_away() {
+        let text = |sign: &str| {
+            let event = Event::new("system", "attack.started", Outcome::Failure)
+                .detail("sign", sign)
+                .detail("accounts", 31)
+                .detail("addresses", 17);
+            describe(&record(event))
+        };
+        let quickly = text(sign::MANY_ACCOUNTS);
+        assert!(quickly.contains("wrong passwords for 31 accounts, from 17 addresses"));
+        assert!(quickly.contains("within a few minutes"), "{quickly}");
+        assert!(text(sign::SLOWLY).contains("31 accounts, from 17 addresses, within a few hours"));
+        assert!(text(sign::SAME_PASSWORD).contains("the same wrong password"));
+        assert!(text(sign::DECOY).contains("the password of a decoy account"));
+    }
+
+    #[test]
+    fn a_visitor_of_another_page_is_not_accused() {
+        let used = || {
+            Event::new("system", "decoy.used", Outcome::Denied)
+                .ip(Some("203.0.113.9".into()))
+                .detail("decoy", "secret")
+                .detail("left_at", "old-wiki")
+        };
+        let directly = describe(&record(used()));
+        assert!(directly.contains("from 203.0.113.9. It was left at: old-wiki."));
+        assert!(!directly.contains("another site"));
+        let by_page = used().detail("sent_by", "the page of another site");
+        assert!(describe(&record(by_page)).contains("may be that of somebody who only looked"));
     }
 
     #[test]

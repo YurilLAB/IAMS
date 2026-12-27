@@ -14,7 +14,9 @@
 
 use iams_audit::{Event, Outcome};
 use iams_core::breached::Screening;
-use iams_core::model::{AuthCode, Browser, LoginStage, PendingAuthorization, User, UserStatus};
+use iams_core::model::{
+    AuthCode, Browser, LoginStage, PendingAuthorization, User, UserStatus, Wrong,
+};
 use iams_core::{LoginGate, StoreError, UserId, validate};
 use iams_crypto::{Secret, hash, random};
 use iams_mfa::recovery;
@@ -22,10 +24,12 @@ use serde::Deserialize;
 
 use crate::alert::{AlertKind, Visitor};
 use crate::authority::{
-    DECOY, Leak, Passwords, Proof, Refusal, Typed, Typing, UNREADABLE, Which, off,
+    DECOY, DECOY_BUT_RIGHT, Leak, Passwords, Proof, REPEATED, Refusal, Typed, Typing, UNREADABLE,
+    off,
 };
-use crate::defence::Beyond;
+use crate::defence::{Beyond, Entered, sign};
 use crate::passkey::{PasskeyCreation, PasskeyRequest};
+use crate::queue::{Busy, Turn};
 use crate::{Provider, ProviderError, redirect_with, wrong_or};
 
 /// Shown when a flow is unknown, expired, or bound to another browser.
@@ -47,9 +51,13 @@ pub const MSG_PAUSED: &str = "Too many failed sign-ins came from your network. F
 /// Only while an attack is going on, and only in new browsers.
 pub const MSG_NEEDS_SCRIPT: &str = "Passwords are being attacked at the moment. Turn on JavaScript \
     for this page, so that yours can be encrypted, or use a browser that you have signed in with before.";
-/// The same. The password was right, so this is for its owner, or a thief.
-pub const MSG_HELD_BACK: &str = "Passwords are being attacked at the moment, so a password alone \
-    is not enough in a new browser. Use one that you have signed in with before, or try again later.";
+/// The password was right, but somebody had it during an attack. So this is for
+/// the owner, or the thief, who came back when it was over.
+pub const MSG_HELD_BACK: &str = "Somebody else may know this password, so it only works in a \
+    browser that you have signed in with before. If you don't have one, ask your administrator \
+    for help.";
+/// More than this machine can check. Nothing was counted.
+pub const MSG_BUSY: &str = "Too many people are signing in at the moment. Try again in a moment.";
 /// Wrong code from an e-mail.
 pub const MSG_BAD_EMAIL_CODE: &str = "That is not the code from the latest e-mail. Try again.";
 /// Wrong second factor.
@@ -78,6 +86,11 @@ pub(crate) fn why_off(user: &User) -> Option<&'static str> {
         UserStatus::Disabled => Some(off::DISABLED),
         UserStatus::Unused => Some(off::UNUSED),
     }
+}
+
+/// What was in the field for the name, for the log.
+fn as_typed(form: &PasswordForm) -> String {
+    form.username.chars().take(64).collect()
 }
 
 fn in_words(browser: Browser) -> &'static str {
@@ -139,6 +152,36 @@ pub struct EmailCodeForm {
     pub code: Secret,
 }
 
+/// Back to the password, from a page that says nothing about it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgainForm {
+    /// Flow handle.
+    pub pending: String,
+}
+
+/// Whose password was right, and what shows it.
+struct AfterPassword {
+    user_id: UserId,
+    password_at: u64,
+    ticket: String,
+}
+
+/// A code was right, so this is all it takes.
+struct RightCode {
+    user: User,
+    ticket: String,
+    extra: Extra,
+}
+
+/// What came of a code.
+enum CodeCheck {
+    Right(Box<RightCode>),
+    /// They can try another one.
+    Wrong(&'static str),
+    /// Not with this sign-in.
+    Over(&'static str),
+}
+
 /// What it took to sign in, besides a password or passkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Extra {
@@ -191,6 +234,18 @@ pub enum LoginOutcome {
         /// Error to display.
         error: Option<&'static str>,
     },
+    /// Ask for whatever comes after the password, without saying whether that
+    /// was right.
+    UndisclosedForm {
+        /// Flow handle.
+        pending_id: String,
+        /// Client display name.
+        client_name: String,
+        /// Error to display.
+        error: Option<&'static str>,
+        /// For anybody's passkey, not that of the account that was named.
+        passkey: Option<PasskeyRequest>,
+    },
     /// Signed in; show the passkey registration page.
     PasskeySetup {
         /// Flow handle.
@@ -225,6 +280,7 @@ pub(crate) enum Expect {
     EmailCode,
     Passkey,
     PasskeySetup,
+    Undisclosed,
 }
 
 impl Expect {
@@ -237,6 +293,10 @@ impl Expect {
                     LoginStage::SecondFactor { .. }
                 )
                 | (Self::EmailCode, LoginStage::EmailCode { .. })
+                | (
+                    Self::EmailCode | Self::Passkey | Self::Undisclosed,
+                    LoginStage::Undisclosed { .. }
+                )
                 | (Self::PasskeySetup, LoginStage::PasskeySetup { .. })
         )
     }
@@ -392,7 +452,10 @@ impl Provider {
                 return Ok(None);
             }
             p.stage = to.clone();
-            p.attempts = 0;
+            p.attempts = match (from, &to) {
+                (LoginStage::Undisclosed { tries, .. }, LoginStage::Password) => *tries,
+                _ => 0,
+            };
             p.webauthn_challenge = self.authority.challenge()?;
             match self.store.update_pending(p.clone()).await {
                 Ok(()) => {
@@ -476,8 +539,15 @@ impl Provider {
         flow_cookie: Option<&str>,
         visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
+        let visitor = visitor.into();
+        let turn = match self.turn(&form, flow_cookie, &visitor).await? {
+            Ok(turn) => turn,
+            Err(page) => return Ok(page),
+        };
+        // From here on it takes the same time for everybody. How long the wait
+        // was says nothing about the password.
         let started = std::time::Instant::now();
-        let out = self.password_step(form, flow_cookie, &visitor.into()).await;
+        let out = self.password_step(form, flow_cookie, &visitor, turn).await;
         self.pad_response(started).await;
         or_expired(out)
     }
@@ -497,7 +567,8 @@ impl Provider {
         or_expired(out)
     }
 
-    /// Handle the code from an e-mail.
+    /// Handle the code from an e-mail, or whatever was entered on the page that
+    /// doesn't say what is needed.
     pub async fn submit_email_code(
         &self,
         form: EmailCodeForm,
@@ -505,11 +576,55 @@ impl Provider {
         visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
         let started = std::time::Instant::now();
-        let out = self
-            .email_code_step(form, flow_cookie, &visitor.into())
-            .await;
+        let out = self.code_step(form, flow_cookie, &visitor.into()).await;
         self.pad_response(started).await;
         or_expired(out)
+    }
+
+    /// Wait until the password can be checked. Nothing is counted before that:
+    /// whoever is sent away can send the same page again.
+    async fn turn(
+        &self,
+        form: &PasswordForm,
+        flow_cookie: Option<&str>,
+        visitor: &Visitor,
+    ) -> Result<Result<Turn, LoginOutcome>, ProviderError> {
+        let Some(flow) = self.load_flow(&form.pending, flow_cookie).await? else {
+            return Ok(Err(LoginOutcome::Failed(MSG_EXPIRED)));
+        };
+        let user = self.user_named(&flow, &form.username).await?;
+        let known = user.as_ref().filter(|u| {
+            let browser = self.browser(u, visitor);
+            browser == Browser::Known
+        });
+        match self
+            .password_turn(known.map(|u| u.id), visitor.ip.as_deref())
+            .await
+        {
+            Ok(turn) => Ok(Ok(turn)),
+            Err(Busy) => {
+                self.not_checked(Entered {
+                    tenant: flow.tenant_id,
+                    name: &as_typed(form),
+                    is_account: user.is_some(),
+                    visitor,
+                });
+                let client_name = self.client_name(&flow.client_id).await?;
+                let page = self.password_form(&flow, client_name, Some(MSG_BUSY))?;
+                Ok(Err(page))
+            }
+        }
+    }
+
+    async fn user_named(
+        &self,
+        flow: &PendingAuthorization,
+        name: &str,
+    ) -> Result<Option<User>, ProviderError> {
+        Ok(match validate::username(name) {
+            Ok(name) => self.store.user_by_username(flow.tenant_id, &name).await?,
+            Err(_) => None,
+        })
     }
 
     async fn password_step(
@@ -517,6 +632,7 @@ impl Provider {
         form: PasswordForm,
         flow_cookie: Option<&str>,
         visitor: &Visitor,
+        turn: Turn,
     ) -> Result<LoginOutcome, ProviderError> {
         let ip = visitor.ip.clone();
         let now = self.now();
@@ -527,6 +643,8 @@ impl Provider {
             Ok(a) => (a.flow, a.challenge),
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
+        let as_typed = as_typed(&form);
+        let user = self.user_named(&pending, &form.username).await?;
         let readable = Passwords {
             password: form.password,
             new_password: None,
@@ -536,13 +654,15 @@ impl Provider {
         let client_name = self.client_name(&pending.client_id).await?;
         let policy = self.config.lockout;
 
-        let user = match validate::username(&form.username) {
-            Ok(u) => self.store.user_by_username(pending.tenant_id, &u).await?,
-            Err(_) => None,
-        };
         let browser = user
             .as_ref()
             .map_or(Browser::New, |u| self.browser(u, visitor));
+        let entered = Entered {
+            tenant: pending.tenant_id,
+            name: &as_typed,
+            is_account: user.is_some(),
+            visitor,
+        };
         let event = |actor: String, outcome| {
             Event::new(actor, "auth.password", outcome)
                 .tenant(pending.tenant_id)
@@ -553,15 +673,19 @@ impl Provider {
                 .detail("sent", sent)
                 .detail("browser", in_words(browser))
         };
-        let as_typed = || form.username.chars().take(64).collect::<String>();
         if browser == Browser::New
             && let Some((reason, message)) = self.closed_to_new_browsers(&typed, visitor)
         {
             // Nobody finds out whether the password is right.
-            self.record(event(as_typed(), Outcome::Denied).detail("reason", reason))?;
+            self.record(event(as_typed.clone(), Outcome::Denied).detail("reason", reason))?;
+            self.not_checked(entered);
             let page = self.password_form(&pending, client_name, Some(message))?;
             return self.after_failure(&pending, page).await;
         }
+        // During an attack, new browsers don't either. Decided now, so that it
+        // doesn't depend on what comes out.
+        let undisclosed = browser == Browser::New && self.under_attack();
+        let found = user.as_ref().map(|u| u.id);
 
         // Who can't sign in, whatever the password is. The authority says so for
         // accounts that are off: it may be a decoy.
@@ -582,7 +706,7 @@ impl Provider {
         // reveal which it was.
         let subject = user.as_ref().filter(|_| counted);
         let flow = &pending.flow_fingerprint;
-        let checked = self.check_password(subject, Which::Current, typed, flow, ip.clone());
+        let checked = self.check_password(subject, typed, flow, ip.clone(), browser, turn);
         let checked = checked.await?;
 
         if matches!(&checked, Err(why) if why == UNREADABLE) {
@@ -590,7 +714,7 @@ impl Provider {
             if let Some(user) = subject {
                 self.store.release_login_attempt(user.id, browser).await?;
             }
-            self.record(event(as_typed(), Outcome::Failure).detail("reason", UNREADABLE))?;
+            self.record(event(as_typed, Outcome::Failure).detail("reason", UNREADABLE))?;
             let page = self.password_form(&pending, client_name, Some(MSG_OLD_PAGE))?;
             return self.after_failure(&pending, page).await;
         }
@@ -604,7 +728,7 @@ impl Provider {
             (user, checked) => {
                 let actor = match &user {
                     Some(u) => u.id.to_string(),
-                    None => as_typed(),
+                    None => as_typed.clone(),
                 };
                 let reason = checked.err().unwrap_or_default();
                 self.record(event(actor, Outcome::Failure).detail("reason", &reason))?;
@@ -612,24 +736,27 @@ impl Provider {
                     self.tell_that_it_is_off(user, visitor).await;
                 }
                 if let Some(u) = user.filter(|_| counted) {
-                    let updated = self
-                        .store
-                        .fail_login_attempt(u.id, browser, now, &policy)
+                    self.has_failed(&u, browser, Wrong::Password, visitor)
                         .await?;
-                    if updated.is_some_and(|u| u.is_locked(browser, now)) {
-                        self.record(
-                            Event::new(u.id.to_string(), "auth.lockout", Outcome::Denied)
-                                .tenant(u.tenant_id)
-                                .ip(ip.clone())
-                                .detail("browser", in_words(browser)),
-                        )?;
-                    }
                 }
                 if browser == Browser::New {
-                    self.wrong_password(pending.tenant_id, &as_typed(), ip.as_deref())?;
+                    self.wrong_password(entered)?;
                 }
-                if reason == DECOY {
-                    self.caught(ip.as_deref())?;
+                match reason.as_str() {
+                    REPEATED => self.is_attack(sign::SAME_PASSWORD)?,
+                    DECOY => self.caught_with_account(ip.as_deref())?,
+                    // Wrong ones may come from a list of usual names. This one
+                    // was left somewhere, and somebody has been there.
+                    DECOY_BUT_RIGHT => {
+                        self.caught_with_account(ip.as_deref())?;
+                        self.is_attack(sign::DECOY)?;
+                    }
+                    _ => {}
+                }
+                if undisclosed {
+                    return self
+                        .say_nothing(&pending, client_name, found, None, None)
+                        .await;
                 }
                 let page = self.password_form(&pending, client_name, Some(MSG_BAD_CREDENTIALS))?;
                 return self.after_failure(&pending, page).await;
@@ -638,8 +765,24 @@ impl Provider {
 
         self.record(event(user.id.to_string(), Outcome::Success))?;
         let ticket = checked.ticket;
-        self.flag_breached_password(&user, checked.leak, visitor)
-            .await?;
+        let leaked = {
+            let (this, user, visitor) = (self.clone(), user.clone(), visitor.clone());
+            async move {
+                this.flag_breached_password(&user, checked.leak, &visitor)
+                    .await
+            }
+        };
+        if undisclosed {
+            // Asking somebody else can take a while, and only for a password
+            // that is right.
+            tokio::spawn(async move {
+                if let Err(e) = leaked.await {
+                    tracing::error!(error = %e, "cannot look up a password");
+                }
+            });
+        } else {
+            leaked.await?;
+        }
         if let Some(new_hash) = checked.upgraded {
             let proof = Proof::Ticket {
                 ticket: ticket.clone(),
@@ -647,87 +790,213 @@ impl Provider {
             };
             self.upgrade_hash(&user, new_hash, proof).await?;
         }
-        if user.mfa.enabled() {
-            // Give the attempt back but keep earlier failures: counters are
-            // only reset once *all* factors pass, so a password holder cannot
-            // reset them between TOTP guesses.
-            self.store.release_login_attempt(user.id, browser).await?;
-            let next = LoginStage::SecondFactor {
-                user_id: user.id,
-                password_at: now,
-                ticket,
-            };
-            return Ok(
-                match self.advance(&pending.id, &pending.stage, next).await? {
-                    Some(flow) => self.second_factor_form(&flow, client_name, &user, None),
-                    None => LoginOutcome::Failed(MSG_EXPIRED),
-                },
-            );
+        let beyond = if user.mfa.enabled() {
+            Beyond::SecondFactor
+        } else {
+            self.beyond_the_password(&user, browser, undisclosed)
+        };
+        if browser == Browser::New && beyond != Beyond::Nothing {
+            // If they stop here, somebody has a password that isn't theirs.
+            let was_told = beyond == Beyond::Code;
+            let until = pending.expires_at;
+            self.watch
+                .got_this_far(user.id, visitor, was_told, until, now);
         }
-        match self.beyond_the_password(&user, browser) {
-            Beyond::Nothing => {}
+        match beyond {
+            Beyond::Nothing => {
+                self.store
+                    .record_login_success(user.id, browser, now)
+                    .await?;
+                self.finish_sign_in(&pending, &user, ticket, Extra::Nothing, visitor)
+                    .await
+            }
+            Beyond::SecondFactor => {
+                // Give the attempt back but keep earlier failures: counters are
+                // only reset once *all* factors pass, so a password holder cannot
+                // reset them between TOTP guesses.
+                self.store.release_login_attempt(user.id, browser).await?;
+                if undisclosed {
+                    return self
+                        .say_nothing(&pending, client_name, found, Some(ticket), None)
+                        .await;
+                }
+                let next = LoginStage::SecondFactor {
+                    user_id: user.id,
+                    password_at: now,
+                    ticket,
+                };
+                Ok(
+                    match self.advance(&pending.id, &pending.stage, next).await? {
+                        Some(flow) => self.second_factor_form(&flow, client_name, &user, None),
+                        None => LoginOutcome::Failed(MSG_EXPIRED),
+                    },
+                )
+            }
             Beyond::Code => {
                 self.store.release_login_attempt(user.id, browser).await?;
-                return self
-                    .send_code(&pending, client_name, &user, ticket, flow_cookie, visitor)
+                let code = random_code();
+                let kept = code_fingerprint(flow_cookie, &code);
+                let page = if undisclosed {
+                    self.say_nothing(&pending, client_name, found, Some(ticket), Some(kept))
+                        .await?
+                } else {
+                    let next = LoginStage::EmailCode {
+                        user_id: user.id,
+                        password_at: now,
+                        ticket,
+                        code: kept,
+                    };
+                    match self.advance(&pending.id, &pending.stage, next).await? {
+                        Some(flow) => LoginOutcome::EmailCodeForm {
+                            pending_id: flow.id,
+                            client_name,
+                            error: None,
+                        },
+                        None => return Ok(LoginOutcome::Failed(MSG_EXPIRED)),
+                    }
+                };
+                // Anybody can have the password. Whoever gets the account's mail
+                // can go on.
+                self.alert(&user, AlertKind::SignInCode { code }, visitor)
                     .await;
+                Ok(page)
             }
             Beyond::NoWay => {
-                self.store.release_login_attempt(user.id, browser).await?;
-                self.record(
+                let refused = if self.store.hold_back(user.id, now).await? {
                     Event::new(user.id.to_string(), "auth.held_back", Outcome::Denied)
                         .tenant(user.tenant_id)
-                        .ip(ip)
-                        .detail("client_id", &pending.client_id),
-                )?;
+                        .ip(ip.clone())
+                        .detail("username", &user.username)
+                        .detail("client_id", &pending.client_id)
+                } else {
+                    // Administrators know already.
+                    event(user.id.to_string(), Outcome::Denied).detail("reason", "held_back")
+                };
+                self.record(refused)?;
+                if undisclosed {
+                    return self
+                        .say_nothing(&pending, client_name, found, None, None)
+                        .await;
+                }
                 let page = self.password_form(&pending, client_name, Some(MSG_HELD_BACK))?;
-                return self.after_failure(&pending, page).await;
+                self.after_failure(&pending, page).await
             }
         }
-        self.store
-            .record_login_success(user.id, browser, now)
-            .await?;
-        self.finish_sign_in(&pending, &user, ticket, Extra::Nothing, visitor)
-            .await
     }
 
-    /// The password was right, but anybody can have it. Whoever gets the
-    /// account's mail can go on.
-    async fn send_code(
+    /// An attempt has failed: count it, and tell the owner if somebody who has
+    /// the password is trying codes. Returns whether nobody can go on for now.
+    async fn has_failed(
+        &self,
+        user: &User,
+        browser: Browser,
+        wrong: Wrong,
+        visitor: &Visitor,
+    ) -> Result<bool, ProviderError> {
+        let (now, policy) = (self.now(), self.config.lockout);
+        let updated = self
+            .store
+            .fail_login_attempt(user.id, browser, wrong, now, &policy)
+            .await?;
+        let Some(after) = updated.filter(|u| u.is_locked(browser, now)) else {
+            return Ok(false);
+        };
+        let had_codes = after.is_locked_for_codes(browser, now);
+        self.record(
+            Event::new(user.id.to_string(), "auth.lockout", Outcome::Denied)
+                .tenant(user.tenant_id)
+                .ip(visitor.ip.clone())
+                .detail("browser", in_words(browser))
+                .detail("wrong_codes", had_codes),
+        )?;
+        if had_codes {
+            // Whatever the last one was: a password in between must not keep
+            // this a secret.
+            self.alert(user, AlertKind::SecondFactorLockout, visitor)
+                .await;
+            self.watch.got_further(user.id, visitor);
+            if browser == Browser::New {
+                self.wrong_password(Entered {
+                    tenant: user.tenant_id,
+                    name: &user.username,
+                    is_account: true,
+                    visitor,
+                })?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The page that everybody gets for a password in a new browser during an
+    /// attack, right or wrong. With a `ticket`, there is a way to go on.
+    async fn say_nothing(
         &self,
         flow: &PendingAuthorization,
         client_name: String,
-        user: &User,
-        ticket: String,
-        flow_cookie: Option<&str>,
-        visitor: &Visitor,
+        user_id: Option<UserId>,
+        ticket: Option<String>,
+        code: Option<String>,
     ) -> Result<LoginOutcome, ProviderError> {
-        let code = random_code();
-        let next = LoginStage::EmailCode {
-            user_id: user.id,
+        let next = LoginStage::Undisclosed {
+            user_id,
             password_at: self.now(),
             ticket,
-            code: code_fingerprint(flow_cookie, &code),
+            code,
+            tries: flow.attempts,
         };
-        let Some(flow) = self.advance(&flow.id, &flow.stage, next).await? else {
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-        };
-        self.alert(user, AlertKind::SignInCode { code }, visitor)
-            .await;
-        Ok(LoginOutcome::EmailCodeForm {
-            pending_id: flow.id,
-            client_name,
-            error: None,
+        Ok(match self.advance(&flow.id, &flow.stage, next).await? {
+            Some(flow) => self.undisclosed_form(&flow, client_name, None),
+            None => LoginOutcome::Failed(MSG_EXPIRED),
         })
     }
 
-    async fn email_code_step(
+    pub(crate) fn undisclosed_form(
+        &self,
+        flow: &PendingAuthorization,
+        client_name: String,
+        error: Option<&'static str>,
+    ) -> LoginOutcome {
+        LoginOutcome::UndisclosedForm {
+            pending_id: flow.id.clone(),
+            client_name,
+            error,
+            passkey: self.any_passkey_request(flow),
+        }
+    }
+
+    /// Back to the password, from the page that doesn't say whether it was right.
+    pub async fn start_again(
+        &self,
+        form: AgainForm,
+        flow_cookie: Option<&str>,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let attempt = self
+            .reserve_flow_attempt(&form.pending, flow_cookie, Expect::Undisclosed)
+            .await?;
+        let flow = match attempt {
+            Ok(attempt) => attempt.flow,
+            Err(msg) => return Ok(LoginOutcome::Failed(msg)),
+        };
+        if let LoginStage::Undisclosed { tries, .. } = flow.stage
+            && tries >= self.config.max_attempts_per_login
+        {
+            self.store.take_pending(&flow.id).await?;
+            return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
+        }
+        let first = LoginStage::Password;
+        let Some(flow) = self.advance(&flow.id, &flow.stage, first).await? else {
+            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        };
+        let client_name = self.client_name(&flow.client_id).await?;
+        self.password_form(&flow, client_name, None)
+    }
+
+    async fn code_step(
         &self,
         form: EmailCodeForm,
         flow_cookie: Option<&str>,
         visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
-        let now = self.now();
         let pending = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::EmailCode)
             .await?
@@ -735,15 +1004,114 @@ impl Provider {
             Ok(a) => a.flow,
             Err(msg) => return Ok(LoginOutcome::Failed(msg)),
         };
-        let LoginStage::EmailCode {
-            user_id,
-            password_at,
+        match pending.stage.clone() {
+            LoginStage::EmailCode {
+                user_id,
+                password_at,
+                ticket,
+                code,
+            } => {
+                let after = AfterPassword {
+                    user_id,
+                    password_at,
+                    ticket,
+                };
+                let checked = self
+                    .check_email_code(&pending, after, &code, &form.code, flow_cookie, visitor)
+                    .await?;
+                match checked {
+                    CodeCheck::Right(right) => self.finish_with(&pending, *right, visitor).await,
+                    CodeCheck::Wrong(message) => {
+                        let page = LoginOutcome::EmailCodeForm {
+                            client_name: self.client_name(&pending.client_id).await?,
+                            pending_id: pending.id.clone(),
+                            error: Some(message),
+                        };
+                        self.after_failure(&pending, page).await
+                    }
+                    CodeCheck::Over(message) => {
+                        self.store.take_pending(&pending.id).await?;
+                        Ok(LoginOutcome::Failed(message))
+                    }
+                }
+            }
+            LoginStage::Undisclosed {
+                user_id,
+                password_at,
+                ticket,
+                code,
+                ..
+            } => {
+                let after = user_id.zip(ticket).map(|(user_id, ticket)| AfterPassword {
+                    user_id,
+                    password_at,
+                    ticket,
+                });
+                let checked = match (after, code) {
+                    (Some(after), Some(code)) => {
+                        self.check_email_code(
+                            &pending,
+                            after,
+                            &code,
+                            &form.code,
+                            flow_cookie,
+                            visitor,
+                        )
+                        .await?
+                    }
+                    (Some(after), None) => {
+                        self.check_second_factor(&pending, after, &form.code, visitor)
+                            .await?
+                    }
+                    (None, _) => {
+                        let actor = user_id.map_or("unknown".into(), |id| id.to_string());
+                        self.record(
+                            Event::new(actor, "auth.code_for_nothing", Outcome::Failure)
+                                .tenant(pending.tenant_id)
+                                .ip(visitor.ip.clone())
+                                .detail("client_id", &pending.client_id),
+                        )?;
+                        CodeCheck::Wrong(MSG_BAD_CODE)
+                    }
+                };
+                if let CodeCheck::Right(right) = checked {
+                    return self.finish_with(&pending, *right, visitor).await;
+                }
+                // Whatever was wrong, and also if there is no way to go on.
+                let client_name = self.client_name(&pending.client_id).await?;
+                let page = self.undisclosed_form(&pending, client_name, Some(MSG_BAD_CODE));
+                self.after_failure(&pending, page).await
+            }
+            _ => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
+        }
+    }
+
+    async fn finish_with(
+        &self,
+        pending: &PendingAuthorization,
+        right: RightCode,
+        visitor: &Visitor,
+    ) -> Result<LoginOutcome, ProviderError> {
+        let RightCode {
+            user,
             ticket,
-            code,
-        } = pending.stage.clone()
-        else {
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-        };
+            extra,
+        } = right;
+        self.finish_sign_in(pending, &user, ticket, extra, visitor)
+            .await
+    }
+
+    async fn check_email_code(
+        &self,
+        pending: &PendingAuthorization,
+        after: AfterPassword,
+        code: &str,
+        typed: &Secret,
+        flow_cookie: Option<&str>,
+        visitor: &Visitor,
+    ) -> Result<CodeCheck, ProviderError> {
+        let now = self.now();
+        let user_id = after.user_id;
         // Whoever has the password must not get to try codes without end, by
         // signing in again and again.
         let (policy, new) = (self.config.lockout, Browser::New);
@@ -752,54 +1120,41 @@ impl Provider {
             .reserve_login_attempt(user_id, new, now, &policy)
             .await?;
         if gate != LoginGate::Reserved {
-            self.store.take_pending(&pending.id).await?;
-            return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
+            return Ok(CodeCheck::Over(MSG_TOO_MANY));
         }
         let user = self.store.user(user_id).await?;
-        let Some(user) = user.filter(|u| u.is_active() && self.still_counts(u, password_at)) else {
-            self.store.take_pending(&pending.id).await?;
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        let counts = |u: &User| u.is_active() && self.still_counts(u, after.password_at);
+        let Some(user) = user.filter(counts) else {
+            return Ok(CodeCheck::Over(MSG_EXPIRED));
         };
-        let event = |action: &str, outcome| {
-            Event::new(user_id.to_string(), action, outcome)
+        let event = |outcome| {
+            Event::new(user_id.to_string(), "auth.email_code", outcome)
                 .tenant(pending.tenant_id)
                 .ip(visitor.ip.clone())
+                .detail("client_id", &pending.client_id)
         };
-        let typed: Secret = form
-            .code
+        let typed: Secret = typed
             .chars()
             .filter(char::is_ascii_digit)
             .collect::<String>()
             .into();
         let typed = code_fingerprint(flow_cookie, &typed);
         if !hash::ct_eq(typed.as_bytes(), code.as_bytes()) {
-            self.record(
-                event("auth.email_code", Outcome::Failure)
-                    .detail("client_id", &pending.client_id)
-                    .detail("reason", "bad_code"),
-            )?;
-            let updated = self
-                .store
-                .fail_login_attempt(user_id, new, now, &policy)
-                .await?;
-            if updated.is_some_and(|u| u.is_locked(new, now)) {
-                self.record(event("auth.lockout", Outcome::Denied))?;
-                self.store.take_pending(&pending.id).await?;
-                return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
-            }
-            let page = LoginOutcome::EmailCodeForm {
-                client_name: self.client_name(&pending.client_id).await?,
-                pending_id: pending.id.clone(),
-                error: Some(MSG_BAD_EMAIL_CODE),
-            };
-            return self.after_failure(&pending, page).await;
+            self.record(event(Outcome::Failure).detail("reason", "bad_code"))?;
+            let is_locked = self.has_failed(&user, new, Wrong::Code, visitor).await?;
+            return Ok(if is_locked {
+                CodeCheck::Over(MSG_TOO_MANY)
+            } else {
+                CodeCheck::Wrong(MSG_BAD_EMAIL_CODE)
+            });
         }
-        self.record(
-            event("auth.email_code", Outcome::Success).detail("client_id", &pending.client_id),
-        )?;
+        self.record(event(Outcome::Success))?;
         self.store.record_login_success(user_id, new, now).await?;
-        self.finish_sign_in(&pending, &user, ticket, Extra::EmailCode, visitor)
-            .await
+        Ok(CodeCheck::Right(Box::new(RightCode {
+            user,
+            ticket: after.ticket,
+            extra: Extra::EmailCode,
+        })))
     }
 
     async fn second_factor_step(
@@ -808,8 +1163,6 @@ impl Provider {
         flow_cookie: Option<&str>,
         visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
-        let ip = visitor.ip.clone();
-        let now = self.now();
         let pending = match self
             .reserve_flow_attempt(&form.pending, flow_cookie, Expect::SecondFactor)
             .await?
@@ -825,7 +1178,41 @@ impl Provider {
         else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
+        let after = AfterPassword {
+            user_id,
+            password_at,
+            ticket,
+        };
+        let checked = self.check_second_factor(&pending, after, &form.code, visitor);
+        match checked.await? {
+            CodeCheck::Right(right) => self.finish_with(&pending, *right, visitor).await,
+            CodeCheck::Wrong(message) => {
+                let Some(user) = self.store.user(user_id).await? else {
+                    return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+                };
+                let client_name = self.client_name(&pending.client_id).await?;
+                let page = self.second_factor_form(&pending, client_name, &user, Some(message));
+                self.after_failure(&pending, page).await
+            }
+            CodeCheck::Over(message) => {
+                self.store.take_pending(&pending.id).await?;
+                Ok(LoginOutcome::Failed(message))
+            }
+        }
+    }
+
+    /// A code from an authenticator app, or a recovery code.
+    async fn check_second_factor(
+        &self,
+        pending: &PendingAuthorization,
+        after: AfterPassword,
+        code: &Secret,
+        visitor: &Visitor,
+    ) -> Result<CodeCheck, ProviderError> {
+        let ip = visitor.ip.clone();
+        let now = self.now();
         let policy = self.config.lockout;
+        let user_id = after.user_id;
         let user = self.store.user(user_id).await?;
         let browser = user.map_or(Browser::New, |u| self.browser(&u, visitor));
         match self
@@ -834,29 +1221,23 @@ impl Provider {
             .await?
         {
             LoginGate::Reserved => {}
-            LoginGate::Locked => {
-                self.store.take_pending(&pending.id).await?;
-                return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
-            }
-            LoginGate::NoSuchUser => {
-                self.store.take_pending(&pending.id).await?;
-                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
-            }
+            LoginGate::Locked => return Ok(CodeCheck::Over(MSG_TOO_MANY)),
+            LoginGate::NoSuchUser => return Ok(CodeCheck::Over(MSG_EXPIRED)),
         }
         // Load *after* reserving so the version is current for the write below.
         let user = self.store.user(user_id).await?;
-        let Some(mut user) =
-            user.filter(|u| u.is_active() && u.mfa.enabled() && self.still_counts(u, password_at))
-        else {
-            self.store.take_pending(&pending.id).await?;
-            return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+        let counts =
+            |u: &User| u.is_active() && u.mfa.enabled() && self.still_counts(u, after.password_at);
+        let Some(mut user) = user.filter(counts) else {
+            return Ok(CodeCheck::Over(MSG_EXPIRED));
         };
-        let client_name = self.client_name(&pending.client_id).await?;
 
-        let (code, flow) = (form.code.to_string(), pending.flow_fingerprint.clone());
-        let (checked, method) = if recovery::looks_like_recovery_code(&form.code) {
+        let (typed, flow) = (code.to_string(), pending.flow_fingerprint.clone());
+        let (checked, method) = if recovery::looks_like_recovery_code(code) {
             let before = Box::new(user.clone());
-            let used = self.authority.use_recovery_code(before, code, ticket, flow);
+            let used = self
+                .authority
+                .use_recovery_code(before, typed, after.ticket, flow, browser);
             let used = wrong_or(used)?.map(|used| {
                 user = *used.user;
                 used.ticket
@@ -868,7 +1249,10 @@ impl Provider {
             (Err("passkey_required".into()), "totp")
         } else {
             let account = Box::new(user.clone());
-            let accepted = self.authority.check_totp(account, code, Some(ticket), flow);
+            let ticket = Some(after.ticket);
+            let accepted = self
+                .authority
+                .check_totp(account, typed, ticket, flow, browser);
             let accepted = wrong_or(accepted)?.map(|accepted| {
                 if let Some(app) = user.mfa.totp.as_mut() {
                     app.last_used_step = Some(accepted.step);
@@ -895,24 +1279,14 @@ impl Provider {
                     MSG_BAD_CODE
                 };
                 self.record(event(Outcome::Failure).detail("reason", reason))?;
-                let locked = self
-                    .store
-                    .fail_login_attempt(user_id, browser, now, &policy)
-                    .await?
-                    .is_some_and(|u| u.is_locked(browser, now));
-                if locked {
-                    self.record(
-                        Event::new(user_id.to_string(), "auth.lockout", Outcome::Denied)
-                            .tenant(pending.tenant_id)
-                            .ip(ip.clone()),
-                    )?;
-                    self.alert(&user, AlertKind::SecondFactorLockout, visitor)
-                        .await;
-                    self.store.take_pending(&pending.id).await?;
-                    return Ok(LoginOutcome::Failed(MSG_TOO_MANY));
-                }
-                let page = self.second_factor_form(&pending, client_name, &user, Some(message));
-                return self.after_failure(&pending, page).await;
+                let is_locked = self
+                    .has_failed(&user, browser, Wrong::Code, visitor)
+                    .await?;
+                return Ok(if is_locked {
+                    CodeCheck::Over(MSG_TOO_MANY)
+                } else {
+                    CodeCheck::Wrong(message)
+                });
             }
         };
 
@@ -925,7 +1299,7 @@ impl Provider {
             Ok(user) => user,
             Err(ProviderError::Store(StoreError::Conflict(_))) => {
                 self.record(event(Outcome::Denied).detail("reason", "concurrent_use"))?;
-                return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+                return Ok(CodeCheck::Over(MSG_EXPIRED));
             }
             Err(e) => return Err(e),
         };
@@ -948,8 +1322,11 @@ impl Provider {
             },
             _ => Extra::Nothing,
         };
-        self.finish_sign_in(&pending, &user, ticket, extra, visitor)
-            .await
+        Ok(CodeCheck::Right(Box::new(RightCode {
+            user,
+            ticket,
+            extra,
+        })))
     }
 
     /// Every factor has passed, as `ticket` proves. Either go on to the passkey page, or issue a

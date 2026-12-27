@@ -15,7 +15,7 @@ use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
     Attempts, AuthCode, Browser, ChangeRequest, ClientKind, LastUse, LoginStage, OAuthClient,
     Opening, Passkey, PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User,
-    UserStatus,
+    UserStatus, Wrong,
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
@@ -35,6 +35,8 @@ where
     user_round_trip(make().await).await;
     idle_users(make().await).await;
     counters(make().await).await;
+    wrong_codes(make().await).await;
+    held_back(make().await).await;
     roles(make().await).await;
     clients(make().await).await;
     pending(make().await).await;
@@ -44,6 +46,7 @@ where
     purge(make().await).await;
     concurrent_single_use(make().await).await;
     concurrent_reservations(make().await).await;
+    concurrently_held_back(make().await).await;
     concurrent_updates(make().await).await;
     make().await.ping().await.unwrap();
 }
@@ -245,6 +248,10 @@ async fn user_round_trip(s: S) {
         signature: "c2ln".into(),
     });
     u.warned_of = 18;
+    u.attempts.wrong_codes = 1;
+    u.known_attempts.code_lockouts = 2;
+    u.held_back = Some(19);
+    u.told_of_password = 20;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
 }
@@ -322,7 +329,10 @@ async fn counters(s: S) {
     // other one.
     for from in [Browser::New, Browser::Known] {
         let reserve = async |now| s.reserve_login_attempt(u.id, from, now, &p).await.unwrap();
-        let fail = async || s.fail_login_attempt(u.id, from, 11, &p).await.unwrap();
+        let fail = async || {
+            let failed = s.fail_login_attempt(u.id, from, Wrong::Password, 11, &p);
+            failed.await.unwrap()
+        };
         let load = async || s.user(u.id).await.unwrap().unwrap();
         let counted = |user: &User| match from {
             Browser::New => user.attempts.clone(),
@@ -354,9 +364,66 @@ async fn counters(s: S) {
         let nobody = UserId::generate();
         let gate = s.reserve_login_attempt(nobody, from, 1, &p).await.unwrap();
         assert_eq!(gate, LoginGate::NoSuchUser);
-        let failed = s.fail_login_attempt(nobody, from, 1, &p).await.unwrap();
+        let failed = s.fail_login_attempt(nobody, from, Wrong::Code, 1, &p);
+        let failed = failed.await.unwrap();
         assert!(failed.is_none());
     }
+}
+
+/// Whoever tries one code after the other has to wait longer each time.
+async fn wrong_codes(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    let p = LockoutPolicy {
+        max_failures: 2,
+        lock_secs: 60,
+    };
+    let new = Browser::New;
+    let mut now = 10;
+    for pause in [60, 60, 60, 3600] {
+        let mut last = None;
+        for wrong in [Wrong::Code, Wrong::Password] {
+            let gate = s.reserve_login_attempt(u.id, new, now, &p);
+            assert_eq!(gate.await.unwrap(), LoginGate::Reserved);
+            last = s
+                .fail_login_attempt(u.id, new, wrong, now, &p)
+                .await
+                .unwrap();
+        }
+        let last = last.unwrap();
+        assert!(last.is_locked_for_codes(new, now));
+        assert_eq!(last.attempts.locked_until, Some(now + pause));
+        let stored = s.user(u.id).await.unwrap().unwrap();
+        assert_eq!(stored.attempts, last.attempts);
+        now += pause;
+    }
+}
+
+async fn held_back(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    let p = LockoutPolicy::default();
+    for (now, is_new) in [(10, true), (11, false)] {
+        let gate = s.reserve_login_attempt(u.id, Browser::New, now, &p);
+        assert_eq!(gate.await.unwrap(), LoginGate::Reserved);
+        assert_eq!(s.hold_back(u.id, now).await.unwrap(), is_new);
+        let after = s.user(u.id).await.unwrap().unwrap();
+        assert_eq!(after.held_back, Some(10));
+        assert_eq!(after.attempts, Attempts::default(), "the attempt is back");
+    }
+    // Somebody with another new browser says nothing about it. The owner does.
+    let held_back = async || s.user(u.id).await.unwrap().unwrap().held_back;
+    s.record_login_success(u.id, Browser::New, 12)
+        .await
+        .unwrap();
+    assert_eq!(held_back().await, Some(10));
+    s.record_login_success(u.id, Browser::Known, 13)
+        .await
+        .unwrap();
+    assert_eq!(held_back().await, None);
+    assert!(!s.hold_back(UserId::generate(), 1).await.unwrap());
 }
 
 async fn roles(s: S) {
@@ -689,6 +756,23 @@ async fn concurrent_reservations(s: S) {
     assert_eq!(reserved, 5, "never more checks in flight than the budget");
     let user = s.user(u.id).await.unwrap().unwrap();
     assert_eq!(user.attempts.pending_attempts, 5);
+}
+
+/// Administrators hear of it once.
+async fn concurrently_held_back(s: S) {
+    let t = with_tenant(&s, "acme").await;
+    let u = User::new(t.id, "alice".into(), 1);
+    s.create_user(u.clone()).await.unwrap();
+    let hold_back = |n: u64| {
+        let s = s.clone();
+        tokio::spawn(async move { s.hold_back(u.id, 10 + n).await.unwrap() })
+    };
+    let tasks: Vec<_> = (0..16).map(hold_back).collect();
+    let mut news = 0;
+    for t in tasks {
+        news += usize::from(t.await.unwrap());
+    }
+    assert_eq!(news, 1);
 }
 
 async fn concurrent_updates(s: S) {

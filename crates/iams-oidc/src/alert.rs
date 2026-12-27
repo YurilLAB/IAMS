@@ -73,6 +73,10 @@ pub enum AlertKind {
     },
     /// The right password, then too many wrong second factors.
     SecondFactorLockout,
+    /// The right password in a new browser, and nothing after that.
+    StoppedAfterPassword,
+    /// Signed in, then too many wrong passwords or codes for a change.
+    ProofLockout,
     /// The password is on a list of leaked passwords.
     BreachedPassword,
     /// The password was changed.
@@ -140,6 +144,8 @@ impl AlertKind {
             Self::SignInCode { .. } => "sign_in_code",
             Self::RecoveryCodeUsed { .. } => RECOVERY_CODE_USED,
             Self::SecondFactorLockout => "second_factor_lockout",
+            Self::StoppedAfterPassword => "stopped_after_password",
+            Self::ProofLockout => "proof_lockout",
             Self::BreachedPassword => "breached_password",
             Self::PasswordChanged => "password_changed",
             Self::PasskeyAdded { .. } => "passkey_added",
@@ -270,6 +276,13 @@ pub(crate) fn is_suspect(added_at: u64, alert_at: u64) -> bool {
 /// Per account, so the store does not link accounts sharing a browser.
 fn device_fingerprint(user: UserId, cookie: &str) -> String {
     hash::fingerprint(&format!("iams-device:{user}:{cookie}"))
+}
+
+/// Forget every browser that `user` has signed in with but this one.
+fn keep_only(user: &mut User, cookie: Option<&str>) {
+    let this = cookie.map(|cookie| device_fingerprint(user.id, cookie));
+    let is_this = |fingerprint: &str| this.as_deref() == Some(fingerprint);
+    user.known_devices.retain(|d| is_this(&d.fingerprint));
 }
 
 fn methods(user: &User) -> Vec<SignInMethod> {
@@ -439,8 +452,10 @@ impl Provider {
             let mut user = link.user.clone();
             // Includes tokens issued within this very second.
             user.revoke_access_tokens(self.now().saturating_add(1));
-            // The intruder's browser may be among them.
-            user.known_devices.clear();
+            // The intruder's browser may be among them. The one that this comes
+            // from stays if it was known: without any, strangers could keep the
+            // owner out from now on, just by typing wrong passwords.
+            keep_only(&mut user, visitor.device.as_deref());
             let proof = Proof::Link {
                 token: token.to_string(),
                 ticket: None,
@@ -539,6 +554,12 @@ impl Provider {
             user.password_hash = Some(hash.clone());
             user.previous_password = None;
             user.known_devices.clear();
+            // Whoever is here has the owner's mail and password, which is what it
+            // takes to sign in with a new browser. Without one that is known,
+            // strangers could keep them out.
+            if let Some(cookie) = &visitor.device {
+                user.remember_device(&device_fingerprint(id, cookie), now);
+            }
             user.alert_links_after = now;
             user.link_proofs = LinkProofs::default();
             // An intruder guessing passwords must not keep the owner out.

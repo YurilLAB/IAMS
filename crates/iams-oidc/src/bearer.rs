@@ -159,7 +159,7 @@ impl Provider {
         let claims = match self.verify_access_token(token) {
             Ok(c) => c,
             Err(e) => {
-                self.is_decoy(token, sender.ip.as_deref())?;
+                self.is_decoy(token, &sender)?;
                 return Ok(Err(BearerError::InvalidToken(e)));
             }
         };

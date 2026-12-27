@@ -23,7 +23,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
-| **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, and reacts within seconds by itself: new browsers then need more than a password, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
+| **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, quickly or over hours, and reacts within seconds by itself: new browsers then need more than a password and aren't told whether it was right, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
 | **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
@@ -53,10 +53,15 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
   dummy Argon2 verification.
 - **Lockout holds under parallel attack.** Attempts are reserved atomically
   *before* a credential is checked, so a burst of parallel guesses gets no more
-  verdicts than the lockout budget. Every sign-in submission also takes a
-  minimum time, so latency can't reveal which accounts exist.
+  verdicts than the lockout budget. They count even if whoever sent them hangs up
+  before the answer. Every sign-in submission also takes a minimum time, so latency
+  can't reveal which accounts exist.
 - **Strangers can't lock anybody out.** Browsers that an account has used before
-  have tries of their own. A browser that is new to it needs more than a password.
+  have tries of their own, and go first when more passwords arrive than the server
+  can check. A browser that is new to it needs more than a password.
+- **Other sites can't use your visitors.** A page somewhere else can't have the
+  browsers of the people who look at it open or send anything here in their name, except
+  the way applications do it.
 - **MFA can't be brute-forced around.** TOTP failures count toward account
   lockout, lockout counters only reset after *all* factors pass, and changing
   MFA needs a recent sign-in (a stolen or refreshed token isn't enough).
@@ -168,7 +173,9 @@ iams test-email -c iams.toml --to you@acme.example
 | Code to sign in | Someone entered the right password in a browser this account hasn't used before, and the account has no second factor. The code is in the message (see [below](#when-somebody-attacks)) |
 | New sign-in | Someone signs in from a browser this account hasn't used before, in any other way (`sign_in_alerts = "every"` for all sign-ins, `"off"` for none) |
 | Recovery code used | Always, with how many are left |
-| Wrong codes after the right password | Someone who knows the password got stuck at the second step |
+| Too many wrong codes | Someone who knows the password got stuck at the second step, and new browsers have to wait |
+| Right password, and no further | Someone entered it in a browser that is new to the account and didn't sign in before the page expired (10 minutes). At most once a day, and not after a code by e-mail, which says the same |
+| Too many wrong passwords or codes in the account API | Someone who is signed in to the account wanted to change something |
 | Password, passkey, authenticator app or recovery codes changed | Always |
 | MFA reset or address changed by an administrator | Always; a new address is announced to the *old* one |
 | Password found in a data breach | At sign-in, at most once a month |
@@ -202,10 +209,13 @@ sign in as they always do.
 | IAMS notices | and does this by itself |
 | --- | --- |
 | The right password in a **browser that is new to the account** | If the account has no second factor, it takes the code from an e-mail, too. A stolen password is not enough |
-| Wrong passwords for **30 accounts** within about 15 minutes, and more of them than people who get in | Until half an hour after the last sign of it: passwords from new browsers only count when the page has encrypted them, which simple attack tools don't do. Accounts that can't get a code wait until it is over |
+| **An attack**: wrong passwords for 30 accounts within about 15 minutes, or within 6 to 12 hours, unless twice as many people sign in with new browsers meanwhile. Or the same wrong password for 10 accounts within a day, or the right password of a decoy account | New browsers get the same page after every password, and it doesn't say whether it was right. To go on takes the code from an e-mail or an app, a recovery code or a passkey. Passwords only count when the page has encrypted them, which simple attack tools don't do. That lasts until it has been quiet for half an hour, longer if the attack comes back within a day |
+| The right password of an account **without an address and a second factor**, during an attack | Somebody else seems to know it, so nobody can sign in to this account with a new browser any more, also when the attack is over. That ends when its owner signs in with a browser they have used before or changes the password, or an administrator unlocks the account. The security contacts are told which one it is |
 | **One address** with wrong passwords for 10 accounts in an hour, or looking for 20 pages that don't exist | No passwords from new browsers from there, for an hour, then two, up to a day |
 | **Wrong passwords for one account** | After five, a pause for new browsers. The browsers its owner uses have tries of their own, so nobody can lock anybody out any more |
+| **Wrong codes** after the right password | The same, and the owner is told. After three such pauses in a row, the next ones take 1, 4 and 24 hours. Wrong passwords alone never make them longer, or strangers could keep owners out |
 | Somebody using a **decoy** | The same as for one address, for a day, and an alarm |
+| **More passwords than the server can check** | Browsers that people have used before go first. Others are asked to try again in a moment if it would take longer than two seconds (status 503). Secrets of applications have a share of their own |
 
 ```toml
 [email]
@@ -216,11 +226,19 @@ new_browser_code = "always"               # or "during-attacks", "never"
 attack_accounts = 30                      # 0: don't look for attacks
 ```
 
+With `"never"`, a password is enough in every browser, also during an attack.
+
 People need to get at their mail for this without IAMS, at least from one browser
 that they have signed in with. Everything is also in the audit log
 (`attack.started`, `attack.source_paused`, `decoy.used`, `auth.held_back`) and,
 without `[email]`, in the log of the system. Behind a reverse proxy, set
 `trusted_proxies`, or everybody seems to have the same address.
+
+During an attack, tell people who ask that "One more step" is the page for everybody
+in a new browser, and that no code arrives if the username or the password was wrong.
+Accounts that were closed because somebody has their password have `held_back_at` in
+the [admin API](#admin-api-adminv1), and `POST /users/{id}/unlock` opens them again. Give them
+an e-mail address or a second factor, too, or it can happen again.
 
 #### Decoys
 
@@ -242,14 +260,21 @@ application, as a token, or as a key for the APIs.
 
 For an **account**, create one with `POST /admin/v1/users` and `"decoy": true`, with
 a name that sounds worth having (`backup-admin`) and a password that you leave
-somewhere. Every attempt to sign in raises an alarm, and the answer is the same as
-for any wrong password. Changing the account through the admin API does so as well,
+somewhere. Every attempt to sign in raises an alarm, and is answered as for any other
+account. Wrong passwords pause only the address they come from, because tools try such names
+everywhere. That begins after some minutes, so that nobody can tell what caused it. The right
+password was left by you and found by somebody, so it counts as an attack at once.
+Changing the account through the admin API raises an alarm as well,
 which shows a hijacked administrator, and is a way to test it. Nothing in the API, the
 database or the audit log says that it is a decoy; `iams decoy accounts` does.
 
 With `bait = true`, IAMS also hands a decoy to whoever asks for `/.env`, a file
 that tools look for on every web server. When it is used, from wherever that is, you
 also learn the address that it was given to.
+
+A page of another site can have the browsers of its visitors send a decoy here. The alarm
+says so then, and nobody is paused: the address belongs to somebody who only looked at
+that page.
 
 Tell your own people about decoys: the ones who find one by accident are
 curious, too.
@@ -772,6 +797,25 @@ off people who were there only yesterday.
 23. Lines of the server in the system's log now begin with `[server]`. If something of yours
     looks for lines of IAMS at the beginning, adapt it. A server that has lost its key keeper
     ends with the exit status 3.
+24. **During an attack, everybody in a new browser sees another page after the password**, "One
+    more step", whether it was right or not. Tell those who help people with signing in. An
+    account without an e-mail address and a second factor can end up closed to new browsers, until
+    its owner signs in with one they have used before, or an administrator unlocks it: see
+    [When somebody attacks](#when-somebody-attacks).
+25. **A busy server says so**: `/login` and `/token` can answer with the status 503 and
+    `Retry-After` instead of taking a minute. Applications should try again after that time.
+    `rate_limit_per_minute` now also limits how many passwords from new browsers, and how many
+    wrong secrets of applications, may come from a larger IPv6 network: twice as many from a /56,
+    eight times as many from a /48.
+26. **Pages of other sites can't use IAMS in the name of their visitors.** The sign-in page doesn't
+    open in a frame and isn't loaded in advance, forms of other sites are refused (other
+    subdomains of yours are other sites, too), and `/introspect` only answers servers.
+    Applications can still look in a hidden frame whether somebody is signed in (`prompt=none`),
+    and use `/token` from a script. What other sites send in these two ways has a limit of its
+    own, `rate_limit_per_minute` once more.
+27. **Wrong codes lead to longer pauses** for new browsers from the fourth lockout on: 1, 4, then 24
+    hours. The browsers that people have used before and passkeys go on working, and
+    `POST /users/{id}/unlock` ends a pause.
 
 ### Connect an application
 
@@ -812,7 +856,9 @@ Every call needs the area's scope in the token **and** the permission.
 | `POST /clients` · `POST /clients/{id}/rotate-secret` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
-(switched off by IAMS). `last_used_at` is exact to the day.
+(switched off by IAMS). `last_used_at` is exact to the day. `held_back_at` is there if somebody
+has entered the right password [during an attack](#when-somebody-attacks) and could not be told
+from the owner; `/unlock` ends that, along with every pause after wrong passwords and codes.
 
 With `admin_require_approval`, resetting MFA, changing an address, giving a role and
 enabling an account answer `202` with `{"approval_required": true, "request": {"id",
@@ -910,8 +956,9 @@ The suite has four layers:
   against superiors, stale-token MFA takeover, cross-tenant access, passkey
   phishing, replay, cloning and downgrade, crossing between admin areas,
   account takeover through an alert link, password attacks spread over many
-  accounts and addresses, guessing the codes that come by e-mail, and using or
-  reviving accounts that nobody uses.
+  accounts and addresses, quickly or slowly, guessing the codes that come by e-mail or from an
+  app, hanging up before an answer, requests in the name of other people's visitors, and using
+  or reviving accounts that nobody uses.
 - **Property tests** (proptest) for every parser and security invariant.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).

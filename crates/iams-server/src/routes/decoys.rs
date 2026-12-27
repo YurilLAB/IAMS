@@ -2,11 +2,12 @@
 
 use axum::extract::{OriginalUri, State};
 use axum::http::StatusCode;
-use axum::http::header;
+use axum::http::header::{self, HeaderMap};
 use axum::response::{IntoResponse, Response};
 
 use crate::app::Shared;
 use crate::http::ClientIp;
+use crate::sites;
 
 /// Files with settings that people leave on web servers by mistake. Every tool
 /// that looks for a way in tries them.
@@ -16,11 +17,16 @@ pub const BAIT_PATHS: [&str; 4] = ["/.env", "/.env.local", "/.env.production", "
 /// decoy: using it raises an alarm, wherever they use it from.
 pub async fn bait(State(s): State<Shared>, ClientIp(ip): ClientIp) -> Response {
     let ip = ip.unwrap_or_else(|| "::".into());
-    match s.provider.authority.bait(ip) {
-        Ok(secret) => {
+    let authority = &s.provider.authority;
+    let made = authority.bait(ip).and_then(|secret| {
+        let client = authority.decoy_client()?;
+        Ok((client, secret))
+    });
+    match made {
+        Ok((client, secret)) => {
             let settings = format!(
                 "APP_ENV=production\nAPP_DEBUG=false\nOIDC_ISSUER={}\n\
-                 OIDC_CLIENT_ID=backup-service\nOIDC_CLIENT_SECRET={secret}\n",
+                 OIDC_CLIENT_ID={client}\nOIDC_CLIENT_SECRET={secret}\n",
                 s.provider.config.issuer
             );
             ([(header::CONTENT_TYPE, "text/plain")], settings).into_response()
@@ -37,8 +43,11 @@ pub async fn nowhere(
     State(s): State<Shared>,
     ClientIp(ip): ClientIp,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> StatusCode {
-    if let Err(e) = s.provider.wandered(uri.path(), ip.as_deref()) {
+    // Nobody looks around with pictures on the page of somebody else.
+    let looks_around = !sites::is_other_site(&headers);
+    if looks_around && let Err(e) = s.provider.wandered(uri.path(), ip.as_deref()) {
         tracing::error!(error = %e, "cannot record it");
     }
     StatusCode::NOT_FOUND

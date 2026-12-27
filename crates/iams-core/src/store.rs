@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use crate::ids::{TenantId, UserId};
 use crate::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, User,
+    Tenant, User, Wrong,
 };
 use crate::policy::LockoutPolicy;
 
@@ -107,12 +107,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         user: UserId,
         from: Browser,
+        wrong: Wrong,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError>;
     /// Atomically give a reserved attempt back (credential was right, but
     /// sign-in continues with a second factor).
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError>;
+    /// Atomically give back an attempt from a new browser in which the password
+    /// was right, and keep it from being of any use there (see
+    /// [`User::held_back`]). Returns whether that is new.
+    async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError>;
     /// Atomically reset sign-in failure counters after a complete sign-in.
     async fn record_login_success(
         &self,

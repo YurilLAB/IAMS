@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, User,
+    Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
@@ -192,15 +192,20 @@ impl Store for GuardedStore {
         &self,
         user: UserId,
         from: Browser,
+        wrong: Wrong,
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
         let inner = &self.inner;
-        let changed = inner.fail_login_attempt(user, from, now, policy).await?;
+        let changed = inner.fail_login_attempt(user, from, wrong, now, policy);
+        let changed = changed.await?;
         self.one(changed, |u| u.id == user)
     }
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
         self.inner.release_login_attempt(user, from).await
+    }
+    async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
+        self.inner.hold_back(user, now).await
     }
     async fn record_login_success(
         &self,

@@ -9,7 +9,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use iams_crypto::random;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::introspect::IntrospectRequest;
-use iams_oidc::login::{EmailCodeForm, LoginOutcome, PasswordForm, SecondFactorForm};
+use iams_oidc::login::{
+    AgainForm, EmailCodeForm, LoginOutcome, MSG_BUSY, PasswordForm, SecondFactorForm,
+};
 use iams_oidc::passkey::{ContinueForm, PasskeyForm, PasskeySetupForm};
 use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, parse_basic};
 use serde_json::json;
@@ -17,6 +19,9 @@ use serde_json::json;
 use crate::app::Shared;
 use crate::html;
 use crate::http::{ApiError, ClientIp, Credentials, SentBy, Who, authorization, cookie};
+
+/// When to come back if there are too many.
+const RETRY_SECS: &str = "5";
 
 fn cacheable_json(value: serde_json::Value) -> Response {
     let mut res = Json(value).into_response();
@@ -130,17 +135,35 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
             error,
             passkey,
             typing,
-        } => (
-            StatusCode::UNAUTHORIZED,
-            Html(html::login(
-                &client_name,
-                &pending_id,
-                error,
-                passkey.as_ref(),
-                &typing,
-            )),
-        )
-            .into_response(),
+        } => {
+            let status = match error {
+                Some(MSG_BUSY) => StatusCode::SERVICE_UNAVAILABLE,
+                Some(_) => StatusCode::UNAUTHORIZED,
+                None => StatusCode::OK,
+            };
+            let (passkey, client) = (passkey.as_ref(), &client_name);
+            let page = html::login(client, &pending_id, error, passkey, &typing);
+            let mut res = (status, Html(page)).into_response();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                let wait = HeaderValue::from_static(RETRY_SECS);
+                res.headers_mut().insert(header::RETRY_AFTER, wait);
+            }
+            res
+        }
+        LoginOutcome::UndisclosedForm {
+            pending_id,
+            client_name,
+            error,
+            passkey,
+        } => {
+            let status = if error.is_some() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::OK
+            };
+            let page = html::undisclosed(&client_name, &pending_id, error, passkey.as_ref());
+            (status, Html(page)).into_response()
+        }
         LoginOutcome::SecondFactorForm {
             pending_id,
             client_name,
@@ -279,6 +302,23 @@ pub async fn login_email_code(
     }
 }
 
+/// `POST /login/again`
+pub async fn login_again(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    form: Result<Form<AgainForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form {
+        Ok(f) => f,
+        Err(rejection) => return bad_page_form(&rejection, "The form is incomplete."),
+    };
+    let flow = cookie(&headers, s.flow_cookie_name());
+    match s.provider.start_again(form, flow.as_deref()).await {
+        Ok(outcome) => login_response(&s, outcome),
+        Err(e) => internal_page(&e),
+    }
+}
+
 /// `POST /login/passkey`
 pub async fn login_passkey(
     State(s): State<Shared>,
@@ -359,6 +399,10 @@ fn oauth_error_response(e: TokenError) -> Response {
                 Json(json!({ "error": error, "error_description": description })),
             )
                 .into_response();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                let wait = HeaderValue::from_static(RETRY_SECS);
+                res.headers_mut().insert(header::RETRY_AFTER, wait);
+            }
             if basic_challenge {
                 res.headers_mut().insert(
                     header::WWW_AUTHENTICATE,
@@ -431,7 +475,7 @@ pub async fn token(
 /// `POST /revoke`
 pub async fn revoke(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    SentBy(sender): SentBy,
     headers: HeaderMap,
     form: Result<Form<RevokeRequest>, FormRejection>,
 ) -> Response {
@@ -440,7 +484,7 @@ pub async fn revoke(
         Err(rejection) => return bad_form(&rejection),
     };
     let basic = authorization(&headers).and_then(parse_basic);
-    match s.provider.revoke(req, basic, ip).await {
+    match s.provider.revoke(req, basic, sender).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => oauth_error_response(e),
     }

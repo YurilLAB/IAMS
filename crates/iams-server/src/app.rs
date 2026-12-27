@@ -13,8 +13,9 @@ use iams_core::policy::PasswordProblem;
 use iams_oidc::Provider;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
-    INTROSPECT_PATH, JWKS_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
-    PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
+    INTROSPECT_PATH, JWKS_PATH, LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH,
+    LOGIN_PASSKEY_PATH, LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH,
+    TOKEN_PATH, USERINFO_PATH,
 };
 use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
@@ -22,7 +23,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::http::ApiError;
 use crate::limits::{ChangeBudget, Cidr, RateLimiter};
 use crate::routes::{account, admin, decoys, oidc, security};
-use crate::{html, http};
+use crate::{html, http, sites};
 
 /// Everything handlers need.
 #[derive(Debug)]
@@ -35,6 +36,9 @@ pub struct AppState {
     pub csp: String,
     /// Per-client rate limit for sensitive endpoints (`None` disables).
     pub limiter: Option<RateLimiter>,
+    /// The same for what other pages send, in a hidden frame or by script.
+    /// Whoever has one of them open doesn't have fewer requests for signing in.
+    pub page_limiter: Option<RateLimiter>,
     /// Reverse proxies allowed to set `X-Forwarded-For`.
     pub trusted_proxies: Vec<Cidr>,
     /// Limit on changes per administrator (`None` disables).
@@ -57,6 +61,7 @@ impl AppState {
             secure_cookies,
             csp: html::csp(),
             limiter: None,
+            page_limiter: None,
             trusted_proxies: Vec::new(),
             admin_budget: None,
             separate_admin: false,
@@ -68,6 +73,7 @@ impl AppState {
     /// Enable per-client rate limiting.
     pub fn with_rate_limit(mut self, per_minute: u32, burst: u32) -> Self {
         self.limiter = Some(RateLimiter::new(per_minute, burst));
+        self.page_limiter = Some(RateLimiter::new(per_minute, burst));
         self
     }
 
@@ -121,34 +127,43 @@ pub type Shared = Arc<AppState>;
 /// Maximum request body.
 pub const BODY_LIMIT: usize = 64 * 1024;
 
+/// Nobody waits longer than this for an answer.
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
 /// Build the public router. Includes the admin API unless that has a
 /// listener of its own.
 pub fn router(state: Shared) -> Router {
     // Endpoints that verify secrets or create server-side state get a
-    // per-client rate limit.
-    let limited = Router::new()
+    // per-client rate limit. What the pages of other sites send doesn't count.
+    let limited = |routes: Router<Shared>| {
+        routes.route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            http::rate_limit,
+        ))
+    };
+    let pages = Router::new()
         .route(AUTHORIZE_PATH, get(oidc::authorize))
         .route(LOGIN_PATH, post(oidc::login))
         .route(LOGIN_MFA_PATH, post(oidc::login_second_factor))
         .route(LOGIN_CODE_PATH, post(oidc::login_email_code))
+        .route(LOGIN_AGAIN_PATH, post(oidc::login_again))
         .route(LOGIN_PASSKEY_PATH, post(oidc::login_passkey))
         .route(PASSKEY_REGISTER_PATH, post(oidc::register_passkey))
         .route(PASSKEY_CONTINUE_PATH, post(oidc::continue_after_passkey))
         .route(ALERT_PATH, get(security::alert))
         .route(ALERT_SIGN_OUT_PATH, post(security::sign_out))
-        .route(ALERT_SECURE_PATH, post(security::secure))
+        .route(ALERT_SECURE_PATH, post(security::secure));
+    let applications = Router::new()
         .route(TOKEN_PATH, post(oidc::token))
-        .route(REVOKE_PATH, post(oidc::revoke))
-        .route(INTROSPECT_PATH, post(oidc::introspect))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            http::rate_limit,
-        ));
+        .route(REVOKE_PATH, post(oidc::revoke));
+    let servers = Router::new().route(INTROSPECT_PATH, post(oidc::introspect));
     let mut routes = Router::new()
         .route(DISCOVERY_PATH, get(oidc::discovery))
         .route(JWKS_PATH, get(oidc::jwks))
         .route(USERINFO_PATH, get(oidc::userinfo).post(oidc::userinfo))
-        .merge(limited)
+        .merge(limited(pages).route_layer(middleware::from_fn(sites::pages)))
+        .merge(limited(applications).route_layer(middleware::from_fn(sites::applications)))
+        .merge(limited(servers).route_layer(middleware::from_fn(sites::servers)))
         .nest("/account/v1", account::router());
     if !state.separate_admin {
         routes = routes.nest("/admin/v1", admin::router());
@@ -168,7 +183,7 @@ pub fn admin_router(state: Shared) -> Router {
 
 /// Health checks and the layers every listener has.
 fn finish(routes: Router<Shared>, state: Shared) -> Router {
-    routes
+    let routes = routes
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(oidc::readyz))
         .fallback(decoys::nowhere)
@@ -180,12 +195,49 @@ fn finish(routes: Router<Shared>, state: Shared) -> Router {
             state.clone(),
             http::resolve_ip,
         ))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(30),
-        ))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT));
+    answer_within(TIME_LIMIT, routes)
         // Last, so that it applies whatever the answer is.
         .layer(middleware::from_fn(http::close_after_submission))
         .with_state(state)
+}
+
+fn answer_within<S>(limit: Duration, routes: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let time_limit = TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, limit);
+    routes
+        // Below the time limit, or that would stop it, too.
+        .layer(middleware::from_fn(http::finish_what_has_begun))
+        .layer(time_limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn the_time_limit_ends_the_waiting_and_not_the_work() {
+        let (go_on, done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let handler = {
+            let (go_on, done) = (go_on.clone(), done.clone());
+            move || async move {
+                go_on.notified().await;
+                done.notify_one();
+            }
+        };
+        let routes = Router::new().route("/", post(handler));
+        let routes = answer_within(Duration::from_millis(20), routes);
+        let request = Request::builder().method(Method::POST).uri("/");
+        let response = routes.oneshot(request.body(Body::empty()).unwrap()).await;
+        assert_eq!(response.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        go_on.notify_one();
+        let ended = tokio::time::timeout(Duration::from_secs(10), done.notified()).await;
+        assert!(ended.is_ok(), "it was stopped in the middle");
+    }
 }

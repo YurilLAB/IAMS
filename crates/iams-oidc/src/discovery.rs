@@ -12,6 +12,8 @@ pub const LOGIN_PATH: &str = "/login";
 pub const LOGIN_MFA_PATH: &str = "/login/mfa";
 /// Submission of a code that came by e-mail.
 pub const LOGIN_CODE_PATH: &str = "/login/code";
+/// Back to the password.
+pub const LOGIN_AGAIN_PATH: &str = "/login/again";
 /// Passkey sign-in form target.
 pub const LOGIN_PASSKEY_PATH: &str = "/login/passkey";
 /// Passkey registration form target.

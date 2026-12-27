@@ -12,6 +12,7 @@
 //! secret    tag = HMAC(key, contents)[..16]
 //!           payload = tag ‖ (contents ⊕ HMAC(mask key, tag)[..16])
 //! account   ID = 8 random bytes ‖ HMAC(key, those)[..8], as a version 4 UUID
+//! client    ID = HMAC(key, "")[..16], as in any that was made through the API
 //! ```
 //!
 //! The contents say where the secret was left, so that nothing has to be kept
@@ -20,6 +21,7 @@
 use std::net::Ipv6Addr;
 
 use iams_core::UserId;
+use iams_crypto::b64;
 use iams_crypto::hash::{ct_eq, derive_key, hmac_sha256};
 use iams_crypto::issued::{Kind, carried};
 use zeroize::Zeroizing;
@@ -138,6 +140,13 @@ impl Decoys {
         UserId::from_slice(&id).expect("16 bytes")
     }
 
+    /// The name of an application that doesn't exist, to go with a secret. Always
+    /// the same one here, and another one everywhere else: whoever has read this
+    /// can't know it.
+    pub fn client_id(&self) -> String {
+        format!("c_{}", b64::encode(half(self.mac("client", b""))))
+    }
+
     /// Whether this account is one of those.
     pub fn is_account(&self, id: UserId) -> bool {
         let (start, end) = id.as_bytes().split_at(8);
@@ -193,6 +202,14 @@ mod tests {
         }
         let given = Place::Given("::ffff:203.0.113.9".parse().unwrap());
         assert_eq!(given.to_string(), "handed out to 203.0.113.9");
+    }
+
+    #[test]
+    fn every_installation_has_another_client() {
+        let id = decoys(1).client_id();
+        assert_eq!(id, decoys(1).client_id());
+        assert_ne!(id, decoys(2).client_id());
+        assert_eq!((id.len(), &id[..2]), (24, "c_"));
     }
 
     #[test]

@@ -82,14 +82,15 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Cidr]) ->
     if !trusted.iter().any(|c| c.contains(peer)) {
         return peer;
     }
-    let hops: Vec<&str> = headers
+    let hops: Vec<&[u8]> = headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
+        // Byte by byte: the client writes the beginning of the same line, and
+        // that must not make the rest of it unreadable.
+        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
         .collect();
     for hop in hops.iter().rev() {
+        let hop = std::str::from_utf8(hop).unwrap_or_default().trim();
         match hop.parse::<IpAddr>().map(canonical) {
             Ok(ip) if trusted.iter().any(|c| c.contains(ip)) => continue,
             Ok(ip) => return ip,
@@ -278,6 +279,17 @@ mod tests {
             resolve_client_ip(ip("10.0.0.1"), &h, &trusted),
             ip("10.0.0.1")
         );
+        // What the client writes can be anything, on the same line or another.
+        for before in [&b"\xe9, "[..], b"\x80\xff,", b"not-an-ip, ", b",,, ,"] {
+            let line = [before, b"203.0.113.9"].concat();
+            h.insert("x-forwarded-for", HeaderValue::from_bytes(&line).unwrap());
+            let found = resolve_client_ip(ip("10.0.0.1"), &h, &trusted);
+            assert_eq!(found, ip("203.0.113.9"), "{before:?}");
+            h.insert("x-forwarded-for", HeaderValue::from_bytes(before).unwrap());
+            h.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+            let found = resolve_client_ip(ip("10.0.0.1"), &h, &trusted);
+            assert_eq!(found, ip("203.0.113.9"), "{before:?}");
+        }
         // No header at all.
         assert_eq!(
             resolve_client_ip(ip("10.0.0.1"), &HeaderMap::new(), &trusted),

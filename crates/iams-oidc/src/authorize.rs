@@ -94,19 +94,23 @@ impl Provider {
                 "The request is missing client_id.",
             ));
         };
-        let Some(client) = self.store.client(client_id).await? else {
+        let client = self.store.client(client_id).await?;
+        // Whoever has found the name next to a decoy gets the answer that they
+        // would get for a real one.
+        if client.is_none() && client_id != self.authority.decoy_client()? {
             return Ok(AuthorizeOutcome::Reject("Unknown application."));
-        };
+        }
         let Some(redirect_uri) = p.redirect_uri.as_deref() else {
             return Ok(AuthorizeOutcome::Reject(
                 "The request is missing redirect_uri.",
             ));
         };
-        if !client.redirect_uris.iter().any(|r| r == redirect_uri) {
+        let is_registered = |c: &OAuthClient| c.redirect_uris.iter().any(|r| r == redirect_uri);
+        let Some(client) = client.filter(is_registered) else {
             return Ok(AuthorizeOutcome::Reject(
                 "The redirect_uri is not registered for this application.",
             ));
-        }
+        };
 
         // From here on errors go back to the client.
         let state = p.state.as_deref().filter(|s| s.len() <= MAX_STATE_LEN);

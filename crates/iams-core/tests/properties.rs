@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use iams_core::model::{Browser, Role, User, UserStatus};
+use iams_core::model::{Browser, Role, User, UserStatus, Wrong};
 use iams_core::policy::LockoutPolicy;
 use iams_core::{Permission, RoleId, TenantId, rbac, validate};
 use proptest::prelude::*;
@@ -112,7 +112,7 @@ proptest! {
                 },
                 1 if outstanding > 0 => {
                     outstanding -= 1;
-                    u.fail_attempt(from, now, &policy);
+                    u.fail_attempt(from, Wrong::Password, now, &policy);
                     failures = if u.is_locked(from, now) { 0 } else { failures + 1 };
                 }
                 2 if outstanding > 0 => { outstanding -= 1; u.record_successful_login(from, now); failures = 0; }

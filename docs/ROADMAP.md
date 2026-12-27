@@ -41,7 +41,9 @@ property ships with a test proving it.
 - **v0.3, answers to attacks**: notices password attacks across many accounts and
   addresses and reacts by itself, codes by e-mail for new browsers, separate tries for
   known browsers instead of a lockout that strangers can trigger, decoy accounts and
-  secrets, mail to security contacts, and a setting that signs everybody out.
+  secrets, mail to security contacts, and a setting that signs everybody out. Also: slow
+  attacks, one page for right and wrong passwords while an attack goes on, owners first when
+  more passwords arrive than can be checked, and nothing that pages of other sites could use.
 - **v0.3, two administrators** for what opens a door to an account, with a say for its
   owner, enforced by the key keeper.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for

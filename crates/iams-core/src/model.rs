@@ -94,12 +94,21 @@ pub struct KnownDevice {
 }
 
 /// Where an attempt to sign in comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Browser {
     /// The user has completed a sign-in with it before.
     Known,
     /// Any other. It may be the owner's new phone, or anybody.
     New,
+}
+
+/// What was wrong in an attempt to sign in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wrong {
+    /// The password. Anybody can type a wrong one.
+    Password,
+    /// The code that comes after it. Whoever gets that far has the password.
+    Code,
 }
 
 /// Attempts to sign in, for the lockout.
@@ -116,6 +125,28 @@ pub struct Attempts {
     pub pending_since: Option<u64>,
     /// Locked out until this Unix time.
     pub locked_until: Option<u64>,
+    /// Wrong codes since the last lockout was over, or in the one that is on.
+    #[serde(default)]
+    pub wrong_codes: u32,
+    /// Lockouts with wrong codes since the last complete sign-in.
+    #[serde(default)]
+    pub code_lockouts: u32,
+}
+
+/// So many lockouts with wrong codes are like any other: people have a new phone,
+/// or a clock that is wrong.
+const ORDINARY_CODE_LOCKOUTS: u32 = 3;
+
+/// How long the next ones take, in seconds, and all after them.
+const CODE_PAUSES: [u64; 3] = [60 * 60, 4 * 60 * 60, 24 * 60 * 60];
+
+/// Six digits are safe only as long as nobody can go on trying them. Whoever
+/// does so has the password, so strangers can't bring this about.
+fn code_pause(lockouts: u32) -> u64 {
+    match lockouts.checked_sub(ORDINARY_CODE_LOCKOUTS + 1) {
+        None => 0,
+        Some(n) => CODE_PAUSES[(n as usize).min(CODE_PAUSES.len() - 1)],
+    }
 }
 
 impl Attempts {
@@ -127,6 +158,7 @@ impl Attempts {
         if self.locked_until.is_some_and(|until| now >= until) {
             self.locked_until = None;
             self.failed_logins = 0;
+            self.wrong_codes = 0;
         }
         if self
             .pending_since
@@ -153,13 +185,34 @@ impl Attempts {
         }
     }
 
-    fn fail(&mut self, now: u64, policy: &LockoutPolicy) {
+    fn fail(&mut self, from: Browser, wrong: Wrong, now: u64, policy: &LockoutPolicy) {
         self.finish();
         self.failed_logins = self.failed_logins.saturating_add(1);
-        if self.failed_logins >= policy.max_failures {
-            self.locked_until = Some(now.saturating_add(policy.lock_secs));
-            self.failed_logins = 0;
+        if wrong == Wrong::Code {
+            self.wrong_codes = self.wrong_codes.saturating_add(1);
         }
+        if self.failed_logins < policy.max_failures {
+            return;
+        }
+        let mut secs = policy.lock_secs;
+        if self.wrong_codes > 0 {
+            self.code_lockouts = self.code_lockouts.saturating_add(1);
+            // Never in the owner's own browser.
+            if from == Browser::New {
+                secs = secs.max(code_pause(self.code_lockouts));
+            }
+        }
+        self.locked_until = Some(now.saturating_add(secs));
+        self.failed_logins = 0;
+    }
+
+    /// Everything is forgiven, but not checks that are still running.
+    fn forgive(&mut self) {
+        *self = Self {
+            pending_attempts: self.pending_attempts,
+            pending_since: self.pending_since,
+            ..Self::default()
+        };
     }
 }
 
@@ -319,6 +372,15 @@ pub struct User {
     /// Unix time.
     #[serde(default)]
     pub warned_of: u64,
+    /// When somebody had the right password during an attack, and that was held
+    /// back because nothing else protects this account. Until its owner turns up,
+    /// the password is no good in new browsers.
+    #[serde(default)]
+    pub held_back: Option<u64>,
+    /// When the owner was last told that somebody has the password, because they
+    /// got no further than that.
+    #[serde(default)]
+    pub told_of_password: u64,
     /// Unix time.
     pub created_at: u64,
     /// Unix time.
@@ -358,6 +420,8 @@ impl User {
             enabled_at: 0,
             last_use: None,
             warned_of: 0,
+            held_back: None,
+            told_of_password: 0,
             created_at: now,
             updated_at: now,
             version: 0,
@@ -395,6 +459,12 @@ impl User {
                 until: now.saturating_add(PREVIOUS_PASSWORD_SECS),
             });
         }
+        // Whoever had the old one has nothing any more.
+        if self.attempts.wrong_codes > 0 {
+            self.attempts.forgive();
+        }
+        self.attempts.code_lockouts = 0;
+        self.held_back = None;
         self.updated_at = now;
     }
 
@@ -479,6 +549,7 @@ impl User {
     pub fn unlock(&mut self, now: u64) {
         self.attempts = Attempts::default();
         self.known_attempts = Attempts::default();
+        self.held_back = None;
         self.updated_at = now;
     }
 
@@ -487,6 +558,16 @@ impl User {
             Browser::Known => &mut self.known_attempts,
             Browser::New => &mut self.attempts,
         }
+    }
+
+    /// Whether a lockout is on, and somebody has the password: there were wrong
+    /// codes before it.
+    pub fn is_locked_for_codes(&self, browser: Browser, now: u64) -> bool {
+        let attempts = match browser {
+            Browser::Known => &self.known_attempts,
+            Browser::New => &self.attempts,
+        };
+        attempts.is_locked(now) && attempts.wrong_codes > 0
     }
 
     /// Whether the lockout policy currently blocks signing in from there.
@@ -517,8 +598,8 @@ impl User {
 
     /// The reserved attempt failed: count it, and lock the account once the
     /// budget is spent.
-    pub fn fail_attempt(&mut self, from: Browser, now: u64, policy: &LockoutPolicy) {
-        self.attempts_from(from).fail(now, policy);
+    pub fn fail_attempt(&mut self, from: Browser, wrong: Wrong, now: u64, policy: &LockoutPolicy) {
+        self.attempts_from(from).fail(from, wrong, now, policy);
         self.updated_at = now;
     }
 
@@ -529,11 +610,20 @@ impl User {
         self.attempts_from(from).finish();
     }
 
+    /// The same, and the password is of no use in new browsers from now on.
+    /// Returns whether that is new.
+    pub fn hold_back(&mut self, now: u64) -> bool {
+        self.release_attempt(Browser::New);
+        let is_new = self.held_back.is_none();
+        self.held_back.get_or_insert(now);
+        is_new
+    }
+
     /// Reserve and immediately fail an attempt (convenience for callers that
     /// verify synchronously).
     pub fn record_failed_login(&mut self, from: Browser, now: u64, policy: &LockoutPolicy) {
         if self.reserve_attempt(from, now, policy) {
-            self.fail_attempt(from, now, policy);
+            self.fail_attempt(from, Wrong::Password, now, policy);
         }
     }
 
@@ -541,7 +631,10 @@ impl User {
     /// Unlike [`User::record_successful_login`] this finishes no reservation,
     /// because checking a passkey never takes one.
     pub fn forgive_failures(&mut self, from: Browser) {
-        self.attempts_from(from).failed_logins = 0;
+        let attempts = self.attempts_from(from);
+        attempts.failed_logins = 0;
+        attempts.wrong_codes = 0;
+        attempts.code_lockouts = 0;
     }
 
     /// A reserved attempt completed a full sign-in: forgive past failures there
@@ -550,8 +643,11 @@ impl User {
     pub fn record_successful_login(&mut self, from: Browser, now: u64) {
         let attempts = self.attempts_from(from);
         attempts.finish();
-        attempts.failed_logins = 0;
-        attempts.locked_until = None;
+        attempts.forgive();
+        if from == Browser::Known {
+            // That is the owner, and the account is looked after.
+            self.held_back = None;
+        }
         self.updated_at = now;
     }
 }
@@ -740,6 +836,21 @@ pub enum LoginStage {
         /// stored anywhere. The code alone would be too easy to find.
         code: String,
     },
+    /// A password was entered in a new browser during an attack, and nobody says
+    /// whether it was right; waiting for whatever comes after that.
+    Undisclosed {
+        /// The account of that name, if there is one.
+        user_id: Option<UserId>,
+        /// As in [`LoginStage::SecondFactor`].
+        password_at: u64,
+        /// As in [`LoginStage::SecondFactor`], if there is a way to go on.
+        ticket: Option<String>,
+        /// As in [`LoginStage::EmailCode`], if one was sent.
+        code: Option<String>,
+        /// Passwords entered so far. Whoever goes back to enter another one
+        /// doesn't start from nothing.
+        tries: u32,
+    },
     /// Fully signed in; the browser is being offered (or told) to register a
     /// passkey before returning to the application.
     PasskeySetup {
@@ -762,6 +873,8 @@ impl LoginStage {
         match (self, other) {
             (Self::SecondFactor { user_id: a, .. }, Self::SecondFactor { user_id: b, .. })
             | (Self::EmailCode { user_id: a, .. }, Self::EmailCode { user_id: b, .. }) => a == b,
+            // Of two at the same time, the first one counts, whichever was right.
+            (Self::Undisclosed { .. }, Self::Undisclosed { .. }) => true,
             (
                 Self::PasskeySetup {
                     user_id: a,
@@ -933,9 +1046,9 @@ mod tests {
         assert!(u.reserve_attempt(NEW, 10, &policy));
         assert!(!u.reserve_attempt(NEW, 10, &policy));
         // The rest fail: the account locks.
-        u.fail_attempt(NEW, 11, &policy);
-        u.fail_attempt(NEW, 11, &policy);
-        u.fail_attempt(NEW, 11, &policy);
+        for _ in 0..3 {
+            u.fail_attempt(NEW, Wrong::Password, 11, &policy);
+        }
         assert!(u.is_locked(NEW, 11));
         assert!(!u.reserve_attempt(NEW, 50, &policy));
         // After the lock expires there is a full budget again.
@@ -985,6 +1098,80 @@ mod tests {
         // An administrator unlocks both.
         u.unlock(13);
         assert!(u.reserve_attempt(NEW, 13, &policy) && u.reserve_attempt(KNOWN, 13, &policy));
+    }
+
+    #[test]
+    fn only_wrong_codes_make_the_pauses_longer() {
+        let policy = LockoutPolicy::default();
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        let clock = std::cell::Cell::new(100);
+        // Locks it, with so many wrong codes among the rest.
+        let lock = |u: &mut User, from: Browser, codes: u32| {
+            let now = clock.get();
+            for n in 0..policy.max_failures {
+                assert!(u.reserve_attempt(from, now, &policy));
+                let wrong = if n < codes {
+                    Wrong::Code
+                } else {
+                    Wrong::Password
+                };
+                u.fail_attempt(from, wrong, now, &policy);
+            }
+            assert_eq!(u.is_locked_for_codes(from, now), codes > 0);
+            let until = u.attempts_from(from).locked_until.unwrap();
+            clock.set(until);
+            until - now
+        };
+        let usual = policy.lock_secs;
+        for _ in 0..20 {
+            assert_eq!(lock(&mut u, NEW, 0), usual);
+        }
+        for pause in [usual, usual, usual, 3600, 4 * 3600, 86_400, 86_400] {
+            // One is enough. It doesn't matter what comes after it, or between.
+            assert_eq!(lock(&mut u, NEW, 1), pause);
+            assert_eq!(lock(&mut u, NEW, 0), usual);
+            assert_eq!(lock(&mut u, KNOWN, 5), usual);
+        }
+        // Getting in ends it, and so does a new password.
+        let now = clock.get();
+        assert!(u.reserve_attempt(NEW, now, &policy));
+        u.record_successful_login(NEW, now);
+        for pause in [usual, usual, usual, 3600] {
+            assert_eq!(lock(&mut u, NEW, 5), pause);
+        }
+        let now = clock.get();
+        u.change_password("another".into(), now, false);
+        assert_eq!(u.attempts, Attempts::default());
+        // An administrator may have set pauses that are longer than that.
+        let long = LockoutPolicy {
+            lock_secs: 7 * 86_400,
+            ..policy
+        };
+        for _ in 0..5 {
+            u.record_failed_login(NEW, now, &long);
+        }
+        assert_eq!(u.attempts.locked_until, Some(now + 7 * 86_400));
+    }
+
+    #[test]
+    fn records_from_before_all_this_still_load() {
+        let mut u = User::new(TenantId::generate(), "alice".into(), 0);
+        u.attempts.failed_logins = 2;
+        let mut json = serde_json::to_value(&u).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for new in [
+            "held_back",
+            "told_of_password",
+            "wrong_codes",
+            "code_lockouts",
+        ] {
+            assert!(fields.remove(new).is_some(), "{new}");
+        }
+        let known = fields["known_attempts"].as_object_mut().unwrap();
+        for new in ["wrong_codes", "code_lockouts"] {
+            assert!(known.remove(new).is_some(), "{new}");
+        }
+        assert_eq!(serde_json::from_value::<User>(json).unwrap(), u);
     }
 
     #[test]

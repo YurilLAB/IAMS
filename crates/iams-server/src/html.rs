@@ -10,8 +10,8 @@ use base64::Engine;
 use iams_crypto::hash::sha256;
 use iams_oidc::authority::Typing;
 use iams_oidc::discovery::{
-    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
-    LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
+    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH,
+    LOGIN_PASSKEY_PATH, LOGIN_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
@@ -270,6 +270,49 @@ pub fn email_code(client_name: &str, pending_id: &str, error: Option<&str>) -> S
             client = esc(client_name),
             err = error_block(error),
             pending = esc(pending_id),
+        ),
+    )
+}
+
+/// Somebody is trying passwords, and this browser is new. Everybody gets this
+/// page, whatever they have entered, or it would tell which passwords are right.
+/// So it says everything that people may need to hear.
+pub fn undisclosed(
+    client_name: &str,
+    pending_id: &str,
+    error: Option<&str>,
+    passkey: Option<&PasskeyRequest>,
+) -> String {
+    page(
+        "One more step",
+        &format!(
+            "<h1>One more step</h1>\
+             <p class=\"sub\">You haven't signed in with this browser before, and somebody is \
+             trying other people's passwords at the moment. To continue to \
+             <strong>{client}</strong>, enter a code.</p>{err}\
+             <form method=\"post\" action=\"{LOGIN_CODE_PATH}\">\
+             <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
+             <label for=\"code\">Code</label>\
+             <input id=\"code\" name=\"code\" autocomplete=\"one-time-code\" autofocus \
+             autocapitalize=\"characters\" autocorrect=\"off\" enterkeyhint=\"go\" required \
+             maxlength=\"32\" spellcheck=\"false\">\
+             <button type=\"submit\">Continue</button></form>{passkey}\
+             <p class=\"note\">If you use an authenticator app, it is the code from that, or one of \
+             your recovery codes. Otherwise it comes by e-mail within a minute; look in your spam \
+             folder, too. Only type it here: nobody from support will ever ask for it.</p>\
+             <p class=\"note\">Nothing arrives? Your username or password may have been wrong. This \
+             page doesn't say so, because attackers would like to know. Or your account may have \
+             no other way to sign in: then use a browser that you have signed in with before, or \
+             ask your administrator.</p>\
+             <form method=\"post\" action=\"{LOGIN_AGAIN_PATH}\">\
+             <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
+             <button class=\"alt\" type=\"submit\">Enter the password again</button></form>",
+            client = esc(client_name),
+            err = error_block(error),
+            pending = esc(pending_id),
+            passkey = passkey
+                .map(|p| passkey_sign_in(pending_id, p, "alt"))
+                .unwrap_or_default(),
         ),
     )
 }
@@ -566,6 +609,24 @@ mod tests {
         let html = login("a", "b", None, None, &typing("k"));
         assert!(html.contains(&format!("<style>{STYLE}</style>")));
         assert!(!csp().contains("unsafe-inline"));
+    }
+
+    #[test]
+    fn the_common_page_has_nothing_of_the_account() {
+        let html = undisclosed("<img src=x>", "p\"id", Some("<b>"), None);
+        assert!(!html.contains("<img") && !html.contains("<b>") && !html.contains("<script"));
+        assert!(html.contains("&lt;img src=x&gt;"));
+        assert_eq!(html.matches("value=\"p&quot;id\"").count(), 2);
+        let request = PasskeyRequest {
+            challenge: "c\"c".into(),
+            rp_id: "id.example.com".into(),
+            allow_credentials: vec![],
+        };
+        // Any passkey may answer, so the page doesn't say which there are.
+        let html = undisclosed("a", "b", None, Some(&request));
+        assert!(html.contains("c&quot;c") || html.contains("c\\&quot;c"));
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(html.contains(&format!("<script>{SCRIPT}</script>")));
     }
 
     fn creation(name: &str) -> PasskeyCreation {

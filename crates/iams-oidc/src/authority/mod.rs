@@ -28,7 +28,7 @@ use std::net::IpAddr;
 use iams_audit::Record;
 use iams_core::UserId;
 use iams_core::breached::Near;
-use iams_core::model::{ChangeRequest, LastUse, OAuthClient, Opening, Role, User};
+use iams_core::model::{Browser, ChangeRequest, LastUse, OAuthClient, Opening, Role, User};
 use iams_core::policy::PasswordProblem;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ mod guarded;
 mod local;
 mod newest;
 pub mod records;
+mod repeated;
 mod typed;
 mod unused;
 
@@ -197,13 +198,17 @@ pub struct Sender {
     pub ip: Option<String>,
     /// If the application has a key.
     pub possession: Option<Possession>,
+    /// The page of another site had somebody's browser send it. Whoever sits
+    /// there may know nothing about it.
+    #[serde(default)]
+    pub by_other_site: bool,
 }
 
 impl From<Option<String>> for Sender {
     fn from(ip: Option<String>) -> Self {
         Self {
             ip,
-            possession: None,
+            ..Self::default()
         }
     }
 }
@@ -369,6 +374,14 @@ pub struct LinkClaims {
 
 /// Why a password is wrong that was tried on a decoy.
 pub const DECOY: &str = "decoy";
+/// The same, and it was the one that was left there.
+pub const DECOY_BUT_RIGHT: &str = "decoy, right password";
+/// It is wrong for this account, as for many others that somebody has tried it
+/// on.
+pub const REPEATED: &str = "bad_password, the same for many accounts";
+/// Why nothing is checked for an account any more. The server is supposed to stop
+/// asking long before.
+pub const TOO_MANY: &str = "too_many";
 
 /// Answers questions. Implemented by [`LocalAuthority`] and by whoever passes
 /// questions on to one. The questions are methods of `dyn Authority`.
@@ -453,12 +466,14 @@ questions! {
     TypingKey = typing_key(challenge: String) -> String;
 
     /// Is this the password? Without a user the answer is no, and takes as long.
+    /// Wrong ones from new browsers don't use up what the owner has in others.
     Password = check_password(
         user: Option<Box<User>>,
         which: Which,
         typed: Typed,
         flow: String,
         from: Option<String>,
+        browser: Browser,
     ) -> Checked;
 
     /// Is this the password, and will the other one do in its place?
@@ -474,11 +489,15 @@ questions! {
     Leaked = is_leaked(id: String, near: Near) -> bool;
 
     /// Is this one of the secrets that were left lying around for thieves? If
-    /// so, it is on record, with the address it came from.
-    Decoy = check_decoy(secret: String, from: Option<String>) -> bool;
+    /// so, it is on record, with where it came from.
+    Decoy = check_decoy(secret: String, from: Option<String>, by_other_site: bool) -> bool;
 
     /// A secret for whoever is at this address and looks for one. It is a decoy.
     Bait = bait(address: String) -> String;
+
+    /// The name of the application that such a secret seems to be for. There is
+    /// none of that name.
+    DecoyClient = decoy_client() -> String;
 
     /// An ID for an account that is a decoy.
     DecoyAccount = decoy_account() -> UserId;
@@ -497,6 +516,7 @@ questions! {
         code: String,
         ticket: Option<String>,
         flow: String,
+        browser: Browser,
     ) -> TotpAccepted;
 
     /// Check a code from an app that is only being set up.
@@ -508,6 +528,7 @@ questions! {
         code: String,
         ticket: String,
         flow: String,
+        browser: Browser,
     ) -> CodeUsed;
 
     /// Check a passkey, on its own or after a password.

@@ -44,7 +44,7 @@ impl Provider {
                 req.client_id.as_deref(),
                 req.client_secret.as_deref(),
                 basic,
-                from,
+                &from.map(String::from).into(),
             )
             .await?;
         if client.is_public() {
