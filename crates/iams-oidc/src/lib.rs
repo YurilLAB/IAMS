@@ -706,6 +706,9 @@ fn with_newer(mut signed: User, before: &User, stored: User) -> User {
     if signed.known_devices == before.known_devices {
         signed.known_devices = stored.known_devices;
     }
+    if signed.known_networks == before.known_networks {
+        signed.known_networks = stored.known_networks;
+    }
     if signed.link_proofs == before.link_proofs {
         signed.link_proofs = stored.link_proofs;
     }

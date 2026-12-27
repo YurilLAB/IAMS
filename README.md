@@ -21,7 +21,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
-| **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
+| **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
 | **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, quickly or over hours, and reacts within seconds by itself: new browsers then need more than a password and aren't told whether it was right, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
 | **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
@@ -46,7 +46,8 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
   `master.key`, bound to their owner so ciphertexts can't be swapped.
 - **Single use means single use.** Authorization codes and refresh tokens are
   redeemed atomically. A replayed code revokes every token issued from it; a
-  reused refresh token revokes its whole family.
+  reused refresh token revokes its whole family, with the renewal that is on its way
+  at that moment, and however long ago it was used.
 - **Sign-in flows are bound to one browser** with an HttpOnly, SameSite=Strict
   cookie, which blocks login CSRF. Failure messages are identical for unknown users,
   wrong passwords, locked and disabled accounts, and timing is equalised with a
@@ -219,7 +220,7 @@ sign in as they always do.
 
 ```toml
 [email]
-security_contacts = ["it@acme.example"]   # told within seconds, then once an hour at most
+security_contacts = ["it@acme.example"]   # told within seconds, more of the same once an hour
 
 [security]
 new_browser_code = "always"               # or "during-attacks", "never"
@@ -239,6 +240,23 @@ in a new browser, and that no code arrives if the username or the password was w
 Accounts that were closed because somebody has their password have `held_back_at` in
 the [admin API](#admin-api-adminv1), and `POST /users/{id}/unlock` opens them again. Give them
 an e-mail address or a second factor, too, or it can happen again.
+
+**Noise doesn't hide what matters.** Somebody who knows that you are told can do
+something harmless a thousand times. So every kind of notice has an hour of its own, and
+so has every place where a decoy was left. What happens again takes one line
+("26 times, from 25 addresses"), and the worst comes first.
+
+**An owner gets 20 codes an hour at most**, and five of them only go out when somebody
+signs in from a network that the owner has used before. A thief who has the password
+and asks for one code after another can't use those up. When no code was sent, the
+page says so. During an attack it doesn't, because that would tell the thief that the password
+was right; the owner hears of that by e-mail. In the meantime, the browsers that people have
+used before get by without a code, and so does a passkey.
+
+What somebody types as a user name is sometimes their password. So if there is no such
+account, the audit log only has the first two letters and a fingerprint of it, such as
+`co… (5f0c9a7be1d24386)`. It is the same one each time, so that you can still see who
+tries what how often, and nobody can work it out without the master key.
 
 #### Decoys
 
@@ -270,7 +288,9 @@ database or the audit log says that it is a decoy; `iams decoy accounts` does.
 
 With `bait = true`, IAMS also hands a decoy to whoever asks for `/.env`, a file
 that tools look for on every web server. When it is used, from wherever that is, you
-also learn the address that it was given to.
+also learn the address that it was given to. Anybody can fetch and use that one, as
+often as they like, so it counts as the least of all alarms and is told apart from the
+decoys that you left somewhere yourself.
 
 A page of another site can have the browsers of its visitors send a decoy here. The alarm
 says so then, and nobody is paused: the address belongs to somebody who only looked at
@@ -652,6 +672,11 @@ with IAMS. IAMS checks only as many at once as there are processor cores and as
 fit in a quarter of the memory; the others wait for their turn. So a flood of
 sign-ins makes a small machine slow, but doesn't bring it down.
 
+IAMS remembers 50,000 sign-ins that nobody has finished, which takes 200 MB at the very
+most with the file store. If there are more, the oldest of those go that are as far as most
+of them are: when somebody opens the page a million times, that is pages where nothing
+was entered, and not the people who are looking for their phone.
+
 #### A database role with few rights
 
 By default IAMS creates and updates its own tables, so its database role may
@@ -781,7 +806,7 @@ off people who were there only yesterday.
     every browser that IAMS doesn't know from an earlier alert. Check that mail arrives
     (`iams test-email`), or set `new_browser_code = "during-attacks"`.
 18. IAMS now sets the cookie `iams_device` in any case, not only with `[email]`.
-19. There is a new table for PostgreSQL. With a role of few rights, run
+19. There are new tables and columns for PostgreSQL. With a role of few rights, run
     `iams prepare-database` again, also if you come from an earlier build of v0.3.
 20. **Accounts that nobody uses for 45 days are switched off** from now on. Counting starts
     with the first start of this version, so nobody is switched off earlier than 45 days
@@ -816,6 +841,17 @@ off people who were there only yesterday.
 27. **Wrong codes lead to longer pauses** for new browsers from the fourth lockout on: 1, 4, then 24
     hours. The browsers that people have used before and passkeys go on working, and
     `POST /users/{id}/unlock` ends a pause.
+28. **Going back to an earlier version** takes the backup of the store, also with an earlier
+    build of v0.3: that one doesn't know about sign-ins that have ended and tokens that were
+    used, and would take a stolen token for one that never existed.
+29. **Administrators get an e-mail when an account is created in their name**: at once for the
+    first, and together for the ones that follow within ten minutes. If a tool of
+    yours creates accounts, the administrator whose sign-in it uses gets them.
+30. **User names that don't exist look different in the audit log**: `co… (5f0c9a7be1d24386)`
+    in place of what was typed, in `auth.password`. If something of yours evaluates those,
+    adapt it. What is in the log already stays as it is.
+31. The mail to the `security_contacts` can come more often than once an hour now, if
+    different things happen: once an hour is for each kind.
 
 ### Connect an application
 

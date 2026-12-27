@@ -25,7 +25,7 @@
 
 use std::net::IpAddr;
 
-use iams_audit::Record;
+use iams_audit::Bundle;
 use iams_core::UserId;
 use iams_core::breached::Near;
 use iams_core::model::{Browser, ChangeRequest, LastUse, OAuthClient, Opening, Role, User};
@@ -503,7 +503,15 @@ questions! {
     DecoyAccount = decoy_account() -> UserId;
 
     /// What has happened since the last time that people should hear of.
-    Notices = notices() -> Vec<Record>;
+    Notices = notices() -> Vec<Bundle>;
+
+    /// What to call somebody in the log who has typed a user name that nobody
+    /// has. It may be a password.
+    Stranger = name_of_stranger(typed: String) -> String;
+
+    /// Something to recognise the network by that this address belongs to, for
+    /// this account only. Nobody else can tell which one it is.
+    NetworkMark = network_mark(user: UserId, address: String) -> Option<String>;
 
     /// Is this the secret of an application? `derived` is what Argon2id makes of
     /// it (base64url).

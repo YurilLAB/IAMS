@@ -40,6 +40,20 @@ async fn postgres_passes_the_store_conformance_suite() {
     iams_core::conformance::run(|| fresh(&url)).await;
 }
 
+#[tokio::test]
+async fn people_who_are_signing_in_are_not_pushed_out_by_a_flood() {
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    let options = PostgresOptions {
+        most_pending: 200,
+        ..fresh_schema()
+    };
+    let store = PostgresStore::connect(&url, options).await.unwrap();
+    iams_core::conformance::too_many_sign_ins(Arc::new(store), 200).await;
+}
+
 /// Somebody who can write to the tables leaves something there that isn't an
 /// account.
 #[tokio::test]
@@ -103,6 +117,63 @@ async fn planted_rows_do_not_end_the_search_for_unused_accounts() {
     assert_eq!(found, [(ids[4], ids[5]), (ids[5], ids[5])]);
     let drop = format!("DROP SCHEMA {schema} CASCADE");
     intruder.execute(drop.as_str()).await.unwrap();
+}
+
+/// The end of a sign-in comes while a new token for it is being added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_is_being_added_ends_with_its_family() {
+    use iams_core::model::RefreshToken;
+    use iams_core::{Redemption, TenantId, UserId};
+    use sqlx_core::connection::Connection;
+    use sqlx_core::executor::Executor;
+
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    let options = fresh_schema();
+    let schema = options.schema.clone().unwrap();
+    let store = Arc::new(PostgresStore::connect(&url, options).await.unwrap());
+    let token = RefreshToken {
+        token_hash: "first".into(),
+        family_id: "family".into(),
+        mark: String::new(),
+        client_id: "app".into(),
+        tenant_id: TenantId::generate(),
+        user_id: UserId::generate(),
+        scopes: vec![],
+        auth_time: 1,
+        amr: vec![],
+        issued_at: 1,
+        expires_at: 100,
+        consumed: false,
+        revoked: false,
+        grant: String::new(),
+    };
+    store.put_refresh(token).await.unwrap();
+
+    // What `put_refresh` does, in slow motion.
+    let mut other = sqlx_postgres::PgConnection::connect(&url).await.unwrap();
+    let begin = format!(
+        "BEGIN; UPDATE {schema}.refresh_families SET tokens = tokens + 1; \
+         INSERT INTO {schema}.refresh_tokens \
+             (token_hash, family_id, user_id, consumed, revoked, expires_at, data, number) \
+         SELECT 'second', family_id, user_id, consumed, revoked, expires_at, data, 2 \
+             FROM {schema}.refresh_tokens"
+    );
+    other.execute(begin.as_str()).await.unwrap();
+    let end = tokio::spawn({
+        let store = store.clone();
+        async move { store.revoke_family("family", 10).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!end.is_finished(), "it waits");
+    other.execute("COMMIT").await.unwrap();
+    assert_eq!(end.await.unwrap(), 2, "both of them");
+    let second = store.consume_refresh("second").await.unwrap();
+    assert!(matches!(second, Redemption::Replayed(_)), "{second:?}");
+    let drop = format!("DROP SCHEMA {schema} CASCADE");
+    other.execute(drop.as_str()).await.unwrap();
 }
 
 /// The rights that `grant` gives are few, but enough for everything.

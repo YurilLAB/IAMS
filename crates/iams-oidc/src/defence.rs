@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv6Addr};
 
-use iams_audit::{Event, Outcome};
+use iams_audit::{Event, Outcome, Record};
 use iams_core::model::{Browser, User};
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::{issued, random};
@@ -772,6 +772,44 @@ pub const NOTABLE: &[&str] = &[
     "system.records_signed",
 ];
 
+/// The start of the place that such a secret was left at.
+const HANDED_OUT: &str = "handed out to ";
+
+/// Whether this is about one of the secrets that IAMS hands out to anybody who
+/// looks for some.
+pub fn is_bait(record: &Record) -> bool {
+    let left_at = record.details.get("left_at");
+    record.action == "decoy.used" && left_at.is_some_and(|at| at.starts_with(HANDED_OUT))
+}
+
+/// Which of the [`NOTABLE`] records go together: administrators hear of the
+/// first of a kind at once, and of more later. Every decoy that somebody has
+/// left somewhere is a warning of its own. Those that anybody can get are not.
+pub fn kind_of(record: &Record) -> String {
+    let detail = |name| record.details.get(name).map(String::as_str);
+    let mut kind = record.action.clone();
+    let mut and = |more: Option<&str>| {
+        if let Some(more) = more {
+            kind = format!("{kind} {more}");
+        }
+    };
+    match record.action.as_str() {
+        "decoy.used" if is_bait(record) => and(Some(HANDED_OUT.trim())),
+        "decoy.used" if detail("changed_by").is_some() => and(Some("changed")),
+        "decoy.used" => {
+            and(detail("left_at").or(record.target.as_deref()));
+            // Anybody can guess the name of an account, or have the page of
+            // another site send a secret. Whoever does that first must not get an
+            // hour in which nobody hears of the rest.
+            and(detail("password"));
+            and(detail("sent_by"));
+        }
+        "emergency.used" => and(record.target.as_deref()),
+        _ => {}
+    }
+    kind
+}
+
 impl Provider {
     fn note(&self, noticed: impl IntoIterator<Item = Noticed>) -> Result<(), ProviderError> {
         for noticed in noticed {
@@ -918,6 +956,18 @@ impl Provider {
         Ok(())
     }
 
+    async fn was_not_told(&self, user: UserId, told_before: u64) -> Result<(), ProviderError> {
+        let Some(mut user) = self.store.user(user).await? else {
+            return Ok(());
+        };
+        user.told_of_password = told_before;
+        match self.store.update_user(user).await {
+            // The account is in use, and tomorrow is another day.
+            Ok(()) | Err(StoreError::Conflict(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Somebody had the right password, and didn't go on until their page
     /// expired.
     async fn has_stopped(&self, stopped: Stopped) -> Result<(), ProviderError> {
@@ -936,14 +986,17 @@ impl Provider {
             let wants_to_know = self.alerts.is_some() && user.email.is_some();
             let is_news = now >= user.told_of_password.saturating_add(DAY);
             if wants_to_know && is_news && !stopped.was_told {
-                user.told_of_password = now;
+                let told_before = std::mem::replace(&mut user.told_of_password, now);
                 match self.store.update_user(user.clone()).await {
                     Ok(()) => {}
                     Err(StoreError::Conflict(_)) => continue,
                     Err(e) => return Err(e.into()),
                 }
                 let kind = AlertKind::StoppedAfterPassword;
-                self.alert(&user, kind, &stopped.visitor).await;
+                if !self.try_alert(&user, kind, &stopped.visitor).await {
+                    // Then the next time is news.
+                    self.was_not_told(user.id, told_before).await?;
+                }
             }
             return self.wrong_password(Entered {
                 tenant: user.tenant_id,

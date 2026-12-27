@@ -11,7 +11,7 @@ use iams_core::{ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
-use iams_oidc::defence::{NOTABLE, NewBrowserCode};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
@@ -121,7 +121,11 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
         ..ProviderConfig::new(ISSUER)
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA)));
-    let log = Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None).watching(NOTABLE));
+    let log = Arc::new(
+        AuditLog::new([7; 32], Box::new(audit.clone()), None)
+            .watching(NOTABLE)
+            .sorted_by(kind_of),
+    );
     let authority = || {
         Arc::new(LocalAuthority::new(
             test_keys(keys.clone()),
@@ -354,6 +358,9 @@ pub async fn default_store() -> std::sync::Arc<dyn iams_core::Store> {
             &url,
             iams_store_postgres::PostgresOptions {
                 max_connections: 4,
+                // Some tests want far more at once, on a machine that may
+                // be busy with others.
+                acquire_timeout: std::time::Duration::from_secs(60),
                 schema: Some(schema),
                 ..Default::default()
             },

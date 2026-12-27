@@ -1971,12 +1971,87 @@ fn an_attack_is_noticed_and_reported() {
         "{}",
         r.body
     );
-    assert!(running.log().contains("somebody has used a decoy"));
+    let log = running.log();
+    let line = log
+        .lines()
+        .find(|l| l.contains("somebody has used a decoy"));
+    let line = line.expect("it is in the system's log");
+    assert!(
+        line.contains("old-wiki") && line.contains("198.51.100.7"),
+        "{line}"
+    );
     running.stop();
     assert_eq!(site.count("attack.started", "failure"), 1);
     assert_eq!(site.count("decoy.used", "denied"), 1);
     let (ok, said) = site.run(&["audit", "verify"]);
     assert!(ok, "{said}");
+}
+
+/// Somebody does the same harmless thing hundreds of times. What matters is told
+/// all the same, and at once.
+#[test]
+fn a_flood_of_one_kind_does_not_hide_another() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]";
+    let settings = "rate_limit_per_minute = 0\nnew_browser_code = \"never\"";
+    let mut site = Site::new(
+        "",
+        &format!("{QUICK}\n{settings}\n{}{contacts}\n", email(smtp)),
+    );
+    site.more = format!(
+        "[[tenants.users]]\nusername = \"glass\"\nfor_emergencies = true\npassword_hash = {}\n",
+        plain_hash(PASSWORD)
+    );
+    let running = site.start();
+    let mail_about = |what: &str| {
+        let mail = wait_for(what, || {
+            let inbox = inbox.lock().unwrap();
+            inbox.iter().find(|m| m.contains(what)).cloned()
+        });
+        mail.replace("=\n", "")
+    };
+    // Mallory has an account, and uses one of her own codes again and again.
+    let form = "content-type: application/x-www-form-urlencoded\r\n";
+    let page = site.send(
+        "GET",
+        "/authorize?response_type=code&client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+         &scope=openid&code_challenge_method=S256\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        "",
+        "",
+    );
+    let cookie = page.header("set-cookie").unwrap();
+    let headers = format!("cookie: {}\r\n{form}", cookie.split(';').next().unwrap());
+    let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
+    let login = format!("pending={flow}&username=alice&password={PASSWORD}");
+    let done = site.send("POST", "/login", &headers, &login);
+    let location = done.header("location").expect(&done.body);
+    let exchange = format!(
+        "grant_type=authorization_code&client_id=app&code={}\
+         &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+         &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        between(&location, "code=", "&")
+    );
+    let replay = |times: usize| {
+        for _ in 0..times {
+            site.send("POST", "/token", form, &exchange);
+        }
+    };
+    replay(2);
+    mail_about("Subject: IAMS: a sign-in may have been stolen");
+    replay(300);
+    site.sign_in_to("app", "iams:account", "glass", PASSWORD, None)
+        .unwrap();
+    let mail = mail_about("Subject: IAMS: an account for emergencies was used");
+    let at = |what: &str| mail.find(what).unwrap_or_else(|| panic!("{what}: {mail}"));
+    assert!(
+        at("signed in to \"glass\"") < at("was used a second time"),
+        "{mail}"
+    );
+    assert!(mail.contains(" times"), "{mail}");
+    running.stop();
+    // The log has every one of them.
+    assert_eq!(site.count("oauth.code_replay", "denied"), 301);
 }
 
 /// Somebody calls the help desk with Alice's voice. The whole way with the real

@@ -12,16 +12,23 @@
 //! ```
 //!
 //! The checksum is no protection: anybody can compute it.
+//!
+//! Refresh tokens that replace each other begin alike: the first half of their
+//! bits stays, the second half is new. So a stolen one is recognised long after
+//! it was used, without keeping every one of them, and still nobody can guess
+//! the next one.
 
 use std::ops::Range;
 
-use crate::random;
+use crate::{hash, random};
 
 const DIGITS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 /// 62^43 is a little more than 2^256.
 const BODY: usize = 43;
 /// 62^6 is more than 2^32.
 const CHECKSUM: usize = 6;
+/// So many bytes are the same in all secrets of a series.
+const SERIES: usize = 16;
 
 /// What a secret is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +74,15 @@ impl Kind {
         with_checksum(text)
     }
 
+    /// The first of a series, or the one that follows `before`.
+    pub fn next(self, before: Option<&str>) -> String {
+        let mut payload = *random::bytes::<32>();
+        if let Some((_, old)) = before.and_then(carried) {
+            payload[..SERIES].copy_from_slice(&old[..SERIES]);
+        }
+        self.carrying(&payload)
+    }
+
     /// One that carries `payload`, which has to look random.
     pub fn carrying(self, payload: &[u8; 32]) -> String {
         let mut rest = *payload;
@@ -87,6 +103,14 @@ impl Kind {
             String::from_utf8_lossy(&digits)
         ))
     }
+}
+
+/// Fingerprint of what is the same in all secrets of the series that `text`
+/// belongs to.
+pub fn series_of(text: &str) -> Option<String> {
+    let (_, payload) = carried(text)?;
+    let start = crate::b64::encode(&payload[..SERIES]);
+    Some(hash::fingerprint(&format!("iams/series/{start}")))
 }
 
 /// What `text` carries, if it is a secret of any kind and nothing else.
@@ -173,6 +197,29 @@ mod tests {
         let too_large = with_checksum(format!("iams_cs_{}", "z".repeat(BODY)));
         assert_eq!(carried(&too_large), None);
         assert_eq!(carried("iams_cs_"), None);
+    }
+
+    #[test]
+    fn a_series_has_a_beginning_in_common_and_nothing_else() {
+        let kind = Kind::RefreshToken;
+        let mut last = kind.next(None);
+        let series = series_of(&last).unwrap();
+        let mut ends = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let next = kind.next(Some(&last));
+            assert_eq!(series_of(&next).as_ref(), Some(&series));
+            assert!(ends.insert(carried(&next).unwrap().1[SERIES..].to_vec()));
+            assert_ne!(series_of(&kind.next(None)).as_ref(), Some(&series));
+            last = next;
+        }
+        // Nothing of it is in the fingerprint.
+        assert_ne!(series, hash::fingerprint(&last));
+        assert!(!series.contains(&last[8..16]));
+        // One that nobody can go on from is as good as none.
+        for odd in ["", "iams_rt_", &last[1..]] {
+            assert_eq!(series_of(odd), None);
+            assert_ne!(series_of(&kind.next(Some(odd))), Some(series.clone()));
+        }
     }
 
     #[test]

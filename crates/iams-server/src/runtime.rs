@@ -12,7 +12,7 @@ use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
-use iams_oidc::defence::NOTABLE;
+use iams_oidc::defence::{NOTABLE, kind_of};
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
@@ -245,8 +245,9 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     if let Some(note) = unfinished_records(&verified) {
         tracing::warn!("audit log: {note}");
     }
-    let audit =
-        AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref()).watching(NOTABLE);
+    let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref())
+        .watching(NOTABLE)
+        .sorted_by(kind_of);
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
     let mut mark = keystore::open_mark(data)?;

@@ -191,6 +191,9 @@ pub struct Alert {
     pub at: u64,
     /// From where.
     pub ip: Option<String>,
+    /// The owner has signed in from that network before. Only for
+    /// [`AlertKind::SignInCode`]: some codes are kept for them.
+    pub from_known_network: bool,
     /// With what. Untrusted.
     pub user_agent: Option<String>,
     /// The "this wasn't me" link. A secret: never log it.
@@ -211,6 +214,12 @@ impl std::fmt::Debug for Alert {
 pub trait AlertSink: Send + Sync + std::fmt::Debug {
     /// Take an alert for delivery.
     fn deliver(&self, alert: Alert);
+
+    /// The same, if somebody waits for it. Returns whether it is on its way.
+    fn try_deliver(&self, alert: Alert) -> bool {
+        self.deliver(alert);
+        true
+    }
 }
 
 /// A link that checked out.
@@ -325,9 +334,21 @@ impl Provider {
     /// Tell the account's owner that something happened. Never fails: the
     /// event itself is already done and audited.
     pub async fn alert(&self, user: &User, kind: AlertKind, visitor: &Visitor) {
+        self.try_alert(user, kind, visitor).await;
+    }
+
+    /// The same, for those who promise a message. Returns whether it is on its
+    /// way.
+    pub(crate) async fn try_alert(&self, user: &User, kind: AlertKind, visitor: &Visitor) -> bool {
         let (Some(sink), Some(to)) = (&self.alerts, &user.email) else {
-            return;
+            return false;
         };
+        let is_code = matches!(kind, AlertKind::SignInCode { .. });
+        let mark = is_code.then(|| self.network_mark(user.id, visitor));
+        let from_known_network = mark.flatten().is_some_and(|mark| {
+            let mut networks = user.known_networks.iter();
+            networks.any(|n| n.fingerprint == mark)
+        });
         let organisation = match self.store.tenant(user.tenant_id).await {
             Ok(Some(t)) => t.name,
             _ => "IAMS".into(),
@@ -336,7 +357,7 @@ impl Provider {
         // An alert without a link that works is better than none.
         let link = self.authority.alert_link(user.id, kind.code().into());
         let token = link.unwrap_or_default();
-        sink.deliver(Alert {
+        sink.try_deliver(Alert {
             to: to.clone(),
             user: user.id,
             tenant: user.tenant_id,
@@ -345,9 +366,17 @@ impl Provider {
             kind,
             at,
             ip: visitor.ip.clone(),
+            from_known_network,
             user_agent: visitor.user_agent.clone(),
             link: format!("{}{ALERT_PATH}?t={token}", self.config.issuer),
-        });
+        })
+    }
+
+    /// What to remember the visitor's network by. Nothing if that is unknown:
+    /// it only makes some things easier.
+    fn network_mark(&self, user: UserId, visitor: &Visitor) -> Option<String> {
+        let address = visitor.ip.clone()?;
+        self.authority.network_mark(user, address).ok()?
     }
 
     /// Whether `user` has signed in with this browser before.
@@ -360,8 +389,8 @@ impl Provider {
         if known { Browser::Known } else { Browser::New }
     }
 
-    /// Every factor has passed: remember the browser, and alert the owner if it
-    /// is news.
+    /// Every factor has passed: remember the browser and its network, and alert
+    /// the owner if the browser is news.
     pub(crate) async fn alert_sign_in(
         &self,
         user: &User,
@@ -369,7 +398,7 @@ impl Provider {
         visitor: &Visitor,
     ) -> Result<(), ProviderError> {
         let known = match &visitor.device {
-            Some(cookie) => self.remember_device(user.id, cookie).await?,
+            Some(cookie) => self.remember(user.id, cookie, visitor).await?,
             None => false,
         };
         self.signed_in(user, !known, visitor);
@@ -387,14 +416,23 @@ impl Provider {
 
     /// Whether this user has signed in with this browser before; remembers it
     /// if not. Losing every race counts as "not known": one alert too many.
-    async fn remember_device(&self, user: UserId, cookie: &str) -> Result<bool, ProviderError> {
-        let fingerprint = device_fingerprint(user, cookie);
+    async fn remember(
+        &self,
+        user: UserId,
+        cookie: &str,
+        visitor: &Visitor,
+    ) -> Result<bool, ProviderError> {
+        let device = device_fingerprint(user, cookie);
+        let network = self.network_mark(user, visitor);
         let now = self.now();
         for _ in 0..FLOW_RETRIES {
             let Some(mut user) = self.store.user(user).await? else {
                 return Ok(false);
             };
-            let (known, changed) = user.remember_device(&fingerprint, now);
+            let (known, mut changed) = user.remember_device(&device, now);
+            if let Some(network) = &network {
+                changed |= user.remember_network(network, now).1;
+            }
             if !changed {
                 return Ok(known);
             }
@@ -408,6 +446,20 @@ impl Provider {
             }
         }
         Ok(false)
+    }
+
+    /// The intruder's browser and network may be among those of the account.
+    ///
+    /// The browser that this comes from stays if it was known: without any,
+    /// strangers could keep the owner out from now on, just by typing wrong
+    /// passwords. Its network stays in any case: whoever has the link from an
+    /// e-mail also gets the codes.
+    fn forget_places(&self, user: &mut User, visitor: &Visitor) {
+        keep_only(user, visitor.device.as_deref());
+        user.known_networks.clear();
+        if let Some(network) = self.network_mark(user.id, visitor) {
+            user.remember_network(&network, self.now());
+        }
     }
 
     /// Tell the owner, now and then, that attackers know their password.
@@ -452,10 +504,7 @@ impl Provider {
             let mut user = link.user.clone();
             // Includes tokens issued within this very second.
             user.revoke_access_tokens(self.now().saturating_add(1));
-            // The intruder's browser may be among them. The one that this comes
-            // from stays if it was known: without any, strangers could keep the
-            // owner out from now on, just by typing wrong passwords.
-            keep_only(&mut user, visitor.device.as_deref());
+            self.forget_places(&mut user, &visitor);
             let proof = Proof::Link {
                 token: token.to_string(),
                 ticket: None,
@@ -553,7 +602,7 @@ impl Provider {
             }
             user.password_hash = Some(hash.clone());
             user.previous_password = None;
-            user.known_devices.clear();
+            self.forget_places(&mut user, &visitor);
             // Whoever is here has the owner's mail and password, which is what it
             // takes to sign in with a new browser. Without one that is known,
             // strangers could keep them out.

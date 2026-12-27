@@ -133,6 +133,7 @@ async fn start_page(t: &T) -> (Flow, String) {
         pending: hidden_pending(&r.body),
         cookie: flow_cookie(&r),
         verifier,
+        page: r.body.clone(),
     };
     (f, r.body)
 }

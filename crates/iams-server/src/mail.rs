@@ -36,13 +36,16 @@ const RETRIES: [Duration; 5] = [
     Duration::from_secs(600),
     Duration::from_secs(1800),
 ];
-/// Connections to the mail server at once.
+/// Connections to the mail server at once, for each [`Lane`] of alerts.
 const CONNECTIONS: usize = 4;
-/// Alerts waiting to be sent, retries included.
+/// Alerts waiting to be sent in each, retries included.
 const MAX_WAITING: usize = 1000;
 /// Most messages of a kind that can be repeated at will, per account and hour.
 /// By then the owner has plenty of links to choose from.
 const MAX_REPEATS: u32 = 20;
+/// Of the codes, so many are only for networks that the owner has signed in
+/// from. Whoever has a stolen password can ask for the others all day.
+const KEPT_CODES: u32 = 5;
 
 /// What messages to security contacts are called in the audit log.
 const SECURITY_NOTICE: &str = "security_notice";
@@ -59,6 +62,22 @@ struct Repeats {
     sent: HashMap<(UserId, &'static str), u32>,
 }
 
+/// Messages that wait behind each other, and behind no others.
+#[derive(Debug)]
+struct Lane {
+    slots: Semaphore,
+    waiting: AtomicUsize,
+}
+
+impl Lane {
+    fn new(connections: usize) -> Self {
+        Self {
+            slots: Semaphore::new(connections),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     smtp: Smtp,
@@ -68,8 +87,12 @@ struct Inner {
     issuer: String,
     audit: Arc<AuditLog>,
     clock: Arc<dyn Clock>,
-    slots: Semaphore,
-    waiting: AtomicUsize,
+    /// People are sitting in front of a page that asks for one.
+    codes: Lane,
+    /// Whoever makes IAMS send a thousand messages must not hold up the ones
+    /// that say so.
+    for_contacts: Lane,
+    others: Lane,
     /// Repeatable alerts sent to each account in the current hour.
     repeats: Mutex<Repeats>,
 }
@@ -134,8 +157,9 @@ impl Mailer {
             issuer: issuer.to_string(),
             audit,
             clock,
-            slots: Semaphore::new(CONNECTIONS),
-            waiting: AtomicUsize::new(0),
+            codes: Lane::new(CONNECTIONS),
+            for_contacts: Lane::new(1),
+            others: Lane::new(CONNECTIONS),
             repeats: Mutex::default(),
         })))
     }
@@ -143,13 +167,13 @@ impl Mailer {
     /// Wait for alerts in flight, up to `limit`. Used at shutdown.
     pub async fn drain(&self, limit: Duration) {
         let finished = async {
-            while self.0.waiting.load(Ordering::SeqCst) > 0 {
+            while self.0.waiting() > 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
         if tokio::time::timeout(limit, finished).await.is_err() {
             tracing::warn!(
-                lost = self.0.waiting.load(Ordering::SeqCst),
+                lost = self.0.waiting(),
                 "shutting down with alert e-mails unsent"
             );
         }
@@ -173,13 +197,14 @@ impl Mailer {
                 }
             };
             let inner = self.0.clone();
-            inner.waiting.fetch_add(1, Ordering::SeqCst);
+            inner.for_contacts.waiting.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                let (outcome, attempts, problem) =
-                    match inner.send_message(message, SECURITY_NOTICE).await {
-                        Ok(attempts) => (Outcome::Success, attempts, None),
-                        Err((attempts, problem)) => (Outcome::Failure, attempts, Some(problem)),
-                    };
+                let lane = &inner.for_contacts;
+                let sent = inner.send_message(message, SECURITY_NOTICE, lane).await;
+                let (outcome, attempts, problem) = match sent {
+                    Ok(attempts) => (Outcome::Success, attempts, None),
+                    Err((attempts, problem)) => (Outcome::Failure, attempts, Some(problem)),
+                };
                 let mut event = Event::new("system", "alert.email", outcome)
                     .detail("alert", SECURITY_NOTICE)
                     .detail("attempts", attempts);
@@ -189,7 +214,7 @@ impl Mailer {
                 if let Err(e) = inner.audit.record(inner.clock.now(), event) {
                     tracing::error!(error = %e, "cannot audit a security notice");
                 }
-                inner.waiting.fetch_sub(1, Ordering::SeqCst);
+                lane.waiting.fetch_sub(1, Ordering::SeqCst);
             });
         }
     }
@@ -251,6 +276,20 @@ impl Inner {
         }
     }
 
+    /// Messages that have not been sent yet.
+    fn waiting(&self) -> usize {
+        let lanes = [&self.codes, &self.for_contacts, &self.others];
+        let waiting = lanes.map(|lane| lane.waiting.load(Ordering::SeqCst));
+        waiting.iter().sum()
+    }
+
+    fn lane(&self, alert: &Alert) -> &Lane {
+        match alert.kind {
+            AlertKind::SignInCode { .. } => &self.codes,
+            _ => &self.others,
+        }
+    }
+
     /// Whether an account already got its fill of an alert that someone can
     /// trigger over and over.
     fn too_many_repeats(&self, alert: &Alert) -> bool {
@@ -281,8 +320,15 @@ impl Inner {
             .sent
             .entry((alert.user, alert.kind.code()))
             .or_default();
-        *n += 1;
-        *n > MAX_REPEATS
+        let is_code = matches!(alert.kind, AlertKind::SignInCode { .. });
+        let most = match is_code && !alert.from_known_network {
+            true => MAX_REPEATS - KEPT_CODES,
+            false => MAX_REPEATS,
+        };
+        // Only what is sent counts, or asking in vain would use up the rest.
+        let is_too_many = *n >= most;
+        *n += u32::from(!is_too_many);
+        is_too_many
     }
 
     fn message(&self, alert: &Alert) -> Result<Message, String> {
@@ -305,7 +351,8 @@ impl Inner {
             Ok(m) => m,
             Err(problem) => return self.record(alert, Outcome::Failure, 0, Some(problem)),
         };
-        match self.send_message(message, alert.kind.code()).await {
+        let sent = self.send_message(message, alert.kind.code(), self.lane(alert));
+        match sent.await {
             Ok(attempts) => self.record(alert, Outcome::Success, attempts, None),
             Err((attempts, problem)) => {
                 self.record(alert, Outcome::Failure, attempts, Some(problem));
@@ -315,11 +362,16 @@ impl Inner {
 
     /// Try until it is sent or there is no point. Returns the number of
     /// attempts, and what was wrong.
-    async fn send_message(&self, message: Message, what: &str) -> Result<usize, (usize, String)> {
+    async fn send_message(
+        &self,
+        message: Message,
+        what: &str,
+        lane: &Lane,
+    ) -> Result<usize, (usize, String)> {
         let mut attempt = 0;
         loop {
             let result = {
-                let _slot = self.slots.acquire().await;
+                let _slot = lane.slots.acquire().await;
                 self.smtp.send(message.clone()).await
             };
             let Err(e) = result else {
@@ -338,20 +390,25 @@ impl Inner {
 
 impl AlertSink for Mailer {
     fn deliver(&self, alert: Alert) {
+        self.try_deliver(alert);
+    }
+
+    fn try_deliver(&self, alert: Alert) -> bool {
         let inner = self.0.clone();
-        let problem = if inner.too_many_repeats(&alert) {
-            "too many alerts like this one"
-        } else if inner.waiting.load(Ordering::SeqCst) >= MAX_WAITING {
+        let problem = if inner.lane(&alert).waiting.load(Ordering::SeqCst) >= MAX_WAITING {
             "too many alerts waiting"
+        } else if inner.too_many_repeats(&alert) {
+            "too many alerts like this one"
         } else {
-            inner.waiting.fetch_add(1, Ordering::SeqCst);
+            inner.lane(&alert).waiting.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 inner.send(&alert).await;
-                inner.waiting.fetch_sub(1, Ordering::SeqCst);
+                inner.lane(&alert).waiting.fetch_sub(1, Ordering::SeqCst);
             });
-            return;
+            return true;
         };
         inner.record(&alert, Outcome::Denied, 0, Some(problem.into()));
+        false
     }
 }
 
@@ -760,6 +817,7 @@ mod tests {
             kind,
             at: 1_800_000_000,
             ip: Some("203.0.113.7".into()),
+            from_known_network: false,
             user_agent: Some("Mozilla/5.0 (iPhone; <script>) Version/17 Safari/604".into()),
             link: "https://id.example.com/security/alert?t=v1.abc".into(),
         }

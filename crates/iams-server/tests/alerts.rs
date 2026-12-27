@@ -13,17 +13,22 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use iams_audit::{AuditLog, MemorySink, Outcome};
 use iams_core::{ManualClock, TenantId, UserId};
+use iams_crypto::issued::Kind;
 use iams_crypto::{b64, hpke};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
 use iams_oidc::authority::TYPED_PASSWORD;
+use iams_oidc::authority::decoy::{Decoys, Place};
+use iams_oidc::defence::NewBrowserCode;
 use iams_server::config::{EmailConfig, SmtpSecurity};
 use iams_server::mail::Mailer;
+use iams_server::notices::Notices;
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-/// A mail server that keeps what it is sent. `refuse` answers RCPT.
+/// A mail server that keeps what it is sent. `refuse` answers RCPT. It takes
+/// its time for addresses that begin with "slow".
 struct MailServer {
     port: u16,
     received: Arc<Mutex<Vec<String>>>,
@@ -48,6 +53,9 @@ async fn mail_server(refuse: Option<&'static str>) -> MailServer {
                 write.write_all(b"220 test\r\n").await.unwrap();
                 while let Ok(Some(line)) = lines.next_line().await {
                     commands.lock().push(line.clone());
+                    if line.starts_with("RCPT TO:<slow") {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                     let reply = match line.split([' ', ':']).next().unwrap() {
                         "EHLO" => "250-test\r\n250 8BITMIME",
                         "RCPT" => refuse.unwrap_or("250 ok"),
@@ -499,6 +507,7 @@ fn some_alert(user: UserId, kind: AlertKind) -> Alert {
         kind,
         at: START,
         ip: None,
+        from_known_network: false,
         user_agent: None,
         link: format!("{ISSUER}/security/alert?t=v1.x"),
     }
@@ -555,4 +564,358 @@ async fn repeated_sign_ins_cannot_flood_a_mailbox_or_hide_what_matters() {
     mailer.deliver(some_alert(bob, AlertKind::NewSignIn));
     mailer.drain(Duration::from_secs(5)).await;
     assert_eq!(mail.received.lock().len(), 24);
+}
+
+// ---------------------------------------------------------------------------
+// Too many messages
+// ---------------------------------------------------------------------------
+
+const HOME: &str = "203.0.113.9";
+
+/// Whoever has a stolen password gets most of the codes of an hour sent, to
+/// the owner. The last ones are for networks that the owner has used.
+#[tokio::test]
+async fn some_codes_are_kept_for_networks_that_the_owner_knows() {
+    let mail = mail_server(None).await;
+    let (mailer, audit, clock) = lone_mailer(&email_config(mail.port));
+    let bob = UserId::generate();
+    let send = |user, from_known_network| {
+        let code = AlertKind::SignInCode {
+            code: "01234567".into(),
+        };
+        mailer.try_deliver(Alert {
+            from_known_network,
+            ..some_alert(user, code)
+        })
+    };
+    let count = |known| (0..100).filter(|_| send(bob, known)).count();
+    assert_eq!(count(false), 15);
+    // However often they are refused.
+    assert_eq!(count(true), 5);
+    assert_eq!(count(false), 0);
+    assert!(send(UserId::generate(), false), "others have their own");
+    assert!(mailer.try_deliver(some_alert(bob, AlertKind::PasswordChanged)));
+    clock.advance(3600);
+    // The other way round, nobody gets more either.
+    assert_eq!(count(true), 20);
+    assert_eq!(count(false), 0);
+    mailer.drain(Duration::from_secs(10)).await;
+    assert_eq!(mail.received.lock().len(), 42);
+    let refused = |r: &&iams_audit::Record| r.outcome == Outcome::Denied;
+    assert_eq!(audit.records().iter().filter(refused).count(), 460);
+}
+
+/// Whoever can make IAMS send a lot must not keep people from getting the code
+/// that they are waiting for.
+#[tokio::test]
+async fn slow_messages_do_not_hold_up_codes() {
+    let mail = mail_server(None).await;
+    let (mailer, audit, _) = lone_mailer(&email_config(mail.port));
+    let slow = |kind| {
+        mailer.try_deliver(Alert {
+            to: "slow@acme.example".into(),
+            ..some_alert(UserId::generate(), kind)
+        })
+    };
+    let code = || AlertKind::SignInCode {
+        code: "01234567".into(),
+    };
+    let taken = (0..1100).filter(|_| slow(AlertKind::StoppedAfterPassword));
+    assert_eq!(taken.count(), 1000, "there is an end to it");
+    let bob = UserId::generate();
+    assert!(mailer.try_deliver(some_alert(bob, code())));
+    let is_sent = |r: &iams_audit::Record| r.outcome == Outcome::Success;
+    for _ in 0..100 {
+        if audit.records().iter().any(is_sent) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(decode(&mail.received.lock().concat()).contains("Code: 01234567"));
+
+    // Codes that wait are not without end either. Those that are refused for
+    // that don't count as sent.
+    assert_eq!((0..1100).filter(|_| slow(code())).count(), 1000);
+    for _ in 0..100 {
+        assert!(!mailer.try_deliver(some_alert(bob, code())));
+    }
+    let records = audit.records();
+    let last = records.last().unwrap();
+    assert_eq!(last.details["problem"], "too many alerts waiting");
+}
+
+/// From end to end, with somebody who knows Bob's password and never stops.
+/// During an attack, no page tells them how that is going.
+#[tokio::test]
+async fn a_thief_cannot_use_up_the_codes() {
+    for is_attacked in [false, true] {
+        use_up_the_codes(is_attacked).await;
+    }
+}
+
+async fn use_up_the_codes(is_attacked: bool) {
+    let mail = mail_server(None).await;
+    let cfg = email_config(mail.port);
+    let mut mailer = None;
+    let t = setup_with(|mut s| {
+        let (audit, clock) = (s.provider.audit.clone(), s.provider.clock.clone());
+        let m = Mailer::new(&cfg, ISSUER, audit, clock).unwrap();
+        s.provider.alerts = Some(Arc::new(m.clone()));
+        s.provider.config.new_browser_code = NewBrowserCode::Always;
+        mailer = Some(m);
+        s
+    })
+    .await;
+    let mailer = mailer.unwrap();
+    // Encrypted, as browsers do it: nothing else is taken during an attack.
+    let try_it = async |name: &str, password: &str, ip: &str, device: Option<&str>| {
+        let f = start_flow(&t, "openid").await;
+        let field = |start: &str| {
+            let rest = f.page.split_once(start).unwrap().1;
+            rest.split_once('"').unwrap().0
+        };
+        let sealed = hpke::testing::seal(
+            &b64::decode(field("data-key=\"")).unwrap(),
+            TYPED_PASSWORD,
+            field("data-for=\"").as_bytes(),
+            json!({ "password": password }).to_string().as_bytes(),
+        );
+        let fields = form(&[
+            ("pending", &f.pending),
+            ("username", name),
+            ("sealed", &b64::encode(sealed)),
+        ]);
+        let mut cookies = f.cookie.clone();
+        if let Some(device) = device {
+            cookies += &format!("; iams_device={device}");
+        }
+        let request = post_form("/login", fields, &[(header::COOKIE, cookies)]);
+        (send(&t, from_peer(request, ip)).await, f)
+    };
+    let enter = async |ip: &str, device: Option<&str>| try_it("bob", PASSWORD, ip, device).await;
+    let asks_for_code = |page: &Resp, is_attacked: bool| {
+        let says = match is_attacked {
+            true => "One more step",
+            false => "on its way",
+        };
+        page.status == StatusCode::OK && page.body.contains(says)
+    };
+    let latest_code = async || {
+        mailer.drain(Duration::from_secs(5)).await;
+        let text = decode(mail.received.lock().last().unwrap());
+        let at = text.find("Code: ").unwrap() + 6;
+        text[at..at + 8].to_string()
+    };
+    let laptop = b64::encode([7; 32]);
+    let sign_in = async |device: &str, is_attacked: bool| {
+        let (page, f) = enter(HOME, Some(device)).await;
+        assert!(asks_for_code(&page, is_attacked), "{}", page.body);
+        let fields = form(&[("pending", &f.pending), ("code", &latest_code().await)]);
+        let cookies = format!("{}; iams_device={device}", f.cookie);
+        let request = post_form("/login/code", fields, &[(header::COOKIE, cookies)]);
+        let done = send(&t, from_peer(request, HOME)).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    };
+    sign_in(&laptop, false).await;
+    if is_attacked {
+        for n in 0..30 {
+            try_it(&format!("user{n}"), "wrong", &format!("192.0.{n}.7"), None).await;
+        }
+    }
+    let started = t.audit.records().into_iter();
+    let started = started.filter(|r| r.action == "attack.started").count();
+    assert_eq!(started, usize::from(is_attacked));
+
+    // Each time from another network, for hours.
+    let mut promised = 0;
+    for n in 0..60 {
+        let (page, _) = enter(&format!("198.51.{n}.7"), None).await;
+        if asks_for_code(&page, is_attacked) {
+            promised += 1;
+        } else {
+            assert!(!is_attacked, "{}", page.body);
+            assert_eq!(page.status, StatusCode::BAD_REQUEST);
+            assert!(page.body.contains("no code was sent"), "{}", page.body);
+            assert!(!page.body.contains("name=\"code\""));
+        }
+    }
+    mailer.drain(Duration::from_secs(10)).await;
+    let sent = mail.received.lock().len() - 1;
+    assert_eq!((sent, promised), (14, if is_attacked { 60 } else { 14 }));
+
+    // Bob goes on with his laptop, anywhere, and can start using his phone.
+    let (page, _) = enter("192.0.2.4", Some(&laptop)).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    sign_in(&b64::encode([8; 32]), is_attacked).await;
+}
+
+#[tokio::test]
+async fn administrators_hear_of_accounts_created_in_their_name() {
+    let mail = mail_server(None).await;
+    let (mut mailer, mut state) = (None, None);
+    let cfg = email_config(mail.port);
+    let t = setup_with(|mut s| {
+        let (audit, clock) = (s.provider.audit.clone(), s.provider.clock.clone());
+        let m = Mailer::new(&cfg, ISSUER, audit, clock).unwrap();
+        s.provider.alerts = Some(Arc::new(m.clone()));
+        s.provider.config.sign_in_alerts = iams_oidc::SignInAlerts::Off;
+        state = Some(s.provider.clone());
+        mailer = Some(m);
+        s
+    })
+    .await;
+    let (mailer, provider) = (mailer.unwrap(), state.unwrap());
+    let state = iams_server::AppState::new(provider);
+    let state = Arc::new(state);
+    let app = iams_server::router(state.clone());
+    let t = T { app, ..t };
+    let helen = async || access(&sign_in(&t, "helen", "iams:admin:users").await);
+    let create = async |helen: &str, name: &str, more: serde_json::Value| {
+        let mut new = json!({ "username": name, "password": "chosen by whoever that is" });
+        new.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let r = send(&t, api(Method::POST, "/admin/v1/users", helen, Some(new))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    };
+    let mails = async || {
+        mailer.drain(Duration::from_secs(5)).await;
+        let new = std::mem::take(&mut *mail.received.lock());
+        new.iter()
+            .map(|m| decode(m).replace("\r\n", "\n"))
+            .collect::<Vec<_>>()
+    };
+
+    // The first one at once, also that somebody wants it to last.
+    let token = helen().await;
+    create(&token, "svc-backup", json!({ "for_emergencies": true })).await;
+    let first = mails().await;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains("To: helen@acme.example"));
+    let what = "created the account svc-backup (kept for emergencies).";
+    assert!(first[0].contains(what), "{}", first[0]);
+    assert!(first[0].contains("This wasn't me:"));
+
+    // A whole company moves in: one message, and later nothing.
+    for n in 0..25 {
+        // Whoever reads this mail must not learn which one is a decoy.
+        create(&token, &format!("new{n}"), json!({ "decoy": n == 3 })).await;
+    }
+    state.new_accounts.tell(&state.provider, false).await;
+    assert!(mails().await.is_empty(), "they come together");
+    t.clock.advance(600);
+    state.new_accounts.tell(&state.provider, false).await;
+    let more = mails().await;
+    assert_eq!(more.len(), 1);
+    let what = "created 25 more accounts within ten minutes: new0, new1, new2, new3,";
+    assert!(more[0].contains(what), "{}", more[0]);
+    assert!(more[0].contains("new19 and 5 others."), "{}", more[0]);
+    assert!(!more[0].contains("decoy"));
+    t.clock.advance(600);
+    state.new_accounts.tell(&state.provider, false).await;
+    assert!(mails().await.is_empty(), "nothing new");
+
+    // Whoever stops the server doesn't stop the message.
+    let token = helen().await;
+    create(&token, "one", json!({})).await;
+    create(&token, "two", json!({})).await;
+    assert_eq!(mails().await.len(), 1);
+    state.new_accounts.tell(&state.provider, true).await;
+    let last = mails().await;
+    assert!(last[0].contains("created another account, two."));
+}
+
+/// The secret in /.env is for anybody. Using it many times must not keep the
+/// use of a decoy that was left inside from the people who wait for that.
+#[tokio::test]
+async fn using_the_bait_does_not_hide_the_use_of_another_decoy() {
+    let mail = mail_server(None).await;
+    let cfg = EmailConfig {
+        security_contacts: vec!["it@acme.example".into()],
+        ..email_config(mail.port)
+    };
+    let (mut mailer, mut provider) = (None, None);
+    let t = setup_with(|s| {
+        let p = s.provider.clone();
+        mailer = Some(Mailer::new(&cfg, ISSUER, p.audit.clone(), p.clock.clone()).unwrap());
+        provider = Some(p);
+        s
+    })
+    .await;
+    let (mailer, provider) = (mailer.unwrap(), provider.unwrap());
+    let mut notices = Notices::default();
+    let mut tell = || notices.pass_on(&provider, Some(&mailer), &jiff::tz::TimeZone::UTC);
+    let decoys = Decoys::new(DECOYS.into());
+    let handed_to = |ip: &str| {
+        let ip = ip.parse::<std::net::Ipv4Addr>().unwrap();
+        decoys.secret(Kind::ClientSecret, &Place::Given(ip.to_ipv6_mapped()))
+    };
+    let bait = handed_to("192.0.2.1");
+    let left = decoys.secret(Kind::ClientSecret, &Place::named("old-wiki").unwrap());
+    let try_it = async |secret: &str, ip: &str| {
+        let fields = [
+            ("grant_type", "refresh_token"),
+            ("client_id", "backup-service"),
+            ("client_secret", secret),
+        ];
+        send(&t, from_peer(post_form("/token", form(&fields), &[]), ip)).await;
+    };
+    let mails = async || {
+        mailer.drain(Duration::from_secs(5)).await;
+        let new = std::mem::take(&mut *mail.received.lock());
+        new.iter().map(|m| decode(m)).collect::<Vec<_>>()
+    };
+
+    try_it(&bait, "192.0.2.2").await;
+    tell();
+    let first = mails().await;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains("Subject: IAMS: somebody has taken the bait"));
+    assert!(first[0].contains("handed out to 192.0.2.1"), "{}", first[0]);
+    for n in 0..25 {
+        try_it(&bait, &format!("192.0.2.{}", n + 3)).await;
+    }
+    // Each address gets another one.
+    try_it(&handed_to("192.0.2.77"), "192.0.2.77").await;
+    tell();
+    assert!(mails().await.is_empty(), "more of the same can wait");
+    try_it(&left, "192.0.2.99").await;
+    tell();
+    let second = mails().await;
+    assert_eq!(second.len(), 1, "this can't");
+    let text = &second[0];
+    assert!(text.contains("Subject: IAMS: somebody has used a decoy"));
+    let (left, bait) = (text.find("old-wiki"), text.find("handed out to"));
+    assert!(left.unwrap() < bait.unwrap(), "{text}");
+    assert!(text.contains("25 times"), "{text}");
+    assert!(text.contains("from 25 addresses"), "{text}");
+}
+
+/// Anybody with an account can make IAMS send messages. The people who are to
+/// hear of an attack must not have to wait for all of them.
+#[tokio::test]
+async fn slow_messages_do_not_hold_up_the_security_contacts() {
+    let mail = mail_server(None).await;
+    let cfg = EmailConfig {
+        security_contacts: vec!["it@acme.example".into()],
+        ..email_config(mail.port)
+    };
+    let (mailer, ..) = lone_mailer(&cfg);
+    for _ in 0..20 {
+        mailer.deliver(Alert {
+            to: "slow@acme.example".into(),
+            ..some_alert(UserId::generate(), AlertKind::PasswordChanged)
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    mailer.tell_contacts("IAMS: something is going on", "Look at it.");
+    for _ in 0..100 {
+        if !mail.received.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let received = mail.received.lock();
+    assert_eq!(received.len(), 1, "it is still waiting");
+    assert!(received[0].contains("something is going on"));
 }

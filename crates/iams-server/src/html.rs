@@ -256,8 +256,8 @@ pub fn email_code(client_name: &str, pending_id: &str, error: Option<&str>) -> S
         "Check your e-mail",
         &format!(
             "<h1>Check your e-mail</h1>\
-             <p class=\"sub\">You haven't signed in with this browser before. Enter the code that \
-             was just sent to the e-mail address of your account to continue to \
+             <p class=\"sub\">You haven't signed in with this browser before. A code is on its way \
+             to the e-mail address of your account. Enter it here to continue to \
              <strong>{client}</strong>.</p>{err}\
              <form method=\"post\" action=\"{LOGIN_CODE_PATH}\">\
              <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\

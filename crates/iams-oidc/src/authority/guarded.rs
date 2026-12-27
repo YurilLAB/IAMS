@@ -317,8 +317,11 @@ impl Store for GuardedStore {
     ) -> Result<Redemption<RefreshToken>, StoreError> {
         self.inner.consume_refresh(token_hash).await
     }
-    async fn revoke_family(&self, family_id: &str) -> Result<usize, StoreError> {
-        self.inner.revoke_family(family_id).await
+    async fn family_marked(&self, mark: &str) -> Result<Option<RefreshToken>, StoreError> {
+        self.inner.family_marked(mark).await
+    }
+    async fn revoke_family(&self, family_id: &str, now: u64) -> Result<usize, StoreError> {
+        self.inner.revoke_family(family_id, now).await
     }
     async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError> {
         self.inner.revoke_user_tokens(user).await

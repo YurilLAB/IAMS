@@ -20,6 +20,7 @@ use iams_oidc::discovery::{
 use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::created::NewAccounts;
 use crate::http::ApiError;
 use crate::limits::{ChangeBudget, Cidr, RateLimiter};
 use crate::routes::{account, admin, decoys, oidc, security};
@@ -50,6 +51,8 @@ pub struct AppState {
     pub bait: bool,
     /// Time zone for times shown to people.
     pub time_zone: TimeZone,
+    /// Administrators don't know of these yet.
+    pub new_accounts: NewAccounts,
 }
 
 impl AppState {
@@ -67,6 +70,7 @@ impl AppState {
             separate_admin: false,
             bait: false,
             time_zone: TimeZone::UTC,
+            new_accounts: NewAccounts::default(),
         }
     }
 

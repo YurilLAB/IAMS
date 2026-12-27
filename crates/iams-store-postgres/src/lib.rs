@@ -5,6 +5,8 @@
 //! * code redemption and refresh-token consumption are single conditional
 //!   `UPDATE ... WHERE NOT used RETURNING ...` statements, so concurrent
 //!   requests (across any number of IAMS instances) get exactly one winner;
+//! * adding a refresh token and ending its family both lock the family first,
+//!   so that a token can't slip in while the family ends;
 //! * user and sign-in-flow updates are optimistic (`WHERE version = $n`);
 //! * lockout counters run under a row lock (`SELECT ... FOR UPDATE`).
 //!
@@ -13,6 +15,8 @@
 //! and are overlaid on the record when it is read.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,6 +25,7 @@ use iams_core::model::{
     Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
+use iams_core::store::{ENDED_FAMILY_SECS, MOST_PENDING, USED_TOKENS_KEPT};
 use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +39,7 @@ use sqlx_postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_change_requests.sql")),
+    (3, include_str!("../migrations/0003_refresh_families.sql")),
 ];
 
 /// What a running server does with each table.
@@ -47,6 +53,7 @@ const RIGHTS: &[(&str, &str)] = &[
     ("pending_authorizations", "SELECT, INSERT, UPDATE, DELETE"),
     ("auth_codes", "SELECT, INSERT, UPDATE, DELETE"),
     ("refresh_tokens", "SELECT, INSERT, UPDATE, DELETE"),
+    ("refresh_families", "SELECT, INSERT, UPDATE, DELETE"),
     ("change_requests", "SELECT, INSERT, DELETE"),
 ];
 
@@ -64,6 +71,8 @@ pub struct PostgresOptions {
     /// Use this schema instead of `public` (created if missing). Must match
     /// `[a-z_][a-z0-9_]{0,62}`.
     pub schema: Option<String>,
+    /// Unfinished sign-ins kept at most.
+    pub most_pending: usize,
 }
 
 impl Default for PostgresOptions {
@@ -72,6 +81,7 @@ impl Default for PostgresOptions {
             max_connections: 10,
             acquire_timeout: Duration::from_secs(5),
             schema: None,
+            most_pending: MOST_PENDING,
         }
     }
 }
@@ -117,6 +127,9 @@ pub fn connection(url: &str) -> Result<Connection, StoreError> {
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    most_pending: usize,
+    /// Sign-ins begun since the last look at how many there are.
+    begun: Arc<AtomicUsize>,
 }
 
 fn backend(e: impl std::fmt::Display) -> StoreError {
@@ -233,7 +246,11 @@ impl PostgresStore {
             .connect(url)
             .await
             .map_err(db)?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            most_pending: opts.most_pending,
+            begun: Arc::default(),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -358,6 +375,28 @@ impl PostgresStore {
         let mut p: PendingAuthorization = decode(row)?;
         p.version = version(row.try_get("version").map_err(db)?);
         Ok(p)
+    }
+
+    /// Make do with [`PostgresOptions::most_pending`]. See
+    /// [`PendingAuthorization::progress`] for who has to go.
+    async fn drop_excess_pending(&self) -> Result<(), StoreError> {
+        query(
+            "WITH steps AS (
+                 SELECT progress, count(*) AS n FROM pending_authorizations GROUP BY progress
+             )
+             DELETE FROM pending_authorizations WHERE id IN (
+                 SELECT id FROM pending_authorizations
+                 WHERE progress = (SELECT progress FROM steps ORDER BY n DESC LIMIT 1)
+                 ORDER BY expires_at
+                 LIMIT GREATEST((SELECT sum(n) FROM steps) - $1, 0)
+                 FOR UPDATE SKIP LOCKED
+             )",
+        )
+        .bind(i64::try_from(self.most_pending).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
     }
 
     fn code_from(row: &PgRow) -> Result<AuthCode, StoreError> {
@@ -776,15 +815,24 @@ impl Store for PostgresStore {
     // ---- browser sign-in flows ----------------------------------------
     async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
         query(
-            "INSERT INTO pending_authorizations (id, version, expires_at, data) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO pending_authorizations (id, version, progress, expires_at, data)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&pending.id)
         .bind(ts(pending.version))
+        .bind(i16::from(pending.progress()))
         .bind(ts(pending.expires_at))
         .bind(json(&pending))
         .execute(&self.pool)
         .await
         .map_err(db)?;
+        // Counting takes a while, so not every time.
+        let begun = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
+        if begun.is_multiple_of(self.most_pending.div_ceil(100))
+            && let Err(e) = self.drop_excess_pending().await
+        {
+            tracing::warn!("can't make room for new sign-ins: {e}");
+        }
         Ok(())
     }
 
@@ -801,11 +849,12 @@ impl Store for PostgresStore {
     async fn update_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {
         let done = query(
             "UPDATE pending_authorizations
-             SET data = $1, version = version + 1, expires_at = $2
-             WHERE id = $3 AND version = $4",
+             SET data = $1, version = version + 1, expires_at = $2, progress = $3
+             WHERE id = $4 AND version = $5",
         )
         .bind(json(&pending))
         .bind(ts(pending.expires_at))
+        .bind(i16::from(pending.progress()))
         .bind(&pending.id)
         .bind(ts(pending.version))
         .execute(&self.pool)
@@ -874,10 +923,30 @@ impl Store for PostgresStore {
 
     // ---- refresh tokens -----------------------------------------------
     async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Waits for whoever is ending the family, and lets them wait for us.
+        let family = query(
+            "INSERT INTO refresh_families AS f (family_id, mark, tokens, expires_at)
+             VALUES ($1, $2, 1, $3)
+             ON CONFLICT (family_id) DO UPDATE
+                 SET mark = EXCLUDED.mark, tokens = f.tokens + 1,
+                     expires_at = GREATEST(f.expires_at, EXCLUDED.expires_at)
+             RETURNING tokens, ended",
+        )
+        .bind(&token.family_id)
+        .bind(&token.mark)
+        .bind(ts(token.expires_at))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if family.try_get("ended").map_err(db)? {
+            return Err(StoreError::Ended);
+        }
+        let number: i64 = family.try_get("tokens").map_err(db)?;
         query(
             "INSERT INTO refresh_tokens
-                 (token_hash, family_id, user_id, consumed, revoked, expires_at, data)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (token_hash, family_id, user_id, consumed, revoked, expires_at, data, number)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(&token.token_hash)
         .bind(&token.family_id)
@@ -886,10 +955,39 @@ impl Store for PostgresStore {
         .bind(token.revoked)
         .bind(ts(token.expires_at))
         .bind(json(&token))
-        .execute(&self.pool)
+        .bind(number)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
-        Ok(())
+        // Somebody may be revoking all tokens of the user: leave theirs for
+        // the next time instead of waiting for each other.
+        query(
+            "DELETE FROM refresh_tokens WHERE token_hash IN (
+                 SELECT token_hash FROM refresh_tokens
+                 WHERE family_id = $1 AND consumed AND number < $2
+                 FOR UPDATE SKIP LOCKED
+             )",
+        )
+        .bind(&token.family_id)
+        .bind(number - ts(USED_TOKENS_KEPT))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn family_marked(&self, mark: &str) -> Result<Option<RefreshToken>, StoreError> {
+        query(
+            "SELECT t.data, t.consumed, t.revoked
+             FROM refresh_families f JOIN refresh_tokens t USING (family_id)
+             WHERE f.mark = $1 AND f.mark <> '' LIMIT 1",
+        )
+        .bind(mark)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        .map(|r| Self::refresh_from(&r))
+        .transpose()
     }
 
     async fn refresh(&self, token_hash: &str) -> Result<Option<RefreshToken>, StoreError> {
@@ -924,7 +1022,21 @@ impl Store for PostgresStore {
         })
     }
 
-    async fn revoke_family(&self, family_id: &str) -> Result<usize, StoreError> {
+    async fn revoke_family(&self, family_id: &str, now: u64) -> Result<usize, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // First, and on its own: what was added while we waited for this is
+        // only visible to the next statement.
+        query(
+            "INSERT INTO refresh_families AS f (family_id, ended, expires_at)
+             VALUES ($1, TRUE, $2)
+             ON CONFLICT (family_id) DO UPDATE
+                 SET ended = TRUE, expires_at = GREATEST(f.expires_at, EXCLUDED.expires_at)",
+        )
+        .bind(family_id)
+        .bind(ts(now.saturating_add(ENDED_FAMILY_SECS)))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         let n: i64 = query_scalar(
             "WITH r AS (
                  UPDATE refresh_tokens SET revoked = TRUE
@@ -934,9 +1046,10 @@ impl Store for PostgresStore {
              SELECT count(*) FILTER (WHERE NOT consumed) FROM r",
         )
         .bind(family_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
@@ -1020,6 +1133,8 @@ impl Store for PostgresStore {
                 "DELETE FROM auth_codes WHERE expires_at <= $1",
                 now - CODE_REPLAY_WINDOW,
             ),
+            // In this order, like whoever ends a family.
+            ("DELETE FROM refresh_families WHERE expires_at <= $1", now),
             ("DELETE FROM refresh_tokens WHERE expires_at <= $1", now),
             ("DELETE FROM change_requests WHERE expires_at <= $1", now),
         ] {
@@ -1050,6 +1165,7 @@ mod tests {
         assert!(parts.len() >= 8, "{parts:?}");
         assert!(parts.iter().all(|p| !p.contains(';') && !p.contains("--")));
         assert!(parts[0].starts_with("CREATE TABLE tenants"));
+        assert_eq!(statements(MIGRATIONS[2].1).len(), 6);
     }
 
     #[test]

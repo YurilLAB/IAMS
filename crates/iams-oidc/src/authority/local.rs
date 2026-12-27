@@ -968,12 +968,22 @@ impl LocalAuthority {
         from: Option<String>,
         more: impl FnOnce(Event) -> Event,
     ) -> Result<(), Refusal> {
-        let event = Event::new("system", "decoy.used", Outcome::Denied)
-            .ip(from)
-            .detail("decoy", what);
-        let recorded = self.record(more(event));
+        let event = more(
+            Event::new("system", "decoy.used", Outcome::Denied)
+                .ip(from)
+                .detail("decoy", what),
+        );
+        let detail = |name| event.details.get(name).map(String::as_str);
+        // Printed with quotes, and without control characters.
+        let which = detail("left_at").or(detail("username")).map(String::from);
+        let sent_by = detail("sent_by").map(String::from);
+        let from = event.source_ip.clone();
+        let recorded = self.record(event);
         tracing::error!(
             what,
+            ?which,
+            ?from,
+            sent_by,
             "somebody has used a decoy; they have been where it was left"
         );
         recorded
@@ -1018,8 +1028,20 @@ impl LocalAuthority {
         Ok(self.decoys.account())
     }
 
-    pub(super) fn notices(&self) -> Result<Vec<iams_audit::Record>, Refusal> {
-        Ok(self.audit.take_notable())
+    pub(super) fn notices(&self) -> Result<Vec<iams_audit::Bundle>, Refusal> {
+        Ok(self.audit.take_bundles())
+    }
+
+    pub(super) fn name_of_stranger(&self, typed: String) -> Result<String, Refusal> {
+        Ok(self.typing.stranger(&typed))
+    }
+
+    pub(super) fn network_mark(
+        &self,
+        user: UserId,
+        address: String,
+    ) -> Result<Option<String>, Refusal> {
+        Ok(network_of(&address).map(|network| self.typing.network(user, &network)))
     }
 
     pub(super) fn check_new_password(
@@ -1485,14 +1507,7 @@ impl LocalAuthority {
             }
         }
         let scopes = grant.scopes.clone();
-        self.issue(
-            grant,
-            scopes,
-            for_code.nonce,
-            &user,
-            sender.ip,
-            "authorization_code",
-        )
+        self.issue(grant, scopes, for_code.nonce, &user, sender.ip, None)
     }
 
     pub(super) fn refresh(
@@ -1527,7 +1542,7 @@ impl LocalAuthority {
         if check_network && grant.network.is_some() && network != grant.network {
             return Err(Refusal::Wrong(reason::OTHER_NETWORK.into()));
         }
-        self.issue(grant, scopes, None, &user, sender.ip, "refresh_token")
+        self.issue(grant, scopes, None, &user, sender.ip, Some(&token))
     }
 
     /// The key that the sender of a token request has shown to have.
@@ -1562,7 +1577,8 @@ impl LocalAuthority {
         }
     }
 
-    /// The only place where tokens are made.
+    /// The only place where tokens are made: for a code, or in the place of the
+    /// refresh token `before`.
     fn issue(
         &self,
         grant: Grant,
@@ -1570,9 +1586,13 @@ impl LocalAuthority {
         nonce: Option<String>,
         user: &User,
         ip: Option<String>,
-        grant_type: &str,
+        before: Option<&str>,
     ) -> Result<Tokens, Refusal> {
         let (rules, now) = (self.rules.read().clone(), self.now());
+        let grant_type = match before {
+            None => "authorization_code",
+            Some(_) => "refresh_token",
+        };
         let has = |s: &str| scopes.iter().any(|x| x == s);
         let access = AccessClaims {
             iss: rules.issuer.clone(),
@@ -1613,7 +1633,7 @@ impl LocalAuthority {
         )?;
         let refresh = grant.scopes.iter().any(|s| s == SCOPE_OFFLINE_ACCESS);
         let refresh = refresh.then(|| {
-            let token = Kind::RefreshToken.generate();
+            let token = Kind::RefreshToken.next(before);
             // An application that waits until its access token expires is in
             // time.
             let idle = rules.admin_idle_max.max(rules.access_token_ttl + 60);

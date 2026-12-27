@@ -15,7 +15,7 @@ use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
-use iams_oidc::defence::{NOTABLE, NewBrowserCode};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
@@ -85,7 +85,11 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         ..ProviderConfig::new(ISSUER)
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
-    let log = Arc::new(AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None).watching(NOTABLE));
+    let log = Arc::new(
+        AuditLog::new(AUDIT_KEY, Box::new(audit.clone()), None)
+            .watching(NOTABLE)
+            .sorted_by(kind_of),
+    );
     let hasher = PasswordHasher::insecure_fast_for_tests();
     let authority = || {
         LocalAuthority::new(
@@ -311,6 +315,8 @@ pub struct Flow {
     pub pending: String,
     pub cookie: String,
     pub verifier: String,
+    /// The sign-in page.
+    pub page: String,
 }
 
 pub async fn start_flow(t: &T, scope: &str) -> Flow {
@@ -340,6 +346,7 @@ pub async fn start_flow(t: &T, scope: &str) -> Flow {
         pending: hidden_pending(&r.body),
         cookie: flow_cookie(&r),
         verifier,
+        page: r.body,
     }
 }
 

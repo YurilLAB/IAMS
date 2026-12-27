@@ -6,7 +6,9 @@
 //! atomic write-then-rename with mode 0600. Short-lived sign-in flows and
 //! authorization codes are kept in memory only.
 //!
-//! A PostgreSQL backend for multi-node deployments is on the roadmap.
+//! Every change writes everything, so two rules keep that affordable: look
+//! first, and don't write if nothing changes, because strangers can ask for
+//! that as often as they like; and keep little of what was used.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -23,7 +25,10 @@ use crate::model::{
     Tenant, User, Wrong,
 };
 use crate::policy::LockoutPolicy;
-use crate::store::{IdleUsers, LoginGate, Redemption, Store, StoreError};
+use crate::store::{
+    ENDED_FAMILY_SECS, IdleUsers, LoginGate, MOST_PENDING, Redemption, Store, StoreError,
+    USED_TOKENS_KEPT,
+};
 
 /// Codes are kept this long past expiry so a late replay is still detected.
 const CODE_REPLAY_WINDOW: u64 = 10 * 60;
@@ -35,9 +40,108 @@ struct Durable {
     users: HashMap<UserId, User>,
     roles: HashMap<RoleId, Role>,
     clients: HashMap<String, OAuthClient>,
+    /// Those that nobody has used.
     refresh: HashMap<String, RefreshToken>,
+    /// What is left of the others.
+    #[serde(default)]
+    families: HashMap<String, Family>,
+    /// Families that were revoked, and how long to remember that.
+    #[serde(default)]
+    ended: HashMap<String, u64>,
     #[serde(default)]
     requests: HashMap<String, ChangeRequest>,
+}
+
+/// A sign-in whose refresh token has been renewed. Just enough to recognise the
+/// used ones, and to know whose they were.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Family {
+    client_id: String,
+    tenant_id: TenantId,
+    user_id: UserId,
+    /// When the last one of them ends.
+    expires_at: u64,
+    /// See [`RefreshToken::mark`].
+    mark: String,
+    /// How many have been used.
+    uses: u64,
+    /// The last [`USED_TOKENS_KEPT`] of them, with their numbers.
+    used: HashMap<String, u64>,
+}
+
+impl Durable {
+    /// A token has been used.
+    fn put_aside(&mut self, token: RefreshToken) {
+        let family = self.families.entry(token.family_id);
+        let family = family.or_insert_with(|| Family {
+            client_id: token.client_id,
+            tenant_id: token.tenant_id,
+            user_id: token.user_id,
+            expires_at: 0,
+            mark: String::new(),
+            uses: 0,
+            used: HashMap::new(),
+        });
+        family.expires_at = family.expires_at.max(token.expires_at);
+        family.mark = token.mark;
+        family.uses += 1;
+        family.used.insert(token.token_hash, family.uses);
+        let uses = family.uses;
+        family.used.retain(|_, n| *n + USED_TOKENS_KEPT > uses);
+    }
+
+    /// As much as is known of a used token of this family.
+    fn remains(&self, token_hash: &str, family_id: &str, family: &Family) -> RefreshToken {
+        RefreshToken {
+            token_hash: token_hash.into(),
+            family_id: family_id.into(),
+            mark: family.mark.clone(),
+            client_id: family.client_id.clone(),
+            tenant_id: family.tenant_id,
+            user_id: family.user_id,
+            scopes: Vec::new(),
+            auth_time: 0,
+            amr: Vec::new(),
+            issued_at: 0,
+            expires_at: family.expires_at,
+            consumed: true,
+            revoked: self.ended.contains_key(family_id),
+            grant: String::new(),
+        }
+    }
+
+    fn token(&self, token_hash: &str) -> Option<RefreshToken> {
+        if let Some(token) = self.refresh.get(token_hash) {
+            return Some(token.clone());
+        }
+        let mut families = self.families.iter();
+        let (id, family) = families.find(|(_, f)| f.used.contains_key(token_hash))?;
+        Some(self.remains(token_hash, id, family))
+    }
+
+    /// Earlier versions kept used tokens like all the others, for weeks.
+    fn tidy(&mut self) {
+        let (used, unused) = std::mem::take(&mut self.refresh)
+            .into_iter()
+            .partition::<HashMap<_, _>, _>(|(_, t)| t.consumed);
+        self.refresh = unused;
+        let mut used: Vec<_> = used.into_values().collect();
+        used.sort_by_key(|t| t.issued_at);
+        for token in used {
+            if token.revoked {
+                let until = self.ended.entry(token.family_id.clone()).or_default();
+                *until = token.expires_at.max(*until);
+            }
+            self.put_aside(token);
+        }
+    }
+
+    fn has_expired(&self, now: u64) -> bool {
+        self.refresh.values().any(|t| t.expires_at <= now)
+            || self.families.values().any(|f| f.expires_at <= now)
+            || self.ended.values().any(|until| *until <= now)
+            || self.requests.values().any(|r| r.expires_at <= now)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -46,15 +150,46 @@ struct Ephemeral {
     codes: HashMap<String, AuthCode>,
 }
 
+impl Ephemeral {
+    /// Drop a hundredth of the unfinished sign-ins, so that not every new one
+    /// has to look for the oldest.
+    fn make_room(&mut self) {
+        let mut steps: [Vec<_>; PendingAuthorization::STEPS] = Default::default();
+        for (id, p) in &self.pending {
+            steps[usize::from(p.progress())].push((p.expires_at, id.clone()));
+        }
+        steps.sort_by_key(Vec::len);
+        let [.., most] = &mut steps;
+        most.sort_unstable();
+        for (_, id) in most.iter().take(self.pending.len().div_ceil(100)) {
+            self.pending.remove(id);
+        }
+    }
+}
+
 /// In-memory store.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryStore {
     durable: RwLock<Durable>,
     ephemeral: Mutex<Ephemeral>,
     snapshot: Option<PathBuf>,
+    most_pending: usize,
     /// Simulated latency for durable writes (tests of timing side channels).
     #[cfg(any(test, feature = "test-util"))]
     write_delay: Option<std::time::Duration>,
+}
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self {
+            durable: RwLock::default(),
+            ephemeral: Mutex::default(),
+            snapshot: None,
+            most_pending: MOST_PENDING,
+            #[cfg(any(test, feature = "test-util"))]
+            write_delay: None,
+        }
+    }
 }
 
 impl MemoryStore {
@@ -65,7 +200,7 @@ impl MemoryStore {
 
     /// A store persisted to `path`, loading existing state if present.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let durable = match fs::read(path) {
+        let mut durable = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Durable>(&bytes)
                 .map_err(|e| StoreError::Backend(format!("corrupt snapshot: {e}")))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Durable {
@@ -74,13 +209,19 @@ impl MemoryStore {
             },
             Err(e) => return Err(StoreError::Backend(e.to_string())),
         };
+        durable.tidy();
         Ok(Self {
             durable: RwLock::new(durable),
-            ephemeral: Mutex::default(),
             snapshot: Some(path.to_path_buf()),
-            #[cfg(any(test, feature = "test-util"))]
-            write_delay: None,
+            ..Self::default()
         })
+    }
+
+    /// Keep no more unfinished sign-ins than this. Test builds only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_most_pending(mut self, most: usize) -> Self {
+        self.most_pending = most;
+        self
     }
 
     /// Make every durable write take at least `delay`, like a remote
@@ -120,6 +261,9 @@ impl MemoryStore {
         user: UserId,
         f: impl FnOnce(&mut User),
     ) -> Result<Option<User>, StoreError> {
+        if !self.durable.read().users.contains_key(&user) {
+            return Ok(None);
+        }
         self.mutate(|d| {
             Ok(d.users.get_mut(&user).map(|u| {
                 f(u);
@@ -247,6 +391,14 @@ impl Store for MemoryStore {
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError> {
+        // Whoever goes on at a locked account changes nothing.
+        match self.durable.read().users.get(&user) {
+            None => return Ok(LoginGate::NoSuchUser),
+            Some(u) if !u.clone().reserve_attempt(from, now, policy) => {
+                return Ok(LoginGate::Locked);
+            }
+            Some(_) => {}
+        }
         self.mutate(|d| {
             let Some(u) = d.users.get_mut(&user) else {
                 return Ok(LoginGate::NoSuchUser);
@@ -421,6 +573,9 @@ impl Store for MemoryStore {
         if e.pending.contains_key(&pending.id) {
             return Err(StoreError::Conflict("pending authorization".into()));
         }
+        if e.pending.len() >= self.most_pending {
+            e.make_room();
+        }
         e.pending.insert(pending.id.clone(), pending);
         Ok(())
     }
@@ -469,8 +624,14 @@ impl Store for MemoryStore {
 
     async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError> {
         self.mutate(|d| {
+            if d.ended.contains_key(&token.family_id) {
+                return Err(StoreError::Ended);
+            }
             if d.refresh.contains_key(&token.token_hash) {
                 return Err(StoreError::Conflict("refresh token".into()));
+            }
+            if let Some(family) = d.families.get_mut(&token.family_id) {
+                family.expires_at = family.expires_at.max(token.expires_at);
             }
             d.refresh.insert(token.token_hash.clone(), token);
             Ok(())
@@ -478,46 +639,76 @@ impl Store for MemoryStore {
     }
 
     async fn refresh(&self, token_hash: &str) -> Result<Option<RefreshToken>, StoreError> {
-        Ok(self.durable.read().refresh.get(token_hash).cloned())
+        Ok(self.durable.read().token(token_hash))
+    }
+
+    async fn family_marked(&self, mark: &str) -> Result<Option<RefreshToken>, StoreError> {
+        let d = self.durable.read();
+        let is_it = |f: &Family| !mark.is_empty() && f.mark == mark;
+        let found = d.families.iter().find(|(_, f)| is_it(f));
+        Ok(found.map(|(id, family)| d.remains("", id, family)))
     }
 
     async fn consume_refresh(
         &self,
         token_hash: &str,
     ) -> Result<Redemption<RefreshToken>, StoreError> {
+        let is_good = |t: &RefreshToken| !t.consumed && !t.revoked;
+        let used = |d: &Durable| match d.token(token_hash) {
+            Some(token) => Redemption::Replayed(token),
+            None => Redemption::Missing,
+        };
+        {
+            // Anybody can send one that doesn't exist.
+            let d = self.durable.read();
+            if !d.refresh.get(token_hash).is_some_and(is_good) {
+                return Ok(used(&d));
+            }
+        }
         self.mutate(|d| {
-            Ok(match d.refresh.get_mut(token_hash) {
-                None => Redemption::Missing,
-                Some(t) if t.consumed || t.revoked => Redemption::Replayed(t.clone()),
-                Some(t) => {
-                    t.consumed = true;
-                    Redemption::Fresh(t.clone())
-                }
-            })
+            if !d.refresh.get(token_hash).is_some_and(is_good) {
+                return Ok(used(d));
+            }
+            let mut token = d.refresh.remove(token_hash).ok_or(StoreError::NotFound)?;
+            token.consumed = true;
+            d.put_aside(token.clone());
+            Ok(Redemption::Fresh(token))
         })
     }
 
-    async fn revoke_family(&self, family_id: &str) -> Result<usize, StoreError> {
-        self.mutate(|d| {
-            let mut n = 0;
-            for t in d.refresh.values_mut().filter(|t| t.family_id == family_id) {
-                if !t.revoked && !t.consumed {
-                    n += 1;
-                }
-                t.revoked = true;
+    async fn revoke_family(&self, family_id: &str, now: u64) -> Result<usize, StoreError> {
+        let concerns = |t: &RefreshToken| t.family_id == family_id && !t.revoked;
+        {
+            let d = self.durable.read();
+            if d.ended.contains_key(family_id) && !d.refresh.values().any(concerns) {
+                return Ok(0);
             }
+        }
+        self.mutate(|d| {
+            let (mut n, mut until) = (0, now.saturating_add(ENDED_FAMILY_SECS));
+            for t in d.refresh.values_mut().filter(|t| concerns(t)) {
+                t.revoked = true;
+                n += 1;
+                until = until.max(t.expires_at);
+            }
+            if let Some(family) = d.families.get(family_id) {
+                until = until.max(family.expires_at);
+            }
+            d.ended.insert(family_id.into(), until);
             Ok(n)
         })
     }
 
     async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError> {
+        let concerns = |t: &RefreshToken| t.user_id == user && !t.revoked;
+        if !self.durable.read().refresh.values().any(concerns) {
+            return Ok(0);
+        }
         self.mutate(|d| {
             let mut n = 0;
-            for t in d.refresh.values_mut().filter(|t| t.user_id == user) {
-                if !t.revoked && !t.consumed {
-                    n += 1;
-                }
+            for t in d.refresh.values_mut().filter(|t| concerns(t)) {
                 t.revoked = true;
+                n += 1;
             }
             Ok(n)
         })
@@ -565,9 +756,15 @@ impl Store for MemoryStore {
                 .retain(|_, c| c.expires_at.saturating_add(CODE_REPLAY_WINDOW) > now);
             removed += before - (e.pending.len() + e.codes.len());
         }
+        // Every minute, and there is rarely anything.
+        if !self.durable.read().has_expired(now) {
+            return Ok(removed);
+        }
         removed += self.mutate(|d| {
             let before = d.refresh.len() + d.requests.len();
             d.refresh.retain(|_, t| t.expires_at > now);
+            d.families.retain(|_, f| f.expires_at > now);
+            d.ended.retain(|_, until| *until > now);
             d.requests.retain(|_, r| r.expires_at > now);
             Ok(before - (d.refresh.len() + d.requests.len()))
         })?;
@@ -598,6 +795,7 @@ mod tests {
         RefreshToken {
             token_hash: iams_hash(),
             family_id: family.into(),
+            mark: String::new(),
             client_id: "c".into(),
             tenant_id: tenant,
             user_id: user,
@@ -840,7 +1038,7 @@ mod tests {
             s.consume_refresh(&a.token_hash).await.unwrap(),
             Redemption::Replayed(_)
         ));
-        assert_eq!(s.revoke_family("fam").await.unwrap(), 1);
+        assert_eq!(s.revoke_family("fam", 10).await.unwrap(), 1);
         assert!(matches!(
             s.consume_refresh(&b.token_hash).await.unwrap(),
             Redemption::Replayed(_)
@@ -957,6 +1155,12 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn people_who_are_signing_in_are_not_pushed_out_by_a_flood() {
+        let store = MemoryStore::new().with_most_pending(200);
+        crate::conformance::too_many_sign_ins(std::sync::Arc::new(store), 200).await;
     }
 
     #[tokio::test]

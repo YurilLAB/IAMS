@@ -40,6 +40,24 @@ impl AlertSink for Inbox {
     }
 }
 
+/// Takes no codes.
+#[derive(Debug, Default)]
+struct NoCodes(Inbox);
+
+impl AlertSink for NoCodes {
+    fn deliver(&self, alert: Alert) {
+        self.try_deliver(alert);
+    }
+
+    fn try_deliver(&self, alert: Alert) -> bool {
+        let takes_it = !matches!(alert.kind, AlertKind::SignInCode { .. });
+        if takes_it {
+            self.0.deliver(alert);
+        }
+        takes_it
+    }
+}
+
 /// The links in all alerts.
 #[derive(Debug, Default)]
 struct Links(Mutex<Vec<String>>);
@@ -651,7 +669,23 @@ async fn whole_story(t: &T, user: &str, password: &str, ip: &str) -> Vec<String>
 #[tokio::test]
 async fn right_and_wrong_look_the_same_during_an_attack() {
     let inbox = Arc::new(Inbox::default());
-    let sink = inbox.clone();
+    all_look_the_same(inbox.clone()).await;
+    // Bob gets a code, and hears that somebody has tried others.
+    let sent: Vec<_> = inbox.0.lock().iter().map(AlertKind::code).collect();
+    assert_eq!(sent, ["sign_in_code", "second_factor_lockout"]);
+}
+
+/// Somebody who has the password can use up the codes of the hour before. They
+/// must not hear that this time it was no code but the password that was right.
+#[tokio::test]
+async fn right_and_wrong_look_the_same_without_codes() {
+    let inbox = Arc::new(NoCodes::default());
+    all_look_the_same(inbox.clone()).await;
+    let sent: Vec<_> = inbox.0.0.lock().iter().map(AlertKind::code).collect();
+    assert_eq!(sent, ["second_factor_lockout"]);
+}
+
+async fn all_look_the_same(sink: Arc<dyn AlertSink>) {
     let t = setup_with(|mut s| {
         s.provider.alerts = Some(sink);
         s.provider.config.new_browser_code = NewBrowserCode::Always;
@@ -693,9 +727,10 @@ async fn right_and_wrong_look_the_same_during_an_attack() {
         assert_eq!(*story, nobody, "{who}");
     }
     assert_eq!(recorded(&t, "auth.held_back").len(), 1);
-    // Bob gets a code, and hears that somebody has tried others.
-    let sent: Vec<_> = inbox.0.lock().iter().map(AlertKind::code).collect();
-    assert_eq!(sent, ["sign_in_code", "second_factor_lockout"]);
+    // Bob's was right indeed, and nothing else kept him from going on.
+    let bob = load(&t, "bob").await.id.to_string();
+    let mut passwords = recorded(&t, "auth.password").into_iter();
+    assert!(passwords.any(|r| r.actor == bob && r.outcome == Outcome::Success));
 }
 
 /// The same without an attack: for a name that doesn't exist, a wrong password,

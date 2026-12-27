@@ -26,6 +26,9 @@ pub enum StoreError {
     /// The record failed validation.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// The sign-in that a refresh token belongs to has been ended.
+    #[error("the sign-in has ended")]
+    Ended,
     /// The backend failed.
     #[error("storage backend error: {0}")]
     Backend(String),
@@ -63,6 +66,18 @@ pub struct IdleUsers {
     /// for `users`.
     pub last: Option<UserId>,
 }
+
+/// How many used refresh tokens of a family are kept. Older ones are recognised
+/// by their [mark](RefreshToken::mark).
+pub const USED_TOKENS_KEPT: u64 = 100;
+
+/// A family that has ended is remembered for this long at least. A request that
+/// began before must be over by then.
+pub const ENDED_FAMILY_SECS: u64 = 24 * 60 * 60;
+
+/// Unfinished sign-ins kept at most. [`PendingAuthorization::progress`] says who
+/// goes if there are more. They are 4 KB each at worst, so 200 MB in memory.
+pub const MOST_PENDING: usize = 50_000;
 
 /// Persistence for everything IAMS needs.
 #[async_trait]
@@ -157,7 +172,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError>;
 
     // ---- browser sign-in flows ----------------------------------------
-    /// Insert a new pending authorization.
+    /// Insert a new pending authorization. If there are too many, some of the
+    /// others go: see [`MOST_PENDING`].
     async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError>;
     /// Fetch a pending authorization.
     async fn pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError>;
@@ -176,17 +192,25 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn redeem_code(&self, code_hash: &str) -> Result<Redemption<AuthCode>, StoreError>;
 
     // ---- refresh tokens -----------------------------------------------
-    /// Insert a refresh token.
+    /// Insert a refresh token. Fails with [`StoreError::Ended`] if its family
+    /// was revoked, however short the time in between: whoever is about to
+    /// renew a stolen token must not end up with one that works. Forgets used
+    /// ones of the same family beyond [`USED_TOKENS_KEPT`].
     async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError>;
     /// Look up without consuming (for revocation).
     async fn refresh(&self, token_hash: &str) -> Result<Option<RefreshToken>, StoreError>;
-    /// Atomically mark a refresh token consumed and return it.
+    /// Some token of the family with this [mark](RefreshToken::mark), whatever
+    /// has become of it. Only for families that have been renewed.
+    async fn family_marked(&self, mark: &str) -> Result<Option<RefreshToken>, StoreError>;
+    /// Atomically mark a refresh token consumed and return it. Of one that was
+    /// used before, only who it belongs to may be left.
     async fn consume_refresh(
         &self,
         token_hash: &str,
     ) -> Result<Redemption<RefreshToken>, StoreError>;
-    /// Revoke every token in a family. Returns how many were active.
-    async fn revoke_family(&self, family_id: &str) -> Result<usize, StoreError>;
+    /// Revoke every token in a family, and all that somebody is about to insert.
+    /// Returns how many were active.
+    async fn revoke_family(&self, family_id: &str, now: u64) -> Result<usize, StoreError>;
     /// Revoke every refresh token of a user. Returns how many were active.
     async fn revoke_user_tokens(&self, user: UserId) -> Result<usize, StoreError>;
 

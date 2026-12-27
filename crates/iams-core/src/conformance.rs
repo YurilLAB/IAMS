@@ -19,7 +19,7 @@ use crate::model::{
 };
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
-use crate::store::{LoginGate, Redemption, Store, StoreError};
+use crate::store::{ENDED_FAMILY_SECS, LoginGate, Redemption, Store, StoreError, USED_TOKENS_KEPT};
 
 type S = Arc<dyn Store>;
 
@@ -42,9 +42,12 @@ where
     pending(make().await).await;
     codes(make().await).await;
     refresh(make().await).await;
+    used_tokens(make().await).await;
+    ended_families(make().await).await;
     change_requests(make().await).await;
     purge(make().await).await;
     concurrent_single_use(make().await).await;
+    concurrent_end_of_a_family(make().await).await;
     concurrent_reservations(make().await).await;
     concurrently_held_back(make().await).await;
     concurrent_updates(make().await).await;
@@ -88,6 +91,7 @@ fn rt(hash: &str, family: &str, user: UserId, tenant: TenantId, expires_at: u64)
     RefreshToken {
         token_hash: hash.into(),
         family_id: family.into(),
+        mark: format!("mark of {family}"),
         client_id: "c".into(),
         tenant_id: tenant,
         user_id: user,
@@ -235,6 +239,7 @@ async fn user_round_trip(s: S) {
     u.mfa.passkey_offer_after = 12;
     u.tokens_valid_after = 99;
     u.remember_device("browser", 13);
+    u.remember_network("network", 13);
     u.change_password(
         "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$bmV3".into(),
         14,
@@ -672,19 +677,165 @@ async fn refresh(s: S) {
         Redemption::Replayed(_)
     ));
     // "a" consumed, "b" active: one active token revoked.
-    assert_eq!(s.revoke_family("fam").await.unwrap(), 1);
+    assert_eq!(s.revoke_family("fam", 10).await.unwrap(), 1);
     assert!(s.refresh("b").await.unwrap().unwrap().revoked);
     assert!(matches!(
         s.consume_refresh("b").await.unwrap(),
         Redemption::Replayed(_)
     ));
-    assert_eq!(s.revoke_family("fam").await.unwrap(), 0);
+    assert_eq!(s.revoke_family("fam", 10).await.unwrap(), 0);
     assert_eq!(s.revoke_user_tokens(u).await.unwrap(), 1);
+    assert_eq!(s.revoke_user_tokens(u).await.unwrap(), 0);
     assert!(matches!(
         s.consume_refresh("d").await.unwrap(),
         Redemption::Fresh(_)
     ));
     assert_eq!(s.consume_refresh("zzz").await.unwrap(), Redemption::Missing);
+}
+
+/// Whoever renews all day leaves only so many behind, and somebody who shows an
+/// old one is still found out.
+async fn used_tokens(s: S) {
+    let (u, t) = (UserId::generate(), TenantId::generate());
+    let token = |n: u64| RefreshToken {
+        issued_at: 5 + n / 50,
+        ..rt(&format!("token {n}"), "fam", u, t, 100)
+    };
+    let last = USED_TOKENS_KEPT + 30;
+    s.put_refresh(rt("another", "other", u, t, 100))
+        .await
+        .unwrap();
+    s.put_refresh(token(0)).await.unwrap();
+    for n in 1..=last {
+        let used = s.consume_refresh(&format!("token {}", n - 1)).await;
+        assert!(matches!(used.unwrap(), Redemption::Fresh(_)), "{n}");
+        s.put_refresh(token(n)).await.unwrap();
+    }
+    for n in 0..last {
+        let again = s.consume_refresh(&format!("token {n}")).await.unwrap();
+        if n < last - USED_TOKENS_KEPT {
+            assert_eq!(again, Redemption::Missing, "{n}");
+            continue;
+        }
+        let Redemption::Replayed(it) = again else {
+            panic!("{n}: {again:?}")
+        };
+        let whose = (&*it.family_id, &*it.client_id, it.tenant_id, it.user_id);
+        assert_eq!(whose, ("fam", "c", t, u));
+        assert!(it.consumed && !it.revoked && it.expires_at == 100);
+    }
+    let family = s.family_marked("mark of fam").await.unwrap().unwrap();
+    let whose = (&*family.family_id, &*family.client_id, family.user_id);
+    assert_eq!(whose, ("fam", "c", u));
+    for nobody in ["", "mark of nobody"] {
+        assert!(s.family_marked(nobody).await.unwrap().is_none());
+    }
+    // The one in use is not among them.
+    let newest = s.consume_refresh(&format!("token {last}")).await.unwrap();
+    assert!(matches!(newest, Redemption::Fresh(_)));
+    // Nor is what others use.
+    let another = s.consume_refresh("another").await.unwrap();
+    assert!(matches!(another, Redemption::Fresh(_)));
+}
+
+/// What ends a family also ends what somebody is about to add to it.
+async fn ended_families(s: S) {
+    let (u, t) = (UserId::generate(), TenantId::generate());
+    s.put_refresh(rt("a", "fam", u, t, 100)).await.unwrap();
+    s.consume_refresh("a").await.unwrap();
+    assert_eq!(s.revoke_family("fam", 10).await.unwrap(), 0);
+    let late = s.put_refresh(rt("b", "fam", u, t, 100)).await;
+    assert_eq!(late, Err(StoreError::Ended));
+    assert!(s.refresh("b").await.unwrap().is_none());
+    assert_eq!(s.consume_refresh("b").await.unwrap(), Redemption::Missing);
+    // The same if there is nothing yet: a code was used twice at once.
+    assert_eq!(s.revoke_family("new", 10).await.unwrap(), 0);
+    let late = s.put_refresh(rt("c", "new", u, t, 100)).await;
+    assert_eq!(late, Err(StoreError::Ended));
+    s.put_refresh(rt("d", "other", u, t, 100)).await.unwrap();
+    // Not remembered for ever, but for longer than any request takes.
+    s.purge_expired(9 + ENDED_FAMILY_SECS).await.unwrap();
+    let late = s.put_refresh(rt("c", "new", u, t, 100)).await;
+    assert_eq!(late, Err(StoreError::Ended));
+    s.purge_expired(10 + ENDED_FAMILY_SECS).await.unwrap();
+    s.put_refresh(rt("c", "new", u, t, 100)).await.unwrap();
+}
+
+/// To be called with a store that keeps `most` unfinished sign-ins. A flood of
+/// them must not push out other people.
+pub async fn too_many_sign_ins(s: Arc<dyn Store>, most: usize) {
+    assert!(most >= 100, "it is a matter of hundredths");
+    let t = TenantId::generate();
+    let step = |user| LoginStage::SecondFactor {
+        user_id: user,
+        password_at: 5,
+        ticket: String::new(),
+    };
+    // The oldest of all.
+    for n in 0..5 {
+        for (id, typed) in [("mistyped", true), ("password", false)] {
+            let mut p = flow(&format!("{id} {n}"), t, 100);
+            s.create_pending(p.clone()).await.unwrap();
+            if typed {
+                p.attempts = 1;
+            } else {
+                p.stage = step(UserId::generate());
+            }
+            s.update_pending(p).await.unwrap();
+        }
+    }
+    for n in 0..most as u64 * 3 {
+        let p = flow(&format!("flood {n}"), t, 200 + n);
+        s.create_pending(p).await.unwrap();
+    }
+    let mut kept = 0;
+    for n in 0..most as u64 * 3 {
+        kept += usize::from(s.pending(&format!("flood {n}")).await.unwrap().is_some());
+    }
+    assert!(kept <= most + most / 50, "{kept} of the flood");
+    assert!(kept >= most / 2, "only {kept} are left");
+    let newest = format!("flood {}", most * 3 - 1);
+    assert!(s.pending(&newest).await.unwrap().is_some());
+    for n in 0..5 {
+        for id in ["mistyped", "password"] {
+            let theirs = s.pending(&format!("{id} {n}")).await.unwrap();
+            assert!(theirs.is_some(), "{id} {n} was pushed out");
+        }
+    }
+    // Somebody types something wrong into every page they open. During an
+    // attack, that leads to another page.
+    let undisclosed = LoginStage::Undisclosed {
+        user_id: None,
+        password_at: 5,
+        ticket: None,
+        code: None,
+        tries: 1,
+    };
+    for (flood, stage) in [("typed", LoginStage::Password), ("in vain", undisclosed)] {
+        let reading = format!("reading, {flood}");
+        for n in 0..most as u64 * 3 {
+            if n == most as u64 {
+                s.create_pending(flow(&reading, t, 90_000)).await.unwrap();
+            }
+            let mut p = flow(&format!("{flood} {n}"), t, 100_000 + n);
+            s.create_pending(p.clone()).await.unwrap();
+            p.attempts = 1;
+            p.stage = stage.clone();
+            s.update_pending(p).await.unwrap();
+        }
+        let new = s.pending(&reading).await.unwrap();
+        assert!(new.is_some(), "nobody can sign in any more");
+        for n in 0..5 {
+            let theirs = s.pending(&format!("password {n}")).await.unwrap();
+            assert!(theirs.is_some(), "password {n} was pushed out");
+        }
+        let mut kept = 0;
+        for n in 0..most as u64 * 3 {
+            kept += usize::from(s.pending(&format!("{flood} {n}")).await.unwrap().is_some());
+        }
+        assert!(kept <= most + most / 50, "{kept} of the second flood");
+        assert!(kept >= most / 3, "only {kept} are left");
+    }
 }
 
 async fn purge(s: S) {
@@ -731,6 +882,42 @@ async fn concurrent_single_use(s: S) {
         tokens += usize::from(r);
     }
     assert_eq!((codes, tokens), (1, 1), "exactly one winner each");
+}
+
+/// A thief renews without a pause while the owner's application shows the token
+/// from before.
+async fn concurrent_end_of_a_family(s: S) {
+    let (u, t) = (UserId::generate(), TenantId::generate());
+    for round in 0..20 {
+        let family = format!("family {round}");
+        let first = format!("{round}/0");
+        s.put_refresh(rt(&first, &family, u, t, 100)).await.unwrap();
+        let thief = tokio::spawn({
+            let (s, family) = (s.clone(), family.clone());
+            async move {
+                for n in 0..10_000 {
+                    let used = s.consume_refresh(&format!("{round}/{n}")).await.unwrap();
+                    if !matches!(used, Redemption::Fresh(_)) {
+                        return format!("{round}/{n}");
+                    }
+                    tokio::task::yield_now().await;
+                    let next = format!("{round}/{}", n + 1);
+                    match s.put_refresh(rt(&next, &family, u, t, 100)).await {
+                        Ok(()) => {}
+                        Err(StoreError::Ended) => return next,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                panic!("nothing has stopped the thief");
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_micros(500 * round)).await;
+        s.revoke_family(&family, 10).await.unwrap();
+        let last = thief.await.unwrap();
+        let left = s.consume_refresh(&last).await.unwrap();
+        assert!(!matches!(left, Redemption::Fresh(_)), "{left:?}");
+        assert_eq!(s.revoke_family(&family, 10).await.unwrap(), 0);
+    }
 }
 
 async fn concurrent_reservations(s: S) {

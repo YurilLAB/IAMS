@@ -3,8 +3,9 @@
 use base64::Engine;
 use iams_audit::{Event, Outcome};
 use iams_core::model::{ClientKind, OAuthClient, RefreshToken, User};
-use iams_core::{Redemption, UserId};
+use iams_core::{Redemption, StoreError, UserId};
 use iams_crypto::dpop::DpopError;
+use iams_crypto::issued::series_of;
 use iams_crypto::{Secret, hash};
 use serde::{Deserialize, Serialize};
 
@@ -355,8 +356,9 @@ impl Provider {
             Redemption::Fresh(c) => c,
             Redemption::Missing => return Err(OAuthError::invalid_grant("unknown code").into()),
             Redemption::Replayed(c) => {
-                // RFC 6749 §4.1.2: revoke everything issued from this code.
-                let revoked = self.store.revoke_family(&c.code_hash).await?;
+                // RFC 6749 §4.1.2: revoke everything issued from this code,
+                // even if that is only just happening.
+                let revoked = self.store.revoke_family(&c.code_hash, self.now()).await?;
                 self.record(
                     Event::new(&client.client_id, "oauth.code_replay", Outcome::Denied)
                         .tenant(c.tenant_id)
@@ -413,13 +415,21 @@ impl Provider {
             client.clone(),
             sender,
         );
-        let tokens = self.or_report(tokens, client, issued.user_id, &issued.code_hash, false, ip);
+        let tokens = self.or_report(
+            tokens,
+            client,
+            issued.user_id,
+            &issued.code_hash,
+            false,
+            ip.clone(),
+        );
         let tokens = tokens.await?;
         let now = self.now();
         let (user, scope) = (issued.user_id, issued.scopes.join(" "));
-        self.respond(tokens, user, scope, |fresh| RefreshToken {
+        self.respond(tokens, client, user, scope, ip, |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
             family_id: issued.code_hash,
+            mark: series_of(&fresh.token).unwrap_or_default(),
             client_id: issued.client_id,
             tenant_id: issued.tenant_id,
             user_id: issued.user_id,
@@ -445,18 +455,24 @@ impl Provider {
         let Some(presented) = req.refresh_token.as_deref() else {
             return Err(OAuthError::new("invalid_request", "refresh_token is required").into());
         };
-        let rt = match self
-            .store
-            .consume_refresh(&hash::fingerprint(presented))
-            .await?
-        {
-            Redemption::Fresh(t) => t,
-            Redemption::Missing => {
-                self.is_decoy(presented, &sender)?;
-                return Err(OAuthError::invalid_grant("unknown refresh token").into());
-            }
-            Redemption::Replayed(t) => {
-                let revoked = self.store.revoke_family(&t.family_id).await?;
+        let fingerprint = hash::fingerprint(presented);
+        let used = match self.store.consume_refresh(&fingerprint).await? {
+            Redemption::Fresh(t) => Ok(t),
+            Redemption::Replayed(t) => Err(t),
+            // Only the last ones are kept. A thief who renews often enough must
+            // not be able to make the owner's look unknown.
+            Redemption::Missing => match self.family_of(presented).await? {
+                Some(t) => Err(t),
+                None => {
+                    self.is_decoy(presented, &sender)?;
+                    return Err(OAuthError::invalid_grant("unknown refresh token").into());
+                }
+            },
+        };
+        let rt = match used {
+            Ok(t) => t,
+            Err(t) => {
+                let revoked = self.store.revoke_family(&t.family_id, self.now()).await?;
                 self.record(
                     Event::new(&client.client_id, "oauth.refresh_reuse", Outcome::Denied)
                         .tenant(t.tenant_id)
@@ -469,7 +485,7 @@ impl Provider {
         };
         if rt.client_id != client.client_id {
             // A stolen token presented by another client: kill the family.
-            self.store.revoke_family(&rt.family_id).await?;
+            self.store.revoke_family(&rt.family_id, self.now()).await?;
             self.record(
                 Event::new(
                     &client.client_id,
@@ -521,12 +537,20 @@ impl Provider {
             client.clone(),
             sender,
         );
-        let tokens = self.or_report(tokens, client, rt.user_id, &rt.family_id, for_admins, ip);
+        let tokens = self.or_report(
+            tokens,
+            client,
+            rt.user_id,
+            &rt.family_id,
+            for_admins,
+            ip.clone(),
+        );
         let tokens = tokens.await?;
         let now = self.now();
         let (user, scope) = (rt.user_id, scopes.join(" "));
-        self.respond(tokens, user, scope, |fresh| RefreshToken {
+        self.respond(tokens, client, user, scope, ip, |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
+            mark: series_of(&fresh.token).unwrap_or_default(),
             issued_at: now,
             expires_at: fresh.expires_at,
             consumed: false,
@@ -535,6 +559,14 @@ impl Provider {
             ..rt
         })
         .await
+    }
+
+    /// Some token of the same sign-in as this one, which nobody knows any more.
+    async fn family_of(&self, token: &str) -> Result<Option<RefreshToken>, ProviderError> {
+        Ok(match series_of(token) {
+            Some(mark) => self.store.family_marked(&mark).await?,
+            None => None,
+        })
     }
 
     /// The tokens, or what to tell the application. If somebody else has its
@@ -556,7 +588,7 @@ impl Provider {
             Err(Refusal::Wrong(why)) => why,
             Err(_) => return Err(OAuthError::invalid_grant("sign-in is no longer valid").into()),
         };
-        self.store.revoke_family(family).await?;
+        self.store.revoke_family(family, self.now()).await?;
         self.record(
             Event::new(&client.client_id, "oauth.token", Outcome::Denied)
                 .tenant(client.tenant_id)
@@ -586,12 +618,29 @@ impl Provider {
     async fn respond(
         &self,
         tokens: Tokens,
+        client: &OAuthClient,
         user: UserId,
         scope: String,
+        ip: Option<String>,
         refresh: impl FnOnce(&FreshRefreshToken) -> RefreshToken,
     ) -> Result<TokenResponse, TokenError> {
         if let Some(fresh) = &tokens.refresh {
-            self.store.put_refresh(refresh(fresh)).await?;
+            match self.store.put_refresh(refresh(fresh)).await {
+                // Somebody else has shown the same code or token in the
+                // meantime. One of the two is a thief, and nobody knows which.
+                Err(StoreError::Ended) => {
+                    self.record(
+                        Event::new(&client.client_id, "oauth.token", Outcome::Denied)
+                            .tenant(client.tenant_id)
+                            .target(user)
+                            .ip(ip)
+                            .detail("reason", "the sign-in has ended in the meantime"),
+                    )?;
+                    let why = "sign-in is no longer valid";
+                    return Err(OAuthError::invalid_grant(why).into());
+                }
+                done => done?,
+            }
         }
         self.note_use(user, tokens.last_use).await;
         Ok(TokenResponse {
@@ -626,9 +675,13 @@ impl Provider {
         let Some(token) = req.token.as_deref() else {
             return Err(OAuthError::new("invalid_request", "token is required").into());
         };
-        if let Some(rt) = self.store.refresh(&hash::fingerprint(token)).await? {
+        let found = match self.store.refresh(&hash::fingerprint(token)).await? {
+            None => self.family_of(token).await?,
+            found => found,
+        };
+        if let Some(rt) = found {
             if rt.client_id == client.client_id {
-                let n = self.store.revoke_family(&rt.family_id).await?;
+                let n = self.store.revoke_family(&rt.family_id, self.now()).await?;
                 self.record(
                     Event::new(&client.client_id, "oauth.revoke", Outcome::Success)
                         .tenant(rt.tenant_id)

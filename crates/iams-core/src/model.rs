@@ -84,13 +84,37 @@ pub const MAX_KNOWN_DEVICES: usize = 10;
 /// emailed link, to take an account back (see [`User::change_password`]).
 pub const PREVIOUS_PASSWORD_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// A browser the user has completed a sign-in with.
+/// A browser the user has completed a sign-in with, or the network it was in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownDevice {
-    /// Fingerprint of the browser's device cookie, specific to this account.
+    /// Fingerprint of the browser's device cookie, or of the network. Specific
+    /// to this account.
     pub fingerprint: String,
     /// Unix time.
     pub last_seen: u64,
+}
+
+/// Note that it was used. Returns whether it was already known, and whether
+/// the list changed. If there are too many, the one not seen for longest goes.
+fn note_use(known: &mut Vec<KnownDevice>, fingerprint: &str, now: u64) -> (bool, bool) {
+    const DAY: u64 = 24 * 60 * 60;
+    if let Some(d) = known.iter_mut().find(|d| d.fingerprint == fingerprint) {
+        let stale = now.saturating_sub(d.last_seen) >= DAY;
+        if stale {
+            d.last_seen = now;
+        }
+        return (true, stale);
+    }
+    if known.len() >= MAX_KNOWN_DEVICES
+        && let Some(oldest) = (0..known.len()).min_by_key(|i| known[*i].last_seen)
+    {
+        known.swap_remove(oldest);
+    }
+    known.push(KnownDevice {
+        fingerprint: fingerprint.to_string(),
+        last_seen: now,
+    });
+    (false, true)
 }
 
 /// Where an attempt to sign in comes from.
@@ -349,6 +373,10 @@ pub struct User {
     /// Browsers this user has signed in with; any other one raises an alert.
     #[serde(default)]
     pub known_devices: Vec<KnownDevice>,
+    /// The networks they were in. Some of the codes that come by e-mail are
+    /// kept for them.
+    #[serde(default)]
+    pub known_networks: Vec<KnownDevice>,
     /// The last password, for a few days after it was changed.
     #[serde(default)]
     pub previous_password: Option<PreviousPassword>,
@@ -413,6 +441,7 @@ impl User {
             known_attempts: Attempts::default(),
             tokens_valid_after: 0,
             known_devices: Vec::new(),
+            known_networks: Vec::new(),
             previous_password: None,
             alert_links_after: 0,
             link_proofs: LinkProofs::default(),
@@ -503,29 +532,12 @@ impl User {
     /// Note a completed sign-in from a browser. Returns whether it was
     /// already known, and whether the record changed and needs saving.
     pub fn remember_device(&mut self, fingerprint: &str, now: u64) -> (bool, bool) {
-        const DAY: u64 = 24 * 60 * 60;
-        if let Some(d) = self
-            .known_devices
-            .iter_mut()
-            .find(|d| d.fingerprint == fingerprint)
-        {
-            let stale = now.saturating_sub(d.last_seen) >= DAY;
-            if stale {
-                d.last_seen = now;
-            }
-            return (true, stale);
-        }
-        if self.known_devices.len() >= MAX_KNOWN_DEVICES
-            && let Some(oldest) =
-                (0..self.known_devices.len()).min_by_key(|i| self.known_devices[*i].last_seen)
-        {
-            self.known_devices.swap_remove(oldest);
-        }
-        self.known_devices.push(KnownDevice {
-            fingerprint: fingerprint.to_string(),
-            last_seen: now,
-        });
-        (false, true)
+        note_use(&mut self.known_devices, fingerprint, now)
+    }
+
+    /// The same for the network it was in.
+    pub fn remember_network(&mut self, fingerprint: &str, now: u64) -> (bool, bool) {
+        note_use(&mut self.known_networks, fingerprint, now)
     }
 
     /// Whether this is an ordinary account that is on, and that nobody seems to
@@ -866,6 +878,27 @@ pub enum LoginStage {
     },
 }
 
+impl PendingAuthorization {
+    /// How far somebody has come: one of [`STEPS`](Self::STEPS). If there are
+    /// too many sign-ins, the oldest of the step that most of them are at go.
+    /// Whoever opens thousands of pages, or types something wrong into all of
+    /// them, pushes out only their own.
+    pub fn progress(&self) -> u8 {
+        match self.stage {
+            LoginStage::Password if self.attempts == 0 => 0,
+            LoginStage::Password => 1,
+            // Any password leads there. That the right one makes no difference
+            // is on purpose: somebody could find out by filling the store.
+            LoginStage::Undisclosed { .. } => 2,
+            // Takes the right password or passkey.
+            _ => 3,
+        }
+    }
+
+    /// How many steps there are.
+    pub const STEPS: usize = 4;
+}
+
 impl LoginStage {
     /// Whether both are the same step for the same user, reached at whatever
     /// time.
@@ -974,6 +1007,10 @@ pub struct RefreshToken {
     /// All tokens descending from one authorization share a family, so
     /// detected reuse can revoke the lot.
     pub family_id: String,
+    /// Fingerprint of what all tokens of the family begin with, so that one
+    /// that was used long ago is still recognised. Empty if nobody knows.
+    #[serde(default)]
+    pub mark: String,
     /// Client.
     pub client_id: String,
     /// Tenant.
@@ -1153,6 +1190,52 @@ mod tests {
         assert_eq!(u.attempts.locked_until, Some(now + 7 * 86_400));
     }
 
+    /// Whoever sees which sign-ins are pushed out must not learn from it which
+    /// passwords were right.
+    #[test]
+    fn a_page_that_says_nothing_counts_the_same_for_right_and_wrong() {
+        let undisclosed = |ticket: Option<&str>| LoginStage::Undisclosed {
+            user_id: ticket.map(|_| UserId::generate()),
+            password_at: 5,
+            ticket: ticket.map(Into::into),
+            code: ticket.map(Into::into),
+            tries: 1,
+        };
+        let at = |stage, attempts| PendingAuthorization {
+            id: "a".into(),
+            flow_fingerprint: "fp".into(),
+            client_id: "c".into(),
+            tenant_id: TenantId::generate(),
+            redirect_uri: "https://app.example/cb".into(),
+            scopes: vec!["openid".into()],
+            state: None,
+            nonce: None,
+            code_challenge: "x".repeat(43),
+            stage,
+            attempts,
+            webauthn_challenge: String::new(),
+            expires_at: 600,
+            version: 0,
+            request: String::new(),
+        };
+        let right = at(undisclosed(Some("x")), 1).progress();
+        assert_eq!(right, at(undisclosed(None), 1).progress());
+        let asked = LoginStage::EmailCode {
+            user_id: UserId::generate(),
+            password_at: 5,
+            ticket: String::new(),
+            code: String::new(),
+        };
+        let steps = [
+            at(LoginStage::Password, 0).progress(),
+            at(LoginStage::Password, 1).progress(),
+            right,
+            at(asked, 1).progress(),
+        ];
+        assert_eq!(steps, [0, 1, 2, 3]);
+        assert_eq!(steps.len(), PendingAuthorization::STEPS);
+    }
+
     #[test]
     fn records_from_before_all_this_still_load() {
         let mut u = User::new(TenantId::generate(), "alice".into(), 0);
@@ -1228,6 +1311,12 @@ mod tests {
         assert_eq!(u.known_devices.len(), MAX_KNOWN_DEVICES);
         assert!(!u.remember_device("a", 300_000).0, "oldest was dropped");
         assert!(u.remember_device("d9", 300_000).0);
+        // Networks are counted on their own.
+        for i in 0..100 {
+            assert_eq!(u.remember_network(&format!("n{i}"), i), (false, true));
+        }
+        assert_eq!(u.known_networks.len(), MAX_KNOWN_DEVICES);
+        assert_eq!(u.known_devices.len(), MAX_KNOWN_DEVICES);
     }
 
     #[test]

@@ -367,9 +367,25 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
   and authenticated under a key derived from `master.key`; the ID of an account has a
   mark that only this key can check. The keeper writes `decoy.used` itself, and a
   server that tries out which secrets are decoys sets off the alarm.
-- **Notices.** The audit log sets aside records of the kinds in `NOTABLE`, 200 at
-  most. The server fetches them every five seconds, and `notices.rs` turns them into
-  messages.
+- **Notices.** The audit log sets aside records of the kinds in `NOTABLE`
+  (`iams-audit/src/notable.rs`). The server fetches them every five seconds, and
+  `notices.rs` turns them into messages. Neither may lose a real alarm among many
+  that somebody sets off on purpose. So each kind has room of its own, 20 different things
+  with 50 addresses each, and what only differs in time and address takes one place and
+  a count. `defence::kind_of` says what a kind is: the action, and for decoys the
+  place or account as well, whether the password was right, and whether another site has
+  sent it, with all baits together. The hour between two messages is
+  counted per kind, too, and a message starts with the worst.
+- **Three lines for the mail server** (`mail.rs`): codes to sign in, messages to security
+  contacts, and everything else. Each has connections of its own, so that a flood
+  in one doesn't hold up the others. At most 1,000 codes and 1,000 others wait.
+- **Codes for known networks.** `User.known_networks` has the last ten networks that the
+  owner has signed in from with a browser that was remembered, as fingerprints under a key of the
+  keeper, different ones for each account. Of the 20 codes an hour, five are only for them.
+  They decide about nothing else, so the signature of the account doesn't cover them.
+  "This wasn't me" forgets all of them but the one it comes from. A code
+  that couldn't be sent is mentioned on the page, except on the one that everybody gets
+  during an attack. Then, `StoppedAfterPassword` tells the owner once the page has expired.
 
 ## Leaked passwords
 
@@ -425,6 +441,21 @@ pinned down by `iams_core::conformance`, a suite every backend must pass:
 - `update_user` and `update_pending` are version-checked (optimistic
   concurrency): a stale writer gets `Conflict` and changes nothing.
 - `take_pending` is an atomic remove: only one request completes a flow.
+- **A family of refresh tokens that has ended has ended.** `revoke_family` leaves a note
+  for a day, and `put_refresh` refuses a token of such a family with `Ended`. Otherwise a
+  renewal that has used up the old token and not yet stored the new one would survive the
+  end. In PostgreSQL, both lock the row of the family first. The same goes for the family of
+  a code that was used twice.
+- Of the used tokens of a family, the last 100 are kept, to notice when one comes back.
+  Older ones are recognised by their beginning: the first 16 bytes are the same in
+  all tokens of a family, the other 16 are random, and the family knows a hash of the
+  beginning (`mark`). Somebody who has it can only end the sign-in, not use it.
+- Unfinished sign-ins are limited (`MOST_PENDING`). There are four steps
+  (`PendingAuthorization::progress`): nothing entered, something wrong entered, the page that
+  follows any password during an attack, password right. If there are too many, 1 % go: the
+  oldest of the step that has the most. So whoever fills one step pays with their own. That the
+  third step makes no difference between right and wrong is on purpose, or filling the store
+  would show it.
 - `idle_users` skips what is no account, and always gets on.
 - Lockout counters (`reserve_login_attempt` and friends) are atomic, and
   keep `failed + in_flight <= max_failures`.
@@ -434,7 +465,7 @@ Two backends ship today:
 
 | Backend | Use | How the guarantees are met |
 | --- | --- | --- |
-| `MemoryStore` (`backend = "file"`) | single instance, home labs, tests | one lock; durable records written to `store/store.json` on a copy, fsynced (file + directory), then swapped in |
+| `MemoryStore` (`backend = "file"`) | single instance, home labs, tests | one lock; durable records written to `store/store.json` on a copy, fsynced (file + directory), then swapped in. A request that changes nothing writes nothing |
 | `PostgresStore` (`backend = "postgres"`) | production, several instances | conditional `UPDATE ... RETURNING` for single use, `WHERE version = $n` for optimistic updates, `SELECT ... FOR UPDATE` for counters; schema migrations under an advisory lock |
 
 The protocol, attack and HTTP test suites run against either backend
@@ -567,6 +598,9 @@ A bearer token works for whoever has it. Two things tie a token to its owner:
   grant and the access token (`net`). The server compares it on every call, the
   authority whenever the token is renewed. A claim and not a session record,
   because access tokens aren't stored.
+
+When an administrator creates an account, `created.rs` tells them: the first one at once,
+the others together after ten minutes, or when the server stops.
 
 A refresh token that is used without its key or from another network ends its
 family. Genuine tokens in the wrong hands are recorded as `oauth.token_refused`,

@@ -601,6 +601,13 @@ mod tests {
             ("held_back", |u| u.held_back = Some(NOW), None),
             ("told_of_password", |u| u.told_of_password = NOW, None),
             ("wrong_codes", |u| u.attempts.wrong_codes = 1, None),
+            (
+                "known_networks",
+                |u| {
+                    u.remember_network("x", NOW);
+                },
+                None,
+            ),
             ("link_proofs", |u| u.link_proofs.count = 2, None),
             ("updated_at", |u| u.updated_at = NOW, None),
             ("version", |u| u.version = 9, None),

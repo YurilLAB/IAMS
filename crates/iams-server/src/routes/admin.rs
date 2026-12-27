@@ -371,6 +371,9 @@ async fn create_user(
             .event("admin.user_created", Outcome::Success)
             .target(user.id),
     )?;
+    let told = &s.new_accounts;
+    told.add(&s.provider, &admin.auth.user, &admin.visitor, &user)
+        .await;
     Ok((StatusCode::CREATED, Json(UserView::new(&user, now))).into_response())
 }
 

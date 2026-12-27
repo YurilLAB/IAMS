@@ -4,13 +4,17 @@
 //! key keeper sets aside the few records that somebody should act on. They go to
 //! the system's log, and by e-mail to `email.security_contacts`: the first of a
 //! kind at once, more of the same once an hour.
+//!
+//! Whoever attacks may know that, and do something harmless a thousand times to
+//! hide what matters. So kinds don't get in each other's way, what is the same
+//! takes one line, and the worst comes first.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use iams_audit::{MOST_NOTABLE, Record};
+use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
 use iams_oidc::Provider;
-use iams_oidc::defence::sign;
+use iams_oidc::defence::{is_bait, sign};
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 
@@ -19,38 +23,36 @@ use crate::when;
 
 /// Time between messages about the same kind of thing.
 const AGAIN_AFTER_SECS: u64 = 60 * 60;
-/// Lines in one message.
+/// Lines in one message, unless there are very many kinds.
 const MOST_LINES: usize = 20;
+/// So many of a kind in any case.
+const LEAST_LINES: usize = 3;
 
 /// What has not been told yet.
 #[derive(Debug, Default)]
 pub struct Notices {
-    waiting: Vec<Record>,
-    dropped: usize,
-    /// When each kind was last told.
+    waiting: Vec<Bundle>,
+    /// When each kind was last told, if that is less than an hour ago.
     told: HashMap<String, u64>,
 }
 
 impl Notices {
-    /// Add records, and get everything that is waiting if any of it can't.
-    fn due(&mut self, new: Vec<Record>, now: u64) -> Option<(Vec<Record>, usize)> {
-        self.waiting.extend(new);
-        let excess = self.waiting.len().saturating_sub(MOST_NOTABLE);
-        // The first ones say how it began.
-        self.waiting.truncate(MOST_NOTABLE);
-        self.dropped += excess;
-        let is_due = |r: &Record| {
-            let last = self.told.get(&r.action);
-            last.is_none_or(|t| now >= t + AGAIN_AFTER_SECS)
-        };
-        if !self.waiting.iter().any(is_due) {
+    /// Add what is new, and get everything that is waiting if any of it can't.
+    fn due(&mut self, new: Vec<Bundle>, now: u64) -> Option<Vec<Bundle>> {
+        for bundle in new {
+            match self.waiting.iter_mut().find(|b| b.kind == bundle.kind) {
+                Some(waiting) => waiting.join(bundle),
+                None => self.waiting.push(bundle),
+            }
+        }
+        self.told.retain(|_, t| now < *t + AGAIN_AFTER_SECS);
+        if self.waiting.iter().all(|b| self.told.contains_key(&b.kind)) {
             return None;
         }
-        for r in &self.waiting {
-            self.told.insert(r.action.clone(), now);
+        for bundle in &self.waiting {
+            self.told.insert(bundle.kind.clone(), now);
         }
-        let dropped = std::mem::take(&mut self.dropped);
-        Some((std::mem::take(&mut self.waiting), dropped))
+        Some(std::mem::take(&mut self.waiting))
     }
 
     /// Look for something new and pass it on. To be called every few seconds.
@@ -62,29 +64,35 @@ impl Notices {
                 return;
             }
         };
-        for record in &new {
+        for thing in new.iter().flat_map(|bundle| &bundle.things) {
             // The others are logged where they happen, even if this process has
             // been taken over.
-            let is_news = !["decoy.used", "system.keeper_alarm", "system.record_refused"]
-                .contains(&record.action.as_str());
+            let action = thing.record.action.as_str();
+            let is_news =
+                !["decoy.used", "system.keeper_alarm", "system.record_refused"].contains(&action);
             if is_news {
-                tracing::warn!(action = record.action, "{}", describe(record));
+                tracing::warn!(action, times = thing.times, "{}", describe(thing));
             }
         }
         let Some(mailer) = mailer.filter(|m| m.has_contacts()) else {
             return;
         };
-        if let Some((records, dropped)) = self.due(new, provider.now()) {
-            let text = message(&records, dropped, &provider.config.issuer, zone);
-            mailer.tell_contacts(&subject(&records), &text);
+        if let Some(bundles) = self.due(new, provider.now()) {
+            let (subject, text) = message(bundles, &provider.config.issuer, zone);
+            mailer.tell_contacts(&subject, &text);
         }
     }
 }
 
 /// How much one of these matters.
 fn weight(record: &Record) -> usize {
+    // Anybody can get it, and as often as they like.
+    if is_bait(record) {
+        return 1;
+    }
     [
         "attack.ended",
+        "bait",
         "auth.held_back",
         "admin.approval_refused",
         "attack.started",
@@ -103,31 +111,33 @@ fn weight(record: &Record) -> usize {
     .unwrap_or_default()
 }
 
-fn subject(records: &[Record]) -> String {
-    let worst = records.iter().max_by_key(|r| weight(r));
-    let what = match worst.map(|r| r.action.as_str()) {
-        Some("system.keeper_alarm") => "the server may have been taken over",
-        Some("system.record_refused" | "system.record_missing") => "somebody has changed the store",
-        Some("system.records_signed") => "everything in the store was signed",
-        Some("decoy.used") => "somebody has used a decoy",
-        Some("emergency.used") => "an account for emergencies was used",
-        Some("oauth.refresh_reuse" | "oauth.code_replay") => "a sign-in may have been stolen",
-        Some("authz.escalation_blocked") => "an administrator wanted more than they may have",
-        Some("admin.approval_refused") => "an administrator has refused a change",
-        Some("attack.ended") => "the attack is over",
+fn subject(worst: &Record) -> String {
+    let what = match worst.action.as_str() {
+        "system.keeper_alarm" => "the server may have been taken over",
+        "system.record_refused" | "system.record_missing" => "somebody has changed the store",
+        "system.records_signed" => "everything in the store was signed",
+        "decoy.used" if is_bait(worst) => "somebody has taken the bait",
+        "decoy.used" => "somebody has used a decoy",
+        "emergency.used" => "an account for emergencies was used",
+        "oauth.refresh_reuse" | "oauth.code_replay" => "a sign-in may have been stolen",
+        "authz.escalation_blocked" => "an administrator wanted more than they may have",
+        "admin.approval_refused" => "an administrator has refused a change",
+        "attack.ended" => "the attack is over",
         _ => "somebody is trying passwords",
     };
     format!("IAMS: {what}")
 }
 
 /// What happened, in words. Names in it are other people's input.
-fn describe(record: &Record) -> String {
+fn describe(thing: &Happened) -> String {
+    let record = &thing.record;
     let detail = |name: &str| {
         let value = record.details.get(name).map(String::as_str);
         let printable = value.unwrap_or("?").chars().filter(|c| !c.is_control());
         printable.take(100).collect::<String>()
     };
     let from = match &record.source_ip {
+        Some(ip) if thing.addresses.len() > 1 => format!(" from {ip} and others"),
         Some(ip) => format!(" from {ip}"),
         None => String::new(),
     };
@@ -165,11 +175,20 @@ fn describe(record: &Record) -> String {
             detail("password"),
         ),
         "decoy.used" => {
-            let mut text = format!(
-                "Somebody used a decoy secret{from}. It was left at: {}. Whoever that is has been \
-                 there and is collecting secrets, so replace the real ones in the same place.",
-                detail("left_at"),
-            );
+            let left_at = detail("left_at");
+            let mut text = if is_bait(record) {
+                format!(
+                    "Somebody looked for forgotten files with secrets in them, got a decoy, and \
+                     has used it{from}. It was {left_at}. Nothing in there was real, so nothing \
+                     has to be replaced."
+                )
+            } else {
+                format!(
+                    "Somebody used a decoy secret{from}. It was left at: {left_at}. Whoever that \
+                     is has been there and is collecting secrets, so replace the real ones in the \
+                     same place."
+                )
+            };
             if record.details.contains_key("sent_by") {
                 text += " The page of another site has sent it, so the address may be that of \
                          somebody who only looked at that page.";
@@ -261,20 +280,69 @@ fn how_it_shows(sign: &str, accounts: &str, addresses: &str) -> String {
     }
 }
 
-fn message(records: &[Record], dropped: usize, issuer: &str, zone: &TimeZone) -> String {
-    let mut text = format!("This is IAMS at {issuer}.\n\n");
-    for r in records.iter().take(MOST_LINES) {
-        let _ = writeln!(text, "{}\n{}\n", when::describe(r.ts, zone), describe(r));
+/// When it happened, and how often.
+fn occasions(thing: &Happened, zone: &TimeZone) -> String {
+    let first = when::describe(thing.record.ts, zone);
+    if thing.times == 1 {
+        return first;
     }
-    let more = records.len().saturating_sub(MOST_LINES) + dropped;
-    if more > 0 {
-        let _ = writeln!(text, "The audit log has {more} more.\n");
+    let from = match thing.addresses.len() {
+        0 => String::new(),
+        1 => ", from one address".into(),
+        n if n < MOST_ADDRESSES => format!(", from {n} addresses"),
+        n => format!(", from {n} addresses or more"),
+    };
+    let last = when::describe(thing.last, zone);
+    let times = thing.times;
+    if first == last {
+        return format!("{times} times, {first}{from}");
+    }
+    format!("{times} times between {first} and {last}{from}")
+}
+
+/// What reads the same is the same to whoever reads it.
+fn put_together(things: Vec<Happened>) -> Vec<Happened> {
+    let words = |thing: &Happened| {
+        let mut anywhere = thing.clone();
+        anywhere.record.source_ip = None;
+        describe(&anywhere)
+    };
+    let mut different: Vec<(String, Happened)> = Vec::new();
+    for thing in things {
+        let words = words(&thing);
+        match different.iter_mut().find(|(w, _)| *w == words) {
+            Some((_, first)) => first.join(thing),
+            None => different.push((words, thing)),
+        }
+    }
+    different.into_iter().map(|(_, thing)| thing).collect()
+}
+
+/// Subject and text.
+fn message(mut bundles: Vec<Bundle>, issuer: &str, zone: &TimeZone) -> (String, String) {
+    let worst = |b: &Bundle| b.things.first().map(|t| weight(&t.record));
+    bundles.sort_by_key(|b| std::cmp::Reverse(worst(b)));
+    let first = bundles.first().and_then(|b| b.things.first());
+    let subject = first.map_or_else(String::new, |t| subject(&t.record));
+
+    let most = (MOST_LINES / bundles.len().max(1)).max(LEAST_LINES);
+    let mut text = format!("This is IAMS at {issuer}.\n\n");
+    for Bundle { things, more, .. } in bundles {
+        let mut things = put_together(things).into_iter();
+        for thing in things.by_ref().take(most) {
+            let when = occasions(&thing, zone);
+            let _ = writeln!(text, "{when}\n{}\n", describe(&thing));
+        }
+        let more = more + things.map(|t| t.times).sum::<u64>();
+        if more > 0 {
+            let _ = writeln!(text, "The audit log has {more} more like these.\n");
+        }
     }
     text.push_str(
         "The audit log says more about each of these. \"When somebody attacks\" in the README of \
          IAMS says what you can do. More of the same is told once an hour.\n",
     );
-    text
+    (subject, text)
 }
 
 /// Tells the security contacts about accounts that nobody uses, once a day at
@@ -389,56 +457,194 @@ impl UnusedReport {
 mod tests {
     use super::*;
     use iams_audit::{AuditLog, Event, MemorySink, Outcome};
-    use iams_oidc::defence::NOTABLE;
+    use iams_oidc::defence::{NOTABLE, kind_of};
 
-    fn record(event: Event) -> Record {
+    /// What the key keeper hands out after these events.
+    fn after(events: impl IntoIterator<Item = Event>) -> Vec<Bundle> {
         let log = AuditLog::new([1; 32], Box::new(MemorySink::default()), None);
-        log.record(1_800_000_000, event).unwrap()
+        let log = log.watching(NOTABLE).sorted_by(kind_of);
+        for (event, n) in events.into_iter().zip(0..) {
+            log.record(1_800_000_000 + n, event).unwrap();
+        }
+        log.take_bundles()
     }
 
-    fn some(action: &str) -> Record {
-        record(Event::new("system", action, Outcome::Denied))
+    fn event(action: &str) -> Event {
+        Event::new("system", action, Outcome::Denied)
+    }
+
+    fn some(action: &str) -> Vec<Bundle> {
+        after([event(action)])
+    }
+
+    /// A decoy secret was used.
+    fn decoy(left_at: &str, from: u8) -> Event {
+        event("decoy.used")
+            .ip(Some(format!("192.0.2.{from}")))
+            .detail("decoy", "secret")
+            .detail("left_at", left_at)
+    }
+
+    fn described(event: Event) -> String {
+        describe(&after([event])[0].things[0])
+    }
+
+    fn in_words(bundles: Vec<Bundle>) -> (String, String) {
+        message(bundles, "https://id.example.com", &TimeZone::UTC)
     }
 
     #[test]
     fn the_first_is_told_at_once_and_more_of_the_same_hourly() {
         let mut n = Notices::default();
         assert!(n.due(vec![], 1000).is_none());
-        let (first, _) = n.due(vec![some("attack.started")], 1000).unwrap();
+        let first = n.due(some("attack.started"), 1000).unwrap();
         assert_eq!(first.len(), 1);
-        assert!(n.due(vec![some("attack.started")], 1010).is_none());
+        assert!(n.due(some("attack.started"), 1010).is_none());
         // Something else doesn't wait, and takes along what does.
-        let (both, _) = n.due(vec![some("decoy.used")], 1020).unwrap();
+        let both = n.due(some("emergency.used"), 1020).unwrap();
         assert_eq!(both.len(), 2);
-        assert!(n.due(vec![some("decoy.used")], 1030).is_none());
+        assert!(n.due(some("emergency.used"), 1030).is_none());
         assert!(n.due(vec![], 1020 + AGAIN_AFTER_SECS - 1).is_none());
         assert!(n.due(vec![], 1020 + AGAIN_AFTER_SECS).is_some());
         assert!(n.due(vec![], 99_999).is_none(), "nothing is left");
+        assert!(n.told.is_empty(), "nor kept for longer than it matters");
     }
 
     #[test]
-    fn a_flood_is_counted_and_not_kept() {
+    fn a_flood_takes_one_line() {
         let mut n = Notices::default();
-        n.due(vec![some("decoy.used")], 1000).unwrap();
+        n.due(after([decoy("wiki", 1)]), 1000).unwrap();
         for _ in 0..3 {
-            let flood = vec![some("decoy.used"); MOST_NOTABLE];
+            let flood = after((0..200).map(|from| decoy("wiki", from % 40)));
             assert!(n.due(flood, 1001).is_none());
         }
-        let (records, dropped) = n.due(vec![], 5000).unwrap();
-        assert_eq!((records.len(), dropped), (MOST_NOTABLE, 2 * MOST_NOTABLE));
-        let text = message(&records, dropped, "https://id.example.com", &TimeZone::UTC);
-        assert!(text.contains("The audit log has 580 more."), "{text}");
-        assert!(text.len() < 10_000);
+        let (subject, text) = in_words(n.due(vec![], 5000).unwrap());
+        assert_eq!(subject, "IAMS: somebody has used a decoy");
+        let line = "600 times between 15 January 2027 at 8:00 am UTC and 15 January 2027 at 8:03 \
+                    am UTC, from 40 addresses\nSomebody used a decoy secret from 192.0.2.0 and \
+                    others.";
+        assert!(text.contains(line), "{text}");
+        assert!(!text.contains("The audit log has"), "{text}");
+        assert!(text.len() < 1000);
+    }
+
+    #[test]
+    fn what_differs_too_much_is_counted() {
+        let one = |n: u32| event("auth.held_back").detail("n", n);
+        let held = |n: u32| Event {
+            actor: format!("account {n}"),
+            ..one(0)
+        };
+        let (_, text) = in_words(after((0..500).map(held)));
+        assert_eq!(text.matches("the right password of").count(), 20);
+        assert!(
+            text.contains("The audit log has 480 more like these."),
+            "{text}"
+        );
+        // What nobody can tell apart takes one line.
+        let (_, text) = in_words(after((0..500).map(one)));
+        assert_eq!(text.matches("the right password of").count(), 1);
+        assert!(
+            text.contains("\n20 times, 15 January 2027 at 8:00 am UTC\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_message_has_an_end() {
+        let one = |action: &str, n: u32| Event {
+            actor: format!("account {n}"),
+            ..event(action)
+        };
+        let kinds = ["auth.held_back", "oauth.code_replay", "emergency.used"];
+        let all = kinds.iter().flat_map(|kind| (0..500).map(|n| one(kind, n)));
+        let (_, text) = in_words(after(all));
+        assert_eq!(text.matches("the right password of").count(), 6);
+        assert_eq!(text.matches("was used a second time").count(), 6);
+        // These read the same.
+        let more = "The audit log has 494 more like these.";
+        assert_eq!(text.matches(more).count(), 2, "{text}");
+    }
+
+    /// Anybody can get bait and use it a thousand times. Whoever does that to
+    /// hide something gets nowhere, and neither does it look like the worst.
+    #[test]
+    fn harmless_things_hide_nothing() {
+        let mut n = Notices::default();
+        let bait = |from: u8| decoy(&format!("handed out to 192.0.2.{from}"), from);
+        let (subject, _) = in_words(n.due(after((0..200).map(bait)), 1000).unwrap());
+        assert_eq!(subject, "IAMS: somebody has taken the bait");
+        for left_at in ["wiki", "backup"] {
+            let mut events: Vec<Event> = (0..200).map(bait).collect();
+            events.push(decoy(left_at, 99));
+            let found = n.due(after(events), 1005);
+            let (subject, text) = in_words(found.expect("every place is told at once"));
+            assert_eq!(subject, "IAMS: somebody has used a decoy");
+            let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+            assert!(at(&format!("left at: {left_at}")) < at("handed out to"));
+        }
+        assert!(n.due(after([decoy("wiki", 1)]), 1010).is_none());
+        assert!(n.due(after((0..200).map(bait)), 1010).is_none());
+    }
+
+    /// What anybody can do, or have somebody's browser do, must not use up the
+    /// hour of what shows more.
+    #[test]
+    fn a_weaker_sign_does_not_hide_a_stronger_one() {
+        let account = |password: &str| Event {
+            target: Some("backup-admin's ID".into()),
+            ..event("decoy.used")
+                .detail("decoy", "account")
+                .detail("username", "backup-admin")
+                .detail("password", password)
+        };
+        let by_page = || decoy("wiki", 1).detail("sent_by", "the page of another site");
+        let mut n = Notices::default();
+        for (weaker, stronger, words) in [
+            (
+                account("wrong"),
+                account("right"),
+                "with the right password",
+            ),
+            (
+                by_page(),
+                decoy("wiki", 2),
+                "from 192.0.2.2. It was left at",
+            ),
+        ] {
+            assert!(n.due(after([weaker.clone()]), 1000).is_some());
+            assert!(n.due(after([weaker.clone(), weaker]), 1001).is_none());
+            let (_, text) = in_words(n.due(after([stronger.clone()]), 1002).expect(words));
+            assert!(text.contains(words), "{text}");
+            assert!(n.due(after([stronger]), 1003).is_none());
+        }
+        // Bait can be had by the thousand, and with pages of other sites, too.
+        let bait = |from: u8| decoy(&format!("handed out to 192.0.2.{from}"), from);
+        assert!(n.due(after([bait(1)]), 1004).is_some());
+        let sent = bait(2).detail("sent_by", "the page of another site");
+        assert!(described(sent.clone()).contains("may be that of somebody who only looked"));
+        assert!(n.due(after([sent]), 1005).is_none());
     }
 
     #[test]
     fn everything_notable_has_words() {
-        for action in NOTABLE {
-            assert_ne!(describe(&some(action)), *action, "{action}");
-            assert!(subject(&[some(action)]).len() > 10);
+        let all = NOTABLE.iter().map(|action| event(action));
+        let all = after(all.chain([decoy("handed out to 192.0.2.1", 1)]));
+        assert_eq!(all.len(), NOTABLE.len() + 1);
+        for bundle in &all {
+            let thing = &bundle.things[0];
+            assert_ne!(describe(thing), thing.record.action, "{}", bundle.kind);
+            assert!(subject(&thing.record).len() > 10);
         }
-        let worst = [some("attack.started"), some("decoy.used")];
-        assert!(subject(&worst).contains("decoy"));
+        let (subject, text) = in_words(all.clone());
+        assert!(subject.contains("may have been taken over"));
+        for bundle in &all {
+            assert!(
+                text.contains(&describe(&bundle.things[0])),
+                "{}",
+                bundle.kind
+            );
+        }
     }
 
     #[test]
@@ -448,7 +654,7 @@ mod tests {
                 .detail("sign", sign)
                 .detail("accounts", 31)
                 .detail("addresses", 17);
-            describe(&record(event))
+            described(event)
         };
         let quickly = text(sign::MANY_ACCOUNTS);
         assert!(quickly.contains("wrong passwords for 31 accounts, from 17 addresses"));
@@ -466,11 +672,11 @@ mod tests {
                 .detail("decoy", "secret")
                 .detail("left_at", "old-wiki")
         };
-        let directly = describe(&record(used()));
+        let directly = described(used());
         assert!(directly.contains("from 203.0.113.9. It was left at: old-wiki."));
         assert!(!directly.contains("another site"));
         let by_page = used().detail("sent_by", "the page of another site");
-        assert!(describe(&record(by_page)).contains("may be that of somebody who only looked"));
+        assert!(described(by_page).contains("may be that of somebody who only looked"));
     }
 
     #[test]
@@ -517,7 +723,7 @@ mod tests {
             .detail("decoy", "account")
             .detail("username", "x\r\nBcc: evil@example.com")
             .detail("password", "right");
-        let text = describe(&record(event));
+        let text = describe(&after([event])[0].things[0]);
         assert!(!text.contains(['\r', '\n']), "{text}");
         assert!(text.contains("from 203.0.113.9, with the right password"));
     }

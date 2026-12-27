@@ -6,9 +6,13 @@
 //! encrypted, so that a copy of a sign-in is worth nothing. Its end also says
 //! which key to use: there is a new one every day, the same for every instance
 //! with the same master key.
+//!
+//! The same secret hides what must not be read later: names that nobody has,
+//! because people type passwords there, and where somebody signs in from.
 
 use std::sync::Arc;
 
+use iams_core::UserId;
 use iams_crypto::hpke::PrivateKey;
 use iams_crypto::{Secret, b64, hash};
 use parking_lot::Mutex;
@@ -140,11 +144,73 @@ impl TypingKeys {
         b64::encode(self.until(end).public())
     }
 
+    fn mac(&self, purpose: &str, data: &[u8]) -> [u8; 32] {
+        hash::hmac_sha256(&*hash::derive_key(&*self.seed, purpose), data)
+    }
+
+    /// What to call somebody in the log whom nobody knows. The same name gets
+    /// the same, so one can still see who goes on trying it.
+    pub(super) fn stranger(&self, typed: &str) -> String {
+        let name: String = typed.trim().chars().take(64).collect();
+        let name = name.to_lowercase();
+        let start: String = name
+            .chars()
+            .take(2)
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let print = &self.mac("unknown names", name.as_bytes())[..8];
+        let print: String = print.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{start}\u{2026} ({print})")
+    }
+
+    /// Something to recognise a network by, for one account.
+    pub(super) fn network(&self, user: UserId, network: &str) -> String {
+        b64::encode(self.mac("networks", format!("{user} {network}").as_bytes()))
+    }
+
     /// Read what was typed into the page with this challenge.
     pub(super) fn open(&self, challenge: &str, end: u64, message: &str) -> Option<Passwords> {
         let message = b64::decode(message)?;
         let key = self.until(end);
         let text = key.open(TYPED_PASSWORD, challenge.as_bytes(), &message)?;
         serde_json::from_slice(&text).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(seed: u8) -> TypingKeys {
+        TypingKeys::new([seed; 32].into())
+    }
+
+    #[test]
+    fn unknown_names_are_recognised_but_not_readable() {
+        let ours = keys(1);
+        let shown = ours.stranger("Correct horse battery staple");
+        assert!(shown.starts_with("co\u{2026} ("), "{shown}");
+        assert_eq!(shown.chars().count(), 2 + 1 + 1 + 18, "{shown}");
+        assert_eq!(shown, ours.stranger("  correct horse battery staple\n"));
+        assert_ne!(shown, ours.stranger("Correct horse battery stapler"));
+        // Without the key, nobody can find out by trying.
+        assert_ne!(shown, keys(2).stranger("Correct horse battery staple"));
+        for odd in ["", " ", "\r\n", "\u{202e}x", "\"\u{1b}[31m", "\u{130}"] {
+            let shown = ours.stranger(odd);
+            let harmless = |c: char| c.is_alphanumeric() || "\u{2026} ()".contains(c);
+            assert!(shown.chars().all(harmless), "{odd:?}: {shown:?}");
+        }
+        let long = "x".repeat(100_000);
+        assert_eq!(ours.stranger(&long), ours.stranger(&long[..64]));
+    }
+
+    #[test]
+    fn networks_mean_nothing_to_anybody_else() {
+        let (ours, user) = (keys(1), UserId::generate());
+        let here = ours.network(user, "203.0.113.0/24");
+        assert_eq!(here, ours.network(user, "203.0.113.0/24"));
+        assert_ne!(here, ours.network(user, "203.0.114.0/24"));
+        assert_ne!(here, ours.network(UserId::generate(), "203.0.113.0/24"));
+        assert_ne!(here, keys(2).network(user, "203.0.113.0/24"));
     }
 }

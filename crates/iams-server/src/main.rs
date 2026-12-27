@@ -1162,6 +1162,7 @@ async fn run_server(
                 tracing::error!(error = %e, "cannot save accounts that have been changed");
             }
             notices.pass_on(&watching.provider, mailer.as_ref(), &watching.time_zone);
+            watching.new_accounts.tell(&watching.provider, false).await;
         }
     });
 
@@ -1208,11 +1209,12 @@ async fn run_server(
     let served = match admin {
         Some(listener) => tokio::try_join!(
             run(public, router(state.clone())).into_future(),
-            run(listener, admin_router(state)).into_future(),
+            run(listener, admin_router(state.clone())).into_future(),
         )
         .map(|_| ()),
-        None => run(public, router(state)).await,
+        None => run(public, router(state.clone())).await,
     };
+    state.new_accounts.tell(&state.provider, true).await;
     if let Some(mailer) = running.mailer {
         mailer.drain(Duration::from_secs(10)).await;
     }

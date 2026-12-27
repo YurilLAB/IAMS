@@ -724,6 +724,7 @@ async fn a_leaked_password_is_reported_once_a_month() {
     known.version = now.version;
     known.updated_at = now.updated_at;
     known.known_devices = now.known_devices.clone();
+    known.known_networks = now.known_networks.clone();
     known.last_use = now.last_use.clone();
     assert_eq!(format!("{now:?}"), format!("{known:?}"));
     h.clock.advance(30 * 24 * 3600);
@@ -732,11 +733,11 @@ async fn a_leaked_password_is_reported_once_a_month() {
 }
 
 #[tokio::test]
-async fn only_the_browser_is_remembered_when_alerts_are_off() {
+async fn only_the_browser_and_its_network_are_remembered_when_alerts_are_off() {
     let h = harness().await;
     sign_in(&h, PASSWORD, browser("home")).await;
     let u = load(&h.p, &h).await;
-    assert_eq!(u.known_devices.len(), 1);
+    assert_eq!((u.known_devices.len(), u.known_networks.len()), (1, 1));
     assert!(u.previous_password.is_none());
 }
 

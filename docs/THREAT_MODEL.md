@@ -62,8 +62,11 @@ This document lists what IAMS defends against, how, and what it currently does
 | Keeping the owner out by triggering lockouts | Tries on the alert page have their own budget, and securing the account lifts the lockout | yes |
 | Alerts read or altered on the way | TLS to the mail server is mandatory (plaintext only to localhost); no link or address in logs or the audit trail | yes |
 | Authorization code interception | Mandatory PKCE S256; `plain` refused; code bound to client and redirect URI; 60 s lifetime | yes |
-| Code replay | Atomic single-use redemption, and the key keeper counts as well; replay revokes every refresh token issued from that code | yes |
+| Code replay | Atomic single-use redemption, and the key keeper counts as well; replay revokes every refresh token issued from that code, and one that is being issued at that moment | yes (also at the same time, in PostgreSQL) |
 | Refresh token theft | Rotation on every use; reuse of an old token revokes the whole family; client binding; absolute lifetime | yes |
+| A thief who renews without a pause, so that the family is ended while the next token is on its way | A family that has ended takes no more tokens, whatever was begun before | yes (also at the same time, in PostgreSQL, and with the real program) |
+| A thief who renews so often that the owner's token is forgotten | All tokens of a family begin alike. One that is no longer on the list is recognised by that, and ends the family | yes (also with the real program) |
+| Filling the store, or slowing it down, with used refresh tokens or made-up ones | Of the used ones, 100 stay for each family. What changes nothing isn't written | yes (also with the real program) |
 | Open redirect / token leakage | Exact-match redirect URIs; registration requires HTTPS (except loopback) and **canonical form** (what is registered is exactly where the browser goes); OAuth response parameters (`code`, `state`, `iss`, ...) may not appear in a registered query; invalid client or redirect never redirects | yes |
 | Response-mode confusion | Only `response_mode=query` is accepted; others are rejected, not ignored | yes |
 | Mix-up attacks | `iss` returned in authorization responses (RFC 9207) | yes |
@@ -75,6 +78,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Finding out which passwords are right during an attack, to use them later | In a new browser, the page after the password is the same for right and wrong ones, and for names that don't exist, and so are the answers to codes. An account that has nothing but a password stays closed to new browsers afterwards, and the security contacts are told | yes (byte for byte, apart from random values) |
 | Stolen password, tried from the thief's own browser | An account without a second factor takes an 8-digit code from an e-mail in a browser that is new to it. Five wrong ones, over any number of sign-ins and requests at once, lock new browsers out. The store doesn't give the code away | yes |
 | Trying codes for weeks, with a right password and a wrong one in between | Each lockout with a wrong code in it is mailed to the owner, whatever came last. After three in a row, new browsers wait 1, 4, then 24 hours: about 5 codes a day are left | yes |
+| The same thief asking for one code after another, so that the owner gets none and is told that one is on its way | Of the 20 codes an hour, five are only for networks that the owner has signed in from. If none was sent, the page says so, but not during an attack: it would say that the password was right. The owner is told that somebody has it. Known browsers and passkeys take no code | yes (also with the real program) |
 | One address working through a list of accounts, or looking for holes | Passwords from new browsers aren't accepted from there for an hour, longer each time; the answer is the same for right and wrong ones | yes |
 | Keeping people out by typing wrong passwords for them | Browsers that an account has used before have tries of their own, and wrong passwords alone never lead to longer pauses | yes |
 | Keeping people out by sending more passwords than the server can check | Known browsers go first. The line for the others is short and says so, larger IPv6 networks have a limit as well, and secrets of applications can use a quarter of the machine at most | yes (also with the real program) |
@@ -82,6 +86,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | A page elsewhere that has its visitors use up the limits of their office, or use a decoy in their name | Browsers say when another site is behind a request. Such requests are refused before they are counted, except coming to the sign-in page, and hidden frames with `prompt=none` and scripts that use `/token`, which have a limit of their own | yes (also in a real browser) |
 | Intruder elsewhere who collects secrets and tries them, unnoticed | Decoy secrets and accounts raise an alarm when they are used, say where they were left, and look like the real thing to everybody without the key, in answers, in the store and in the audit log. The pause after a decoy account begins some random minutes later | yes |
 | Nobody looking while it happens | `security_contacts` get mail within seconds about attacks, decoys, reused tokens, changes to the store and alarms of the key keeper; the same is in the system's log | yes (also with the real program) |
+| Setting off harmless alarms by the hundred, to hide a real one | Every kind has room and time of its own, and so has every place of a decoy, in the key keeper as well as in the mail. The same thing again is one line with a count, the worst comes first, and neither messages to security contacts nor codes wait behind others | yes (also with the real program) |
 | Sessions of an intruder after a break-in that concerned many | `sign_ins_since` ends all sign-ins, tokens and alert links from before; the key keeper enforces it as well | yes |
 | Talking people into reading out a code | The page and the message say that nobody will ever ask for it. Passkeys have nothing to read out | the words are |
 | Parallel guessing (racing the lockout) | Attempts are **reserved atomically before** any credential is checked; failures and in-flight checks share one budget (`failed + in_flight <= max`), so a burst of N parallel requests gets at most `max` verdicts | yes (concurrency + property tests) |
@@ -101,6 +106,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Secrets of IAMS lying around in files and logs | They have a prefix and a checksum, so that scanners find them without false alarms; `iams find-secrets` looks for them and for well-known API keys | yes |
 | Stolen long-lived admin session | Changes need a sign-in within `step_up_max_age_secs`, reading within `admin_session_max_age_secs`; refreshing doesn't extend either | yes |
 | Hijacked administrator doing damage quickly or quietly | Hourly change budget per administrator, across areas and tokens; the administrator is e-mailed about risky actions; an address change is announced to the old address | yes |
+| Hijacked administrator who creates an account to come back with | The administrator is e-mailed about the first one at once, and about more of them together every ten minutes, with their names | yes |
 | A cloned voice or a made-up story talks an administrator into resetting a second factor or changing an address | With `admin_require_approval`, a second one has to approve it, and the owner hears of it first and can stop it | yes (also with the real program) |
 | One hijacked administrator letting others in: roles, revived accounts, redirected mail | The same. The key keeper refuses, whatever the server says | yes (every such change, with requests of others, made-up, changed and outdated ones) |
 | Rogue application collecting IAMS tokens | Applications with `iams:` scopes can only be added in the configuration file; replacing the secret of one takes a permission of its own | yes |
@@ -122,9 +128,11 @@ This document lists what IAMS defends against, how, and what it currently does
 | Passwords seen by a proxy that ends TLS, in its log or in leaked memory, or by the server | The browser encrypts them for the key keeper, at sign-in and where they are changed (HPKE, RFC 9180), filled up so that the length says nothing. Browsers without JavaScript send them as they are, which the audit log shows | yes (real browsers through a proxy that records everything; the server's memory while it works on a sign-in or a change) |
 | Recorded sign-in sent again | What the browser encrypts is tied to the challenge of one page, which counts once and is bound to one browser | yes |
 | Secrets in logs | Passwords, codes, tokens and client secrets in requests have a type that prints as `(secret)` | yes |
+| Passwords in the audit log, because somebody typed theirs as the user name | A name that doesn't exist is recorded as its first two letters and a fingerprint under a key | yes |
 | Audit tampering | HMAC hash chain; startup and CLI verification; server refuses to start on a broken chain | yes |
 | A full disk or a power failure in the middle of a record | The line that was cut off stays where it is, and the next record goes on after it. The start and `iams audit verify` say how many there are. Whatever can't be recorded doesn't happen | yes (also with the real program) |
 | Request flooding (body) | 64 KiB body limit; 30 s request timeout | yes |
+| Opening the sign-in page a million times, to fill the memory or to push out people who are signing in | 50,000 unfinished sign-ins at most. If there are more, the oldest go of the step that most of them are at, so a flood pushes out itself. The page that everybody gets during an attack is a step of its own, for right and wrong passwords alike | yes, in both stores |
 | Online guessing / credential stuffing at volume | Per-client token-bucket rate limit on sign-in, token, revoke and introspection endpoints (IPv6 keyed per /64) | yes |
 | Spoofed client address | `X-Forwarded-For` honoured only from configured trusted proxies, read right-to-left; client-written entries cannot influence the result, also when they aren't text | yes |
 | Stolen access token after revocation | Per-user `tokens_valid_after`; enforced by IAMS APIs and introspection | yes |
@@ -250,6 +258,10 @@ only change the store, not against somebody inside the program.
   and that everybody else can go on meanwhile.
 - **Pages of other sites** (`tests/other_sites.rs` in `iams-server`): what they can have a
   browser send, and that applications go on working.
+- **Stolen refresh tokens** (`tests/renewals.rs` in `iams-oidc`): two requests at the same
+  moment, a thief who never pauses, and one who renews hundreds of times.
+- **Codes by e-mail** (`tests/codes.rs` in `iams-oidc`): who gets one, who needs none, and
+  what the page says if there is none, or doesn't say during an attack.
 - **An intruder in the server** (`tests/intruder.rs` in `iams-oidc`): has the
   store, every record and a direct line to the keeper's authority, and tries to
   get tokens, rights and changes from it that they shouldn't.
@@ -321,6 +333,28 @@ Tracked in the roadmap:
   their last use. It takes an administrator to enable them again. They can't do that to
   accounts that are younger than 45 days, or for emergencies, or before counting has gone
   on for that long, and they can't keep an account alive that nobody uses.
+- **A thief with the password can use up the codes for networks that are new to the owner**, 15
+  an hour. An owner who travels then has to use a browser that they have used before, or a
+  passkey, or wait. During an attack, the page doesn't tell them that there is no code.
+  Somebody in a network that the owner has used, such as that of the office, can use up all 20.
+- **More than 20 different things of one kind** are only counted in the mail to the
+  `security_contacts`, until the next one. The audit log has them.
+- **What a hijacked administrator does is told by e-mail to that administrator.** If the same
+  intruder can read their mail, nobody else hears of it. New accounts that still wait for their
+  message are lost if IAMS is killed, but not if it is stopped.
+- **A short name that somebody typed** can be read from its first two letters. Whoever has
+  `master.key` can try out which one a fingerprint in the audit log belongs to, and somebody in
+  the server can ask the key keeper for the fingerprint of whatever they like.
+- **Access tokens outlive their sign-in.** If a code or a refresh token was used twice, no
+  more tokens come out of it, but an access token that was issued before works until `exp`, 10
+  minutes by default, also at `/introspect`. Signing the account out everywhere ends it.
+- **Refresh tokens from earlier builds of version 0.3** begin alike only after their first
+  renewal. Until then, one that was used more than 100 renewals ago is refused, but nobody is
+  told.
+- **The file store is for small installations.** It writes everything whenever something
+  changes. From about 40 MB on, which is 45,000 people who are signed in, that takes
+  longer than an answer to a sign-in takes at least, so that a stopwatch tells which
+  accounts exist. PostgreSQL doesn't have that problem.
 - **Decoys only catch those who try them.** A careful intruder may not, and those who
   know that there are some try less. Whoever has `master.key` can tell them apart.
 - **After a restart, some old versions count again.** The audit log says who was disabled,

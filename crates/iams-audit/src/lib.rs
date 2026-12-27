@@ -14,7 +14,7 @@
 //! part. The action it was about has not happened then, and the next record
 //! begins on a new line. Such leftovers are counted and otherwise left alone.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -24,6 +24,11 @@ use iams_crypto::hash::{ct_eq, hmac_sha256};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+mod notable;
+
+use notable::Notable;
+pub use notable::{Bundle, Happened, MOST_ADDRESSES, MOST_DIFFERENT};
 
 /// MAC value that the first record links to.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -313,9 +318,6 @@ pub trait Recorder: std::fmt::Debug + Send + Sync {
     fn record(&self, event: Event) -> Result<Record, AuditError>;
 }
 
-/// Records kept for [`AuditLog::take_notable`] at most. The log has all of them.
-pub const MOST_NOTABLE: usize = 200;
-
 struct ChainState {
     next_seq: u64,
     last_mac: String,
@@ -327,7 +329,7 @@ enum Log {
         key: Zeroizing<[u8; 32]>,
         state: Mutex<ChainState>,
         /// What somebody should be told about soon.
-        notable: Mutex<VecDeque<Record>>,
+        notable: Mutex<Notable>,
         /// Which actions that is.
         watched: &'static [&'static str],
     },
@@ -368,7 +370,7 @@ impl AuditLog {
         })
     }
 
-    /// Keep a copy of records with these actions for [`Self::take_notable`].
+    /// Keep a copy of records with these actions for [`Self::take_bundles`].
     #[must_use]
     pub fn watching(mut self, actions: &'static [&'static str]) -> Self {
         if let Log::Here { watched, .. } = &mut self.0 {
@@ -377,13 +379,31 @@ impl AuditLog {
         self
     }
 
-    /// Records with one of those actions since the last time, the latest
-    /// [`MOST_NOTABLE`] at most. Empty where another process writes the log.
-    pub fn take_notable(&self) -> Vec<Record> {
+    /// What is of the same kind, if that is not the same as the action. Many of
+    /// one kind must not hide another, so what somebody can do as often as they
+    /// like should have a kind of its own.
+    #[must_use]
+    pub fn sorted_by(self, kind_of: fn(&Record) -> String) -> Self {
+        if let Log::Here { notable, .. } = &self.0 {
+            notable.lock().kind_of = kind_of;
+        }
+        self
+    }
+
+    /// What has happened since the last time, of the actions that are watched.
+    /// If that is a lot, some of it comes the next time. Empty where another
+    /// process writes the log.
+    pub fn take_bundles(&self) -> Vec<Bundle> {
         match &self.0 {
-            Log::Here { notable, .. } => notable.lock().drain(..).collect(),
+            Log::Here { notable, .. } => notable.lock().take(),
             Log::Elsewhere(_) => Vec::new(),
         }
+    }
+
+    /// The same, but only the first record of each.
+    pub fn take_notable(&self) -> Vec<Record> {
+        let things = self.take_bundles().into_iter().flat_map(|b| b.things);
+        things.map(|thing| thing.record).collect()
     }
 
     /// A log that another process writes. That process decides the time of
@@ -422,11 +442,7 @@ impl AuditLog {
         state.next_seq += 1;
         state.last_mac.clone_from(&record.mac);
         if watched.contains(&record.action.as_str()) {
-            let mut notable = notable.lock();
-            if notable.len() >= MOST_NOTABLE {
-                notable.pop_front();
-            }
-            notable.push_back(record.clone());
+            notable.lock().add(record.clone());
         }
         Ok(record)
     }

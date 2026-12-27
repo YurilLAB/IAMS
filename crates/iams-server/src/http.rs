@@ -378,7 +378,7 @@ impl From<StoreError> for ApiError {
             StoreError::Conflict(m) => Self::conflict(m),
             StoreError::NotFound => Self::not_found("record"),
             StoreError::Invalid(m) => Self::bad_request(m),
-            StoreError::Backend(_) => Self::internal(&e),
+            StoreError::Ended | StoreError::Backend(_) => Self::internal(&e),
         }
     }
 }
