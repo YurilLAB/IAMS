@@ -1679,12 +1679,15 @@ fn a_restart_gives_no_new_guesses() {
         }
         wrong += 5;
         assert!(wrong < 100, "without end");
-        // The whole machine stops.
-        for pid in [running.child.id(), running.keeper()] {
-            let sent = Command::new("kill").args(["-9", &pid.to_string()]).status();
-            assert!(sent.unwrap().success());
-        }
+        // The whole machine stops. The keeper may be faster: it ends when the
+        // server is gone.
+        let keeper = running.keeper();
+        running.signal("-KILL");
+        let _ = Command::new("kill")
+            .args(["-KILL", &keeper.to_string()])
+            .output();
         running.ended();
+        gone(keeper);
         tamper(&site, forget);
         running = site.start();
     }
