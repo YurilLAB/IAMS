@@ -42,6 +42,7 @@ use iams_core::model::{Card, ClientKind, OAuthClient, Opening, Role, User, UserS
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::Secret;
+use iams_crypto::client_key::ClientKey;
 use iams_crypto::issued::Kind;
 use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::Proof;
@@ -50,7 +51,7 @@ use iams_oidc::{
     ProviderError, SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::app::Shared;
 use crate::http::{ApiError, Credentials, Who};
@@ -73,6 +74,7 @@ pub fn router() -> Router<Shared> {
         .route("/roles", get(list_roles).post(create_role))
         .route("/clients", get(list_clients).post(create_client))
         .route("/clients/{id}/rotate-secret", post(rotate_client_secret))
+        .route("/clients/{id}/jwks", put(change_client_keys))
         .route(
             "/clients/{id}/backchannel-logout-uri",
             put(change_logout_uri),
@@ -596,6 +598,32 @@ struct CreateClient {
     scopes: Vec<String>,
     #[serde(default)]
     backchannel_logout_uri: Option<String>,
+    /// Public keys that it signs in with instead of a secret.
+    #[serde(default)]
+    jwks: Option<Jwks>,
+}
+
+/// A JWK set (RFC 7517).
+#[derive(Debug, Deserialize)]
+struct Jwks {
+    keys: Vec<Value>,
+}
+
+impl Jwks {
+    /// What IAMS keeps of them, and what the application calls them.
+    fn read(&self) -> Result<(ClientKind, String), ApiError> {
+        let keys = ClientKey::all(&self.keys).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let name = |k: &ClientKey| {
+            k.kid()
+                .unwrap_or("without a name")
+                .chars()
+                .take(64)
+                .collect()
+        };
+        let names = keys.iter().map(name).collect::<Vec<String>>().join(", ");
+        let keys = keys.iter().map(|k| k.jwk().to_string()).collect();
+        Ok((ClientKind::Keys { keys }, names))
+    }
 }
 
 /// Where an application hears of sign-outs, if IAMS can get there.
@@ -659,16 +687,17 @@ async fn create_client(
         ));
     }
     let name = validate::display_text("name", &req.name).map_err(bad)?;
-    let (kind, secret) = if req.public {
-        (ClientKind::Public, None)
-    } else {
-        let secret = Kind::ClientSecret.generate();
-        (
-            ClientKind::Confidential {
-                secret_hash: s.provider.hash_secret(&secret).await?,
-            },
-            Some(secret),
-        )
+    let (kind, secret) = match (&req.jwks, req.public) {
+        (Some(_), true) => {
+            return Err(ApiError::bad_request("public clients have no keys"));
+        }
+        (Some(jwks), false) => (jwks.read()?.0, None),
+        (None, true) => (ClientKind::Public, None),
+        (None, false) => {
+            let secret = Kind::ClientSecret.generate();
+            let secret_hash = s.provider.hash_secret(&secret).await?;
+            (ClientKind::Confidential { secret_hash }, Some(secret))
+        }
     };
     let client = OAuthClient {
         // The authority finds one.
@@ -693,20 +722,21 @@ async fn create_client(
         admin
             .event("admin.client_created", Outcome::Success)
             .target(&client_id)
-            .detail("public", req.public),
+            .detail("public", req.public)
+            .detail("keys", req.jwks.is_some()),
     )?;
     admin
         .report(&s, format!("registered the application {name}"))
         .await;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
+    let answer = match secret {
+        Some(secret) => json!({
             "client_id": client_id,
             "client_secret": secret,
             "note": "the client secret is shown only once; store it securely",
-        })),
-    )
-        .into_response())
+        }),
+        None => json!({ "client_id": client_id }),
+    };
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
 async fn get_user(
@@ -832,6 +862,9 @@ struct ClientView {
     client_id: String,
     name: String,
     public: bool,
+    token_endpoint_auth_method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jwks: Option<Value>,
     redirect_uris: Vec<String>,
     scopes: Vec<String>,
     backchannel_logout_uri: Option<String>,
@@ -853,6 +886,18 @@ async fn list_clients(
         .into_iter()
         .map(|c| ClientView {
             public: c.is_public(),
+            token_endpoint_auth_method: match &c.kind {
+                ClientKind::Public => "none",
+                ClientKind::Confidential { .. } => "client_secret_basic",
+                ClientKind::Keys { .. } => "private_key_jwt",
+            },
+            jwks: match &c.kind {
+                ClientKind::Keys { keys } => {
+                    let keys = keys.iter().flat_map(|k| serde_json::from_str::<Value>(k));
+                    Some(json!({ "keys": keys.collect::<Vec<_>>() }))
+                }
+                _ => None,
+            },
             client_id: c.client_id,
             name: c.name,
             redirect_uris: c.redirect_uris,
@@ -923,6 +968,55 @@ async fn change_logout_uri(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// From then on, only these keys count, and a secret no longer does.
+async fn change_client_keys(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<Jwks>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    let (kind, names) = body(json)?.read()?;
+    let before = s
+        .provider
+        .store
+        .client(&id)
+        .await?
+        .filter(|c| c.tenant_id == admin.tenant())
+        .ok_or_else(|| ApiError::not_found("client"))?;
+    if before.is_public() {
+        return Err(ApiError::bad_request("public clients have no keys"));
+    }
+    if before.is_trusted() {
+        admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
+    }
+    let after = OAuthClient {
+        kind,
+        ..before.clone()
+    };
+    let client = s
+        .provider
+        .authority
+        .change_client(Some(before), after, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
+    s.provider.store.update_client(client.clone()).await?;
+    s.provider.record(
+        admin
+            .event("admin.client_keys_replaced", Outcome::Success)
+            .target(&client.client_id)
+            .detail("keys", &names),
+    )?;
+    admin
+        .report(
+            &s,
+            format!("replaced the keys of the application {}", client.name),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 async fn rotate_client_secret(
     State(s): State<Shared>,
     Who(visitor): Who,
@@ -938,8 +1032,16 @@ async fn rotate_client_secret(
         .await?
         .filter(|c| c.tenant_id == admin.tenant())
         .ok_or_else(|| ApiError::not_found("client"))?;
-    if client.is_public() {
-        return Err(ApiError::bad_request("public clients have no secret"));
+    match client.kind {
+        ClientKind::Confidential { .. } => {}
+        ClientKind::Public => {
+            return Err(ApiError::bad_request("public clients have no secret"));
+        }
+        ClientKind::Keys { .. } => {
+            return Err(ApiError::bad_request(
+                "this application has keys instead of a secret, see /jwks",
+            ));
+        }
     }
     if client.is_trusted() {
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;

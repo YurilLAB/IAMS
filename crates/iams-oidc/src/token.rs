@@ -6,7 +6,7 @@ use iams_core::model::{ClientKind, OAuthClient, RefreshToken, User};
 use iams_core::{Redemption, StoreError, UserId};
 use iams_crypto::dpop::DpopError;
 use iams_crypto::issued::series_of;
-use iams_crypto::{Secret, hash};
+use iams_crypto::{Secret, client_key, hash};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
@@ -32,6 +32,10 @@ pub struct TokenRequest {
     pub client_id: Option<String>,
     /// Client secret (`client_secret_post`).
     pub client_secret: Option<Secret>,
+    /// What `client_assertion` is (`private_key_jwt`).
+    pub client_assertion_type: Option<String>,
+    /// What the application has signed to say who it is.
+    pub client_assertion: Option<Secret>,
 }
 
 /// Form body of a revocation request (RFC 7009).
@@ -45,6 +49,33 @@ pub struct RevokeRequest {
     pub client_id: Option<String>,
     /// Client secret.
     pub client_secret: Option<Secret>,
+    /// What `client_assertion` is.
+    pub client_assertion_type: Option<String>,
+    /// What the application has signed to say who it is.
+    pub client_assertion: Option<Secret>,
+}
+
+/// How an application says who it is: with one of these, or only with its
+/// `client_id` if it is a public one.
+#[derive(Debug, Default)]
+pub struct ClientAuth<'a> {
+    /// `client_id`
+    pub id: Option<&'a str>,
+    /// `client_secret`
+    pub secret: Option<&'a str>,
+    /// `client_assertion_type`
+    pub assertion_type: Option<&'a str>,
+    /// `client_assertion`
+    pub assertion: Option<&'a str>,
+    /// `Authorization: Basic`
+    pub basic: Option<BasicCredentials>,
+}
+
+/// What of that it has sent.
+enum Shown<'a> {
+    Nothing,
+    Secret(Secret),
+    Assertion(&'a str),
 }
 
 /// Successful token response.
@@ -218,36 +249,51 @@ impl Provider {
     /// Authenticate the calling client.
     pub async fn authenticate_client(
         &self,
-        client_id: Option<&str>,
-        client_secret: Option<&str>,
-        basic: Option<BasicCredentials>,
+        auth: ClientAuth<'_>,
         sender: &Sender,
     ) -> Result<OAuthClient, TokenError> {
         let from = sender.ip.as_deref();
-        let via_basic = basic.is_some();
-        let (id, secret) = match (basic, client_secret) {
-            (Some(_), Some(_)) => {
+        let via_basic = auth.basic.is_some();
+        let assertion = match (auth.assertion_type, auth.assertion) {
+            (None, None) => None,
+            (Some(client_key::ASSERTION_TYPE), Some(assertion)) => Some(assertion),
+            _ => {
+                return Err(OAuthError::new(
+                    "invalid_request",
+                    "client_assertion needs the client_assertion_type for JWTs",
+                )
+                .into());
+            }
+        };
+        let (id, shown) = match (auth.basic, auth.secret, assertion) {
+            (None, None, None) => (None, Shown::Nothing),
+            (Some(b), None, None) => (Some(b.client_id), Shown::Secret(b.client_secret)),
+            (None, Some(secret), None) => (None, Shown::Secret(secret.into())),
+            // Nobody has checked yet whether that is true.
+            (None, None, Some(assertion)) => (
+                client_key::claimed_client(assertion),
+                Shown::Assertion(assertion),
+            ),
+            _ => {
                 return Err(OAuthError::new(
                     "invalid_request",
                     "use exactly one client authentication method",
                 )
                 .into());
             }
-            (Some(b), None) => {
-                if client_id.is_some_and(|id| id != b.client_id) {
-                    return Err(OAuthError::new("invalid_request", "client_id mismatch").into());
-                }
-                (b.client_id, Some(b.client_secret))
-            }
-            (None, secret) => {
-                let id = client_id.ok_or(OAuthError::invalid_client(false))?;
-                (id.to_string(), secret.map(Secret::from))
-            }
         };
-        let fail = |reason: &str, secret: Option<Secret>| -> Result<OAuthClient, TokenError> {
-            let decoy = match secret {
-                Some(secret) => self.is_decoy(&secret, sender)?,
-                None => false,
+        let id = match (id, auth.id) {
+            (Some(id), Some(other)) if id != other => {
+                return Err(OAuthError::new("invalid_request", "client_id mismatch").into());
+            }
+            (Some(id), _) => id,
+            (None, Some(id)) => id.to_string(),
+            (None, None) => return Err(OAuthError::invalid_client(false).into()),
+        };
+        let fail = |reason: &str, shown: Shown<'_>| -> Result<OAuthClient, TokenError> {
+            let decoy = match shown {
+                Shown::Secret(secret) => self.is_decoy(&secret, sender)?,
+                Shown::Assertion(_) | Shown::Nothing => false,
             };
             let reason = if decoy { DECOY } else { reason };
             self.record(
@@ -263,25 +309,36 @@ impl Provider {
         };
         let Some(client) = self.store.client(&id).await? else {
             let decoy = self.authority.decoy_client().map_err(ProviderError::from)?;
-            if let Some(secret) = &secret
+            if let Shown::Secret(secret) = &shown
                 && id == decoy
             {
                 self.check_no_secret(secret, from).await?;
             }
-            return fail("unknown_client", secret);
+            return fail("unknown_client", shown);
         };
-        match (&client.kind, secret) {
-            (ClientKind::Public, None) => Ok(client),
-            (ClientKind::Public, secret) => fail("secret_sent_by_public_client", secret),
-            (ClientKind::Confidential { .. }, None) => fail("missing_secret", None),
-            (ClientKind::Confidential { secret_hash }, Some(s)) => {
+        match (&client.kind, shown) {
+            (ClientKind::Public, Shown::Nothing) => Ok(client),
+            (ClientKind::Public, shown) => fail("secret_sent_by_public_client", shown),
+            (ClientKind::Confidential { secret_hash }, Shown::Secret(s)) => {
                 let is_right = self.check_client_secret(&client, secret_hash, &s, from);
                 if is_right.await? {
                     Ok(client)
                 } else {
-                    fail("bad_secret", Some(s))
+                    fail("bad_secret", Shown::Secret(s))
                 }
             }
+            (ClientKind::Confidential { .. }, shown) => fail("missing_secret", shown),
+            (ClientKind::Keys { .. }, Shown::Assertion(assertion)) => {
+                let asked = self
+                    .authority
+                    .check_client_assertion(client.clone(), assertion.into());
+                match asked.map_err(ProviderError::from)? {
+                    None => Ok(client),
+                    Some(why) => fail(&why, Shown::Nothing),
+                }
+            }
+            // A secret from before it had a key, for example.
+            (ClientKind::Keys { .. }, shown) => fail("missing_assertion", shown),
         }
     }
 
@@ -312,9 +369,13 @@ impl Provider {
         }
         let client = self
             .authenticate_client(
-                req.client_id.as_deref(),
-                req.client_secret.as_deref(),
-                basic,
+                ClientAuth {
+                    id: req.client_id.as_deref(),
+                    secret: req.client_secret.as_deref(),
+                    assertion_type: req.client_assertion_type.as_deref(),
+                    assertion: req.client_assertion.as_deref(),
+                    basic,
+                },
                 &sender,
             )
             .await?;
@@ -665,9 +726,13 @@ impl Provider {
         let sender = sender.into();
         let client = self
             .authenticate_client(
-                req.client_id.as_deref(),
-                req.client_secret.as_deref(),
-                basic,
+                ClientAuth {
+                    id: req.client_id.as_deref(),
+                    secret: req.client_secret.as_deref(),
+                    assertion_type: req.client_assertion_type.as_deref(),
+                    assertion: req.client_assertion.as_deref(),
+                    basic,
+                },
                 &sender,
             )
             .await?;

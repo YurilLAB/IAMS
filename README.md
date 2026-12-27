@@ -964,13 +964,16 @@ off people who were there only yesterday.
     unless people sign in with a passkey. The mail and the page say when it begins to work. Is
     everybody about to add a passkey on one day? Then set `new_sign_in_method_wait_secs = 0`
     until that is done. What people already have goes on working.
-42. **IAMS is three processes now**, no longer two (Linux). `ps` shows them as `iams`,
-    `iams-keeper` and `iams-porter`. The last one makes the connections, so a firewall rule or a security module
-    that goes by the process has to allow it. Lines in the system's log that come from it begin
-    with `[porter]`. Nothing changes in the settings and in the systemd unit.
+42. **IAMS is three processes now**, no longer two (Linux). `ps` shows them as `iams`, `iams-keeper`
+    and `iams-porter`. The last one makes the connections, so a firewall rule or a security module
+    that goes by the process has to allow it. Lines in the system's log that come from it begin with
+    `[porter]`. Nothing changes in the settings and in the systemd unit.
 43. **IAMS can connect to port 443**, to [tell applications](#tell-applications-when-somebody-is-signed-out)
     who was signed out, also if it looks up leaked passwords in a list of its own. It only does if you
     register an address. With `app_ports = []`, it can't.
+44. **Applications can have [a key instead of a secret](#give-applications-a-key-instead-of-a-secret).**
+    Nothing changes for those that you have. Once one has a key, you can't go back to an earlier
+    version of IAMS, which wouldn't understand it.
 
 ### Connect an application
 
@@ -981,7 +984,7 @@ from `/.well-known/openid-configuration`.
 | --- | --- |
 | Discovery | `GET /.well-known/openid-configuration` |
 | Authorization | `GET /authorize` (`response_type=code`, PKCE S256 required) |
-| Token | `POST /token` (`client_secret_basic`, `client_secret_post` or `none` for public clients; with a `DPoP` header, the tokens go with that key) |
+| Token | `POST /token` (`private_key_jwt`, `client_secret_basic`, `client_secret_post` or `none` for public clients; with a `DPoP` header, the tokens go with that key) |
 | UserInfo | `GET` / `POST /userinfo` |
 | JWKS | `GET /jwks.json` |
 | Revocation | `POST /revoke` |
@@ -993,6 +996,41 @@ Scopes: `openid`, `profile`, `email`, `offline_access` (refresh token),
 `iams:account` (self-service API), and one for each area of the admin API:
 `iams:admin:users`, `iams:admin:recovery`, `iams:admin:roles` and
 `iams:admin:clients`. A request can include only one `iams:` scope.
+
+### Give applications a key instead of a secret
+
+A secret is in two places, travels with every request, and is what tools of attackers look for first
+in repositories, backups and logs. An application that has a key keeps it to itself, and IAMS only
+gets the public part (`private_key_jwt`). What the application sends is signed for one request, and
+good for minutes.
+
+```sh
+# Where the application runs. The private part stays there.
+iams new-client-key portal.pem
+```
+
+It prints the public part, for the configuration file, in place of `secret_hash`:
+
+```toml
+keys = [{ kty = "EC", crv = "P-256", x = "...", y = "...", alg = "ES256", kid = "..." }]
+```
+
+or for an application that exists already, whose secret then ends:
+
+```sh
+curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/jwks \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"keys": [{"kty": "EC", "crv": "P-256", "x": "...", "y": "...", "alg": "ES256"}]}'
+```
+
+- **Any library** for OpenID Connect that knows `private_key_jwt` will do. `aud` has to be the issuer,
+  and nothing else, as RFC 10070 asks for. Older libraries put the address of `/token` there and have
+  to be told. `jti` and `exp` are needed, `exp` no more than ten minutes ahead, and send `iat`.
+- **Keys** can be P-256 (`ES256`), Ed25519 (`EdDSA`), or RSA with 2048 bits or more and
+  `"alg": "PS256"` or `"RS256"`. One that your cloud or a security module holds is even better, if
+  you can get its public part as a JWK.
+- **A new key**: register both, let the application change over, then register only the new one.
+- **There is no way back** to a secret for that application. Register it again if you need one.
 
 ### Tell applications when somebody is signed out
 
@@ -1040,7 +1078,7 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
-| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
 (switched off by IAMS). `last_used_at` is exact to the day. `held_back_at` is there if somebody
@@ -1085,6 +1123,7 @@ iams serve            -c iams.toml   run the server
 iams check-config     -c iams.toml   validate configuration, and point out what weakens it
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
+iams new-client-key   FILE           generate a key for an application, which stays there
 iams test-email       -c iams.toml --to ADDRESS   check the [email] settings
 iams download-breached-passwords OUT    fetch the Have I Been Pwned list
 iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP text file

@@ -9,6 +9,7 @@
 //!   algorithm**, so `alg: none` and algorithm-confusion attacks cannot work.
 
 pub mod b64;
+pub mod client_key;
 pub mod credential;
 pub mod dpop;
 pub mod hash;

@@ -78,6 +78,13 @@ fn endpoints(id: &str) -> Vec<(&'static str, Method, String, Option<Value>)> {
             "/admin/v1/clients/portal/backchannel-logout-uri".into(),
             Some(json!({"uri": null})),
         ),
+        (
+            "clients",
+            Method::PUT,
+            "/admin/v1/clients/portal/jwks".into(),
+            Some(json!({"keys": [{"kty": "OKP", "crv": "Ed25519",
+                "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]})),
+        ),
         ("users", post.clone(), u("/disable"), None),
         ("users", post, u("/enable"), None),
     ]
@@ -101,7 +108,8 @@ async fn a_token_opens_one_area_and_nothing_else() {
                 assert_eq!(r.status, StatusCode::FORBIDDEN, "{area}: {method} {path}");
                 assert_eq!(r.json()["error"], "insufficient_scope");
             }
-            if path.contains("rotate-secret") && r.status.is_success() {
+            let is_replaced = path.contains("rotate-secret") || path.contains("jwks");
+            if is_replaced && r.status.is_success() {
                 // Later sign-ins go through the same client.
                 restore_secret(&t).await;
             }
@@ -150,7 +158,7 @@ async fn every_endpoint_works_with_a_key() {
                 );
                 let r = send(&t, request).await;
                 assert!(r.status.is_success(), "{method} {path}: {}", r.body);
-                if path.contains("rotate-secret") {
+                if path.contains("rotate-secret") || path.contains("jwks") {
                     restore_secret(&t).await;
                 }
             }

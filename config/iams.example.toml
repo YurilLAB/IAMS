@@ -192,6 +192,9 @@ client_id = "acme-portal"
 name = "Acme Portal"
 # Generate with:  iams new-client-secret   (omit for public clients such as SPAs)
 secret_hash = "REPLACE_WITH_OUTPUT_OF_iams_new-client-secret"
+# Better, if its library knows private_key_jwt: a key that never leaves the
+# application. In place of secret_hash, with what  iams new-client-key FILE  prints:
+# keys = [{ kty = "EC", crv = "P-256", x = "...", y = "...", alg = "ES256", kid = "..." }]
 redirect_uris = ["http://localhost:9000/callback"]
 scopes = ["openid", "profile", "email", "offline_access", "iams:account"]
 # Where it wants to hear at once that somebody was signed out (OpenID Connect

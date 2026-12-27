@@ -8,9 +8,11 @@ use iams_core::password::{is_strong_enough, is_weak};
 use iams_core::permission::builtin;
 use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
+use iams_crypto::client_key::ClientKey;
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::{PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::logout::at_known_port;
 
@@ -412,8 +414,12 @@ pub struct ClientSeed {
     pub client_id: String,
     /// Display name.
     pub name: String,
-    /// Argon2id PHC string from `iams new-client-secret`; omit for public clients.
+    /// Argon2id PHC string from `iams new-client-secret`; omit for public clients
+    /// and for those with a key.
     pub secret_hash: Option<String>,
+    /// Public keys that it signs in with instead of a secret, as JWKs.
+    #[serde(default)]
+    pub keys: Vec<Value>,
     /// Exact redirect URIs.
     pub redirect_uris: Vec<String>,
     /// Allowed scopes.
@@ -860,6 +866,18 @@ impl Config {
                         "tenants.clients.secret_hash must be an Argon2id hash from `iams new-client-secret`",
                     );
                 }
+                if c.keys.is_empty() {
+                    continue;
+                }
+                let problem = match (&c.secret_hash, ClientKey::all(&c.keys)) {
+                    (Some(_), _) => "it can have a secret_hash or keys, not both".to_string(),
+                    (None, Err(e)) => e.to_string(),
+                    (None, Ok(_)) => continue,
+                };
+                return bad(&format!(
+                    "tenants.clients.keys of {}: {problem}",
+                    c.client_id
+                ));
             }
         }
         Ok(())

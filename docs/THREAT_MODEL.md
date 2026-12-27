@@ -112,6 +112,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Copied token of an application with a key (DPoP, RFC 9449) | Useless without a proof signed with that key for this method, address, minute and token; each proof counts once; the refresh token takes the same key | yes (also with a client library that is not ours) |
 | Administrator walks away | A refresh token for the admin API ends after 15 minutes without use and after the longest admin session | yes |
 | Secrets of IAMS lying around in files and logs | They have a prefix and a checksum, so that scanners find them without false alarms; `iams find-secrets` looks for them and for well-known API keys | yes |
+| The secret of an application, found in a repository, a backup or a log, or read on its way | An application can have a key of its own instead. IAMS only has the public part; what is signed with it is for IAMS alone, good for minutes, and counts once. The key keeper checks that, and only an administrator with a recent sign-in can give the application another key, never a secret again | yes (also with a client library that is not ours) |
 | Stolen long-lived admin session | Changes need a sign-in within `step_up_max_age_secs`, reading within `admin_session_max_age_secs`; refreshing doesn't extend either | yes |
 | Hijacked administrator doing damage quickly or quietly | Hourly change budget per administrator, across areas and tokens; the administrator is e-mailed about risky actions; an address change is announced to the old address | yes |
 | Hijacked administrator who creates an account to come back with | The administrator is e-mailed about the first one at once, and about more of them together every ten minutes, with their names | yes |
@@ -237,29 +238,28 @@ most, so one entry can stand for many attempts.
 - **They can carry off what they find**, but only as an answer to a request of theirs, through
   the front door. The log of a proxy in front of IAMS shows such requests.
 
-After a break-in, update or replace the program. The audit log says which accounts were in use (`auth.login`,
-`oauth.token`) and what changed (`record.signed`): give those people new
-passwords, look at the passkeys and roles they got in that time, and sign them
-out. New signing keys aren't needed because of this alone.
+After a break-in, update or replace the program. The audit log says which accounts were in use
+(`auth.login`, `oauth.token`) and what changed (`record.signed`): give those people new passwords,
+look at the passkeys and roles they got in that time, and sign them out. New signing keys aren't
+needed because of this alone.
 
-**If it is the porter instead**, for example through a hole in the code that reads the answers
-of a mail server, they have the store and its password, the mail account, and connections to
-the ports in use, over UDP to anywhere. The systemd unit has a setting for an address list
-(`IPAddressAllow`). They can read what the user of IAMS can in `/etc` and `/usr`. They can
-read the codes in e-mails, which are of no use without the password, delete or put back records, and keep
-mail and messages to applications to themselves. They can't sign in as anybody, read passwords, sign anything or change the
-audit log. Change the passwords of the database and the mail account after that.
+**If it is the porter instead**, for example through a hole in the code that reads the answers of a
+mail server, they have the store and its password, the mail account, and connections to the ports in
+use, over UDP to anywhere. The systemd unit has a setting for an address list (`IPAddressAllow`).
+They can read what the user of IAMS can in `/etc` and `/usr`. They can read the codes in e-mails,
+which are of no use without the password, delete or put back records, and keep mail and messages to
+applications to themselves. They can't sign in as anybody, read passwords, sign anything or change
+the audit log. Change the passwords of the database and the mail account after that.
 
-What the three processes still share: the machine and its kernel, the user ID and
-the program file. A hole in the kernel gets around all of this. The wall between
-them is Landlock and seccomp. Without Landlock, each gets a file system of
-its own in which the key files don't exist, and the porter can connect to every TCP port.
-Even where the system allows neither, which is common inside containers on older
-kernels, the server can't open files, because seccomp leaves it no way to. The porter
-could then open the key files, as its user may. IAMS warns about
-that when it starts, and `iams check-isolation` shows it. The admin API runs in the same process as sign-in. Its
-separate address (`admin_bind`) keeps outsiders away from it, but not an
-intruder in the server, who can use the tokens of administrators at work.
+What the three processes still share: the machine and its kernel, the user ID and the program file.
+A hole in the kernel gets around all of this. The wall between them is Landlock and seccomp. Without
+Landlock, each gets a file system of its own in which the key files don't exist, and the porter can
+connect to every TCP port. Even where the system allows neither, which is common inside containers
+on older kernels, the server can't open files, because seccomp leaves it no way to. The porter could
+then open the key files, as its user may. IAMS warns about that when it starts, and `iams
+check-isolation` shows it. The admin API runs in the same process as sign-in. Its separate address
+(`admin_bind`) keeps outsiders away from it, but not an intruder in the server, who can use the
+tokens of administrators at work.
 
 With `isolation = "off"`, and outside Linux, the same checks are made, but in
 the same process as everything else: they still hold against somebody who can
@@ -406,14 +406,14 @@ Tracked in the roadmap:
   accounts exist. PostgreSQL doesn't have that problem.
 - **Decoys only catch those who try them.** A careful intruder may not, and those who
   know that there are some try less. Whoever has `master.key` can tell them apart.
-- **After a restart, some old versions count again.** The audit log says who was disabled,
-  signed out or relieved of a role, and whose browsers were forgotten, but not which password,
-  passkey or authenticator app was replaced: after the store was restored from a backup, people may have no other. So
-  somebody who can write to the database, and has kept an old copy of an account whose
+- **After a restart, some old versions count again.** The audit log says who was disabled, signed
+  out or relieved of a role, and whose browsers were forgotten, but not which password, passkey or
+  authenticator app was replaced: after the store was restored from a backup, people may have no
+  other. So somebody who can write to the database, and has kept an old copy of an account whose
   password they know, can put it back and wait. Signing the account out everywhere doesn't help
   against that, disabling it does. The same goes for what versions before this one have recorded,
-  and for everything if the audit log is moved away. A change that two administrators have
-  agreed on could be made once more in the same way, for up to 24 hours after the request.
+  and for everything if the audit log is moved away. A change that two administrators have agreed on
+  could be made once more in the same way, for up to 24 hours after the request.
 - **Each instance knows what it has signed itself.** An account that one has disabled can be
   used at another one if somebody puts back the old version in the database. A sign-in or a
   code counts once per instance for an intruder in the server; for everybody else, the
@@ -452,7 +452,8 @@ Tracked in the roadmap:
   and against malicious software on the computer nothing here helps.
 - **Several instances** also each remember the proofs (DPoP) that they have seen. One
   that was copied on the way could be used once more, for the same request, at
-  another instance, within a minute.
+  another instance, within a minute. The same goes for what an application with a key has
+  signed, for as long as that is good. The application decides that; a minute is usual.
 - **After a restart, a copied request that only reads something can be sent once more**, within
   a minute, even if it carries a proof (DPoP): the server keeps the list of those itself, and
   in memory. For tokens and for everything that changes something, the key keeper takes no

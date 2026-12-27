@@ -18,6 +18,7 @@ use iams_core::model::{
 };
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
+use iams_crypto::client_key::ClientKey;
 use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, SealKey, Secret, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
@@ -1244,6 +1245,15 @@ async fn a_signed_request_is_good_for_what_it_says() {
     assert_eq!(forbidden(rotate(&shop, address.clone())), something_else);
     assert_eq!(forbidden(rotate(&wiki, secret.clone())), something_else);
     assert_eq!(forbidden(tell(&wiki, address.clone())), something_else);
+    let keys = |client: &OAuthClient, possession| {
+        let after = with_keys(client, &[&jwk_of(&SigningKey::generate(Algorithm::ES256))]);
+        let by = by_admin(&clients, possession);
+        s.asks().change_client(Some(client.clone()), after, by)
+    };
+    let new_keys = request("jwks");
+    assert_eq!(forbidden(keys(&shop, secret.clone())), something_else);
+    assert_eq!(forbidden(rotate(&shop, new_keys.clone())), something_else);
+    keys(&shop, new_keys).unwrap();
     rotate(&shop, secret).unwrap();
     tell(&shop, address).unwrap();
 
@@ -2017,6 +2027,173 @@ async fn new_accounts_and_applications_come_without_rights() {
         forbidden(sign(Some(&new), after.clone(), proof));
     }
     sign(Some(&new), after, proof(caller)).unwrap();
+}
+
+fn jwk_of(key: &SigningKey) -> String {
+    let key = ClientKey::from_jwk(key.verifying_key().jwk()).unwrap();
+    key.jwk().to_string()
+}
+
+fn with_keys(client: &OAuthClient, keys: &[&str]) -> OAuthClient {
+    OAuthClient {
+        kind: ClientKind::Keys {
+            keys: keys.iter().map(|k| (*k).to_string()).collect(),
+        },
+        ..client.clone()
+    }
+}
+
+/// What an application would send in the next minute.
+fn assertion_of(s: &Site, client: &OAuthClient, key: &SigningKey, id: &str) -> String {
+    let (id_of, now) = (&client.client_id, s.clock.now());
+    let claims = serde_json::json!({
+        "iss": id_of, "sub": id_of, "aud": ISSUER, "jti": id, "iat": now, "exp": now + 60,
+    });
+    iams_crypto::jwt::encode(key, "JWT", &claims)
+}
+
+/// Whoever could give an application another key would be that application.
+#[tokio::test]
+async fn only_administrators_give_an_application_another_key() {
+    let s = site().await;
+    let area =
+        |name: &str| proof(s.caller(&s.admin, &format!("iams:admin:{name}"), &[&s.admin_role]));
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    let [key, next, mine] =
+        [Algorithm::ES256, Algorithm::EdDSA, Algorithm::ES256].map(SigningKey::generate);
+    let change = |before: &OAuthClient, after: &OAuthClient, proof: Proof| {
+        s.asks()
+            .change_client(Some(before.clone()), after.clone(), proof)
+    };
+    let says = |client: &OAuthClient, key: &SigningKey, id: &str| {
+        s.asks()
+            .check_client_assertion(client.clone(), assertion_of(&s, client, key, id))
+    };
+    let with_key = with_keys(&web, &[&jwk_of(&key)]);
+    for proof in [Proof::Nothing, Proof::Setup, area("users")] {
+        forbidden(change(&web, &with_key, proof));
+    }
+    assert_eq!(
+        says(&web, &key, "0").unwrap().unwrap(),
+        "assertion_without_registered_key"
+    );
+    let web = change(&web, &with_key, area("clients")).unwrap();
+    assert_eq!(says(&web, &key, "1"), Ok(None));
+    // In the store, that's easy.
+    let planted = with_keys(&web, &[&jwk_of(&key), &jwk_of(&mine)]);
+    forbidden(says(&planted, &mine, "2"));
+
+    // What is no key, or one that others would read differently.
+    let good = jwk_of(&next);
+    let private = good.replacen('{', "{\"d\":\"AAAA\",", 1);
+    let spaces = good.replacen(':', ": ", 1);
+    let many: Vec<_> = (0..6)
+        .map(|_| jwk_of(&SigningKey::generate(Algorithm::EdDSA)))
+        .collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    let bad: [&[&str]; 8] = [
+        &[],
+        &[""],
+        &["{}"],
+        &[&private],
+        &[&spaces],
+        &[&good, &good],
+        &[&good, "nonsense"],
+        &many,
+    ];
+    for keys in bad {
+        let changed = change(&web, &with_keys(&web, keys), area("clients"));
+        let why = "register something that is no key";
+        assert_eq!(forbidden(changed), why, "{keys:?}");
+        let made = s
+            .asks()
+            .change_client(None, with_keys(&web, keys), area("clients"));
+        assert_eq!(forbidden(made), why, "{keys:?}");
+    }
+    // Back to something weaker, or keys for an application that everybody has.
+    let secret = ClientKind::Confidential {
+        secret_hash: s.p.hasher.hash("secret").unwrap(),
+    };
+    for kind in [secret, ClientKind::Public] {
+        let weaker = OAuthClient {
+            kind,
+            ..web.clone()
+        };
+        let changed = change(&web, &weaker, area("clients"));
+        assert_eq!(forbidden(changed), "change an application");
+    }
+    let console = with_keys(&s.console, &[&good]);
+    let changed = change(&s.console, &console, area("clients"));
+    assert_eq!(forbidden(changed), "change an application");
+
+    // Another address for messages leaves the key as it is, also if the store
+    // hasn't got that yet.
+    let mut hears = web.clone();
+    hears.backchannel_logout_uri = Some("https://app.acme.example/out".into());
+    let hears = change(&web, &hears, area("clients")).unwrap();
+    assert_eq!(says(&hears, &key, "3"), Ok(None));
+    assert_eq!(says(&web, &key, "4"), Ok(None));
+    // The next one ends the one before, also where the store still has that.
+    let newer = change(&hears, &with_keys(&hears, &[&good]), area("clients")).unwrap();
+    assert_eq!(says(&newer, &next, "5"), Ok(None));
+    for (client, key) in [(&newer, &key), (&hears, &key), (&web, &key)] {
+        let why = says(client, key, "6").unwrap();
+        assert_eq!(why.unwrap(), "assertion_with_unknown_key");
+    }
+}
+
+/// The keeper remembers nothing after a restart, but what matters is written
+/// down, or refused.
+#[tokio::test]
+async fn a_restart_brings_no_old_keys_back() {
+    let mut s = site().await;
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    let (key, next) = (
+        SigningKey::generate(Algorithm::ES256),
+        SigningKey::generate(Algorithm::ES256),
+    );
+    let change = |s: &Site, before: &OAuthClient, key: &SigningKey| {
+        let caller = s.caller(&s.admin, "iams:admin:clients", &[&s.admin_role]);
+        let after = with_keys(before, &[&jwk_of(key)]);
+        let changed = s
+            .asks()
+            .change_client(Some(before.clone()), after, proof(caller));
+        changed.unwrap()
+    };
+    let says = |s: &Site, client: &OAuthClient, assertion: &str| {
+        s.asks()
+            .check_client_assertion(client.clone(), assertion.into())
+    };
+    let first = change(&s, &web, &key);
+    let used = assertion_of(&s, &first, &key, "one");
+    assert_eq!(says(&s, &first, &used), Ok(None));
+    let second = change(&s, &first, &next);
+    let unused = assertion_of(&s, &second, &next, "two");
+
+    s.clock.advance(5);
+    s.h.p.authority = Arc::new(s.restarted());
+    // Nobody knows any more which ones were used.
+    for (client, assertion) in [(&first, &used), (&second, &unused)] {
+        assert!(says(&s, client, assertion).unwrap().is_some());
+    }
+    assert_eq!(
+        says(&s, &second, &unused).unwrap().unwrap(),
+        "assertion_from_before_the_start"
+    );
+    let now = assertion_of(&s, &first, &key, "three");
+    assert_eq!(
+        says(&s, &first, &now).unwrap().unwrap(),
+        "assertion_with_unknown_key"
+    );
+    let now = assertion_of(&s, &second, &next, "three");
+    assert_eq!(says(&s, &second, &now), Ok(None));
+    // Nor does the secret from before count again.
+    let ClientKind::Confidential { secret_hash } = &web.kind else {
+        panic!()
+    };
+    let derived = b64::encode(s.p.hasher.derive(&s.web_secret, secret_hash).unwrap());
+    let right = s.asks().check_client_secret(web.clone(), derived);
+    assert_eq!(right, Ok(false));
 }
 
 /// Applications sign people out when they are told to.

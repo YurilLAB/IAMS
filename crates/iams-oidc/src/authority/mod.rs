@@ -575,6 +575,13 @@ questions! {
     /// it (base64url).
     ClientSecret = check_client_secret(client: OAuthClient, derived: String) -> bool;
 
+    /// Has this application signed that to say who it is? If not, the answer is
+    /// why. It counts once.
+    ClientAssertion = check_client_assertion(
+        client: OAuthClient,
+        assertion: String,
+    ) -> Option<String>;
+
     /// The password was right, but anybody can have it: make a code to send to
     /// the owner of the account, and a ticket that waits for it.
     MailCode = mail_code(user: Box<User>, ticket: String, flow: String) -> MailCode;

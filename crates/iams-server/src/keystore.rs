@@ -86,7 +86,8 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), KeystoreError> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KeystoreError> {
+/// Write a file that is new, and that nobody else can read.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KeystoreError> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

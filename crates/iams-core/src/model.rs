@@ -834,6 +834,12 @@ pub enum ClientKind {
         /// Argon2id hash of the client secret, sealed like a password.
         secret_hash: String,
     },
+    /// Server-side app that signs with a key of its own (`private_key_jwt`).
+    Keys {
+        /// The public ones, each a JWK as text. More than one while a new one
+        /// takes over.
+        keys: Vec<String>,
+    },
     /// Browser, mobile or CLI app; PKCE is its only proof.
     Public,
 }

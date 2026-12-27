@@ -51,17 +51,18 @@ property ships with a test proving it.
 - **v0.3, a third process**, the porter: it has the store and makes every connection. The one
   that faces the internet has no files, no way out and no passwords, and what security contacts
   should hear goes past it.
+- **v0.3, applications with a key** instead of a secret (`private_key_jwt`), so that there is no
+  secret to find.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
   emergencies, whose every use is reported.
 
 ## v0.3: stronger authentication
 
-- Applications that sign in with a key instead of a secret (`private_key_jwt`), so
-  that there is no secret to find.
 - Password reset by e-mail with single-use, short-lived tokens.
 - Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
   stop offering it.
-- Share what one instance notices about an attack with the others.
+- Share what one instance notices about an attack with the others, and which
+  signed requests of applications were used.
 - Published container images for x86-64 and ARM64. Prometheus metrics.
 
 ## v0.4: sessions and federation

@@ -20,6 +20,7 @@ use iams_core::model::Opening;
 use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, Store, SystemClock, validate};
+use iams_crypto::client_key;
 use iams_crypto::issued::Kind;
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
@@ -78,6 +79,13 @@ enum Command {
     HashPassword,
     /// Generate a client secret and its Argon2id hash.
     NewClientSecret,
+    /// Generate a key for an application, which it signs in with instead of a
+    /// secret. Run this where the application runs: IAMS needs only the public
+    /// part, which is printed.
+    NewClientKey {
+        /// File to create for the private part (PEM).
+        output: PathBuf,
+    },
     /// Download the whole Have I Been Pwned password list, free, for
     /// `security.breached_passwords_file`: about 12 GB, or 450 MB with
     /// `--min-count 100`. If it is interrupted, run it again to carry on.
@@ -701,6 +709,23 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("client_secret = {secret}   # give this to the application, then discard");
             println!("secret_hash   = \"{hash}\"   # put this in iams.toml");
+            Ok(())
+        }
+        Command::NewClientKey { output } => {
+            let (private, public) = client_key::new_key();
+            keystore::write_private(&output, private.as_bytes()).map_err(|e| e.to_string())?;
+            let jwk = public.jwk();
+            let fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(jwk).map_err(|e| e.to_string())?;
+            let fields: Vec<_> = fields.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+            println!(
+                "The private key is in {}. Only the application may read it.\n",
+                output.display()
+            );
+            println!("Put this in iams.toml, in place of secret_hash:");
+            println!("keys = [{{ {} }}]\n", fields.join(", "));
+            println!("or send this to PUT /admin/v1/clients/<client_id>/jwks:");
+            println!("{{\"keys\":[{jwk}]}}");
             Ok(())
         }
         Command::DownloadBreachedPasswords {

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Provider;
-use crate::token::{BasicCredentials, OAuthError, TokenError};
+use crate::token::{BasicCredentials, ClientAuth, OAuthError, TokenError};
 
 /// Form body of an introspection request.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -25,6 +25,10 @@ pub struct IntrospectRequest {
     pub client_id: Option<String>,
     /// Client secret (`client_secret_post`).
     pub client_secret: Option<Secret>,
+    /// What `client_assertion` is (`private_key_jwt`).
+    pub client_assertion_type: Option<String>,
+    /// What the application has signed to say who it is.
+    pub client_assertion: Option<Secret>,
 }
 
 fn inactive() -> Value {
@@ -41,9 +45,13 @@ impl Provider {
     ) -> Result<Value, TokenError> {
         let client = self
             .authenticate_client(
-                req.client_id.as_deref(),
-                req.client_secret.as_deref(),
-                basic,
+                ClientAuth {
+                    id: req.client_id.as_deref(),
+                    secret: req.client_secret.as_deref(),
+                    assertion_type: req.client_assertion_type.as_deref(),
+                    assertion: req.client_assertion.as_deref(),
+                    basic,
+                },
                 &from.map(String::from).into(),
             )
             .await?;

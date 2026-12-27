@@ -8,6 +8,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
+use iams_crypto::{Algorithm, SigningKey};
 use iams_mfa::totp;
 use serde_json::{Value, json};
 
@@ -544,4 +545,131 @@ async fn an_administrator_says_where_applications_hear_of_sign_outs() {
         .filter(|r| r.action == "admin.client_logout_uri_changed");
     let told: Vec<_> = changed.map(|r| r.details["uri"].as_str()).collect();
     assert_eq!(told, ["https://wiki.example/bye?of=iams", "nobody"]);
+}
+
+/// From the admin API to a sign-in, as an administrator does it.
+#[tokio::test]
+async fn an_application_gets_a_key_instead_of_a_secret() {
+    let t = setup().await;
+    let r = send(
+        &t,
+        api(Method::GET, "/.well-known/openid-configuration", "x", None),
+    )
+    .await;
+    for name in ["token", "revocation", "introspection"] {
+        let has = |what: &str, value: &str| {
+            let all = r.json()[format!("{name}_endpoint_auth_{what}_supported")].clone();
+            all.as_array().unwrap().iter().any(|v| v == value)
+        };
+        assert!(has("methods", "private_key_jwt"), "{name}");
+        assert!(has("signing_alg_values", "ES256"), "{name}");
+    }
+
+    let tok = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
+    let jwk = |alg| SigningKey::generate(alg).verifying_key().jwk().clone();
+    let (one, two) = (jwk(Algorithm::ES256), jwk(Algorithm::EdDSA));
+    let create = |more: Value| {
+        let mut body = json!({
+            "name": "Wiki", "redirect_uris": ["https://wiki.example/cb"], "scopes": ["openid"],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        api(Method::POST, "/admin/v1/clients", &tok, Some(body))
+    };
+    let client = async |id: &str| {
+        let r = send(&t, api(Method::GET, "/admin/v1/clients", &tok, None)).await;
+        let all = r.json();
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|c| c["client_id"] == *id).unwrap().clone()
+    };
+    let id_of = |r: &Resp| r.json()["client_id"].as_str().unwrap().to_string();
+
+    let r = send(&t, create(json!({ "jwks": { "keys": [one] } }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert!(r.json().get("client_secret").is_none(), "{}", r.body);
+    let id = id_of(&r);
+    let wiki = client(&id).await;
+    assert_eq!(wiki["token_endpoint_auth_method"], "private_key_jwt");
+    assert_eq!(wiki["public"], false);
+    assert_eq!(wiki["jwks"]["keys"][0]["x"], one["x"]);
+    assert_eq!(
+        client("portal").await["token_endpoint_auth_method"],
+        "client_secret_basic"
+    );
+
+    let mut private = one.clone();
+    private["d"] = json!("AAAA");
+    for (wrong, why) in [
+        (json!({ "keys": [] }), "between 1 and 5"),
+        (json!({ "keys": [one, one] }), "between 1 and 5"),
+        (json!({ "keys": [private] }), "private part"),
+        (
+            json!({ "keys": [{ "kty": "oct", "k": "AAAA" }] }),
+            "private part",
+        ),
+        (json!({ "keys": [{ "kty": "EC" }] }), "not a public key"),
+        (json!({}), "keys"),
+    ] {
+        let path = format!("/admin/v1/clients/{id}/jwks");
+        for request in [
+            create(json!({ "jwks": wrong })),
+            api(Method::PUT, &path, &tok, Some(wrong.clone())),
+        ] {
+            let r = send(&t, request).await;
+            assert!(
+                r.status.is_client_error() && r.body.contains(why),
+                "{wrong}: {}",
+                r.body
+            );
+        }
+    }
+    let both = json!({ "jwks": { "keys": [one] }, "public": true });
+    assert_eq!(send(&t, create(both)).await.status, StatusCode::BAD_REQUEST);
+    let r = send(&t, create(json!({ "public": true }))).await;
+    let public = id_of(&r);
+    let put = |id: &str, keys: Value| {
+        let path = format!("/admin/v1/clients/{id}/jwks");
+        api(Method::PUT, &path, &tok, Some(json!({ "keys": keys })))
+    };
+    let r = send(&t, put(&public, json!([one]))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = send(&t, put("nobody", json!([one]))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    // One that has a secret changes over. There is no way back.
+    let r = send(&t, create(json!({}))).await;
+    let (id, secret) = (id_of(&r), r.json()["client_secret"].clone());
+    assert!(secret.as_str().unwrap().starts_with("iams_cs_"));
+    let r = send(&t, put(&id, json!([one, two]))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(
+        client(&id).await["jwks"]["keys"].as_array().unwrap().len(),
+        2
+    );
+    let path = format!("/admin/v1/clients/{id}/rotate-secret");
+    let r = send(&t, api(Method::POST, &path, &tok, None)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(
+        client(&id).await["token_endpoint_auth_method"],
+        "private_key_jwt"
+    );
+    let introspect = |body: &str| {
+        let request = Request::post("/introspect")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        request.body(Body::from(body.to_string())).unwrap()
+    };
+    let old = form(&[
+        ("token", "x"),
+        ("client_id", &id),
+        ("client_secret", secret.as_str().unwrap()),
+    ]);
+    let r = send(&t, introspect(&old)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+
+    let records = t.audit.records();
+    let replaced = records
+        .iter()
+        .filter(|r| r.action == "admin.client_keys_replaced");
+    assert_eq!(replaced.count(), 1);
 }

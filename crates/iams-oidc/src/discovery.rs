@@ -1,5 +1,6 @@
 //! OpenID Provider metadata and JWKS.
 
+use iams_crypto::client_key;
 use serde_json::{Value, json};
 
 use crate::Provider;
@@ -54,7 +55,8 @@ impl Provider {
             "jwks_uri": url(JWKS_PATH),
             "revocation_endpoint": url(REVOKE_PATH),
             "introspection_endpoint": url(INTROSPECT_PATH),
-            "introspection_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+            "introspection_endpoint_auth_methods_supported": ["private_key_jwt", "client_secret_basic", "client_secret_post"],
+            "introspection_endpoint_auth_signing_alg_values_supported": client_key::ALGORITHMS,
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -62,8 +64,10 @@ impl Provider {
             "id_token_signing_alg_values_supported": [self.keys.active().alg().as_str()],
             "code_challenge_methods_supported": ["S256"],
             "dpop_signing_alg_values_supported": iams_crypto::dpop::ALGORITHMS,
-            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-            "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt", "client_secret_basic", "client_secret_post", "none"],
+            "token_endpoint_auth_signing_alg_values_supported": client_key::ALGORITHMS,
+            "revocation_endpoint_auth_methods_supported": ["private_key_jwt", "client_secret_basic", "client_secret_post", "none"],
+            "revocation_endpoint_auth_signing_alg_values_supported": client_key::ALGORITHMS,
             "scopes_supported": ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin:users", "iams:admin:recovery", "iams:admin:roles", "iams:admin:clients"],
             "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "tid", "preferred_username", "name", "email"],
             "prompt_values_supported": ["login", "none"],

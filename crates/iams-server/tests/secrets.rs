@@ -81,3 +81,59 @@ fn what_git_has_kept_is_pointed_out_and_found() {
     let (ok, said) = find_secrets(&named(place), Stdio::null());
     assert!(ok && !said.contains("git"), "{said}");
 }
+
+/// Where the application runs. Only the public part leaves the place.
+#[cfg(unix)]
+#[test]
+fn a_key_for_an_application_stays_where_it_is_made() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("app.pem");
+    let new_key = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        command.arg("new-client-key").arg(&file).output().unwrap()
+    };
+    let made = new_key();
+    let said = String::from_utf8(made.stdout).unwrap();
+    assert!(made.status.success(), "{said}");
+    let private = fs::read_to_string(&file).unwrap();
+    assert!(private.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    for line in private.lines().filter(|l| !l.starts_with('-')) {
+        assert!(!said.contains(line), "{said}");
+    }
+    assert!(!said.contains("\"d\"") && !said.contains(" d ="), "{said}");
+
+    // Both forms are the same key, and the configuration takes it as it is.
+    let found = |start: &str| said.lines().find(|l| l.starts_with(start)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(found("{\"keys\"")).unwrap();
+    let hash = "$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b7dWRWJTmaaJObG";
+    let config = |more: &str| {
+        let text = format!(
+            "[server]\nissuer = \"https://id.example.com\"\n[[tenants]]\nslug = \"acme\"\n\
+             name = \"Acme\"\n[[tenants.clients]]\nclient_id = \"app\"\nname = \"App\"\n\
+             redirect_uris = [\"https://app.example.com/cb\"]\nscopes = [\"openid\"]\n{more}\n"
+        );
+        iams_server::config::Config::parse(&text).map_err(|e| e.to_string())
+    };
+    let read = config(found("keys = ")).unwrap();
+    assert_eq!(read.tenants[0].clients[0].keys[0], json["keys"][0]);
+    let both = format!("{}\nsecret_hash = \"{hash}\"", found("keys = "));
+    for (wrong, why) in [
+        (both.as_str(), "not both"),
+        ("keys = [{ kty = \"EC\" }]", "not a public key"),
+        ("keys = [{ kty = \"oct\", k = \"AAAA\" }]", "private part"),
+    ] {
+        let refused = config(wrong).unwrap_err();
+        assert!(
+            refused.contains(why) && refused.contains("app"),
+            "{refused}"
+        );
+    }
+
+    // It might be in use.
+    let again = new_key();
+    assert!(!again.status.success());
+    assert_eq!(fs::read_to_string(&file).unwrap(), private);
+}

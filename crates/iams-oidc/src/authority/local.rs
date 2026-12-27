@@ -17,6 +17,7 @@ use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
 use iams_core::{Clock, Permission, RoleId, UserId, rbac, validate};
+use iams_crypto::client_key::{self, ClientKey};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
@@ -362,11 +363,20 @@ fn change_of_client(
         ..before.clone()
     };
     if *after == same_but_address {
-        Some(("backchannel_logout_uri", "backchannel-logout-uri"))
-    } else if *after == same_but_secret && !before.is_public() && !after.is_public() {
-        Some(("secret", "rotate-secret"))
-    } else {
-        None
+        return Some(("backchannel_logout_uri", "backchannel-logout-uri"));
+    }
+    if *after != same_but_secret {
+        return None;
+    }
+    match (&before.kind, &after.kind) {
+        (ClientKind::Confidential { .. }, ClientKind::Confidential { .. }) => {
+            Some(("secret", "rotate-secret"))
+        }
+        // Never back: a secret can be read where it is checked.
+        (ClientKind::Confidential { .. } | ClientKind::Keys { .. }, ClientKind::Keys { .. }) => {
+            Some(("keys", "jwks"))
+        }
+        _ => None,
     }
 }
 
@@ -577,6 +587,9 @@ pub struct LocalAuthority {
     seen: Seen,
     /// Sign-ins that are complete, and codes that were redeemed.
     used: Seen,
+    /// What applications have said who they are with. Apart from the rest, so
+    /// that a busy one keeps nobody from signing in.
+    asserted: Seen,
     /// Refresh tokens. An honest server asks once for each, because the store
     /// says so.
     refreshed: Latest,
@@ -624,6 +637,7 @@ impl LocalAuthority {
             audit,
             seen: Seen::default(),
             used: Seen::default(),
+            asserted: Seen::default(),
             refreshed: Latest::default(),
             mark: Mutex::default(),
             configured: Mutex::default(),
@@ -1515,6 +1529,41 @@ impl LocalAuthority {
         // An older version of the application comes with an older secret.
         let since = self.memory.lock().newest.secret_since(&client.client_id);
         Ok(hash::ct_eq(&derived, &result) && client.card.serial >= since)
+    }
+
+    pub(super) fn check_client_assertion(
+        &self,
+        client: OAuthClient,
+        assertion: String,
+    ) -> Result<Option<String>, Refusal> {
+        self.genuine_client(&client)?;
+        let no = |why: &str| Ok(Some(why.to_string()));
+        let ClientKind::Keys { keys } = &client.kind else {
+            return no("assertion_without_registered_key");
+        };
+        // An older version of the application comes with older keys.
+        if client.card.serial < self.memory.lock().newest.secret_since(&client.client_id) {
+            return no("assertion_with_unknown_key");
+        }
+        let keys: Vec<_> = keys
+            .iter()
+            .filter_map(|k| ClientKey::parse(k).ok())
+            .collect();
+        let issuer = self.rules.read().issuer.clone();
+        let now = self.now();
+        let signed = client_key::verify(&assertion, &keys, &client.client_id, &issuer, now);
+        let signed = match signed {
+            Ok(signed) => signed,
+            Err(why) => return no(why),
+        };
+        // Nobody knows any more whether this one was used.
+        if self.run.began_after(signed.made) {
+            return no("assertion_from_before_the_start");
+        }
+        if !self.asserted.first_time(&signed.id, signed.expires, now) {
+            return no("assertion_used_before");
+        }
+        Ok(None)
     }
 
     /// Eight digits. With five tries for each, and five wrong ones for the account
@@ -2902,8 +2951,20 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("send requests to somebody else"));
         }
         let context = client_context(&after.client_id);
-        if let ClientKind::Confidential { secret_hash } = &mut after.kind {
-            self.seal_hash(&context, secret_hash, matches!(proof, Proof::Setup))?;
+        match &mut after.kind {
+            ClientKind::Confidential { secret_hash } => {
+                self.seal_hash(&context, secret_hash, matches!(proof, Proof::Setup))?;
+            }
+            ClientKind::Keys { keys } => {
+                let jwks: Vec<_> = keys.iter().flat_map(|k| serde_json::from_str(k)).collect();
+                // As they are written down, or others could read them differently.
+                let is_good =
+                    |good: Vec<ClientKey>| good.iter().map(ClientKey::jwk).eq(keys.iter());
+                if !ClientKey::all(&jwks).is_ok_and(is_good) {
+                    return Err(Refusal::forbidden("register something that is no key"));
+                }
+            }
+            ClientKind::Public => {}
         }
         if before.is_none() {
             after.card = Card::default();
@@ -2914,7 +2975,7 @@ impl LocalAuthority {
         if let Some((by, what)) = by {
             self.log_change(by, &after, what)?;
         }
-        if before.is_some() {
+        if before.is_some_and(|before| before.kind != after.kind) {
             let serial = after.card.serial;
             let newest = &mut self.memory.lock().newest;
             newest.has_new_secret(&after.client_id, serial);

@@ -52,17 +52,7 @@ impl CredentialKey {
     /// RS256: RSASSA-PKCS1-v1_5 with SHA-256, 2048 to 8192 bits. Still what
     /// many Windows Hello (TPM) authenticators produce.
     pub fn rs256(n: &[u8], e: &[u8]) -> Result<Self, KeyError> {
-        let n = strip_leading_zeros(n);
-        let e = strip_leading_zeros(e);
-        let odd = |v: &[u8]| v.last().is_some_and(|b| b & 1 == 1);
-        let e_ok = matches!(e.len(), 1..=4) && odd(e) && e != [1];
-        if !(MIN_RSA_MODULUS..=MAX_RSA_MODULUS).contains(&n.len()) || !odd(n) || !e_ok {
-            return Err(KeyError::InvalidKey);
-        }
-        Ok(Self(Key::Rsa {
-            n: n.to_vec(),
-            e: e.to_vec(),
-        }))
+        rsa_parts(n, e).map(|(n, e)| Self(Key::Rsa { n, e }))
     }
 
     /// Verify a WebAuthn assertion signature over `msg`. ECDSA signatures are
@@ -78,6 +68,18 @@ impl CredentialKey {
                 .is_ok(),
         }
     }
+}
+
+/// Modulus and exponent of an RSA key, if they make sense.
+pub(crate) fn rsa_parts(n: &[u8], e: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KeyError> {
+    let n = strip_leading_zeros(n);
+    let e = strip_leading_zeros(e);
+    let odd = |v: &[u8]| v.last().is_some_and(|b| b & 1 == 1);
+    let e_ok = matches!(e.len(), 1..=4) && odd(e) && e != [1];
+    if !(MIN_RSA_MODULUS..=MAX_RSA_MODULUS).contains(&n.len()) || !odd(n) || !e_ok {
+        return Err(KeyError::InvalidKey);
+    }
+    Ok((n.to_vec(), e.to_vec()))
 }
 
 fn strip_leading_zeros(v: &[u8]) -> &[u8] {

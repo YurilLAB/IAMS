@@ -98,8 +98,8 @@ sense:
   [Token revocation](#token-revocation).
 
 It has no key of the keeper, and may add only two kinds of entries to the audit log: whether mail
-was sent, and whether an application was told. So whoever takes over the porter, for example with an answer from the mail
-server, can't sign in as anybody.
+was sent, and whether an application was told. So whoever takes over the porter, for example with an
+answer from the mail server, can't sign in as anybody.
 
 If one of the processes ends, so do the others. The service manager then starts them again. A
 server that has lost its keeper has nowhere left to say so, and ends with the exit
@@ -185,8 +185,8 @@ server asks                         authority answers
 - **What it remembers** is little: wrong guesses, used sign-ins, codes, challenges and refresh
   tokens, and those versions. At the start, it reads in the audit log who was disabled,
   signed out or relieved of a role since the store was in the state that it shows, whose
-  browsers were forgotten, which applications have a new secret, and which recovery codes were
-  used.
+  browsers were forgotten, which applications have a new secret or new keys, and which recovery
+  codes were used.
 - **A restart brings nothing back** (`restart.rs`), or whoever can end the server could have
   that whenever they like. Tickets, challenges and grants for codes say in which run of the
   authority they were made. Those from before the start don't count: nobody knows any more
@@ -599,9 +599,9 @@ itself.
   scope per area (`iams:admin:users`, `:recovery`, `:roles`, `:clients`), and
   `/authorize` refuses a request with more than one `iams:` scope, so no token
   opens two. `iams:admin` in a client's allowed scopes means "any one of them".
-- `Admin::load` also requires a second factor or, if so configured, a passkey
-  (from the token's `amr`) and a sign-in within the admin session limit. `Admin::require_change` adds a recent
-  sign-in and the hourly budget; every handler that changes something calls it.
+- `Admin::load` also requires a second factor or, if so configured, a passkey (from the token's
+  `amr`) and a sign-in within the admin session limit. `Admin::require_change` adds a recent sign-in
+  and the hourly budget; every handler that changes something calls it.
 - With `server.admin_bind`, the admin API is served by a router and listener of
   its own and is absent from the public one.
 - Actions on another account (disable, enable, unlock, MFA reset, role
@@ -694,8 +694,28 @@ immediately; those that only verify signatures locally see it at `exp`.
 `security.sign_ins_since` does the same for everybody. The key keeper has the
 setting, too, and issues and changes nothing for an earlier sign-in.
 
-An application that has made a session of its own doesn't notice any of this. If it has a
-`backchannel_logout_uri`, it is told (`iams-oidc/src/logout.rs`, `iams-server/src/logout.rs`):
+## Applications that sign in with a key
+
+`iams-crypto/src/client_key.rs` reads the public keys and checks what is signed with the private
+ones (`private_key_jwt`: OpenID Connect Core 1.0, section 9, RFC 7523 and RFC 10070).
+
+- **The key decides the algorithm.** An RSA key fits two, so it has to say which. Keys that come
+  with the message (`jwk`, `x5c`, `jku` in the header) are ignored, and IAMS fetches none from
+  anywhere (`jwks_uri`): each would be a request that others can cause.
+- **`aud` is the issuer and nobody else.** Otherwise a server that the application also trusts could
+  name the address of IAMS as its own, and use here what it gets there. That is what RFC 10070
+  is about.
+- **Each counts once**, for ten minutes at most, which the key keeper remembers by its `jti`. After a
+  restart it doesn't know which ones were used, so none from before count. It checks the
+  signature itself, against the application as it was signed, so no key gets there through the store.
+- **From a secret to keys, and never back.** The number of the version in which that happened is in
+  the audit log, so an earlier version of the application, with keys or a secret that no longer
+  count, is refused after a restart as well.
+
+## Telling applications about sign-outs
+
+An application that has made a session of its own doesn't notice when somebody is signed out. If it
+has a `backchannel_logout_uri`, it is told (`iams-oidc/src/logout.rs`, `iams-server/src/logout.rs`):
 
 ```text
 server     saves an account ──► porter: is it signed, and is tokens_valid_after new?

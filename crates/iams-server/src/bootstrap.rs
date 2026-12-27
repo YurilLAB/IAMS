@@ -12,6 +12,7 @@ use iams_audit::{AuditError, AuditLog, Event, Outcome};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::is_weak;
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
+use iams_crypto::client_key::ClientKey;
 use iams_oidc::authority::{Authority, Proof, Refusal};
 
 use crate::config::{Config, RoleSeed, TenantSeed, UserSeed};
@@ -289,7 +290,14 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             Some(h) => ClientKind::Confidential {
                 secret_hash: h.clone(),
             },
-            None => ClientKind::Public,
+            None if c.keys.is_empty() => ClientKind::Public,
+            None => {
+                let keys = ClientKey::all(&c.keys)
+                    .map_err(|e| BootstrapError(format!("client {}: {e}", c.client_id)))?;
+                ClientKind::Keys {
+                    keys: keys.iter().map(|k| k.jwk().to_string()).collect(),
+                }
+            }
         };
         let client = OAuthClient {
             client_id: c.client_id.clone(),
