@@ -29,6 +29,7 @@ use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
     Rules, Sender, Shown, TOO_MANY, Tokens, Typed, Which, device_fingerprint, off,
 };
+use iams_oidc::defence::NOTABLE;
 use iams_oidc::logout;
 use iams_oidc::token::TokenResponse;
 
@@ -2321,6 +2322,98 @@ async fn what_happened_is_on_record_whatever_the_server_says() {
     assert_eq!(last.action, "record.signed");
     assert_eq!(last.actor, s.mallory.id.to_string());
     assert_eq!(last.details["changes"], "passkey added");
+}
+
+/// Whoever has the sign-in of an administrator leaves something behind to come
+/// back with. The security contacts hear of it from the authority.
+#[tokio::test]
+async fn whatever_gives_lasting_access_is_reported() {
+    let s = site().await;
+    // Rights in an application, not in IAMS.
+    let reader = Role {
+        id: RoleId::generate(),
+        name: "reader".into(),
+        permissions: permissions(&["docs:*"]),
+        ..s.helpdesk_role.clone()
+    };
+    let reader = ask(&s.h.setup).sign_role(reader, Proof::Setup).unwrap();
+    let mut boss = User::new(s.admin.tenant_id, "boss".into(), START);
+    boss.password_hash = Some(s.p.hasher.hash(PASSWORD).unwrap());
+    boss.roles.extend([s.admin_role.id, reader.id]);
+    let boss = s.signed(boss);
+    let area = |name: &str| {
+        let scope = format!("iams:admin:{name}");
+        proof(s.caller(&boss, &scope, &[&s.admin_role, &reader]))
+    };
+    let told = |s: &Site| -> Vec<(String, String)> {
+        let what = |r: iams_audit::Record| {
+            assert!(NOTABLE.contains(&r.action.as_str()));
+            assert_eq!(r.actor, boss.id.to_string());
+            assert_eq!(r.details["by"], "boss");
+            let about = |name: &str| r.details.get(name).cloned();
+            let what = about("what").or(about("role")).unwrap();
+            (r.target.unwrap(), what)
+        };
+        let of_it = |r: &iams_audit::Record| r.action.starts_with("access.");
+        s.audit
+            .records()
+            .into_iter()
+            .filter(of_it)
+            .map(what)
+            .collect()
+    };
+    let mallory = |role: &Role| {
+        let scope = "iams:admin:roles";
+        let by = s.caller(&boss, scope, &[&s.admin_role, &reader, role]);
+        let id = role.id;
+        s.change(&s.mallory, proof(by), |u| {
+            u.roles.insert(id);
+        })
+    };
+    mallory(&reader).unwrap();
+    s.change(&s.mallory, area("users"), |u| {
+        u.email = Some("new@acme.example".into());
+    })
+    .unwrap();
+    assert_eq!(told(&s), []);
+    mallory(&s.helpdesk_role).unwrap();
+    let first = (s.mallory.id.to_string(), s.helpdesk_role.name.clone());
+    assert_eq!(told(&s), [first]);
+
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    let sign = |before: Option<&OAuthClient>, after: OAuthClient| {
+        let signed = s
+            .asks()
+            .change_client(before.cloned(), after, area("clients"));
+        signed.unwrap()
+    };
+    let mut hears = web.clone();
+    hears.backchannel_logout_uri = Some("https://app.acme.example/out".into());
+    let web = sign(Some(&web), hears);
+    assert_eq!(told(&s).len(), 1, "that lets nobody in");
+    let another = ClientKind::Confidential {
+        secret_hash: s.p.hasher.hash("another").unwrap(),
+    };
+    let web = sign(
+        Some(&web),
+        OAuthClient {
+            kind: another,
+            ..web.clone()
+        },
+    );
+    let key = jwk_of(&SigningKey::generate(Algorithm::ES256));
+    let web = sign(Some(&web), with_keys(&web, &[&key]));
+    let new = sign(
+        None,
+        OAuthClient {
+            backchannel_logout_uri: None,
+            ..web.clone()
+        },
+    );
+    let id = web.client_id;
+    let all = [(&id, "secret"), (&id, "keys"), (&new.client_id, "created")];
+    let all = all.map(|(id, what)| (id.clone(), what.to_string()));
+    assert_eq!(told(&s)[1..], all);
 }
 
 #[tokio::test]

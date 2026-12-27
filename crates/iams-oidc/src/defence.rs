@@ -804,9 +804,16 @@ pub(crate) enum Beyond {
     NoWay,
 }
 
+/// Somebody has become an administrator. Written by the key keeper itself.
+pub const ADMINISTRATOR_ADDED: &str = "access.administrator_added";
+/// An application is new, or has another secret or other keys. So is this.
+pub const APPLICATION_ACCESS: &str = "access.application";
+
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
+    ADMINISTRATOR_ADDED,
+    APPLICATION_ACCESS,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",
@@ -859,6 +866,10 @@ pub fn kind_of(record: &Record) -> String {
         "emergency.used" => and(record.target.as_deref()),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
+        ADMINISTRATOR_ADDED => and(record.target.as_deref()),
+        // One that is new has no access to anything yet.
+        APPLICATION_ACCESS if detail("what") == Some("created") => and(Some("new")),
+        APPLICATION_ACCESS => and(record.target.as_deref()),
         _ => {}
     }
     kind

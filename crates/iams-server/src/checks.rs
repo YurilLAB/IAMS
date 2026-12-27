@@ -546,6 +546,7 @@ mod tests {
         ] {
             assert_eq!(site.allows("purge_expired", &(now,)), is_fine);
             assert_eq!(site.allows("hold_back", &(id, now)), is_fine);
+            assert_eq!(site.allows("revoke_family", &("family", now)), is_fine);
             let known = "Known";
             assert_eq!(
                 site.allows("record_login_success", &(id, known, now)),

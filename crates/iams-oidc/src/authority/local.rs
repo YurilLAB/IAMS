@@ -46,6 +46,7 @@ use super::{
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
+use crate::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS};
 use crate::logout::{self, LogoutClaims};
 use crate::seen::{Latest, Seen};
 use crate::{
@@ -351,6 +352,14 @@ impl About<'_> {
             Self::Approval(id) => format!("approval of {id}"),
         }
     }
+}
+
+/// Whether somebody with this role can change anything in IAMS itself, or read
+/// what others can't.
+fn opens_the_admin_api(role: &Role) -> bool {
+    let all = builtin::ALL.iter().flat_map(|p| Permission::parse(p));
+    all.into_iter()
+        .any(|p| role.permissions.iter().any(|has| has.covers(&p)))
 }
 
 /// What has changed about an application, for the audit log and in the address of
@@ -2760,6 +2769,7 @@ impl LocalAuthority {
         let (now, mut after) = (self.now(), after);
         let mut asked_by = None;
         let mut takes_away = false;
+        let mut made_admin = None;
         let (by, what) = if let Some(shown) = before {
             // Saving it may have failed the last time, and the server makes the
             // same change to an older version again.
@@ -2798,6 +2808,7 @@ impl LocalAuthority {
                 }
                 _ => {}
             }
+            made_admin = self.makes_admin(&after, &changes, &proof);
             let names: Vec<_> = changes.iter().map(ToString::to_string).collect();
             (by, names.join(", "))
         } else if matches!(proof, Proof::Setup) {
@@ -2832,10 +2843,47 @@ impl LocalAuthority {
         if !matches!(proof, Proof::Setup) {
             self.log_change_for(by, asked_by, &*after, &what)?;
         }
+        if let Some(event) = made_admin {
+            self.record(event)?;
+        }
         if takes_away {
             self.memory.lock().newest.has_taken_away(&after);
         }
         Ok(after)
+    }
+
+    /// What the security contacts should hear if `user` becomes an administrator.
+    /// Whoever gets in likes to leave a second one behind, and the one whose
+    /// sign-in they use for it may not be reading their mail any more.
+    fn makes_admin(&self, user: &User, changes: &BTreeSet<Change>, proof: &Proof) -> Option<Event> {
+        let (Proof::Token(caller)
+        | Proof::Approval {
+            approved_by: caller,
+            ..
+        }) = proof
+        else {
+            return None;
+        };
+        let is_for_admins = |role: &&Role| {
+            changes.contains(&Change::RoleGiven(role.id))
+                && is_genuine(self.records_key(), *role)
+                && opens_the_admin_api(role)
+        };
+        let role = caller.roles.iter().find(is_for_admins)?;
+        let event = Event::new(
+            caller.user.id.to_string(),
+            ADMINISTRATOR_ADDED,
+            Outcome::Success,
+        )
+        .tenant(user.tenant_id)
+        .target(user.id)
+        .detail("by", &caller.user.username)
+        .detail("username", &user.username)
+        .detail("role", &role.name);
+        Some(match proof {
+            Proof::Approval { asked_by, .. } => event.detail("asked_by", &asked_by.username),
+            _ => event,
+        })
     }
 
     /// The store has a version of `user` from before something was taken away,
@@ -2966,11 +3014,10 @@ impl LocalAuthority {
                 after.client_id = format!("c_{}", b64::encode(*random::bytes::<16>()));
                 after.created_at = self.now();
             }
-            Some((caller.user.id.to_string(), what))
+            Some((caller.user, what))
         };
         if let Some(uri) = &after.backchannel_logout_uri
-            // As it is written down, or others could read it differently.
-            && !validate::backchannel_logout_uri(uri, &after.redirect_uris).is_ok_and(|u| u == *uri)
+            && validate::backchannel_logout_uri(uri, &after.redirect_uris).is_err()
         {
             return Err(Refusal::forbidden("send requests to somebody else"));
         }
@@ -2997,7 +3044,18 @@ impl LocalAuthority {
         after.card.serial = after.card.serial.max(least);
         records::sign(&self.records, &mut after, self.now());
         if let Some((by, what)) = by {
-            self.log_change(by, &after, what)?;
+            self.log_change(by.id.to_string(), &after, what)?;
+            if ["created", "secret", "keys"].contains(&what) {
+                // For whoever gets in, that is a way to stay.
+                self.record(
+                    Event::new(by.id.to_string(), APPLICATION_ACCESS, Outcome::Success)
+                        .tenant(after.tenant_id)
+                        .target(&after.client_id)
+                        .detail("by", &by.username)
+                        .detail("application", &after.name)
+                        .detail("what", what),
+                )?;
+            }
         }
         if before.is_some_and(|before| before.kind != after.kind) {
             let serial = after.card.serial;

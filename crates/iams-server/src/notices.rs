@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
-use iams_oidc::defence::{is_bait, sign};
+use iams_oidc::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS, is_bait, sign};
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,8 @@ fn weight(record: &Record) -> usize {
         "bait",
         "auth.held_back",
         "admin.approval_refused",
+        APPLICATION_ACCESS,
+        ADMINISTRATOR_ADDED,
         "attack.started",
         "authz.escalation_blocked",
         "oauth.code_replay",
@@ -136,6 +138,11 @@ fn subject(worst: &Record) -> String {
         "admin.approval_refused" => "an administrator has refused a change",
         "attack.ended" => "the attack is over",
         "attack.methods_added" => "one address has added keys to several accounts",
+        ADMINISTRATOR_ADDED => "there is another administrator",
+        APPLICATION_ACCESS => match worst.details.get("what").map(String::as_str) {
+            Some("created") => "there is another application",
+            _ => "an application got another secret or key",
+        },
         _ => "somebody is trying passwords",
     };
     format!("IAMS: {what}")
@@ -174,6 +181,39 @@ fn describe(thing: &Happened) -> String {
              the owners, by a number that you have. If it wasn't them, reset their second \
              factors and have them choose a new password.",
             detail("accounts"),
+        ),
+        ADMINISTRATOR_ADDED => format!(
+            "Administrator {:?} has given {:?} (account {account}) the role {:?}, which makes an \
+             administrator of them{}. If nobody planned that, somebody else may be using the \
+             sign-in of {:?} and wants to keep a way in: take the role away and disable both \
+             accounts until you know.",
+            detail("by"),
+            detail("username"),
+            detail("role"),
+            match record.details.contains_key("asked_by") {
+                true => format!(", as {:?} had asked for", detail("asked_by")),
+                false => String::new(),
+            },
+            detail("by"),
+        ),
+        APPLICATION_ACCESS => format!(
+            "Administrator {:?} has {} ({account}). Whoever has the secret or key can speak to \
+             IAMS in its name. If nobody planned that, somebody else may be using the sign-in of \
+             {:?} and wants to keep a way in: disable that account, and give the application a \
+             new secret or key.",
+            detail("by"),
+            match detail("what").as_str() {
+                "created" => format!("registered the application {:?}", detail("application")),
+                "keys" => format!(
+                    "given the application {:?} other keys",
+                    detail("application")
+                ),
+                _ => format!(
+                    "given the application {:?} another secret",
+                    detail("application")
+                ),
+            },
+            detail("by"),
         ),
         "auth.held_back" => format!(
             "Somebody entered the right password of {:?} (account {}) in a new browser{from}, \
@@ -687,6 +727,36 @@ mod tests {
         let sent = bait(2).detail("sent_by", "the page of another site");
         assert!(described(sent.clone()).contains("may be that of somebody who only looked"));
         assert!(n.due(after([sent]), 1005).is_none());
+    }
+
+    /// Registering something harmless first must not hide what comes after it.
+    #[test]
+    fn a_new_key_is_not_hidden_by_other_changes() {
+        let change = |what: &str, id: &str| {
+            event(APPLICATION_ACCESS)
+                .target(id)
+                .detail("what", what)
+                .detail("by", "helen")
+                .detail("application", "Payroll")
+        };
+        let admin = |id: &str| event(ADMINISTRATOR_ADDED).target(id);
+        let mut n = Notices::default();
+        for (what, id, subject_says, says) in [
+            ("created", "c_1", "another application", "registered"),
+            ("secret", "c_2", "another secret or key", "another secret"),
+            ("keys", "c_3", "another secret or key", "other keys"),
+        ] {
+            let new = n.due(after([change(what, id)]), 1000);
+            let (subject, text) = in_words(new.expect(what));
+            assert!(subject.contains(subject_says), "{subject}");
+            assert!(text.contains(says) && text.contains(id), "{text}");
+            assert!(text.contains("\"helen\"") && text.contains("\"Payroll\""));
+        }
+        assert!(n.due(after([change("created", "c_4")]), 1001).is_none());
+        let both = n.due(after([admin("a"), change("keys", "c_1")]), 1002);
+        assert!(in_words(both.unwrap()).0.contains("another administrator"));
+        assert!(n.due(after([admin("b")]), 1003).is_some());
+        assert!(n.due(after([admin("b")]), 1004).is_none());
     }
 
     #[test]

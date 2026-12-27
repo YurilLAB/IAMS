@@ -37,6 +37,7 @@ use iams_core::model::{OAuthClient, User};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
 use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Signed};
+use iams_oidc::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS};
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -66,7 +67,9 @@ const LOST: i32 = 3;
 /// Events that only a porter knows of.
 const OF_THE_PORTER: [&str; 3] = ["alert.email", "logout.failed", "logout.sent"];
 /// Events that the authority records itself, when they are true.
-const ITS_OWN: [&str; 5] = [
+const ITS_OWN: [&str; 7] = [
+    ADMINISTRATOR_ADDED,
+    APPLICATION_ACCESS,
     "auth.login",
     "emergency.used",
     "oauth.token",
@@ -911,7 +914,8 @@ mod tests {
 
     #[test]
     fn it_does_not_record_what_it_would_know_itself() {
-        for action in ITS_OWN {
+        let to_stay = ["access.administrator_added", "access.application"];
+        for action in ITS_OWN.into_iter().chain(to_stay) {
             let (k, dir) = keeper();
             let event = |outcome| Event::new("somebody", action, outcome);
             let made_up = k.answer(Question::Record(event(Outcome::Success)));

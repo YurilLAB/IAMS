@@ -572,7 +572,7 @@ mod tests {
         let another = tenant("other");
         s.store.create_tenant(another.clone()).await.unwrap();
         let elsewhere = s.client_of(another.id, "elsewhere", Some(uri.clone()));
-        s.store.create_client(elsewhere).await.unwrap();
+        s.store.create_client(elsewhere.clone()).await.unwrap();
         let mut planted = s.client("planted", None);
         planted.backchannel_logout_uri = Some(uri);
         s.store.create_client(planted).await.unwrap();
@@ -580,6 +580,9 @@ mod tests {
         for _ in 0..3 {
             s.messenger.signed_out(&s.alice);
         }
+        // Even if the store says that it belongs here.
+        let inner = s.messenger.0.clone();
+        inner.tell(Arc::new(s.alice.clone()), elsewhere);
         s.done().await;
         for (name, app) in [("shop", &shop), ("wiki", &wiki)] {
             let heard = app.heard.lock();

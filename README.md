@@ -241,6 +241,8 @@ sign in as they always do.
 | **Wrong passwords for one account** | After five, a pause for new browsers. The browsers its owner uses have tries of their own, so nobody can lock anybody out any more |
 | **Wrong codes** after the right password | The same, and the owner is told. After three such pauses in a row, the next ones take 1, 4 and 24 hours. Wrong passwords alone never make them longer, or strangers could keep owners out |
 | Somebody using a **decoy** | The same as for one address, for a day, and an alarm |
+| **Another administrator**, or an application that is new or has **another secret or key** | Nothing, but the security contacts hear of it. Whoever gets in likes to leave something like that behind, and the administrator whose sign-in they use may not be reading their mail any more |
+| **One address** that adds passkeys, apps or recovery codes to three accounts within a day that have never been used from there | What was added [waits a day](#passkeys) anyway, and the security contacts hear of it while it does |
 | **More passwords than the server can check** | Browsers that people have used before go first. Others are asked to try again in a moment if it would take longer than two seconds (status 503). Secrets of applications have a share of their own |
 
 ```toml
@@ -322,7 +324,14 @@ says so then, and nobody is paused: the address belongs to somebody who only loo
 that page.
 
 Tell your own people about decoys: the ones who find one by accident are
-curious, too.
+curious, too. So are AI assistants. Tell yours which places to stay away from, or keep
+those places out of their reach.
+
+Decoys show that somebody is there. They don't keep anybody out. In [a small
+study](https://arxiv.org/abs/2611.19295) (not peer-reviewed yet), an agent that found a real
+key walked past every decoy, and once the leak was closed, none got any further, with
+decoys or without. So look for real secrets first, with `iams find-secrets`, and put the
+decoy exactly where a real one used to be, not next to it.
 
 #### After a break-in
 
@@ -336,7 +345,10 @@ curious, too.
 
 2. Look for `decoy.used`, `system.keeper_alarm`, `record.signed` and `auth.login`
    in the audit log to see who it was about. `iams audit verify` shows whether it is
-   complete.
+   complete. If an AI reads it for you, let it report but not act: nobody without an
+   account can write words of their own into this log, but whoever has got into one can
+   give a passkey any name, and [such text can mislead an
+   AI](https://arxiv.org/abs/2605.24421).
 3. Give those people new passwords, and replace the secrets that were in the same
    place as a decoy that was used.
 4. If `system.keeper_alarm` is there, the server itself may have been taken over: see
@@ -978,6 +990,8 @@ off people who were there only yesterday.
     in another network cause an e-mail to the owner of the account. For the admin API, they don't work
     any more. If you administrate IAMS with a program on another machine that you reach over SSH, sign
     in with a browser there, or set `admin_same_network = false`.
+46. The `security_contacts` get mail when there is another administrator or application, and when an
+    application gets another secret or key. If a script of yours replaces keys regularly, expect one each time.
 
 ### Connect an application
 
