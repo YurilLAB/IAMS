@@ -1,0 +1,1 @@
+GET /authorize?response_type=code&client_id=portal&redirect_uri=http%3A%2F%2Flocalhost%3A9000%2Fcb&scope=openid%20profile&state=x9&nonce=x9&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&prompt=login&max_age=0&login_hint=%3Cx9%3E&dpop_jkt=x9

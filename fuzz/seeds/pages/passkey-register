@@ -1,0 +1,4 @@
+POST /login/passkey/register
+cookie: {cookie}
+
+pending={pending}&client_data=e30&attestation_object=oA&name=%3Cx9%3E&transports=usb,x9

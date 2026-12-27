@@ -1,0 +1,3 @@
+proof2
+{"typ":"dpop+jwt"}
+{"htm": "POST", "htu": "https://ID.example:443/token?a#b", "iat": 1799999998.5, "jti": "0123456789abcdef", "ath": "7mVfUkYVA-1TdMHyuSQ_YQfPVY3J8TdMYjE4YXAtVmM", "nonce": "x"}

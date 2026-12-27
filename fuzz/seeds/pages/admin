@@ -1,0 +1,3 @@
+GET /admin/v1/users?limit=5&after=x9
+authorization: Bearer {users}
+

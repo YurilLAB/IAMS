@@ -1,0 +1,4 @@
+POST /introspect
+authorization: {basic}
+
+token={token}&token_type_hint=access_token

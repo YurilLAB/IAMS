@@ -25,6 +25,9 @@ cargo test --workspace
 cargo audit
 ```
 
+If you have changed how something from outside is read, let the [fuzzer](fuzz/README.md)
+have it for some minutes, too.
+
 Update `docs/THREAT_MODEL.md` when you change a security boundary, and the
 README when you change user-facing behaviour.
 

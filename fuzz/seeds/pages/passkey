@@ -1,0 +1,4 @@
+POST /login/passkey
+cookie: {cookie}
+
+pending={pending}&credential_id=AAAA&client_data=e30&authenticator_data=AAAA&signature=AAAA&user_handle=AAAA

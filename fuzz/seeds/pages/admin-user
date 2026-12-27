@@ -1,0 +1,18 @@
+POST /admin/v1/users/{id}/disable
+authorization: Bearer {users}
+
+
+===
+POST /admin/v1/users/{id}/enable
+authorization: Bearer {users}
+
+
+===
+PUT /admin/v1/users/{id}/email
+authorization: Bearer {users}
+
+{"email":"x9@example.com"}
+===
+DELETE /admin/v1/users/{id}/roles/iam-admin
+authorization: Bearer {roles}
+

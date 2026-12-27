@@ -1,0 +1,3 @@
+assertion2
+{"kid":"x","crit":["b64"]}
+{"iss": "portal", "sub": "portal", "aud": ["https://id.example"], "exp": 1800000060.5, "nbf": 1800000000, "jti": "1"}

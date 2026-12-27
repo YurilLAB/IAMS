@@ -1,0 +1,4 @@
+POST /account/v1/mfa/totp/enroll
+authorization: Bearer {token}
+
+{"password":"x9"}

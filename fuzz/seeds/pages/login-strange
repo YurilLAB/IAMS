@@ -1,0 +1,4 @@
+POST /login
+cookie: {cookie}
+
+pending={pending}&username=%3Cx9%20%22x9%3D&password=%00&sealed=AAAA

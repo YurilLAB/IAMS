@@ -1,0 +1,3 @@
+POST /security/alert/secure
+
+t=x9&password=a&new_password=b&sealed=

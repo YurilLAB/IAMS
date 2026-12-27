@@ -1,0 +1,9 @@
+POST /admin/v1/clients
+authorization: Bearer {clients}
+
+{"client_id":"x9","name":"x9","redirect_uris":["https://x9.example/cb"],"jwks":{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}}
+===
+PUT /admin/v1/clients/x9/jwks
+authorization: Bearer {clients}
+
+{"keys":[]}

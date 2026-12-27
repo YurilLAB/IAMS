@@ -1,0 +1,4 @@
+POST /login
+cookie: {cookie}
+
+pending={pending}&username=bob&password=x9

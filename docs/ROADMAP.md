@@ -55,6 +55,8 @@ property ships with a test proving it.
   computers, are noticed in another network.
 - **v0.3, applications with a key** instead of a secret (`private_key_jwt`), so that there is no
   secret to find.
+- **v0.3, fuzzing** of requests, tokens, passkeys and fields, which looks for wrong answers as
+  well as for crashes.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
   emergencies, whose every use is reported.
 
@@ -91,6 +93,6 @@ property ships with a test proving it.
 
 ## Ongoing
 
-- Coverage-guided fuzzing (cargo-fuzz) of every untrusted-input parser.
+- Longer fuzzing than a minute per target, on machines of its own.
 - OpenID Foundation conformance-suite runs in CI.
 - Third-party security review before 1.0.

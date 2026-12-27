@@ -1226,6 +1226,8 @@ The suite has four layers:
   reviving accounts that nobody uses, restarting IAMS for new tries, and keeping others out with
   connections that never end.
 - **Property tests** (proptest) for every parser and security invariant.
+- **Fuzzing** of [whatever strangers can send](fuzz/README.md): whole requests, tokens,
+  passkeys and fields, by a program that learns from the code which input leads further.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).
 

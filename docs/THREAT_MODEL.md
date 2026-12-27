@@ -282,6 +282,13 @@ only change the store, not against somebody inside the program.
   window and replay, recovery single-use, bit-flips and garbage in every part
   of a passkey response, breached-list search against a set, audit-chain edit/drop/swap detection,
   Basic-auth round trips.
+- **Fuzzing** ([`fuzz/`](../fuzz/README.md), libFuzzer): sequences of whole requests
+  against a server with accounts in it, tokens and proofs that are properly signed or
+  not, everything a browser sends for a passkey, and the fields people fill in. It looks for more
+  than crashes: whoever knows no password must get no token and no code, no answer may
+  break out of its page or lead elsewhere, and no key may be accepted for which every
+  signature is right. A crash alone would matter as well, because it ends the
+  process, and with it the service until it has started again.
 - **Mutation checks**: key checks (PKCE, flow cookie, escalation guard, code
   single use, tenant isolation, every passkey rule, the alert link, every wall
   between admin areas) are deliberately broken to confirm the suite fails.

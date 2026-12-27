@@ -1,0 +1,4 @@
+POST /admin/v1/users
+authorization: Bearer {users}
+
+{"username":"x9","email":"x9@example.com","password":"a long and sturdy passphrase","roles":["helpdesk"]}

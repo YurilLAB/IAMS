@@ -1,0 +1,4 @@
+POST /login/mfa
+cookie: {cookie}
+
+pending={pending}&code=123456

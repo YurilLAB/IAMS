@@ -1,0 +1,4 @@
+POST /revoke
+authorization: {basic}
+
+token={token}

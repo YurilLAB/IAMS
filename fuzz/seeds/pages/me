@@ -1,0 +1,2 @@
+GET /account/v1/me
+authorization: Bearer {token}

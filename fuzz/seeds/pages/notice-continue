@@ -1,0 +1,4 @@
+POST /login/notice/continue
+cookie: {cookie}
+
+pending={pending}

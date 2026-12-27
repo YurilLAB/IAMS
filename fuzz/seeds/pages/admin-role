@@ -1,0 +1,4 @@
+POST /admin/v1/roles
+authorization: Bearer {roles}
+
+{"name":"x9","description":"<x9>","permissions":["app:*"]}

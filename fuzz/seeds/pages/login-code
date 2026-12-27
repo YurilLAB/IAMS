@@ -1,0 +1,14 @@
+POST /login
+cookie: {cookie}
+
+pending={pending}&username=bob&password={password}
+===
+POST /token
+authorization: {basic}
+
+grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A9000%2Fcb&code_verifier={verifier}
+===
+POST /token
+authorization: {basic}
+
+grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A9000%2Fcb&code_verifier={verifier}

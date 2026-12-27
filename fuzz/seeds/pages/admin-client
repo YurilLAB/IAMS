@@ -1,0 +1,13 @@
+POST /admin/v1/clients
+authorization: Bearer {clients}
+
+{"client_id":"x9","name":"<x9>","redirect_uris":["https://x9.example/cb"],"allowed_scopes":["openid"],"public":false}
+===
+PUT /admin/v1/clients/x9/backchannel-logout-uri
+authorization: Bearer {clients}
+
+{"backchannel_logout_uri":"https://x9.example/out"}
+===
+POST /admin/v1/clients/x9/rotate-secret
+authorization: Bearer {clients}
+
