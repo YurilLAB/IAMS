@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::breached::{LookupHash, Near};
-use iams_core::model::{ChangeRequest, ClientKind, OAuthClient, Opening, Role, User, UserStatus};
+use iams_core::model::{
+    Card, ChangeRequest, ClientKind, OAuthClient, Opening, Role, User, UserStatus,
+};
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
-use iams_core::{Clock, Permission, UserId, rbac};
+use iams_core::{Clock, Permission, RoleId, UserId, rbac};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
@@ -25,7 +27,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::configured::Configured;
 use super::decoy::{Decoys, Place};
+use super::newest::{Newest, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::typed::{Typed, TypingKeys};
 use super::unused::{self, Counting};
@@ -167,8 +171,12 @@ struct Request {
 /// What somebody has shown so far.
 #[derive(Clone, Serialize, Deserialize)]
 struct Ticket {
+    /// The same for every step of a sign-in, which counts once. Tickets from
+    /// before an update have none.
+    #[serde(default)]
+    id: String,
     user: UserId,
-    /// The browser, or the purpose.
+    /// The browser, or whatever else it takes to use this.
     flow: String,
     at: u64,
     exp: u64,
@@ -239,8 +247,8 @@ struct CodeGrant {
 enum About<'a> {
     /// These changes to the caller's own account.
     Own(&'a BTreeSet<Change>),
-    /// A new record of this kind, with this identifier.
-    New(&'a str, String),
+    /// A new record of this kind.
+    New(&'a str),
     /// These changes to an account. The roles are there for their names.
     Account(UserId, &'a BTreeSet<Change>, &'a [Role]),
     /// The secret of an application.
@@ -254,7 +262,7 @@ impl About<'_> {
     fn is_at(&self, path: &str) -> bool {
         match self {
             Self::Own(_) => path.starts_with("/account/v1/"),
-            Self::New(kind, _) => path == format!("/admin/v1/{kind}"),
+            Self::New(kind) => path == format!("/admin/v1/{kind}"),
             Self::Account(id, changes, roles) => {
                 let rest = path.strip_prefix("/admin/v1/users/");
                 rest.and_then(|r| r.split_once('/'))
@@ -288,11 +296,12 @@ impl About<'_> {
         }
     }
 
-    /// Repeating a request is fine, as long as it is about the same.
+    /// Repeating a request is fine, as long as it is about the same. Nothing
+    /// if it isn't: every new record is another one.
     fn subject(&self) -> String {
         match self {
             Self::Own(changes) => format!("own account: {changes:?}"),
-            Self::New(kind, id) => format!("new {kind}: {id}"),
+            Self::New(_) => String::new(),
             Self::Account(id, changes, _) => format!("{id}: {changes:?}"),
             Self::Client(id) => format!("secret of {id}"),
             Self::Approval(id) => format!("approval of {id}"),
@@ -335,26 +344,29 @@ fn count(tallies: &mut Tallies, user: UserId, (most, within): (u32, u64), now: u
 struct Memory {
     /// Nobody can reach the server before that.
     open: bool,
-    /// The newest version of accounts that were changed.
-    latest: HashMap<UserId, u64>,
+    newest: Newest,
     guesses: Tallies,
     changes: Tallies,
     /// The last code of each authenticator app.
     steps: HashMap<UserId, u64>,
-    /// Hashes of used recovery codes, with the sign-in they were used for. It
-    /// may try again if its account could not be saved.
+    /// Hashes of used recovery codes, with the ticket they were used with. It
+    /// may be used again if the account could not be saved.
     recovery_codes: HashMap<String, String>,
     /// Used passkey challenges, with the time they expire anyway.
     challenges: HashMap<String, u64>,
     /// Passwords that may be looked up, and until when.
     leaks: HashMap<String, (u64, LookupHash)>,
-    last_alarm: Option<u64>,
+    /// What was tried, and when that will be recorded again.
+    alarms: HashMap<String, u64>,
 }
 
 /// How many of the records in the store have been signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Signed {
-    /// None, as far as anybody here knows.
+    /// The folder with the keys is new, and nobody here knows anything about
+    /// the store.
+    NewFolder,
+    /// None. The store is from an earlier version.
     NotYet,
     /// It was interrupted, or is going on.
     Partly,
@@ -375,15 +387,28 @@ impl Mark {
     pub fn read(mut file: File) -> io::Result<Self> {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        let signed = match text.lines().last() {
-            None => Signed::NotYet,
-            Some(line) if line == Self::COMPLETELY => Signed::Completely,
-            Some(_) => Signed::Partly,
+        // A line that was cut short says nothing.
+        let says = |line| text.lines().any(|l| l == line);
+        let signed = match (says(Self::COMPLETELY), says(Self::PARTLY)) {
+            (true, _) => Signed::Completely,
+            (_, true) => Signed::Partly,
+            _ => Signed::NotYet,
         };
         Ok(Self { file, signed })
     }
 
+    const PARTLY: &str = "Signing the records in the store.";
     const COMPLETELY: &str = "The records in the store are signed.";
+
+    /// The folder it is in has nothing from an earlier version of IAMS. What is
+    /// not signed yet can't come from there.
+    #[must_use]
+    pub fn in_new_folder(mut self) -> Self {
+        if self.signed == Signed::NotYet {
+            self.signed = Signed::NewFolder;
+        }
+        self
+    }
 
     /// What it says.
     pub fn signed(&self) -> Signed {
@@ -396,9 +421,10 @@ impl Mark {
         }
         let line = match to {
             Signed::Completely => Self::COMPLETELY,
-            _ => "Signing the records in the store.",
+            _ => Self::PARTLY,
         };
-        writeln!(self.file, "{line}")
+        // In front as well: the last one may have been cut short.
+        write!(self.file, "\n{line}\n")
             .and_then(|()| self.file.sync_data())
             .map_err(|e| Refusal::Failed(e.to_string()))?;
         self.signed = to;
@@ -406,9 +432,11 @@ impl Mark {
     }
 }
 
-/// Refused questions are recorded this often at most, so that nobody can fill
-/// the disk with them.
+/// Attempts of the same kind are recorded this often at most, so that nobody can
+/// fill the disk with them, or hide one behind another.
 const ALARM_EVERY_SECS: u64 = 60;
+/// More than there are.
+const MOST_KINDS: usize = 200;
 
 /// Looking a password up takes a request to an online service at most.
 const LEAK_TTL_SECS: u64 = 120;
@@ -446,7 +474,10 @@ pub struct LocalAuthority {
     audit: Arc<AuditLog>,
     /// Proofs of possession that have been used for a change.
     seen: Seen,
+    /// Sign-ins that are complete, and codes that were redeemed.
+    used: Seen,
     mark: Mutex<Option<Mark>>,
+    configured: Mutex<Configured>,
     counting: Mutex<Counting>,
     memory: Mutex<Memory>,
 }
@@ -483,7 +514,9 @@ impl LocalAuthority {
             clock,
             audit,
             seen: Seen::default(),
+            used: Seen::default(),
             mark: Mutex::default(),
+            configured: Mutex::default(),
             counting: Mutex::new(counting),
             memory: Mutex::default(),
         }
@@ -496,11 +529,25 @@ impl LocalAuthority {
         self
     }
 
+    /// Remember what was taken away before the start, going by the audit log.
+    #[must_use]
+    pub fn with_history(self, log: &[iams_audit::Record]) -> Self {
+        self.memory.lock().newest = Newest::on_record(log);
+        self
+    }
+
     /// Keep `mark` up to date: everything is signed once the server is about to
     /// listen.
     #[must_use]
     pub fn with_mark(self, mark: Mark) -> Self {
         *self.mark.lock() = Some(mark);
+        self
+    }
+
+    /// Go on with this list.
+    #[must_use]
+    pub fn with_configured(self, configured: Configured) -> Self {
+        *self.configured.lock() = configured;
         self
     }
 
@@ -518,7 +565,7 @@ impl LocalAuthority {
         self.clock.now()
     }
 
-    fn log(&self, event: Event) -> Result<(), Refusal> {
+    fn record(&self, event: Event) -> Result<(), Refusal> {
         let recorded = self.audit.record(self.now(), event);
         recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
         Ok(())
@@ -527,22 +574,40 @@ impl LocalAuthority {
     /// Someone other than the server's own code is asking, or has changed what
     /// the server keeps. Not a question: only for the process it lives in.
     pub fn alarm(&self, attempt: &str) {
+        if !self.is_news(attempt) {
+            return;
+        }
+        // Recorded first: whoever is behind this may be able to stop the log.
+        let event = Event::new("system", "system.keeper_alarm", Outcome::Denied)
+            .detail("tried_to", attempt);
+        let recorded = self.record(event);
         tracing::error!(
             attempt,
             "the server tried something that it never does by itself; someone may have taken it \
              over, or changed its store"
         );
-        let now = self.now();
-        let mut memory = self.memory.lock();
-        let last = &mut memory.last_alarm;
-        if last.is_none_or(|t| now >= t + ALARM_EVERY_SECS) {
-            *last = Some(now);
-            let event = Event::new("system", "system.keeper_alarm", Outcome::Denied)
-                .detail("tried_to", attempt);
-            if let Err(e) = self.audit.record(now, event) {
-                tracing::error!(error = %e, "cannot record it");
-            }
+        if let Err(e) = recorded {
+            tracing::error!(error = %e, "cannot record it");
+            // Not for a whole minute, but not all the time either.
+            let again = self.now() + 1;
+            let alarms = &mut self.memory.lock().alarms;
+            alarms.insert(attempt.to_string(), again);
         }
+    }
+
+    /// Whether it is time to record this attempt, which happens next.
+    fn is_news(&self, attempt: &str) -> bool {
+        let now = self.now();
+        let alarms = &mut self.memory.lock().alarms;
+        if alarms.len() >= MOST_KINDS {
+            alarms.retain(|_, next| now < *next);
+        }
+        let is_known = alarms.get(attempt).is_some_and(|next| now < *next);
+        if is_known || alarms.len() >= MOST_KINDS {
+            return false;
+        }
+        alarms.insert(attempt.to_string(), now + ALARM_EVERY_SECS);
+        true
     }
 
     fn seal(&self, context: &[u8], contents: &impl Serialize) -> String {
@@ -555,16 +620,25 @@ impl LocalAuthority {
         serde_json::from_slice(&json).ok()
     }
 
-    /// Fails unless `user` is a genuine record, and the newest one known.
-    fn current(&self, user: &User) -> Result<(), Refusal> {
-        if !is_genuine(self.records_key(), user) {
-            return Err(Refusal::forbidden("use an account it made up"));
-        }
-        let latest = self.memory.lock().latest.get(&user.id).copied();
-        if latest.is_some_and(|serial| user.card.serial < serial) {
-            return Err(Refusal::Outdated);
-        }
-        Ok(())
+    /// The account that the server shows, as it is now: without what has been
+    /// taken away since. Fails unless it is a genuine record.
+    fn current(&self, user: &User) -> Result<Box<User>, Refusal> {
+        self.genuine_user(user)?;
+        let now = self.memory.lock().newest.version_of(user);
+        now.map(Box::new).ok_or(Refusal::Outdated)
+    }
+
+    /// Sign the next version of an account.
+    fn sign_user(&self, user: &mut User) {
+        let at_least = self.now().max(user.card.serial.saturating_add(1));
+        let serial = self.memory.lock().newest.next_serial(user.id, at_least);
+        records::sign_as(&self.records, user, serial);
+    }
+
+    fn genuine_user(&self, user: &User) -> Result<(), Refusal> {
+        is_genuine(self.records_key(), user)
+            .then_some(())
+            .ok_or_else(|| Refusal::forbidden("use an account it made up"))
     }
 
     fn genuine_client(&self, client: &OAuthClient) -> Result<(), Refusal> {
@@ -726,6 +800,7 @@ impl LocalAuthority {
     fn new_ticket(&self, user: UserId, flow: String) -> Ticket {
         let now = self.now();
         Ticket {
+            id: random::token(),
             user,
             flow,
             at: now,
@@ -738,8 +813,10 @@ impl LocalAuthority {
         }
     }
 
-    fn ticket(&self, sealed: &str, user: UserId) -> Result<Ticket, Refusal> {
-        let ticket: Ticket = self
+    /// What `user` has shown before, with `flow`: the browser that comes with it,
+    /// or the link or token. Whoever can only copy it from the store has neither.
+    fn ticket(&self, sealed: &str, user: UserId, flow: &str) -> Result<Ticket, Refusal> {
+        let mut ticket: Ticket = self
             .open(TICKET, sealed)
             .ok_or_else(|| Refusal::forbidden("make up a proof"))?;
         if ticket.user != user {
@@ -748,18 +825,21 @@ impl LocalAuthority {
         if ticket.exp <= self.now() {
             return Err(Refusal::Expired);
         }
+        if ticket.flow != flow {
+            return Err(Refusal::forbidden(
+                "go on with the sign-in of another browser",
+            ));
+        }
+        if ticket.id.is_empty() {
+            ticket.id = hash::fingerprint(sealed);
+        }
         Ok(ticket)
     }
 
     /// The next step of a sign-in in the browser `flow`, for which the current
     /// password must have been given before.
     fn after_password(&self, sealed: &str, user: &User, flow: &str) -> Result<Ticket, Refusal> {
-        let before = self.ticket(sealed, user.id)?;
-        if before.flow != flow {
-            return Err(Refusal::forbidden(
-                "go on with the sign-in of another browser",
-            ));
-        }
+        let before = self.ticket(sealed, user.id, flow)?;
         if !matches!(before.password, Some((Which::Current, _))) {
             return Err(Refusal::forbidden("skip the password"));
         }
@@ -767,6 +847,7 @@ impl LocalAuthority {
             return Err(Refusal::Expired);
         }
         Ok(Ticket {
+            id: before.id,
             password: before.password,
             ..self.new_ticket(user.id, before.flow)
         })
@@ -797,7 +878,7 @@ impl LocalAuthority {
         let Some(user) = user else {
             return Err(self.wrong_anyway(&password, "unknown_user"));
         };
-        self.current(&user)?;
+        let user = self.current(&user)?;
         let found = self.find_password(&user, &[which], &password);
         if self.decoys.is_account(user.id) {
             let password = match &found {
@@ -805,12 +886,13 @@ impl LocalAuthority {
                 Err(Refusal::Wrong(_)) => "wrong",
                 Err(e) => return Err(e.clone()),
             };
-            let event = Self::decoy_used("account", from)
-                .tenant(user.tenant_id)
-                .target(user.id)
-                .detail("username", &user.username)
-                .detail("password", password);
-            self.log(event)?;
+            self.decoy_used("account", from, |event| {
+                event
+                    .tenant(user.tenant_id)
+                    .target(user.id)
+                    .detail("username", &user.username)
+                    .detail("password", password)
+            })?;
             // Whoever tries it learns nothing from the answer.
             return Err(Refusal::Wrong(DECOY.into()));
         }
@@ -842,14 +924,21 @@ impl LocalAuthority {
         })
     }
 
-    fn decoy_used(what: &str, from: Option<String>) -> Event {
+    fn decoy_used(
+        &self,
+        what: &str,
+        from: Option<String>,
+        more: impl FnOnce(Event) -> Event,
+    ) -> Result<(), Refusal> {
+        let event = Event::new("system", "decoy.used", Outcome::Denied)
+            .ip(from)
+            .detail("decoy", what);
+        let recorded = self.record(more(event));
         tracing::error!(
             what,
             "somebody has used a decoy; they have been where it was left"
         );
-        Event::new("system", "decoy.used", Outcome::Denied)
-            .ip(from)
-            .detail("decoy", what)
+        recorded
     }
 
     pub(super) fn check_decoy(
@@ -860,8 +949,7 @@ impl LocalAuthority {
         let Some(place) = self.decoys.place_of(&secret) else {
             return Ok(false);
         };
-        let event = Self::decoy_used("secret", from).detail("left_at", &place);
-        self.log(event)?;
+        self.decoy_used("secret", from, |event| event.detail("left_at", &place))?;
         Ok(true)
     }
 
@@ -895,7 +983,7 @@ impl LocalAuthority {
             password,
             new_password,
         } = self.read(typed)?;
-        self.current(&user)?;
+        let user = self.current(&user)?;
         let which = [Which::Current, Which::Previous];
         let which = if or_previous { &which[..] } else { &which[..1] };
         let (which, stored) = self.find_password(&user, which, &password)?;
@@ -1024,7 +1112,9 @@ impl LocalAuthority {
         };
         let result = self.open_hash(&client_context(&client.client_id), secret_hash)?;
         let derived = b64::decode(&derived).unwrap_or_default();
-        Ok(hash::ct_eq(&derived, &result))
+        // An older version of the application comes with an older secret.
+        let since = self.memory.lock().newest.secret_since(&client.client_id);
+        Ok(hash::ct_eq(&derived, &result) && client.card.serial >= since)
     }
 
     /// Check a code, and remember it so that it doesn't work twice.
@@ -1059,7 +1149,7 @@ impl LocalAuthority {
         ticket: Option<String>,
         flow: String,
     ) -> Result<TotpAccepted, Refusal> {
-        self.current(&user)?;
+        let user = self.current(&user)?;
         let ticket = match ticket {
             Some(password) => {
                 let ticket = self.after_password(&password, &user, &flow)?;
@@ -1093,7 +1183,7 @@ impl LocalAuthority {
         sealed_seed: String,
         code: String,
     ) -> Result<u64, Refusal> {
-        self.current(&user)?;
+        let user = self.current(&user)?;
         self.use_totp(user.id, &sealed_seed, &code, None)
     }
 
@@ -1104,9 +1194,8 @@ impl LocalAuthority {
         ticket: String,
         flow: String,
     ) -> Result<CodeUsed, Refusal> {
-        self.current(&user)?;
+        let mut user = self.current(&user)?;
         let ticket = self.after_password(&ticket, &user, &flow)?;
-        let mut user = user;
         self.guess(user.id, || {
             let before = user.mfa.recovery_hashes.clone();
             let right = recovery::consume(&mut user.mfa.recovery_hashes, &code);
@@ -1116,12 +1205,12 @@ impl LocalAuthority {
             let used = used.ok_or_else(|| Refusal::Wrong("bad_code".into()))?;
             // An older copy of the account still has it.
             let codes = &mut self.memory.lock().recovery_codes;
-            if codes.entry(used).or_insert_with(|| flow.clone()) != &flow {
+            if codes.entry(used).or_insert_with(|| ticket.id.clone()) != &ticket.id {
                 return Err(Refusal::Wrong("used_code".into()));
             }
             Ok(())
         })?;
-        records::sign(&self.records, &mut *user, self.now());
+        self.sign_user(&mut user);
         self.log_change(user.id.to_string(), &*user, "recovery code used")?;
         let ticket = Ticket {
             recovery: true,
@@ -1142,7 +1231,7 @@ impl LocalAuthority {
         ticket: Option<String>,
         flow: String,
     ) -> Result<PasskeyAccepted, Refusal> {
-        self.current(&user)?;
+        let user = self.current(&user)?;
         let ticket = match ticket {
             Some(password) => self.after_password(&password, &user, &flow)?,
             None if self.rules.read().passwordless => self.new_ticket(user.id, flow),
@@ -1193,15 +1282,16 @@ impl LocalAuthority {
         &self,
         request: String,
         ticket: String,
+        flow: String,
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
     ) -> Result<Finished, Refusal> {
-        self.current(&user)?;
+        let user = self.current(&user)?;
         let request: Request = self
             .open(REQUEST, &request)
             .ok_or_else(|| Refusal::forbidden("make up a request"))?;
-        let ticket = self.ticket(&ticket, user.id)?;
+        let ticket = self.ticket(&ticket, user.id, &flow)?;
         if ticket.flow != request.flow {
             return Err(Refusal::forbidden(
                 "go on with the sign-in of another browser",
@@ -1216,6 +1306,10 @@ impl LocalAuthority {
         let now = self.now();
         if request.exp <= now || !self.is_on(&user) || !self.still_counts(&user, ticket.at) {
             return Err(Refusal::Expired);
+        }
+        // One sign-in is for one application, and for one area of the admin API.
+        if !self.used.first_time(&ticket.id, ticket.exp, now) {
+            return Err(Refusal::forbidden("use one sign-in twice"));
         }
         let amr = how(&ticket);
         let grant = Grant {
@@ -1236,7 +1330,7 @@ impl LocalAuthority {
             network: None,
             idle_until: None,
         };
-        self.log(
+        self.record(
             Event::new(user.id.to_string(), "auth.login", Outcome::Success)
                 .tenant(user.tenant_id)
                 .ip(ip.clone())
@@ -1244,7 +1338,7 @@ impl LocalAuthority {
                 .detail("amr", amr.join(" ")),
         )?;
         if user.for_emergencies {
-            self.log(
+            self.record(
                 Event::new(user.id.to_string(), "emergency.used", Outcome::Success)
                     .tenant(user.tenant_id)
                     .target(user.id)
@@ -1264,15 +1358,15 @@ impl LocalAuthority {
     // ---- tokens --------------------------------------------------------
 
     /// Fails unless `grant` came with this `secret`, and `user` and `client`
-    /// are the ones it was made for.
+    /// are the ones it was made for. Returns the account as it is now.
     fn check_grant(
         &self,
         grant: &Grant,
         secret: &str,
         user: &User,
         client: &OAuthClient,
-    ) -> Result<(), Refusal> {
-        self.current(user)?;
+    ) -> Result<Box<User>, Refusal> {
+        let user = self.current(user)?;
         self.genuine_client(client)?;
         let fingerprint = hash::fingerprint(secret);
         if !hash::ct_eq(fingerprint.as_bytes(), grant.secret.as_bytes()) {
@@ -1285,10 +1379,10 @@ impl LocalAuthority {
         if !same {
             return Err(Refusal::forbidden("issue tokens for somebody else"));
         }
-        if !self.is_on(user) || !self.still_counts(user, grant.auth_time) {
+        if !self.is_on(&user) || !self.still_counts(&user, grant.auth_time) {
             return Err(Refusal::Expired);
         }
-        Ok(())
+        Ok(user)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1305,7 +1399,7 @@ impl LocalAuthority {
         let made_up = || Refusal::forbidden("make up a code");
         let mut grant: Grant = self.open(CODE, &grant).ok_or_else(made_up)?;
         let for_code = grant.code.take().ok_or_else(made_up)?;
-        self.check_grant(&grant, &code, &user, &client)?;
+        let user = self.check_grant(&grant, &code, &user, &client)?;
         let challenge = hash::pkce_s256(&verifier);
         if !hash::ct_eq(challenge.as_bytes(), for_code.code_challenge.as_bytes())
             || redirect_uri != for_code.redirect_uri
@@ -1314,6 +1408,9 @@ impl LocalAuthority {
         }
         if self.now() > grant.exp {
             return Err(Refusal::Expired);
+        }
+        if !self.used.first_time(&grant.secret, grant.exp, self.now()) {
+            return Err(Refusal::forbidden("use a code twice"));
         }
         grant.exp = self.now() + self.rules.read().refresh_token_ttl;
         grant.key = self.key_of(&sender)?;
@@ -1352,7 +1449,7 @@ impl LocalAuthority {
         let grant: Grant = self
             .open(REFRESH, &grant)
             .ok_or_else(|| Refusal::forbidden("make up a refresh token"))?;
-        self.check_grant(&grant, &token, &user, &client)?;
+        let user = self.check_grant(&grant, &token, &user, &client)?;
         if scopes.is_empty() || !scopes.iter().all(|s| grant.scopes.contains(s)) {
             return Err(Refusal::forbidden(
                 "give an application more than it may ask for",
@@ -1449,7 +1546,7 @@ impl LocalAuthority {
             name: user.display_name.clone().filter(|_| has(SCOPE_PROFILE)),
             email: user.email.clone().filter(|_| has(SCOPE_EMAIL)),
         });
-        self.log(
+        self.record(
             Event::new(&grant.client, "oauth.token", Outcome::Success)
                 .tenant(user.tenant_id)
                 .target(user.id)
@@ -1501,11 +1598,13 @@ impl LocalAuthority {
         let mut event = Event::new(by, "record.signed", Outcome::Success)
             .target(id)
             .detail("kind", kind)
-            .detail("changes", what);
+            .detail("changes", what)
+            // For the next start, see `Newest`.
+            .detail("serial", record.card().serial);
         if let Some(id) = asked_by {
             event = event.detail("asked_by", id);
         }
-        self.log(event)
+        self.record(event)
     }
 
     /// Nobody has a reason to touch an account that is a decoy, administrators
@@ -1514,21 +1613,26 @@ impl LocalAuthority {
         if !self.decoys.is_account(user.id) {
             return Ok(());
         }
-        self.log(
-            Self::decoy_used("account", None)
+        self.decoy_used("account", None, |event| {
+            event
                 .tenant(user.tenant_id)
                 .target(user.id)
                 .detail("username", &user.username)
-                .detail("changed_by", by),
-        )
+                .detail("changed_by", by)
+        })
     }
 
     /// [`Proof::Setup`] is good for as long as nobody can reach the server.
     fn check_setup(&self) -> Result<(), Refusal> {
-        if self.memory.lock().open {
-            return Err(Refusal::forbidden("set itself up again"));
-        }
+        self.is_starting()?;
         self.advance(Signed::Partly)
+    }
+
+    fn is_starting(&self) -> Result<(), Refusal> {
+        let open = self.memory.lock().open;
+        (!open)
+            .then_some(())
+            .ok_or_else(|| Refusal::forbidden("set itself up again"))
     }
 
     fn advance(&self, to: Signed) -> Result<(), Refusal> {
@@ -1536,9 +1640,9 @@ impl LocalAuthority {
         mark.as_mut().map_or(Ok(()), |mark| mark.advance(to))
     }
 
-    /// Who is calling an API, from their token.
+    /// Who is calling an API, from their token: with their account as it is now.
     /// [`Self::check_possession`] comes next.
-    fn check_caller(&self, caller: &Caller) -> Result<AccessClaims, Refusal> {
+    fn check_caller(&self, caller: &Caller) -> Result<(Caller, AccessClaims), Refusal> {
         let claims: AccessClaims = {
             let rules = self.rules.read();
             let expected = Validation {
@@ -1553,19 +1657,22 @@ impl LocalAuthority {
                 _ => Refusal::forbidden("make up an access token"),
             })?
         };
-        let user = &caller.user;
-        self.current(user)?;
+        let user = *self.current(&caller.user)?;
         if (user.id, user.tenant_id) != (claims.sub, claims.tid) {
             return Err(Refusal::forbidden("use somebody else's access token"));
         }
-        if !user.is_active() || !self.still_counts(user, claims.iat) {
+        if !user.is_active() || !self.still_counts(&user, claims.iat) {
             return Err(Refusal::Expired);
         }
         let genuine = |r: &Role| r.tenant_id == claims.tid && is_genuine(self.records_key(), r);
         if !caller.roles.iter().all(genuine) {
             return Err(Refusal::forbidden("use a role it made up"));
         }
-        Ok(claims)
+        let caller = Caller {
+            user,
+            ..caller.clone()
+        };
+        Ok((caller, claims))
     }
 
     /// If the token goes with a key of the application, that has signed this
@@ -1739,8 +1846,8 @@ impl LocalAuthority {
                 }
                 Ok("system".into())
             }
-            Proof::Ticket(ticket) => {
-                let ticket = self.ticket(ticket, user.id)?;
+            Proof::Ticket { ticket, flow } => {
+                let ticket = self.ticket(ticket, user.id, flow)?;
                 let password = Self::proves_password(&ticket, user, false);
                 let ok = |c: &Change| match c {
                     Change::Password => password && chosen,
@@ -1765,7 +1872,10 @@ impl LocalAuthority {
                     return Err(Refusal::Expired);
                 }
                 let password = match ticket {
-                    Some(t) => Self::proves_password(&self.ticket(t, user.id)?, user, true),
+                    Some(ticket) => {
+                        let ticket = self.ticket(ticket, user.id, &hash::fingerprint(token))?;
+                        Self::proves_password(&ticket, user, true)
+                    }
                     None => false,
                 };
                 let ok = |c: &Change| match c {
@@ -1784,14 +1894,14 @@ impl LocalAuthority {
                 Ok(user.id.to_string())
             }
             Proof::Token(caller) => {
-                let claims = self.check_caller(caller)?;
+                let (caller, claims) = &self.check_caller(caller)?;
                 if claims.has_scope(SCOPE_ACCOUNT) && user.id == claims.sub {
-                    self.check_possession(caller, &claims, &About::Own(changes))?;
-                    self.may_change_own(user, changes, caller, &claims)?;
+                    self.check_possession(caller, claims, &About::Own(changes))?;
+                    self.may_change_own(user, changes, caller, claims)?;
                 } else {
                     let about = About::Account(user.id, changes, &caller.roles);
-                    self.check_possession(caller, &claims, &about)?;
-                    self.may_administrate(user, changes, caller, &claims)?;
+                    self.check_possession(caller, claims, &about)?;
+                    self.may_administrate(user, changes, caller, claims)?;
                     if self.rules.read().admin_requires_approval
                         && changes.iter().any(Change::opens_a_door)
                     {
@@ -1805,12 +1915,12 @@ impl LocalAuthority {
                 asked_by,
                 approved_by: caller,
             } => {
-                let claims = self.check_caller(caller)?;
+                let (caller, claims) = &self.check_caller(caller)?;
                 let request: Asked = self
                     .open(APPROVAL, request)
                     .ok_or_else(|| Refusal::forbidden("make up a request"))?;
-                self.check_possession(caller, &claims, &About::Approval(&request.id))?;
-                self.may_administrate(user, changes, caller, &claims)?;
+                self.check_possession(caller, claims, &About::Approval(&request.id))?;
+                self.may_administrate(user, changes, caller, claims)?;
                 if request.by == claims.sub {
                     return Err(Refusal::forbidden("have only one administrator"));
                 }
@@ -1834,7 +1944,7 @@ impl LocalAuthority {
         if (request.user, request.by) != (user.id, asked_by.id) {
             return Err(something_else());
         }
-        self.current(asked_by)?;
+        let asked_by = self.current(asked_by)?;
         let now = self.now();
         if now.saturating_sub(request.at) >= APPROVAL_TTL_SECS
             || request.at < self.rules.read().sign_ins_since
@@ -1864,7 +1974,10 @@ impl LocalAuthority {
         claims: &AccessClaims,
     ) -> Result<(), Refusal> {
         let otp = match &caller.ticket {
-            Some(t) => self.ticket(t, user.id)?.otp,
+            Some(ticket) => {
+                let with = hash::fingerprint(&caller.token);
+                self.ticket(ticket, user.id, &with)?.otp
+            }
             None => false,
         };
         for change in changes {
@@ -1948,19 +2061,19 @@ impl LocalAuthority {
     }
 
     /// An administrator who may do this, for records other than accounts.
-    fn administrator<'a>(
+    fn administrator(
         &self,
-        proof: &'a Proof,
+        proof: &Proof,
         about: &About<'_>,
         scope: &str,
         permission: &str,
-    ) -> Result<&'a Caller, Refusal> {
+    ) -> Result<Caller, Refusal> {
         let Proof::Token(caller) = proof else {
             return Err(Refusal::forbidden("do without an administrator"));
         };
-        let claims = self.check_caller(caller)?;
-        self.check_possession(caller, &claims, about)?;
-        self.check_admin(caller, &claims, scope, permission)?;
+        let (caller, claims) = self.check_caller(caller)?;
+        self.check_possession(&caller, &claims, about)?;
+        self.check_admin(&caller, &claims, scope, permission)?;
         Ok(caller)
     }
 
@@ -1984,13 +2097,26 @@ impl LocalAuthority {
     ) -> Result<Box<User>, Refusal> {
         let (now, mut after) = (self.now(), after);
         let mut asked_by = None;
-        let (by, what) = if let Some(before) = before {
-            self.current(&before)?;
-            let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
+        let mut takes_away = false;
+        let (by, what) = if let Some(shown) = before {
+            // Saving it may have failed the last time, and the server makes the
+            // same change to an older version again.
+            let before = self.current(&shown)?;
+            let is_behind = before != shown;
+            if is_behind {
+                *after = on_top_of(&before, &shown, *after);
+            }
             after.card = before.card.clone();
+            let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
             if changes.is_empty() {
+                if is_behind && !is_genuine(self.records_key(), &*after) {
+                    return self.catch_up(after);
+                }
                 return Ok(after);
             }
+            // If nobody has used an account, but then somebody does, it stays on.
+            takes_away =
+                changes.iter().any(Change::takes_away) && !changes.contains(&Change::Unused);
             let by = self.may_change(&before, &after, &changes, &proof)?;
             match &proof {
                 Proof::Token(_) => self.look_out_for_decoys(&before, &by)?,
@@ -2006,16 +2132,22 @@ impl LocalAuthority {
             (by, names.join(", "))
         } else if matches!(proof, Proof::Setup) {
             self.check_setup()?;
+            after.card = Card::default();
             ("system".into(), "signed as it was found".into())
         } else {
             let (scope, permission) = (SCOPE_ADMIN_USERS, builtin::USERS_WRITE);
-            let about = About::New("users", after.id.to_string());
-            let caller = self.administrator(&proof, &about, scope, permission)?;
+            let caller = self.administrator(&proof, &About::New("users"), scope, permission)?;
             if after.tenant_id != caller.user.tenant_id || !records::is_blank(&after) {
                 return Err(Refusal::forbidden(
                     "create an account that is more than new",
                 ));
             }
+            // Nobody else has this ID, and it is as new as it says.
+            let is_decoy = self.decoys.is_account(after.id);
+            let id = is_decoy.then(|| self.decoys.account());
+            after.id = id.unwrap_or_else(UserId::generate);
+            (after.created_at, after.updated_at) = (now, now);
+            after.card = Card::default();
             (caller.user.id.to_string(), "created".into())
         };
         let context = password_context(after.id);
@@ -2025,11 +2157,27 @@ impl LocalAuthority {
         if let Some(previous) = &mut after.previous_password {
             self.seal_hash(&context, &mut previous.hash)?;
         }
-        records::sign(&self.records, &mut *after, now);
+        self.sign_user(&mut after);
         if !matches!(proof, Proof::Setup) {
             self.log_change_for(by, asked_by, &*after, &what)?;
         }
+        if takes_away {
+            self.memory.lock().newest.has_taken_away(&after);
+        }
         Ok(after)
+    }
+
+    /// The store has a version of `user` from before something was taken away,
+    /// going by the audit log.
+    fn catch_up(&self, mut user: Box<User>) -> Result<Box<User>, Refusal> {
+        self.sign_user(&mut user);
+        self.log_change("system".into(), &*user, "taken away before")?;
+        self.memory.lock().newest.has_taken_away(&user);
+        Ok(user)
+    }
+
+    pub(super) fn unsaved(&self) -> Result<Vec<UserId>, Refusal> {
+        Ok(self.memory.lock().newest.take_unsaved())
     }
 
     pub(super) fn ask_for_change(
@@ -2041,11 +2189,11 @@ impl LocalAuthority {
         let Proof::Token(caller) = proof else {
             return Err(Refusal::forbidden("do without an administrator"));
         };
-        self.current(&user)?;
+        let user = self.current(&user)?;
         let (now, mut after) = (self.now(), user.clone());
         change.apply(&mut after, now);
         let changes = records::changes(&user, &after, now).map_err(Refusal::forbidden)?;
-        let claims = self.check_caller(&caller)?;
+        let (caller, claims) = self.check_caller(&caller)?;
         let about = About::Account(user.id, &changes, &caller.roles);
         self.check_possession(&caller, &claims, &about)?;
         self.may_administrate(&user, &changes, &caller, &claims)?;
@@ -2073,8 +2221,8 @@ impl LocalAuthority {
     }
 
     pub(super) fn saved(&self, user: Box<User>) -> Result<(), Refusal> {
-        self.current(&user)?;
-        self.memory.lock().latest.insert(user.id, user.card.serial);
+        self.genuine_user(&user)?;
+        self.memory.lock().newest.note_saved(&user);
         Ok(())
     }
 
@@ -2084,8 +2232,7 @@ impl LocalAuthority {
             None
         } else {
             let (scope, permission) = (SCOPE_ADMIN_ROLES, builtin::ROLES_WRITE);
-            let about = About::New("roles", role.id.to_string());
-            let caller = self.administrator(&proof, &about, scope, permission)?;
+            let caller = self.administrator(&proof, &About::New("roles"), scope, permission)?;
             let tenant = caller.user.tenant_id;
             let wanted = role.permissions.iter();
             if role.tenant_id != tenant
@@ -2095,8 +2242,11 @@ impl LocalAuthority {
                     "reach further than an administrator may",
                 ));
             }
+            // Nobody has this one yet.
+            (role.id, role.created_at) = (RoleId::generate(), self.now());
             Some(caller.user.id.to_string())
         };
+        role.card = Card::default();
         records::sign(&self.records, &mut role, self.now());
         if let Some(by) = by {
             self.log_change(by, &role, "created")?;
@@ -2117,7 +2267,7 @@ impl LocalAuthority {
             let (scope, permission) = (SCOPE_ADMIN_CLIENTS, builtin::CLIENTS_WRITE);
             let about = match &before {
                 Some(before) => About::Client(&before.client_id),
-                None => About::New("clients", after.client_id.clone()),
+                None => About::New("clients"),
             };
             let caller = self.administrator(&proof, &about, scope, permission)?;
             let what = match &before {
@@ -2144,15 +2294,30 @@ impl LocalAuthority {
             if after.tenant_id != caller.user.tenant_id {
                 return Err(Refusal::forbidden("reach into another organisation"));
             }
+            if before.is_none() {
+                // Another one of this name would send people somewhere else.
+                after.client_id = format!("c_{}", b64::encode(*random::bytes::<16>()));
+                after.created_at = self.now();
+            }
             Some((caller.user.id.to_string(), what))
         };
         let context = client_context(&after.client_id);
         if let ClientKind::Confidential { secret_hash } = &mut after.kind {
             self.seal_hash(&context, secret_hash)?;
         }
+        if before.is_none() {
+            after.card = Card::default();
+        }
+        let least = self.memory.lock().newest.secret_since(&after.client_id);
+        after.card.serial = after.card.serial.max(least);
         records::sign(&self.records, &mut after, self.now());
         if let Some((by, what)) = by {
             self.log_change(by, &after, what)?;
+        }
+        if before.is_some() {
+            let serial = after.card.serial;
+            let newest = &mut self.memory.lock().newest;
+            newest.has_new_secret(&after.client_id, serial);
         }
         Ok(after)
     }
@@ -2187,6 +2352,22 @@ impl LocalAuthority {
         Ok(claims)
     }
 
+    pub(super) fn nothing_to_sign(&self) -> Result<(), Refusal> {
+        self.is_starting()?;
+        self.advance(Signed::Completely)
+    }
+
+    pub(super) fn was_created(&self, entry: String) -> Result<bool, Refusal> {
+        self.is_starting()?;
+        Ok(self.configured.lock().has(&entry))
+    }
+
+    pub(super) fn note_created(&self, entry: String) -> Result<(), Refusal> {
+        self.is_starting()?;
+        let noted = self.configured.lock().add(entry);
+        noted.map_err(|e| Refusal::Failed(e.to_string()))
+    }
+
     pub(super) fn open_for_business(&self) -> Result<(), Refusal> {
         self.advance(Signed::Completely)?;
         self.memory.lock().open = true;
@@ -2217,6 +2398,33 @@ fn how(ticket: &Ticket) -> Vec<String> {
 mod tests {
     use super::*;
     use iams_core::{RoleId, TenantId};
+
+    #[test]
+    fn a_mark_that_was_cut_short_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark");
+        let open = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut options = File::options();
+            let file = options.read(true).append(true).open(&path).unwrap();
+            Mark::read(file).unwrap()
+        };
+        let (partly, completely) = (Mark::PARTLY, Mark::COMPLETELY);
+        assert_eq!(open("").signed(), Signed::NotYet);
+        assert_eq!(open("").in_new_folder().signed(), Signed::NewFolder);
+        // As earlier versions have written it.
+        let text = format!("{partly}\n{completely}\n");
+        assert_eq!(open(&text).signed(), Signed::Completely);
+        assert_eq!(open(&text).in_new_folder().signed(), Signed::Completely);
+
+        let half = format!("{partly}\n{}", &completely[..20]);
+        let mut mark = open(&half);
+        assert_eq!(mark.signed(), Signed::Partly);
+        mark.advance(Signed::Completely).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&half), "{text}");
+        assert_eq!(open(&text).signed(), Signed::Completely);
+    }
 
     /// A signed request names a method and an address. What the keeper does
     /// for it must be what the API does there.
@@ -2274,9 +2482,9 @@ mod tests {
         let subject = |changes| About::Account(user, changes, &roles).subject();
         assert_ne!(subject(&one), subject(&other));
 
-        let new = About::New("users", "1".into());
+        let new = About::New("users");
         assert!(new.is_at("/admin/v1/users") && !new.is_at("/admin/v1/roles"));
-        assert_ne!(new.subject(), About::New("users", "2".into()).subject());
+        assert_eq!(new.subject(), "", "good for one, whatever it is");
         let client = About::Client("shop");
         assert!(client.is_at("/admin/v1/clients/shop/rotate-secret"));
         assert!(!client.is_at("/admin/v1/clients/shop2/rotate-secret"));

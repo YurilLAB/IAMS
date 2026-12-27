@@ -118,8 +118,10 @@ export IAMS_DATABASE_URL='postgres://iams:secret@db.internal/iams?sslmode=requir
 iams serve -c iams.toml     # applies schema migrations on start
 ```
 
-Run several instances against one database by giving them the same `data_dir`
-key material (`master.key` and `signing/`); each instance keeps its own audit log.
+Run several instances against one database by giving each a `data_dir` of its own with
+copies of `master.key` and `signing/`, and nothing else in it. Each keeps its own audit log.
+Start the first one alone: it creates what is in the configuration file. An instance that
+finds a database in use creates and signs nothing.
 
 ### Passkeys
 
@@ -548,7 +550,9 @@ library. On Linux, IAMS gives up in advance what an intruder would want to use:
 - **Writing to the store gives nobody any rights.** Accounts, roles and
   applications are signed by the key keeper. It signs changes only for their
   owner or an administrator who may make them. Anything else in the store is
-  ignored and recorded as `system.record_refused`.
+  ignored and recorded as `system.record_refused`, and so is a genuine record in the
+  place of another one. Accounts that were disabled don't come back with an old copy, and
+  those that were taken out of the store don't come back with their first password.
 - **A stolen store or backup is no use for guessing passwords.** The hashes in it
   are encrypted with a key that is kept elsewhere, in `data/master.key`. Never
   keep the two in the same backup.
@@ -556,7 +560,9 @@ library. On Linux, IAMS gives up in advance what an intruder would want to use:
   or run code it brought along, open further ports, or connect to TCP ports
   other than the ones your settings call for. Of the data folder, it can only
   replace the file store. If it crashes or is killed, the audit log says so
-  (`system.stop` with the outcome `failure`).
+  (`system.stop` with the outcome `failure`). What it writes to the system's log
+  goes through the key keeper and begins with `[server]`. Lines without that are from
+  the key keeper itself, so an intruder can't make them up.
 
 This is on by default and needs no set-up. See what holds on your machine, as
 the same user as the server:
@@ -675,6 +681,19 @@ master key, IAMS ignores what is in it. `iams sign-records` lists those accounts
 roles and applications; with `--accept` it signs them. Stop IAMS first: only one
 process at a time writes to the audit log.
 
+It also lists what IAMS has created from the configuration file and can't find any more
+(`missing`). That is never created again by itself, because somebody who can write to the
+store could get an account back that way, with the password from the file. IAMS warns at
+every start (`system.record_missing`). If you have started over with an empty database,
+`--accept` creates everything again. If you have removed something for good, take it out of
+the configuration file, too.
+
+**What a restored store doesn't bring back:** accounts that were disabled since the
+backup, sign-ins that were ended, and roles that were taken away. IAMS finds them in
+`data/audit.jsonl` and brings the store up to date within seconds. Passwords, passkeys and
+authenticator apps are as they were at the time of the backup. If you replaced the secret of
+an application since then, replace it once more: the old one is refused.
+
 If you restore a store that is more than a few weeks old, also delete
 `data/unused.since` before you start IAMS. Otherwise it goes by the old dates, and switches
 off people who were there only yesterday.
@@ -689,7 +708,12 @@ off people who were there only yesterday.
 2. **The first start signs every account, role and application as it finds
    them** and encrypts the password hashes. Have a look at who is in there
    first: it can't tell an account that an intruder made last month from a real
-   one. Going back to v0.2 afterwards takes the backup.
+   one. Going back to v0.2 afterwards takes the backup. It does this only if the audit
+   log of v0.2 is still in `data_dir`. Without it, for example after moving to
+   another machine or in a container without a volume, IAMS says that it ignores what is
+   in the store: use `iams sign-records --accept` once. With several instances, only the
+   first one that you start signs something. `system.records_signed` in the audit log, and in
+   the mail to the `security_contacts`, should come once.
 3. **Everybody signs in again once.** Sessions from before can't be checked by the
    new rules.
 4. **Administrators need a passkey or an authenticator app** to use the admin
@@ -739,6 +763,15 @@ off people who were there only yesterday.
     after it, and with `[email]` everybody concerned is told a week before. Is there an account
     that has to work without ever being used? See
     [Accounts that nobody uses](#accounts-that-nobody-uses).
+21. **Everything from the configuration file is created once.** What is there at the first start
+    of this version counts as created. If you remove an account, a role or an application from
+    the store later and want it back, use `iams sign-records --accept`.
+22. **A container needs its volume for `data_dir`.** If it only gets the keys from elsewhere,
+    it goes on working with a database that is in use, but creates nothing that you add to the
+    configuration file, and doesn't know who was disabled before it started.
+23. Lines of the server in the system's log now begin with `[server]`. If something of yours
+    looks for lines of IAMS at the beginning, adapt it. A server that has lost its key keeper
+    ends with the exit status 3.
 
 ### Connect an application
 
@@ -831,7 +864,7 @@ iams check-isolation  -c iams.toml   try what an intruder in the server would tr
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files
 iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
-iams sign-records     -c iams.toml   show what is in the store without a signature (--accept: sign it)
+iams sign-records     -c iams.toml   show what is in the store without a signature, and what is missing (--accept: sign and create it)
 ```
 
 ## Project layout

@@ -41,8 +41,8 @@ use iams_audit::{Event, Outcome};
 use iams_core::model::{Card, ClientKind, OAuthClient, Opening, Role, User, UserStatus};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
+use iams_crypto::Secret;
 use iams_crypto::issued::Kind;
-use iams_crypto::{Secret, b64, random};
 use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::Proof;
 use iams_oidc::bearer::Authenticated;
@@ -630,7 +630,6 @@ async fn create_client(
         ));
     }
     let name = validate::display_text("name", &req.name).map_err(bad)?;
-    let client_id = format!("c_{}", b64::encode(*random::bytes::<16>()));
     let (kind, secret) = if req.public {
         (ClientKind::Public, None)
     } else {
@@ -643,7 +642,8 @@ async fn create_client(
         )
     };
     let client = OAuthClient {
-        client_id: client_id.clone(),
+        // The authority finds one.
+        client_id: String::new(),
         tenant_id: admin.tenant(),
         name: name.clone(),
         kind,
@@ -657,6 +657,7 @@ async fn create_client(
         .authority
         .change_client(None, client, admin.proof(None, None))
         .map_err(ProviderError::from)?;
+    let client_id = client.client_id.clone();
     s.provider.store.create_client(client).await?;
     s.provider.record(
         admin

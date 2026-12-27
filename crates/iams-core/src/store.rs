@@ -53,6 +53,17 @@ pub enum Redemption<T> {
     Missing,
 }
 
+/// Some of the accounts that nobody uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleUsers {
+    /// Each with the ID that the store has it under. Somebody who changes the
+    /// store may have put a copy of one in the place of another.
+    pub users: Vec<(UserId, User)>,
+    /// To go on after, if there was anything: also when nothing of it was good
+    /// for `users`.
+    pub last: Option<UserId>,
+}
+
 /// Persistence for everything IAMS needs.
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
@@ -118,7 +129,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         then: u64,
         after: Option<UserId>,
         most: usize,
-    ) -> Result<Vec<User>, StoreError>;
+    ) -> Result<IdleUsers, StoreError>;
 
     // ---- roles ---------------------------------------------------------
     /// Insert a role. Names are unique per tenant.

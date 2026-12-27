@@ -58,10 +58,11 @@ impl Provider {
             if c.tid != client.tenant_id {
                 return Ok(inactive());
             }
-            let user =
-                self.store.user(c.sub).await?.filter(|u| {
-                    u.is_active() && u.tenant_id == c.tid && self.still_counts(u, c.iat)
-                });
+            let user = self.store.user(c.sub).await?.filter(|u| {
+                (u.id, u.tenant_id) == (c.sub, c.tid)
+                    && u.is_active()
+                    && self.still_counts(u, c.iat)
+            });
             let Some(user) = user else {
                 return Ok(inactive());
             };
@@ -91,11 +92,9 @@ impl Provider {
                 && !rt.consumed
                 && !rt.revoked
                 && self.now() < rt.expires_at;
-            let user_ok = self
-                .store
-                .user(rt.user_id)
-                .await?
-                .is_some_and(|u| u.is_active() && u.tenant_id == rt.tenant_id);
+            let user_ok = self.store.user(rt.user_id).await?.is_some_and(|u| {
+                (u.id, u.tenant_id) == (rt.user_id, rt.tenant_id) && u.is_active()
+            });
             if usable && user_ok {
                 return Ok(json!({
                     "active": true,

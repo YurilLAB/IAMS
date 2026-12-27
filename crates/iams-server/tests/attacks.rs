@@ -5,17 +5,21 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use iams_audit::Record;
-use iams_core::model::User;
+use iams_core::model::{Browser, User, UserStatus};
+use iams_core::policy::LockoutPolicy;
+use iams_core::{Clock, LoginGate};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
 use iams_oidc::defence::NewBrowserCode;
 use iams_server::limits::is_unknown_proxy;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 const HOME: &str = "203.0.113.9";
 const SOMEWHERE: &str = "198.51.100.7";
@@ -293,4 +297,46 @@ async fn ordinary_accounts_are_no_decoys() {
     let decoys = iams_oidc::authority::decoy::Decoys::new(DECOYS.into());
     let all: Vec<User> = t.store.list_users(t.tenant).await.unwrap();
     assert!(all.iter().all(|u| !decoys.is_account(u.id)));
+}
+
+/// Every password that somebody tries changes the account. That doesn't get in
+/// the way of whoever wants to disable it, just when it is being used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_in_use_can_be_changed_and_disabled() {
+    let t = setup().await;
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
+    let bob = user_id(&t, "bob").await;
+    let mut intruders = tokio::task::JoinSet::new();
+    let turns = Arc::new(Semaphore::new(0));
+    for _ in 0..2 {
+        let (store, id, now) = (t.store.clone(), bob.parse().unwrap(), t.clock.now());
+        let turns = turns.clone();
+        intruders.spawn(async move {
+            let policy = LockoutPolicy::default();
+            loop {
+                turns.acquire().await.unwrap().forget();
+                let gate = store.reserve_login_attempt(id, Browser::New, now, &policy);
+                assert_eq!(gate.await.unwrap(), LoginGate::Reserved);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let done = store.release_login_attempt(id, Browser::New);
+                done.await.unwrap();
+            }
+        });
+    }
+    let change = async |method, what: &str, body| {
+        // As many as fit into one request, but not without end on a slow machine.
+        turns.forget_permits(10);
+        turns.add_permits(10);
+        let path = format!("/admin/v1/users/{bob}/{what}");
+        let r = send(&t, api(method, &path, &admin, body)).await;
+        assert!(r.status.is_success(), "{}", r.body);
+    };
+    for n in 0..20 {
+        let email = json!({ "email": format!("bob{n}@acme.example") });
+        change(Method::PUT, "email", Some(email)).await;
+    }
+    change(Method::POST, "disable", None).await;
+    assert!(intruders.try_join_next().is_none(), "they are still at it");
+    let bob = t.store.user(bob.parse().unwrap()).await.unwrap().unwrap();
+    assert_eq!(bob.status, UserStatus::Disabled);
 }

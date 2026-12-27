@@ -23,7 +23,7 @@ use crate::model::{
     Tenant, User,
 };
 use crate::policy::LockoutPolicy;
-use crate::store::{LoginGate, Redemption, Store, StoreError};
+use crate::store::{IdleUsers, LoginGate, Redemption, Store, StoreError};
 
 /// Codes are kept this long past expiry so a late replay is still detected.
 const CODE_REPLAY_WINDOW: u64 = 10 * 60;
@@ -303,12 +303,16 @@ impl Store for MemoryStore {
         then: u64,
         after: Option<UserId>,
         most: usize,
-    ) -> Result<Vec<User>, StoreError> {
+    ) -> Result<IdleUsers, StoreError> {
         let durable = self.durable.read();
-        let idle = durable.users.values().filter(|u| u.is_idle_since(then));
-        let mut idle: Vec<&User> = idle.filter(|u| Some(u.id) > after).collect();
-        idle.sort_by_key(|u| u.id);
-        Ok(idle.into_iter().take(most).cloned().collect())
+        let idle = durable.users.iter().filter(|(_, u)| u.is_idle_since(then));
+        let mut idle: Vec<_> = idle.filter(|(id, _)| Some(**id) > after).collect();
+        idle.sort_by_key(|(id, _)| **id);
+        idle.truncate(most);
+        Ok(IdleUsers {
+            last: idle.last().map(|(id, _)| **id),
+            users: idle.into_iter().map(|(id, u)| (*id, u.clone())).collect(),
+        })
     }
 
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {

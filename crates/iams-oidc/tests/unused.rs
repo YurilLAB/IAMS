@@ -417,6 +417,9 @@ async fn nobody_is_switched_off_who_has_just_come_back() {
             }
             assert_eq!(user.status, UserStatus::Unused);
         }
+        // Versions are numbered by the second, and `put_user` doesn't know of
+        // those that were signed in this one.
+        pass(&h, 60);
         let mut on = user;
         Opening::Enable.apply(&mut on, h.clock.now());
         h.put_user(on).await;

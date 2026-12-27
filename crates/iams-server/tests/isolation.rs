@@ -10,8 +10,10 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt, chown};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -389,6 +391,12 @@ impl Reply {
 impl Running {
     fn log(&self) -> String {
         fs::read_to_string(&self.log).unwrap()
+    }
+
+    /// What the server says gets into the log through the keeper, which takes a
+    /// moment.
+    fn says(&self, text: &str) {
+        wait_for(text, || self.log().contains(text).then_some(()));
     }
 
     fn keeper(&self) -> u32 {
@@ -909,7 +917,7 @@ fn list_is_replaced(old_kernel: bool, limited: Option<&str>) {
         site.account("/password", &token, &body).ok()
     };
     assert!(!change());
-    assert!(running.log().contains(refusal), "{}", running.log());
+    running.says(refusal);
     running.stop();
     // Folders are looked up when the server starts, so now it can.
     let _running = site.start();
@@ -992,8 +1000,8 @@ fn the_end_of_one_process_is_noticed_by_the_other() {
     let keeper = running.keeper().to_string();
     let killed = Command::new("kill").args(["-KILL", &keeper]).status();
     assert!(killed.unwrap().success());
-    assert_eq!(running.ended().code(), Some(1));
-    assert!(running.log().contains("lost the key keeper"));
+    // It can't say so in the log, which goes through the keeper.
+    assert_eq!(running.ended().code(), Some(3));
 
     // Service managers send this to both. Only the server listens to it.
     let mut running = site.start();
@@ -1008,6 +1016,144 @@ fn the_end_of_one_process_is_noticed_by_the_other() {
     assert_eq!(site.count("system.stop", "success"), stops + 1);
     let (ok, said) = site.run(&["audit", "verify"]);
     assert!(ok, "{said}");
+}
+
+/// Start it with a system log that can be hung up, like that of a service.
+fn start_with_a_socket(site: &Site) -> (Running, UnixStream) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mut command = site.command(&["serve"]);
+    command.stdout(Stdio::null()).stderr(OwnedFd::from(theirs));
+    let child = command.spawn().unwrap();
+    drop(command);
+    let running = Running {
+        child,
+        log: site.file("log", ""),
+    };
+    let reader = ours.try_clone().unwrap();
+    let mut lines = BufReader::new(reader).lines().map_while(Result::ok);
+    assert!(lines.any(|l| l.contains("IAMS listening")));
+    std::thread::spawn(move || lines.for_each(drop));
+    (running, ours)
+}
+
+/// An intruder would like that.
+#[test]
+fn an_alarm_is_on_record_when_nobody_reads_the_system_log() {
+    let site = Site::new("", QUICK);
+    let (ok, said) = site.run(&["decoy", "secret", "--place", "old-wiki"]);
+    assert!(ok, "{said}");
+    let secret = said.lines().find(|l| l.len() > 40 && !l.contains(' '));
+    let secret = secret.expect(&said).to_string();
+    let form = "content-type: application/x-www-form-urlencoded\r\n";
+    let used = format!("grant_type=refresh_token&client_id=app&refresh_token={secret}");
+    let (running, log) = start_with_a_socket(&site);
+    for n in 1..=3 {
+        site.send("POST", "/token", form, &used);
+        assert_eq!(site.count("decoy.used", "denied"), n);
+        // From now on, every line is an error.
+        log.shutdown(Shutdown::Both).unwrap();
+    }
+    site.sign_in(PASSWORD, None).unwrap();
+    running.signal("-TERM");
+    let mut running = running;
+    assert!(running.ended().success());
+    assert_eq!(site.count("system.stop", "success"), 1);
+}
+
+#[test]
+fn the_end_is_on_record_when_nobody_reads_the_system_log() {
+    let site = Site::new("", QUICK);
+    let (mut running, log) = start_with_a_socket(&site);
+    let keeper = running.keeper();
+    log.shutdown(Shutdown::Both).unwrap();
+    running.signal("-KILL");
+    running.ended();
+    gone(keeper);
+    assert_eq!(site.count("system.stop", "failure"), 1);
+}
+
+/// It could close that for the keeper as well, or write in its name.
+#[test]
+fn the_server_does_not_have_the_system_log() {
+    let site = Site::new("", QUICK);
+    let running = site.start();
+    let log = running.log();
+    let line = |text: &str| log.lines().find(|l| l.contains(text)).unwrap();
+    assert!(line("IAMS listening").starts_with("[server] "));
+    assert!(!line("audit log verified").contains("[server]"));
+    // Only root can look into them.
+    if root() {
+        let output = |process: u32, name: &str| {
+            let link = fs::read_link(format!("/proc/{process}/fd/{name}")).unwrap();
+            link.to_str().unwrap().to_string()
+        };
+        assert!(output(running.keeper(), "2").ends_with("/log"));
+        let server = running.child.id();
+        for entry in fs::read_dir(format!("/proc/{server}/fd")).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let link = output(server, &name);
+            assert!(!link.ends_with("/log"), "{name} is {link}");
+        }
+        assert_eq!(output(server, "0"), "/dev/null");
+        assert!(output(server, "1").starts_with("pipe:"));
+        assert_eq!(output(server, "1"), output(server, "2"));
+    }
+    running.stop();
+}
+
+/// A disk that is full for a while leaves half a line in the audit log. So does
+/// a power failure.
+#[test]
+fn a_full_disk_does_not_break_the_audit_log() {
+    const LIMIT: u64 = 8 * 1024;
+    let site = Site::new("", &format!("{QUICK}\nrate_limit_per_minute = 0"));
+    // No file may be larger than that, which is what a full disk looks like.
+    let command = site.command(&["serve"]);
+    let mut limited = Command::new("bash");
+    limited
+        .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .current_dir(site.dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if root() {
+        limited.uid(ORDINARY_USER).gid(ORDINARY_USER);
+    }
+    let mut child = limited.spawn().unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut lines = lines.map_while(Result::ok);
+    assert!(lines.any(|l| l.contains("IAMS listening")));
+    std::thread::spawn(move || lines.for_each(drop));
+    let running = Running {
+        child,
+        log: site.file("log", ""),
+    };
+    let audit = site.data().join("audit.jsonl");
+    let size = || fs::metadata(&audit).unwrap().len();
+    for n in 0.. {
+        assert!(n < 100, "{} bytes", size());
+        if size() >= LIMIT {
+            break;
+        }
+        // Whatever can't be recorded doesn't happen.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            site.sign_in_to("app", "iams:account", &format!("nobody{n}"), NEW, None)
+        }));
+    }
+    drop(running);
+    assert!(!fs::read_to_string(&audit).unwrap().ends_with('\n'));
+
+    // There is space again.
+    let (ok, said) = site.run(&["audit", "verify"]);
+    let note = "1 record(s) could not be written completely";
+    assert!(ok && said.contains(note), "{said}");
+    let running = site.start();
+    assert!(running.log().contains(note), "{}", running.log());
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok && said.contains(note), "{said}");
 }
 
 #[test]
@@ -1153,6 +1299,7 @@ fn what_an_older_version_left_is_signed_once() {
     };
     tamper(&site, unsigned);
     fs::remove_file(&mark).unwrap();
+    fs::remove_file(site.path("data/config.created")).unwrap();
 
     let running = site.start();
     let said = "signing 1 account(s), 1 role(s) and 1 application(s)";
@@ -1160,6 +1307,8 @@ fn what_an_older_version_left_is_signed_once() {
     site.sign_in(PASSWORD, None).unwrap();
     running.stop();
     assert_eq!(site.count("system.records_signed", "success"), 1);
+    // It has been there since then.
+    assert_eq!(site.count("system.record_missing", "failure"), 0);
     tamper(&site, |store| {
         for kind in KINDS {
             assert_ne!(the(store, kind)["card"]["signature"], "", "{kind}");
@@ -1224,6 +1373,293 @@ fn what_somebody_else_wrote_into_the_store_is_ignored() {
     running.stop();
     let (ok, said) = site.run(&["audit", "verify"]);
     assert!(ok, "{said}");
+}
+
+/// Somebody who can change the store takes accounts out of it, to have them
+/// back with the passwords from the configuration file.
+#[test]
+fn what_the_configuration_created_does_not_come_back() {
+    let site = Site::new("", QUICK);
+    let running = site.start();
+    assert_eq!(site.count("system.record_created", "success"), 4);
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    let change = json!({ "current_password": PASSWORD, "new_password": NEW });
+    assert!(site.account("/password", &token, &change).ok());
+    running.stop();
+    let missing = || site.count("system.record_missing", "failure");
+    let is_gone = |missing_now: usize| {
+        let before = missing();
+        let running = site.start();
+        site.sign_in(PASSWORD, None).unwrap_err();
+        assert!(running.log().contains("not created again unless you run"));
+        running.stop();
+        assert_eq!(missing() - before, missing_now);
+    };
+    let mut genuine = Value::Null;
+    tamper(&site, |store| genuine = store.clone());
+
+    // A name is enough.
+    tamper(&site, |store| the(store, "users")["username"] = json!("x"));
+    is_gone(1);
+    tamper(&site, |store| {
+        *store = genuine.clone();
+        the(store, "tenants")["slug"] = json!("x");
+    });
+    is_gone(1);
+    tamper(&site, |store| {
+        *store = genuine.clone();
+        for kind in ["users", "roles"] {
+            store[kind].as_object_mut().unwrap().clear();
+        }
+    });
+    is_gone(2);
+
+    // Whoever wants them back can have them.
+    let (ok, said) = site.run(&["sign-records"]);
+    assert!(
+        ok && said.contains("missing      account acme/alice"),
+        "{said}"
+    );
+    is_gone(2);
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(ok && said.contains("ok: created 2"), "{said}");
+    let before = missing();
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    assert_eq!(missing(), before);
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
+/// What is new in the configuration file is created, also after an update from
+/// a version that has not written down what was there before.
+#[test]
+fn what_is_new_in_the_configuration_is_created() {
+    let mut site = Site::new("", QUICK);
+    site.start().stop();
+    fs::remove_file(site.path("data/config.created")).unwrap();
+    site.more = format!(
+        "[[tenants.users]]\nusername = \"bob\"\nroles = [\"reader\"]\npassword_hash = {}\n",
+        plain_hash(NEW)
+    );
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    let sign_in = || site.sign_in_to("app", "iams:account", "bob", NEW, None);
+    sign_in().unwrap();
+    running.stop();
+    assert_eq!(site.count("system.record_created", "success"), 5);
+    assert_eq!(site.count("system.record_missing", "failure"), 0);
+    // What was there before doesn't come back either.
+    tamper(&site, |store| {
+        let all = store["users"].as_object_mut().unwrap();
+        all.retain(|_, user| user["username"] == "bob");
+    });
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap_err();
+    sign_in().unwrap();
+    running.stop();
+    assert_eq!(site.count("system.record_created", "success"), 5);
+    assert_eq!(site.count("system.record_missing", "failure"), 1);
+}
+
+/// An update signs everything, and that is worth a look.
+#[test]
+fn whoever_looks_after_it_hears_what_happens_to_the_store() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]\n";
+    let more = format!("{QUICK}\n{}{contacts}", email(smtp));
+    let site = Site::new("", &more);
+    site.start().stop();
+    tamper(&site, |store| {
+        for kind in KINDS {
+            the(store, kind).remove("card").unwrap();
+        }
+    });
+    fs::remove_file(site.path("data/records.signed")).unwrap();
+    let mail = |words: &str| {
+        wait_for("mail", || {
+            let all = inbox.lock().unwrap();
+            let mut all = all.iter().map(|m| m.replace("=\n", "").replace('\n', " "));
+            all.find(|m| m.contains("To: it@acme.example") && m.contains(words))
+        });
+    };
+    let running = site.start();
+    mail("1 accounts, 1 roles, 1 applications");
+    running.stop();
+    tamper(&site, |store| {
+        store["users"].as_object_mut().unwrap().clear();
+    });
+    let running = site.start();
+    mail("account acme/alice");
+    running.stop();
+}
+
+/// The first start often shows what is wrong with the configuration file.
+#[test]
+fn a_first_start_that_failed_can_be_repeated() {
+    let mut site = Site::new("", QUICK);
+    let bob = |role: &str| {
+        let hash = plain_hash(NEW);
+        format!(
+            "[[tenants.users]]\nusername = \"bob\"\nroles = [{role:?}]\npassword_hash = {hash}\n"
+        )
+    };
+    site.more = bob("raeder");
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    running.says("error: bootstrap: user bob: unknown role raeder");
+    drop(running);
+    assert_eq!(site.count("system.stop", "failure"), 0, "it hasn't begun");
+    site.more = bob("reader");
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    site.sign_in_to("app", "iams:account", "bob", NEW, None)
+        .unwrap();
+    running.stop();
+    assert_eq!(site.count("system.record_missing", "failure"), 0);
+}
+
+/// Everything but the keys and the store, as if this were another machine.
+fn forget_the_folder(site: &Site) {
+    for entry in fs::read_dir(site.data()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && !path.ends_with("master.key") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// A second instance gets a folder with the keys and nothing more, and a
+/// container without a volume starts like that every time.
+#[test]
+fn a_new_folder_works_with_a_store_that_is_in_use() {
+    let site = Site::new("", QUICK);
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    let change = json!({ "current_password": PASSWORD, "new_password": NEW });
+    assert!(site.account("/password", &token, &change).ok());
+    running.stop();
+    for _ in 0..2 {
+        forget_the_folder(&site);
+        let running = site.start();
+        assert!(!running.log().contains("ERROR"), "{}", running.log());
+        site.sign_in(NEW, None).unwrap();
+        running.stop();
+        for action in ["records_signed", "record_created", "record_missing"] {
+            let action = format!("system.{action}");
+            let events = site.events().into_iter();
+            assert_eq!(events.filter(|e| e["action"] == *action).count(), 0);
+        }
+    }
+}
+
+/// Somebody can write to the store, and waits until such an instance starts.
+#[test]
+fn a_new_folder_does_not_sign_what_an_intruder_left() {
+    let site = Site::new("", QUICK);
+    site.start().stop();
+    tamper(&site, |store| {
+        the(store, "users")["password_hash"] = plain_hash(NEW);
+        // Otherwise the genuine ones would show that something is wrong.
+        for kind in KINDS {
+            the(store, kind).remove("card").unwrap();
+        }
+    });
+    forget_the_folder(&site);
+    // Nor does it take the folder for an old one the second time.
+    for _ in 0..2 {
+        let running = site.start();
+        assert!(running.log().contains("was not written by IAMS"));
+        running.stop();
+        assert_eq!(site.count("system.records_signed", "success"), 0);
+        tamper(&site, |store| {
+            for kind in KINDS {
+                let card = the(store, kind).get("card");
+                let signature = card.and_then(|c| c["signature"].as_str());
+                assert_eq!(signature.unwrap_or_default(), "", "{kind}");
+            }
+        });
+    }
+    // Nor does it create an account that was taken away before.
+    let mut whole = Value::Null;
+    tamper(&site, |store| {
+        whole = store.clone();
+        store["users"].as_object_mut().unwrap().clear();
+    });
+    forget_the_folder(&site);
+    for _ in 0..2 {
+        let running = site.start();
+        assert!(running.log().contains("iams sign-records --accept"));
+        running.stop();
+        tamper(&site, |store| {
+            assert_eq!(store["users"].as_object().unwrap().len(), 0);
+        });
+    }
+    assert_eq!(site.count("system.record_missing", "failure"), 2);
+    assert_eq!(site.count("system.record_created", "success"), 0);
+
+    // It is for people to decide.
+    tamper(&site, |store| *store = whole);
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(ok && said.contains("ok: signed 1 account(s)"), "{said}");
+    let running = site.start();
+    site.sign_in(NEW, None).unwrap();
+    running.stop();
+}
+
+/// By then, there is something in the audit log, as in a folder of an earlier
+/// version.
+#[test]
+fn a_new_folder_stays_new_when_the_first_start_fails() {
+    let mut site = Site::new("", QUICK);
+    site.start().stop();
+    tamper(&site, |store| {
+        for kind in KINDS {
+            the(store, kind).remove("card").unwrap();
+        }
+        store["clients"].as_object_mut().unwrap().clear();
+    });
+    forget_the_folder(&site);
+    site.folder("list");
+    let list = site.file("list/damaged", "not a list");
+    let sections = site.sections.clone();
+    site.sections = format!("{sections}\nbreached_passwords_file = {list:?}");
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    drop(running);
+    assert_eq!(site.count("system.record_missing", "failure"), 1);
+    assert_eq!(site.count("system.start", "success"), 0);
+
+    site.sections = sections;
+    site.start().stop();
+    assert_eq!(site.count("system.records_signed", "success"), 0);
+}
+
+/// A backup is restored, or somebody puts back what they have kept.
+#[test]
+fn an_older_store_is_brought_up_to_date() {
+    let site = Site::new("", QUICK);
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    let mut backup = Value::Null;
+    tamper(&site, |store| backup = store.clone());
+    let running = site.start();
+    assert!(site.account("/sessions/revoke", &token, &json!({})).ok());
+    running.stop();
+    let signed_out_at = |store: &mut Value| the(store, "users")["tokens_valid_after"].as_u64();
+    assert_eq!(signed_out_at(&mut backup), Some(0));
+    tamper(&site, |store| *store = backup);
+
+    let running = site.start();
+    running.says("the store had an older version of an account");
+    // Nobody is locked out by that.
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    tamper(&site, |store| {
+        assert!(signed_out_at(store) > Some(0));
+    });
 }
 
 /// Nobody has used the account of Alice for a hundred days, and then there is

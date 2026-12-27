@@ -21,7 +21,7 @@ use iams_core::model::{
     Tenant, User,
 };
 use iams_core::policy::LockoutPolicy;
-use iams_core::{LoginGate, Redemption, Store, StoreError, TenantId, UserId};
+use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx_core::query::query;
@@ -621,15 +621,17 @@ impl Store for PostgresStore {
         then: u64,
         after: Option<UserId>,
         most: usize,
-    ) -> Result<Vec<User>, StoreError> {
-        // `User::is_idle_since`, where the data is.
-        query(
-            "SELECT data, version FROM users
+    ) -> Result<IdleUsers, StoreError> {
+        // `User::is_idle_since`, where the data is. Compared as JSON, or one
+        // row in which somebody has written a word instead of a number would
+        // end the search with an error.
+        let rows = query(
+            "SELECT id, data, version FROM users
              WHERE data->>'status' = 'active'
                AND COALESCE(data->>'for_emergencies', 'false') = 'false'
-               AND (data->>'created_at')::numeric < $1
-               AND COALESCE((data->>'enabled_at')::numeric, 0) < $1
-               AND COALESCE((data->'last_use'->>'at')::numeric, 0) < $1
+               AND COALESCE(data->'created_at' < to_jsonb($1), true)
+               AND COALESCE(data->'enabled_at' < to_jsonb($1), true)
+               AND COALESCE(data->'last_use'->'at' < to_jsonb($1), true)
                AND ($2::uuid IS NULL OR id > $2)
              ORDER BY id LIMIT $3",
         )
@@ -638,10 +640,17 @@ impl Store for PostgresStore {
         .bind(i64::try_from(most).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
-        .map_err(db)?
-        .iter()
-        .map(Self::user_from)
-        .collect()
+        .map_err(db)?;
+        let mut found = IdleUsers::default();
+        for row in rows {
+            let id = UserId(row.try_get("id").map_err(db)?);
+            found.last = Some(id);
+            // Not an account of IAMS, and no reason to stop either.
+            if let Ok(user) = Self::user_from(&row) {
+                found.users.push((id, user));
+            }
+        }
+        Ok(found)
     }
 
     // ---- roles ---------------------------------------------------------

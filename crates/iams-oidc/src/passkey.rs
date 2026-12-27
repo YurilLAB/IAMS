@@ -524,7 +524,10 @@ impl Provider {
                 codes.plaintext
             });
             user.updated_at = now;
-            let proof = Proof::Ticket(ticket.clone());
+            let proof = Proof::Ticket {
+                ticket: ticket.clone(),
+                flow: flow.flow_fingerprint.clone(),
+            };
             let user = match self.save_user(&before, user, proof).await {
                 Ok(user) => user,
                 Err(ProviderError::Store(StoreError::Conflict(_))) => continue,
@@ -540,7 +543,7 @@ impl Provider {
             self.alert(&user, added, &visitor).await;
 
             let Some(codes) = codes else {
-                return self.complete_setup(&flow.id, &user, ip).await;
+                return self.complete_setup(&flow, &user, ip).await;
             };
             // Show the codes once, then let the user continue.
             let done = LoginStage::PasskeySetup {
@@ -598,20 +601,20 @@ impl Provider {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.complete_setup(&flow.id, &user, ip).await
+        self.complete_setup(&flow, &user, ip).await
     }
 
     /// Take a flow whose passkey page is done and issue the code. Everything
     /// that matters is read from the record actually taken, so of several
     /// parallel requests one gets a code, and none can skip a mandatory
-    /// registration.
+    /// registration. Only the browser is the one of `flow`, as loaded.
     async fn complete_setup(
         &self,
-        id: &str,
+        flow: &PendingAuthorization,
         user: &User,
         ip: Option<String>,
     ) -> Result<LoginOutcome, ProviderError> {
-        let Some(taken) = self.store.take_pending(id).await? else {
+        let Some(taken) = self.store.take_pending(&flow.id).await? else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
         match taken.stage.clone() {
@@ -621,7 +624,8 @@ impl Provider {
                 ticket,
                 ..
             } if user_id == user.id && (!required || user.mfa.has_passkey()) => {
-                or_expired(self.complete(taken, user_id, ticket, ip).await)
+                let browser = flow.flow_fingerprint.clone();
+                or_expired(self.complete(taken, browser, user_id, ticket, ip).await)
             }
             _ => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
         }

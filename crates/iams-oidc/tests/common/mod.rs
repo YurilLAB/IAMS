@@ -74,6 +74,18 @@ impl H {
         self.p.store.update_user(user).await.unwrap();
     }
 
+    /// The authority as it is after a restart: with the same keys, and nothing
+    /// that it remembers but the audit log.
+    pub fn restarted(&self) -> LocalAuthority {
+        let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
+        let rules = Rules::new(&self.p.config, false, None);
+        let (clock, audit) = (self.clock.clone(), self.p.audit.clone());
+        let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
+            .with_history(&self.audit.records());
+        ask(&authority).open_for_business().unwrap();
+        authority
+    }
+
     /// The seed of an authenticator app, as it is stored.
     pub fn sealed_seed(&self, user: iams_core::UserId, seed: &[u8]) -> String {
         let seed = b64::encode(seed);
@@ -83,6 +95,16 @@ impl H {
 
 pub fn ask(authority: &LocalAuthority) -> &dyn Authority {
     authority
+}
+
+fn test_keys(tokens: Arc<KeyRing>) -> Keys {
+    Keys {
+        tokens,
+        records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),
+        seal: SealKey::new(&[9; 32]),
+        typing: [4; 32].into(),
+        decoys: DECOYS.into(),
+    }
 }
 
 /// Harness over any store.
@@ -102,13 +124,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
     let log = Arc::new(AuditLog::new([7; 32], Box::new(audit.clone()), None).watching(NOTABLE));
     let authority = || {
         Arc::new(LocalAuthority::new(
-            Keys {
-                tokens: keys.clone(),
-                records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),
-                seal: SealKey::new(&[9; 32]),
-                typing: [4; 32].into(),
-                decoys: DECOYS.into(),
-            },
+            test_keys(keys.clone()),
             hasher.clone(),
             Rules::new(&config, false, None),
             clock.clone(),

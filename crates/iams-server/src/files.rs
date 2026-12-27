@@ -45,6 +45,7 @@ pub fn check(config: &Path, data_dir: &Path) -> Vec<String> {
         "master.key",
         "audit.jsonl",
         "records.signed",
+        "config.created",
         "unused.since",
         "store.json",
         "store/store.json",

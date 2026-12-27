@@ -83,12 +83,12 @@ impl Provider {
         }
         let mut after = None;
         loop {
-            let users = self.store.idle_users(limit, after, AT_ONCE).await?;
-            let Some(last) = users.last() else {
+            let found = self.store.idle_users(limit, after, AT_ONCE).await?;
+            if found.last.is_none() {
                 return Ok(done);
-            };
-            after = Some(last.id);
-            for user in users {
+            }
+            after = found.last;
+            for (_, user) in found.users {
                 match self.look_at_idle(user, now, &mut done).await {
                     // It is being used, or another instance was faster.
                     Err(ProviderError::Store(StoreError::Conflict(_) | StoreError::NotFound)) => {}

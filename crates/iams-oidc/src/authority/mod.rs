@@ -33,9 +33,11 @@ use iams_core::policy::PasswordProblem;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
 
+mod configured;
 pub mod decoy;
 mod guarded;
 mod local;
+mod newest;
 pub mod records;
 mod typed;
 mod unused;
@@ -62,6 +64,7 @@ pub mod off {
     pub const UNUSED_BUT_RIGHT: &str = "unused, right password";
 }
 
+pub use configured::Configured;
 pub use guarded::GuardedStore;
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
@@ -124,7 +127,12 @@ pub enum Proof {
     /// Only tidying up.
     Nothing,
     /// They have just shown who they are.
-    Ticket(String),
+    Ticket {
+        /// For that.
+        ticket: String,
+        /// The browser that has come with it, as when the ticket was made.
+        flow: String,
+    },
     /// An access token for one of the APIs of IAMS.
     Token(Box<Caller>),
     /// One administrator has asked for this, and another one approves it.
@@ -140,7 +148,8 @@ pub enum Proof {
     Link {
         /// From the link.
         token: String,
-        /// For a current or previous password.
+        /// For a current or previous password, given together with this link:
+        /// the flow is the fingerprint of `token`.
         ticket: Option<String>,
     },
 }
@@ -224,7 +233,8 @@ pub struct Caller {
     /// The roles that matter: theirs, those of the account to be changed, and
     /// those to be given to it.
     pub roles: Vec<Role>,
-    /// For a password or code they gave with the call.
+    /// For a code they gave with the call. The flow is the fingerprint of
+    /// `token`.
     pub ticket: Option<String>,
     /// If their application has a key.
     pub possession: Option<Possession>,
@@ -509,17 +519,19 @@ questions! {
         flow: String,
     ) -> PasskeyAccepted;
 
-    /// Every factor has passed: make a code with this fingerprint good for
-    /// what was requested.
+    /// Every factor has passed, in the browser that has the flow cookie with
+    /// this fingerprint: make a code good for what was requested. `code_hash`
+    /// is the fingerprint of that. Works once for each sign-in.
     Finish = finish(
         request: String,
         ticket: String,
+        flow: String,
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
     ) -> Finished;
 
-    /// Tokens for an authorization code.
+    /// Tokens for an authorization code. Works once.
     Redeem = redeem_code(
         grant: String,
         code: String,
@@ -541,7 +553,8 @@ questions! {
     ) -> Tokens;
 
     /// Sign a new or changed account. A password hash that is not sealed yet
-    /// will be.
+    /// will be. The answer is what counts: a new account gets its ID here, and
+    /// a changed one may have been changed by somebody else before.
     ChangeUser = change_user(
         before: Option<Box<User>>,
         after: Box<User>,
@@ -565,10 +578,14 @@ questions! {
     /// An account has been saved: from now on, nothing older counts.
     Saved = saved(user: Box<User>) -> ();
 
-    /// Sign a new role.
+    /// Which accounts have been signed and not saved? Asking for a change that
+    /// changes nothing gets the newest version.
+    Unsaved = unsaved() -> Vec<UserId>;
+
+    /// Sign a new role, which gets its ID here.
     NewRole = sign_role(role: Role, proof: Proof) -> Role;
 
-    /// Sign a new application, or one with a new secret.
+    /// Sign a new application, which gets its ID here, or one with a new secret.
     ChangeClient = change_client(
         before: Option<OAuthClient>,
         after: OAuthClient,
@@ -583,6 +600,18 @@ questions! {
 
     /// Read such a link. Fails unless it is genuine and still works.
     OpenAlertLink = open_alert_link(token: String) -> LinkClaims;
+
+    /// No earlier version has left anything in the store that still has to be
+    /// signed. Whatever isn't signed was written by somebody else, also if this
+    /// start fails. Only before the server listens, like the next two.
+    NothingToSign = nothing_to_sign() -> ();
+
+    /// Has the configuration file created this before?
+    WasCreated = was_created(entry: String) -> bool;
+
+    /// The configuration file has created this, or it was there before that
+    /// was written down.
+    NoteCreated = note_created(entry: String) -> ();
 
     /// The server is about to listen. [`Proof::Setup`] counts for nothing from
     /// now on.

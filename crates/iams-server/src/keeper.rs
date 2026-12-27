@@ -18,11 +18,15 @@
 //! * it adds to the audit log, with the time it is, and changes nothing there.
 //!   What the authority records itself, nobody else can;
 //! * a question that the server never asks is an alarm, and so is a server
-//!   that ends without saying so.
+//!   that ends without saying so;
+//! * what it has to say itself goes to the system's log, which the server can
+//!   only reach through it (see [`crate::output`]). It is on record before
+//!   that, so nothing is lost if nobody reads the log.
 
 #![cfg(target_os = "linux")]
 
-use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, IoSlice, IoSliceMut, PipeReader, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -30,7 +34,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use iams_audit::{AuditError, AuditLog, Event, Outcome, Record, Recorder};
 use iams_core::{Clock, SystemClock};
@@ -46,14 +51,19 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::confine::{self, Confinement, Needs};
+use crate::output;
 use crate::runtime::{self, Held, KeySettings, StartupError};
 
 /// More than any question or answer needs.
 const MAX_MESSAGE: u32 = 1024 * 1024;
 /// Writing to a busy disk can take a while, but not this long.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// Lines for hard questions at most. The kernel passes on no more than 253.
+/// Lines for hard questions at most. The kernel passes on no more than 253, and
+/// two more are for the server's output.
 const MOST_LINES: usize = 128;
+/// How a server ends that has lost its keeper. With it, it has lost the way to
+/// the system's log.
+const LOST: i32 = 3;
 /// Events that the authority records itself, when they are true.
 const ITS_OWN: [&str; 5] = [
     "auth.login",
@@ -149,8 +159,8 @@ fn pass_on(stream: &UnixStream, lines: &[OwnedFd]) -> io::Result<()> {
 }
 
 /// Get what the other side passes on.
-fn take_over(stream: &UnixStream) -> io::Result<Vec<UnixStream>> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_LINES))];
+fn take_over(stream: &UnixStream) -> io::Result<Vec<OwnedFd>> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_LINES + 2))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut byte = [0];
     let mut into = [IoSliceMut::new(&mut byte)];
@@ -158,7 +168,7 @@ fn take_over(stream: &UnixStream) -> io::Result<Vec<UnixStream>> {
     let mut lines = Vec::new();
     for message in control.drain() {
         if let RecvAncillaryMessage::ScmRights(received) = message {
-            lines.extend(received.map(UnixStream::from));
+            lines.extend(received);
         }
     }
     Ok(lines)
@@ -224,8 +234,10 @@ impl Lines {
 /// Without its keys and audit log the server can do nothing right, so it stops
 /// and leaves starting afresh to the service manager.
 fn lost(why: &str) -> ! {
+    // Only if the keeper is still there to pass this on.
     tracing::error!("lost the key keeper ({why}); stopping");
-    std::process::exit(1);
+    output::finish();
+    std::process::exit(LOST);
 }
 
 /// What to say when an answer doesn't fit the question.
@@ -307,7 +319,13 @@ pub fn hire(settings: &KeySettings) -> Result<Hired, HireError> {
     let (passwords, theirs) = (0..at_once)
         .map(|_| UnixStream::pair())
         .collect::<io::Result<(Vec<_>, Vec<_>)>>()?;
-    let theirs: Vec<_> = theirs.into_iter().map(OwnedFd::from).collect();
+    let (from_us, output) = io::pipe()?;
+    let (passed_on, done) = UnixStream::pair()?;
+    let theirs = theirs.into_iter().map(OwnedFd::from);
+    let theirs: Vec<_> = [from_us.into(), done.into()]
+        .into_iter()
+        .chain(theirs)
+        .collect();
     pass_on(&keys, &theirs)?;
     drop(theirs);
     // Checking a long audit log takes time, so there is no limit yet.
@@ -316,6 +334,7 @@ pub fn hire(settings: &KeySettings) -> Result<Hired, HireError> {
         Some(Answer::Failed(why)) => return Err(HireError::Startup(why)),
         _ => return Err(io::Error::other("it ended early").into()),
     };
+    output::redirect(&output, passed_on)?;
     for stream in passwords.iter().chain([&keys, &log]) {
         stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
@@ -411,7 +430,7 @@ impl Recorder for Client {
 struct Keeper {
     held: Held,
     authority: Arc<LocalAuthority>,
-    /// The server has recorded something, so it got through its start-up.
+    /// The server has recorded that it got through its start-up.
     in_use: AtomicBool,
     /// It has said goodbye. Whoever still asks for something is not the server.
     closed: AtomicBool,
@@ -421,14 +440,21 @@ struct Keeper {
 pub fn run() -> Result<(), String> {
     // For `ps` and `top`, which would show "exe".
     let _ = rustix::thread::set_name(c"iams-keeper");
-    let line = |fd: io::Result<OwnedFd>| fd.map(UnixStream::from).map_err(|e| e.to_string());
+    let text = |e: io::Error| e.to_string();
+    let line = |fd: io::Result<OwnedFd>| fd.map(UnixStream::from).map_err(text);
     let mut keys = line(io::stdin().as_fd().try_clone_to_owned())?;
     let mut log = line(io::stdout().as_fd().try_clone_to_owned())?;
     let settings = match receive(&mut keys) {
         Ok(Some(Question::Start(settings))) => settings,
         _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
     };
-    let passwords = take_over(&keys).map_err(|e| e.to_string())?;
+    let mut passed = take_over(&keys).map_err(text)?.into_iter();
+    let (Some(from_server), Some(done)) = (passed.next(), passed.next()) else {
+        return Err("the server has not passed on what it should".into());
+    };
+    // Not the one that the rest of this process uses, which would have to wait
+    // while a line of the server is being written.
+    let system_log = File::from(io::stderr().as_fd().try_clone_to_owned().map_err(text)?);
     // Service managers often send this to every process of a service. The
     // server still has events to record then, and ends the keeper by hanging up.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -460,29 +486,42 @@ pub fn run() -> Result<(), String> {
     };
     send(&mut keys, &Answer::Started(keeper.introduce(&limits))).map_err(|e| e.to_string())?;
 
+    let (finished, all_passed_on) = mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("keeper-output".into())
+        .spawn(move || {
+            output::pass_on(PipeReader::from(from_server), system_log, Instant::now);
+            drop((done, finished));
+        })
+        .map_err(text)?;
     let for_log = keeper.clone();
     let log = std::thread::Builder::new()
         .name("keeper-log".into())
         .spawn(move || for_log.serve(&mut log))
-        .map_err(|e| e.to_string())?;
-    for mut line in passwords {
+        .map_err(text)?;
+    for mut line in passed.map(UnixStream::from) {
         let keeper = keeper.clone();
         std::thread::Builder::new()
             .name("keeper-password".into())
             .spawn(move || keeper.serve(&mut line))
-            .map_err(|e| e.to_string())?;
+            .map_err(text)?;
     }
     keeper.serve(&mut keys);
     let _ = log.join();
-    if keeper.closed.load(Ordering::SeqCst) {
-        return Ok(());
-    }
     // Nobody else is left to tell. This is what a crash looks like, and also
     // what is left of an intruder who ran into the limits of the server.
-    tracing::error!("the server ended without saying so: it crashed or was killed");
-    keeper
-        .record_stop(Outcome::Failure, "crashed or was killed", SystemClock.now())
-        .map_err(|e| e.to_string())
+    let crashed = !keeper.closed.load(Ordering::SeqCst);
+    let recorded = if crashed {
+        keeper.record_stop(Outcome::Failure, "crashed or was killed", SystemClock.now())
+    } else {
+        Ok(())
+    };
+    // Its last words, unless nobody takes them.
+    let _ = all_passed_on.recv_timeout(output::LAST_LINES_WITHIN);
+    if crashed {
+        tracing::error!("the server ended without saying so: it crashed or was killed");
+    }
+    recorded.map_err(|e| e.to_string())
 }
 
 impl Keeper {
@@ -541,7 +580,9 @@ impl Keeper {
                     self.authority.alarm("record what did not happen");
                     return Answer::Refused;
                 }
-                self.in_use.store(true, Ordering::SeqCst);
+                if event.action == "system.start" {
+                    self.in_use.store(true, Ordering::SeqCst);
+                }
                 match self.held.audit.record(now, event) {
                     Ok(record) => Answer::Recorded(Box::new(record)),
                     Err(e) => Answer::Failed(e.to_string()),
@@ -599,7 +640,8 @@ mod tests {
     }
 
     fn records(dir: &tempfile::TempDir) -> Vec<Record> {
-        iams_audit::read_jsonl(&runtime::audit_path(&dir.path().join("data"))).unwrap()
+        let path = runtime::audit_path(&dir.path().join("data"));
+        iams_audit::read_jsonl(&path).unwrap().0
     }
 
     fn alarms(dir: &tempfile::TempDir) -> Vec<String> {
@@ -649,7 +691,7 @@ mod tests {
             k.answer(Question::Ask(Box::new(ask)))
         };
         assert!(matches!(new(), Answer::Reply(r) if r.is_ok()));
-        assert_eq!(k.held.signed, Signed::NotYet);
+        assert_eq!(k.held.signed, Signed::NewFolder);
         k.answer(Question::Ask(Box::new(Ask::Open {})));
         assert!(matches!(new(), Answer::Reply(r) if matches!(*r, Err(Refusal::Forbidden(_)))));
         assert_eq!(alarms(&dir), ["set itself up again"]);
@@ -673,7 +715,7 @@ mod tests {
         drop(passed);
         let received = take_over(&theirs).unwrap();
         assert_eq!(received.len(), 4);
-        for mut line in received {
+        for mut line in received.into_iter().map(UnixStream::from) {
             let k = k.clone();
             threads.push(std::thread::spawn(move || k.serve(&mut line)));
         }
@@ -736,7 +778,7 @@ mod tests {
 
         // Records carry the time they were made, whatever the server says.
         let log = AuditLog::held_elsewhere(Box::new(client.clone()));
-        let event = Event::new("a", "test", Outcome::Success);
+        let event = Event::new("system", "system.start", Outcome::Success);
         let record = log.record(0, event).unwrap();
         assert!(record.ts >= now);
         // An event that is too long is an error, not the end of the server.

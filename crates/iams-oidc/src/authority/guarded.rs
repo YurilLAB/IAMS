@@ -1,6 +1,7 @@
 //! A store in which records only count if the authority has signed them.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use iams_core::model::{
     Tenant, User,
 };
 use iams_core::policy::LockoutPolicy;
-use iams_core::{Clock, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
+use iams_core::{Clock, IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
 use iams_crypto::VerifyingKey;
 use parking_lot::Mutex;
 
@@ -19,6 +20,9 @@ use super::records::{Record, is_genuine};
 /// Records reported in the audit log since the start, at most. Whoever changes
 /// a whole database need not fill the disk as well.
 const MAX_REPORTED: usize = 1000;
+
+/// Genuine, but not what was asked for.
+const MISPLACED: &str = "in the place of another one";
 
 /// Hides accounts, roles and applications that somebody else has written or
 /// changed, and refuses to save any.
@@ -51,37 +55,81 @@ impl GuardedStore {
         }
     }
 
-    /// `record`, if it is genuine.
-    fn genuine<R: Record>(&self, record: R) -> Result<Option<R>, StoreError> {
-        if is_genuine(&self.key, &record) {
+    /// `record`, if it is genuine and `is_it` says that it is the one that was
+    /// asked for. Somebody else's account is as genuine as anybody's.
+    fn genuine<R: Record>(
+        &self,
+        record: R,
+        is_it: impl FnOnce(&R) -> bool,
+    ) -> Result<Option<R>, StoreError> {
+        let why = if !is_genuine(&self.key, &record) {
+            "not signed"
+        } else if !is_it(&record) {
+            MISPLACED
+        } else {
             return Ok(Some(record));
-        }
-        let (kind, id) = record.describe();
-        let mut reported = self.reported.lock();
-        if reported.len() < MAX_REPORTED && reported.insert(format!("{kind} {id}")) {
-            tracing::error!(
-                kind,
-                id,
-                "a record in the store was not written by IAMS and is ignored: someone may have \
-                 changed the store"
-            );
-            let event = Event::new("system", "system.record_refused", Outcome::Denied)
-                .target(id)
-                .detail("kind", kind);
-            self.audit
-                .record(self.clock.now(), event)
-                .map_err(|e| StoreError::Backend(e.to_string()))?;
-        }
+        };
+        self.refuse(&record, why)?;
         Ok(None)
     }
 
-    fn one<R: Record>(&self, found: Option<R>) -> Result<Option<R>, StoreError> {
-        found.map_or(Ok(None), |record| self.genuine(record))
+    fn refuse(&self, record: &impl Record, why: &'static str) -> Result<(), StoreError> {
+        let (kind, id) = record.describe();
+        let name = format!("{kind} {id}: {why}");
+        let mut reported = self.reported.lock();
+        if reported.len() >= MAX_REPORTED || reported.contains(&name) {
+            return Ok(());
+        }
+        // Recorded first: whoever is behind this may be able to stop the log.
+        let event = Event::new("system", "system.record_refused", Outcome::Denied)
+            .target(&id)
+            .detail("kind", kind)
+            .detail("reason", why);
+        let recorded = self.audit.record(self.clock.now(), event);
+        tracing::error!(
+            kind,
+            id,
+            why,
+            "a record in the store was not written by IAMS, or not there, and is ignored: someone \
+             may have changed the store"
+        );
+        recorded.map_err(|e| StoreError::Backend(e.to_string()))?;
+        reported.insert(name);
+        Ok(())
     }
 
-    fn all<R: Record>(&self, found: Vec<R>) -> Result<Vec<R>, StoreError> {
-        let checked = found.into_iter().map(|record| self.genuine(record));
-        checked.filter_map(Result::transpose).collect()
+    fn one<R: Record>(
+        &self,
+        found: Option<R>,
+        is_it: impl FnOnce(&R) -> bool,
+    ) -> Result<Option<R>, StoreError> {
+        found.map_or(Ok(None), |record| self.genuine(record, is_it))
+    }
+
+    /// The records of `tenant`, each of them once: the newest version, if there
+    /// is a copy of an older one.
+    fn all<R: Record>(&self, tenant: TenantId, found: Vec<R>) -> Result<Vec<R>, StoreError> {
+        let mut all: Vec<R> = Vec::with_capacity(found.len());
+        let mut places = HashMap::new();
+        for record in found {
+            let Some(mut record) = self.genuine(record, |r| r.tenant() == tenant)? else {
+                continue;
+            };
+            match places.entry(record.describe().1) {
+                Entry::Vacant(new) => {
+                    new.insert(all.len());
+                    all.push(record);
+                }
+                Entry::Occupied(place) => {
+                    let kept = &mut all[*place.get()];
+                    if record.card().serial > kept.card().serial {
+                        std::mem::swap(kept, &mut record);
+                    }
+                    self.refuse(&record, MISPLACED)?;
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// Saving an unsigned record would only make it disappear.
@@ -114,14 +162,15 @@ impl Store for GuardedStore {
         self.inner.create_user(user).await
     }
     async fn user(&self, id: UserId) -> Result<Option<User>, StoreError> {
-        self.one(self.inner.user(id).await?)
+        self.one(self.inner.user(id).await?, |u| u.id == id)
     }
     async fn user_by_username(
         &self,
         tenant: TenantId,
         username: &str,
     ) -> Result<Option<User>, StoreError> {
-        self.one(self.inner.user_by_username(tenant, username).await?)
+        let found = self.inner.user_by_username(tenant, username).await?;
+        self.one(found, |u| (u.tenant_id, &*u.username) == (tenant, username))
     }
     async fn update_user(&self, user: User) -> Result<(), StoreError> {
         self.may_save(&user)?;
@@ -146,11 +195,9 @@ impl Store for GuardedStore {
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
-        self.one(
-            self.inner
-                .fail_login_attempt(user, from, now, policy)
-                .await?,
-        )
+        let inner = &self.inner;
+        let changed = inner.fail_login_attempt(user, from, now, policy).await?;
+        self.one(changed, |u| u.id == user)
     }
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
         self.inner.release_login_attempt(user, from).await
@@ -164,15 +211,24 @@ impl Store for GuardedStore {
         self.inner.record_login_success(user, from, now).await
     }
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
-        self.all(self.inner.list_users(tenant).await?)
+        self.all(tenant, self.inner.list_users(tenant).await?)
     }
     async fn idle_users(
         &self,
         then: u64,
         after: Option<UserId>,
         most: usize,
-    ) -> Result<Vec<User>, StoreError> {
-        self.all(self.inner.idle_users(then, after, most).await?)
+    ) -> Result<IdleUsers, StoreError> {
+        let mut found = self.inner.idle_users(then, after, most).await?;
+        let users = std::mem::take(&mut found.users).into_iter();
+        let checked = users.map(|(id, user)| {
+            let user = self.genuine(user, |u| u.id == id)?;
+            Ok(user.map(|user| (id, user)))
+        });
+        let users: Result<_, StoreError> = checked.filter_map(Result::transpose).collect();
+        found.users = users?;
+        // Even if all of them were planted, others may come after them.
+        Ok(found)
     }
 
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
@@ -180,14 +236,15 @@ impl Store for GuardedStore {
         self.inner.create_role(role).await
     }
     async fn role_by_name(&self, tenant: TenantId, name: &str) -> Result<Option<Role>, StoreError> {
-        self.one(self.inner.role_by_name(tenant, name).await?)
+        let found = self.inner.role_by_name(tenant, name).await?;
+        self.one(found, |r| (r.tenant_id, &*r.name) == (tenant, name))
     }
     async fn update_role(&self, role: Role) -> Result<(), StoreError> {
         self.may_save(&role)?;
         self.inner.update_role(role).await
     }
     async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {
-        self.all(self.inner.list_roles(tenant).await?)
+        self.all(tenant, self.inner.list_roles(tenant).await?)
     }
 
     async fn create_client(&self, client: OAuthClient) -> Result<(), StoreError> {
@@ -195,14 +252,15 @@ impl Store for GuardedStore {
         self.inner.create_client(client).await
     }
     async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {
-        self.one(self.inner.client(client_id).await?)
+        let found = self.inner.client(client_id).await?;
+        self.one(found, |c| c.client_id == client_id)
     }
     async fn update_client(&self, client: OAuthClient) -> Result<(), StoreError> {
         self.may_save(&client)?;
         self.inner.update_client(client).await
     }
     async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError> {
-        self.all(self.inner.list_clients(tenant).await?)
+        self.all(tenant, self.inner.list_clients(tenant).await?)
     }
 
     async fn create_pending(&self, pending: PendingAuthorization) -> Result<(), StoreError> {

@@ -9,9 +9,9 @@ use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
-use iams_core::{Clock, MemoryStore, Store, SystemClock};
+use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
-use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Rules, Signed};
+use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
 use iams_oidc::defence::NOTABLE;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
@@ -80,7 +80,18 @@ pub fn verify_audit_log(
     path: &Path,
     audit_key: &[u8; 32],
 ) -> Result<iams_audit::Verified, iams_audit::AuditError> {
-    iams_audit::verify(audit_key, &iams_audit::read_jsonl(path)?)
+    Ok(iams_audit::verify_jsonl(audit_key, path)?.1)
+}
+
+/// What to tell the administrator if some records are there only in part.
+pub fn unfinished_records(verified: &iams_audit::Verified) -> Option<String> {
+    let n = verified.unfinished;
+    (n > 0).then(|| {
+        format!(
+            "{n} record(s) could not be written completely, because the disk was full or the \
+             machine stopped, and do not count; what they were about has not happened"
+        )
+    })
 }
 
 /// Where passwords are looked up: the local list if there is one, otherwise
@@ -227,14 +238,22 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
             path: path.clone(),
             source,
         })?;
-    let verified = verify_audit_log(&path, &secrets.audit_key)
+    let (log, verified) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
         .map_err(|source| StartupError::AuditTampered { path, source })?;
     tracing::info!(records = verified.count, "audit log verified");
+    if let Some(note) = unfinished_records(&verified) {
+        tracing::warn!("audit log: {note}");
+    }
     let audit =
         AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref()).watching(NOTABLE);
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
-    let mark = keystore::open_mark(data)?;
+    let mut mark = keystore::open_mark(data)?;
+    // Every earlier version has recorded at least its start.
+    if log.is_empty() {
+        mark = mark.in_new_folder();
+    }
+    let configured = keystore::open_configured(data)?;
     // The end of the audit log is the last sign of life.
     let (awake, now) = (verified.last.map(|r| r.ts), SystemClock.now());
     let counting = keystore::open_counting(data, settings.rules.unused_after(), awake, now)?;
@@ -254,7 +273,9 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         audit.clone(),
     )
     .with_mark(mark)
-    .with_counting(counting);
+    .with_configured(configured)
+    .with_counting(counting)
+    .with_history(&log);
     let authority = Arc::new(authority);
     let held = Held {
         keys,
@@ -376,6 +397,33 @@ pub fn rules(cfg: &Config) -> Rules {
     Rules::new(&provider_config(cfg), recheck, changes)
 }
 
+/// Whether somebody uses the store already. If the organisations are gone,
+/// there may still be accounts.
+async fn is_in_use(raw: &dyn Store) -> Result<bool, StoreError> {
+    let accounts = raw.idle_users(u64::MAX, None, 1).await?;
+    Ok(accounts.last.is_some() || !raw.list_tenants().await?.is_empty())
+}
+
+/// A folder that knows nothing about the store: another instance, a new
+/// machine, or the first start of all. The store can't say which, because
+/// somebody may have prepared it for this moment. So nothing in it is signed,
+/// and what is missing in it is not created.
+async fn enter_new_folder(
+    raw: &dyn Store,
+    authority: &dyn Authority,
+    cfg: &Config,
+) -> Result<(), StartupError> {
+    let failed = |e: Refusal| StartupError::Other(e.to_string());
+    if is_in_use(raw).await? {
+        for (entry, _) in bootstrap::entries(raw, cfg).await? {
+            authority.note_created(entry).map_err(failed)?;
+        }
+    }
+    // Before anything else is on record, or the next start would take this for
+    // the folder of an earlier version.
+    authority.nothing_to_sign().map_err(failed)
+}
+
 /// Sign what an older version has left in the store, unless that has been done.
 async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<(), StartupError> {
     if held.signed == Signed::Completely {
@@ -385,15 +433,25 @@ async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<(), Sta
     if unsigned.is_empty() {
         return Ok(());
     }
+    if held.signed == Signed::NewFolder {
+        tracing::error!(
+            "{unsigned} in the store are not signed with the master key in this folder, and are \
+             ignored. If they come from an earlier version of IAMS, whose audit log is not here, \
+             or from a backup: look through them with `iams sign-records`, and sign them with \
+             `iams sign-records --accept`"
+        );
+        return Ok(());
+    }
     // Someone has signed records with this key, but this folder knows nothing
-    // about it: another instance, or a restored backup. What is left over then
-    // is not from an older version.
+    // about it: another instance has done the update, or this is a restored
+    // backup. What is left over then is not from an older version.
     if genuine > 0 && held.signed == Signed::NotYet {
         tracing::error!(
             "{unsigned} in the store were not written by IAMS and are ignored; \
              `iams sign-records` shows them"
         );
-        return Ok(());
+        let settled = held.authority.nothing_to_sign();
+        return settled.map_err(|e| StartupError::Other(e.to_string()));
     }
     tracing::warn!(
         "signing {unsigned} as they are, because no earlier version did; from now on, anything \
@@ -451,6 +509,9 @@ pub async fn build(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
     let raw = open_store(cfg, file_store).await?;
+    if held.signed == Signed::NewFolder {
+        enter_new_folder(raw.as_ref(), held.authority.as_ref(), cfg).await?;
+    }
     sign_existing(raw.as_ref(), &held, now).await?;
     let Held {
         keys,
@@ -465,6 +526,8 @@ pub async fn build(
         raw: raw.as_ref(),
         store: store.as_ref(),
         authority: authority.as_ref(),
+        audit: audit.as_ref(),
+        again: false,
     };
     bootstrap::apply(target, cfg, now).await?;
 

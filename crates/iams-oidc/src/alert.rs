@@ -33,8 +33,6 @@ pub const LINK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long before an alert something can have been added and still be the
 /// work of whoever caused it.
 const SUSPECT_SECS: u64 = 24 * 3600;
-/// What tickets for passwords given with a link are for.
-const LINK_FLOW: &str = "alert link";
 /// Someone whose password has leaked is reminded this often.
 const BREACH_REMINDER_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -504,7 +502,7 @@ impl Provider {
             return Ok(Secured::Locked);
         };
         let checked = self
-            .check_new_password(&user, true, typed, LINK_FLOW)
+            .check_new_password(&user, true, typed, &hash::fingerprint(token))
             .await?;
         let Replacement { ticket, hash } = match checked {
             Ok(replacement) => replacement,

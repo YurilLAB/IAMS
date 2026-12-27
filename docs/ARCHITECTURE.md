@@ -49,7 +49,7 @@ internet ──► │ server                 │  tokens for this code │ key 
 ```
 
 They talk over socket pairs that nobody else can reach: one for questions, one for
-the log, and one for each password that can be checked at the same time, because
+the audit log, and one for each password that can be checked at the same time, because
 that takes long and nothing else should wait for it. `iams-oidc` doesn't know about any of this. It uses the traits
 `Authority` and `Recorder`, which are implemented by the connection to the
 keeper or, with `isolation = "off"`, by a `LocalAuthority` in the same process.
@@ -63,8 +63,15 @@ The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
   available.
 - When the server says goodbye, the keeper records `system.stop` and answers no
   more questions. If the server disappears without that, the record says so.
+- It records first and writes to the system's log afterwards. For a service, stdout
+  and stderr of both processes would be the same connection to that log, which either
+  of them can shut down for both. So the server gets a pipe instead, and a thread
+  of the keeper passes on what comes out of it (`iams-server/src/output.rs`): line by
+  line, with `[server]` in front, and not more than 1000 lines in 10 seconds.
 
-If either process ends, so does the other. The service manager then starts both.
+If either process ends, so does the other. The service manager then starts both. A
+server that has lost its keeper has nowhere left to say so, and ends with the exit
+status 3.
 
 At start-up the order matters (`iams-server/src/isolation.rs`): bind the ports,
 start the keeper, open the store, and then, while there is still only one
@@ -117,22 +124,60 @@ server asks                         authority answers
 - **Accounts, roles and applications are signed** (`records.rs`). The signature
   covers everything that decides who somebody is and what they may do, and not
   counters or times of use, which change all the time. `GuardedStore` hides
-  records without a valid one from the rest of IAMS.
+  records without a valid one from the rest of IAMS, and those that aren't the one
+  that was asked for.
 - **Changes need a proof**: a ticket, an access token for one of IAMS's APIs, or
   an alert link with a password. `may_change` lists which proof is good for
   what, by the same rules as the APIs. Those check first, and give better
   answers. For a new password it also takes a hash that the authority has made
   from what the owner has typed, so a server that sees somebody sign in can't
   choose one for them.
-- **What it remembers** is little and can be lost: wrong guesses, used codes and
-  challenges, and the newest version of each account that changed.
+- **What is new begins with the authority**: it chooses the ID and the time, and the
+  server goes on with the record that comes back. Otherwise a new role could
+  have the ID of one that people have already.
+- **A ticket belongs to what it was made for**: the browser (fingerprint of the flow
+  cookie), the access token or the alert link. Whoever uses it says which one that is
+  (`Proof::Ticket`).
+- **What was taken away stays away** (`newest.rs`): the authority remembers the newest
+  version of an account from the moment it signs it, not when the server says that it
+  was saved. If the server shows an older one, a change is made to the newest one
+  instead. Saving can fail, so the server asks every five seconds which accounts it should
+  have saved (`Provider::catch_up`), and nobody is locked out by a database that was out
+  of reach.
+- **What it remembers** is little and can be lost: wrong guesses, used sign-ins, codes and
+  challenges, and those versions. At the start, it reads in the audit log who was disabled,
+  signed out or relieved of a role since the store was in the state that it shows, and which
+  applications have a new secret.
 - **Until the server listens, `Proof::Setup` is enough.** That is how accounts
-  from the configuration get in, and those of versions before 0.3, once. The
-  file `data/records.signed` says that this has been done.
+  from the configuration get in, and those of versions before 0.3, once. See
+  [the first start](#the-first-start-and-later-ones).
 
 A refusal that an honest server never causes (`Refusal::Forbidden`) is an alarm.
 One caused by time passing (`Expired`) or by two changes at once (`Outdated`)
 isn't.
+
+## The first start, and later ones
+
+What the authority signs at the start, it signs without a proof, so it has to know
+whether there is a reason. The store can't tell: somebody may have prepared it for this
+moment. The folder can, because only the key keeper writes to it:
+
+| In `data_dir` | The store | What happens |
+| --- | --- | --- |
+| no audit log | is empty | First start of all. What is in the configuration file is created |
+| no audit log | is in use | Another instance, a new machine, or a container without a volume. Nothing is signed or created |
+| an audit log, but no `records.signed` | has no signatures | Update from a version before 0.3. Everything is signed as it is, once |
+| an audit log, but no `records.signed` | has some | Another instance has done the update. Nothing is signed |
+| `records.signed` says that it was done | | Nothing is signed any more |
+
+- **`config.created`** lists what the configuration file has created: organisations, roles,
+  accounts and applications, by name. If one of them is missing in the store later, it isn't
+  created again, because it would come back with the password that it began with. An instance
+  that finds a store in use puts everything on the list that the file has.
+- **`iams sign-records --accept`** is for people who know better. It signs what is there and
+  creates what is missing.
+- Everything that is signed, created or missing at a start is recorded:
+  `system.records_signed`, `system.record_created`, `system.record_missing`.
 
 ## Passwords on their way
 
@@ -334,6 +379,7 @@ pinned down by `iams_core::conformance`, a suite every backend must pass:
 - `update_user` and `update_pending` are version-checked (optimistic
   concurrency): a stale writer gets `Conflict` and changes nothing.
 - `take_pending` is an atomic remove: only one request completes a flow.
+- `idle_users` skips what is no account, and always gets on.
 - Lockout counters (`reserve_login_attempt` and friends) are atomic, and
   keep `failed + in_flight <= max_failures`.
 - Writes are all-or-nothing.
@@ -487,3 +533,9 @@ IP and outcome. Records chain through their MACs. On startup the server
 verifies the whole log and refuses to run if it's broken. `iams audit verify`
 does the same offline. The file is locked while in use, so two servers can't mix up
 one chain.
+
+If the disk is full, the last line may be cut off. Nobody has relied on it, because
+whatever can't be recorded doesn't happen. The next record begins on a line of its own and
+continues the chain from the last complete one. When the log is read, a line that isn't a
+record is counted and skipped. A record that somebody has damaged is missing in the
+chain, so that is still an error.

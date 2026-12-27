@@ -5,6 +5,7 @@
 //!   master.key          (0600) 32 random bytes; every other key derives from it
 //!   signing/*.json      (0600) signing keys, sealed with a key derived from master
 //!   records.signed      (0600) says that the records in the store are signed
+//!   config.created      (0600) what the configuration file has created
 //!   unused.since        (0600) since when unused days are counted
 //! ```
 //!
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, random};
-use iams_oidc::authority::{Counting, Mark};
+use iams_oidc::authority::{Configured, Counting, Mark};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -211,6 +212,13 @@ pub fn open_mark(data_dir: &Path) -> Result<Mark, KeystoreError> {
     let path = data_dir.join("records.signed");
     let file = open_own(&path)?;
     Mark::read(file).map_err(io(&path))
+}
+
+/// Open the list of what the configuration file has created.
+pub fn open_configured(data_dir: &Path) -> Result<Configured, KeystoreError> {
+    let path = data_dir.join("config.created");
+    let file = open_own(&path)?;
+    Configured::read(file).map_err(io(&path))
 }
 
 /// Open a file that only grows, or create it, for nobody else to read.

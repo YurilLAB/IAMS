@@ -422,7 +422,7 @@ impl Provider {
         &self,
         user: &User,
         new_hash: String,
-        ticket: &str,
+        proof: Proof,
     ) -> Result<(), ProviderError> {
         let Some(before) = self.store.user(user.id).await? else {
             return Ok(());
@@ -434,7 +434,6 @@ impl Provider {
             password_hash: Some(new_hash),
             ..before.clone()
         };
-        let proof = Proof::Ticket(ticket.to_string());
         match self.save_user(&before, after, proof).await {
             Ok(_) | Err(ProviderError::Store(StoreError::Conflict(_))) => Ok(()),
             Err(e) => Err(e),
@@ -642,7 +641,11 @@ impl Provider {
         self.flag_breached_password(&user, checked.leak, visitor)
             .await?;
         if let Some(new_hash) = checked.upgraded {
-            self.upgrade_hash(&user, new_hash, &ticket).await?;
+            let proof = Proof::Ticket {
+                ticket: ticket.clone(),
+                flow: flow.clone(),
+            };
+            self.upgrade_hash(&user, new_hash, proof).await?;
         }
         if user.mfa.enabled() {
             // Give the attempt back but keep earlier failures: counters are
@@ -978,15 +981,18 @@ impl Provider {
             // Another request completed this flow first.
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
-        self.complete(taken, user.id, ticket, visitor.ip.clone())
+        let browser = flow.flow_fingerprint.clone();
+        self.complete(taken, browser, user.id, ticket, visitor.ip.clone())
             .await
     }
 
     /// Issue an authorization code for a flow the caller has taken, and build
-    /// the client redirect.
+    /// the client redirect. `browser` is the fingerprint of the flow cookie
+    /// that has come with the request, not what the store says now.
     pub(crate) async fn complete(
         &self,
         pending: PendingAuthorization,
+        browser: String,
         user_id: UserId,
         ticket: String,
         ip: Option<String>,
@@ -1000,6 +1006,7 @@ impl Provider {
         let done = self.authority.finish(
             pending.request,
             ticket,
+            browser,
             Box::new(user),
             code_hash.clone(),
             ip,

@@ -283,7 +283,10 @@ async fn idle_users(s: S) {
     assert_eq!(wanted.len(), 3);
     let ids = async |then, after, most| -> Vec<UserId> {
         let found = s.idle_users(then, after, most).await.unwrap();
-        found.into_iter().map(|u| u.id).collect()
+        assert!(found.users.iter().all(|(id, u)| *id == u.id));
+        let ids: Vec<_> = found.users.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found.last, ids.last().copied());
+        ids
     };
     assert_eq!(ids(30, None, 10).await, wanted);
     assert_eq!(ids(30, None, 2).await, wanted[..2]);
@@ -291,7 +294,8 @@ async fn idle_users(s: S) {
     assert!(ids(30, Some(wanted[2]), 2).await.is_empty());
     assert!(ids(10, None, 10).await.is_empty());
     let found = s.idle_users(30, None, 10).await.unwrap();
-    assert!(found.iter().all(|u| all.contains(u)), "complete");
+    let complete = |(_, u): &(UserId, User)| all.contains(u);
+    assert!(found.users.iter().all(complete));
 }
 
 fn last_use(at: u64) -> Option<LastUse> {

@@ -23,7 +23,7 @@ use iams_core::breached::{PasswordScreen, Screening};
 use iams_core::model::{ChangeRequest, OAuthClient, Opening, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy, PasswordProblem};
-use iams_core::{Clock, Store, StoreError};
+use iams_core::{Clock, Store, StoreError, UserId};
 use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,10 @@ pub mod screened;
 pub mod seen;
 pub mod token;
 pub mod unused;
+
+/// How often to try to save a change to an account that others are using. The
+/// one whom an administrator wants to disable may be doing that on purpose.
+const SAVE_RETRIES: usize = 50;
 
 /// Standard OIDC scope.
 pub const SCOPE_OPENID: &str = "openid";
@@ -416,9 +420,66 @@ impl Provider {
         after: User,
         proof: Proof,
     ) -> Result<User, ProviderError> {
-        let (before, after) = (Box::new(before.clone()), Box::new(after));
-        let signed = self.authority.change_user(Some(before), after, proof)?;
-        self.save_signed_user(*signed).await
+        // Whatever nobody has asked for gives way to somebody who is using the
+        // account.
+        let give_way = matches!(proof, Proof::Nothing);
+        // Of two who approve something at the same moment, only one has.
+        let once = matches!(proof, Proof::Approval { .. });
+        let (shown, after) = (Box::new(before.clone()), Box::new(after));
+        let signed = *self.authority.change_user(Some(shown), after, proof)?;
+        let mut next = signed.clone();
+        for _ in 0..SAVE_RETRIES {
+            let conflict = match self.save_signed_user(next).await {
+                Err(ProviderError::Store(e @ StoreError::Conflict(_))) if !give_way => e,
+                done => return done,
+            };
+            // Whoever tries passwords changes the counters all the time. That
+            // must not keep anybody from changing theirs, or an administrator
+            // from disabling the account.
+            match self.store.user(signed.id).await? {
+                Some(stored) if stored.card == signed.card && !once => return Ok(stored),
+                Some(stored) if stored.card == before.card => {
+                    next = with_newer(signed.clone(), before, stored);
+                }
+                _ => return Err(conflict.into()),
+            }
+        }
+        Err(StoreError::Conflict("user".into()).into())
+    }
+
+    /// Save what the authority has signed and the store doesn't have, because
+    /// the database was out of reach or has been restored from a backup.
+    pub async fn catch_up(&self) -> Result<(), ProviderError> {
+        // The authority mentions some of them only once.
+        self.store.ping().await?;
+        let mut result = Ok(());
+        for id in self.authority.unsaved()? {
+            match self.save_newest(id).await {
+                // Somebody is changing it. There will be another time.
+                Ok(()) | Err(ProviderError::Store(StoreError::Conflict(_))) => {}
+                failed => result = failed,
+            }
+        }
+        result
+    }
+
+    async fn save_newest(&self, id: UserId) -> Result<(), ProviderError> {
+        let Some(stored) = self.store.user(id).await? else {
+            return Ok(());
+        };
+        let shown = Box::new(stored.clone());
+        let newest = self
+            .authority
+            .change_user(Some(shown.clone()), shown, Proof::Nothing)?;
+        if newest.card == stored.card {
+            return Ok(self.authority.saved(newest)?);
+        }
+        self.save_signed_user(*newest).await?;
+        tracing::warn!(
+            account = %id,
+            "the store had an older version of an account; the newest one is there now"
+        );
+        Ok(())
     }
 
     /// Have a change to an account sealed that another administrator has to
@@ -561,6 +622,35 @@ pub(crate) fn redirect_with(redirect_uri: &str, params: &[(&str, &str)]) -> Stri
         // Unreachable for registered URIs, which are validated on creation.
         Err(_) => redirect_uri.to_string(),
     }
+}
+
+/// `signed` was made from `before`, and meanwhile somebody has used the account.
+/// What they have left in the `stored` version stays, unless it is what the
+/// change is about.
+fn with_newer(mut signed: User, before: &User, stored: User) -> User {
+    signed.version = stored.version;
+    if signed.attempts == before.attempts {
+        signed.attempts = stored.attempts;
+    }
+    if signed.known_attempts == before.known_attempts {
+        signed.known_attempts = stored.known_attempts;
+    }
+    if signed.known_devices == before.known_devices {
+        signed.known_devices = stored.known_devices;
+    }
+    if signed.link_proofs == before.link_proofs {
+        signed.link_proofs = stored.link_proofs;
+    }
+    if signed.last_use == before.last_use {
+        signed.last_use = stored.last_use;
+    }
+    if signed.warned_of == before.warned_of {
+        signed.warned_of = stored.warned_of;
+    }
+    if signed.mfa == before.mfa {
+        signed.mfa = stored.mfa;
+    }
+    signed
 }
 
 #[cfg(test)]

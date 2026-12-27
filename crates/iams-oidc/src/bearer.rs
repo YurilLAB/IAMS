@@ -167,7 +167,7 @@ impl Provider {
             .store
             .user(claims.sub)
             .await?
-            .filter(|u| u.is_active() && u.tenant_id == claims.tid);
+            .filter(|u| (u.id, u.tenant_id) == (claims.sub, claims.tid) && u.is_active());
         let Some(user) = user else {
             return Ok(Err(BearerError::InactiveUser));
         };

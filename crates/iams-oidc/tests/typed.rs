@@ -497,7 +497,10 @@ async fn a_new_password_is_for_one_account() {
     let hash = answer.new.unwrap().hash;
     let mut after = before.clone();
     after.change_password(hash.clone(), START, true);
-    let proof = Proof::Ticket(answer.ticket);
+    let proof = Proof::Ticket {
+        ticket: answer.ticket,
+        flow: "f".into(),
+    };
     let alice = h.p.save_user(&before, after, proof).await.unwrap();
     // The one before it is proof as well, if it is allowed to be.
     let ticket = replace(&h, &alice, PASSWORD, "yet another passphrase");
@@ -526,8 +529,11 @@ async fn a_new_password_is_for_one_account() {
         ..mallory.clone()
     };
     let change = |after: User| {
-        let (before, proof) = (mallory.clone(), Proof::Ticket(answer.ticket.clone()));
-        asks.change_user(Some(Box::new(before)), Box::new(after), proof)
+        let proof = Proof::Ticket {
+            ticket: answer.ticket.clone(),
+            flow: "f".into(),
+        };
+        asks.change_user(Some(Box::new(mallory.clone())), Box::new(after), proof)
     };
     let refused = change(hers);
     assert!(matches!(refused, Err(Refusal::Failed(_))), "{refused:?}");

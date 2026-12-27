@@ -3,7 +3,7 @@
 use std::alloc::System;
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,9 @@ use iams_server::mail::Mailer;
 use iams_server::notices::{Notices, UnusedReport};
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
-use iams_server::{admin_router, files, find, isolation, keystore, router, runtime, when};
+use iams_server::{
+    admin_router, bootstrap, files, find, isolation, keystore, router, runtime, when,
+};
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
@@ -134,14 +136,16 @@ enum Command {
         role: String,
     },
     /// Show accounts, roles and applications in the store that IAMS has not
-    /// written, which it therefore ignores. You need this after restoring a
-    /// backup from before version 0.3, or losing `master.key`. Stop the server
-    /// first.
+    /// written, which it therefore ignores, and those of the configuration file
+    /// that are missing. You need this after restoring a backup from before
+    /// version 0.3, updating without the audit log, or losing `master.key`. Stop
+    /// the server first.
     SignRecords {
         /// Configuration file.
         #[arg(short, long, default_value = "iams.toml")]
         config: PathBuf,
-        /// Sign all of them, so that they count again.
+        /// Sign all of them, so that they count again, and create what is
+        /// missing.
         #[arg(long)]
         accept: bool,
     },
@@ -251,7 +255,10 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     let (unsigned, genuine) = Unsigned::find(store.as_ref(), &held.records)
         .await
         .map_err(|e| e.to_string())?;
-    if unsigned.is_empty() {
+    let entries = bootstrap::entries(store.as_ref(), cfg).await;
+    let mut missing = entries.map_err(|e| e.to_string())?;
+    missing.retain(|(_, is_there)| !is_there);
+    if unsigned.is_empty() && missing.is_empty() {
         println!("ok: IAMS has written every record in the store ({genuine})");
         return Ok(());
     }
@@ -286,22 +293,48 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
             client.client_id, client.name, client.redirect_uris
         );
     }
+    for (entry, _) in &missing {
+        println!("missing      {entry}");
+    }
     if !accept {
-        println!(
-            "\nIAMS has not written {unsigned}, and ignores them. Nothing was changed. If you \
-             know every one of them, run this again with --accept."
-        );
+        if !unsigned.is_empty() {
+            println!(
+                "\nIAMS has not written {unsigned}, and ignores them. Nothing was changed. If \
+                 you know every one of them, run this again with --accept."
+            );
+        }
+        if !missing.is_empty() {
+            println!(
+                "\nThe configuration file has {} that the store doesn't have. With --accept, \
+                 they are created as they are in the file, with the passwords from there.",
+                missing.len()
+            );
+        }
         return Ok(());
     }
-    let count = unsigned.to_string();
-    runtime::sign_records(store.as_ref(), &held, unsigned, SystemClock.now())
-        .await
-        .map_err(|e| e.to_string())?;
-    held.authority
-        .open_for_business()
-        .map_err(|e| e.to_string())?;
+    // If this is interrupted, a start must not go on with it: by then, there may
+    // be more in the store.
+    let authority = held.authority.as_ref();
+    authority.nothing_to_sign().map_err(|e| e.to_string())?;
+    let (count, now) = (unsigned.to_string(), SystemClock.now());
+    if !unsigned.is_empty() {
+        let signed = runtime::sign_records(store.as_ref(), &held, unsigned, now).await;
+        signed.map_err(|e| e.to_string())?;
+    }
     println!("\nok: signed {count}");
-    Ok(())
+    if !missing.is_empty() {
+        let to = bootstrap::Target {
+            raw: store.as_ref(),
+            store: store.as_ref(),
+            authority,
+            audit: &held.audit,
+            again: true,
+        };
+        let created = bootstrap::apply(to, cfg, now).await;
+        created.map_err(|e| e.to_string())?;
+        println!("ok: created {}", missing.len());
+    }
+    authority.open_for_business().map_err(|e| e.to_string())
 }
 
 /// `iams enable-account`
@@ -389,13 +422,20 @@ fn main() -> ExitCode {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        // Nobody may be reading the log. That is no reason to stop, as it would
+        // be if there were no way to report the problem either.
+        .log_internal_errors(false)
         .init();
-    match run(Cli::parse(), protection) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+    let result = run(Cli::parse(), protection);
+    if let Err(e) = &result {
+        let _ = writeln!(std::io::stderr(), "error: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    iams_server::output::finish();
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -698,8 +738,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             println!(
                 "ok: {} record(s) verified; last MAC {}",
                 v.count,
-                v.last.map_or_else(|| "-".into(), |r| r.mac)
+                v.last.as_ref().map_or("-", |r| &r.mac)
             );
+            if let Some(note) = runtime::unfinished_records(&v) {
+                println!("{note}");
+            }
             Ok(())
         }
     }
@@ -1091,6 +1134,9 @@ async fn run_server(
             tick.tick().await;
             if let Err(e) = watching.provider.calm_down() {
                 tracing::error!(error = %e, "cannot record the end of an attack");
+            }
+            if let Err(e) = watching.provider.catch_up().await {
+                tracing::error!(error = %e, "cannot save accounts that have been changed");
             }
             notices.pass_on(&watching.provider, mailer.as_ref(), &watching.time_zone);
         }

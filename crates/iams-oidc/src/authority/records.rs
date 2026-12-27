@@ -34,6 +34,8 @@ pub trait Record: private::Sealed {
     /// out while it has no value keeps existing signatures good.
     #[doc(hidden)]
     fn message(&self, serial: u64) -> Vec<u8>;
+    /// The organisation it belongs to.
+    fn tenant(&self) -> TenantId;
     /// For the log.
     fn describe(&self) -> (&'static str, String);
 }
@@ -124,6 +126,10 @@ impl Record for User {
         message("user", serial, &facts)
     }
 
+    fn tenant(&self) -> TenantId {
+        self.tenant_id
+    }
+
     fn describe(&self) -> (&'static str, String) {
         ("account", self.id.to_string())
     }
@@ -159,6 +165,10 @@ impl Record for Role {
             created_at: self.created_at,
         };
         message("role", serial, &facts)
+    }
+
+    fn tenant(&self) -> TenantId {
+        self.tenant_id
     }
 
     fn describe(&self) -> (&'static str, String) {
@@ -200,6 +210,10 @@ impl Record for OAuthClient {
         message("client", serial, &facts)
     }
 
+    fn tenant(&self) -> TenantId {
+        self.tenant_id
+    }
+
     fn describe(&self) -> (&'static str, String) {
         ("application", self.client_id.clone())
     }
@@ -214,9 +228,15 @@ pub fn is_genuine(key: &VerifyingKey, record: &impl Record) -> bool {
             .is_some_and(|sig| key.verify(&record.message(card.serial), &sig))
 }
 
-/// Sign `record`, as newer than everything signed before `now`.
+/// Sign `record`, as newer than the version it was made from and everything
+/// signed before `now`.
 pub(super) fn sign(key: &SigningKey, record: &mut impl Record, now: u64) {
-    let serial = now.max(record.card().serial + 1);
+    let serial = now.max(record.card().serial.saturating_add(1));
+    sign_as(key, record, serial);
+}
+
+/// Sign `record` under this serial number.
+pub(super) fn sign_as(key: &SigningKey, record: &mut impl Record, serial: u64) {
     let signature = b64::encode(key.sign(&record.message(serial)));
     *record.card_mut() = Card { serial, signature };
 }
@@ -249,6 +269,26 @@ pub(super) enum Change {
 }
 
 impl Change {
+    pub(super) const ROLE_GIVEN: &str = "role given: ";
+    pub(super) const ROLE_TAKEN: &str = "role taken: ";
+
+    /// Whether this closes a door. An older version of the account would open
+    /// it again.
+    pub(super) fn takes_away(&self) -> bool {
+        matches!(
+            self,
+            Self::Password
+                | Self::Disabled
+                | Self::NotForEmergencies
+                | Self::RoleTaken(_)
+                | Self::TotpRemoved
+                | Self::PasskeyRemoved
+                | Self::RecoveryCodesCleared
+                | Self::SignedOut
+                | Self::LinksCut
+        )
+    }
+
     /// Whether an administrator can be made to do this for somebody else, who
     /// then goes on from there. See [`Opening`](iams_core::model::Opening).
     pub(super) fn opens_a_door(&self) -> bool {
@@ -276,8 +316,8 @@ impl fmt::Display for Change {
             Self::Enabled => "enabled",
             Self::ForEmergencies => "kept for emergencies",
             Self::NotForEmergencies => "no longer kept for emergencies",
-            Self::RoleGiven(id) => return write!(f, "role given: {id}"),
-            Self::RoleTaken(id) => return write!(f, "role taken: {id}"),
+            Self::RoleGiven(id) => return write!(f, "{}{id}", Self::ROLE_GIVEN),
+            Self::RoleTaken(id) => return write!(f, "{}{id}", Self::ROLE_TAKEN),
             Self::TotpAdded => "authenticator app added",
             Self::TotpRemoved => "authenticator app removed",
             Self::PasskeyAdded => "passkey added",

@@ -156,13 +156,14 @@ async fn every_endpoint_works_with_a_key() {
 }
 
 async fn restore_secret(t: &T) {
-    let mut c = t.store.client("portal").await.unwrap().unwrap();
+    let before = t.store.client("portal").await.unwrap().unwrap();
+    let mut c = before.clone();
     c.kind = ClientKind::Confidential {
         secret_hash: iams_core::password::PasswordHasher::insecure_fast_for_tests()
             .hash(&t.secret)
             .unwrap(),
     };
-    let signed = ask(&t.setup).change_client(None, c, Proof::Setup);
+    let signed = ask(&t.setup).change_client(Some(before), c, Proof::Setup);
     t.store.update_client(signed.unwrap()).await.unwrap();
 }
 

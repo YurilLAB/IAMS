@@ -91,6 +91,8 @@ fn weight(record: &Record) -> usize {
         "oauth.code_replay",
         "oauth.refresh_reuse",
         "emergency.used",
+        "system.records_signed",
+        "system.record_missing",
         "system.record_refused",
         "decoy.used",
         "system.keeper_alarm",
@@ -104,7 +106,8 @@ fn subject(records: &[Record]) -> String {
     let worst = records.iter().max_by_key(|r| weight(r));
     let what = match worst.map(|r| r.action.as_str()) {
         Some("system.keeper_alarm") => "the server may have been taken over",
-        Some("system.record_refused") => "somebody has changed the store",
+        Some("system.record_refused" | "system.record_missing") => "somebody has changed the store",
+        Some("system.records_signed") => "everything in the store was signed",
         Some("decoy.used") => "somebody has used a decoy",
         Some("emergency.used") => "an account for emergencies was used",
         Some("oauth.refresh_reuse" | "oauth.code_replay") => "a sign-in may have been stolen",
@@ -192,10 +195,32 @@ fn describe(record: &Record) -> String {
             record.actor,
             detail("permission"),
         ),
+        "system.record_refused" if detail("reason").contains("another") => format!(
+            "Record {account} in the store ({}) is in the place of another one and is ignored. \
+             Somebody has changed the store behind the back of IAMS.",
+            detail("kind"),
+        ),
         "system.record_refused" => format!(
             "Record {account} in the store ({}) was not written by IAMS and is ignored. Somebody \
              has changed the store behind its back, or it comes from a backup.",
             detail("kind"),
+        ),
+        "system.record_missing" => format!(
+            "The configuration file has created {:?}, but it isn't in the store any more. Somebody \
+             may have taken it out to get it back as it was at first, so it was not created again. \
+             If you have removed it yourself, remove it from the configuration file as well, or \
+             create it with `iams sign-records --accept`.",
+            detail("entry"),
+        ),
+        "system.records_signed" => format!(
+            "IAMS has signed everything it found in the store: {} accounts, {} roles, {} \
+             applications. That happens once, after the update from a version that didn't sign \
+             them. Look through the accounts of administrators: whoever could write to the store \
+             before may have added one. If you have not updated IAMS, somebody has brought it to \
+             do this.",
+            detail("users"),
+            detail("roles"),
+            detail("clients"),
         ),
         "system.keeper_alarm" => format!(
             "The server tried to {}, which it never does by itself. Somebody may have taken it \

@@ -1,0 +1,187 @@
+//! A change to an account counts once it is signed. Saving it comes after that,
+//! and can fail, or come too late. Neither may lock anybody out.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use iams_core::model::{User, UserStatus};
+use iams_core::{Clock, StoreError};
+use iams_oidc::ProviderError;
+use iams_oidc::authority::{Passwords, Proof, Typed};
+use iams_oidc::login::LoginOutcome;
+
+const NEW: &str = "something new entirely";
+
+async fn alice(h: &H) -> User {
+    h.p.store.user(h.user.id).await.unwrap().unwrap()
+}
+
+async fn signs_in(h: &H, with: &str) -> bool {
+    let (_, challenge) = pkce();
+    let (pending, cookie) = start(h, "web", WEB_REDIRECT, "openid", &challenge).await;
+    let done = password(h, &pending, &cookie, with).await;
+    matches!(done, LoginOutcome::Redirect(_))
+}
+
+/// "This wasn't me", with the link from an alert.
+fn wasnt_me(h: &H) -> Proof {
+    let kind = "new_sign_in".to_string();
+    Proof::Link {
+        token: h.p.authority.alert_link(h.user.id, kind).unwrap(),
+        ticket: None,
+    }
+}
+
+fn signed_out(h: &H, user: &User) -> User {
+    let mut out = user.clone();
+    out.revoke_access_tokens(h.clock.now());
+    out
+}
+
+fn is_conflict<T>(result: &Result<T, ProviderError>) -> bool {
+    matches!(result, Err(ProviderError::Store(StoreError::Conflict(_))))
+}
+
+/// Alice's new password, signed and not saved yet.
+fn new_password(h: &H, alice: &User) -> (User, Proof) {
+    let typed = Typed::Readable(Passwords {
+        password: PASSWORD.into(),
+        new_password: Some(NEW.into()),
+    });
+    let user = Box::new(alice.clone());
+    let flow = "with this token".to_string();
+    let answer =
+        h.p.authority
+            .check_new_password(user, false, typed, flow.clone());
+    let answer = answer.unwrap();
+    let mut after = alice.clone();
+    after.change_password(answer.new.unwrap().hash, h.clock.now(), true);
+    let ticket = answer.ticket;
+    (after, Proof::Ticket { ticket, flow })
+}
+
+/// Trying passwords changes the account all the time. Strangers can do that.
+#[tokio::test]
+async fn nobody_can_keep_a_change_from_being_saved() {
+    let h = harness().await;
+    let before = alice(&h).await;
+    assert!(signs_in(&h, PASSWORD).await);
+    assert!(!signs_in(&h, "a guess").await);
+    let out = signed_out(&h, &before);
+    let saved = h.p.save_user(&before, out, wasnt_me(&h)).await.unwrap();
+    let now = alice(&h).await;
+    assert!(now.tokens_valid_after > 0);
+    assert_eq!(now.card, saved.card);
+    // Nor does the change undo what they have done.
+    assert_eq!(now.attempts.failed_logins, 1);
+    assert_ne!((&now.last_use, &before.last_use), (&None, &None));
+    assert!(h.p.authority.unsaved().unwrap().is_empty());
+}
+
+/// Two people change the same account. Nothing of the first change gets lost.
+#[tokio::test]
+async fn the_second_change_waits_for_the_first() {
+    let h = harness().await;
+    let before = alice(&h).await;
+    let (after, proof) = new_password(&h, &before);
+    h.p.save_user(&before, after, proof).await.unwrap();
+    let out = signed_out(&h, &before);
+    let second = h.p.save_user(&before, out, wasnt_me(&h)).await;
+    assert!(is_conflict(&second), "{second:?}");
+    let now = alice(&h).await;
+    let out = signed_out(&h, &now);
+    h.p.save_user(&now, out, wasnt_me(&h)).await.unwrap();
+    assert!(signs_in(&h, NEW).await);
+}
+
+/// The database was out of reach at the wrong moment.
+#[tokio::test]
+async fn what_could_not_be_saved_counts_and_is_saved_later() {
+    let h = harness().await;
+    let before = alice(&h).await;
+    let (after, proof) = new_password(&h, &before);
+    let sign = |before: &User, after: User, proof: Proof| {
+        let before = Some(Box::new(before.clone()));
+        h.p.authority.change_user(before, Box::new(after), proof)
+    };
+    sign(&before, after.clone(), proof.clone()).unwrap();
+    assert_eq!(alice(&h).await.password_hash, before.password_hash);
+    assert!(!signs_in(&h, PASSWORD).await);
+    assert!(signs_in(&h, NEW).await);
+    // The same again, and something else, are changes to the newest version.
+    let again = sign(&before, after, proof).unwrap();
+    assert_ne!(again.password_hash, before.password_hash);
+    let out = signed_out(&h, &alice(&h).await);
+    let out = sign(&before, out, wasnt_me(&h)).unwrap();
+    assert_eq!(out.password_hash, again.password_hash);
+
+    h.p.catch_up().await.unwrap();
+    let now = alice(&h).await;
+    assert_eq!(now.password_hash, again.password_hash);
+    assert!(now.tokens_valid_after > 0);
+    assert!(signs_in(&h, NEW).await);
+    let version = alice(&h).await.version;
+    h.p.catch_up().await.unwrap();
+    assert_eq!(alice(&h).await.version, version, "nothing left to do");
+}
+
+/// Somebody signs in at the last moment, while their account is being switched
+/// off because nobody uses it.
+#[tokio::test]
+async fn an_account_that_is_used_stays_on() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut h = harness().await;
+    let pass = |days| {
+        for _ in 0..days {
+            h.clock.advance(DAY);
+            h.p.authority.notices().unwrap();
+        }
+    };
+    pass(44);
+    let before = alice(&h).await;
+    assert!(signs_in(&h, PASSWORD).await);
+    pass(2);
+    let mut off = signed_out(&h, &before);
+    off.status = UserStatus::Unused;
+    let done = h.p.save_user(&before, off, Proof::Nothing).await;
+    assert!(is_conflict(&done), "{done:?}");
+    assert!(signs_in(&h, PASSWORD).await);
+    h.p.authority = Arc::new(h.restarted());
+    h.p.catch_up().await.unwrap();
+    assert!(signs_in(&h, PASSWORD).await);
+}
+
+/// The database comes back as it was yesterday. Passwords from then are the
+/// only ones that anybody has the hashes of.
+#[tokio::test]
+async fn a_restored_backup_locks_nobody_out() {
+    let mut h = harness().await;
+    let tokens = sign_in_web(&h, "openid offline_access").await;
+    let backup = alice(&h).await;
+    h.clock.advance(3600);
+    let (after, proof) = new_password(&h, &backup);
+    let new = h.p.save_user(&backup, after, proof).await.unwrap();
+    let out = signed_out(&h, &new);
+    h.p.save_user(&new, out, wasnt_me(&h)).await.unwrap();
+    h.clock.advance(3600);
+
+    h.p.authority = Arc::new(h.restarted());
+    let version = alice(&h).await.version;
+    let restored = User { version, ..backup };
+    h.raw.update_user(restored).await.unwrap();
+    assert!(signs_in(&h, PASSWORD).await);
+    // Whoever was signed out before that isn't back.
+    h.p.catch_up().await.unwrap();
+    let header = format!("Bearer {}", &*tokens.access_token);
+    assert!(h.p.userinfo(Some(header.as_str())).await.unwrap().is_err());
+    assert!(signs_in(&h, PASSWORD).await);
+    // And everything can be changed.
+    let now = alice(&h).await;
+    let (after, proof) = new_password(&h, &now);
+    h.p.save_user(&now, after, proof).await.unwrap();
+    assert!(signs_in(&h, NEW).await && !signs_in(&h, PASSWORD).await);
+}

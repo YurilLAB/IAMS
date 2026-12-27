@@ -444,7 +444,9 @@ pub const NOTABLE: &[&str] = &[
     "oauth.code_replay",
     "oauth.refresh_reuse",
     "system.keeper_alarm",
+    "system.record_missing",
     "system.record_refused",
+    "system.records_signed",
 ];
 
 impl Provider {

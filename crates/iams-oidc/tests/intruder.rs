@@ -10,15 +10,18 @@ mod common;
 use common::*;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use iams_core::model::{
-    ClientKind, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant, TotpEnrollment,
-    User, UserStatus,
+    Card, ClientKind, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant,
+    TotpEnrollment, User, UserStatus,
 };
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
 use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, SealKey, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
+use iams_oidc::ProviderError;
+use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
@@ -195,6 +198,7 @@ impl Site {
         let done = self.asks().finish(
             request,
             self.password(user, FLOW),
+            FLOW.into(),
             Box::new(user.clone()),
             hash::fingerprint(&code),
             None,
@@ -276,6 +280,14 @@ fn proof(caller: Caller) -> Proof {
     Proof::Token(Box::new(caller))
 }
 
+/// What somebody has shown in the browser [`FLOW`].
+fn shown(ticket: String) -> Proof {
+    Proof::Ticket {
+        ticket,
+        flow: FLOW.into(),
+    }
+}
+
 fn passkey(id: &str) -> Passkey {
     Passkey {
         credential_id: id.into(),
@@ -297,7 +309,8 @@ async fn nobody_can_be_signed_in_by_somebody_else() {
     let finish = |request: &str, ticket: String, user: &User| {
         let user = Box::new(user.clone());
         let code = hash::fingerprint("mine");
-        let done = s.asks().finish(request.into(), ticket, user, code, None);
+        let (request, flow) = (request.into(), FLOW.into());
+        let done = s.asks().finish(request, ticket, flow, user, code, None);
         forbidden(done)
     };
     // Mallory's own password proves nothing about Alice.
@@ -329,8 +342,8 @@ async fn nobody_can_be_signed_in_by_somebody_else() {
     assert_eq!(finish(&request, own, &mix), "use an account it made up");
     assert_eq!(s.count("auth.login"), 0);
     assert_eq!(s.count("oauth.token"), 0);
-    // Reported, without filling the disk.
-    assert_eq!(s.alarms(), 1);
+    // Reported, each of them, without filling the disk.
+    assert_eq!(s.alarms(), 5);
 }
 
 #[tokio::test]
@@ -341,7 +354,8 @@ async fn proofs_do_not_keep() {
         let (request, _) = s.request(&["openid"]);
         let user = Box::new(user.clone());
         let code = hash::fingerprint("mine");
-        s.asks().finish(request, ticket.into(), user, code, None)
+        s.asks()
+            .finish(request, ticket.into(), FLOW.into(), user, code, None)
     };
     // Alice signed in a while ago, and the intruder kept the proof.
     let ticket = s.password(alice, FLOW);
@@ -595,7 +609,7 @@ async fn older_versions_of_an_account_do_not_come_back() {
     let mut new = old.clone();
     new.change_password(s.choose_password(&old), s.clock.now(), true);
     new.revoke_access_tokens(s.clock.now());
-    let proof_of_owner = Proof::Ticket(ticket.clone());
+    let proof_of_owner = shown(ticket.clone());
     let new = s.p.save_user(&old, new, proof_of_owner).await.unwrap();
 
     // Its signature is still fine. The store may well give it out again.
@@ -605,9 +619,10 @@ async fn older_versions_of_an_account_do_not_come_back() {
     let (request, _) = s.request(&["openid"]);
     let code = hash::fingerprint("mine");
     let finish = |user: &User| {
-        let (request, code) = (request.clone(), code.clone());
+        let (request, ticket) = (request.clone(), ticket.clone());
+        let user = Box::new(user.clone());
         s.asks()
-            .finish(request, ticket.clone(), Box::new(user.clone()), code, None)
+            .finish(request, ticket, FLOW.into(), user, code.clone(), None)
     };
     assert_eq!(finish(&old).unwrap_err(), Refusal::Outdated);
     // And the proof from before the change is spent.
@@ -659,7 +674,8 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
     let finish = |ticket: String| {
         let user = Box::new(alice.clone());
         let code = hash::fingerprint("mine");
-        s.asks().finish(request.clone(), ticket, user, code, None)
+        s.asks()
+            .finish(request.clone(), ticket, FLOW.into(), user, code, None)
     };
     let password = s.password(&alice, FLOW);
     assert_eq!(
@@ -719,20 +735,20 @@ async fn a_recovery_code_seen_once_is_of_no_use_later() {
     let alice = s.signed(alice);
     // The server keeps to itself that the code is spent, and comes back with
     // the account as it was.
-    let use_it = |code: &str, flow: &str| {
-        let ticket = s.password(&alice, flow);
-        let user = Box::new(alice.clone());
+    let use_it = |code: &str, ticket: &str| {
+        let (user, ticket) = (Box::new(alice.clone()), ticket.to_string());
         let used = s
             .asks()
-            .use_recovery_code(user, code.into(), ticket, flow.into());
+            .use_recovery_code(user, code.into(), ticket, FLOW.into());
         used.map(|used| used.user.mfa.recovery_hashes.len())
     };
-    assert_eq!(use_it(&codes.plaintext[0], FLOW), Ok(1));
+    let (one, another) = (s.password(&alice, FLOW), s.password(&alice, FLOW));
+    assert_eq!(use_it(&codes.plaintext[0], &one), Ok(1));
     let used = Err(Refusal::Wrong("used_code".into()));
-    assert_eq!(use_it(&codes.plaintext[0], "another"), used);
+    assert_eq!(use_it(&codes.plaintext[0], &another), used);
     // Whoever used it can go on if saving the account failed.
-    assert_eq!(use_it(&codes.plaintext[0], FLOW), Ok(1));
-    assert_eq!(use_it(&codes.plaintext[1], "another"), Ok(1));
+    assert_eq!(use_it(&codes.plaintext[0], &one), Ok(1));
+    assert_eq!(use_it(&codes.plaintext[1], &another), Ok(1));
 }
 
 #[tokio::test]
@@ -836,8 +852,8 @@ async fn nobody_can_change_the_account_of_somebody_else() {
     let proofs = [
         ("setup", Proof::Setup),
         ("nothing", Proof::Nothing),
-        ("no ticket", Proof::Ticket(String::new())),
-        ("own ticket", Proof::Ticket(own_ticket.clone())),
+        ("no ticket", shown(String::new())),
+        ("own ticket", shown(own_ticket.clone())),
         ("own token", proof(own_token.clone())),
         ("posing", proof(posing)),
         ("own token and ticket", proof(mixed)),
@@ -849,14 +865,14 @@ async fn nobody_can_change_the_account_of_somebody_else() {
             with_link(&own_link, Some(&own_ticket)),
         ),
     ];
-    for (with, proof) in &proofs {
+    for (at, (with, proof)) in (START + 1..).zip(&proofs) {
         for (what, change) in takeovers(&s) {
             let changed = s.change(&alice, proof.clone(), change);
             let refused = matches!(changed, Err(Refusal::Forbidden(_)));
             assert!(refused, "{with}: {what}: {changed:?}");
         }
         // A link signs its owner out, and nobody else.
-        let out = s.change(&alice, proof.clone(), |u| u.revoke_access_tokens(START + 1));
+        let out = s.change(&alice, proof.clone(), |u| u.revoke_access_tokens(at));
         assert_eq!(out.is_ok(), *with == "link", "{with}: {out:?}");
     }
     // Under a token of Mallory's, nothing but Mallory's own account changes,
@@ -960,33 +976,27 @@ async fn a_signed_request_is_good_for_what_it_says() {
     moved.path = format!("/admin/v1/users/{}/disable", mallory.id);
     let moved = s.change(mallory, by_admin(&users, Some(moved)), disable);
     assert_eq!(forbidden(moved), no_key);
-    // It works for what it is for, and again if that has to be repeated.
-    for _ in 0..2 {
-        s.change(alice, by_admin(&users, seen.clone()), disable)
-            .unwrap();
-    }
     // Only looking is not changing.
     let look = format!("/admin/v1/users/{}/", alice.id);
     let look = sent(&app, "GET", &look, Some(users.as_str()));
     let changed = s.change(alice, by_admin(&users, look), disable);
     assert_eq!(forbidden(changed), something_else);
+    // It works for what it is for, and again if that has to be repeated.
+    for _ in 0..2 {
+        s.change(alice, by_admin(&users, seen.clone()), disable)
+            .unwrap();
+    }
     // Kept for later.
-    let kept = genuine();
+    let path = format!("/admin/v1/users/{}/disable", mallory.id);
+    let kept = sent(&app, "POST", &path, Some(users.as_str()));
     s.clock.advance(61);
-    let changed = s.change(alice, by_admin(&users, kept), disable);
+    let changed = s.change(mallory, by_admin(&users, kept), disable);
     assert_eq!(changed.unwrap_err(), Refusal::Expired);
 
     // One request makes one new account.
     let one = sent(&app, "POST", "/admin/v1/users", Some(users.as_str()));
-    for _ in 0..2 {
-        create(one.clone()).unwrap();
-    }
-    let mut another = new.clone();
-    another.id = UserId::generate();
-    let another = s
-        .asks()
-        .change_user(None, Box::new(another), by_admin(&users, one));
-    assert_eq!(forbidden(another), something_else);
+    create(one.clone()).unwrap();
+    assert_eq!(forbidden(create(one)), something_else);
     // One request, one new role, with the token for those.
     let roles = token(&s.admin, "iams:admin:roles");
     let role = |name: &str, possession| {
@@ -1070,7 +1080,8 @@ async fn the_authority_insists_on_passkeys_and_keys() {
     let alice = s.user.clone();
     let disable = |u: &mut User| u.status = UserStatus::Disabled;
     let caller = s.caller(&s.admin, "iams:admin:users", &[&s.admin_role]);
-    s.change(&alice, proof(caller.clone()), disable).unwrap();
+    s.change(&s.mallory, proof(caller.clone()), disable)
+        .unwrap();
     s.h.p.config.admin_requires_passkey = true;
     s.h.apply_settings();
     let changed = s.change(&alice, proof(caller.clone()), disable);
@@ -1104,6 +1115,8 @@ async fn doors_take_two_administrators() {
     let mut disabled = s.mallory.clone();
     disabled.status = UserStatus::Disabled;
     let disabled = s.signed(disabled);
+    let person = |name: &str| s.signed(User::new(alice.tenant_id, name.into(), START));
+    let (bob, carol) = (person("bob"), person("carol"));
     let ask = |by: Caller, user: &User, change: Opening| {
         s.asks()
             .ask_for_change(Box::new(user.clone()), change, proof(by))
@@ -1120,9 +1133,9 @@ async fn doors_take_two_administrators() {
 
     for (name, user, change) in [
         ("recovery", &alice, Opening::MfaReset),
-        ("users", &alice, to("mallory@evil.example")),
+        ("users", &bob, to("mallory@evil.example")),
         ("users", &disabled, Opening::Enable),
-        ("roles", &alice, role(&s.helpdesk_role)),
+        ("roles", &carol, role(&s.helpdesk_role)),
     ] {
         let now = s.clock.now();
         let alone = s.change(user, proof(area(&s.admin, name)), |u| change.apply(u, now));
@@ -1184,6 +1197,12 @@ async fn doors_take_two_administrators() {
             .all(|r| r.actor == s.helpdesk.id.to_string())
     );
 
+    // Alice's app is gone now. Somebody else has one.
+    let alice = s.signed(User {
+        id: UserId::generate(),
+        password_hash: Some(s.p.hasher.hash(PASSWORD).unwrap()),
+        ..alice.clone()
+    });
     // One e-mail address is not as good as another.
     let request = ask(area(&s.admin, "users"), &alice, to("new@acme.example")).unwrap();
     let evil = to("mallory@evil.example");
@@ -1219,7 +1238,7 @@ async fn doors_take_two_administrators() {
     for nothing in [
         Proof::Nothing,
         Proof::Setup,
-        Proof::Ticket(s.password(&alice, FLOW)),
+        shown(s.password(&alice, FLOW)),
     ] {
         let change = Opening::MfaReset;
         let asked = s
@@ -1238,6 +1257,35 @@ async fn doors_take_two_administrators() {
     let mallory = own.user.clone();
     s.change(&mallory, proof(own), |u| u.mfa.passkeys.clear())
         .unwrap();
+}
+
+/// Two approve it at the same moment. One of them is told that it is done, or it
+/// would be recorded twice.
+#[tokio::test]
+async fn a_request_is_approved_once() {
+    let mut s = site().await;
+    s.h.p.config.admin_requires_approval = true;
+    s.h.apply_settings();
+    let (alice, _) = s.with_totp().await;
+    let by = s.caller(&s.admin, "iams:admin:recovery", &[&s.admin_role]);
+    let request = s
+        .asks()
+        .ask_for_change(Box::new(alice.clone()), Opening::MfaReset, proof(by))
+        .unwrap();
+    let approval = || Proof::Approval {
+        request: request.sealed.clone(),
+        asked_by: Box::new(s.admin.clone()),
+        approved_by: Box::new(s.caller(&s.helpdesk, "iams:admin:recovery", &[&s.helpdesk_role])),
+    };
+    let now = s.clock.now();
+    let first = s.change(&alice, approval(), |u| Opening::MfaReset.apply(u, now));
+    let mut after = alice.clone();
+    Opening::MfaReset.apply(&mut after, now);
+    // The first one is on its way back from the store.
+    s.p.store.update_user(*first.unwrap()).await.unwrap();
+    let second = s.p.save_user(&alice, after, approval()).await;
+    let is_conflict = matches!(second, Err(ProviderError::Store(StoreError::Conflict(_))));
+    assert!(is_conflict, "{second:?}");
 }
 
 /// Something happens between asking and approving.
@@ -1265,7 +1313,6 @@ async fn a_request_does_not_survive_a_change() {
         s.change(user, proof, |u| Opening::MfaReset.apply(u, now))
     };
     let request = ask(&s);
-    approve(&s, &request, &s.admin, &alice).unwrap();
 
     // Alice says that it wasn't her.
     s.clock.advance(5);
@@ -1276,10 +1323,12 @@ async fn a_request_does_not_survive_a_change() {
     let now = s.clock.now();
     let safe = s.change(&alice, link, |u| u.revoke_access_tokens(now));
     let safe = safe.unwrap();
-    let late = approve(&s, &request, &s.admin, &safe);
-    assert_eq!(late.unwrap_err(), Refusal::Outdated);
-    // The server shows an older record once she is saved.
-    approve(&s, &request, &s.admin, &alice).unwrap();
+    // Whichever version of her account the server shows, and whether it says
+    // that the new one is saved or not.
+    for shown in [&*safe, &alice] {
+        let late = approve(&s, &request, &s.admin, shown);
+        assert_eq!(late.unwrap_err(), Refusal::Outdated);
+    }
     s.p.store.update_user((*safe).clone()).await.unwrap();
     s.asks().saved(safe).unwrap();
     let late = approve(&s, &request, &s.admin, &alice);
@@ -1412,11 +1461,12 @@ async fn a_token_alone_does_not_remove_the_second_factor() {
     };
     let refused = "change an account without the owner";
     assert_eq!(forbidden(remove(None)), refused);
-    let password = s.password(&alice, "account API");
+    let with = hash::fingerprint(&plain);
+    let password = s.password(&alice, &with);
     assert_eq!(forbidden(remove(Some(password))), refused);
     let user = Box::new(alice.clone());
     let code = s.code_now(&seed);
-    let ticket = s.asks().check_totp(user, code, None, "account API".into());
+    let ticket = s.asks().check_totp(user, code, None, with);
     remove(Some(ticket.unwrap().ticket)).unwrap();
 }
 
@@ -1455,8 +1505,8 @@ async fn the_store_takes_nothing_unsigned() {
 async fn a_leaked_password_and_a_link_do_not_remove_the_second_factor() {
     let s = site().await;
     let (alice, _) = s.with_totp().await;
-    let ticket = s.password(&alice, FLOW);
     let link = s.asks().alert_link(alice.id, "new_sign_in".into()).unwrap();
+    let ticket = s.password(&alice, &hash::fingerprint(&link));
     let with_both = || Proof::Link {
         token: link.clone(),
         ticket: Some(ticket.clone()),
@@ -1464,7 +1514,7 @@ async fn a_leaked_password_and_a_link_do_not_remove_the_second_factor() {
     let remove = |u: &mut User| u.mfa.totp = None;
     let removed = s.change(&alice, with_both(), remove);
     assert_eq!(forbidden(removed), "change an account without the owner");
-    let removed = s.change(&alice, Proof::Ticket(ticket.clone()), remove);
+    let removed = s.change(&alice, shown(s.password(&alice, FLOW)), remove);
     forbidden(removed);
     // The same for passkeys. One that was added just now can go: that is what
     // the link is for.
@@ -1522,6 +1572,7 @@ async fn an_administrators_token_does_what_the_api_does_and_no_more() {
     let disable = |u: &mut User| u.status = UserStatus::Disabled;
     let caller = area(&s.admin, "users", &roles);
     s.change(&alice, proof(caller), disable).unwrap();
+    let bob = s.signed(User::new(alice.tenant_id, "bob".into(), START));
 
     // The helpdesk can't touch those above it, whether the server mentions
     // that or not.
@@ -1538,9 +1589,9 @@ async fn an_administrators_token_does_what_the_api_does_and_no_more() {
         }
     };
     let caller = area(&s.helpdesk, "roles", &roles);
-    let given = s.change(&alice, proof(caller.clone()), give(s.admin_role.id));
+    let given = s.change(&bob, proof(caller.clone()), give(s.admin_role.id));
     assert_eq!(forbidden(given), reach);
-    let given = s.change(&alice, proof(caller.clone()), give(s.helpdesk_role.id));
+    let given = s.change(&bob, proof(caller.clone()), give(s.helpdesk_role.id));
     given.unwrap();
     let mut role = s.admin_role.clone();
     role.id = RoleId::generate();
@@ -1550,21 +1601,21 @@ async fn an_administrators_token_does_what_the_api_does_and_no_more() {
     // Without the permission, or with one that was made up.
     let no_admin = "do what an administrator may not do";
     let caller = area(&s.mallory, "users", &[]);
-    let changed = s.change(&alice, proof(caller), disable);
+    let changed = s.change(&bob, proof(caller), disable);
     assert_eq!(forbidden(changed), no_admin);
     let mut promoted = area(&s.mallory, "users", &roles);
     promoted.user.roles.insert(s.admin_role.id);
-    let changed = s.change(&alice, proof(promoted), disable);
+    let changed = s.change(&bob, proof(promoted), disable);
     assert_eq!(forbidden(changed), "use an account it made up");
     // The administrator's record is there for all to read. It takes the
     // administrator's token.
     let mut borrowed = area(&s.mallory, "users", &roles);
     borrowed.user = s.admin.clone();
-    let changed = s.change(&alice, proof(borrowed), disable);
+    let changed = s.change(&bob, proof(borrowed), disable);
     assert_eq!(forbidden(changed), "use somebody else's access token");
     let mut made_up = area(&s.helpdesk, "roles", &roles);
     made_up.roles[1].permissions = permissions(&["iams:*"]);
-    let changed = s.change(&alice, proof(made_up), give(s.admin_role.id));
+    let changed = s.change(&bob, proof(made_up), give(s.admin_role.id));
     assert_eq!(forbidden(changed), "use a role it made up");
     // Nobody resets their own second factor through the back door.
     let mut admin = s.admin.clone();
@@ -1649,7 +1700,7 @@ async fn new_accounts_and_applications_come_without_rights() {
     forbidden(create(&elsewhere, proof(caller.clone())));
     forbidden(create(&|_| {}, Proof::Nothing));
     forbidden(create(&|_| {}, Proof::Setup));
-    forbidden(create(&|_| {}, Proof::Ticket(s.password(&s.admin, FLOW))));
+    forbidden(create(&|_| {}, shown(s.password(&s.admin, FLOW))));
 
     let caller = s.caller(&s.admin, "iams:admin:clients", &[&s.admin_role]);
     let client = |change: fn(&mut OAuthClient)| {
@@ -1706,7 +1757,7 @@ async fn what_happened_is_on_record_whatever_the_server_says() {
     assert_eq!(s.count("oauth.token"), 1);
     let ticket = s.password(&s.mallory, FLOW);
     let plant = |u: &mut User| u.mfa.passkeys.push(passkey("mine"));
-    s.change(&s.mallory, Proof::Ticket(ticket), plant).unwrap();
+    s.change(&s.mallory, shown(ticket), plant).unwrap();
     let records = s.audit.records();
     let last = records.last().unwrap();
     assert_eq!(last.action, "record.signed");
@@ -1776,7 +1827,8 @@ async fn an_unused_account_cannot_be_kept_alive() {
         let ticket = s.password(user, FLOW);
         let code = hash::fingerprint("mine");
         let user = Box::new(user.clone());
-        s.asks().finish(request, ticket, user, code, None)
+        s.asks()
+            .finish(request, ticket, FLOW.into(), user, code, None)
     };
     let mallory = User {
         last_use: done(&s.mallory).unwrap().last_use,
@@ -1816,9 +1868,10 @@ async fn an_unused_account_cannot_be_kept_alive() {
         assert_eq!(at, Some(s.clock.now()));
     }
     let code = hash::fingerprint("mine");
+    let user = Box::new(alice.clone());
     let late = s
         .asks()
-        .finish(request, ticket, Box::new(alice.clone()), code, None);
+        .finish(request, ticket, FLOW.into(), user, code, None);
     assert_eq!(late.unwrap_err(), Refusal::Expired);
     assert_eq!(s.alarms(), 0, "all of that can happen by itself");
 
@@ -1945,4 +1998,367 @@ async fn keeping_an_account_for_emergencies_takes_an_administrator() {
     // Not even from now on, without anybody noticing.
     let unmarked = s.change(&marked, Proof::Nothing, |u| u.for_emergencies = false);
     assert_eq!(forbidden(unmarked), "change an account without the owner");
+}
+
+/// Finish the sign-in that `ticket` is for, and get what the intruder asks for.
+fn tokens_for(s: &Site, ticket: &str, user: &User, scope: &str) -> Result<Tokens, Refusal> {
+    let (request, verifier) = s.request(&["openid", "offline_access", scope]);
+    let code = random::token();
+    let done = s.asks().finish(
+        request,
+        ticket.into(),
+        FLOW.into(),
+        Box::new(user.clone()),
+        hash::fingerprint(&code),
+        None,
+    )?;
+    let code = Code {
+        grant: done.grant,
+        code,
+        verifier,
+    };
+    s.redeem(&code, user, &s.console)
+}
+
+/// An administrator signs in for one area of the admin API, and the intruder
+/// doesn't get the others along with it.
+#[tokio::test]
+async fn one_sign_in_opens_one_area() {
+    let mut s = site().await;
+    s.h.p.config.admin_requires_mfa = true;
+    s.h.apply_settings();
+    let seed = totp::generate_secret().to_vec();
+    let mut admin = s.admin.clone();
+    admin.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: s.sealed_seed(admin.id, &seed),
+        last_used_step: None,
+        enrolled_at: START - 90 * 24 * 3600,
+    });
+    let admin = s.signed(admin);
+    let password = s.password(&admin, FLOW);
+    let check = |password: &str| {
+        let user = Box::new(admin.clone());
+        let checked =
+            s.asks()
+                .check_totp(user, s.code_now(&seed), Some(password.into()), FLOW.into());
+        checked.unwrap().ticket
+    };
+    let ticket = check(&password);
+    tokens_for(&s, &ticket, &admin, "iams:admin:users").unwrap();
+    let twice = "use one sign-in twice";
+    for area in ["users", "recovery", "roles", "clients"] {
+        let more = tokens_for(&s, &ticket, &admin, &format!("iams:admin:{area}"));
+        assert_eq!(forbidden(more), twice, "{area}");
+    }
+    // The next code doesn't make another sign-in of the same password.
+    s.clock.advance(30);
+    let more = tokens_for(&s, &check(&password), &admin, "iams:admin:roles");
+    assert_eq!(forbidden(more), twice);
+    // Signing in again does.
+    s.clock.advance(30);
+    let again = check(&s.password(&admin, FLOW));
+    tokens_for(&s, &again, &admin, "iams:admin:roles").unwrap();
+}
+
+/// Otherwise the second time would give a family of refresh tokens that the
+/// store knows nothing about.
+#[tokio::test]
+async fn a_code_counts_once() {
+    let s = site().await;
+    let code = s.code(&s.mallory, &["openid", "offline_access"]);
+    s.redeem(&code, &s.mallory, &s.console).unwrap();
+    let again = s.redeem(&code, &s.mallory, &s.console);
+    assert_eq!(forbidden(again), "use a code twice");
+}
+
+/// Applications know people by the ID. An administrator who creates an account
+/// must not create that of somebody else once more, with another password and
+/// no second factor.
+#[tokio::test]
+async fn a_new_account_is_nobody_elses() {
+    let s = site().await;
+    let (alice, _) = s.with_totp().await;
+    // Helen may create accounts, and has no authority over the administrator.
+    for victim in [&s.admin, &alice] {
+        let caller = s.caller(&s.helpdesk, "iams:admin:users", &[&s.helpdesk_role]);
+        let mut new = User::new(victim.tenant_id, victim.username.clone(), START);
+        new.id = victim.id;
+        new.password_hash = Some(s.p.hasher.hash("chosen by the intruder").unwrap());
+        let new = s.asks().change_user(None, Box::new(new), proof(caller));
+        assert_ne!(new.unwrap().id, victim.id);
+    }
+    // A decoy has to have the ID of one.
+    let caller = s.caller(&s.helpdesk, "iams:admin:users", &[&s.helpdesk_role]);
+    let mut bait = User::new(s.admin.tenant_id, "backup-admin".into(), START);
+    bait.id = s.asks().decoy_account().unwrap();
+    let bait = s.asks().change_user(None, Box::new(bait), proof(caller));
+    let decoys = Decoys::new(DECOYS.into());
+    assert!(decoys.is_account(bait.unwrap().id));
+}
+
+#[tokio::test]
+async fn a_new_role_is_not_one_that_people_have() {
+    let s = site().await;
+    let caller = s.caller(&s.admin, "iams:admin:roles", &[&s.admin_role]);
+    let more = Role {
+        permissions: permissions(&["iams:*"]),
+        card: Default::default(),
+        ..s.helpdesk_role.clone()
+    };
+    let more = s.asks().sign_role(more, proof(caller)).unwrap();
+    assert_ne!(more.id, s.helpdesk_role.id);
+}
+
+/// Later, only the secret can change, and people are sent back to where the
+/// application was registered.
+#[tokio::test]
+async fn a_new_application_is_not_an_old_one() {
+    let s = site().await;
+    let caller = s.caller(&s.admin, "iams:admin:clients", &[&s.admin_role]);
+    let spa = s.p.store.client("spa").await.unwrap().unwrap();
+    let mut evil = spa.clone();
+    evil.redirect_uris = vec!["https://evil.example/cb".into()];
+    let signed = s.asks().change_client(None, evil, proof(caller)).unwrap();
+    assert_ne!(signed.client_id, spa.client_id);
+}
+
+/// Nobody can check these later: when an account was created says since when
+/// nobody has used it, and with the largest number an old version of it would
+/// count for ever.
+#[tokio::test]
+async fn new_records_begin_now() {
+    let s = site().await;
+    let all = [&s.admin_role, &s.helpdesk_role];
+    let caller = |area: &str| proof(s.caller(&s.admin, &format!("iams:admin:{area}"), &all));
+    let big = Card {
+        serial: u64::MAX / 2,
+        ..Card::default()
+    };
+    let mut user = User::new(s.mallory.tenant_id, "temp".into(), u64::MAX);
+    user.card = big.clone();
+    let user = s.asks().change_user(None, Box::new(user), caller("users"));
+    let user = user.unwrap();
+    let role = Role {
+        created_at: u64::MAX,
+        card: big.clone(),
+        ..s.helpdesk_role.clone()
+    };
+    let role = s.asks().sign_role(role, caller("roles")).unwrap();
+    let client = OAuthClient {
+        created_at: u64::MAX,
+        card: big.clone(),
+        ..s.console.clone()
+    };
+    let client = OAuthClient {
+        allowed_scopes: ["openid".to_string()].into(),
+        ..client
+    };
+    let client = s.asks().change_client(None, client, caller("clients"));
+    let client = client.unwrap();
+    let now = s.clock.now();
+    let begun = [
+        (user.created_at, user.card.serial),
+        (role.created_at, role.card.serial),
+        (client.created_at, client.card.serial),
+    ];
+    assert_eq!(begun, [(now, now); 3]);
+
+    // Nor does a number that somebody has planted survive being signed for the
+    // first time.
+    let mut planted = User::new(s.mallory.tenant_id, "planted".into(), START);
+    planted.card = big;
+    assert_eq!(s.signed(planted).card.serial, now);
+}
+
+/// The server never says that it has saved the account, and shows it as it
+/// was.
+#[tokio::test]
+async fn what_was_taken_away_stays_away() {
+    let s = site().await;
+    let all = [&s.admin_role, &s.helpdesk_role];
+    let area = |name: &str| proof(s.caller(&s.admin, &format!("iams:admin:{name}"), &all));
+    let ticket = s.password(&s.helpdesk, FLOW);
+    let code = s.code(&s.helpdesk, &["openid", "iams:admin:users"]);
+    let refresh = {
+        let code = s.code(&s.helpdesk, &["openid", "offline_access"]);
+        let tokens = s.redeem(&code, &s.helpdesk, &s.console).unwrap();
+        tokens.refresh.unwrap()
+    };
+    let call = s.caller(&s.helpdesk, "iams:admin:users", &all);
+    s.clock.advance(1);
+    let disabled = s.change(&s.helpdesk, area("users"), |u| {
+        u.status = UserStatus::Disabled;
+    });
+    disabled.unwrap();
+    s.clock.advance(60);
+    let before = &s.helpdesk;
+    let refused = s.check(before, Which::Current, PASSWORD);
+    assert_eq!(
+        refused.unwrap_err(),
+        Refusal::Wrong(off::DISABLED_BUT_RIGHT.into())
+    );
+    let done = tokens_for(&s, &ticket, before, "iams:admin:users");
+    assert_eq!(done.unwrap_err(), Refusal::Expired);
+    let redeemed = s.redeem(&code, before, &s.console);
+    assert_eq!(redeemed.unwrap_err(), Refusal::Expired);
+    let again = s.asks().refresh(
+        refresh.grant,
+        refresh.token,
+        vec!["openid".into()],
+        Box::new(before.clone()),
+        s.console.clone(),
+        Sender::default(),
+    );
+    assert_eq!(again.unwrap_err(), Refusal::Expired);
+    let changed = s.change(&s.user, proof(call), |u| u.status = UserStatus::Disabled);
+    assert_eq!(changed.unwrap_err(), Refusal::Expired);
+
+    // A role.
+    let roles = s.caller(&s.admin, "iams:admin:roles", &all);
+    let taken = s.signed(User {
+        roles: [s.helpdesk_role.id].into(),
+        ..s.mallory.clone()
+    });
+    let call = s.caller(&taken, "iams:admin:users", &all);
+    s.change(&taken, proof(roles), |u| u.roles.clear()).unwrap();
+    let changed = s.change(&s.user, proof(call), |u| u.status = UserStatus::Disabled);
+    assert_eq!(forbidden(changed), "do what an administrator may not do");
+
+    // Somebody's app.
+    let (alice, seed) = s.with_totp().await;
+    s.change(&alice, area("recovery"), |u| {
+        u.mfa.totp = None;
+        u.mfa.recovery_hashes.clear();
+    })
+    .unwrap();
+    let used = s
+        .asks()
+        .check_totp(Box::new(alice), s.code_now(&seed), None, FLOW.into());
+    assert_eq!(used.unwrap_err(), Refusal::Wrong("no_app".into()));
+}
+
+/// Otherwise an intruder would begin with an alarm that looks harmless.
+#[tokio::test]
+async fn an_alarm_does_not_hide_the_next_one() {
+    let s = site().await;
+    let told = || {
+        let records = s.audit.records().into_iter();
+        let alarms = records.filter(|r| r.action == "system.keeper_alarm");
+        let told: Vec<_> = alarms.map(|r| r.details["tried_to"].clone()).collect();
+        told
+    };
+    for n in 0..30 {
+        let _ = s.check(&s.mallory, Which::Current, &format!("guess {n}"));
+    }
+    let set_up = || forbidden(s.asks().sign_role(s.admin_role.clone(), Proof::Setup));
+    set_up();
+    set_up();
+    let both = ["guess a password or code", "set itself up again"];
+    assert_eq!(told(), both);
+    s.clock.advance(59);
+    set_up();
+    assert_eq!(told().len(), 2);
+    s.clock.advance(1);
+    set_up();
+    assert_eq!(told().len(), 3, "it is still going on");
+}
+
+/// Tickets of an earlier version, for people who sign in during the update,
+/// don't say which sign-in they are from.
+#[tokio::test]
+async fn tickets_from_before_an_update_count_once_as_well() {
+    let s = site().await;
+    let now = s.clock.now();
+    let hash = s.mallory.password_hash.as_ref().unwrap();
+    let ticket = serde_json::json!({
+        "user": s.mallory.id,
+        "flow": FLOW,
+        "at": now,
+        "exp": now + 600,
+        "password": [Which::Current, hash::fingerprint(hash)],
+        "otp": false,
+        "recovery": false,
+        "passkey": null,
+        "complete": true,
+    });
+    let sealed = SealKey::new(&[9; 32]).seal(b"iams/ticket/v1", ticket.to_string().as_bytes());
+    tokens_for(&s, &sealed, &s.mallory, "iams:account").unwrap();
+    let again = tokens_for(&s, &sealed, &s.mallory, "iams:account");
+    assert_eq!(forbidden(again), "use one sign-in twice");
+}
+
+/// The keeper remembers nothing after a restart, but the audit log does.
+#[tokio::test]
+async fn a_restart_brings_nothing_back() {
+    let mut s = site().await;
+    let all = [&s.admin_role, &s.helpdesk_role];
+    let area = |name: &str| proof(s.caller(&s.admin, &format!("iams:admin:{name}"), &all));
+    let mut user = s.user.clone();
+    user.roles.insert(s.admin_role.id);
+    s.put_user(user).await;
+    let alice = s.p.store.user(s.user.id).await.unwrap().unwrap();
+    let (helen, mallory) = (s.helpdesk.clone(), s.mallory.clone());
+    s.clock.advance(1);
+    let now = s.clock.now();
+    s.change(&helen, area("users"), |u| u.status = UserStatus::Disabled)
+        .unwrap();
+    s.change(&mallory, area("users"), |u| u.revoke_access_tokens(now))
+        .unwrap();
+    s.change(&alice, area("roles"), |u| u.roles.clear())
+        .unwrap();
+    // This one is over.
+    let off = s.change(&s.admin, area("users"), |u| {
+        u.for_emergencies = true;
+    });
+    let off = *off.unwrap();
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    let mut other = web.clone();
+    other.kind = ClientKind::Confidential {
+        secret_hash: s.p.hasher.hash("another secret").unwrap(),
+    };
+    let rotated = s
+        .asks()
+        .change_client(Some(web.clone()), other, area("clients"));
+    let rotated = rotated.unwrap();
+
+    // The store has none of it.
+    s.h.p.authority = Arc::new(s.restarted());
+    let refused = s.check(&helen, Which::Current, PASSWORD).unwrap_err();
+    assert_eq!(refused, Refusal::Wrong(off::DISABLED_BUT_RIGHT.into()));
+    s.check(&mallory, Which::Current, PASSWORD).unwrap();
+    s.check(&off, Which::Current, PASSWORD).unwrap();
+    let derive = |client: &OAuthClient, secret: &str| {
+        let ClientKind::Confidential { secret_hash } = &client.kind else {
+            panic!()
+        };
+        let derived = s.p.hasher.derive(secret, secret_hash).unwrap();
+        let derived = b64::encode(derived);
+        s.asks().check_client_secret(client.clone(), derived)
+    };
+    assert_eq!(derive(&web, &s.web_secret), Ok(false));
+    assert_eq!(derive(&rotated, "another secret"), Ok(true));
+
+    // It gets what is missing. That's a new version, and the last one.
+    s.p.catch_up().await.unwrap();
+    let store = s.p.store.clone();
+    let load = async |id: UserId| store.user(id).await.unwrap().unwrap();
+    assert_eq!(load(helen.id).await.status, UserStatus::Disabled);
+    assert!(load(mallory.id).await.tokens_valid_after >= now);
+    assert!(load(alice.id).await.roles.is_empty());
+    let (helen, signed) = (load(helen.id).await, s.count("record.signed"));
+    s.p.catch_up().await.unwrap();
+    assert_eq!(load(helen.id).await, helen);
+    assert_eq!(s.count("record.signed"), signed, "nothing left to do");
+
+    // An administrator changes their mind, and that lasts as well.
+    let caller = s.caller(&s.admin, "iams:admin:users", &all);
+    let mut enabled = helen.clone();
+    Opening::Enable.apply(&mut enabled, s.clock.now());
+    s.p.save_user(&helen, enabled, proof(caller)).await.unwrap();
+    for _ in 0..2 {
+        let helen = load(helen.id).await;
+        s.check(&helen, Which::Current, PASSWORD).unwrap();
+        s.h.p.authority = Arc::new(s.restarted());
+        s.p.catch_up().await.unwrap();
+    }
 }

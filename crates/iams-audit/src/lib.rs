@@ -9,10 +9,14 @@
 //! Limits (see `docs/THREAT_MODEL.md`): truncating the *tail* of the log is
 //! only detectable if the latest MAC is anchored somewhere else, and an
 //! attacker who steals the audit key can forge a whole new chain.
+//!
+//! When the disk is full or the power fails, a record may be written only in
+//! part. The action it was about has not happened then, and the next record
+//! begins on a new line. Such leftovers are counted and otherwise left alone.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -178,12 +182,6 @@ pub enum AuditError {
         /// What was wrong.
         reason: &'static str,
     },
-    /// A line could not be parsed.
-    #[error("audit log line {line} is not a valid record")]
-    Parse {
-        /// One-based line number.
-        line: usize,
-    },
 }
 
 /// Where records go.
@@ -196,8 +194,27 @@ pub trait Sink: Send + Sync {
 /// Append-only JSON Lines file. Created with mode 0600 on Unix.
 #[derive(Debug)]
 pub struct JsonlFileSink {
-    file: Mutex<File>,
+    appending: Mutex<Appending>,
     fsync: bool,
+}
+
+#[derive(Debug)]
+struct Appending {
+    file: File,
+    /// The last record may be there only in part, so that the next one has to
+    /// begin on a new line.
+    cut_off: bool,
+}
+
+/// Whether the last line of `file` has no end.
+fn is_cut_off(file: &mut File) -> io::Result<bool> {
+    if file.seek(SeekFrom::End(0))? == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 impl JsonlFileSink {
@@ -205,14 +222,16 @@ impl JsonlFileSink {
     /// flushed to stable storage before the action is acknowledged.
     pub fn open(path: &Path, fsync: bool) -> io::Result<Self> {
         let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
+        opts.create(true).append(true).read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        let mut file = opts.open(path)?;
+        let cut_off = is_cut_off(&mut file)?;
         Ok(Self {
-            file: Mutex::new(opts.open(path)?),
+            appending: Mutex::new(Appending { file, cut_off }),
             fsync,
         })
     }
@@ -222,9 +241,9 @@ impl JsonlFileSink {
     /// `patience` for another program to finish with it.
     pub fn reserve(&self, patience: Duration) -> io::Result<()> {
         let started = Instant::now();
-        let file = self.file.lock();
+        let appending = self.appending.lock();
         loop {
-            match file.try_lock() {
+            match appending.file.try_lock() {
                 Ok(()) => return Ok(()),
                 Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
                     std::thread::sleep(Duration::from_millis(20));
@@ -244,13 +263,20 @@ impl JsonlFileSink {
 
 impl Sink for JsonlFileSink {
     fn write(&self, record: &Record) -> io::Result<()> {
-        let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
-        line.push(b'\n');
-        let mut f = self.file.lock();
-        f.write_all(&line)?;
-        if self.fsync {
-            f.sync_data()?;
+        let mut appending = self.appending.lock();
+        let mut line = Vec::new();
+        if appending.cut_off {
+            line.push(b'\n');
         }
+        serde_json::to_writer(&mut line, record).map_err(io::Error::other)?;
+        line.push(b'\n');
+        // Until all of it is there.
+        appending.cut_off = true;
+        appending.file.write_all(&line)?;
+        if self.fsync {
+            appending.file.sync_data()?;
+        }
+        appending.cut_off = false;
         Ok(())
     }
 }
@@ -409,54 +435,83 @@ impl AuditLog {
 /// Summary of a successful verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
-    /// Number of records checked.
+    /// Number of records in the chain.
     pub count: usize,
     /// The last record, to resume the chain from.
     pub last: Option<Record>,
+    /// How many could not be written completely, because the disk was full for
+    /// example. Nothing came of what they were about.
+    pub unfinished: usize,
 }
 
 /// Verify a complete log from its first record.
 pub fn verify(key: &[u8; 32], records: &[Record]) -> Result<Verified, AuditError> {
-    let mut prev = GENESIS.to_string();
+    let mut last: Option<&Record> = None;
+    let mut unfinished = 0;
     for (index, r) in records.iter().enumerate() {
         let broken = |reason| AuditError::Broken {
             index,
             seq: Some(r.seq),
             reason,
         };
-        if r.seq != index as u64 {
-            return Err(broken("sequence gap, reorder or truncated head"));
-        }
-        if !ct_eq(r.prev.as_bytes(), prev.as_bytes()) {
-            return Err(broken("previous-MAC link does not match"));
+        // Whether the disk failed on the end of the line, or on the way to it,
+        // is not for the reader to see. The next record took its place.
+        let in_its_place = last.is_some_and(|l| l.seq == r.seq && l.prev == r.prev);
+        if in_its_place {
+            unfinished += 1;
+        } else {
+            let (seq, prev) = last.map_or((0, GENESIS), |l| (l.seq + 1, &l.mac));
+            if r.seq != seq {
+                return Err(broken("sequence gap, reorder or truncated head"));
+            }
+            if !ct_eq(r.prev.as_bytes(), prev.as_bytes()) {
+                return Err(broken("previous-MAC link does not match"));
+            }
         }
         if !ct_eq(r.compute_mac(key).as_bytes(), r.mac.as_bytes()) {
             return Err(broken("record MAC does not match its contents"));
         }
-        prev.clone_from(&r.mac);
+        last = Some(r);
     }
     Ok(Verified {
-        count: records.len(),
-        last: records.last().cloned(),
+        count: records.len() - unfinished,
+        last: last.cloned(),
+        unfinished,
     })
 }
 
-/// Read a JSON Lines audit file. A missing file is an empty log.
-pub fn read_jsonl(path: &Path) -> Result<Vec<Record>, AuditError> {
+/// Verify a JSON Lines audit file. A missing file is an empty log.
+pub fn verify_jsonl(key: &[u8; 32], path: &Path) -> Result<(Vec<Record>, Verified), AuditError> {
+    let (records, cut_off) = read_jsonl(path)?;
+    let mut verified = verify(key, &records)?;
+    verified.unfinished += cut_off;
+    Ok((records, verified))
+}
+
+/// Read a JSON Lines audit file, and count the lines that are not a whole
+/// record. A missing file is an empty log.
+///
+/// Whoever damages a line that was whole breaks the chain, or cuts off its end,
+/// which takes an anchor elsewhere to notice anyway.
+pub fn read_jsonl(path: &Path) -> Result<(Vec<Record>, usize), AuditError> {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(e.into()),
     };
-    let mut out = Vec::new();
-    for (i, line) in BufReader::new(file).lines().enumerate() {
+    let (mut records, mut cut_off) = (Vec::new(), 0);
+    // Not as text: it may end in the middle of a letter.
+    for line in BufReader::new(file).split(b'\n') {
         let line = line?;
-        if line.trim().is_empty() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        out.push(serde_json::from_str(&line).map_err(|_| AuditError::Parse { line: i + 1 })?);
+        match serde_json::from_slice(&line) {
+            Ok(record) => records.push(record),
+            Err(_) => cut_off += 1,
+        }
     }
-    Ok(out)
+    Ok((records, cut_off))
 }
 
 #[cfg(test)]
@@ -555,7 +610,7 @@ mod tests {
             log.record(2, Event::new("b", "y", Outcome::Denied))
                 .unwrap();
         }
-        let first = verify(&KEY, &read_jsonl(&path).unwrap()).unwrap();
+        let (_, first) = verify_jsonl(&KEY, &path).unwrap();
         assert_eq!(first.count, 2);
         {
             let log = AuditLog::new(
@@ -566,8 +621,8 @@ mod tests {
             log.record(3, Event::new("c", "z", Outcome::Failure))
                 .unwrap();
         }
-        let all = read_jsonl(&path).unwrap();
-        assert_eq!(verify(&KEY, &all).unwrap().count, 3);
+        let (all, verified) = verify_jsonl(&KEY, &path).unwrap();
+        assert_eq!((verified.count, verified.unfinished), (3, 0));
         assert_eq!(all[2].seq, 2);
 
         #[cfg(unix)]
@@ -578,16 +633,89 @@ mod tests {
         }
     }
 
+    /// An audit log in a file, as a program finds it when it starts.
+    fn start(path: &Path) -> (AuditLog, Verified) {
+        let (_, verified) = verify_jsonl(&KEY, path).unwrap();
+        let sink = JsonlFileSink::open(path, false).unwrap();
+        let log = AuditLog::new(KEY, Box::new(sink), verified.last.as_ref());
+        (log, verified)
+    }
+
+    /// The power fails at any point while a record is being written.
     #[test]
-    fn unparseable_lines_are_reported() {
+    fn a_line_that_was_cut_off_does_not_end_the_log() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
-        std::fs::write(&path, "{\"seq\":0}\n").unwrap();
-        assert!(matches!(
-            read_jsonl(&path),
-            Err(AuditError::Parse { line: 1 })
-        ));
-        assert!(read_jsonl(&dir.path().join("missing")).unwrap().is_empty());
+        let event = || Event::new("é", "x", Outcome::Success);
+        let (log, _) = start(&path);
+        log.record(1, event()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        log.record(2, event()).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        for end in before.len()..=whole.len() {
+            std::fs::write(&path, &whole[..end]).unwrap();
+            let (log, found) = start(&path);
+            // All of it is there, but for the end of the line at most.
+            let is_there = end >= whole.len() - 1;
+            assert_eq!(found.count, 1 + usize::from(is_there), "{end}");
+            let cut_off = end > before.len() && !is_there;
+            assert_eq!(found.unfinished, usize::from(cut_off), "{end}");
+            log.record(3, event()).unwrap();
+            log.record(4, event()).unwrap();
+            let (_, after) = start(&path);
+            assert_eq!(after.count, found.count + 2, "{end}");
+            assert_eq!(after.unfinished, found.unfinished, "{end}");
+        }
+        assert_eq!(start(&dir.path().join("missing")).1.count, 0);
+    }
+
+    /// The same without a restart in between: the disk is full, and then there
+    /// is space again.
+    #[test]
+    fn a_log_goes_on_when_there_is_space_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let second = |actor: &str| {
+            let sink = Arc::new(MemorySink::default());
+            let log = AuditLog::new(KEY, Box::new(sink), sample_log(1).last());
+            log.record(9, Event::new(actor, "x", Outcome::Success))
+                .unwrap()
+        };
+        let (first, failed, next) = (sample_log(1).remove(0), second("a"), second("b"));
+        let mut line = serde_json::to_vec(&failed).unwrap();
+        line.push(b'\n');
+        for end in 1..=line.len() {
+            let sink = JsonlFileSink::open(&path, false).unwrap();
+            sink.write(&first).unwrap();
+            {
+                let mut appending = sink.appending.lock();
+                appending.file.write_all(&line[..end]).unwrap();
+                appending.cut_off = true;
+            }
+            sink.write(&next).unwrap();
+            let (_, verified) = verify_jsonl(&KEY, &path).unwrap();
+            assert_eq!((verified.count, verified.unfinished), (2, 1), "{end}");
+            assert_eq!(verified.last.as_ref(), Some(&next), "{end}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn nobody_can_remove_a_record_by_damaging_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let lines = sample_log(5).into_iter().map(|r| serde_json::to_string(&r));
+        let mut lines: Vec<String> = lines.map(Result::unwrap).collect();
+        lines[2].truncate(40);
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let found = verify_jsonl(&KEY, &path).map(|(_, verified)| verified);
+        assert_eq!(broken_at(found), 2);
+        // Nor by saying that it was not finished.
+        let mut records = sample_log(5);
+        let mut other = records[2].clone();
+        other.actor = "somebody else".into();
+        records.insert(3, other);
+        assert_eq!(broken_at(verify(&KEY, &records)), 3);
     }
 
     #[test]

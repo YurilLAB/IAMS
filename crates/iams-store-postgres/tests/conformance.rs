@@ -40,6 +40,71 @@ async fn postgres_passes_the_store_conformance_suite() {
     iams_core::conformance::run(|| fresh(&url)).await;
 }
 
+/// Somebody who can write to the tables leaves something there that isn't an
+/// account.
+#[tokio::test]
+async fn planted_rows_do_not_end_the_search_for_unused_accounts() {
+    use iams_core::model::{Tenant, User};
+    use iams_core::{TenantId, UserId};
+    use sqlx_core::connection::Connection;
+    use sqlx_core::executor::Executor;
+
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    let options = fresh_schema();
+    let schema = options.schema.clone().unwrap();
+    let store = PostgresStore::connect(&url, options).await.unwrap();
+    let mut ids: Vec<_> = (0..6).map(|_| UserId::generate()).collect();
+    ids.sort();
+    let tenant = TenantId::generate();
+    let acme = Tenant {
+        id: tenant,
+        slug: "acme".into(),
+        name: "Acme".into(),
+        created_at: 0,
+    };
+    store.create_tenant(acme).await.unwrap();
+    for (n, id) in ids.iter().enumerate() {
+        let mut user = User::new(tenant, format!("user{n}"), 10);
+        user.id = *id;
+        store.create_user(user).await.unwrap();
+    }
+    let mut intruder = sqlx_postgres::PgConnection::connect(&url).await.unwrap();
+    let planted = [
+        ("jsonb_set(data, '{created_at}', '\"never\"')", ids[0]),
+        ("jsonb_set(data, '{enabled_at}', '[]')", ids[1]),
+        ("jsonb_set(data, '{last_use}', '{\"at\": \"x\"}')", ids[2]),
+        ("'{\"status\": \"active\"}'", ids[3]),
+    ];
+    for (data, id) in planted {
+        let change = format!("UPDATE {schema}.users SET data = {data} WHERE id = '{id}'");
+        intruder.execute(change.as_str()).await.unwrap();
+    }
+    // Somebody else's, in the place of this one.
+    let copy = format!(
+        "UPDATE {schema}.users SET data = (SELECT data FROM {schema}.users WHERE id = '{}') \
+         WHERE id = '{}'",
+        ids[5], ids[4]
+    );
+    intruder.execute(copy.as_str()).await.unwrap();
+
+    let (mut after, mut found, mut pages) = (None, Vec::new(), 0);
+    loop {
+        let page = store.idle_users(20, after, 2).await.unwrap();
+        let Some(last) = page.last else { break };
+        assert!(Some(last) > after, "it goes on");
+        after = Some(last);
+        pages += 1;
+        found.extend(page.users.into_iter().map(|(id, user)| (id, user.id)));
+    }
+    assert!(pages <= 4);
+    assert_eq!(found, [(ids[4], ids[5]), (ids[5], ids[5])]);
+    let drop = format!("DROP SCHEMA {schema} CASCADE");
+    intruder.execute(drop.as_str()).await.unwrap();
+}
+
 /// The rights that `grant` gives are few, but enough for everything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_with_only_the_granted_rights_passes_it_too() {

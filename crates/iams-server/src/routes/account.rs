@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
 use iams_core::LoginGate;
 use iams_core::model::{Browser, MAX_PASSKEYS, TotpEnrollment, User};
-use iams_crypto::{Secret, b64};
+use iams_crypto::{Secret, b64, hash};
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::AlertKind;
 use iams_oidc::authority::{
@@ -118,9 +118,6 @@ async fn failed_proof(
     Ok(())
 }
 
-/// What tickets for passwords and codes given with a call are for.
-const FLOW: &str = "account API";
-
 /// Nothing if the code or password was wrong.
 fn right<T>(answer: Result<T, Refusal>) -> Result<Option<T>, ApiError> {
     match answer {
@@ -130,11 +127,17 @@ fn right<T>(answer: Result<T, Refusal>) -> Result<Option<T>, ApiError> {
     }
 }
 
-/// Check a TOTP code against the user's enrolled factor.
-fn check_totp(s: &Shared, user: &User, code: &str) -> Result<Option<TotpAccepted>, ApiError> {
+/// Check a TOTP code against the user's enrolled factor. The answer is good for
+/// changes with this access token.
+fn check_totp(
+    s: &Shared,
+    auth: &Authenticated,
+    user: &User,
+    code: &str,
+) -> Result<Option<TotpAccepted>, ApiError> {
     let (account, code) = (Box::new(user.clone()), code.to_string());
-    let authority = &s.provider.authority;
-    right(authority.check_totp(account, code, None, FLOW.into()))
+    let with = hash::fingerprint(&auth.token);
+    right(s.provider.authority.check_totp(account, code, None, with))
 }
 
 async fn me(State(s): State<Shared>, credentials: Credentials) -> Result<Response, ApiError> {
@@ -187,7 +190,7 @@ async fn change_password(
     json: Result<Json<ChangePassword>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = visitor.ip.clone();
-    let caller = caller(&s, &credentials).await?.user;
+    let auth = caller(&s, &credentials).await?;
     let typed = match body(json)? {
         ChangePassword::Readable(r) => Typed::Readable(Passwords {
             password: r.current_password,
@@ -198,11 +201,12 @@ async fn change_password(
             message: e.sealed,
         },
     };
-    let before = reserve_proof(&s, &caller).await?;
+    let before = reserve_proof(&s, &auth.user).await?;
     let mut user = before.clone();
     let sent = typed.sent();
     let action = "account.password_change";
-    let checked = s.provider.check_new_password(&user, false, typed, FLOW);
+    let with = hash::fingerprint(&auth.token);
+    let checked = s.provider.check_new_password(&user, false, typed, &with);
     let Replacement { ticket, hash } = match checked.await? {
         Ok(replacement) => replacement,
         Err(why) if why == UNREADABLE => {
@@ -236,7 +240,7 @@ async fn change_password(
     // The old one only matters to someone with an alert's link.
     user.change_password(hash, now, s.provider.alerts.is_some());
     user.revoke_access_tokens(now);
-    let proof = Proof::Ticket(ticket);
+    let proof = Proof::Ticket { ticket, flow: with };
     let user = s.provider.save_user(&before, user, proof).await?;
     // Sign out every other session.
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
@@ -378,7 +382,7 @@ async fn totp_disable(
     }
     let before = reserve_proof(&s, &auth.user).await?;
     let mut user = before.clone();
-    let Some(accepted) = check_totp(&s, &user, &req.code)? else {
+    let Some(accepted) = check_totp(&s, &auth, &user, &req.code)? else {
         failed_proof(&s, &user, "mfa.totp_disable", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };
@@ -412,7 +416,7 @@ async fn regenerate_recovery_codes(
     }
     let before = reserve_proof(&s, &auth.user).await?;
     let mut user = before.clone();
-    let Some(accepted) = check_totp(&s, &user, &req.code)? else {
+    let Some(accepted) = check_totp(&s, &auth, &user, &req.code)? else {
         failed_proof(&s, &user, "mfa.recovery_codes_regenerated", ip).await?;
         return Err(ApiError::bad_request("code is not valid"));
     };

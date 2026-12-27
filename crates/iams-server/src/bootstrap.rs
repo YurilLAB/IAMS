@@ -1,14 +1,19 @@
 //! Create the tenants, roles, users and clients declared in the config file.
 //! Idempotent: anything that already exists is left untouched, so changes
 //! made through the admin API are never overwritten on restart.
+//!
+//! Each is created once. If one is missing later, somebody may have taken it
+//! out of the store to get it back with its first password, so that is
+//! reported, and nothing else happens.
 
 use std::collections::BTreeSet;
 
+use iams_audit::{AuditError, AuditLog, Event, Outcome};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
 use iams_oidc::authority::{Authority, Proof, Refusal};
 
-use crate::config::{Config, TenantSeed};
+use crate::config::{Config, RoleSeed, TenantSeed, UserSeed};
 
 /// Bootstrap failure.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +38,12 @@ impl From<Refusal> for BootstrapError {
     }
 }
 
+impl From<AuditError> for BootstrapError {
+    fn from(e: AuditError) -> Self {
+        Self(e.to_string())
+    }
+}
+
 /// Where records go, and who signs them.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
@@ -41,12 +52,94 @@ pub struct Target<'a> {
     pub raw: &'a dyn Store,
     /// Only genuine records.
     pub store: &'a dyn Store,
-    /// Signs new ones.
+    /// Signs new ones, and knows which there were.
     pub authority: &'a dyn Authority,
+    /// Says what was created.
+    pub audit: &'a AuditLog,
+    /// Create what is missing even if it was there before.
+    pub again: bool,
+}
+
+impl Target<'_> {
+    /// Whether to create this entry, which isn't in the store.
+    fn may_create(&self, entry: &str, now: u64) -> Result<bool, BootstrapError> {
+        if self.again || !self.authority.was_created(entry.into())? {
+            return Ok(true);
+        }
+        let event = Event::new("system", "system.record_missing", Outcome::Failure);
+        self.audit.record(now, event.detail("entry", entry))?;
+        tracing::warn!(
+            entry,
+            "the configuration file has created this before, but it isn't in the store any more; \
+             it is not created again unless you run `iams sign-records --accept`"
+        );
+        Ok(false)
+    }
+
+    /// On record before it is in the store.
+    fn record(&self, entry: &str, in_tenant: TenantId, now: u64) -> Result<(), BootstrapError> {
+        let event = Event::new("system", "system.record_created", Outcome::Success);
+        let event = event.tenant(in_tenant).detail("entry", entry);
+        self.audit.record(now, event)?;
+        Ok(())
+    }
+}
+
+fn organisation(slug: &str) -> String {
+    format!("organisation {slug}")
+}
+
+fn role(slug: &str, name: &str) -> String {
+    format!("role {slug}/{name}")
+}
+
+fn account(slug: &str, name: &str) -> String {
+    format!("account {slug}/{name}")
+}
+
+fn application(slug: &str, id: &str) -> String {
+    format!("application {slug}/{id}")
+}
+
+/// Everything in the configuration file, and whether the store has it, genuine
+/// or not.
+pub async fn entries(raw: &dyn Store, cfg: &Config) -> Result<Vec<(String, bool)>, BootstrapError> {
+    let mut all = Vec::new();
+    for seed in &cfg.tenants {
+        let slug = validate::slug(&seed.slug)?;
+        let tenant = raw.tenant_by_slug(&slug).await?.map(|t| t.id);
+        all.push((organisation(&slug), tenant.is_some()));
+        for r in &seed.roles {
+            let name = validate::slug(&r.name)?;
+            let there = match tenant {
+                Some(id) => raw.role_by_name(id, &name).await?.is_some(),
+                None => false,
+            };
+            all.push((role(&slug, &name), there));
+        }
+        for u in &seed.users {
+            let name = validate::username(&u.username)?;
+            let there = match tenant {
+                Some(id) => raw.user_by_username(id, &name).await?.is_some(),
+                None => false,
+            };
+            all.push((account(&slug, &name), there));
+        }
+        for c in &seed.clients {
+            let there = raw.client(&c.client_id).await?.is_some();
+            all.push((application(&slug, &c.client_id), there));
+        }
+    }
+    Ok(all)
 }
 
 /// Apply every `[[tenants]]` entry.
 pub async fn apply(to: Target<'_>, cfg: &Config, now: u64) -> Result<(), BootstrapError> {
+    for (entry, is_there) in entries(to.raw, cfg).await? {
+        if is_there {
+            to.authority.note_created(entry)?;
+        }
+    }
     for seed in &cfg.tenants {
         apply_tenant(to, seed, now).await?;
     }
@@ -58,6 +151,7 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
         raw,
         store,
         authority,
+        ..
     } = to;
     // Asked first, `store` reports what is there but not genuine. That must not
     // be created again.
@@ -65,13 +159,19 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
     let tenant = match store.tenant_by_slug(&slug).await? {
         Some(t) => t,
         None => {
+            let entry = organisation(&slug);
+            if !to.may_create(&entry, now)? {
+                return Ok(());
+            }
             let t = Tenant {
                 id: TenantId::generate(),
                 slug: slug.clone(),
                 name: validate::display_text("tenant name", &seed.name)?,
                 created_at: now,
             };
+            to.record(&entry, t.id, now)?;
             store.create_tenant(t.clone()).await?;
+            authority.note_created(entry)?;
             tracing::info!(tenant = %slug, "created tenant");
             t
         }
@@ -84,12 +184,16 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
         {
             continue;
         }
+        let entry = role(&slug, &name);
+        if !to.may_create(&entry, now)? {
+            continue;
+        }
         let permissions = r
             .permissions
             .iter()
             .map(|p| Permission::parse(p).map_err(|e| BootstrapError(e.to_string())))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let role = Role {
+        let new = Role {
             id: RoleId::generate(),
             tenant_id: tenant.id,
             name: name.clone(),
@@ -98,8 +202,10 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             created_at: now,
             card: Card::default(),
         };
-        let role = authority.sign_role(role, Proof::Setup)?;
-        store.create_role(role).await?;
+        let new = authority.sign_role(new, Proof::Setup)?;
+        to.record(&entry, tenant.id, now)?;
+        store.create_role(new).await?;
+        authority.note_created(entry)?;
         tracing::info!(tenant = %slug, role = %name, "created role");
     }
 
@@ -111,6 +217,14 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
         {
             continue;
         }
+        let entry = account(&slug, name);
+        if !to.may_create(&entry, now)? {
+            continue;
+        }
+        let Some(roles) = roles_of(to, tenant.id, seed, u).await? else {
+            tracing::warn!(entry, "not created, because one of its roles is missing");
+            continue;
+        };
         let mut user = User::new(tenant.id, username.clone(), now);
         user.email = u.email.as_deref().map(validate::email).transpose()?;
         user.display_name = u
@@ -120,23 +234,21 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             .transpose()?;
         user.password_hash = u.password_hash.clone();
         user.for_emergencies = u.for_emergencies;
-        for role_name in &u.roles {
-            let role = store
-                .role_by_name(tenant.id, &validate::slug(role_name)?)
-                .await?
-                .ok_or_else(|| {
-                    BootstrapError(format!("user {username}: unknown role {role_name}"))
-                })?;
-            user.roles.insert(role.id);
-        }
+        user.roles = roles;
         let user = authority.change_user(None, Box::new(user), Proof::Setup)?;
+        to.record(&entry, tenant.id, now)?;
         store.create_user(*user).await?;
+        authority.note_created(entry)?;
         tracing::info!(tenant = %slug, user = %username, "created user");
     }
 
     for c in &seed.clients {
         if store.client(&c.client_id).await?.is_some() || raw.client(&c.client_id).await?.is_some()
         {
+            continue;
+        }
+        let entry = application(&slug, &c.client_id);
+        if !to.may_create(&entry, now)? {
             continue;
         }
         if c.client_id.is_empty()
@@ -184,8 +296,38 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             card: Card::default(),
         };
         let client = authority.change_client(None, client, Proof::Setup)?;
+        to.record(&entry, tenant.id, now)?;
         store.create_client(client).await?;
+        authority.note_created(entry)?;
         tracing::info!(tenant = %slug, client = %c.client_id, "registered client");
     }
     Ok(())
+}
+
+/// The roles that the configuration file gives to a new account. Nothing if one
+/// of them should be there and isn't, or not as IAMS has written it. Whoever
+/// has done that to it must not be able to keep IAMS from starting.
+async fn roles_of(
+    to: Target<'_>,
+    tenant: TenantId,
+    seed: &TenantSeed,
+    user: &UserSeed,
+) -> Result<Option<BTreeSet<RoleId>>, BootstrapError> {
+    let mut ids = BTreeSet::new();
+    for role_name in &user.roles {
+        let name = validate::slug(role_name)?;
+        if let Some(role) = to.store.role_by_name(tenant, &name).await? {
+            ids.insert(role.id);
+            continue;
+        }
+        let is_configured = |r: &RoleSeed| validate::slug(&r.name).as_ref() == Ok(&name);
+        if seed.roles.iter().any(is_configured) {
+            return Ok(None);
+        }
+        return Err(BootstrapError(format!(
+            "user {}: unknown role {role_name}",
+            user.username
+        )));
+    }
+    Ok(Some(ids))
 }
