@@ -10,20 +10,22 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use common::*;
 use iams_core::model::{
-    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
-    Tenant, TotpEnrollment, User, UserStatus, Wrong,
+    AuthCode, Browser, ChangeRequest, KnownDevice, LoginStage, OAuthClient, PendingAuthorization,
+    RefreshToken, Role, Tenant, TotpEnrollment, User, UserStatus, Wrong,
 };
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{IdleUsers, LoginGate, Redemption, RoleId, Store, StoreError, TenantId, UserId};
-use iams_crypto::{b64, random};
+use iams_crypto::{b64, hash, random};
 use iams_mfa::totp;
 use iams_oidc::PasskeyPolicy;
+use iams_oidc::alert::{Alert, AlertKind, AlertSink, Visitor};
 use iams_oidc::authority::Proof;
 use iams_oidc::authorize::AuthorizeOutcome;
+use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::introspect::IntrospectRequest;
-use iams_oidc::login::{LoginOutcome, SecondFactorForm};
-use iams_oidc::passkey::PasskeySetupForm;
+use iams_oidc::login::{EmailCodeForm, LoginOutcome, PasswordForm, SecondFactorForm};
+use iams_oidc::passkey::{ContinueForm, PasskeySetupForm};
 use iams_webauthn::testing::Authenticator;
 use parking_lot::Mutex;
 
@@ -113,6 +115,264 @@ async fn nobody_registers_a_passkey_with_a_ticket_from_the_store() {
     };
     let done = h.p.continue_after_setup(form, Some(&theirs.cookie), None);
     code_from(done.await.unwrap());
+}
+
+/// The codes that were sent.
+#[derive(Debug, Default)]
+struct Mail(Mutex<Vec<String>>);
+
+impl AlertSink for Mail {
+    fn deliver(&self, alert: Alert) {
+        if let AlertKind::SignInCode { code } = alert.kind {
+            self.0.lock().push(code.to_string());
+        }
+    }
+}
+
+/// Somebody has Alice's password, and gets asked for the code that went to her.
+async fn asked_for_a_code() -> (H, Arc<Mail>, Page) {
+    let mut h = harness().await;
+    let mail = Arc::new(Mail::default());
+    h.p.alerts = Some(mail.clone());
+    h.p.config.new_browser_code = NewBrowserCode::Always;
+    h.apply_settings();
+    let mine = page(&h).await;
+    let asked = password(&h, &mine.id, &mine.cookie, PASSWORD).await;
+    assert!(matches!(asked, LoginOutcome::EmailCodeForm { .. }));
+    (h, mail, mine)
+}
+
+/// Every text in there, however deep.
+fn texts(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) => vec![text.clone()],
+        serde_json::Value::Array(all) => all.iter().flat_map(texts).collect(),
+        serde_json::Value::Object(all) => all.values().flat_map(texts).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// It is only eight digits long, so whoever reads the store could try all of
+/// them. The browser is the intruder's own, so they know its cookie as well.
+#[tokio::test]
+async fn the_store_does_not_give_the_code_from_the_mail_away() {
+    let (h, mail, mine) = asked_for_a_code().await;
+    let code = mail.0.lock().pop().unwrap();
+    let row = h.raw.pending(&mine.id).await.unwrap().unwrap();
+    let ticket = match &row.stage {
+        LoginStage::EmailCode { ticket, .. } => ticket.clone(),
+        other => panic!("{other:?}"),
+    };
+    let row = serde_json::to_value(&row).unwrap();
+    let mut known = texts(&row);
+    known.push(mine.cookie.clone());
+    let mut tries = vec![code.clone(), format!("iams-email-code:{code}")];
+    for part in &known {
+        tries.extend(["", "iams-email-code:"].iter().flat_map(|before| {
+            [
+                format!("{before}{part}:{code}"),
+                format!("{before}{code}:{part}"),
+                format!("{part}{code}"),
+            ]
+        }));
+    }
+    for guess in &tries {
+        let fingerprint = hash::fingerprint(guess);
+        assert!(!known.contains(guess) && !known.contains(&fingerprint));
+    }
+    // Nor does the proof that it waits for one.
+    assert!(!ticket.contains(&code) && ticket.starts_with("v1."));
+}
+
+/// Somebody can write to the store as well.
+#[tokio::test]
+async fn the_code_from_the_mail_cannot_be_skipped() {
+    let (h, _, mine) = asked_for_a_code().await;
+    let row = h.raw.pending(&mine.id).await.unwrap().unwrap();
+    let LoginStage::EmailCode {
+        user_id,
+        password_at,
+        ticket,
+        ..
+    } = row.stage.clone()
+    else {
+        panic!("{:?}", row.stage)
+    };
+    let mut moved = row.clone();
+    moved.stage = LoginStage::PasskeySetup {
+        user_id,
+        auth_time: password_at,
+        required: false,
+        ticket: ticket.clone(),
+    };
+    h.raw.update_pending(moved).await.unwrap();
+    let form = ContinueForm {
+        pending: mine.id.clone(),
+    };
+    let done = h.p.continue_after_setup(form, Some(&mine.cookie), None);
+    let done = done.await;
+    assert!(!matches!(done, Ok(LoginOutcome::Redirect(_))), "{done:?}");
+    assert_eq!(count(&h, "auth.login"), 0);
+}
+
+fn in_browser(device: &str) -> Visitor {
+    Visitor {
+        device: Some(device.into()),
+        ..Visitor::default()
+    }
+}
+
+/// Browsers that an account knows need no code. Somebody with the password and
+/// the store adds theirs to them.
+#[tokio::test]
+async fn only_browsers_that_have_signed_in_are_known() {
+    let (h, mail, mine) = asked_for_a_code().await;
+    let sign_in = async |device: &str| {
+        let page = page(&h).await;
+        let form = PasswordForm {
+            pending: page.id.clone(),
+            username: "alice".into(),
+            password: PASSWORD.into(),
+            sealed: String::new(),
+        };
+        let done =
+            h.p.submit_password(form, Some(&page.cookie), in_browser(device));
+        done.await.unwrap()
+    };
+    // Alice signs in with hers.
+    let form = EmailCodeForm {
+        pending: mine.id.clone(),
+        code: mail.0.lock().pop().unwrap().as_str().into(),
+    };
+    let done =
+        h.p.submit_email_code(form, Some(&mine.cookie), in_browser("laptop"));
+    code_from(done.await.unwrap());
+    code_from(sign_in("laptop").await);
+
+    let id = h.user.id;
+    let fingerprint = hash::fingerprint(&format!("iams-device:{id}:thief"));
+    let mut row = h.raw.user(id).await.unwrap().unwrap();
+    let hers = row.known_devices[0].clone();
+    for copied in [
+        serde_json::json!({ "fingerprint": fingerprint, "last_seen": START }),
+        serde_json::to_value(KnownDevice {
+            fingerprint: fingerprint.clone(),
+            ..hers.clone()
+        })
+        .unwrap(),
+    ] {
+        row = h.raw.user(id).await.unwrap().unwrap();
+        row.known_devices = vec![hers.clone(), serde_json::from_value(copied).unwrap()];
+        h.raw.update_user(row).await.unwrap();
+        let done = sign_in("thief").await;
+        assert!(
+            matches!(done, LoginOutcome::EmailCodeForm { .. }),
+            "{done:?}"
+        );
+    }
+    code_from(sign_in("laptop").await);
+
+    // Nor do made-up ones take the place of hers when there is a new one.
+    row = h.raw.user(id).await.unwrap().unwrap();
+    let made_up = (0..50).map(|n| KnownDevice {
+        fingerprint: format!("made up {n}"),
+        last_seen: START + 1_000_000,
+        ..hers.clone()
+    });
+    row.known_devices = std::iter::once(hers.clone()).chain(made_up).collect();
+    h.raw.update_user(row).await.unwrap();
+    let page = page(&h).await;
+    let done = h.p.submit_password(
+        PasswordForm {
+            pending: page.id.clone(),
+            username: "alice".into(),
+            password: PASSWORD.into(),
+            sealed: String::new(),
+        },
+        Some(&page.cookie),
+        in_browser("phone"),
+    );
+    done.await.unwrap();
+    let form = EmailCodeForm {
+        pending: page.id.clone(),
+        code: mail.0.lock().pop().unwrap().as_str().into(),
+    };
+    let done =
+        h.p.submit_email_code(form, Some(&page.cookie), in_browser("phone"));
+    code_from(done.await.unwrap());
+    let known = h.raw.user(id).await.unwrap().unwrap().known_devices;
+    assert!(known.len() == 2 && known[0] == hers, "{known:?}");
+}
+
+/// Somebody with the password has got at the code as well, once. The owner has
+/// them thrown out, and they put back what the store had before that.
+#[tokio::test]
+async fn a_browser_that_was_forgotten_cannot_be_put_back() {
+    let (mut h, mail, _) = asked_for_a_code().await;
+    let id = h.user.id;
+    let sign_in = async |h: &H, device: &str, code: bool| {
+        let page = page(h).await;
+        let form = PasswordForm {
+            pending: page.id.clone(),
+            username: "alice".into(),
+            password: PASSWORD.into(),
+            sealed: String::new(),
+        };
+        let done =
+            h.p.submit_password(form, Some(&page.cookie), in_browser(device));
+        let done = done.await.unwrap();
+        if !code {
+            return done;
+        }
+        assert!(matches!(done, LoginOutcome::EmailCodeForm { .. }));
+        let form = EmailCodeForm {
+            pending: page.id.clone(),
+            code: mail.0.lock().pop().unwrap().as_str().into(),
+        };
+        let done =
+            h.p.submit_email_code(form, Some(&page.cookie), in_browser(device));
+        done.await.unwrap()
+    };
+    let has_to_show_a_code =
+        |done: LoginOutcome| matches!(done, LoginOutcome::EmailCodeForm { .. });
+    for device in ["laptop", "thief"] {
+        code_from(sign_in(&h, device, true).await);
+        code_from(sign_in(&h, device, false).await);
+    }
+    let row = async |h: &H| h.raw.user(id).await.unwrap().unwrap();
+    let before = row(&h).await;
+    h.clock.advance(60);
+    let link = h.p.authority.alert_link(id, "new_sign_in".into()).unwrap();
+    let out = h.p.sign_out_from_alert(&link, in_browser("laptop")).await;
+    out.unwrap().unwrap();
+    h.clock.advance(60);
+
+    let theirs = before.known_devices[1].clone();
+    for restart in [false, true] {
+        if restart {
+            h.p.authority = Arc::new(h.restarted());
+        }
+        // Their browser.
+        let mut now = row(&h).await;
+        assert_eq!(now.known_devices.len(), 1, "only the owner's");
+        now.known_devices.push(theirs.clone());
+        h.raw.update_user(now.clone()).await.unwrap();
+        assert!(has_to_show_a_code(sign_in(&h, "thief", false).await));
+        code_from(sign_in(&h, "laptop", false).await);
+        // Or the whole account.
+        let now = row(&h).await;
+        let mut old = before.clone();
+        old.version = now.version;
+        h.raw.update_user(old).await.unwrap();
+        let done = sign_in(&h, "thief", false).await;
+        assert!(!matches!(done, LoginOutcome::Redirect(_)), "{done:?}");
+        let mut now = now;
+        now.version = row(&h).await.version;
+        now.known_devices.truncate(1);
+        h.raw.update_user(now).await.unwrap();
+        // They have the password, but not the mail.
+        code_from(sign_in(&h, "laptop", false).await);
+    }
 }
 
 async fn swapped() -> (H, Arc<Swapped>) {

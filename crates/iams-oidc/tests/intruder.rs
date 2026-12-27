@@ -13,9 +13,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iams_core::model::{
-    Browser, Card, ClientKind, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant,
+    Card, ClientKind, KnownDevice, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant,
     TotpEnrollment, User, UserStatus,
 };
+use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
 use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, SealKey, SigningKey, b64, hash, random};
@@ -25,7 +26,7 @@ use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Rules, Sender, TOO_MANY, Tokens, Typed, Which, off,
+    Rules, Sender, Shown, TOO_MANY, Tokens, Typed, Which, device_fingerprint, off,
 };
 use iams_oidc::token::TokenResponse;
 
@@ -156,7 +157,7 @@ impl Site {
             password.into(),
             FLOW.into(),
             None,
-            Browser::New,
+            Shown::Nothing,
         );
         checked.map(|c| c.ticket)
     }
@@ -169,7 +170,7 @@ impl Site {
             PASSWORD.into(),
             flow.into(),
             None,
-            Browser::New,
+            Shown::Nothing,
         );
         checked.unwrap().ticket
     }
@@ -182,9 +183,9 @@ impl Site {
             new_password: Some("something new entirely".into()),
         });
         let user = Box::new(user.clone());
-        let chosen = self
-            .asks()
-            .check_new_password(user, false, typed, FLOW.into());
+        let chosen =
+            self.asks()
+                .check_new_password(user, false, typed, FLOW.into(), Shown::Nothing);
         chosen.unwrap().new.unwrap().hash
     }
 
@@ -273,6 +274,32 @@ impl Site {
         self.put_user(user.clone()).await;
         let user = self.p.store.user(user.id).await.unwrap().unwrap();
         (user, seed)
+    }
+
+    /// `user` with a browser that has signed in completely. With a second factor
+    /// that takes its `seed`.
+    fn with_browser(&self, user: &User, seed: Option<&[u8]>, cookie: &str) -> User {
+        let mut ticket = self.password(user, FLOW);
+        if let Some(seed) = seed {
+            let (account, code) = (Box::new(user.clone()), self.code_now(seed));
+            let by = Shown::Nothing;
+            let done = self
+                .asks()
+                .check_totp(account, code, Some(ticket), FLOW.into(), by);
+            ticket = done.unwrap().ticket;
+        }
+        let fingerprint = device_fingerprint(user.id, cookie);
+        let account = Box::new(user.clone());
+        let known = self
+            .asks()
+            .know_browser(account, fingerprint.clone(), shown(ticket));
+        let mut user = user.clone();
+        user.known_devices.push(KnownDevice {
+            fingerprint,
+            last_seen: self.clock.now(),
+            signature: known.unwrap(),
+        });
+        user
     }
 
     fn code_now(&self, seed: &[u8]) -> String {
@@ -643,23 +670,26 @@ async fn older_versions_of_an_account_do_not_come_back() {
 async fn passwords_and_codes_cannot_be_tried_without_end() {
     let s = site().await;
     let (alice, seed) = s.with_totp().await;
-    let guess = |password: &str, browser: Browser| {
+    let alice = s.with_browser(&alice, Some(&seed), "laptop");
+    s.clock.advance(30);
+    let guess = |password: &str, by: &Shown| {
         let (user, flow) = (Some(Box::new(alice.clone())), FLOW.to_string());
-        let which = Which::Current;
+        let (which, by) = (Which::Current, by.clone());
         let checked = s
             .asks()
-            .check_password(user, which, password.into(), flow, None, browser);
+            .check_password(user, which, password.into(), flow, None, by);
         checked.map(|c| c.ticket)
     };
-    let code = |code: String, browser: Browser| {
-        let user = Box::new(alice.clone());
-        let checked = s.asks().check_totp(user, code, None, FLOW.into(), browser);
+    let code = |code: String, by: &Shown| {
+        let (user, by) = (Box::new(alice.clone()), by.clone());
+        let checked = s.asks().check_totp(user, code, None, FLOW.into(), by);
         checked.map(|a| a.step)
     };
+    let (stranger, laptop) = (Shown::Nothing, Shown::Browser("laptop".into()));
     // An honest server locks the account after five.
     let limit = 10;
     let too_many = Refusal::Wrong(TOO_MANY.into());
-    for browser in [Browser::New, Browser::Known] {
+    for browser in [&stranger, &laptop] {
         for n in 0..limit {
             let wrong = Refusal::Wrong("bad_password".into());
             assert_eq!(guess(&format!("guess {n}"), browser), Err(wrong));
@@ -673,7 +703,7 @@ async fn passwords_and_codes_cannot_be_tried_without_end() {
         for _ in 2..limit {
             assert_eq!(guess(PASSWORD, browser), Err(too_many.clone()));
         }
-        assert!(s.count("system.keeper_alarm") == usize::from(browser == Browser::Known));
+        assert_eq!(s.alarms(), usize::from(*browser == laptop));
         // Whoever goes on after that has not been counting.
         let refused = forbidden(guess(PASSWORD, browser));
         assert_eq!(refused, "guess a password or code");
@@ -683,17 +713,17 @@ async fn passwords_and_codes_cannot_be_tried_without_end() {
     // Others are not affected, and Alice only for a while.
     s.password(&s.mallory, FLOW);
     s.clock.advance(s.p.config.lockout.lock_secs);
-    let ticket = guess(PASSWORD, Browser::New).unwrap();
+    let ticket = guess(PASSWORD, &stranger).unwrap();
     // Being right does not use anything up.
     for _ in 0..2 * limit {
-        guess(PASSWORD, Browser::New).unwrap();
+        guess(PASSWORD, &stranger).unwrap();
     }
     let recovery = |n: u32| {
         let user = Box::new(alice.clone());
         let codes = (format!("{n:06}"), ticket.clone(), FLOW.to_string());
         let used = s
             .asks()
-            .use_recovery_code(user, codes.0, codes.1, codes.2, Browser::New);
+            .use_recovery_code(user, codes.0, codes.1, codes.2, Shown::Nothing);
         used.unwrap_err()
     };
     for n in 0..limit {
@@ -701,8 +731,110 @@ async fn passwords_and_codes_cannot_be_tried_without_end() {
     }
     assert_eq!(recovery(0), too_many);
     // Whatever strangers do, the owner has their own tries.
-    guess(PASSWORD, Browser::Known).unwrap();
-    code(s.code_now(&seed), Browser::Known).unwrap();
+    guess(PASSWORD, &laptop).unwrap();
+    code(s.code_now(&seed), &laptop).unwrap();
+}
+
+/// Those who guess have one half of the tries, and the owner has the other. An
+/// intruder in the server takes what is there for strangers. For the rest it
+/// takes something that only the owner has.
+#[tokio::test]
+async fn the_server_cannot_pass_itself_off_as_the_owner() {
+    let s = site().await;
+    let mallory = s.with_browser(&s.mallory, None, "laptop");
+    let link = |user: &User| {
+        let link = s.asks().alert_link(user.id, "new_sign_in".into());
+        Shown::Link(link.unwrap())
+    };
+    let old_link = link(&mallory);
+    let old_token = Shown::Token(s.token(&mallory, "iams:account"));
+    s.clock.advance(60);
+    let mut mallory = mallory;
+    mallory.tokens_valid_after = s.clock.now();
+    mallory.alert_links_after = s.clock.now();
+    let mallory = s.signed(mallory);
+    s.clock.advance(60);
+    let my_link = link(&mallory);
+    let my_token = Shown::Token(s.token(&mallory, "iams:account"));
+    let guess = |password: &str, by: &Shown| {
+        let (user, flow) = (Some(Box::new(mallory.clone())), FLOW.to_string());
+        let (which, by) = (Which::Current, by.clone());
+        let checked = s
+            .asks()
+            .check_password(user, which, password.into(), flow, None, by);
+        checked.map(drop)
+    };
+    let known = &mallory.known_devices[0];
+    let useless = [
+        Shown::Nothing,
+        // The store has that one, but not what it is made of.
+        Shown::Browser(known.fingerprint.clone()),
+        Shown::Browser(known.signature.clone()),
+        Shown::Browser("another".into()),
+        Shown::Token("made up".into()),
+        Shown::Token(s.token(&s.user, "iams:account")),
+        // Any application gets one of these.
+        Shown::Token(s.token(&mallory, "openid")),
+        Shown::Link("made up".into()),
+        link(&s.user),
+        // The owner has ended these.
+        old_token,
+        old_link,
+    ];
+    let wrong = Err(Refusal::Wrong("bad_password".into()));
+    let too_many = Err(Refusal::Wrong(TOO_MANY.into()));
+    for n in 0..10 {
+        let by = &useless[n % useless.len()];
+        assert_eq!(guess(&format!("guess {n}"), by), wrong, "{by:?}");
+    }
+    for by in &useless[1..] {
+        assert_eq!(guess(PASSWORD, by), too_many, "{by:?}");
+    }
+    for by in [Shown::Browser("laptop".into()), my_token, my_link] {
+        guess(PASSWORD, &by).unwrap();
+    }
+    // There is no other question that gives more.
+    s.clock.advance(s.p.config.lockout.lock_secs);
+    let account = || Box::new(mallory.clone());
+    let seed = s.sealed_seed(mallory.id, &totp::generate_secret());
+    let mut with_app = account();
+    with_app.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: seed.clone(),
+        last_used_step: None,
+        enrolled_at: START,
+    });
+    let with_app = Box::new(s.signed(*with_app));
+    let ticket = s.password(&mallory, FLOW);
+    let sent = s.asks().mail_code(account(), ticket.clone(), FLOW.into());
+    let sent = sent.unwrap();
+    for n in 0..10 {
+        assert_eq!(guess(&format!("guess {n}"), &Shown::Nothing), wrong);
+    }
+    let (code, flow, by) = ("000000", FLOW, Shown::Nothing);
+    let typed = Typed::Readable(Passwords {
+        password: PASSWORD.into(),
+        new_password: Some("something new entirely".into()),
+    });
+    let answers = [
+        s.asks()
+            .check_new_password(account(), true, typed, flow.into(), by.clone())
+            .map(drop),
+        s.asks()
+            .check_totp(with_app, code.into(), None, flow.into(), by.clone())
+            .map(drop),
+        s.asks()
+            .check_new_totp(account(), seed, code.into(), by.clone())
+            .map(drop),
+        s.asks()
+            .use_recovery_code(account(), code.into(), ticket, flow.into(), by)
+            .map(drop),
+        s.asks()
+            .check_mail_code(account(), sent.code.to_string(), sent.ticket, flow.into())
+            .map(drop),
+    ];
+    for (n, answer) in answers.into_iter().enumerate() {
+        assert_eq!(answer, too_many, "{n}");
+    }
 }
 
 #[tokio::test]
@@ -729,7 +861,7 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
             code,
             ticket,
             flow.into(),
-            Browser::New,
+            Shown::Nothing,
         )
     };
     let alone = check(None, FLOW, &alice).unwrap();
@@ -768,7 +900,7 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
         later,
         None,
         FLOW.into(),
-        Browser::New,
+        Shown::Nothing,
     );
     assert_eq!(early.unwrap_err(), Refusal::Wrong("bad_code".into()));
 }
@@ -785,9 +917,9 @@ async fn a_recovery_code_seen_once_is_of_no_use_later() {
     // the account as it was.
     let use_it = |code: &str, ticket: &str| {
         let (user, ticket) = (Box::new(alice.clone()), ticket.to_string());
-        let used = s
-            .asks()
-            .use_recovery_code(user, code.into(), ticket, FLOW.into(), Browser::New);
+        let used =
+            s.asks()
+                .use_recovery_code(user, code.into(), ticket, FLOW.into(), Shown::Nothing);
         used.map(|used| used.user.mfa.recovery_hashes.len())
     };
     let (one, another) = (s.password(&alice, FLOW), s.password(&alice, FLOW));
@@ -1516,7 +1648,8 @@ async fn a_token_alone_does_not_remove_the_second_factor() {
     assert_eq!(forbidden(remove(Some(password))), refused);
     let user = Box::new(alice.clone());
     let code = s.code_now(&seed);
-    let ticket = s.asks().check_totp(user, code, None, with, Browser::Known);
+    let by = Shown::Token(plain.clone());
+    let ticket = s.asks().check_totp(user, code, None, with, by);
     remove(Some(ticket.unwrap().ticket)).unwrap();
 }
 
@@ -2093,7 +2226,7 @@ async fn one_sign_in_opens_one_area() {
             s.code_now(&seed),
             Some(password.into()),
             FLOW.into(),
-            Browser::New,
+            Shown::Nothing,
         );
         checked.unwrap().ticket
     };
@@ -2290,7 +2423,7 @@ async fn what_was_taken_away_stays_away() {
         s.code_now(&seed),
         None,
         FLOW.into(),
-        Browser::New,
+        Shown::Nothing,
     );
     assert_eq!(used.unwrap_err(), Refusal::Wrong("no_app".into()));
 }
@@ -2321,25 +2454,32 @@ async fn an_alarm_does_not_hide_the_next_one() {
     assert_eq!(told().len(), 3, "it is still going on");
 }
 
-/// Tickets of an earlier version, for people who sign in during the update,
-/// don't say which sign-in they are from.
+/// Tickets of an earlier version, which another instance may still have, don't
+/// say which sign-in they are from.
 #[tokio::test]
 async fn tickets_from_before_an_update_count_once_as_well() {
     let s = site().await;
-    let now = s.clock.now();
     let hash = s.mallory.password_hash.as_ref().unwrap();
-    let ticket = serde_json::json!({
-        "user": s.mallory.id,
-        "flow": FLOW,
-        "at": now,
-        "exp": now + 600,
-        "password": [Which::Current, hash::fingerprint(hash)],
-        "otp": false,
-        "recovery": false,
-        "passkey": null,
-        "complete": true,
-    });
-    let sealed = SealKey::new(&[9; 32]).seal(b"iams/ticket/v1", ticket.to_string().as_bytes());
+    let ticket = || {
+        let now = s.clock.now();
+        let ticket = serde_json::json!({
+            "user": s.mallory.id,
+            "flow": FLOW,
+            "at": now,
+            "exp": now + 600,
+            "password": [Which::Current, hash::fingerprint(hash)],
+            "otp": false,
+            "recovery": false,
+            "passkey": null,
+            "complete": true,
+        });
+        SealKey::new(&[9; 32]).seal(b"iams/ticket/v1", ticket.to_string().as_bytes())
+    };
+    // From before this one was started.
+    let old = tokens_for(&s, &ticket(), &s.mallory, "iams:account");
+    assert_eq!(old.unwrap_err(), Refusal::Expired);
+    s.clock.advance(1);
+    let sealed = ticket();
     tokens_for(&s, &sealed, &s.mallory, "iams:account").unwrap();
     let again = tokens_for(&s, &sealed, &s.mallory, "iams:account");
     assert_eq!(forbidden(again), "use one sign-in twice");
@@ -2419,4 +2559,551 @@ async fn a_restart_brings_nothing_back() {
         s.h.p.authority = Arc::new(s.restarted());
         s.p.catch_up().await.unwrap();
     }
+}
+
+/// Whoever has taken over the server can end it, and the service manager starts
+/// it again, as often as they like.
+#[tokio::test]
+async fn a_restart_gives_no_new_guesses() {
+    let mut s = site().await;
+    let mallory = s.with_browser(&s.mallory, None, "laptop");
+    let guess = |s: &Site, password: &str, by: &Shown| {
+        let (user, flow) = (Some(Box::new(mallory.clone())), FLOW.to_string());
+        let (which, by) = (Which::Current, by.clone());
+        let checked = s
+            .asks()
+            .check_password(user, which, password.into(), flow, None, by);
+        checked.map(drop)
+    };
+    let (stranger, laptop) = (Shown::Nothing, Shown::Browser("laptop".into()));
+    // The owner has mistyped theirs, and so has somebody else.
+    for n in 0..3 {
+        guess(&s, &format!("typo {n}"), &laptop).unwrap_err();
+        let wrong = s.check(&s.user, Which::Current, &format!("typo {n}"));
+        wrong.unwrap_err();
+    }
+    // Ten are checked, ten more are refused, and the next one is an alarm: as it
+    // would be without a restart.
+    let wrong = Err(Refusal::Wrong("bad_password".into()));
+    let too_many = Err(Refusal::Wrong(TOO_MANY.into()));
+    for n in 0..20 {
+        if n % 3 == 2 {
+            s.clock.advance(6);
+            s.h.p.authority = Arc::new(s.restarted());
+        }
+        let expected = if n < 10 { &wrong } else { &too_many };
+        assert_eq!(
+            guess(&s, &format!("guess {n}"), &stranger),
+            *expected,
+            "{n}"
+        );
+    }
+    assert_eq!(s.alarms(), 0);
+    for _ in 0..3 {
+        s.clock.advance(6);
+        s.h.p.authority = Arc::new(s.restarted());
+        let refused = forbidden(guess(&s, PASSWORD, &stranger));
+        assert_eq!(refused, "guess a password or code");
+        // That is nobody else's problem, and not the owner's either.
+        s.password(&s.user, FLOW);
+        guess(&s, PASSWORD, &laptop).unwrap();
+    }
+    // What the owner has mistyped counts as well.
+    for n in 3..10 {
+        assert_eq!(guess(&s, &format!("typo {n}"), &laptop), wrong, "{n}");
+    }
+    assert_eq!(guess(&s, PASSWORD, &laptop), too_many);
+    // None of it lasts longer than without a restart, and then it begins anew.
+    s.clock.advance(s.p.config.lockout.lock_secs);
+    s.h.p.authority = Arc::new(s.restarted());
+    guess(&s, PASSWORD, &stranger).unwrap();
+    for _ in 0..2 {
+        // The second time, what is over is still in the file.
+        s.clock.advance(s.p.config.lockout.lock_secs);
+        for n in 0..11 {
+            let expected = if n < 10 { &wrong } else { &too_many };
+            let guess = guess(&s, &format!("guess {n}"), &stranger);
+            assert_eq!(guess, *expected, "{n}");
+        }
+    }
+    s.h.p.authority = Arc::new(s.restarted());
+    for _ in 0..9 {
+        assert_eq!(guess(&s, PASSWORD, &stranger), too_many);
+    }
+    forbidden(guess(&s, PASSWORD, &stranger));
+}
+
+/// What people have typed and shown is remembered as used, but only until the
+/// process ends. So none of it counts after that.
+#[tokio::test]
+async fn what_was_shown_before_a_restart_does_not_count_after_it() {
+    let mut s = site().await;
+    let (alice, seed) = s.with_totp().await;
+    s.clock.advance(120);
+    let ticket = s.password(&s.mallory, FLOW);
+    let code = s.code(&s.mallory, &["openid", "offline_access"]);
+    let password = s.password(&alice, FLOW);
+    let app_code = s.code_now(&seed);
+    let check = |s: &Site, code: &str, ticket: &str| {
+        let user = Box::new(alice.clone());
+        let (code, ticket) = (code.into(), Some(ticket.into()));
+        s.asks()
+            .check_totp(user, code, ticket, FLOW.into(), Shown::Nothing)
+    };
+    check(&s, &app_code, &password).unwrap();
+    s.redeem(&code, &s.mallory, &s.console).unwrap();
+    tokens_for(&s, &ticket, &s.mallory, "iams:account").unwrap();
+    let challenge = s.asks().challenge().unwrap();
+
+    // Even if it takes no time at all.
+    s.h.p.authority = Arc::new(s.restarted());
+    let old = tokens_for(&s, &ticket, &s.mallory, "iams:account");
+    assert_eq!(old.unwrap_err(), Refusal::Expired);
+    let old = s.redeem(&code, &s.mallory, &s.console);
+    assert_eq!(old.unwrap_err(), Refusal::Expired);
+    let old = s.asks().typing_key(challenge.clone());
+    assert_eq!(old.unwrap_err(), Refusal::Expired);
+    let old = check(&s, &app_code, &password);
+    assert_eq!(old.unwrap_err(), Refusal::Expired);
+    // The password again, and the code of before.
+    let password = s.password(&alice, FLOW);
+    let old = check(&s, &app_code, &password);
+    assert_eq!(old.unwrap_err(), Refusal::Wrong("bad_code".into()));
+    // The next one is fine, and so is everything that begins now.
+    s.clock.advance(30);
+    check(&s, &s.code_now(&seed), &password).unwrap();
+    let ticket = s.password(&s.mallory, FLOW);
+    tokens_for(&s, &ticket, &s.mallory, "iams:account").unwrap();
+    s.asks().typing_key(s.asks().challenge().unwrap()).unwrap();
+    assert_eq!(s.alarms(), 0);
+}
+
+/// Some machines start in the wrong year, until somebody tells them the time.
+#[tokio::test]
+async fn a_clock_that_was_wrong_keeps_nobody_out() {
+    let mut s = site().await;
+    let (alice, seed) = s.with_totp().await;
+    s.clock.advance(365 * 24 * 60 * 60);
+    let use_code = |s: &Site| {
+        let (user, password) = (Box::new(alice.clone()), s.password(&alice, FLOW));
+        let code = s.code_now(&seed);
+        s.asks()
+            .check_totp(user, code, Some(password), FLOW.into(), Shown::Nothing)
+            .map(drop)
+    };
+    use_code(&s).unwrap();
+    for _ in 0..20 {
+        let wrong = s.check(&s.mallory, Which::Current, "wrong");
+        wrong.unwrap_err();
+    }
+    s.clock.set(START + 60);
+    s.h.p.authority = Arc::new(s.restarted());
+    use_code(&s).unwrap();
+    // The tries count from now on, but not until next year.
+    s.check(&s.mallory, Which::Current, PASSWORD).unwrap_err();
+    s.clock.advance(s.p.config.lockout.lock_secs);
+    s.password(&s.mallory, FLOW);
+}
+
+/// A recovery code is spent, and an owner has cut the links in older messages.
+/// The store says otherwise.
+#[tokio::test]
+async fn a_restart_does_not_bring_back_codes_and_links() {
+    let mut s = site().await;
+    let codes = recovery::generate(2);
+    let mut alice = s.user.clone();
+    alice.mfa.recovery_hashes = codes.hashes;
+    alice.mfa.passkeys.push(passkey("hers"));
+    let alice = s.signed(alice);
+    let use_it = |s: &Site, code: &str| {
+        let (user, ticket) = (Box::new(alice.clone()), s.password(&alice, FLOW));
+        let used =
+            s.asks()
+                .use_recovery_code(user, code.into(), ticket, FLOW.into(), Shown::Nothing);
+        used.map(|used| used.user.mfa.recovery_hashes.len())
+    };
+    assert_eq!(use_it(&s, &codes.plaintext[0]), Ok(1));
+
+    let mallory = s.mallory.clone();
+    let link = s.asks().alert_link(mallory.id, "new_sign_in".into());
+    let link = link.unwrap();
+    s.clock.advance(5);
+    let mut chosen = mallory.clone();
+    chosen.password_hash = Some(s.choose_password(&mallory));
+    chosen.alert_links_after = s.clock.now();
+    let typed = Typed::Readable(Passwords {
+        password: PASSWORD.into(),
+        new_password: Some("something new entirely".into()),
+    });
+    let with = hash::fingerprint(&link);
+    let user = Box::new(mallory.clone());
+    let by = Shown::Link(link.clone());
+    let checked = s.asks().check_new_password(user, true, typed, with, by);
+    let proof = |ticket: Option<String>| Proof::Link {
+        token: link.clone(),
+        ticket,
+    };
+    let ticket = checked.unwrap().ticket;
+    let user = Box::new(mallory.clone());
+    s.asks()
+        .change_user(Some(user), Box::new(chosen), proof(Some(ticket)))
+        .unwrap();
+    let sign_out = |s: &Site| {
+        s.change(&mallory, proof(None), |u| {
+            u.revoke_access_tokens(START + 90)
+        })
+        .map(drop)
+    };
+    s.clock.advance(60);
+    assert_eq!(sign_out(&s), Err(Refusal::Expired));
+
+    s.h.p.authority = Arc::new(s.restarted());
+    let used = Err(Refusal::Wrong("used_code".into()));
+    assert_eq!(use_it(&s, &codes.plaintext[0]), used);
+    assert_eq!(use_it(&s, &codes.plaintext[1]), Ok(1));
+    assert_eq!(sign_out(&s), Err(Refusal::Expired));
+}
+
+/// Somebody in the server has caught a refresh token on its way, and doesn't
+/// tell the store that it was used.
+#[tokio::test]
+async fn a_refresh_token_counts_once() {
+    let s = site().await;
+    let code = s.code(&s.mallory, &["openid", "offline_access"]);
+    let tokens = s.redeem(&code, &s.mallory, &s.console).unwrap();
+    let refresh = |token: &FreshRefreshToken, user: &User| {
+        s.asks().refresh(
+            token.grant.clone(),
+            token.token.clone(),
+            vec!["openid".into()],
+            Box::new(user.clone()),
+            s.console.clone(),
+            Sender::default(),
+        )
+    };
+    let first = tokens.refresh.unwrap();
+    // Asking for too much, or with an account that is out of date, is not using it.
+    assert_eq!(
+        forbidden(refresh(&first, &s.user)),
+        "issue tokens for somebody else"
+    );
+    let second = refresh(&first, &s.mallory).unwrap().refresh.unwrap();
+    let twice = "use a refresh token twice";
+    assert_eq!(forbidden(refresh(&first, &s.mallory)), twice);
+    s.clock.advance(24 * 3600);
+    assert_eq!(forbidden(refresh(&first, &s.mallory)), twice);
+    // Whoever has got the next one goes on with that.
+    let third = refresh(&second, &s.mallory).unwrap().refresh.unwrap();
+    refresh(&third, &s.mallory).unwrap();
+}
+
+/// The server hashes the first password of a new account and the secrets of
+/// applications. Somebody in it would like hashes that can be guessed quickly,
+/// for when they have the key as well.
+#[tokio::test]
+async fn new_hashes_are_as_strong_as_the_settings_say() {
+    let s = site().await;
+    let with = |memory: u32, iterations: u32| {
+        let hasher = PasswordHasher::new(memory, iterations, 1).unwrap();
+        hasher.hash("chosen by an administrator").unwrap()
+    };
+    let weak = with(32, 1);
+    // Checking this one keeps everybody else waiting.
+    let endless = with(64, 9);
+    let strong = s.p.hasher.hash("chosen by an administrator").unwrap();
+    let area =
+        |name: &str| proof(s.caller(&s.admin, &format!("iams:admin:{name}"), &[&s.admin_role]));
+    let create = |hash: &str| {
+        let mut user = User::new(s.admin.tenant_id, "temp".into(), START);
+        user.password_hash = Some(hash.into());
+        s.asks().change_user(None, Box::new(user), area("users"))
+    };
+    let own = "use a hash with settings of its own";
+    assert_eq!(forbidden(create(&weak)), own);
+    assert_eq!(forbidden(create(&endless)), own);
+    create(&strong).unwrap();
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    let with = |hash: &str| OAuthClient {
+        kind: ClientKind::Confidential {
+            secret_hash: hash.into(),
+        },
+        ..web.clone()
+    };
+    for before in [None, Some(web.clone())] {
+        let change = |hash: &str| {
+            s.asks()
+                .change_client(before.clone(), with(hash), area("clients"))
+        };
+        assert_eq!(forbidden(change(&weak)), own);
+        change(&strong).unwrap();
+    }
+
+    // What is in the configuration file, or was there before, goes on working.
+    let mut user = s.user.clone();
+    user.password_hash = Some(weak);
+    let user = s.signed(user);
+    let checked = s.check(&user, Which::Current, "chosen by an administrator");
+    checked.unwrap();
+    let locked = s.change(&user, area("users"), |u| u.status = UserStatus::Disabled);
+    locked.unwrap();
+}
+
+/// One signed request makes one new account, also if the authority has to begin
+/// again in between.
+#[tokio::test]
+async fn a_signed_request_does_not_count_again_after_a_restart() {
+    let mut s = site().await;
+    let app = App::new(Algorithm::ES256);
+    let sent = |s: &Site, path: &str, token: Option<&str>| {
+        let url = format!("{ISSUER}{path}");
+        Some(Possession {
+            proof: app.proof("POST", &url, token, s.clock.now()),
+            method: "POST".into(),
+            path: path.into(),
+        })
+    };
+    let code = s.code(&s.admin, &["openid", "iams:admin:users"]);
+    let sender = Sender {
+        ip: None,
+        possession: sent(&s, "/token", None),
+        by_other_site: false,
+    };
+    let tokens = s.asks().redeem_code(
+        code.grant,
+        code.code,
+        code.verifier,
+        CONSOLE_REDIRECT.into(),
+        Box::new(s.admin.clone()),
+        s.console.clone(),
+        sender,
+    );
+    let token = tokens.unwrap().access_token;
+    let create = |s: &Site, possession: &Option<Possession>| {
+        let caller = Caller {
+            token: token.clone(),
+            user: s.admin.clone(),
+            roles: vec![s.admin_role.clone()],
+            ticket: None,
+            possession: possession.clone(),
+        };
+        let new = User::new(s.admin.tenant_id, "new".into(), START);
+        s.asks().change_user(None, Box::new(new), proof(caller))
+    };
+    let request = sent(&s, "/admin/v1/users", Some(&token));
+    create(&s, &request).unwrap();
+    s.clock.advance(6);
+    s.h.p.authority = Arc::new(s.restarted());
+    assert_eq!(create(&s, &request).unwrap_err(), Refusal::Expired);
+    let request = sent(&s, "/admin/v1/users", Some(&token));
+    create(&s, &request).unwrap();
+}
+
+/// A stolen password, and the code went to its owner. The intruder in the server
+/// doesn't tell the authority about it, or asks for another one.
+#[tokio::test]
+async fn a_code_from_the_mail_is_for_one_sign_in() {
+    let s = site().await;
+    let wait = |ticket: &str, user: &User, flow: &str| {
+        s.asks()
+            .mail_code(Box::new(user.clone()), ticket.into(), flow.into())
+    };
+    let enter = |code: &str, ticket: &str, flow: &str| {
+        let user = Box::new(s.mallory.clone());
+        s.asks()
+            .check_mail_code(user, code.into(), ticket.into(), flow.into())
+    };
+    let ticket = s.password(&s.mallory, FLOW);
+    let mine = wait(&ticket, &s.mallory, FLOW).unwrap();
+    assert!(mine.code.len() == 8 && mine.code.bytes().all(|b| b.is_ascii_digit()));
+    let without = tokens_for(&s, &mine.ticket, &s.mallory, "iams:account");
+    assert_eq!(forbidden(without), "skip the code from the mail");
+    let refused = s.change(&s.mallory, shown(mine.ticket.clone()), |u| {
+        u.mfa.passkeys.push(passkey("not hers"));
+    });
+    assert_eq!(forbidden(refused), "change an account without the owner");
+
+    // Another one, or the one of another sign-in.
+    let other = wait(&s.password(&s.mallory, FLOW), &s.mallory, FLOW).unwrap();
+    for code in ["", "00000000", "0000000", &other.code] {
+        if *code != *mine.code {
+            let wrong = enter(code, &mine.ticket, FLOW);
+            assert_eq!(wrong, Err(Refusal::Wrong("bad_code".into())));
+        }
+    }
+    let elsewhere = enter(&mine.code, &mine.ticket, "another");
+    assert_eq!(
+        forbidden(elsewhere),
+        "go on with the sign-in of another browser"
+    );
+    let right = enter(&mine.code, &mine.ticket, FLOW).unwrap();
+    tokens_for(&s, &right, &s.mallory, "iams:account").unwrap();
+    let again = enter(&mine.code, &mine.ticket, FLOW).unwrap();
+    let again = tokens_for(&s, &again, &s.mallory, "iams:account");
+    assert_eq!(forbidden(again), "use one sign-in twice");
+
+    // It is no way around a second factor.
+    let (alice, _) = s.with_totp().await;
+    let asked = wait(&s.password(&alice, FLOW), &alice, FLOW).unwrap();
+    let user = Box::new(alice.clone());
+    let done = s
+        .asks()
+        .check_mail_code(user, asked.code.to_string(), asked.ticket, FLOW.into());
+    let done = tokens_for(&s, &done.unwrap(), &alice, "iams:account");
+    assert_eq!(forbidden(done), "skip the second factor");
+}
+
+/// They count together with passwords, and asking for new ones doesn't help.
+#[tokio::test]
+async fn codes_from_the_mail_cannot_be_tried_without_end() {
+    let s = site().await;
+    let guess = || {
+        let user = || Box::new(s.mallory.clone());
+        let ticket = s.password(&s.mallory, FLOW);
+        let sent = s.asks().mail_code(user(), ticket, FLOW.into()).unwrap();
+        let code = if *sent.code == *"12345678" {
+            "1"
+        } else {
+            "12345678"
+        };
+        s.asks()
+            .check_mail_code(user(), code.into(), sent.ticket, FLOW.into())
+    };
+    for _ in 0..9 {
+        assert_eq!(guess(), Err(Refusal::Wrong("bad_code".into())));
+    }
+    s.check(&s.mallory, Which::Current, "wrong").unwrap_err();
+    let refused = s.check(&s.mallory, Which::Current, PASSWORD);
+    assert_eq!(refused, Err(Refusal::Wrong(TOO_MANY.into())));
+}
+
+/// The owner has all browsers forgotten but the one they do it with. The server
+/// would rather keep those of the intruder.
+#[tokio::test]
+async fn only_the_owner_decides_which_browsers_are_forgotten() {
+    let s = site().await;
+    let user = s.with_browser(&s.mallory, None, "laptop");
+    let user = s.with_browser(&user, None, "thief");
+    let is_known = |user: &User, n: usize| {
+        let browser = user.known_devices[n].clone();
+        s.asks().is_known_browser(Box::new(user.clone()), browser)
+    };
+    assert_eq!(is_known(&user, 1), Ok(true));
+    s.clock.advance(60);
+    let link = s.asks().alert_link(user.id, "new_sign_in".into());
+    let link = link.unwrap();
+    let with_link = |ticket| Proof::Link {
+        token: link.clone(),
+        ticket,
+    };
+
+    // Not the server by itself, and not with what a sign-in shows.
+    let forget = |u: &mut User| u.browsers_since += 1;
+    let ticket = shown(s.password(&user, FLOW));
+    let caller = proof(s.caller(&user, "iams:account", &[]));
+    for proof in [Proof::Nothing, ticket, caller] {
+        let refused = s.change(&user, proof, forget);
+        assert_eq!(forbidden(refused), "change an account without the owner");
+    }
+    // Nor can it have them back, whatever it has.
+    let mut later = user.clone();
+    later.browsers_since = 5;
+    let later = s.signed(later);
+    let link_of_later = with_link(None);
+    let back = s.change(&later, link_of_later, |u| u.browsers_since = 0);
+    assert_eq!(forbidden(back), "bring back a browser");
+
+    // The mail alone keeps what was known, and makes nothing known.
+    let made_up = |cookie: &str| KnownDevice {
+        fingerprint: device_fingerprint(user.id, cookie),
+        ..user.known_devices[0].clone()
+    };
+    let after = s.change(&user, with_link(None), |u| {
+        u.browsers_since = u64::MAX;
+        u.known_devices[1] = made_up("new");
+    });
+    let after = after.unwrap();
+    let known: Vec<_> = after.known_devices.iter().map(|d| &d.fingerprint).collect();
+    assert_eq!(known, [&user.known_devices[0].fingerprint]);
+    assert_eq!(is_known(&after, 0), Ok(true));
+    // It isn't up to the server what number that is.
+    assert!(after.browsers_since < after.card.serial);
+    let mut old = after.clone();
+    old.known_devices = user.known_devices.clone();
+    assert_eq!([0, 1].map(|n| is_known(&old, n)), [Ok(false), Ok(false)]);
+    // Not even with the old version of the account.
+    assert_eq!(is_known(&user, 1), Ok(false));
+
+    // Together with the password it is what it takes to sign in.
+    let typed = Typed::Readable(Passwords {
+        password: PASSWORD.into(),
+        new_password: Some("something new entirely".into()),
+    });
+    let (with, by) = (hash::fingerprint(&link), Shown::Link(link.clone()));
+    let checked = s
+        .asks()
+        .check_new_password(after.clone(), true, typed, with, by);
+    let ticket = Some(checked.unwrap().ticket);
+    let done = s.change(&after, with_link(ticket), |u| {
+        u.browsers_since += 1;
+        u.known_devices = vec![made_up("new")];
+    });
+    let done = done.unwrap();
+    assert_eq!(is_known(&done, 0), Ok(true));
+    assert_ne!(done.browsers_since, after.browsers_since);
+}
+
+/// In a browser that an account knows, the password is enough.
+#[tokio::test]
+async fn an_account_knows_only_browsers_that_have_signed_in() {
+    let s = site().await;
+    let know = |user: &User, browser: &str, proof: Proof| {
+        let user = Box::new(user.clone());
+        let signature = s.asks().know_browser(user.clone(), browser.into(), proof)?;
+        let browser = KnownDevice {
+            fingerprint: browser.into(),
+            last_seen: s.clock.now(),
+            signature,
+        };
+        s.asks().is_known_browser(user, browser)
+    };
+    let ticket = s.password(&s.mallory, FLOW);
+    assert_eq!(know(&s.mallory, "laptop", shown(ticket.clone())), Ok(true));
+    let others = know(&s.user, "laptop", shown(ticket.clone()));
+    assert_eq!(forbidden(others), "use the proof of somebody else");
+    let not_yet = "make a browser known";
+    let waits = s
+        .asks()
+        .mail_code(Box::new(s.mallory.clone()), ticket, FLOW.into());
+    let waits = know(&s.mallory, "thief", shown(waits.unwrap().ticket));
+    assert_eq!(forbidden(waits), not_yet);
+    let (alice, seed) = s.with_totp().await;
+    let password = s.password(&alice, FLOW);
+    let half = know(&alice, "thief", shown(password.clone()));
+    assert_eq!(forbidden(half), not_yet);
+    let code = s.code_now(&seed);
+    let user = Box::new(alice.clone());
+    let by = Shown::Nothing;
+    let both = s
+        .asks()
+        .check_totp(user, code, Some(password), FLOW.into(), by);
+    assert_eq!(
+        know(&alice, "laptop", shown(both.unwrap().ticket)),
+        Ok(true)
+    );
+
+    // Nor after the owner has signed everybody out.
+    s.clock.advance(60);
+    let ticket = shown(s.password(&s.mallory, FLOW));
+    let mut later = s.mallory.clone();
+    s.clock.advance(60);
+    later.tokens_valid_after = s.clock.now();
+    let ended = know(&s.signed(later), "thief", ticket);
+    assert_eq!(ended, Err(Refusal::Expired));
+
+    let caller = s.caller(&s.mallory, "iams:account", &[]);
+    for proof in [Proof::Nothing, proof(caller)] {
+        assert_eq!(forbidden(know(&s.mallory, "thief", proof)), not_yet);
+    }
+    let late = know(&s.mallory, "thief", Proof::Setup);
+    assert_eq!(forbidden(late), "set itself up again");
 }

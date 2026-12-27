@@ -257,6 +257,7 @@ async fn user_round_trip(s: S) {
     u.known_attempts.code_lockouts = 2;
     u.held_back = Some(19);
     u.told_of_password = 20;
+    u.browsers_since = 21;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
 }
@@ -808,7 +809,7 @@ pub async fn too_many_sign_ins(s: Arc<dyn Store>, most: usize) {
         user_id: None,
         password_at: 5,
         ticket: None,
-        code: None,
+        by_mail: false,
         tries: 1,
     };
     for (flood, stage) in [("typed", LoginStage::Password), ("in vain", undisclosed)] {

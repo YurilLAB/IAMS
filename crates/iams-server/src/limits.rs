@@ -43,6 +43,12 @@ impl FromStr for Cidr {
 }
 
 impl Cidr {
+    /// Whether this is most of the internet. The largest networks that belong to
+    /// somebody are `10.0.0.0/8` and `fc00::/7`.
+    pub fn is_everybody(&self) -> bool {
+        self.prefix < if self.addr.is_ipv4() { 8 } else { 7 }
+    }
+
     /// Whether `ip` is inside this network.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, canonical(ip)) {
@@ -115,7 +121,7 @@ pub fn is_unknown_proxy(ip: IpAddr, peer: IpAddr, headers: &HeaderMap) -> bool {
 /// Rate-limit key: the address itself for IPv4, the /64 for IPv6 (a single
 /// host usually controls a whole /64, so per-address limits are trivial to
 /// dodge).
-fn bucket_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn bucket_key(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
         IpAddr::V6(v6) => {
             let masked = u128::from(v6) & (u128::MAX << 64);

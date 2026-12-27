@@ -11,7 +11,7 @@ use common::*;
 use iams_core::model::{User, UserStatus};
 use iams_core::{Clock, StoreError};
 use iams_oidc::ProviderError;
-use iams_oidc::authority::{Passwords, Proof, Typed};
+use iams_oidc::authority::{Passwords, Proof, Shown, Typed};
 use iams_oidc::login::LoginOutcome;
 
 const NEW: &str = "something new entirely";
@@ -56,7 +56,7 @@ fn new_password(h: &H, alice: &User) -> (User, Proof) {
     let flow = "with this token".to_string();
     let answer =
         h.p.authority
-            .check_new_password(user, false, typed, flow.clone());
+            .check_new_password(user, false, typed, flow.clone(), Shown::Nothing);
     let answer = answer.unwrap();
     let mut after = alice.clone();
     after.change_password(answer.new.unwrap().hash, h.clock.now(), true);

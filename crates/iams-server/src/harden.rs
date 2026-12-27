@@ -52,6 +52,32 @@ pub fn protect_memory() -> Protection {
     }
 }
 
+/// More than IAMS ever needs.
+const ENOUGH_FILES: u64 = 16_384;
+
+/// Let this process open as many files and connections as it is allowed to.
+/// Unless told otherwise, systems begin with 1,024. Says how many there can be.
+#[cfg(target_os = "linux")]
+pub fn open_more_files() -> Option<u64> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let now = getrlimit(Resource::Nofile);
+    let most = now.maximum.unwrap_or(ENOUGH_FILES).min(ENOUGH_FILES);
+    let wanted = Rlimit {
+        current: Some(most),
+        maximum: now.maximum,
+    };
+    match now.current {
+        Some(few) if few < most && setrlimit(Resource::Nofile, wanted).is_ok() => Some(most),
+        current => Some(current.unwrap_or(most)),
+    }
+}
+
+/// Let this process open as many files and connections as it is allowed to.
+#[cfg(not(target_os = "linux"))]
+pub fn open_more_files() -> Option<u64> {
+    None
+}
+
 /// Whether this machine has swap space.
 pub fn has_swap() -> bool {
     // One line of headings, then one for each swap area.

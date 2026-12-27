@@ -25,7 +25,7 @@ use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::limits::ChangeBudget;
 use crate::mail::Mailer;
-use crate::records::Unsigned;
+use crate::records::{self, Unsigned};
 use crate::{bootstrap, keystore, when};
 
 /// Startup failure.
@@ -197,6 +197,9 @@ pub struct KeySettings {
     pub data_dir: PathBuf,
     /// The master key, if it comes from [`keystore::credential`].
     pub master_key: Option<PathBuf>,
+    /// Whether this may be the first start, which makes the keys. For a command,
+    /// it can only be the wrong folder.
+    pub may_make_keys: bool,
     /// For new signing keys.
     pub signing_alg: Algorithm,
     /// Whether each record waits for the disk.
@@ -213,10 +216,19 @@ impl KeySettings {
         Self {
             data_dir: cfg.server.data_dir.clone(),
             master_key,
+            may_make_keys: true,
             signing_alg: cfg.server.signing_alg,
             audit_fsync: cfg.server.audit_fsync,
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
+        }
+    }
+
+    /// For a command that works with the data of a server.
+    pub fn of_a_command(cfg: &Config, master_key: Option<PathBuf>) -> Self {
+        Self {
+            may_make_keys: false,
+            ..Self::new(cfg, master_key, NonZeroUsize::MIN)
         }
     }
 }
@@ -228,7 +240,12 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         audit_fsync,
         ..
     } = &settings;
-    let secrets = keystore::load_secrets(data, settings.master_key.as_deref())?;
+    let load = if settings.may_make_keys {
+        keystore::load_secrets
+    } else {
+        keystore::load_existing_secrets
+    };
+    let secrets = load(data, settings.master_key.as_deref())?;
     let keys = keystore::load_key_ring(data, &secrets, settings.signing_alg, SystemClock.now())?;
 
     let path = audit_path(data);
@@ -259,6 +276,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     // The end of the audit log is the last sign of life.
     let (awake, now) = (verified.last.map(|r| r.ts), SystemClock.now());
     let counting = keystore::open_counting(data, settings.rules.unused_after(), awake, now)?;
+    let journal = keystore::open_journal(data)?;
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
     let authority = LocalAuthority::new(
@@ -277,7 +295,9 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     .with_mark(mark)
     .with_configured(configured)
     .with_counting(counting)
-    .with_history(&log);
+    .with_history(&log)
+    .with_journal(journal);
+    let authority = authority.map_err(|e| StartupError::Other(format!("guesses: {e}")))?;
     let authority = Arc::new(authority);
     let held = Held {
         keys,
@@ -435,22 +455,24 @@ async fn enter_new_folder(
 }
 
 /// Sign what an older version has left in the store, unless that has been done.
-async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<(), StartupError> {
-    if held.signed == Signed::Completely {
-        return Ok(());
+/// Whether that is the way to go, or what isn't signed is somebody else's.
+async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<bool, StartupError> {
+    if held.signed >= Signed::ButBrowsers {
+        return Ok(held.signed < Signed::Completely);
     }
     let (unsigned, genuine) = Unsigned::find(raw, &held.records).await?;
+    let is_new = held.signed == Signed::NewFolder;
     if unsigned.is_empty() {
-        return Ok(());
+        return Ok(!is_new);
     }
-    if held.signed == Signed::NewFolder {
+    if is_new {
         tracing::error!(
             "{unsigned} in the store are not signed with the master key in this folder, and are \
              ignored. If they come from an earlier version of IAMS, whose audit log is not here, \
              or from a backup: look through them with `iams sign-records`, and sign them with \
              `iams sign-records --accept`"
         );
-        return Ok(());
+        return Ok(false);
     }
     // Someone has signed records with this key, but this folder knows nothing
     // about it: another instance has done the update, or this is a restored
@@ -461,13 +483,34 @@ async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<(), Sta
              `iams sign-records` shows them"
         );
         let settled = held.authority.nothing_to_sign();
-        return settled.map_err(|e| StartupError::Other(e.to_string()));
+        settled.map_err(|e| StartupError::Other(e.to_string()))?;
+        return Ok(false);
     }
     tracing::warn!(
         "signing {unsigned} as they are, because no earlier version did; from now on, anything \
          in the store that IAMS has not written is ignored"
     );
-    sign_records(raw, held, unsigned, now).await
+    sign_records(raw, held, unsigned, now).await?;
+    Ok(true)
+}
+
+/// Sign which browsers the accounts know. Before, the store alone said so, and
+/// otherwise everybody would be asked for a code once more.
+async fn sign_browsers(raw: &dyn Store, held: &Held, now: u64) -> Result<(), StartupError> {
+    let failed = |e: &dyn std::fmt::Display| StartupError::Other(e.to_string());
+    let interrupted = held.signed == Signed::Browsers;
+    let signed = records::sign_browsers(raw, &held.records, &*held.authority, interrupted).await;
+    let signed = signed.map_err(|e| failed(&e))?;
+    if signed > 0 {
+        tracing::info!(
+            "signed {signed} browser(s) that accounts know, because no earlier version did; from \
+             now on, only those count that somebody has signed in with"
+        );
+        let event = Event::new("system", "system.browsers_signed", Outcome::Success)
+            .detail("browsers", signed);
+        held.audit.record(now, event).map_err(|e| failed(&e))?;
+    }
+    Ok(())
 }
 
 /// Sign all of them, and record that.
@@ -522,7 +565,9 @@ pub async fn build(
     if held.signed == Signed::NewFolder {
         enter_new_folder(raw.as_ref(), held.authority.as_ref(), cfg).await?;
     }
-    sign_existing(raw.as_ref(), &held, now).await?;
+    if sign_existing(raw.as_ref(), &held, now).await? {
+        sign_browsers(raw.as_ref(), &held, now).await?;
+    }
     let Held {
         keys,
         records,

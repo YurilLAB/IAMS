@@ -29,8 +29,8 @@ This document lists what IAMS defends against, how, and what it currently does
   is *not* trusted by the one that holds the keys and the audit log. See
   [below](#if-the-server-itself-is-taken-over).
 - **Store ↔ IAMS**: the file or database is *not* trusted to say who somebody
-  is. Accounts, roles and applications are signed, and count for nothing if
-  somebody else has written or changed them.
+  is. Accounts, roles, applications and the browsers that an account knows are signed,
+  and count for nothing if somebody else has written or changed them.
 - **Host / data directory**: trusted. Anyone who can read `data/master.key` can
   decrypt sealed secrets, and forge accounts and audit records.
 
@@ -48,14 +48,16 @@ This document lists what IAMS defends against, how, and what it currently does
 | Stolen database or backup, to guess passwords offline | The result of Argon2id is encrypted with a key that is not in the store, so there is nothing to compare a guess with. The same goes for the secrets of applications | yes |
 | Someone writing to the database: another password hash, a role, a passkey, a redirect address, a new administrator | Records carry a signature. Changed or planted ones are ignored and audited as `system.record_refused` | yes, field by field |
 | The same, with a genuine record in the place of another: an administrator's account under somebody else's ID or name, an application with laxer addresses | Every record has to be the one that was asked for, one by one and in lists, and a token has to be for the account that comes back | yes |
+| Reading the code from an e-mail in the database, or writing there that a browser is known or that a sign-in needs no code | The key keeper makes the code and keeps it in the sealed ticket, which is worth nothing without it. Each browser that an account knows carries a signature, which takes a complete sign-in with it, or the link from an alert together with the password | yes |
 | Taking an account out of the database, so that the next start creates it again with the password in the configuration file | The key keeper has a list of what the file has created. If something on it is missing, it stays away, a warning says so, and it is recorded as `system.record_missing`. `iams sign-records --accept` creates it again | yes (also with the real program) |
 | Waiting until an instance starts with a new data folder, which could take planted records for those of an earlier version | A folder without an audit log signs nothing that it finds, and creates nothing in a store that is in use. Signing it takes `iams sign-records --accept` | yes (also with the real program) |
-| Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is | yes |
+| Putting back a browser or a network that the owner has had forgotten with "This wasn't me" | The signature of a browser and the fingerprint of a network are only good until then. This is part of the signed account, and the audit log has it as well, so neither an older version of the account nor a restart brings them back | yes |
+| Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used | yes |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
 | Account break-in that nobody notices | E-mail alert for a new browser, any recovery-code use, every lockout with a wrong code in it, a right password in a new browser that leads nowhere, too many wrong proofs in the account API, and every change to sign-in methods; repeated sign-ins can't use up the allowance of other alerts | yes |
-| Intruder staying in after the owner reacts | "This wasn't me" ends access and refresh tokens, unredeemed codes, refreshes in flight and half-finished sign-ins; the browser is forgotten; new passkeys and authenticator apps are listed and removed; used or replaced recovery codes are voided as a set | yes |
+| Intruder staying in after the owner reacts | "This wasn't me" ends access and refresh tokens, unredeemed codes, refreshes in flight and half-finished sign-ins; browser and network are forgotten for good; new passkeys and authenticator apps are listed and removed; used or replaced recovery codes are voided as a set | yes |
 | Intruder changing the password first | The password from before the change proves ownership on that page for 7 days, however often the intruder changes it. It never signs anybody in | yes |
 | Alert link stolen, guessed or leaked | Sealed, bound to its purpose, 7-day life, dead once the account is secured. On its own it can only sign the account out. Setting a password needs a password too, with 5 tries an hour, reserved before checking | yes |
 | Mail scanners and link previews | Opening the link changes nothing; actions are POST forms | yes |
@@ -76,7 +78,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | The same password on one account after the other | The key keeper notices the tenth account within a day, by fingerprints that exist only in its memory | yes |
 | Waiting until an attack seems to be over, or hiding it behind other people | Refused tries keep it going, a third of the accounts is enough when it comes back, and it takes longer to end each time. People in browsers they have used before don't count, and no address is above suspicion | yes |
 | Finding out which passwords are right during an attack, to use them later | In a new browser, the page after the password is the same for right and wrong ones, and for names that don't exist, and so are the answers to codes. An account that has nothing but a password stays closed to new browsers afterwards, and the security contacts are told | yes (byte for byte, apart from random values) |
-| Stolen password, tried from the thief's own browser | An account without a second factor takes an 8-digit code from an e-mail in a browser that is new to it. Five wrong ones, over any number of sign-ins and requests at once, lock new browsers out. The store doesn't give the code away | yes |
+| Stolen password, tried from the thief's own browser | An account without a second factor takes an 8-digit code from an e-mail in a browser that is new to it. Five wrong ones, over any number of sign-ins and requests at once, lock new browsers out. The key keeper counts as well, and the store doesn't give the code away | yes |
 | Trying codes for weeks, with a right password and a wrong one in between | Each lockout with a wrong code in it is mailed to the owner, whatever came last. After three in a row, new browsers wait 1, 4, then 24 hours: about 5 codes a day are left | yes |
 | The same thief asking for one code after another, so that the owner gets none and is told that one is on its way | Of the 20 codes an hour, five are only for networks that the owner has signed in from. If none was sent, the page says so, but not during an attack: it would say that the password was right. The owner is told that somebody has it. Known browsers and passkeys take no code | yes (also with the real program) |
 | One address working through a list of accounts, or looking for holes | Passwords from new browsers aren't accepted from there for an hour, longer each time; the answer is the same for right and wrong ones | yes |
@@ -133,6 +135,10 @@ This document lists what IAMS defends against, how, and what it currently does
 | A full disk or a power failure in the middle of a record | The line that was cut off stays where it is, and the next record goes on after it. The start and `iams audit verify` say how many there are. Whatever can't be recorded doesn't happen | yes (also with the real program) |
 | Request flooding (body) | 64 KiB body limit; 30 s request timeout | yes |
 | Opening the sign-in page a million times, to fill the memory or to push out people who are signing in | 50,000 unfinished sign-ins at most. If there are more, the oldest go of the step that most of them are at, so a flood pushes out itself. The page that everybody gets during an attack is a step of its own, for right and wrong passwords alike | yes, in both stores |
+| Opening connections until nobody else gets one, or sending requests that never end | A request has a minute from its first byte to the answer. There is a limit on connections, below that of the system, and a quarter of it for one address (a /64 with IPv6). When it is reached, those go that have waited longest, and the new one gets in. Only one in 16 can send a request of more than 16 KiB, so that requests that never end don't fill the memory either | yes (also with the real program) |
+| Ending IAMS again and again, for fresh tries or to use something twice | Wrong passwords, codes of authenticator apps and recovery codes that were used are on record. Pages, sign-ins that are half done, codes for applications and proofs (DPoP) from before the start don't count any more | yes (also with the real program) |
+| A command that root starts and that works on files the service's user has prepared, such as links | It goes on as the user whom the folder, or a link on the way there, belongs to | yes |
+| A setting that gives everybody's address away to anybody, or quietly switches a defence off | A network in `trusted_proxies` that covers everybody is an error. `iams check-config` lists the others | yes |
 | Online guessing / credential stuffing at volume | Per-client token-bucket rate limit on sign-in, token, revoke and introspection endpoints (IPv6 keyed per /64) | yes |
 | Spoofed client address | `X-Forwarded-For` honoured only from configured trusted proxies, read right-to-left; client-written entries cannot influence the result, also when they aren't text | yes |
 | Stolen access token after revocation | Per-user `tokens_valid_after`; enforced by IAMS APIs and introspection | yes |
@@ -143,7 +149,8 @@ This document lists what IAMS defends against, how, and what it currently does
 
 Suppose somebody finds a hole that lets them run code inside the process that
 faces the internet. This section says what they get, with `isolation` on and on
-a kernel that has everything it needs (Linux 6.7 or later with Landlock).
+a kernel that has everything it needs (Linux 6.7 or later with Landlock, or 6.12 if the
+database is reached through a socket file).
 
 | They try to | What happens | Tested |
 | --- | --- | --- |
@@ -154,7 +161,9 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Sign in as somebody else | The keeper makes tokens itself, and only for a sign-in whose factors it has checked itself. There is no question that makes it issue one for an account of the intruder's choice | yes (tokens, codes, refresh tokens and proofs of others, made-up ones, swapped ones) |
 | Use a sign-in several times, for another application or another area of the admin API, or in another browser | One sign-in is for one request, and a code counts once, for the keeper too. What it hands out for a password, a passkey or a code is only good together with the browser, the token or the alert link that it was made for | yes |
 | Skip or remove a second factor, also with a password that leaked | The keeper asks for it, checks it, and lets each code count once. An alert link removes only what was added within a day before the alert | yes |
-| Try passwords or codes against the keeper | 10 wrong ones per account in 15 minutes, for all of its passwords and codes together, and 10 more if the server calls the browser a known one. After that, every answer is "wrong", and soon there is an alarm | yes |
+| Try passwords or codes against the keeper | 10 wrong ones per account in 15 minutes, for all of its passwords and codes together. 10 more take something of the owner that the server has to have seen: the cookie of a browser that the account knows, their access token, or the link from an alert. After that, every answer is "wrong", and soon there is an alarm. Ending the server, and with it the keeper, doesn't change that | yes (also with the real program) |
+| Use a refresh token that they have caught several times | It counts once for the keeper, too, and then there is an alarm | yes |
+| Have the keeper sign the hash of a new password that is easy to try, or takes forever to check | It takes only hashes that were made with the configured settings | yes |
 | Make themselves an administrator, or plant an account, a role, a passkey or an application | The keeper signs a change only for somebody who may make it: the owner, right after signing in, or an administrator with a fresh token for that area, a second factor and every permission involved | yes (every kind of change with every kind of proof) |
 | Have an administrator create a role, an account or an application that takes the place of another one, or that looks old | The keeper chooses the ID and the time of everything new, and begins a new signature | yes |
 | Keep an account, a role or a passkey that was taken away, by not saving the change or by showing the version from before | What the keeper has taken away stays away, whatever the server says about saving. Further changes are made to the newest version. An honest server that couldn't save it does so within seconds | yes |
@@ -168,7 +177,8 @@ a kernel that has everything it needs (Linux 6.7 or later with Landlock).
 | Shut the system's log, so that the keeper fails when it wants to say something | The keeper records first and logs afterwards, and a log that fails ends nothing | yes (also with the real program) |
 | Write lines into the system's log that look like the keeper's, or so many that its own get lost | The server doesn't have that log. What it says goes through the keeper, with `[server]` in front of each line, 1000 lines in 10 seconds at most, and without control characters | yes |
 | Hide one alarm behind another | Each kind is recorded, once a minute at most | yes |
-| Attack other processes, or the kernel through rarely used parts of it | No signals, no debugging; most system calls and all unusual kinds of sockets are gone; from Linux 6.12, no services on abstract sockets either | yes |
+| Attack other processes, or the kernel through rarely used parts of it | No signals, no debugging; most system calls and all unusual kinds of sockets are gone | yes |
+| Go on to other services of this machine through their socket files: databases, Docker, the service manager | There are no such sockets for the server at all. If its database is reached that way, it sees only the folder of that one | yes (also with the real program) |
 | Open a port to come back through, or go on to other machines | No new listeners; TCP only to the ports in use (this one needs Linux 6.7) | yes |
 | Use up the memory with a flood of sign-ins | Only as many passwords are checked at once as there are cores and as fit in a quarter of the memory | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
@@ -252,6 +262,9 @@ only change the store, not against somebody inside the program.
 - **Passwords on their way** (`tests/typed.rs` in `iams-oidc`): new and old ones, copies, old pages,
   changed messages and keys of other days, and what somebody with a direct line to
   the authority could learn.
+- **After a restart** (`tests/intruder.rs` in `iams-oidc`): the authority starts again with
+  its log and its file, and everything from before is tried once more. Wrong passwords get the
+  same answers as without a restart.
 - **Attacks on many** (`tests/attacks.rs` in `iams-oidc` and `iams-server`): passwords
   sprayed over accounts and addresses, quickly and slowly, stolen passwords, guessed codes,
   decoys, more passwords than can be checked, clients that hang up, what the pages give away,
@@ -317,8 +330,10 @@ Tracked in the roadmap:
 - **Malicious software on a computer** takes the cookie by which its browser is known
   along with the password. Then no code is asked for.
 - **What is noticed is kept in memory**, per instance, and lost on restart. That includes
-  attacks and pauses that are going on, and right passwords that led nowhere and that the owner
-  hasn't heard of yet. Behind a load balancer, each instance sees its share of an attack.
+  attacks and pauses that are going on, right passwords that led nowhere and that the owner
+  hasn't heard of yet, how many codes and alerts an account has got in this hour, and what the
+  `security_contacts` were to hear of with the next message. The audit log has all of that but the
+  pauses. Behind a load balancer, each instance sees its share of an attack.
 - **Whoever can write to the store can open accounts that were held back**, and end pauses after
   wrong passwords. Those marks are counters and not signed. The password is still needed, and
   the key keeper has its own count.
@@ -326,6 +341,8 @@ Tracked in the roadmap:
   16.4). In those, pages of other sites can still use up the limits of the network that their
   visitors are in. Programs can say what they like, so a scanner that calls itself the page of
   another site isn't paused for what it looks for. Using a decoy raises the alarm in any case.
+- **The code from an e-mail is no hurdle for an intruder in the server**, who can read mail
+  before it is sent.
 - **An account counts as used by whoever uses it.** Somebody who has left and signs in once a
   month keeps their account, and so does a thief. Disabling accounts when people leave is
   still up to the organisation. Administrators can see `last_used_at`.
@@ -337,6 +354,9 @@ Tracked in the roadmap:
   an hour. An owner who travels then has to use a browser that they have used before, or a
   passkey, or wait. During an attack, the page doesn't tell them that there is no code.
   Somebody in a network that the owner has used, such as that of the office, can use up all 20.
+- **50,000 passwords within 10 minutes during an attack**, right or wrong ones, push out people
+  who are at the page that everybody gets then. They have to begin again. The browsers that they
+  have used before don't get that page.
 - **More than 20 different things of one kind** are only counted in the mail to the
   `security_contacts`, until the next one. The audit log has them.
 - **What a hijacked administrator does is told by e-mail to that administrator.** If the same
@@ -344,7 +364,8 @@ Tracked in the roadmap:
   message are lost if IAMS is killed, but not if it is stopped.
 - **A short name that somebody typed** can be read from its first two letters. Whoever has
   `master.key` can try out which one a fingerprint in the audit log belongs to, and somebody in
-  the server can ask the key keeper for the fingerprint of whatever they like.
+  the server can ask the key keeper for the fingerprint of whatever they like. That goes for the
+  networks that an account knows as well.
 - **Access tokens outlive their sign-in.** If a code or a refresh token was used twice, no
   more tokens come out of it, but an access token that was issued before works until `exp`, 10
   minutes by default, also at `/introspect`. Signing the account out everywhere ends it.
@@ -358,21 +379,25 @@ Tracked in the roadmap:
 - **Decoys only catch those who try them.** A careful intruder may not, and those who
   know that there are some try less. Whoever has `master.key` can tell them apart.
 - **After a restart, some old versions count again.** The audit log says who was disabled,
-  signed out or relieved of a role, but not which password, passkey or authenticator app
-  was replaced: after the store was restored from a backup, people may have no other. So
+  signed out or relieved of a role, and whose browsers were forgotten, but not which password,
+  passkey or authenticator app was replaced: after the store was restored from a backup, people may have no other. So
   somebody who can write to the database, and has kept an old copy of an account whose
   password they know, can put it back and wait. Signing the account out everywhere doesn't help
-  against that, disabling it does. The same goes for used recovery codes, for what versions before this
-  one have recorded, and for everything if the audit log is moved away.
+  against that, disabling it does. The same goes for what versions before this one have recorded,
+  and for everything if the audit log is moved away. A change that two administrators have
+  agreed on could be made once more in the same way, for up to 24 hours after the request.
 - **Each instance knows what it has signed itself.** An account that one has disabled can be
   used at another one if somebody puts back the old version in the database. A sign-in or a
   code counts once per instance for an intruder in the server; for everybody else, the
   database sees to it that it counts once.
-- **The key keeper doesn't count refresh tokens.** The database sees to it that each is used
-  once. Somebody in the server who has caught one can use it until the person is signed out
-  or it expires.
-- **The key keeper doesn't check how strong the hash of a new password is.** Somebody in the
-  server at the moment when a password is set by an administrator has read it anyway.
+- **The key keeper forgets which refresh tokens were used** when it restarts, and after 50,000
+  to 100,000 others. For everybody but an intruder in the server, the database sees to it
+  that each is used once. Making all of them worthless at a restart would sign everybody out.
+- **What the key keeper has to remember doesn't wait for the disk.** After a power failure, the
+  last wrong passwords may be missing. Nobody can cause one through the server.
+- **Many addresses at once can still slow things down.** Somebody with thousands of them who
+  replaces all connections within seconds, again and again, makes pages fail to load. That
+  takes a firewall or a provider that filters such floods.
 - **An empty database looks like a first start** to an instance with a new data folder: it
   creates what is in the configuration file, with the passwords from there. An instance
   that keeps its folder doesn't.
@@ -400,6 +425,12 @@ Tracked in the roadmap:
 - **Several instances** also each remember the proofs (DPoP) that they have seen. One
   that was copied on the way could be used once more, for the same request, at
   another instance, within a minute.
+- **After a restart, a copied request that only reads something can be sent once more**, within
+  a minute, even if it carries a proof (DPoP): the server keeps the list of those itself, and
+  in memory. For tokens and for everything that changes something, the key keeper takes no
+  proof from before the start.
+- **Services without a file.** Before Linux 6.12, and only if IAMS reaches its database through
+  a socket file, the server can also connect to services that have an abstract socket.
 - **Isolation is for Linux.** On other systems, IAMS is one process with the
   rights of its user, and says so when it starts.
 - **Killing a container leaves no last record.** When the first process of a

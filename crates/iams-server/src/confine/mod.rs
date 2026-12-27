@@ -42,7 +42,7 @@ mod syscalls;
     ))
 ))]
 mod syscalls {
-    pub(super) fn limit(_: super::Role) -> Result<bool, String> {
+    pub(super) fn limit(_: &super::Needs) -> Result<bool, String> {
         Ok(false)
     }
 }
@@ -68,8 +68,8 @@ pub struct Needs {
     pub write: Vec<PathBuf>,
     /// TCP ports it connects to.
     pub connect: Vec<u16>,
-    /// Folders with the sockets of services on this machine. Landlock doesn't
-    /// limit those, so they matter only where it is missing.
+    /// Folders with the sockets of services on this machine that it connects to.
+    /// Usually there are none.
     pub services: Vec<PathBuf>,
 }
 
@@ -98,8 +98,8 @@ const SYSTEM: &[&str] = &[
 /// Windows (WSL), for example, the first one is in `/mnt/wsl`.
 const LINKS: &[&str] = &["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 
-/// Services that some C libraries ask for the addresses of names.
-const NAME_SERVICES: &[&str] = &["/run/avahi-daemon", "/run/nscd"];
+/// Knows the addresses of names that end in `.local`. The C library asks it.
+const LOCAL_NAMES: &str = "/run/avahi-daemon";
 
 /// DNS, for answers that don't fit into a UDP packet.
 const DNS: u16 = 53;
@@ -148,7 +148,9 @@ impl Needs {
         }
         let mut connect = vec![DNS];
         let mut write = Vec::new();
-        let mut services: Vec<PathBuf> = NAME_SERVICES.iter().map(PathBuf::from).collect();
+        let mut services = Vec::new();
+        let mut names = Vec::new();
+        let host = |url: Option<&url::Url>| Some(url?.host_str()?.to_string());
         let sec = &cfg.security;
         if let Some(list) = &sec.breached_passwords_file {
             // Its folder, so that a newer list can be moved into place. It may
@@ -156,23 +158,33 @@ impl Needs {
             read.push(folder(list));
             read.extend(list.canonicalize().map(|l| folder(&l)));
         } else if sec.breached_passwords == BreachedPasswordsMode::Online {
-            let url = url::Url::parse(&sec.breached_passwords_url);
-            connect.extend(url.ok().and_then(|u| u.port_or_known_default()));
-            connect.extend(ureq::Proxy::try_from_env().map(|p| p.port()));
+            let url = url::Url::parse(&sec.breached_passwords_url).ok();
+            names.extend(host(url.as_ref()));
+            connect.extend(url.and_then(|u| u.port_or_known_default()));
+            if let Some(proxy) = ureq::Proxy::try_from_env() {
+                names.push(proxy.host().to_string());
+                connect.push(proxy.port());
+            }
         }
         if let Some(email) = &cfg.email {
+            names.push(email.smtp_host.clone());
             connect.push(email.port());
         }
         match cfg.storage.backend {
             Backend::File => write.push(store_dir(&cfg.server.data_dir)),
             Backend::Postgres => {
-                let url = std::env::var(&cfg.storage.database_url_env);
-                if let Ok(db) = iams_store_postgres::connection(&url.unwrap_or_default()) {
+                let url = std::env::var(&cfg.storage.database_url_env).unwrap_or_default();
+                names.extend(host(url::Url::parse(&url).ok().as_ref()));
+                if let Ok(db) = iams_store_postgres::connection(&url) {
                     connect.extend(db.port);
                     read.extend(db.files);
                     services.extend(db.socket);
                 }
             }
+        }
+        let is_local = |name: &String| name.trim_end_matches('.').ends_with(".local");
+        if names.iter().any(is_local) && Path::new(LOCAL_NAMES).exists() {
+            services.push(LOCAL_NAMES.into());
         }
         connect.sort_unstable();
         connect.dedup();
@@ -215,6 +227,9 @@ pub struct Confinement {
     pub files: bool,
     /// TCP connections, by Landlock.
     pub connections: bool,
+    /// Sockets of other services on this machine: there are none at all, by
+    /// seccomp, or only those it needs, by a file system of its own.
+    pub services: bool,
     /// System calls, by seccomp.
     pub calls: bool,
 }
@@ -226,6 +241,7 @@ impl Confinement {
         powers: false,
         files: false,
         connections: false,
+        services: false,
         calls: false,
     };
 
@@ -241,6 +257,12 @@ impl Confinement {
                 self.connections,
                 "connect to every TCP port (limiting that needs Linux 6.7 with Landlock switched \
                  on)",
+            ),
+            (
+                self.services,
+                "connect to every service on this machine that has a socket file (if IAMS needs \
+                 one of them, such as the database, limiting that needs Linux 6.12 with Landlock \
+                 switched on, and permission to use user namespaces)",
             ),
             (
                 self.calls,
@@ -283,19 +305,35 @@ pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
     let keep = capabilities_needed(needs);
     // Each of these counts by itself, so one that fails doesn't stop the rest.
     // seccomp comes last, because it takes away the calls the others need.
-    let (mut files, mut connections) =
-        limit_files_and_ports(needs).map_err(|e| format!("Landlock: {e}"))?;
-    if !files && needs.role == Role::Server {
+    let own_root = || {
         // It takes, and may bring, powers that are given up right afterwards.
-        files = own_root::enter(needs)
+        own_root::enter(needs)
             .inspect_err(|e| tracing::debug!("a file system of its own: {e}"))
-            .is_ok();
+            .is_ok()
+    };
+    // Landlock doesn't know the sockets of services. If the process has to get
+    // to one of them, the others have to be out of sight, which is only possible
+    // before Landlock has its say.
+    let out_of_sight = !needs.services.is_empty() && own_root();
+    let Landlock {
+        mut files,
+        mut connections,
+        scopes,
+    } = limit_files_and_ports(needs).map_err(|e| format!("Landlock: {e}"))?;
+    files |= out_of_sight;
+    if !files && needs.role == Role::Server && needs.services.is_empty() {
+        files = own_root();
     }
     let powers = keep
         .and_then(drop_capabilities)
         .inspect_err(|e| tracing::debug!("capabilities: {e}"))
         .is_ok();
-    let calls = syscalls::limit(needs.role).map_err(|e| format!("seccomp: {e}"))?;
+    let calls = syscalls::limit(needs).map_err(|e| format!("seccomp: {e}"))?;
+    let services = if needs.services.is_empty() {
+        calls
+    } else {
+        out_of_sight && scopes
+    };
     if needs.role == Role::Keeper {
         // It has no calls at all for opening files and connections.
         files |= calls;
@@ -306,6 +344,7 @@ pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
         powers,
         files,
         connections,
+        services,
         calls,
     })
 }
@@ -370,9 +409,18 @@ fn drop_capabilities(keep: CapabilitySet) -> rustix::io::Result<()> {
     set_capabilities(None, sets)
 }
 
-/// Returns whether files are limited, and whether TCP connections are.
+/// What Landlock limits in this kernel.
 #[cfg(target_os = "linux")]
-fn limit_files_and_ports(needs: &Needs) -> Result<(bool, bool), landlock::RulesetError> {
+struct Landlock {
+    files: bool,
+    /// TCP connections.
+    connections: bool,
+    /// Sockets that have a name but no file.
+    scopes: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn limit_files_and_ports(needs: &Needs) -> Result<Landlock, landlock::RulesetError> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, LandlockStatus, NetPort, Ruleset, RulesetAttr,
         RulesetCreatedAttr, RulesetError, RulesetStatus, Scope, path_beneath_rules,
@@ -399,11 +447,17 @@ fn limit_files_and_ports(needs: &Needs) -> Result<(bool, bool), landlock::Rulese
         .add_rules(ports.map(|p| Ok::<_, RulesetError>(NetPort::new(*p, AccessNet::ConnectTcp))))?
         .restrict_self()?;
     let files = status.ruleset != RulesetStatus::NotEnforced;
-    let connections = matches!(
-        status.landlock,
-        LandlockStatus::Available { effective_abi, .. } if effective_abi >= ABI::V4
-    );
-    Ok((files, files && connections))
+    let since = |version| {
+        let LandlockStatus::Available { effective_abi, .. } = status.landlock else {
+            return false;
+        };
+        files && effective_abi >= version
+    };
+    Ok(Landlock {
+        files,
+        connections: since(ABI::V4),
+        scopes: since(ABI::V6),
+    })
 }
 
 #[cfg(test)]
@@ -439,6 +493,18 @@ mod tests {
 
         let n = needs("", "[security]\nbreached_passwords = \"off\"");
         assert_eq!(n.connect, [DNS]);
+    }
+
+    #[test]
+    fn other_services_are_only_for_those_who_need_them() {
+        let mail = |host| format!("[email]\nsmtp_host = \"{host}\"\nfrom = \"a@b.example\"");
+        assert!(needs("", &mail("smtp.example.com")).services.is_empty());
+        // Whoever has this service has names like that.
+        let found = needs("", &mail("nas.local")).services;
+        let expected = Path::new(LOCAL_NAMES)
+            .exists()
+            .then(|| PathBuf::from(LOCAL_NAMES));
+        assert_eq!(found, Vec::from_iter(expected));
     }
 
     #[test]

@@ -67,6 +67,8 @@ struct UserFacts<'a> {
     for_emergencies: bool,
     #[serde(skip_serializing_if = "is_zero")]
     enabled_at: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    browsers_since: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -122,6 +124,7 @@ impl Record for User {
             created_at: self.created_at,
             for_emergencies: self.for_emergencies,
             enabled_at: self.enabled_at,
+            browsers_since: self.browsers_since,
         };
         message("user", serial, &facts)
     }
@@ -266,6 +269,8 @@ pub(super) enum Change {
     SignedOut,
     /// Links in earlier alerts don't work any more.
     LinksCut,
+    /// Most of the browsers that the account knew are strangers again.
+    BrowsersForgotten,
 }
 
 impl Change {
@@ -286,6 +291,7 @@ impl Change {
                 | Self::RecoveryCodesCleared
                 | Self::SignedOut
                 | Self::LinksCut
+                | Self::BrowsersForgotten
         )
     }
 
@@ -326,6 +332,7 @@ impl fmt::Display for Change {
             Self::RecoveryCodesCleared => "recovery codes cleared",
             Self::SignedOut => "signed out",
             Self::LinksCut => "alert links cut",
+            Self::BrowsersForgotten => "known browsers forgotten",
         })
     }
 }
@@ -435,6 +442,14 @@ pub(super) fn changes(
         }
         note(is > was, change);
     }
+    // No time, and what number exactly is not for the server to say.
+    if after.browsers_since < before.browsers_since {
+        return Err("bring back a browser");
+    }
+    note(
+        after.browsers_since > before.browsers_since,
+        Change::BrowsersForgotten,
+    );
     Ok(found)
 }
 
@@ -448,6 +463,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         tokens_valid_after,
         previous_password,
         alert_links_after,
+        browsers_since,
         enabled_at,
         ..
     } = user;
@@ -457,6 +473,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         && *tokens_valid_after == 0
         && previous_password.is_none()
         && *alert_links_after == 0
+        && *browsers_since == 0
         && *enabled_at == 0
 }
 
@@ -574,6 +591,11 @@ mod tests {
                 "alert_links_after",
                 |u| u.alert_links_after = NOW,
                 Some(Change::LinksCut),
+            ),
+            (
+                "browsers_since",
+                |u| u.forget_places_but(None),
+                Some(Change::BrowsersForgotten),
             ),
             ("failed_logins", |u| u.attempts.failed_logins = 3, None),
             (
@@ -740,6 +762,9 @@ mod tests {
         let mut later = u.clone();
         later.enabled_at = NOW;
         assert!(changes(&later, &u, NOW).is_err());
+        let mut later = u.clone();
+        later.browsers_since = 7;
+        assert!(changes(&later, &u, NOW).is_err());
         // Why an account is off matters: nobody may cover up the other reason.
         let mut disabled = u.clone();
         disabled.status = UserStatus::Disabled;
@@ -753,11 +778,13 @@ mod tests {
     /// Accounts signed before these properties existed stay genuine.
     #[test]
     fn what_was_added_later_is_only_covered_once_it_is_used() {
-        let (mut u, words) = (user(), ["for_emergencies", "enabled_at"]);
+        let words = ["for_emergencies", "enabled_at", "browsers_since"];
+        let mut u = user();
         let text = |u: &User| String::from_utf8(u.message(1)).unwrap();
         assert!(words.iter().all(|w| !text(&u).contains(w)), "{}", text(&u));
         u.for_emergencies = true;
         u.enabled_at = NOW;
+        u.browsers_since = 1;
         assert!(words.iter().all(|w| text(&u).contains(w)), "{}", text(&u));
     }
 

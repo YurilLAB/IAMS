@@ -10,7 +10,8 @@ use std::sync::Arc;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::breached::{LookupHash, Near};
 use iams_core::model::{
-    Browser, Card, ChangeRequest, ClientKind, OAuthClient, Opening, Role, User, UserStatus,
+    Browser, Card, ChangeRequest, ClientKind, KnownDevice, OAuthClient, Opening, Role, User,
+    UserStatus,
 };
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
@@ -32,18 +33,19 @@ use super::decoy::{Decoys, Place};
 use super::newest::{Newest, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
+use super::restart::{Journal, Line, Run};
 use super::typed::{Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
     Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
-    Leak, LinkClaims, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof,
-    REPEATED, Refusal, Replacing, Reply, Requested, Sender, TOO_MANY, Tokens, TotpAccepted, Which,
-    network_of, off, reason,
+    Leak, LinkClaims, MailCode, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession,
+    Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens,
+    TotpAccepted, Which, browsers, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
-use crate::seen::Seen;
+use crate::seen::{Latest, Seen};
 use crate::{
     ADMIN_SCOPES, PasskeyPolicy, ProviderConfig, SCOPE_ACCOUNT, SCOPE_ADMIN_CLIENTS,
     SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL, SCOPE_OFFLINE_ACCESS,
@@ -138,6 +140,8 @@ const CODE: &[u8] = b"iams/code/v1";
 const REFRESH: &[u8] = b"iams/refresh/v1";
 const LINK: &[u8] = b"iams/alert-link/v1";
 const APPROVAL: &[u8] = b"iams/approval/v1";
+/// In the audit log, along with a used recovery code.
+const USED_CODE: &str = "code";
 /// Until then, somebody has to approve a change or it won't be made.
 const APPROVAL_TTL_SECS: u64 = 24 * 60 * 60;
 /// Why a password is wrong that could not be read at all.
@@ -182,12 +186,18 @@ struct Ticket {
     flow: String,
     at: u64,
     exp: u64,
+    /// The run that made it, see [`Run::counts`].
+    #[serde(default)]
+    by: String,
     /// Which password, and the fingerprint of the hash it matched.
     password: Option<(Which, String)>,
     otp: bool,
     recovery: bool,
     /// Whether it can be synced.
     passkey: Option<bool>,
+    /// It waits for this code, which went to the owner of the account.
+    #[serde(default)]
+    mail_code: Option<String>,
     /// Enough to sign in, judging by the account at that time.
     complete: bool,
 }
@@ -243,6 +253,11 @@ struct CodeGrant {
     redirect_uri: String,
     code_challenge: String,
     nonce: Option<String>,
+    #[serde(default)]
+    at: u64,
+    /// The run that made it, see [`Run::counts`].
+    #[serde(default)]
+    by: String,
 }
 
 /// What a request to an API is for, going by its address.
@@ -318,6 +333,12 @@ struct Tally {
     since: u64,
 }
 
+impl Tally {
+    fn is_over(&self, within: u64, now: u64) -> bool {
+        now.saturating_sub(self.since) >= within
+    }
+}
+
 type Tallies<K> = HashMap<K, Tally>;
 
 /// Counts one for `whom`, unless there have been too many already.
@@ -327,15 +348,14 @@ fn count<K: Eq + std::hash::Hash>(
     (most, within): (u32, u64),
     now: u64,
 ) -> bool {
-    let is_over = |t: &Tally| now.saturating_sub(t.since) >= within;
     if tallies.len() >= 10_000 {
-        tallies.retain(|_, t| !is_over(t));
+        tallies.retain(|_, t| !t.is_over(within, now));
     }
     let tally = tallies.entry(whom).or_insert(Tally {
         count: 0,
         since: now,
     });
-    if is_over(tally) {
+    if tally.is_over(within, now) {
         *tally = Tally {
             count: 0,
             since: now,
@@ -346,16 +366,30 @@ fn count<K: Eq + std::hash::Hash>(
     ok
 }
 
-/// What can be forgotten when the process ends.
+/// Who tries: strangers and the owner of an account count apart.
+type Whom = (UserId, Browser);
+
+/// Adds what was counted before the start. The latest window is the one that
+/// counts.
+fn add(tallies: &mut Tallies<Whom>, whom: Whom, before: Tally) {
+    let tally = tallies.entry(whom).or_insert(Tally { count: 0, ..before });
+    if before.since > tally.since {
+        *tally = Tally { count: 0, ..before };
+    }
+    tally.count = tally.count.saturating_add(before.count);
+}
+
+/// Goes with the process that has it. See [`super::restart`] for what must not
+/// be forgotten.
 #[derive(Debug, Default)]
 struct Memory {
     /// Nobody can reach the server before that.
     open: bool,
     newest: Newest,
     /// For each kind of browser, so that strangers use up nothing but their own.
-    guesses: Tallies<(UserId, Browser)>,
+    guesses: Tallies<Whom>,
     /// What was asked for after that.
-    refused: Tallies<(UserId, Browser)>,
+    refused: Tallies<Whom>,
     repeated: Repeated,
     changes: Tallies<UserId>,
     /// The last code of each authenticator app.
@@ -381,7 +415,12 @@ pub enum Signed {
     NotYet,
     /// It was interrupted, or is going on.
     Partly,
-    /// All of them. Any that isn't was written by somebody else.
+    /// All of them, but nobody has signed yet which browsers the accounts know.
+    /// An earlier version has left it at that.
+    ButBrowsers,
+    /// That was interrupted, or is going on.
+    Browsers,
+    /// Everything. What isn't signed was written by somebody else.
     Completely,
 }
 
@@ -399,17 +438,22 @@ impl Mark {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         // A line that was cut short says nothing.
-        let says = |line| text.lines().any(|l| l == line);
-        let signed = match (says(Self::COMPLETELY), says(Self::PARTLY)) {
-            (true, _) => Signed::Completely,
-            (_, true) => Signed::Partly,
-            _ => Signed::NotYet,
-        };
+        let says = |line: &str| text.lines().any(|l| l == line);
+        let steps = [
+            (Self::COMPLETELY, Signed::Completely),
+            (Self::BROWSERS, Signed::Browsers),
+            (Self::RECORDS, Signed::ButBrowsers),
+            (Self::PARTLY, Signed::Partly),
+        ];
+        let last = steps.into_iter().find(|(line, _)| says(line));
+        let signed = last.map_or(Signed::NotYet, |(_, signed)| signed);
         Ok(Self { file, signed })
     }
 
     const PARTLY: &str = "Signing the records in the store.";
-    const COMPLETELY: &str = "The records in the store are signed.";
+    const RECORDS: &str = "The records in the store are signed.";
+    const BROWSERS: &str = "Signing which browsers the accounts know.";
+    const COMPLETELY: &str = "The browsers that the accounts know are signed.";
 
     /// The folder it is in has nothing from an earlier version of IAMS. What is
     /// not signed yet can't come from there.
@@ -430,12 +474,14 @@ impl Mark {
         if to <= self.signed {
             return Ok(());
         }
-        let line = match to {
-            Signed::Completely => Self::COMPLETELY,
-            _ => Self::PARTLY,
+        let lines = match to {
+            // The first one is for earlier versions.
+            Signed::Completely => format!("{}\n{}", Self::RECORDS, Self::COMPLETELY),
+            Signed::Browsers => Self::BROWSERS.into(),
+            _ => Self::PARTLY.into(),
         };
         // In front as well: the last one may have been cut short.
-        write!(self.file, "\n{line}\n")
+        write!(self.file, "\n{lines}\n")
             .and_then(|()| self.file.sync_data())
             .map_err(|e| Refusal::Failed(e.to_string()))?;
         self.signed = to;
@@ -487,9 +533,14 @@ pub struct LocalAuthority {
     seen: Seen,
     /// Sign-ins that are complete, and codes that were redeemed.
     used: Seen,
+    /// Refresh tokens. An honest server asks once for each, because the store
+    /// says so.
+    refreshed: Latest,
     mark: Mutex<Option<Mark>>,
     configured: Mutex<Configured>,
     counting: Mutex<Counting>,
+    run: Run,
+    journal: Mutex<Journal>,
     memory: Mutex<Memory>,
 }
 
@@ -514,6 +565,7 @@ impl LocalAuthority {
         audit: Arc<AuditLog>,
     ) -> Self {
         let counting = Counting::from_now_on(rules.unused_after, clock.now());
+        let run = Run::begin(clock.now());
         Self {
             tokens: keys.tokens,
             records: keys.records,
@@ -526,9 +578,12 @@ impl LocalAuthority {
             audit,
             seen: Seen::default(),
             used: Seen::default(),
+            refreshed: Latest::default(),
             mark: Mutex::default(),
             configured: Mutex::default(),
             counting: Mutex::new(counting),
+            run,
+            journal: Mutex::default(),
             memory: Mutex::default(),
         }
     }
@@ -540,11 +595,88 @@ impl LocalAuthority {
         self
     }
 
-    /// Remember what was taken away before the start, going by the audit log.
+    /// Remember what was taken away before the start, and which recovery codes
+    /// were used, going by the audit log.
     #[must_use]
     pub fn with_history(self, log: &[iams_audit::Record]) -> Self {
-        self.memory.lock().newest = Newest::on_record(log);
+        {
+            let memory = &mut self.memory.lock();
+            memory.newest = Newest::on_record(log);
+            let own = log.iter().filter(|r| r.action == "record.signed");
+            let used = own.filter_map(|r| r.details.get(USED_CODE));
+            let used = used.map(|code| (code.clone(), String::new()));
+            memory.recovery_codes.extend(used);
+        }
         self
+    }
+
+    /// Go on with the wrong guesses and used codes from before the start.
+    pub fn with_journal(self, mut journal: Journal) -> io::Result<Self> {
+        let (now, totp) = (self.now(), self.rules.read().totp);
+        // The clock may have been wrong at the time.
+        let tally = |since: u64, count| Tally {
+            count,
+            since: since.min(now),
+        };
+        {
+            let memory = &mut *self.memory.lock();
+            for line in journal.take() {
+                match line {
+                    Line::Wrong(user, browser, since, count) => {
+                        let before = tally(since, count);
+                        add(&mut memory.guesses, (user, browser), before);
+                    }
+                    Line::Refused(user, browser, since, count) => {
+                        let before = tally(since, count);
+                        add(&mut memory.refused, (user, browser), before);
+                    }
+                    Line::Used(user, used) if used <= totp.step_at(now) + totp.skew_steps => {
+                        let last = memory.steps.entry(user).or_default();
+                        *last = used.max(*last);
+                    }
+                    Line::Used(..) => {}
+                }
+            }
+        }
+        journal.rewrite(&self.worth_keeping())?;
+        *self.journal.lock() = journal;
+        Ok(self)
+    }
+
+    /// What the journal needs to say about before.
+    fn worth_keeping(&self) -> Vec<Line> {
+        let now = self.now();
+        let (within, totp) = {
+            let rules = self.rules.read();
+            (rules.guesses.1, rules.totp)
+        };
+        let memory = self.memory.lock();
+        let counts = |t: &Tally| t.count > 0 && !t.is_over(within, now);
+        let guesses = memory.guesses.iter().filter(|(_, t)| counts(t));
+        let guesses = guesses.map(|((user, b), t)| Line::Wrong(*user, *b, t.since, t.count));
+        let refused = memory.refused.iter().filter(|(_, t)| counts(t));
+        let refused = refused.map(|((user, b), t)| Line::Refused(*user, *b, t.since, t.count));
+        // Older ones are refused because of their age.
+        let codes = memory.steps.iter();
+        let codes = codes.filter(|(_, used)| **used + totp.skew_steps >= totp.step_at(now));
+        let codes = codes.map(|(user, used)| Line::Used(*user, *used));
+        guesses.chain(refused).chain(codes).collect()
+    }
+
+    /// Before anybody hears of it, or it could be tried again after a restart.
+    fn note_down(&self, line: &Line) -> Result<(), Refusal> {
+        let mut journal = self.journal.lock();
+        let written = if journal.is_long() {
+            // It is in there.
+            journal.rewrite(&self.worth_keeping())
+        } else {
+            journal.add(line)
+        };
+        written.map_err(|e| {
+            Refusal::Failed(format!(
+                "cannot write down who tried a password or code: {e}"
+            ))
+        })
     }
 
     /// Keep `mark` up to date: everything is signed once the server is about to
@@ -641,9 +773,13 @@ impl LocalAuthority {
 
     /// Sign the next version of an account.
     fn sign_user(&self, user: &mut User) {
-        let at_least = self.now().max(user.card.serial.saturating_add(1));
-        let serial = self.memory.lock().newest.next_serial(user.id, at_least);
+        let serial = self.next_serial(user.id, user.card.serial.saturating_add(1));
         records::sign_as(&self.records, user, serial);
+    }
+
+    fn next_serial(&self, user: UserId, at_least: u64) -> u64 {
+        let at_least = self.now().max(at_least);
+        self.memory.lock().newest.next_serial(user, at_least)
     }
 
     fn genuine_user(&self, user: &User) -> Result<(), Refusal> {
@@ -660,8 +796,7 @@ impl LocalAuthority {
 
     /// Checks a password or code, but not more of them for one account than an
     /// honest server would. Known browsers have as many as all others, whatever
-    /// happens there. The server says which it is: if it lies, that gives it both
-    /// and no more.
+    /// happens there. After a restart, the answers are the same as without it.
     fn guess<T>(
         &self,
         user: UserId,
@@ -669,19 +804,35 @@ impl LocalAuthority {
         check: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let (limit, now, whom) = (self.rules.read().guesses, self.now(), (user, browser));
+        let since = |tallies: &Tallies<Whom>| tallies.get(&whom).map_or(now, |t| t.since);
         // Counted first, or many at once would get around it.
-        {
+        let refused_since = {
             let memory = &mut *self.memory.lock();
-            if !count(&mut memory.guesses, whom, limit, now) {
-                // An honest server hears this once or twice, if at all, and then
-                // stops by itself. Only one that goes on is up to something.
-                if !count(&mut memory.refused, whom, limit, now) {
-                    return Err(Refusal::forbidden("guess a password or code"));
-                }
-                return Err(Refusal::Wrong(TOO_MANY.into()));
+            if count(&mut memory.guesses, whom, limit, now) {
+                None
+            } else if count(&mut memory.refused, whom, limit, now) {
+                Some(since(&memory.refused))
+            } else {
+                // An honest server hears the other answer once or twice, if at
+                // all, and then stops by itself. Only one that goes on is up to
+                // something.
+                return Err(Refusal::forbidden("guess a password or code"));
             }
+        };
+        if let Some(since) = refused_since {
+            // Forgetting this would give nobody another guess. But whoever ends
+            // the server every now and then would never set off the alarm.
+            self.note_down(&Line::Refused(user, browser, since, 1))?;
+            return Err(Refusal::Wrong(TOO_MANY.into()));
         }
-        let checked = check()?;
+        let checked = match check() {
+            Ok(checked) => checked,
+            Err(why) => {
+                let since = since(&self.memory.lock().guesses);
+                self.note_down(&Line::Wrong(user, browser, since, 1))?;
+                return Err(why);
+            }
+        };
         if let Some(tally) = self.memory.lock().guesses.get_mut(&whom) {
             tally.count = tally.count.saturating_sub(1);
         }
@@ -725,18 +876,30 @@ impl LocalAuthority {
     }
 
     pub(super) fn challenge(&self) -> Result<String, Refusal> {
-        let expires = self.now() + self.rules.read().login_ttl;
-        let sealed = self.seal(CHALLENGE, &expires);
+        let now = self.now();
+        let expires = now + self.rules.read().login_ttl;
+        let sealed = self.seal(CHALLENGE, &(expires, now, self.run.id()));
         // Browsers want base64url.
         let challenge = sealed.strip_prefix(SEAL_VERSION);
         Ok(challenge.expect("the current version").to_string())
     }
 
-    /// When this challenge ends. Fails unless it is from here.
+    /// When this challenge ends. Fails unless it is from here, and from after the
+    /// start.
     fn end_of(&self, challenge: &str) -> Result<u64, Refusal> {
         let sealed = format!("{SEAL_VERSION}{challenge}");
-        self.open(CHALLENGE, &sealed)
-            .ok_or_else(|| Refusal::Wrong("challenge_mismatch".into()))
+        if let Some((expires, at, by)) = self.open::<(u64, u64, String)>(CHALLENGE, &sealed) {
+            return self
+                .run
+                .counts(&by, at)
+                .then_some(expires)
+                .ok_or(Refusal::Expired);
+        }
+        // Those of earlier versions only say when they end.
+        Err(match self.open::<u64>(CHALLENGE, &sealed) {
+            Some(_) => Refusal::Expired,
+            None => Refusal::Wrong("challenge_mismatch".into()),
+        })
     }
 
     /// Fails unless this is a challenge from here that nobody has used. Returns
@@ -776,6 +939,27 @@ impl LocalAuthority {
     /// Whether something from then still counts for `user`.
     fn still_counts(&self, user: &User, at: u64) -> bool {
         user.accepts_token_issued_at(at) && at >= self.rules.read().sign_ins_since
+    }
+
+    /// Whether it is a stranger who tries a password or code for `user`. The
+    /// server may say what it likes: it needs what only the owner's browser,
+    /// application or mail has.
+    fn who_tries(&self, user: &User, shown: &Shown) -> Browser {
+        let is_known = match shown {
+            Shown::Nothing => false,
+            Shown::Browser(cookie) => browsers::is_known(self.records_key(), user, cookie),
+            Shown::Token(token) => self.access_claims(token).is_ok_and(|c| {
+                c.sub == user.id && c.has_scope(SCOPE_ACCOUNT) && self.still_counts(user, c.iat)
+            }),
+            Shown::Link(token) => self
+                .open_alert_link(token.clone())
+                .is_ok_and(|link| link.u == user.id && link.t >= user.alert_links_after),
+        };
+        if is_known {
+            Browser::Known
+        } else {
+            Browser::New
+        }
     }
 
     // ---- accounts that nobody uses -------------------------------------
@@ -827,10 +1011,12 @@ impl LocalAuthority {
             flow,
             at: now,
             exp: now + self.rules.read().login_ttl,
+            by: self.run.id().into(),
             password: None,
             otp: false,
             recovery: false,
             passkey: None,
+            mail_code: None,
             complete: false,
         }
     }
@@ -844,7 +1030,7 @@ impl LocalAuthority {
         if ticket.user != user {
             return Err(Refusal::forbidden("use the proof of somebody else"));
         }
-        if ticket.exp <= self.now() {
+        if ticket.exp <= self.now() || !self.run.counts(&ticket.by, ticket.at) {
             return Err(Refusal::Expired);
         }
         if ticket.flow != flow {
@@ -895,13 +1081,14 @@ impl LocalAuthority {
         typed: Typed,
         flow: String,
         from: Option<String>,
-        browser: Browser,
+        shown: Shown,
     ) -> Result<Checked, Refusal> {
         let Passwords { password, .. } = self.read(typed)?;
         let Some(user) = user else {
             return Err(self.wrong_anyway(&password, "unknown_user"));
         };
         let user = self.current(&user)?;
+        let browser = self.who_tries(&user, &shown);
         let found = self.find_password(&user, &[which], &password, browser);
         let is_wrong = matches!(&found, Err(Refusal::Wrong(why)) if why != TOO_MANY);
         let is_everywhere =
@@ -1038,10 +1225,11 @@ impl LocalAuthority {
 
     pub(super) fn network_mark(
         &self,
-        user: UserId,
+        user: Box<User>,
         address: String,
     ) -> Result<Option<String>, Refusal> {
-        Ok(network_of(&address).map(|network| self.typing.network(user, &network)))
+        let user = self.current(&user)?;
+        Ok(network_of(&address).map(|network| self.typing.network(&user, &network)))
     }
 
     pub(super) fn check_new_password(
@@ -1050,6 +1238,7 @@ impl LocalAuthority {
         or_previous: bool,
         typed: Typed,
         flow: String,
+        shown: Shown,
     ) -> Result<Replacing, Refusal> {
         let Passwords {
             password,
@@ -1058,9 +1247,8 @@ impl LocalAuthority {
         let user = self.current(&user)?;
         let which = [Which::Current, Which::Previous];
         let which = if or_previous { &which[..] } else { &which[..1] };
-        // Only somebody who is signed in or has a link from an alert gets here.
-        let found = self.find_password(&user, which, &password, Browser::Known);
-        let (which, stored) = found?;
+        let browser = self.who_tries(&user, &shown);
+        let (which, stored) = self.find_password(&user, which, &password, browser)?;
         let new = new_password.unwrap_or_else(|| "".into());
         let problem = match self.rules.read().passwords.check(&new, &user.username) {
             Ok(()) if new == password => Some(PasswordProblem::Same),
@@ -1122,7 +1310,7 @@ impl LocalAuthority {
     fn hash_password(&self, user: UserId, password: &str) -> Result<String, Refusal> {
         let hash = self.hasher.hash(password);
         let mut hash = hash.map_err(|e| Refusal::Failed(e.to_string()))?;
-        self.seal_hash(&password_context(user), &mut hash)?;
+        self.seal_hash(&password_context(user), &mut hash, false)?;
         Ok(hash)
     }
 
@@ -1192,6 +1380,93 @@ impl LocalAuthority {
         Ok(hash::ct_eq(&derived, &result) && client.card.serial >= since)
     }
 
+    /// Eight digits. With five tries for each, and five wrong ones for the account
+    /// in 15 minutes, guessing one takes centuries.
+    pub(super) fn mail_code(
+        &self,
+        user: Box<User>,
+        ticket: String,
+        flow: String,
+    ) -> Result<MailCode, Refusal> {
+        let user = self.current(&user)?;
+        let ticket = self.after_password(&ticket, &user, &flow)?;
+        let code = u64::from_be_bytes(*random::bytes()) % 100_000_000;
+        let code = format!("{code:08}");
+        let ticket = Ticket {
+            mail_code: Some(code.clone()),
+            ..ticket
+        };
+        Ok(MailCode {
+            code: code.into(),
+            ticket: self.seal(TICKET, &ticket),
+        })
+    }
+
+    pub(super) fn check_mail_code(
+        &self,
+        user: Box<User>,
+        code: String,
+        ticket: String,
+        flow: String,
+    ) -> Result<String, Refusal> {
+        let user = self.current(&user)?;
+        let next = self.after_password(&ticket, &user, &flow)?;
+        // There is none in a ticket that another instance has made, of an
+        // earlier version.
+        let expected = self.ticket(&ticket, user.id, &flow)?.mail_code;
+        let expected = expected.ok_or(Refusal::Expired)?;
+        // Nobody is asked for one in a browser that the account knows.
+        self.guess(user.id, Browser::New, || {
+            hash::ct_eq(code.as_bytes(), expected.as_bytes())
+                .then_some(())
+                .ok_or_else(|| Refusal::Wrong("bad_code".into()))
+        })?;
+        let ticket = Ticket {
+            complete: !user.mfa.enabled(),
+            ..next
+        };
+        Ok(self.seal(TICKET, &ticket))
+    }
+
+    pub(super) fn know_browser(
+        &self,
+        user: Box<User>,
+        fingerprint: String,
+        proof: Proof,
+    ) -> Result<String, Refusal> {
+        let user = self.current(&user)?;
+        let is_enough = match proof {
+            Proof::Setup => {
+                self.is_starting()?;
+                self.advance(Signed::Browsers)?;
+                true
+            }
+            Proof::Ticket { ticket, flow } => {
+                let ticket = self.ticket(&ticket, user.id, &flow)?;
+                // The owner may have ended this sign-in, and had all browsers
+                // forgotten with it.
+                if !self.still_counts(&user, ticket.at) {
+                    return Err(Refusal::Expired);
+                }
+                ticket.complete
+            }
+            _ => false,
+        };
+        if !is_enough {
+            return Err(Refusal::forbidden("make a browser known"));
+        }
+        Ok(browsers::sign(&self.records, &user, &fingerprint))
+    }
+
+    pub(super) fn is_known_browser(
+        &self,
+        user: Box<User>,
+        browser: KnownDevice,
+    ) -> Result<bool, Refusal> {
+        let user = self.current(&user)?;
+        Ok(browsers::is_signed(self.records_key(), &user, &browser))
+    }
+
     /// Check a code, and remember it so that it doesn't work twice.
     fn use_totp(
         &self,
@@ -1206,7 +1481,7 @@ impl LocalAuthority {
             .open(&totp_context(user), sealed_seed)
             .map_err(|_| Refusal::Failed("the seed of an app could not be opened".into()))?;
         let (cfg, now) = (self.rules.read().totp, self.now());
-        self.guess(user, browser, || {
+        let step = self.guess(user, browser, || {
             let steps = &mut self.memory.lock().steps;
             let last = last_used_step.max(steps.get(&user).copied());
             // The time is what the clock here says. Otherwise an intruder could
@@ -1215,7 +1490,9 @@ impl LocalAuthority {
                 .ok_or_else(|| Refusal::Wrong("bad_code".into()))?;
             steps.insert(user, step);
             Ok(step)
-        })
+        })?;
+        self.note_down(&Line::Used(user, step))?;
+        Ok(step)
     }
 
     pub(super) fn check_totp(
@@ -1224,9 +1501,10 @@ impl LocalAuthority {
         code: String,
         ticket: Option<String>,
         flow: String,
-        browser: Browser,
+        shown: Shown,
     ) -> Result<TotpAccepted, Refusal> {
         let user = self.current(&user)?;
+        let browser = self.who_tries(&user, &shown);
         let ticket = match ticket {
             Some(password) => {
                 let ticket = self.after_password(&password, &user, &flow)?;
@@ -1260,10 +1538,11 @@ impl LocalAuthority {
         user: Box<User>,
         sealed_seed: String,
         code: String,
+        shown: Shown,
     ) -> Result<u64, Refusal> {
         let user = self.current(&user)?;
-        // Whoever sets one up is signed in.
-        self.use_totp(user.id, &sealed_seed, &code, None, Browser::Known)
+        let browser = self.who_tries(&user, &shown);
+        self.use_totp(user.id, &sealed_seed, &code, None, browser)
     }
 
     pub(super) fn use_recovery_code(
@@ -1272,11 +1551,12 @@ impl LocalAuthority {
         code: String,
         ticket: String,
         flow: String,
-        browser: Browser,
+        shown: Shown,
     ) -> Result<CodeUsed, Refusal> {
         let mut user = self.current(&user)?;
+        let browser = self.who_tries(&user, &shown);
         let ticket = self.after_password(&ticket, &user, &flow)?;
-        self.guess(user.id, browser, || {
+        let used = self.guess(user.id, browser, || {
             let before = user.mfa.recovery_hashes.clone();
             let right = recovery::consume(&mut user.mfa.recovery_hashes, &code);
             let left = &user.mfa.recovery_hashes;
@@ -1285,13 +1565,16 @@ impl LocalAuthority {
             let used = used.ok_or_else(|| Refusal::Wrong("bad_code".into()))?;
             // An older copy of the account still has it.
             let codes = &mut self.memory.lock().recovery_codes;
-            if codes.entry(used).or_insert_with(|| ticket.id.clone()) != &ticket.id {
+            let with = codes.entry(used.clone());
+            if with.or_insert_with(|| ticket.id.clone()) != &ticket.id {
                 return Err(Refusal::Wrong("used_code".into()));
             }
-            Ok(())
+            Ok(used)
         })?;
         self.sign_user(&mut user);
-        self.log_change(user.id.to_string(), &*user, "recovery code used")?;
+        let event = Self::signed_event(user.id.to_string(), &*user, "recovery code used");
+        // Spent, and hashed. The next start reads it.
+        self.record(event.detail(USED_CODE, used))?;
         let ticket = Ticket {
             recovery: true,
             complete: true,
@@ -1377,6 +1660,9 @@ impl LocalAuthority {
                 "go on with the sign-in of another browser",
             ));
         }
+        if ticket.mail_code.is_some() {
+            return Err(Refusal::forbidden("skip the code from the mail"));
+        }
         if !ticket.complete {
             return Err(Refusal::forbidden("skip the second factor"));
         }
@@ -1405,6 +1691,8 @@ impl LocalAuthority {
                 redirect_uri: request.redirect_uri.clone(),
                 code_challenge: request.code_challenge,
                 nonce: request.nonce,
+                at: now,
+                by: self.run.id().into(),
             }),
             key: None,
             network: None,
@@ -1486,7 +1774,7 @@ impl LocalAuthority {
         {
             return Err(Refusal::forbidden("use a code it doesn't have"));
         }
-        if self.now() > grant.exp {
+        if self.now() > grant.exp || !self.run.counts(&for_code.by, for_code.at) {
             return Err(Refusal::Expired);
         }
         if !self.used.first_time(&grant.secret, grant.exp, self.now()) {
@@ -1541,6 +1829,9 @@ impl LocalAuthority {
         let check_network = self.rules.read().admin_same_network != SameNetwork::Off;
         if check_network && grant.network.is_some() && network != grant.network {
             return Err(Refusal::Wrong(reason::OTHER_NETWORK.into()));
+        }
+        if !self.refreshed.is_new(&grant.secret) {
+            return Err(Refusal::forbidden("use a refresh token twice"));
         }
         self.issue(grant, scopes, None, &user, sender.ip, Some(&token))
     }
@@ -1672,17 +1963,21 @@ impl LocalAuthority {
         record: &impl Record,
         what: &str,
     ) -> Result<(), Refusal> {
-        let (kind, id) = record.describe();
-        let mut event = Event::new(by, "record.signed", Outcome::Success)
-            .target(id)
-            .detail("kind", kind)
-            .detail("changes", what)
-            // For the next start, see `Newest`.
-            .detail("serial", record.card().serial);
+        let mut event = Self::signed_event(by, record, what);
         if let Some(id) = asked_by {
             event = event.detail("asked_by", id);
         }
         self.record(event)
+    }
+
+    fn signed_event(by: String, record: &impl Record, what: &str) -> Event {
+        let (kind, id) = record.describe();
+        Event::new(by, "record.signed", Outcome::Success)
+            .target(id)
+            .detail("kind", kind)
+            .detail("changes", what)
+            // For the next start, see `Newest`.
+            .detail("serial", record.card().serial)
     }
 
     /// Nobody has a reason to touch an account that is a decoy, administrators
@@ -1718,23 +2013,25 @@ impl LocalAuthority {
         mark.as_mut().map_or(Ok(()), |mark| mark.advance(to))
     }
 
+    fn access_claims(&self, token: &str) -> Result<AccessClaims, Refusal> {
+        let rules = self.rules.read();
+        let expected = Validation {
+            issuer: &rules.issuer,
+            audience: &rules.issuer,
+            typ: jwt::TYP_ACCESS_TOKEN,
+            now: self.now(),
+            leeway: rules.leeway,
+        };
+        jwt::decode(&self.tokens, token, &expected).map_err(|e| match e {
+            JwtError::Expired => Refusal::Expired,
+            _ => Refusal::forbidden("make up an access token"),
+        })
+    }
+
     /// Who is calling an API, from their token: with their account as it is now.
     /// [`Self::check_possession`] comes next.
     fn check_caller(&self, caller: &Caller) -> Result<(Caller, AccessClaims), Refusal> {
-        let claims: AccessClaims = {
-            let rules = self.rules.read();
-            let expected = Validation {
-                issuer: &rules.issuer,
-                audience: &rules.issuer,
-                typ: jwt::TYP_ACCESS_TOKEN,
-                now: self.now(),
-                leeway: rules.leeway,
-            };
-            jwt::decode(&self.tokens, &caller.token, &expected).map_err(|e| match e {
-                JwtError::Expired => Refusal::Expired,
-                _ => Refusal::forbidden("make up an access token"),
-            })?
-        };
+        let claims = self.access_claims(&caller.token)?;
         let user = *self.current(&caller.user)?;
         if (user.id, user.tenant_id) != (claims.sub, claims.tid) {
             return Err(Refusal::forbidden("use somebody else's access token"));
@@ -1774,6 +2071,10 @@ impl LocalAuthority {
         };
         if proof.key != *key {
             return Err(made_up());
+        }
+        // Nobody knows any more whether this one was used.
+        if self.run.began_after(proof.made) {
+            return Err(Refusal::Expired);
         }
         if !about.is_at(&possession.path)
             || possession.method == "GET"
@@ -1873,6 +2174,42 @@ impl LocalAuthority {
         stored.is_some_and(|hash| hash::fingerprint(hash) == *proven)
     }
 
+    /// Whether whoever has the link `token` has shown a password with it.
+    fn has_password_too(
+        &self,
+        user: &User,
+        token: &str,
+        ticket: Option<&str>,
+    ) -> Result<bool, Refusal> {
+        let Some(ticket) = ticket else {
+            return Ok(false);
+        };
+        let ticket = self.ticket(ticket, user.id, &hash::fingerprint(token))?;
+        Ok(Self::proves_password(&ticket, user, true))
+    }
+
+    /// The browsers that `after` knows, once it has forgotten those of `before`.
+    /// Whichever is still there was known already, or somebody uses it who has
+    /// the owner's mail and password. That is what it takes to sign in with it.
+    fn sign_browsers(&self, before: &User, after: &mut User, proof: &Proof) -> Result<(), Refusal> {
+        let is_owner = match proof {
+            Proof::Link { token, ticket } => {
+                self.has_password_too(before, token, ticket.as_deref())?
+            }
+            _ => false,
+        };
+        // Everything that was signed so far has a smaller one.
+        let number = before.card.serial.max(before.browsers_since);
+        after.browsers_since = self.next_serial(after.id, number.saturating_add(1));
+        let mut known = std::mem::take(&mut after.known_devices);
+        known.retain(|b| is_owner || browsers::is_signed(self.records_key(), before, b));
+        for browser in &mut known {
+            browser.signature = browsers::sign(&self.records, after, &browser.fingerprint);
+        }
+        after.known_devices = known;
+        Ok(())
+    }
+
     /// Whether every sign-in method that is gone was added so late that it can
     /// be the work of whoever caused the alert. Older ones stay, or a password
     /// and a link would be all it takes to get around them.
@@ -1949,15 +2286,9 @@ impl LocalAuthority {
                 if link.t < user.alert_links_after {
                     return Err(Refusal::Expired);
                 }
-                let password = match ticket {
-                    Some(ticket) => {
-                        let ticket = self.ticket(ticket, user.id, &hash::fingerprint(token))?;
-                        Self::proves_password(&ticket, user, true)
-                    }
-                    None => false,
-                };
+                let password = self.has_password_too(user, token, ticket.as_deref())?;
                 let ok = |c: &Change| match c {
-                    Change::SignedOut => true,
+                    Change::SignedOut | Change::BrowsersForgotten => true,
                     Change::Password => password && chosen,
                     Change::PreviousPassword
                     | Change::TotpRemoved
@@ -2157,9 +2488,22 @@ impl LocalAuthority {
 
     /// Encrypt a hash that is still an ordinary one, from the configuration or
     /// freshly made. One that is encrypted already has to belong there.
-    fn seal_hash(&self, context: &[u8], stored: &mut String) -> Result<(), Refusal> {
+    ///
+    /// The server makes some of them, and it makes them like the authority does.
+    /// A weaker one would be easy to guess for whoever gets the keys one day, and
+    /// one that takes an hour would keep everybody else waiting. What was there
+    /// `at_the_start` may be older.
+    fn seal_hash(
+        &self,
+        context: &[u8],
+        stored: &mut String,
+        at_the_start: bool,
+    ) -> Result<(), Refusal> {
         if Sealed::parse(stored).is_some() {
             return self.open_hash(context, stored).map(drop);
+        }
+        if !at_the_start && self.hasher.needs_rehash(stored) {
+            return Err(Refusal::forbidden("use a hash with settings of its own"));
         }
         let sealed = Sealed::from_phc(stored, |result| self.seal.seal(context, result));
         let broken = || Refusal::Failed("a password hash is not an Argon2id hash".into());
@@ -2196,6 +2540,9 @@ impl LocalAuthority {
             takes_away =
                 changes.iter().any(Change::takes_away) && !changes.contains(&Change::Unused);
             let by = self.may_change(&before, &after, &changes, &proof)?;
+            if changes.contains(&Change::BrowsersForgotten) {
+                self.sign_browsers(&before, &mut after, &proof)?;
+            }
             match &proof {
                 Proof::Token(_) => self.look_out_for_decoys(&before, &by)?,
                 Proof::Approval {
@@ -2229,11 +2576,12 @@ impl LocalAuthority {
             (caller.user.id.to_string(), "created".into())
         };
         let context = password_context(after.id);
+        let is_setup = matches!(proof, Proof::Setup);
         if let Some(stored) = &mut after.password_hash {
-            self.seal_hash(&context, stored)?;
+            self.seal_hash(&context, stored, is_setup)?;
         }
         if let Some(previous) = &mut after.previous_password {
-            self.seal_hash(&context, &mut previous.hash)?;
+            self.seal_hash(&context, &mut previous.hash, is_setup)?;
         }
         self.sign_user(&mut after);
         if !matches!(proof, Proof::Setup) {
@@ -2381,7 +2729,7 @@ impl LocalAuthority {
         };
         let context = client_context(&after.client_id);
         if let ClientKind::Confidential { secret_hash } = &mut after.kind {
-            self.seal_hash(&context, secret_hash)?;
+            self.seal_hash(&context, secret_hash, matches!(proof, Proof::Setup))?;
         }
         if before.is_none() {
             after.card = Card::default();
@@ -2487,21 +2835,27 @@ mod tests {
             let file = options.read(true).append(true).open(&path).unwrap();
             Mark::read(file).unwrap()
         };
-        let (partly, completely) = (Mark::PARTLY, Mark::COMPLETELY);
+        let (partly, records) = (Mark::PARTLY, Mark::RECORDS);
         assert_eq!(open("").signed(), Signed::NotYet);
         assert_eq!(open("").in_new_folder().signed(), Signed::NewFolder);
         // As earlier versions have written it.
-        let text = format!("{partly}\n{completely}\n");
-        assert_eq!(open(&text).signed(), Signed::Completely);
-        assert_eq!(open(&text).in_new_folder().signed(), Signed::Completely);
+        let text = format!("{partly}\n{records}\n");
+        assert_eq!(open(&text).signed(), Signed::ButBrowsers);
+        assert_eq!(open(&text).in_new_folder().signed(), Signed::ButBrowsers);
 
-        let half = format!("{partly}\n{}", &completely[..20]);
+        let half = format!("{partly}\n{}", &records[..20]);
         let mut mark = open(&half);
         assert_eq!(mark.signed(), Signed::Partly);
+        mark.advance(Signed::Browsers).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert!(read().starts_with(&half), "{}", read());
+        assert_eq!(open(&read()).signed(), Signed::Browsers);
+        mark.advance(Signed::Partly).unwrap();
+        assert_eq!(open(&read()).signed(), Signed::Browsers, "never back");
         mark.advance(Signed::Completely).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with(&half), "{text}");
+        let text = read();
         assert_eq!(open(&text).signed(), Signed::Completely);
+        assert!(text.lines().any(|line| line == records), "{text}");
     }
 
     /// A signed request names a method and an address. What the keeper does

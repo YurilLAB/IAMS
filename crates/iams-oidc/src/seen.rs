@@ -1,6 +1,6 @@
 //! Remembers what may happen only once, for as long as it could happen again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use parking_lot::Mutex;
 
@@ -38,9 +38,44 @@ impl Seen {
     }
 }
 
+/// So many are remembered at least, and twice as many at most.
+const LATEST: usize = 50_000;
+
+/// Remembers the latest of many things. For those that are good for weeks, so
+/// that there may be more of them than fit: the oldest are forgotten, because
+/// saying no to what is new would keep people out.
+#[derive(Debug, Default)]
+pub struct Latest(Mutex<[HashSet<String>; 2]>);
+
+impl Latest {
+    /// Whether this is new, as far as anybody remembers.
+    pub fn is_new(&self, what: &str) -> bool {
+        let [now, before] = &mut *self.0.lock();
+        if before.contains(what) || now.contains(what) {
+            return false;
+        }
+        if now.len() >= LATEST {
+            *before = std::mem::take(now);
+        }
+        now.insert(what.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_latest_are_remembered_and_nothing_new_is_refused() {
+        let latest = Latest::default();
+        for i in 0..5 * LATEST / 2 {
+            assert!(latest.is_new(&i.to_string()));
+            assert!(!latest.is_new(&i.saturating_sub(LATEST / 2).to_string()));
+        }
+        assert!(latest.is_new("0"), "long ago");
+        let kept: usize = latest.0.lock().iter().map(HashSet::len).sum();
+        assert!(kept <= 2 * LATEST, "{kept}");
+    }
 
     #[test]
     fn once_and_then_again_when_it_has_expired() {

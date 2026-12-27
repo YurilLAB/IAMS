@@ -7,6 +7,7 @@
 //!   records.signed      (0600) says that the records in the store are signed
 //!   config.created      (0600) what the configuration file has created
 //!   unused.since        (0600) since when unused days are counted
+//!   guesses             (0600) recent wrong passwords and used codes, for a restart
 //! ```
 //!
 //! The newest signing key is active; older ones stay trusted for verification
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, random};
-use iams_oidc::authority::{Configured, Counting, Mark};
+use iams_oidc::authority::{Configured, Counting, Journal, Mark};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -146,10 +147,11 @@ fn depends_on_master_key(data_dir: &Path) -> Option<PathBuf> {
         .or_else(|| fs::metadata(&log).is_ok_and(|m| m.len() > 0).then_some(log))
 }
 
-/// Load the master key, creating it on first run.
+/// Load the master key, or `make` one if there has never been one.
 fn master_key(
     data_dir: &Path,
     credential: Option<&Path>,
+    make: bool,
 ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let path = data_dir.join("master.key");
     let on_disk = match read_master_key(&path) {
@@ -182,6 +184,9 @@ fn master_key(
                     path.display()
                 )));
             }
+            if !make {
+                return Err(not_started_yet(data_dir));
+            }
             let key = random::bytes::<32>();
             write_private(&path, format!("{}\n", b64::encode(*key)).as_bytes())?;
             tracing::warn!(path = %path.display(), "generated a new master key - back it up securely");
@@ -190,19 +195,55 @@ fn master_key(
     }
 }
 
+/// Whoever sees this may just have the wrong folder.
+fn not_started_yet(data_dir: &Path) -> KeystoreError {
+    KeystoreError::Invalid(format!(
+        "there are no keys in {} yet; the server makes them when it is started for the first time",
+        data_dir.display()
+    ))
+}
+
 /// Load (or create) the master key and derive the deployment's secrets.
 /// `credential` is what [`credential`] has found.
 pub fn load_secrets(data_dir: &Path, credential: Option<&Path>) -> Result<Secrets, KeystoreError> {
     ensure_private_dir(data_dir)?;
-    let master = master_key(data_dir, credential)?;
-    let records = derive_key(&master, "iams/records/v1");
+    derive(&master_key(data_dir, credential, true)?)
+}
+
+/// Load the master key of a server that has been started before, and derive its
+/// secrets. Changes nothing.
+pub fn load_existing_secrets(
+    data_dir: &Path,
+    credential: Option<&Path>,
+) -> Result<Secrets, KeystoreError> {
+    if !data_dir.try_exists().map_err(io(data_dir))? {
+        return Err(KeystoreError::Invalid(format!(
+            "there is no data folder at {}; the server makes it when it is started for the first \
+             time. If it has been, it uses another configuration file, or another data_dir",
+            data_dir.display()
+        )));
+    }
+    let master = master_key(data_dir, credential, false)?;
+    // It may be passed on to a server that has never used it.
+    if !data_dir
+        .join("signing")
+        .try_exists()
+        .map_err(io(data_dir))?
+    {
+        return Err(not_started_yet(data_dir));
+    }
+    derive(&master)
+}
+
+fn derive(master: &[u8]) -> Result<Secrets, KeystoreError> {
+    let records = derive_key(master, "iams/records/v1");
     Ok(Secrets {
-        seal: SealKey::new(&derive_key(&master, "iams/seal/v1")),
+        seal: SealKey::new(&derive_key(master, "iams/seal/v1")),
         records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
             .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
-        typing: derive_key(&master, "iams/typing/v1"),
-        decoys: derive_key(&master, "iams/decoys/v1"),
-        audit_key: *derive_key(&master, "iams/audit/v1"),
+        typing: derive_key(master, "iams/typing/v1"),
+        decoys: derive_key(master, "iams/decoys/v1"),
+        audit_key: *derive_key(master, "iams/audit/v1"),
     })
 }
 
@@ -221,10 +262,23 @@ pub fn open_configured(data_dir: &Path) -> Result<Configured, KeystoreError> {
     Configured::read(file).map_err(io(&path))
 }
 
-/// Open a file that only grows, or create it, for nobody else to read.
-fn open_own(path: &Path) -> Result<fs::File, KeystoreError> {
+/// Open the file that remembers recent wrong passwords and used codes, but not
+/// what they were.
+pub fn open_journal(data_dir: &Path) -> Result<Journal, KeystoreError> {
+    let path = data_dir.join("guesses");
     let mut opts = fs::OpenOptions::new();
-    opts.read(true).append(true).create(true);
+    let file = open_private(&path, opts.write(true).truncate(false))?;
+    Journal::read(file).map_err(io(&path))
+}
+
+/// Open a file that only grows, or create it.
+fn open_own(path: &Path) -> Result<fs::File, KeystoreError> {
+    open_private(path, fs::OpenOptions::new().append(true))
+}
+
+/// Open or create a file that nobody else can read.
+fn open_private(path: &Path, opts: &mut fs::OpenOptions) -> Result<fs::File, KeystoreError> {
+    opts.read(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

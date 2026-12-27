@@ -11,7 +11,7 @@ use seccompiler::{
     SeccompFilter, SeccompRule, TargetArch, apply_filter,
 };
 
-use super::Role;
+use super::{Needs, Role};
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
@@ -39,6 +39,8 @@ const BOTH: &[i64] = &[
     libc::SYS_gettid,
     libc::SYS_gettimeofday,
     libc::SYS_getuid,
+    // Makes no difference to the audit log, which can only grow.
+    libc::SYS_lseek,
     libc::SYS_madvise,
     libc::SYS_mremap,
     libc::SYS_munmap,
@@ -82,7 +84,6 @@ const SERVER: &[i64] = &[
     libc::SYS_getdents64,
     libc::SYS_getpeername,
     libc::SYS_getsockname,
-    libc::SYS_lseek,
     libc::SYS_newfstatat,
     libc::SYS_openat,
     libc::SYS_pipe2,
@@ -219,7 +220,7 @@ fn flag(bits: i32) -> u32 {
 }
 
 /// Calls that are fine or not depending on their arguments.
-fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
+fn conditional(rules: &mut Rules, needs: &Needs) -> Result<(), BackendError> {
     let [a, b, c, d] = [Arg(0), Arg(1), Arg(2), Arg(3)];
     let exec = flag(libc::PROT_EXEC);
 
@@ -257,7 +258,7 @@ fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
     // Asking for limits, not setting them.
     when(rules, libc::SYS_prlimit64, [c.is_null()])?;
 
-    if role == Role::Keeper {
+    if needs.role == Role::Keeper {
         return Ok(());
     }
 
@@ -286,9 +287,15 @@ fn conditional(rules: &mut Rules, role: Role) -> Result<(), BackendError> {
             when(rules, libc::SYS_socket, conditions)?;
         }
     }
-    // The database, name services; and which addresses this machine has.
-    when(rules, libc::SYS_socket, [a.is(libc::AF_UNIX)])?;
-    when(rules, libc::SYS_socketpair, [a.is(libc::AF_UNIX)])?;
+    // Other services on this machine, only if the settings call for one. Pairs
+    // are for the program itself. They have to be streams, because anything
+    // else could still be sent to somebody else.
+    let local = || [a.is(libc::AF_UNIX), b.masked(kind, libc::SOCK_STREAM)];
+    if !needs.services.is_empty() {
+        when(rules, libc::SYS_socket, local())?;
+    }
+    when(rules, libc::SYS_socketpair, local())?;
+    // Which addresses this machine has.
     let routes = [a.is(libc::AF_NETLINK), c.is(libc::NETLINK_ROUTE)];
     when(rules, libc::SYS_socket, routes)?;
     // No way in besides the listeners opened at the start: `listen` is not on
@@ -364,9 +371,9 @@ fn pretended(rules: &mut Rules) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// Limit the calling thread, and the threads it starts, to the calls of
-/// `role`. Returns whether this system can do that.
-pub(super) fn limit(role: Role) -> Result<bool, String> {
+/// Limit the calling thread, and the threads it starts, to the calls that
+/// `needs` takes. Returns whether this system can do that.
+pub(super) fn limit(needs: &Needs) -> Result<bool, String> {
     let Ok(arch) = TargetArch::try_from(std::env::consts::ARCH) else {
         return Ok(false);
     };
@@ -385,8 +392,8 @@ pub(super) fn limit(role: Role) -> Result<bool, String> {
             programs.push(SeccompFilter::new(nothing, others, these, arch)?.try_into()?);
         }
         let mut rules = Rules::new();
-        conditional(&mut rules, role)?;
-        let plain = match role {
+        conditional(&mut rules, needs)?;
+        let plain = match needs.role {
             Role::Keeper => [BOTH, &[], &[]],
             Role::Server => [BOTH, SERVER, SERVER_OLD],
         };

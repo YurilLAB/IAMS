@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use iams_core::UserId;
+use iams_core::model::User;
 use iams_crypto::hpke::PrivateKey;
 use iams_crypto::{Secret, b64, hash};
 use parking_lot::Mutex;
@@ -49,8 +49,8 @@ pub enum Typed {
     },
 }
 
-/// Only for the authority to read.
-fn as_text<S: Serializer>(secret: &Secret, to: S) -> Result<S::Ok, S::Error> {
+/// Only for the authority to read, and for the server what it is to send.
+pub(super) fn as_text<S: Serializer>(secret: &Secret, to: S) -> Result<S::Ok, S::Error> {
     to.serialize_str(secret)
 }
 
@@ -163,9 +163,11 @@ impl TypingKeys {
         format!("{start}\u{2026} ({print})")
     }
 
-    /// Something to recognise a network by, for one account.
-    pub(super) fn network(&self, user: UserId, network: &str) -> String {
-        b64::encode(self.mac("networks", format!("{user} {network}").as_bytes()))
+    /// Something to recognise a network by, for one account, until its owner has
+    /// it forgotten.
+    pub(super) fn network(&self, user: &User, network: &str) -> String {
+        let this = format!("{} {} {network}", user.id, user.browsers_since);
+        b64::encode(self.mac("networks", this.as_bytes()))
     }
 
     /// Read what was typed into the page with this challenge.
@@ -180,6 +182,7 @@ impl TypingKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iams_core::TenantId;
 
     fn keys(seed: u8) -> TypingKeys {
         TypingKeys::new([seed; 32].into())
@@ -206,11 +209,15 @@ mod tests {
 
     #[test]
     fn networks_mean_nothing_to_anybody_else() {
-        let (ours, user) = (keys(1), UserId::generate());
-        let here = ours.network(user, "203.0.113.0/24");
-        assert_eq!(here, ours.network(user, "203.0.113.0/24"));
-        assert_ne!(here, ours.network(user, "203.0.114.0/24"));
-        assert_ne!(here, ours.network(UserId::generate(), "203.0.113.0/24"));
-        assert_ne!(here, keys(2).network(user, "203.0.113.0/24"));
+        let user = || User::new(TenantId::generate(), "alice".into(), 1);
+        let (ours, mut alice) = (keys(1), user());
+        let here = ours.network(&alice, "203.0.113.0/24");
+        assert_eq!(here, ours.network(&alice, "203.0.113.0/24"));
+        assert_ne!(here, ours.network(&alice, "203.0.114.0/24"));
+        assert_ne!(here, ours.network(&user(), "203.0.113.0/24"));
+        assert_ne!(here, keys(2).network(&alice, "203.0.113.0/24"));
+        // Whoever has a copy from the store can't put it back.
+        alice.browsers_since += 1;
+        assert_ne!(here, ours.network(&alice, "203.0.113.0/24"));
     }
 }

@@ -107,8 +107,8 @@ iams check-config -c iams.toml
 iams serve -c iams.toml
 ```
 
-On first start IAMS creates `./data/` (mode 0700) with a master key, an initial
-signing key, the store snapshot and the audit log. **Back up `master.key`**:
+On first start IAMS creates `data/` next to the configuration file (mode 0700) with a
+master key, an initial signing key, the store snapshot and the audit log. **Back up `master.key`**:
 without it the sealed TOTP seeds and signing keys can't be decrypted.
 
 ### PostgreSQL
@@ -597,13 +597,20 @@ library. On Linux, IAMS gives up in advance what an intruder would want to use:
   owner or an administrator who may make them. Anything else in the store is
   ignored and recorded as `system.record_refused`, and so is a genuine record in the
   place of another one. Accounts that were disabled don't come back with an old copy, and
-  those that were taken out of the store don't come back with their first password.
+  those that were taken out of the store don't come back with their first password. Nor
+  does the store say what the code in an e-mail is, or which browsers an account knows.
+- **Restarting IAMS gets nobody anywhere.** Whoever can make it end could otherwise do so
+  again and again, for fresh tries. Wrong passwords go on counting, and codes and
+  sign-ins from before don't count again. Somebody who is signing in at that moment
+  types the password once more.
 - **A stolen store or backup is no use for guessing passwords.** The hashes in it
   are encrypted with a key that is kept elsewhere, in `data/master.key`. Never
   keep the two in the same backup.
 - **The process that faces the internet is locked in.** It can't start programs
   or run code it brought along, open further ports, or connect to TCP ports
-  other than the ones your settings call for. Of the data folder, it can only
+  other than the ones your settings call for. Services of this machine that have a socket
+  file, such as a database or Docker, are out of reach as well, except for the database
+  that IAMS uses. Of the data folder, it can only
   replace the file store. If it crashes or is killed, the audit log says so
   (`system.stop` with the outcome `failure`). What it writes to the system's log
   goes through the key keeper and begins with `[server]`. Lines without that are from
@@ -613,7 +620,7 @@ This is on by default and needs no set-up. See what holds on your machine, as
 the same user as the server:
 
 ```sh
-iams check-isolation -c iams.toml    # tries 10 attacks on each process
+iams check-isolation -c iams.toml    # tries 11 attacks on each process
 ```
 
 | Setting in `[server]` | Meaning |
@@ -632,6 +639,14 @@ on RHEL 8), the server gets a file system of its own with nothing in it but what
 it needs. `isolation = "require"` insists on all of it, so it refuses to start on
 those systems.
 
+If IAMS reaches its **database through a socket file**
+(`postgres://iams:secret@localhost/iams?host=/run/postgresql`), it gets a file system
+of its own in any case, so that it sees no other socket. That takes permission
+to use user namespaces, which containers usually don't have, and Linux 6.12. Otherwise
+IAMS warns that an intruder could get to other services, and with `isolation = "require"` it
+doesn't start. A database on a TCP port needs none of this. If the folder of the socket is
+removed and created again, restart IAMS.
+
 Two things undo part of the isolation, and IAMS warns about both: running as
 root, and a list of leaked passwords in the same folder as `data_dir`. Give the
 list a folder of its own.
@@ -645,6 +660,16 @@ model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
 [`deploy/Containerfile`](deploy/Containerfile) run IAMS as a user of its own,
 with a read-only system, no capabilities, and no shell in the container. The
 commands to install them are at the top of each file.
+
+#### Commands on the server
+
+- **You can start them as root.** They go on as the user whom `data_dir` belongs to, and
+  leave no files behind that the service can't open.
+- **Only `iams serve` creates keys.** Every other command says so if there is no data at the
+  place it looks at, and changes nothing.
+- **A relative `data_dir` belongs to the folder of the configuration file**, wherever you
+  start IAMS. With an absolute one, there is nothing to think about.
+- **`iams check-config`** says which settings switch a defence off, or as good as.
 
 #### Older systems and small machines
 
@@ -676,6 +701,22 @@ IAMS remembers 50,000 sign-ins that nobody has finished, which takes 200 MB at t
 most with the file store. If there are more, the oldest of those go that are as far as most
 of them are: when somebody opens the page a million times, that is pages where nothing
 was entered, and not the people who are looking for their phone.
+
+#### Many connections
+
+Nobody can keep others out by opening connections and leaving them open. A request has a
+minute to arrive and be answered, which is plenty for a slow phone, and a connection without
+one is closed after two and a half minutes. When there are too many, those are closed that
+have kept IAMS waiting longest, and whoever comes next gets in. One address can have a
+quarter of them. For proxies in `trusted_proxies`, that limit doesn't apply, and they decide
+themselves how long to keep a connection.
+
+How many there can be depends on the machine: up to 10,000, with 64 KiB of memory for each
+and an eighth of the memory at most, and three quarters of the files that IAMS may open. A
+request with its headers can have 16 KiB, and more in one of 16 connections. It
+asks the system for as many as it is allowed to have (`LimitNOFILE` in the systemd unit,
+`--ulimit nofile` for a container). With the 1,024 that some systems allow, that is about
+750 connections. An `admin_bind` has an eighth of them to itself.
 
 #### A database role with few rights
 
@@ -852,6 +893,31 @@ off people who were there only yesterday.
     adapt it. What is in the log already stays as it is.
 31. The mail to the `security_contacts` can come more often than once an hour now, if
     different things happen: once an hour is for each kind.
+32. **Browsers that accounts know stay known.** The first start signs what the store says about
+    them, once (`system.browsers_signed`). After that, only those count that somebody has
+    signed in with. An instance with a new data folder signs nothing, so if that is where you
+    begin, people get a code by e-mail once more.
+33. **A restart makes people begin again who are signing in at that moment**, and nobody else.
+    Wrong passwords of the last minutes and the last code of each authenticator app are in a
+    new file, `data/guesses`. It needs no backup.
+34. **A relative `data_dir` now belongs to the folder of the configuration file**, no longer to
+    the one that IAMS is started in. If your data is in the latter, IAMS goes on with it, and
+    says at every start which line to write into the configuration file.
+35. **`iams audit verify` fails if there is no log**, and only `iams serve` creates keys. If you
+    have used a command like `iams decoy secret` before the first start, start IAMS first.
+36. **Commands that you start as root go on as the user whom `data_dir` belongs to.** If an
+    earlier version has left files of root there, IAMS says so and how to change it.
+37. **`trusted_proxies` can't be everybody any more** (`0.0.0.0/0` or `::/0`): anybody could
+    then pretend to have any address. List the proxies themselves. The same goes for every
+    network larger than a `/8`, or a `/7` with IPv6.
+38. **The server no longer gets to other services on this machine through socket files**, except
+    for its database. If that is one of them, `isolation = "require"` now needs Linux 6.12 and
+    permission to use user namespaces. A cache for names (`nscd`) isn't asked any more. Names
+    that end in `.local` still work with Avahi if one of them is in the settings.
+39. **Connections have limits** (see [Many connections](#many-connections)). If you have taken the
+    systemd unit from here, add `LimitNOFILE=16384`.
+40. **A refresh token counts once for the key keeper, too.** Nothing changes for applications, which
+    have never been able to use one twice.
 
 ### Connect an application
 
@@ -931,7 +997,7 @@ browsers have built in.
 
 ```text
 iams serve            -c iams.toml   run the server
-iams check-config     -c iams.toml   validate configuration
+iams check-config     -c iams.toml   validate configuration, and point out what weakens it
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
 iams test-email       -c iams.toml --to ADDRESS   check the [email] settings
@@ -993,8 +1059,9 @@ The suite has four layers:
   phishing, replay, cloning and downgrade, crossing between admin areas,
   account takeover through an alert link, password attacks spread over many
   accounts and addresses, quickly or slowly, guessing the codes that come by e-mail or from an
-  app, hanging up before an answer, requests in the name of other people's visitors, and using
-  or reviving accounts that nobody uses.
+  app, hanging up before an answer, requests in the name of other people's visitors, using or
+  reviving accounts that nobody uses, restarting IAMS for new tries, and keeping others out with
+  connections that never end.
 - **Property tests** (proptest) for every parser and security invariant.
 - **A storage conformance suite** that both backends must pass, including
   concurrency (one winner per code, exactly the lockout budget in flight).

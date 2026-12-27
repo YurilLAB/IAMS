@@ -17,7 +17,8 @@ bind = "127.0.0.1:8080"
 # How administrators reach it, for tools that sign their requests (DPoP):
 # admin_url = "https://iams-admin.internal.example"
 # Holds master.key, signing keys, store/store.json and audit.jsonl. Back it up
-# and keep it private (IAMS creates it with mode 0700).
+# and keep it private (IAMS creates it with mode 0700). A relative path belongs to
+# the folder that this file is in.
 data_dir = "./data"
 # Where the master key comes from: "auto" takes it from systemd if it passes one
 # on, otherwise from master.key in data_dir, "credential" only from systemd,
@@ -36,7 +37,8 @@ signing_alg = "EdDSA"
 # fsync the audit log after every record.
 audit_fsync = true
 # Reverse proxies allowed to set X-Forwarded-For (CIDR). Leave empty when
-# IAMS is reached directly; never list networks your users are on.
+# IAMS is reached directly; never list networks your users are on. Everybody
+# ("0.0.0.0/0") is refused.
 trusted_proxies = []
 
 [storage]

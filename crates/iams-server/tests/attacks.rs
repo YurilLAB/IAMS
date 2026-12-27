@@ -16,8 +16,9 @@ use iams_core::policy::LockoutPolicy;
 use iams_core::{Clock, LoginGate};
 use iams_crypto::b64;
 use iams_crypto::hpke::testing::seal;
+use iams_mfa::totp::{self, TotpConfig};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
-use iams_oidc::authority::TYPED_PASSWORD;
+use iams_oidc::authority::{Refusal, Shown, TOO_MANY, TYPED_PASSWORD, Which};
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::queue::Queues;
 use iams_server::limits::is_unknown_proxy;
@@ -523,6 +524,47 @@ async fn wrong_proofs_with_a_token_are_no_secret() {
     // The account is locked now, and says so. There is nothing new to tell.
     assert_eq!(change().await, StatusCode::FORBIDDEN);
     assert_eq!(kinds(), ["proof_lockout"]);
+}
+
+/// Strangers have had all tries that the key keeper gives them. Whoever is signed
+/// in can go on.
+#[tokio::test]
+async fn whoever_is_signed_in_has_tries_of_their_own() {
+    let mut authority = None;
+    let t = setup_with(|s| {
+        authority = Some(s.provider.authority.clone());
+        s
+    })
+    .await;
+    let authority = authority.unwrap();
+    let token = access(&sign_in(&t, "bob", "openid iams:account").await);
+    let bob = load(&t, "bob").await;
+    let guess = |password: &str| {
+        let (user, typed) = (Some(Box::new(bob.clone())), password.into());
+        let (which, by) = (Which::Current, Shown::Nothing);
+        let checked = authority.check_password(user, which, typed, "f".into(), None, by);
+        checked.unwrap_err()
+    };
+    for _ in 0..10 {
+        assert_eq!(guess("wrong"), Refusal::Wrong("bad_password".into()));
+    }
+    assert_eq!(guess(PASSWORD), Refusal::Wrong(TOO_MANY.into()));
+
+    let ask = async |path: &str, body: Value| {
+        let path = format!("/account/v1/{path}");
+        let r = send(&t, api(Method::POST, &path, &token, Some(body))).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+        r.json()
+    };
+    let seed = ask("mfa/totp/enroll", json!({})).await["secret"].clone();
+    let seed = totp::decode_secret(seed.as_str().unwrap()).unwrap();
+    for path in ["mfa/totp/confirm", "mfa/totp/disable"] {
+        t.clock.advance(30);
+        let code = totp::code_at(&seed, t.clock.now(), &TotpConfig::default());
+        ask(path, json!({ "code": code })).await;
+    }
+    let body = json!({ "current_password": PASSWORD, "new_password": "a brand new passphrase" });
+    ask("password", body).await;
 }
 
 /// Changes are made and reported, or not made. The same for administrators.

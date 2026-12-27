@@ -17,7 +17,7 @@ use iams_mfa::{recovery, totp};
 use iams_oidc::alert::{
     Alert, AlertKind, AlertSink, LINK_TTL_SECS, Secured, SignInMethod, Visitor,
 };
-use iams_oidc::authority::{Passwords, Typed, Which};
+use iams_oidc::authority::{Passwords, Shown, Typed, Which};
 use iams_oidc::login::{LoginOutcome, PasswordForm, SecondFactorForm};
 use iams_oidc::token::TokenRequest;
 use iams_oidc::{Provider, SignInAlerts};
@@ -152,9 +152,9 @@ async fn secure(h: &H, token: &str, proof: &str, remove: bool) -> Secured {
 
 async fn password_is(h: &H, pw: &str) -> bool {
     let u = load(&h.p, h).await;
-    let (user, which, browser) = (Some(Box::new(u)), Which::Current, Browser::Known);
+    let (user, which, by) = (Some(Box::new(u)), Which::Current, Shown::Nothing);
     let authority = &h.p.authority;
-    let checked = authority.check_password(user, which, pw.into(), "test".into(), None, browser);
+    let checked = authority.check_password(user, which, pw.into(), "test".into(), None, by);
     checked.is_ok()
 }
 
@@ -656,10 +656,22 @@ async fn locking_the_account_does_not_keep_the_owner_from_securing_it() {
     for browser in [Browser::Known, Browser::New] {
         assert!(load(&h.p, &h).await.is_locked(browser, START));
     }
-    assert!(matches!(
-        secure(&h, &link, PASSWORD, false).await,
-        Secured::Done { .. }
-    ));
+    // Nor does it if strangers have had all tries that the key keeper gives them.
+    for _ in 0..10 {
+        let (user, by) = (Some(Box::new(load(&h.p, &h).await)), Shown::Nothing);
+        let (which, flow) = (Which::Current, "f".to_string());
+        let checked =
+            h.p.authority
+                .check_password(user, which, "wrong".into(), flow, None, by);
+        checked.unwrap_err();
+    }
+    assert!(!password_is(&h, PASSWORD).await, "nobody hears that it is");
+    let typed = Typed::Readable(Passwords {
+        password: PASSWORD.into(),
+        new_password: Some(NEW.into()),
+    });
+    let done = h.p.secure_account(&link, typed, false, browser("home"));
+    assert!(matches!(done.await.unwrap(), Secured::Done { .. }));
     h.clock.advance(5);
     sign_in(&h, NEW, browser("home")).await;
 }

@@ -9,7 +9,7 @@ use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash};
-use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
+use iams_oidc::authority::{Authority, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules};
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
@@ -36,6 +36,8 @@ pub struct H {
     pub audit: Arc<MemorySink>,
     pub user: User,
     pub web_secret: String,
+    /// What the authority keeps for its next start.
+    journal: tempfile::NamedTempFile,
 }
 
 pub async fn harness() -> H {
@@ -74,14 +76,16 @@ impl H {
         self.p.store.update_user(user).await.unwrap();
     }
 
-    /// The authority as it is after a restart: with the same keys, and nothing
-    /// that it remembers but the audit log.
+    /// The authority as it is after a restart: with the same keys and files, and
+    /// nothing that it remembers.
     pub fn restarted(&self) -> LocalAuthority {
         let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
         let rules = Rules::new(&self.p.config, false, None);
         let (clock, audit) = (self.clock.clone(), self.p.audit.clone());
         let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
-            .with_history(&self.audit.records());
+            .with_history(&self.audit.records())
+            .with_journal(open_journal(&self.journal))
+            .unwrap();
         ask(&authority).open_for_business().unwrap();
         authority
     }
@@ -95,6 +99,12 @@ impl H {
 
 pub fn ask(authority: &LocalAuthority) -> &dyn Authority {
     authority
+}
+
+fn open_journal(file: &tempfile::NamedTempFile) -> Journal {
+    let mut options = std::fs::File::options();
+    let file = options.read(true).write(true).open(file.path());
+    Journal::read(file.unwrap()).unwrap()
 }
 
 fn test_keys(tokens: Arc<KeyRing>) -> Keys {
@@ -127,15 +137,18 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
             .sorted_by(kind_of),
     );
     let authority = || {
-        Arc::new(LocalAuthority::new(
+        LocalAuthority::new(
             test_keys(keys.clone()),
             hasher.clone(),
             Rules::new(&config, false, None),
             clock.clone(),
             log.clone(),
-        ))
+        )
     };
+    let journal = tempfile::NamedTempFile::new().unwrap();
     let (setup, authority) = (authority(), authority());
+    let authority = authority.with_journal(open_journal(&journal));
+    let (setup, authority) = (Arc::new(setup), Arc::new(authority.unwrap()));
     let store: Arc<dyn Store> = Arc::new(GuardedStore::new(
         raw.clone(),
         authority.records_key().clone(),
@@ -221,6 +234,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
         audit,
         user,
         web_secret,
+        journal,
     }
 }
 

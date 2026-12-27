@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::*;
 use iams_audit::{Outcome, Record};
 use iams_core::model::{Browser, Passkey, User};
+use iams_core::password::PasswordHasher;
 use iams_crypto::{b64, hpke};
 use iams_oidc::PasskeyPolicy;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, Secured, Visitor};
@@ -311,6 +312,34 @@ async fn during_an_attack_no_page_tells_that_there_is_no_code() {
     assert_eq!(story("alice", "wrong", 4).await, nobody);
 }
 
+/// Nor is the answer another one if the owner has signed everybody out in this
+/// second, so that the sign-in is over as soon as the password was checked.
+#[tokio::test]
+async fn during_an_attack_no_page_tells_that_the_account_has_changed() {
+    for is_old in [false, true] {
+        let (h, inbox) = site().await;
+        if is_old {
+            // Replaced once somebody has shown the password.
+            let old = PasswordHasher::new(128, 2, 1).unwrap();
+            let mut user = alice(&h).await;
+            user.password_hash = Some(old.hash(PASSWORD).unwrap());
+            h.put_user(user).await;
+            h.clock.advance(1);
+        }
+        attack(&h).await;
+        let link = h.p.authority.alert_link(h.user.id, "new_sign_in".into());
+        let owner = from(HOME, "phone");
+        let done = h.p.sign_out_from_alert(&link.unwrap(), owner).await;
+        assert!(done.unwrap().is_some());
+        for password in [PASSWORD, "wrong"] {
+            let f = begin(&h).await;
+            let page = enter(&h, &f, "alice", password, from(SOMEWHERE, "new")).await;
+            assert!(says_nothing(&page), "{page:?}");
+        }
+        assert_eq!(inbox.count("sign_in_code"), 0);
+    }
+}
+
 /// Somebody who has gone through all codes of the hour must not get to try the
 /// password without the owner hearing of it.
 #[tokio::test]
@@ -417,6 +446,8 @@ async fn networks_that_the_owner_has_used_are_known() {
     let owner = from("192.0.2.50", "phone");
     let signed_out = h.p.sign_out_from_alert(token, owner).await.unwrap();
     assert!(signed_out.is_some());
+    // That ends whatever began in the same second.
+    h.clock.advance(1);
     for (ip, expected) in [(HOME, false), ("192.0.2.1", true)] {
         ask_from(ip).await;
         assert_eq!(inbox.last().1, expected, "{ip}");
@@ -512,6 +543,62 @@ async fn only_the_places_of_the_thief_are_forgotten() {
             assert!(asks_for_code(&sign_in(who).await));
             assert_eq!(inbox.last().1, expected);
         }
+    }
+}
+
+/// Nor can the thief put them back with a copy of what the store had before, to
+/// get at the last codes of the hour.
+#[tokio::test]
+async fn a_network_that_was_forgotten_cannot_be_put_back() {
+    let (mut h, inbox) = site().await;
+    for who in [from(HOME, "laptop"), from(SOMEWHERE, "thief")] {
+        let f = begin(&h).await;
+        enter(&h, &f, "alice", PASSWORD, who.clone()).await;
+        let (code, _) = inbox.last();
+        assert!(is_in(&enter_code(&h, &f, &code, who).await));
+    }
+    let id = h.user.id;
+    let row = async |h: &H| h.raw.user(id).await.unwrap().unwrap();
+    let is_known = async |h: &H, ip: &str| {
+        let f = begin(h).await;
+        assert!(asks_for_code(
+            &enter(h, &f, "alice", PASSWORD, from(ip, "new")).await
+        ));
+        inbox.last().1
+    };
+    let before = row(&h).await;
+    assert!(is_known(&h, SOMEWHERE).await);
+    h.clock.advance(60);
+    let link = inbox.all.lock().last().unwrap().link.clone();
+    let token = link.split_once("?t=").unwrap().1;
+    let done = h.p.sign_out_from_alert(token, from(HOME, "laptop")).await;
+    assert!(done.unwrap().is_some());
+
+    for restart in [false, true] {
+        if restart {
+            h.p.authority = Arc::new(h.restarted());
+        }
+        h.clock.advance(60);
+        let good = row(&h).await;
+        let mut now = good.clone();
+        now.known_networks.extend(before.known_networks.clone());
+        h.raw.update_user(now).await.unwrap();
+        assert!(!is_known(&h, SOMEWHERE).await);
+        assert!(is_known(&h, KITCHEN).await);
+        // Or the whole account.
+        let mut old = before.clone();
+        old.version = row(&h).await.version;
+        h.raw.update_user(old).await.unwrap();
+        let codes = inbox.count("sign_in_code");
+        let f = begin(&h).await;
+        enter(&h, &f, "alice", PASSWORD, from(SOMEWHERE, "new")).await;
+        // Nobody can sign in with an older version, unless there was a restart.
+        let is_taken = inbox.count("sign_in_code") > codes;
+        assert_eq!(is_taken, restart);
+        assert!(!is_taken || !inbox.last().1);
+        let version = row(&h).await.version;
+        let good = User { version, ..good };
+        h.raw.update_user(good).await.unwrap();
     }
 }
 

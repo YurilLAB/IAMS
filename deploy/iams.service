@@ -23,7 +23,7 @@
 # Switch on LoadCredentialEncrypted= below, set master_key = "credential" under
 # [server] in iams.toml, start IAMS, and when it works, delete master.key.
 # Commands that need the key (audit verify, keys rotate, sign-records) then have
-# to be started like this:
+# to be started like this. Without that, root can start them as they are.
 #
 #   systemd-run --wait --pipe -p User=iams \
 #     -p LoadCredentialEncrypted=iams.master-key:/etc/iams/master-key.cred \
@@ -61,6 +61,9 @@ WorkingDirectory=/var/lib/iams
 # Passwords must not reach swap space or crash dumps.
 LimitMEMLOCK=infinity
 LimitCORE=0
+
+# As many connections as IAMS ever takes, and some files.
+LimitNOFILE=16384
 
 # No special powers, now or later. To listen on a port below 1024 without a
 # reverse proxy, set both of these to CAP_NET_BIND_SERVICE and remove
@@ -103,7 +106,8 @@ SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 # Kernels older than 5.13, and those without Landlock, limit files this way. If
 # yours has it (iams check-hardware), use "RestrictNamespaces=yes" instead and
-# remove @mount.
+# remove @mount, unless IAMS reaches its database through a socket file: then
+# this keeps all other sockets out of its sight.
 SystemCallFilter=@mount
 RestrictNamespaces=user mnt
 RestrictRealtime=yes

@@ -17,8 +17,9 @@
 //! * **Password hashes are encrypted** with a key that only it has.
 //! * **What it does is in the audit log**, whatever the server says.
 //!
-//! Tickets and grants are sealed with that key and kept by the server, so
-//! nothing is lost when either process restarts.
+//! Tickets and grants are sealed with that key and kept by the server. Those of
+//! people who are signed in outlast a restart, and those of a sign-in that is
+//! going on don't: nobody would know which of them had been used ([`restart`]).
 //!
 //! What remains is described in `docs/THREAT_MODEL.md`: an intruder can act as
 //! the people who sign in *while* they are in the server.
@@ -28,11 +29,15 @@ use std::net::IpAddr;
 use iams_audit::Bundle;
 use iams_core::UserId;
 use iams_core::breached::Near;
-use iams_core::model::{Browser, ChangeRequest, LastUse, OAuthClient, Opening, Role, User};
+use iams_core::model::{ChangeRequest, KnownDevice, LastUse, OAuthClient, Opening, Role, User};
 use iams_core::policy::PasswordProblem;
+use iams_crypto::Secret;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
 
+use crate::alert::Visitor;
+
+mod browsers;
 mod configured;
 pub mod decoy;
 mod guarded;
@@ -40,9 +45,11 @@ mod local;
 mod newest;
 pub mod records;
 mod repeated;
+mod restart;
 mod typed;
 mod unused;
 
+pub use browsers::fingerprint as device_fingerprint;
 pub use local::UNREADABLE;
 
 /// Why an application doesn't get tokens. Also for the log.
@@ -68,6 +75,7 @@ pub mod off {
 pub use configured::Configured;
 pub use guarded::GuardedStore;
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
+pub use restart::Journal;
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
 pub use unused::Counting;
 
@@ -293,6 +301,16 @@ pub struct Leak {
     pub id: String,
 }
 
+/// A code that is to be sent to somebody who has entered the right password.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailCode {
+    /// For the message, and nothing else.
+    #[serde(serialize_with = "typed::as_text")]
+    pub code: Secret,
+    /// The ticket for the password, which now waits for this code.
+    pub ticket: String,
+}
+
 /// An authenticator-app code was right.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TotpAccepted {
@@ -370,6 +388,31 @@ pub struct LinkClaims {
     pub k: String,
     /// When the event happened.
     pub t: u64,
+}
+
+/// What shows that it isn't just anybody who tries a password or code. Strangers
+/// have so many tries for an account, and those who show something have others,
+/// which strangers can't use up. The server can't have those by saying so: it only
+/// has what somebody has brought along.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shown {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// The cookie of a browser that the account may know.
+    Browser(String),
+    /// The access token that they are signed in with.
+    Token(String),
+    /// The link from an alert.
+    Link(String),
+}
+
+impl Shown {
+    /// By somebody who is about to sign in.
+    pub fn by(visitor: &Visitor) -> Self {
+        let cookie = visitor.device.clone();
+        cookie.map_or(Self::Nothing, Self::Browser)
+    }
 }
 
 /// Why a password is wrong that was tried on a decoy.
@@ -466,14 +509,14 @@ questions! {
     TypingKey = typing_key(challenge: String) -> String;
 
     /// Is this the password? Without a user the answer is no, and takes as long.
-    /// Wrong ones from new browsers don't use up what the owner has in others.
+    /// Wrong ones from strangers don't use up what the owner has, see [`Shown`].
     Password = check_password(
         user: Option<Box<User>>,
         which: Which,
         typed: Typed,
         flow: String,
         from: Option<String>,
-        browser: Browser,
+        shown: Shown,
     ) -> Checked;
 
     /// Is this the password, and will the other one do in its place?
@@ -483,6 +526,7 @@ questions! {
         or_previous: bool,
         typed: Typed,
         flow: String,
+        shown: Shown,
     ) -> Replacing;
 
     /// Is the password that was just checked on this part of a list?
@@ -511,11 +555,31 @@ questions! {
 
     /// Something to recognise the network by that this address belongs to, for
     /// this account only. Nobody else can tell which one it is.
-    NetworkMark = network_mark(user: UserId, address: String) -> Option<String>;
+    NetworkMark = network_mark(user: Box<User>, address: String) -> Option<String>;
 
     /// Is this the secret of an application? `derived` is what Argon2id makes of
     /// it (base64url).
     ClientSecret = check_client_secret(client: OAuthClient, derived: String) -> bool;
+
+    /// The password was right, but anybody can have it: make a code to send to
+    /// the owner of the account, and a ticket that waits for it.
+    MailCode = mail_code(user: Box<User>, ticket: String, flow: String) -> MailCode;
+
+    /// Check such a code. The answer is the ticket for the next step.
+    MailCodeTyped = check_mail_code(
+        user: Box<User>,
+        code: String,
+        ticket: String,
+        flow: String,
+    ) -> String;
+
+    /// The account is to know the browser with this fingerprint from now on. That
+    /// takes a complete sign-in. The answer is the signature to keep with it.
+    KnowBrowser = know_browser(user: Box<User>, fingerprint: String, proof: Proof) -> String;
+
+    /// Has the authority signed that the account knows this browser, and hasn't
+    /// it been forgotten since then?
+    IsKnownBrowser = is_known_browser(user: Box<User>, browser: KnownDevice) -> bool;
 
     /// Check a code from the user's authenticator app. `ticket` is for the
     /// password, if this is about signing in.
@@ -524,11 +588,16 @@ questions! {
         code: String,
         ticket: Option<String>,
         flow: String,
-        browser: Browser,
+        shown: Shown,
     ) -> TotpAccepted;
 
     /// Check a code from an app that is only being set up.
-    NewTotp = check_new_totp(user: Box<User>, sealed_seed: String, code: String) -> u64;
+    NewTotp = check_new_totp(
+        user: Box<User>,
+        sealed_seed: String,
+        code: String,
+        shown: Shown,
+    ) -> u64;
 
     /// Use up a recovery code.
     RecoveryCode = use_recovery_code(
@@ -536,7 +605,7 @@ questions! {
         code: String,
         ticket: String,
         flow: String,
-        browser: Browser,
+        shown: Shown,
     ) -> CodeUsed;
 
     /// Check a passkey, on its own or after a password.

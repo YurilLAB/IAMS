@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
 use iams_core::breached::{PasswordScreen, Screening};
-use iams_core::model::{Browser, ChangeRequest, OAuthClient, Opening, User};
+use iams_core::model::{ChangeRequest, OAuthClient, Opening, User};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy, PasswordProblem};
 use iams_core::{Clock, Store, StoreError, UserId};
@@ -28,7 +28,9 @@ use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
 use serde::{Deserialize, Serialize};
 
-use authority::{Authority, Checked, Leak, NewPassword, Proof, Refusal, Typed, Typing, Which};
+use authority::{
+    Authority, Checked, Leak, NewPassword, Proof, Refusal, Shown, Typed, Typing, Which,
+};
 use defence::NewBrowserCode;
 
 pub mod alert;
@@ -343,14 +345,14 @@ impl Provider {
         typed: Typed,
         flow: &str,
         from: Option<String>,
-        browser: Browser,
+        shown: Shown,
         turn: queue::Turn,
     ) -> Result<Result<Checked, String>, ProviderError> {
         let authority = self.authority.clone();
         let (user, flow) = (user.cloned().map(Box::new), flow.to_string());
         let answer = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            authority.check_password(user, Which::Current, typed, flow, from, browser)
+            authority.check_password(user, Which::Current, typed, flow, from, shown)
         });
         wrong_or(
             answer
@@ -368,13 +370,14 @@ impl Provider {
         or_previous: bool,
         typed: Typed,
         flow: &str,
+        shown: Shown,
     ) -> Result<Result<Replacement, String>, ProviderError> {
         // They are signed in, or have a link from an alert.
         let turn = self.password_turn(Some(user.id), None).await?;
         let (authority, list) = (self.authority.clone(), self.breached.clone());
         let (user, flow) = (Box::new(user.clone()), flow.to_string());
         let answer = tokio::task::spawn_blocking(move || {
-            let checked = authority.check_new_password(user, or_previous, typed, flow);
+            let checked = authority.check_new_password(user, or_previous, typed, flow, shown);
             // What follows is a question to somebody else.
             drop(turn);
             let checked = checked?;

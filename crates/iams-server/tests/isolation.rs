@@ -9,10 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileExt, MetadataExt, chown};
+use std::os::unix::fs::{FileExt, MetadataExt, chown, symlink};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use iams_mfa::{TotpConfig, totp};
 use iams_oidc::authority::TYPED_PASSWORD;
 use iams_server::keystore;
 use serde_json::{Value, json};
+use socket2::{Domain, Socket, Type};
 
 #[path = "common/old_kernel.rs"]
 mod old_kernel;
@@ -38,6 +39,7 @@ use ports::free_port;
 const PASSWORD: &str = "correct-horse-7f3a91c2e8";
 const NEW: &str = "replacement-phrase-c61e90d7";
 const LEAKED: &str = "sunshine and lollipops";
+const FORM: &str = "content-type: application/x-www-form-urlencoded\r\n";
 /// Nobody in particular.
 const ORDINARY_USER: u32 = 65534;
 
@@ -58,6 +60,12 @@ struct Site {
     as_root: bool,
     /// Start everything as if this kernel had no Landlock.
     old_kernel: bool,
+    /// How many files it can open.
+    files: Option<u32>,
+    /// The configuration file says just `data`.
+    relative_data: bool,
+    /// Instead of the folder with the configuration file.
+    started_in: Option<PathBuf>,
     /// Where Alice's mail arrives.
     inbox: Mutex<Inbox>,
 }
@@ -103,6 +111,9 @@ impl Site {
             env: BTreeMap::new(),
             as_root: false,
             old_kernel: false,
+            files: None,
+            relative_data: false,
+            started_in: None,
             inbox: Mutex::default(),
         };
         site.folder("");
@@ -149,7 +160,7 @@ impl Site {
     fn command(&self, args: &[&str]) -> Command {
         let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
         // There, relative names have to keep their meaning.
-        let data = if self.old_kernel {
+        let data = if self.old_kernel || self.relative_data {
             "data".into()
         } else {
             self.data()
@@ -187,6 +198,18 @@ impl Site {
         );
         let config = self.file("iams.toml", config);
         let program = Path::new(env!("CARGO_BIN_EXE_iams"));
+        let start = |program: &Path| {
+            let Some(files) = self.files else {
+                return Command::new(program);
+            };
+            let mut shell = Command::new("sh");
+            // It gets fewer than it may ask for.
+            let few = files / 4;
+            let limits = format!("ulimit -S -n {few} && ulimit -H -n {files}");
+            let limited = format!("{limits} && exec \"$0\" \"$@\"");
+            shell.args(["-c", &limited]).arg(program);
+            shell
+        };
         let mut command = if root() && !self.as_root {
             // It may be somewhere that only root can go. A link rather than a
             // copy: a file that was just written can be "busy".
@@ -196,14 +219,15 @@ impl Site {
                     .or_else(|_| fs::copy(program, &here).map(drop))
                     .unwrap();
             }
-            let mut c = Command::new(here);
+            let mut c = start(&here);
             c.uid(ORDINARY_USER).gid(ORDINARY_USER);
             c
         } else {
-            Command::new(program)
+            start(program)
         };
         command.args(args).arg("-c").arg(config);
-        command.current_dir(self.dir.path()).envs(&self.env);
+        let started_in = self.started_in.as_deref().unwrap_or(self.dir.path());
+        command.current_dir(started_in).envs(&self.env);
         for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
             command.env_remove(name).env_remove(name.to_lowercase());
         }
@@ -287,17 +311,16 @@ impl Site {
         self.sign_in_to("app", "iams:account", "alice", password, seed)
     }
 
-    /// Sign in as a browser does, with an authenticator-app code if there is a
-    /// seed. Returns an access token, or the page that says what is wrong.
-    fn sign_in_to(
+    /// The first page of a sign-in, in a browser that has the cookie `known`.
+    /// Returns what comes next, and the headers to go on with.
+    fn type_password(
         &self,
         client: &str,
         scope: &str,
         user: &str,
         password: &str,
-        seed: Option<&[u8]>,
-    ) -> Result<String, String> {
-        let form = "content-type: application/x-www-form-urlencoded\r\n";
+        known: &str,
+    ) -> (Reply, String) {
         let page = self.send(
             "GET",
             &format!(
@@ -310,7 +333,8 @@ impl Site {
             "",
         );
         let cookie = page.header("set-cookie").unwrap();
-        let headers = format!("cookie: {}\r\n{form}", cookie.split(';').next().unwrap());
+        let cookie = cookie.split(';').next().unwrap();
+        let headers = format!("cookie: {cookie}; {known}\r\n{FORM}");
         let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
         let key = b64::decode(between(&page.body, "data-key=\"", "\"")).unwrap();
         let challenge = between(&page.body, "data-for=\"", "\"");
@@ -318,6 +342,19 @@ impl Site {
         let sealed = seal(&key, TYPED_PASSWORD, challenge.as_bytes(), text.as_bytes());
         let sealed = b64::encode(sealed);
         let login = format!("pending={flow}&username={user}&sealed={sealed}");
+        (self.send("POST", "/login", &headers, &login), headers)
+    }
+
+    /// Sign in as a browser does, with an authenticator-app code if there is a
+    /// seed. Returns an access token, or the page that says what is wrong.
+    fn sign_in_to(
+        &self,
+        client: &str,
+        scope: &str,
+        user: &str,
+        password: &str,
+        seed: Option<&[u8]>,
+    ) -> Result<String, String> {
         let codes = || {
             let inbox = self.inbox.lock().unwrap().clone();
             let inbox = inbox.lock().unwrap();
@@ -327,7 +364,7 @@ impl Site {
                 .collect::<Vec<_>>()
         };
         let before = codes().len();
-        let mut done = self.send("POST", "/login", &headers, &login);
+        let (mut done, headers) = self.type_password(client, scope, user, password, "");
         if done.body.contains("/login/code") {
             // This browser forgets who it has been.
             let code = wait_for("code", || codes().get(before).cloned());
@@ -352,7 +389,7 @@ impl Site {
              &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
              &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
         );
-        let tokens = self.send("POST", "/token", form, &exchange).json();
+        let tokens = self.send("POST", "/token", FORM, &exchange).json();
         Ok(tokens["access_token"].as_str().unwrap().to_string())
     }
 
@@ -430,6 +467,8 @@ impl Running {
         self.signal("-TERM");
         assert!(self.ended().success(), "{}", self.log());
         gone(keeper);
+        // That would have been the end of the program as it is released.
+        assert!(!self.log().contains("panicked at"), "{}", self.log());
     }
 }
 
@@ -736,7 +775,7 @@ impl<F: Fn()> Drop for Afterwards<F> {
 }
 
 #[test]
-fn a_database_on_this_machine_is_reached_without_landlock() {
+fn a_database_on_this_machine_is_reached_through_its_socket() {
     let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
         eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
         return;
@@ -761,12 +800,27 @@ fn a_database_on_this_machine_is_reached_without_landlock() {
             unique()
         ),
     );
-    site.old_kernel = true;
     site.env.insert("DB".into(), local.into());
-    let running = site.start();
-    assert!(running.log().contains(PORTS), "{}", running.log());
-    site.sign_in(PASSWORD, None).unwrap();
-    running.stop();
+    for old_kernel in [true, false] {
+        site.old_kernel = old_kernel;
+        let running = site.start();
+        assert!(
+            !old_kernel || running.log().contains(PORTS),
+            "{}",
+            running.log()
+        );
+        site.sign_in(PASSWORD, None).unwrap();
+        running.stop();
+        // Other services are not there for it.
+        let (_, said) = site.run(&["check-isolation"]);
+        let what = "connect to other services through socket files";
+        assert_eq!(
+            said.matches(&format!("refused   {what}")).count(),
+            2,
+            "{said}"
+        );
+        assert!(said.contains(&format!("to services in {folder}")), "{said}");
+    }
 }
 
 #[test]
@@ -924,6 +978,19 @@ fn list_is_replaced(old_kernel: bool, limited: Option<&str>) {
     assert!(change());
 }
 
+/// In a container, there may be no folder for temporary files.
+#[test]
+fn the_check_works_without_temporary_files() {
+    let mut site = Site::new("", "");
+    site.start().stop();
+    site.env.insert("TMPDIR".into(), "/does/not/exist".into());
+    let (_, said) = site.run(&["check-isolation"]);
+    assert!(said.contains("key keeper:"), "{said}");
+    let left = fs::read_dir(site.path("data")).unwrap();
+    let mut names = left.map(|f| f.unwrap().file_name().into_string().unwrap());
+    assert!(!names.any(|n| n.starts_with("iams-attempt")));
+}
+
 #[test]
 fn an_intruder_gets_nowhere() {
     let attempts = |said: &str, verdict: &str| {
@@ -939,19 +1006,19 @@ fn an_intruder_gets_nowhere() {
     site.server = "isolation = \"off\"".into();
     let (ok, said) = site.run(&["check-isolation"]);
     assert!(!ok);
-    assert_eq!(attempts(&said, "POSSIBLE "), 20, "{said}");
+    assert_eq!(attempts(&said, "POSSIBLE "), 22, "{said}");
 
     site.server = String::new();
     let (ok, said) = site.run(&["check-isolation"]);
     if have_landlock(4) {
         assert!(ok, "{said}");
-        assert_eq!(attempts(&said, "refused  "), 20, "{said}");
+        assert_eq!(attempts(&said, "refused  "), 22, "{said}");
     }
     if have_own_root() {
         site.old_kernel = true;
         let (ok, said) = site.run(&["check-isolation"]);
         assert!(!ok);
-        assert_eq!(attempts(&said, "refused  "), 19, "{said}");
+        assert_eq!(attempts(&said, "refused  "), 21, "{said}");
         assert!(
             said.contains("  POSSIBLE  connect to other services\n"),
             "{said}"
@@ -1040,6 +1107,7 @@ fn start_with_a_socket(site: &Site) -> (Running, UnixStream) {
 #[test]
 fn an_alarm_is_on_record_when_nobody_reads_the_system_log() {
     let site = Site::new("", QUICK);
+    site.start().stop();
     let (ok, said) = site.run(&["decoy", "secret", "--place", "old-wiki"]);
     assert!(ok, "{said}");
     let secret = said.lines().find(|l| l.len() > 40 && !l.contains(' '));
@@ -1057,7 +1125,7 @@ fn an_alarm_is_on_record_when_nobody_reads_the_system_log() {
     running.signal("-TERM");
     let mut running = running;
     assert!(running.ended().success());
-    assert_eq!(site.count("system.stop", "success"), 1);
+    assert_eq!(site.count("system.stop", "success"), 2);
 }
 
 #[test]
@@ -1338,6 +1406,297 @@ fn what_an_older_version_left_is_signed_once() {
         running.stop();
         assert_eq!(site.count("system.records_signed", "success"), 2);
     }
+}
+
+/// More of them than the server can open files, from many addresses.
+#[test]
+fn requests_that_never_end_keep_nobody_out() {
+    let mut site = Site::new("admin_bind = \"127.0.0.1:0\"", QUICK);
+    site.files = Some(256);
+    let running = site.start();
+    let began = Instant::now();
+    let mut open = Vec::new();
+    for i in 0..600 {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let from = SocketAddr::from(([127, 0, 1, (i % 200) as u8], 0));
+        socket.bind(&from.into()).unwrap();
+        let to = SocketAddr::from(([127, 0, 0, 1], site.port));
+        socket.connect(&to.into()).unwrap();
+        let mut stream = TcpStream::from(socket);
+        let half = match i % 2 {
+            0 => "GET /healthz HTTP/1.1\r\nhost: x\r\n".into(),
+            _ => format!("POST /token HTTP/1.1\r\nhost: x\r\n{FORM}content-length: 9\r\n\r\nhalf"),
+        };
+        let _ = stream.write_all(half.as_bytes());
+        open.push(stream);
+        if i % 100 == 99 {
+            site.sign_in(PASSWORD, None).unwrap();
+        }
+    }
+    // Nobody had to wait until their time was up.
+    assert!(began.elapsed() < Duration::from_secs(50));
+    let files = || {
+        let all = fs::read_dir(format!("/proc/{}/fd", running.child.id()));
+        all.unwrap().count()
+    };
+    assert!((100..256).contains(&files()), "{}", files());
+    // Nor can they keep the server from ending.
+    let asked = Instant::now();
+    running.stop();
+    assert!(asked.elapsed() < Duration::from_secs(15));
+}
+
+/// The README shows these commands as they are typed on the server: by root.
+/// The service runs as somebody else, and has to be able to go on.
+#[test]
+fn commands_of_root_leave_the_files_to_the_service() {
+    if !root() {
+        return;
+    }
+    let mut site = Site::new("", QUICK);
+    site.start().stop();
+    tamper(&site, |store| {
+        the(store, "clients").remove("card").unwrap();
+    });
+    let elsewhere = tempfile::tempdir().unwrap();
+    for args in [
+        &["sign-records", "--accept"][..],
+        &["keys", "rotate"],
+        &["enable-account", "alice"],
+        &["decoy", "secret", "--place", "wiki"],
+        &["decoy", "accounts"],
+        &["audit", "verify"],
+    ] {
+        site.as_root = true;
+        let (ok, said) = site.run(args);
+        assert!(ok, "{said}");
+        site.as_root = false;
+        let mut folders = vec![site.data()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let owner = fs::metadata(&path).unwrap().uid();
+                assert_eq!(owner, ORDINARY_USER, "{args:?}: {}", path.display());
+                if path.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+    }
+    site.start().stop();
+
+    // Whoever has taken over the service points root to a folder of root's.
+    let signing = site.path("data/signing");
+    fs::remove_dir_all(&signing).unwrap();
+    symlink(elsewhere.path(), &signing).unwrap();
+    std::os::unix::fs::lchown(&signing, Some(ORDINARY_USER), None).unwrap();
+    site.as_root = true;
+    let (ok, said) = site.run(&["keys", "rotate"]);
+    assert!(!ok, "{said}");
+    fs::remove_file(&signing).unwrap();
+    fs::rename(site.data(), site.path("away")).unwrap();
+    symlink(elsewhere.path(), site.data()).unwrap();
+    std::os::unix::fs::lchown(site.data(), Some(ORDINARY_USER), None).unwrap();
+    fs::copy(
+        site.path("away/master.key"),
+        elsewhere.path().join("master.key"),
+    )
+    .unwrap();
+    for args in [&["keys", "rotate"][..], &["sign-records", "--accept"]] {
+        let (ok, said) = site.run(args);
+        assert!(!ok, "{said}");
+    }
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+}
+
+/// A command with the wrong configuration file, or in the wrong place, would
+/// otherwise make up a second installation, and say that all is well.
+#[test]
+fn only_the_server_makes_keys() {
+    let site = Site::new("", QUICK);
+    let commands = [
+        &["sign-records", "--accept"][..],
+        &["keys", "rotate"],
+        &["enable-account", "alice"],
+        &["decoy", "secret", "--place", "wiki"],
+        &["decoy", "accounts"],
+        &["audit", "verify"],
+    ];
+    for args in commands {
+        let (ok, said) = site.run(args);
+        assert!(!ok && said.contains("no data folder at"), "{args:?} {said}");
+        assert!(!site.data().exists(), "{args:?}");
+    }
+    // As systemd creates it.
+    site.folder("data");
+    for args in commands {
+        let (ok, said) = site.run(args);
+        assert!(!ok && said.contains("no keys in"), "{args:?} {said}");
+        assert_eq!(fs::read_dir(site.data()).unwrap().count(), 0, "{args:?}");
+    }
+    site.start().stop();
+    assert!(site.run(&["audit", "verify"]).0);
+    // Somebody has taken the log away, or what was in it.
+    let log = site.path("data/audit.jsonl");
+    let before = fs::read(&log).unwrap();
+    fs::write(&log, "").unwrap();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(!ok && said.contains("nothing in"), "{said}");
+    fs::remove_file(&log).unwrap();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(!ok && said.contains("audit.jsonl"), "{said}");
+    assert!(!log.exists());
+    site.file("data/audit.jsonl", before);
+    assert!(site.run(&["audit", "verify"]).0);
+}
+
+/// Where the server is started from makes no difference, except for those who
+/// have their data there already.
+#[test]
+fn a_relative_data_folder_belongs_to_the_configuration_file() {
+    let mut site = Site::new("", QUICK);
+    site.relative_data = true;
+    let elsewhere = site.folder("elsewhere");
+    site.started_in = Some(elsewhere.clone());
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    assert!(!running.log().contains("data_dir"), "{}", running.log());
+    running.stop();
+    assert!(site.data().join("audit.jsonl").exists() && !elsewhere.join("data").exists());
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok && !said.contains("data_dir"), "{said}");
+
+    // Up to v0.2 they would have ended up there.
+    fs::rename(site.data(), elsewhere.join("data")).unwrap();
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    let advice = format!("write data_dir = {:?}", elsewhere.join("data"));
+    assert!(running.log().contains(&advice), "{}", running.log());
+    running.stop();
+    assert!(!site.data().exists());
+    // A folder without a log has never been used.
+    site.folder("data");
+    site.file("data/master.key", "x");
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok && said.contains(&advice), "{said}");
+    fs::remove_dir_all(site.data()).unwrap();
+    // Following the advice changes nothing but the message.
+    fs::rename(elsewhere.join("data"), site.data()).unwrap();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok && !said.contains("data_dir"), "{said}");
+}
+
+/// Up to v0.2, the store alone said which browsers an account knows.
+#[test]
+fn known_browsers_stay_known_after_an_update() {
+    let (smtp, _) = mail_server();
+    let site = Site::new("", &format!("{QUICK}\n{}", email(smtp)));
+    site.start().stop();
+    // A browser is known by its cookie, and the store has a fingerprint of it.
+    let is_known = |cookie: &str| {
+        let cookie = format!("iams_device={cookie}");
+        let (page, _) = site.type_password("app", "iams:account", "alice", PASSWORD, &cookie);
+        page.header("location").is_some()
+    };
+    let mut id = String::new();
+    tamper(&site, |store| {
+        id = the(store, "users")["id"].as_str().unwrap().into()
+    });
+    let before = |cookie: &str| {
+        let fingerprint = iams_crypto::hash::fingerprint(&format!("iams-device:{id}:{cookie}"));
+        json!({ "fingerprint": fingerprint, "last_seen": now() })
+    };
+    let mark = site.path("data/records.signed");
+    let signed = "The records in the store are signed.\n";
+    let put = |cookies: &[&str]| {
+        tamper(&site, |store| {
+            let known: Vec<_> = cookies.iter().map(|c| before(c)).collect();
+            the(store, "users")["known_devices"] = known.into();
+        });
+    };
+    put(&["mine", "my-phone"]);
+    fs::write(&mark, signed).unwrap();
+    let running = site.start();
+    assert!(
+        running.log().contains("signed 2 browser(s)"),
+        "{}",
+        running.log()
+    );
+    assert!(is_known("mine") && is_known("my-phone") && !is_known("another"));
+    running.stop();
+    assert_eq!(site.count("system.browsers_signed", "success"), 1);
+
+    // An interrupted start goes on.
+    put(&["mine"]);
+    fs::write(
+        &mark,
+        format!("{signed}Signing which browsers the accounts know.\n"),
+    )
+    .unwrap();
+    let running = site.start();
+    assert!(is_known("mine"));
+    running.stop();
+    assert_eq!(site.count("system.browsers_signed", "success"), 2);
+
+    // Never again. Without the file, signed ones show that it was done.
+    for forget in [false, true] {
+        tamper(&site, |store| {
+            let known = the(store, "users")["known_devices"].as_array_mut().unwrap();
+            known.push(before("planted"));
+        });
+        if forget {
+            fs::write(&mark, signed).unwrap();
+        }
+        let running = site.start();
+        assert!(!is_known("planted") && is_known("mine"));
+        running.stop();
+    }
+    // Not even if hers are gone.
+    put(&["planted"]);
+    let running = site.start();
+    assert!(!is_known("planted"));
+    running.stop();
+    assert_eq!(site.count("system.browsers_signed", "success"), 2);
+}
+
+/// The store counts wrong passwords too, but whoever can write to it can also
+/// make it forget them.
+#[test]
+fn a_restart_gives_no_new_guesses() {
+    let site = Site::new("", &format!("{QUICK}\nrate_limit_per_minute = 0"));
+    let forget = |store: &mut Value| {
+        let user = the(store, "users");
+        user["failed_logins"] = json!(0);
+        user["locked_until"] = Value::Null;
+    };
+    let refused = || site.count("system.keeper_alarm", "denied");
+    let mut running = site.start();
+    let mut wrong = 0;
+    while refused() == 0 {
+        for _ in 0..5 {
+            site.sign_in("wrong", None).unwrap_err();
+        }
+        wrong += 5;
+        assert!(wrong < 100, "without end");
+        // The whole machine stops.
+        for pid in [running.child.id(), running.keeper()] {
+            let sent = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            assert!(sent.unwrap().success());
+        }
+        running.ended();
+        tamper(&site, forget);
+        running = site.start();
+    }
+    // Ten were checked and ten refused, as without a restart.
+    assert_eq!(wrong, 25);
+    site.sign_in(PASSWORD, None).unwrap_err();
+    running.stop();
+    // Nobody can read there what was tried.
+    let guesses = fs::read_to_string(site.path("data/guesses")).unwrap();
+    assert!(
+        guesses.contains("Refused") && !guesses.contains("wrong"),
+        "{guesses}"
+    );
 }
 
 #[test]
@@ -2140,6 +2499,58 @@ fn a_change_that_takes_two_administrators() {
 }
 
 /// After a break-in, one line signs everybody out.
+/// Whoever has created accounts in the name of an administrator keeps a request
+/// open while IAMS is stopped, so that it takes longer than others may wait
+/// before they kill it. The administrator hears of the accounts before that.
+#[test]
+fn new_accounts_are_told_before_the_last_request_ends() {
+    let (smtp, inbox) = mail_server();
+    let settings = format!(
+        "{QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n{}",
+        email(smtp)
+    );
+    let mut site = Site::new("", &settings);
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"staff\"\npermissions = [\"iams:users:write\"]\n\
+         [[tenants.users]]\nusername = \"helen\"\nemail = \"helen@acme.example\"\n\
+         password_hash = \"{}\"\nroles = [\"staff\"]\n\
+         [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+         redirect_uris = [\"http://localhost:9/cb\"]\n\
+         scopes = [\"openid\", \"iams:admin\"]\n",
+        hash.unwrap()
+    );
+    let mut running = site.start();
+    let token = site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None);
+    let token = token.unwrap();
+    let headers = format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n");
+    for name in ["one", "two", "three"] {
+        let account = json!({ "username": name }).to_string();
+        let made = site.send("POST", "/admin/v1/users", &headers, &account);
+        assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
+    }
+    let is_told = |what: &str| {
+        let what = format!("created {what}");
+        let all = inbox.lock().unwrap();
+        all.iter().any(|m| m.replace("=\n", "").contains(&what))
+    };
+    wait_for("the first one", || is_told("the account one").then_some(()));
+
+    let mut held = TcpStream::connect(("127.0.0.1", site.port)).unwrap();
+    let start = format!("POST /token HTTP/1.1\r\nhost: x\r\n{FORM}content-length: 9\r\n\r\n");
+    held.write_all(start.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    running.signal("-TERM");
+    wait_for("the others", || is_told("2 more accounts").then_some(()));
+    // Nobody has closed it yet.
+    let moment = Duration::from_millis(50);
+    held.set_read_timeout(Some(moment)).unwrap();
+    let answer = held.read(&mut [0]).map_err(|e| e.kind());
+    assert_eq!(answer, Err(ErrorKind::WouldBlock), "{}", running.log());
+    drop(held);
+    assert!(running.ended().success(), "{}", running.log());
+}
+
 #[test]
 fn everybody_can_be_signed_out_with_a_setting() {
     let mut site = Site::new("", QUICK);

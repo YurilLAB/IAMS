@@ -32,6 +32,13 @@ pub fn is_strong_enough(memory_kib: u32, iterations: u32) -> bool {
     enough.any(|(m, t)| memory_kib >= *m && iterations >= *t)
 }
 
+/// Whether a hash was made with settings that are weaker than that. Whoever gets
+/// hold of it can try passwords faster.
+pub fn is_weak(phc: &str) -> bool {
+    let params = PasswordHash::new(phc).and_then(|hash| Params::try_from(&hash));
+    !params.is_ok_and(|p| is_strong_enough(p.m_cost(), p.t_cost()))
+}
+
 /// Lets so many threads hash at a time, while the others wait: each hash takes
 /// a lot of memory, and anybody may send passwords.
 ///

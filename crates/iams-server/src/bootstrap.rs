@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use iams_audit::{AuditError, AuditLog, Event, Outcome};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
+use iams_core::password::is_weak;
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
 use iams_oidc::authority::{Authority, Proof, Refusal};
 
@@ -233,6 +234,11 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             .map(|d| validate::display_text("display_name", d))
             .transpose()?;
         user.password_hash = u.password_hash.clone();
+        if u.password_hash.as_deref().is_some_and(is_weak) {
+            tracing::warn!(tenant = %slug, user = %username,
+                "the password hash in the configuration file is a weak one; it gets replaced when \
+                 this user signs in, but not in the file");
+        }
         user.for_emergencies = u.for_emergencies;
         user.roles = roles;
         let user = authority.change_user(None, Box::new(user), Proof::Setup)?;

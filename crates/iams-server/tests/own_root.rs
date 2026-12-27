@@ -24,6 +24,7 @@ mod linux {
     use std::fs::{self, File};
     use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt, chown, symlink};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -39,6 +40,10 @@ mod linux {
 
     type Case = (&'static str, fn(PathBuf));
     const CASES: &[Case] = &[
+        (
+            "only_the_database_can_be_reached",
+            only_the_database_can_be_reached,
+        ),
         ("only_what_is_needed_is_there", only_what_is_needed_is_there),
         ("names_keep_their_meaning", names_keep_their_meaning),
         ("disks_below_a_folder", disks_below_a_folder),
@@ -71,20 +76,26 @@ mod linux {
         {
             users.push(None);
         }
-        old_kernel::hide_landlock();
         let mut failed = 0;
-        for user in users {
-            for (name, _) in CASES {
-                let who = if user.is_some() || !root() {
-                    "a user"
-                } else {
-                    "root"
-                };
-                let ok = run(name, user);
-                println!("{name} as {who}: {}", if ok { "ok" } else { "FAILED" });
-                failed += u32::from(!ok);
+        let mut try_all = |cases: &[Case], kernel: &str| {
+            for user in &users {
+                for (name, _) in cases {
+                    let who = if user.is_some() || !root() {
+                        "a user"
+                    } else {
+                        "root"
+                    };
+                    let ok = run(name, *user);
+                    let ok = if ok { "ok" } else { "FAILED" };
+                    println!("{name} as {who}{kernel}: {ok}");
+                    failed += u32::from(ok != "ok");
+                }
             }
-        }
+        };
+        // Landlock leaves out services, so one goes with the other.
+        try_all(&CASES[..1], " with Landlock");
+        old_kernel::hide_landlock();
+        try_all(CASES, "");
         assert_eq!(failed, 0, "failed");
     }
 
@@ -123,6 +134,7 @@ mod linux {
             powers: true,
             files: true,
             connections: false,
+            services: true,
             calls: true,
         };
         assert_eq!(confine(needs).unwrap(), all);
@@ -198,6 +210,29 @@ mod linux {
             );
         }
         assert_eq!(names("/dev"), ["null".into()].into());
+    }
+
+    fn only_the_database_can_be_reached(home: PathBuf) {
+        let [database, other] = ["database", "other"].map(|d| home.join(d));
+        let services = [&database, &other].map(|folder| {
+            fs::create_dir(folder).unwrap();
+            UnixListener::bind(folder.join("socket")).unwrap()
+        });
+        fs::create_dir("lists").unwrap();
+        fs::write("lists/file", "text").unwrap();
+        let limits = confine(&Needs {
+            services: vec![database.clone()],
+            ..needs(&[&home.join("lists")], &[])
+        });
+        let limits = limits.unwrap();
+        assert!(limits.files && limits.calls);
+        // On older kernels there may be services that have no file.
+        assert!(limits.services || !limits.connections);
+        UnixStream::connect(database.join("socket")).unwrap();
+        let refused = UnixStream::connect(other.join("socket"));
+        assert_eq!(failure(refused), ErrorKind::NotFound);
+        assert_eq!(fs::read("lists/file").unwrap(), b"text");
+        drop(services);
     }
 
     fn names_keep_their_meaning(home: PathBuf) {

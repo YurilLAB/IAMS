@@ -609,12 +609,12 @@ impl Keeper {
 mod tests {
     use super::*;
     use iams_core::UserId;
-    use iams_core::model::{Browser, User};
+    use iams_core::model::User;
     use iams_core::password::PasswordHasher;
     use iams_crypto::{Algorithm, jwt};
     use iams_oidc::ProviderConfig;
     use iams_oidc::authority::records::is_genuine;
-    use iams_oidc::authority::{Proof, Rules, Which};
+    use iams_oidc::authority::{Proof, Rules, Shown, Which};
     use std::num::NonZeroUsize;
 
     const ISSUER: &str = "https://id.example.com";
@@ -629,6 +629,7 @@ mod tests {
         KeySettings {
             data_dir: dir.path().join("data"),
             master_key: None,
+            may_make_keys: true,
             signing_alg: Algorithm::ES256,
             audit_fsync: false,
             rules: Rules::new(&ProviderConfig::new(ISSUER), false, None),
@@ -757,7 +758,7 @@ mod tests {
                 password.into(),
                 "f".into(),
                 None,
-                Browser::New,
+                Shown::Nothing,
             )
         };
         assert!(check("a password").is_ok());
@@ -831,10 +832,15 @@ mod tests {
         let same = Keeper::open(second).unwrap();
         let (stranger, _dir) = keeper();
         let asks = |k: &Keeper| -> Arc<dyn Authority> { k.authority.clone() };
-        let challenge = asks(&one).challenge().unwrap();
-        let key = |k: &Keeper| asks(k).typing_key(challenge.clone());
-        assert_eq!(key(&one).unwrap(), key(&same).unwrap());
-        assert!(key(&stranger).is_err());
+        let early = asks(&one).challenge().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let late = asks(&one).challenge().unwrap();
+        let key = |k: &Keeper, challenge: &str| asks(k).typing_key(challenge.into());
+        assert_eq!(key(&one, &late).unwrap(), key(&same, &late).unwrap());
+        assert!(key(&stranger, &late).is_err());
+        // For all it knows, somebody has used that one before it started.
+        assert!(key(&one, &early).is_ok());
+        assert_eq!(key(&same, &early).unwrap_err(), Refusal::Expired);
     }
 
     /// The keeper never signs a text that somebody hands to it, and its public

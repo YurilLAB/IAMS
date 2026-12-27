@@ -12,7 +12,8 @@
 //! should have saved, and gets another chance.
 //!
 //! All of this is forgotten when the process ends, but the audit log says who
-//! was disabled or signed out, who lost a role and which application got a new
+//! was disabled or signed out, whose links in older alerts are worthless, who
+//! lost a role, whose browsers were forgotten and which application got a new
 //! secret. It doesn't say which password was replaced or which passkey removed:
 //! after the store was restored from a backup, their owners may have no other.
 
@@ -57,6 +58,9 @@ struct Taken {
     serial: u64,
     disabled: bool,
     signed_out: u64,
+    links_cut: u64,
+    /// Larger than what any browser from before was signed for.
+    browsers_since: u64,
     roles: BTreeSet<RoleId>,
 }
 
@@ -68,6 +72,8 @@ impl Taken {
         }
         left.roles.retain(|r| !self.roles.contains(r));
         left.tokens_valid_after = left.tokens_valid_after.max(self.signed_out);
+        left.alert_links_after = left.alert_links_after.max(self.links_cut);
+        left.browsers_since = left.browsers_since.max(self.browsers_since);
         left
     }
 }
@@ -129,6 +135,10 @@ impl Newest {
             } else if is(change, Change::SignedOut) {
                 // Including tokens of that very second.
                 (taken.signed_out, taken.serial) = (record.ts.saturating_add(1), serial);
+            } else if is(change, Change::LinksCut) {
+                (taken.links_cut, taken.serial) = (record.ts, serial);
+            } else if is(change, Change::BrowsersForgotten) {
+                (taken.browsers_since, taken.serial) = (serial, serial);
             } else if let Some(role) = role(Change::ROLE_TAKEN) {
                 taken.roles.insert(role);
                 taken.serial = serial;
@@ -235,6 +245,14 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     new.roles = kept.chain(given).copied().collect();
     new.tokens_valid_after = new.tokens_valid_after.max(newer.tokens_valid_after);
     new.alert_links_after = new.alert_links_after.max(newer.alert_links_after);
+    if new.browsers_since != before.browsers_since {
+        // Forgotten once more.
+        new.browsers_since = newer.browsers_since.saturating_add(1);
+    } else if newer.browsers_since != before.browsers_since {
+        new.browsers_since = newer.browsers_since;
+        new.known_devices.clone_from(&newer.known_devices);
+        new.known_networks.clone_from(&newer.known_networks);
+    }
 
     let seed = |u: &User| u.mfa.totp.as_ref().map(|t| t.sealed_secret.clone());
     if seed(&new) == seed(before) && seed(&new) != seed(newer) {
@@ -331,9 +349,13 @@ mod tests {
         let gone = now(vec![
             account(6, &[Change::Disabled, Change::RoleTaken(helpdesk)]),
             account(7, &[Change::SignedOut]),
+            account(8, &[Change::LinksCut]),
+            account(9, &[Change::BrowsersForgotten]),
         ]);
         assert_eq!(gone.status, UserStatus::Disabled);
         assert_eq!(gone.roles, [auditor].into());
+        assert_eq!(gone.alert_links_after, 102);
+        assert_eq!(gone.browsers_since, 9);
         assert_eq!(
             gone.tokens_valid_after, 102,
             "after the second of the event"
@@ -449,6 +471,30 @@ mod tests {
         let ids = more.mfa.passkeys.iter().map(|p| &*p.credential_id);
         assert_eq!(ids.collect::<Vec<_>>(), ["two", "three"]);
         assert_eq!(more.tokens_valid_after, 50);
+
+        // Browsers that both, one or none of them had forgotten.
+        let with = |user: &User, since: u64, browser: &str| {
+            let mut user = user.clone();
+            user.browsers_since = since;
+            user.known_devices.clear();
+            user.remember_device(browser, 1);
+            user.known_networks.clear();
+            user.remember_network(browser, 1);
+            user
+        };
+        let (before, newer) = (with(&before, 3, "old"), with(&newer, 8, "new"));
+        let none = on_top_of(&newer, &before, with(&before, 3, "old"));
+        assert_eq!(none.browsers_since, 8);
+        assert_eq!(none.known_devices, newer.known_devices);
+        assert_eq!(none.known_networks, newer.known_networks);
+        let after = with(&before, 4, "newest");
+        let both = on_top_of(&newer, &before, after.clone());
+        assert_eq!(both.browsers_since, 9);
+        assert_eq!(both.known_devices, after.known_devices);
+        assert_eq!(both.known_networks, after.known_networks);
+        let mut newer = newer;
+        newer.browsers_since = 3;
+        assert_eq!(on_top_of(&newer, &before, after).browsers_since, 4);
         assert_eq!(more.password_hash, newer.password_hash);
         assert_eq!(more.previous_password, newer.previous_password);
         assert_eq!(more.card, newer.card);

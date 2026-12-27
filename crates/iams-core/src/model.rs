@@ -92,6 +92,12 @@ pub struct KnownDevice {
     pub fingerprint: String,
     /// Unix time.
     pub last_seen: u64,
+    /// The authority's, for this account and browser, and for its
+    /// [`User::browsers_since`]. It only signs what somebody uses who has shown
+    /// all that it takes to sign in, so nobody else can add one. Networks have
+    /// none: nobody else can make up their fingerprints.
+    #[serde(default)]
+    pub signature: String,
 }
 
 /// Note that it was used. Returns whether it was already known, and whether
@@ -113,6 +119,7 @@ fn note_use(known: &mut Vec<KnownDevice>, fingerprint: &str, now: u64) -> (bool,
     known.push(KnownDevice {
         fingerprint: fingerprint.to_string(),
         last_seen: now,
+        signature: String::new(),
     });
     (false, true)
 }
@@ -383,6 +390,11 @@ pub struct User {
     /// Links in security alerts sent before this Unix time no longer work.
     #[serde(default)]
     pub alert_links_after: u64,
+    /// Changes whenever [`User::known_devices`] and [`User::known_networks`] are
+    /// forgotten. Those from before are for another number, and don't count any
+    /// more.
+    #[serde(default)]
+    pub browsers_since: u64,
     /// Passwords tried through such links.
     #[serde(default)]
     pub link_proofs: LinkProofs,
@@ -444,6 +456,7 @@ impl User {
             known_networks: Vec::new(),
             previous_password: None,
             alert_links_after: 0,
+            browsers_since: 0,
             link_proofs: LinkProofs::default(),
             for_emergencies: false,
             enabled_at: 0,
@@ -538,6 +551,15 @@ impl User {
     /// The same for the network it was in.
     pub fn remember_network(&mut self, fingerprint: &str, now: u64) -> (bool, bool) {
         note_use(&mut self.known_networks, fingerprint, now)
+    }
+
+    /// Forget every browser but the one with this fingerprint, and all networks.
+    pub fn forget_places_but(&mut self, fingerprint: Option<&str>) {
+        self.known_devices
+            .retain(|d| Some(d.fingerprint.as_str()) == fingerprint);
+        self.known_networks.clear();
+        // The authority puts a number here that there has never been.
+        self.browsers_since = self.browsers_since.saturating_add(1);
     }
 
     /// Whether this is an ordinary account that is on, and that nobody seems to
@@ -842,11 +864,9 @@ pub enum LoginStage {
         user_id: UserId,
         /// As in [`LoginStage::SecondFactor`].
         password_at: u64,
-        /// As in [`LoginStage::SecondFactor`].
+        /// As in [`LoginStage::SecondFactor`]. It is good for nothing without
+        /// the code, which only the authority can compare.
         ticket: String,
-        /// Fingerprint of the code together with the flow cookie, which isn't
-        /// stored anywhere. The code alone would be too easy to find.
-        code: String,
     },
     /// A password was entered in a new browser during an attack, and nobody says
     /// whether it was right; waiting for whatever comes after that.
@@ -857,8 +877,9 @@ pub enum LoginStage {
         password_at: u64,
         /// As in [`LoginStage::SecondFactor`], if there is a way to go on.
         ticket: Option<String>,
-        /// As in [`LoginStage::EmailCode`], if one was sent.
-        code: Option<String>,
+        /// Whether what comes next is the code that was sent by e-mail.
+        #[serde(default)]
+        by_mail: bool,
         /// Passwords entered so far. Whoever goes back to enter another one
         /// doesn't start from nothing.
         tries: u32,
@@ -1198,7 +1219,7 @@ mod tests {
             user_id: ticket.map(|_| UserId::generate()),
             password_at: 5,
             ticket: ticket.map(Into::into),
-            code: ticket.map(Into::into),
+            by_mail: ticket.is_some(),
             tries: 1,
         };
         let at = |stage, attempts| PendingAuthorization {
@@ -1224,7 +1245,6 @@ mod tests {
             user_id: UserId::generate(),
             password_at: 5,
             ticket: String::new(),
-            code: String::new(),
         };
         let steps = [
             at(LoginStage::Password, 0).progress(),

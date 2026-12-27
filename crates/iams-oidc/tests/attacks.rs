@@ -20,7 +20,7 @@ use iams_mfa::totp;
 use iams_oidc::PasskeyPolicy;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, Visitor};
 use iams_oidc::authority::decoy::{Decoys, Place};
-use iams_oidc::authority::{DECOY_BUT_RIGHT, Refusal, Sender, TYPED_PASSWORD, Typing};
+use iams_oidc::authority::{DECOY_BUT_RIGHT, Refusal, Sender, TOO_MANY, TYPED_PASSWORD, Typing};
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::bearer::{BearerError, Presented};
 use iams_oidc::defence::{Entered, NewBrowserCode, sign};
@@ -306,16 +306,17 @@ async fn the_store_does_not_give_the_code_away() {
     enter(&h, &f, "alice", PASSWORD, from(HOME, "laptop")).await;
     let code = inbox.code();
     let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
-    let LoginStage::EmailCode { code: kept, .. } = &pending.stage else {
-        panic!("{pending:?}");
-    };
+    assert!(matches!(pending.stage, LoginStage::EmailCode { .. }));
     let all = serde_json::to_string(&pending).unwrap();
     assert!(!all.contains(&code) && !all.contains(&f.cookie));
-    for guess in [code.clone(), format!("iams-email-code::{code}")] {
-        assert_ne!(*kept, hash::fingerprint(&guess));
-    }
     let with_cookie = format!("iams-email-code:{}:{code}", f.cookie);
-    assert_eq!(*kept, hash::fingerprint(&with_cookie));
+    for guess in [
+        code.clone(),
+        format!("iams-email-code::{code}"),
+        with_cookie,
+    ] {
+        assert!(!all.contains(&hash::fingerprint(&guess)));
+    }
 }
 
 #[tokio::test]
@@ -425,6 +426,60 @@ async fn strangers_cannot_lock_the_owner_out() {
     }
     let r = try_it(&h, "alice", PASSWORD, from(HOME, "home")).await;
     assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
+}
+
+/// What strangers have tried still counts after a restart, but not against her.
+#[tokio::test]
+async fn restarts_do_not_keep_the_owner_out() {
+    let (mut h, _inbox) = site(NewBrowserCode::Never).await;
+    assert!(is_in(
+        &try_it(&h, "alice", PASSWORD, from(HOME, "home")).await
+    ));
+    for _ in 0..4 {
+        for _ in 0..12 {
+            try_it(&h, "alice", "wrong", from(SOMEWHERE, "")).await;
+        }
+        h.clock.advance(1);
+        h.p.authority = Arc::new(h.restarted());
+        let r = try_it(&h, "alice", PASSWORD, from(SOMEWHERE, "")).await;
+        assert_eq!(says(&r), MSG_BAD_CREDENTIALS);
+        assert!(is_in(
+            &try_it(&h, "alice", PASSWORD, from(HOME, "home")).await
+        ));
+    }
+}
+
+/// The key keeper gives strangers only so many tries, too. They come to the end of
+/// them if an administrator lifts one lockout after the other.
+#[tokio::test]
+async fn what_strangers_use_up_is_not_the_owners() {
+    let (h, _inbox) = site(NewBrowserCode::Never).await;
+    let secret = with_app(&h).await;
+    let sign_in = async |who: Visitor| {
+        h.clock.advance(30);
+        let f = begin(&h).await;
+        let r = enter(&h, &f, "alice", PASSWORD, who.clone()).await;
+        if !matches!(r, LoginOutcome::SecondFactorForm { .. }) {
+            return r;
+        }
+        let code = totp::code_at(&secret, h.p.now(), &h.p.config.totp);
+        enter_second(&h, &f, &code, who).await
+    };
+    assert!(is_in(&sign_in(from(HOME, "home")).await));
+    for _ in 0..3 {
+        for _ in 0..5 {
+            try_it(&h, "alice", "wrong", from(SOMEWHERE, "")).await;
+        }
+        let now = h.p.now();
+        change(&h, |u| u.unlock(now)).await;
+        h.clock.advance(1);
+    }
+    assert_eq!(
+        says(&sign_in(from(SOMEWHERE, "")).await),
+        MSG_BAD_CREDENTIALS
+    );
+    assert_eq!(last_reason(&h), TOO_MANY);
+    assert!(is_in(&sign_in(from(HOME, "home")).await));
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,6 +1140,75 @@ async fn an_attack_does_not_find_out_which_passwords_are_right() {
         let story = whole_story(&h, name, PASSWORD, &address(200)).await;
         assert_eq!(story, nobody, "{name}, locked");
     }
+}
+
+/// The page after the password is open while the server starts again. What lies
+/// behind a right password doesn't count after that, but nobody hears of it.
+#[tokio::test]
+async fn a_restart_does_not_say_which_passwords_were_right() {
+    let (mut h, inbox) = site(NewBrowserCode::Always).await;
+    passkeys_are_on(&mut h).await;
+    attack(&h).await;
+    let key = Authenticator::new(ISSUER);
+    let mut stories = Vec::new();
+    let mut secret = None;
+    // First with a code by e-mail, then with an app and a passkey.
+    for n in 0..4 {
+        if n == 2 {
+            secret = Some(with_app(&h).await);
+            change(&h, |u| u.mfa.passkeys = vec![registered(&key)]).await;
+        }
+        let password = [PASSWORD, "wrong"][n % 2];
+        let device = format!("new {n}");
+        let (f, who) = (begin(&h).await, || from(&address(n), &device));
+        let r = enter(&h, &f, "alice", password, who()).await;
+        assert!(says_nothing(&r), "{r:?}");
+        let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+        let LoginStage::Undisclosed { ticket, .. } = pending.stage else {
+            panic!("{:?}", pending.stage)
+        };
+        assert_eq!(ticket.is_some(), n % 2 == 0);
+        h.clock.advance(1);
+        h.p.authority = Arc::new(h.restarted());
+        // The page has a challenge from before that, too.
+        let r = use_passkey(&h, &f, &key, who()).await;
+        let mut story = vec![shown(&h, &f, &r)];
+        assert!(story[0].contains(MSG_BAD_PASSKEY), "{story:?}");
+        let right = match &secret {
+            None => inbox.code(),
+            Some(secret) => totp::code_at(secret, h.p.now(), &h.p.config.totp),
+        };
+        for code in [right, "000000".into()] {
+            let r = enter_code(&h, &f, &code, who()).await;
+            story.push(shown(&h, &f, &r));
+        }
+        assert!(story[1].contains(MSG_BAD_CODE), "{story:?}");
+        stories.push(story);
+        // Alice needs no password with her passkey, and has a new challenge.
+        if n >= 2 {
+            tokens(&h, &f, use_passkey(&h, &f, &key, who()).await).await;
+        }
+    }
+    assert!(stories.iter().all(|s| *s == stories[0]), "{stories:#?}");
+
+    // Where passkeys are only for the second step, there is nothing before it.
+    h.p.config.passkeys = PasskeyPolicy::Off;
+    h.apply_settings();
+    h.clock.advance(h.p.config.lockout.lock_secs);
+    let (f, who) = (begin(&h).await, || from(HOME, "new"));
+    enter(&h, &f, "alice", PASSWORD, who()).await;
+    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let LoginStage::Undisclosed { ticket, .. } = pending.stage else {
+        panic!("{:?}", pending.stage)
+    };
+    assert!(ticket.is_some());
+    h.clock.advance(1);
+    h.p.authority = Arc::new(h.restarted());
+    for _ in 0..2 {
+        let r = use_passkey(&h, &f, &key, who()).await;
+        assert!(shown(&h, &f, &r).contains(MSG_BAD_PASSKEY), "{r:?}");
+    }
+    assert!(recorded(&h, "system.keeper_alarm").is_empty());
 }
 
 /// A list of leaked passwords that is far away.
@@ -1787,7 +1911,9 @@ async fn when_too_many_come_owners_go_first_and_nothing_is_counted() {
     }
     // One or two others may be faster with what comes after their turn.
     let owner_was = order.iter().position(|o| *o == Outcome::Success);
-    assert!(owner_was.unwrap() < 3 && order.len() > 20, "{order:?}");
+    assert!(owner_was.unwrap() < 3, "{order:?}");
+    // How many fit into the line depends on how fast this machine is.
+    assert_eq!(order.len(), CROWD - sent_away + 1, "{order:?}");
     // The page that said so is still good.
     let r = enter(&h, &f, "alice", PASSWORD, from(SOMEWHERE, "")).await;
     assert!(is_in(&r), "{r:?}");

@@ -18,12 +18,12 @@
 //! [`LINK_TTL_SECS`], and securing the account kills all earlier ones.
 
 use iams_audit::{Event, Outcome};
-use iams_core::model::{Browser, LinkProofs, User};
+use iams_core::model::{Browser, KnownDevice, LinkProofs, User};
 use iams_core::policy::PasswordProblem;
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::{Secret, hash};
 
-use crate::authority::{Proof, Refusal, Typed, UNREADABLE};
+use crate::authority::{Proof, Refusal, Shown, Typed, UNREADABLE, device_fingerprint};
 use crate::discovery::ALERT_PATH;
 use crate::login::{Extra, FLOW_RETRIES};
 use crate::{Provider, ProviderError, Replacement, SignInAlerts};
@@ -282,18 +282,6 @@ pub(crate) fn is_suspect(added_at: u64, alert_at: u64) -> bool {
     added_at >= alert_at.saturating_sub(SUSPECT_SECS)
 }
 
-/// Per account, so the store does not link accounts sharing a browser.
-fn device_fingerprint(user: UserId, cookie: &str) -> String {
-    hash::fingerprint(&format!("iams-device:{user}:{cookie}"))
-}
-
-/// Forget every browser that `user` has signed in with but this one.
-fn keep_only(user: &mut User, cookie: Option<&str>) {
-    let this = cookie.map(|cookie| device_fingerprint(user.id, cookie));
-    let is_this = |fingerprint: &str| this.as_deref() == Some(fingerprint);
-    user.known_devices.retain(|d| is_this(&d.fingerprint));
-}
-
 fn methods(user: &User) -> Vec<SignInMethod> {
     let passkeys = user.mfa.passkeys.iter().map(|p| SignInMethod {
         name: format!("Passkey \u{201c}{}\u{201d}", p.name),
@@ -344,7 +332,7 @@ impl Provider {
             return false;
         };
         let is_code = matches!(kind, AlertKind::SignInCode { .. });
-        let mark = is_code.then(|| self.network_mark(user.id, visitor));
+        let mark = is_code.then(|| self.network_mark(user, visitor));
         let from_known_network = mark.flatten().is_some_and(|mark| {
             let mut networks = user.known_networks.iter();
             networks.any(|n| n.fingerprint == mark)
@@ -374,8 +362,8 @@ impl Provider {
 
     /// What to remember the visitor's network by. Nothing if that is unknown:
     /// it only makes some things easier.
-    fn network_mark(&self, user: UserId, visitor: &Visitor) -> Option<String> {
-        let address = visitor.ip.clone()?;
+    fn network_mark(&self, user: &User, visitor: &Visitor) -> Option<String> {
+        let (user, address) = (Box::new(user.clone()), visitor.ip.clone()?);
         self.authority.network_mark(user, address).ok()?
     }
 
@@ -384,21 +372,29 @@ impl Provider {
         let known = visitor.device.as_ref().is_some_and(|cookie| {
             let fingerprint = device_fingerprint(user.id, cookie);
             let mut devices = user.known_devices.iter();
-            devices.any(|d| d.fingerprint == fingerprint)
+            devices.any(|d| d.fingerprint == fingerprint && self.is_genuine(user, d))
         });
         if known { Browser::Known } else { Browser::New }
     }
 
-    /// Every factor has passed: remember the browser and its network, and alert
-    /// the owner if the browser is news.
+    /// Somebody else may have added it to the account in the store.
+    fn is_genuine(&self, user: &User, browser: &KnownDevice) -> bool {
+        let (user, browser) = (Box::new(user.clone()), browser.clone());
+        let known = self.authority.is_known_browser(user, browser);
+        known.unwrap_or(false)
+    }
+
+    /// Every factor has passed, as `proof` shows: remember the browser and its
+    /// network, and alert the owner if the browser is news.
     pub(crate) async fn alert_sign_in(
         &self,
         user: &User,
+        proof: &Proof,
         extra: Extra,
         visitor: &Visitor,
     ) -> Result<(), ProviderError> {
         let known = match &visitor.device {
-            Some(cookie) => self.remember(user.id, cookie, visitor).await?,
+            Some(cookie) => self.remember(user.id, cookie, proof, visitor).await?,
             None => false,
         };
         self.signed_in(user, !known, visitor);
@@ -420,21 +416,37 @@ impl Provider {
         &self,
         user: UserId,
         cookie: &str,
+        proof: &Proof,
         visitor: &Visitor,
     ) -> Result<bool, ProviderError> {
-        let device = device_fingerprint(user, cookie);
-        let network = self.network_mark(user, visitor);
+        let fingerprint = device_fingerprint(user, cookie);
         let now = self.now();
         for _ in 0..FLOW_RETRIES {
             let Some(mut user) = self.store.user(user).await? else {
                 return Ok(false);
             };
-            let (known, mut changed) = user.remember_device(&device, now);
-            if let Some(network) = &network {
-                changed |= user.remember_network(network, now).1;
+            let account = user.clone();
+            let is_it = |d: &KnownDevice| d.fingerprint == fingerprint;
+            let known = user.known_devices.iter().find(|d| is_it(d));
+            let known = known.is_some_and(|d| self.is_genuine(&account, d));
+            if !known {
+                // Those that somebody has added must not push out the others.
+                let is_genuine = |d: &KnownDevice| self.is_genuine(&account, d);
+                user.known_devices.retain(is_genuine);
+            }
+            let (_, mut changed) = user.remember_device(&fingerprint, now);
+            if let Some(network) = self.network_mark(&account, visitor) {
+                changed |= user.remember_network(&network, now).1;
             }
             if !changed {
                 return Ok(known);
+            }
+            if !known {
+                let (browser, proof) = (fingerprint.clone(), proof.clone());
+                let account = Box::new(account);
+                let signature = self.authority.know_browser(account, browser, proof)?;
+                let new = user.known_devices.iter_mut().find(|d| is_it(d));
+                new.expect("just added").signature = signature;
             }
             let before = user.clone();
             user.expire_previous_password(now);
@@ -448,17 +460,17 @@ impl Provider {
         Ok(false)
     }
 
-    /// The intruder's browser and network may be among those of the account.
-    ///
-    /// The browser that this comes from stays if it was known: without any,
-    /// strangers could keep the owner out from now on, just by typing wrong
-    /// passwords. Its network stays in any case: whoever has the link from an
-    /// e-mail also gets the codes.
-    fn forget_places(&self, user: &mut User, visitor: &Visitor) {
-        keep_only(user, visitor.device.as_deref());
-        user.known_networks.clear();
-        if let Some(network) = self.network_mark(user.id, visitor) {
+    /// Remember the owner's network after all of them were forgotten: whoever has
+    /// the link from an e-mail also gets the codes. This comes second, because a
+    /// network is remembered for the account as it is since then. If it doesn't
+    /// work, the next sign-in does it.
+    async fn remember_network(&self, user: UserId, visitor: &Visitor) {
+        let Ok(Some(mut user)) = self.store.user(user).await else {
+            return;
+        };
+        if let Some(network) = self.network_mark(&user, visitor) {
             user.remember_network(&network, self.now());
+            self.store.update_user(user).await.ok();
         }
     }
 
@@ -504,7 +516,12 @@ impl Provider {
             let mut user = link.user.clone();
             // Includes tokens issued within this very second.
             user.revoke_access_tokens(self.now().saturating_add(1));
-            self.forget_places(&mut user, &visitor);
+            // The intruder's browser and network may be among them. The browser
+            // that this comes from stays if it was known: without any, strangers
+            // could keep the owner out from now on, just by typing wrong passwords.
+            let this = visitor.device.as_ref();
+            let this = this.map(|cookie| device_fingerprint(user.id, cookie));
+            user.forget_places_but(this.as_deref());
             let proof = Proof::Link {
                 token: token.to_string(),
                 ticket: None,
@@ -528,6 +545,7 @@ impl Provider {
                 .detail("alert_at", link.at)
                 .detail("revoked_refresh_tokens", revoked),
             )?;
+            self.remember_network(user.id, &visitor).await;
             return Ok(Some(AlertLink { user, ..link }));
         }
         Err(StoreError::Conflict("user".into()).into())
@@ -565,8 +583,9 @@ impl Provider {
             self.record(event("account.secured", Outcome::Denied).detail("reason", "too_many"))?;
             return Ok(Secured::Locked);
         };
+        let shown = Shown::Link(token.to_string());
         let checked = self
-            .check_new_password(&user, true, typed, &hash::fingerprint(token))
+            .check_new_password(&user, true, typed, &hash::fingerprint(token), shown)
             .await?;
         let Replacement { ticket, hash } = match checked {
             Ok(replacement) => replacement,
@@ -602,7 +621,7 @@ impl Provider {
             }
             user.password_hash = Some(hash.clone());
             user.previous_password = None;
-            self.forget_places(&mut user, &visitor);
+            user.forget_places_but(None);
             // Whoever is here has the owner's mail and password, which is what it
             // takes to sign in with a new browser. Without one that is known,
             // strangers could keep them out.
@@ -656,6 +675,7 @@ impl Provider {
                     .detail("removed_methods", removed.len())
                     .detail("recovery_codes_voided", voided),
             )?;
+            self.remember_network(id, &visitor).await;
             self.alert(&user, AlertKind::PasswordChanged, &visitor)
                 .await;
             return Ok(Secured::Done {

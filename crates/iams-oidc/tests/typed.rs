@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use iams_audit::Outcome;
 use iams_core::breached::{LookupHash, Near, PasswordScreen};
-use iams_core::model::{Browser, User, UserStatus};
+use iams_core::model::{User, UserStatus};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::PasswordProblem;
 use iams_crypto::{b64, hpke, random};
 use iams_oidc::authority::{
-    Passwords, Proof, Refusal, Replacing, TOO_MANY, TYPED_PASSWORD, Typed, Typing, Which,
+    Passwords, Proof, Refusal, Replacing, Shown, TOO_MANY, TYPED_PASSWORD, Typed, Typing, Which,
 };
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::login::{
@@ -198,6 +198,37 @@ async fn a_copy_is_worth_nothing() {
     assert!(messages.iter().all(|m| *m == MSG_OLD_PAGE));
 }
 
+/// The authority has forgotten which pages were used, so it takes none from
+/// before.
+#[tokio::test]
+async fn after_a_restart_an_open_page_is_shown_again() {
+    let mut h = harness().await;
+    let used = open(&h).await;
+    let copy = encrypt(&used.typing, PASSWORD);
+    code_from(submit(&h, &used, "alice", copy.clone()).await);
+    let page = open(&h).await;
+    h.p.authority = Arc::new(h.restarted());
+    let typed = h.p.authority.check_password(
+        Some(Box::new(alice(&h).await)),
+        Which::Current,
+        Typed::Encrypted {
+            challenge: used.typing.challenge.clone(),
+            message: copy,
+        },
+        "a browser".into(),
+        None,
+        Shown::Nothing,
+    );
+    assert_eq!(typed.unwrap_err(), Refusal::Wrong("unreadable".into()));
+
+    let sealed = encrypt(&page.typing, PASSWORD);
+    let (page, message) = again(submit(&h, &page, "alice", sealed).await, &page);
+    assert_eq!(message, MSG_OLD_PAGE);
+    assert_eq!(counted(&h).await, 0);
+    let sealed = encrypt(&page.typing, PASSWORD);
+    code_from(submit(&h, &page, "alice", sealed).await);
+}
+
 #[tokio::test]
 async fn rubbish_is_never_a_password() {
     let h = harness().await;
@@ -311,9 +342,14 @@ async fn outdated_hashes_are_replaced_without_showing_the_new_one() {
     user.password_hash = Some(old.hash(PASSWORD).unwrap());
     let user = Some(Box::new(h.signed(user)));
     let typed = PASSWORD.into();
-    let checked =
-        h.p.authority
-            .check_password(user, Which::Current, typed, "f".into(), None, Browser::New);
+    let checked = h.p.authority.check_password(
+        user,
+        Which::Current,
+        typed,
+        "f".into(),
+        None,
+        Shown::Nothing,
+    );
     assert!(checked.unwrap().upgraded.unwrap().starts_with("$iams$"));
 }
 
@@ -365,7 +401,14 @@ async fn an_intruder_learns_no_more_than_the_server() {
     let asks = h.p.authority.clone();
     let check = |typed: Typed| {
         let user = Some(Box::new(h.user.clone()));
-        asks.check_password(user, Which::Current, typed, "f".into(), None, Browser::New)
+        asks.check_password(
+            user,
+            Which::Current,
+            typed,
+            "f".into(),
+            None,
+            Shown::Nothing,
+        )
     };
     // Without a list there is no reason to look anything up.
     assert!(check(PASSWORD.into()).unwrap().leak.is_none());
@@ -373,7 +416,14 @@ async fn an_intruder_learns_no_more_than_the_server() {
     h.apply_settings();
     let check = |typed: Typed| {
         let user = Some(Box::new(h.user.clone()));
-        asks.check_password(user, Which::Current, typed, "f".into(), None, Browser::New)
+        asks.check_password(
+            user,
+            Which::Current,
+            typed,
+            "f".into(),
+            None,
+            Shown::Nothing,
+        )
     };
     let prefix = LookupHash::of(PASSWORD).prefix();
     let everything = || Near::of(&[PASSWORD], prefix);
@@ -457,7 +507,7 @@ fn replace(h: &H, user: &User, old: &str, new: &str) -> Result<Replacing, Refusa
     };
     let user = Box::new(user.clone());
     h.p.authority
-        .check_new_password(user, true, typed, "f".into())
+        .check_new_password(user, true, typed, "f".into(), Shown::Nothing)
 }
 
 /// The rules are the authority's own, since nobody else sees the password.
@@ -508,7 +558,7 @@ async fn a_new_password_is_for_one_account() {
     let typed: Typed = PASSWORD.into();
     let user = Box::new(alice.clone());
     let asks = &h.p.authority;
-    let answer = asks.check_new_password(user, false, typed, "f".into());
+    let answer = asks.check_new_password(user, false, typed, "f".into(), Shown::Nothing);
     assert_eq!(
         answer.unwrap_err(),
         Refusal::Wrong("bad_password".into()),
@@ -580,7 +630,7 @@ async fn changing_a_password_is_no_way_to_guess_it() {
     let check = || {
         let user = Box::new(alice.clone());
         let asks = &h.p.authority;
-        asks.check_new_password(user, false, typed.clone(), "f".into())
+        asks.check_new_password(user, false, typed.clone(), "f".into(), Shown::Nothing)
     };
     check().unwrap();
     assert_eq!(check().unwrap_err(), Refusal::Wrong("unreadable".into()));

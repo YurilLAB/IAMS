@@ -28,7 +28,7 @@ use iams_webauthn::{ALGORITHMS, RelyingParty};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{PasskeyProof, Proof};
+use crate::authority::{PasskeyProof, Proof, Refusal};
 use crate::login::{Expect, Extra, FLOW_RETRIES, LoginOutcome, MSG_EXPIRED, or_expired, why_off};
 use crate::{PasskeyPolicy, Provider, ProviderError, wrong_or};
 
@@ -39,10 +39,15 @@ use crate::{PasskeyPolicy, Provider, ProviderError, wrong_or};
 /// was removed from the account, so it has to say what to do then.
 pub const MSG_BAD_PASSKEY: &str = "That passkey didn't work. If it was removed from your account, \
     delete it from this device too and sign in another way.";
+/// The page is from before a restart. This one isn't.
+pub const MSG_AGAIN: &str = "This page was out of date. Please use your passkey again.";
 /// Registration failed.
 pub const MSG_SETUP_FAILED: &str = "The passkey could not be registered. Try again.";
 /// Tried to skip a mandatory registration.
 pub const MSG_SETUP_REQUIRED: &str = "Your organisation requires a passkey to sign in.";
+
+/// Why a passkey was not accepted that may be all right. For the log.
+const OLD_PAGE: &str = "old page";
 
 /// "Not now" lasts this long.
 const OFFER_SNOOZE_SECS: u64 = 30 * 24 * 60 * 60;
@@ -330,7 +335,7 @@ impl Provider {
                 let actor = refused
                     .user
                     .map_or_else(|| "unknown".to_string(), |u| u.to_string());
-                self.record(event(actor, Outcome::Failure).detail("reason", refused.reason))?;
+                self.record(event(actor, Outcome::Failure).detail("reason", &refused.reason))?;
                 let page = match after_password {
                     _ if matches!(flow.stage, LoginStage::Undisclosed { .. }) => {
                         self.undisclosed_form(&flow, client_name, Some(MSG_BAD_PASSKEY))
@@ -341,6 +346,9 @@ impl Provider {
                         }
                         None => LoginOutcome::Failed(MSG_EXPIRED),
                     },
+                    None if refused.reason == OLD_PAGE => {
+                        self.password_form(&flow, client_name, Some(MSG_AGAIN))?
+                    }
                     None => self.password_form(&flow, client_name, Some(MSG_BAD_PASSKEY))?,
                 };
                 return self.after_failure(&flow, page).await;
@@ -380,7 +388,7 @@ impl Provider {
             (None, Some(c)) => (c, None),
             (None, None) => return refuse("no_user_handle", None),
         };
-        let with_password = password.is_some();
+        let mut with_password = password.is_some();
         let load = async || -> Result<Option<User>, ProviderError> {
             let user = self.store.user(user_id).await?;
             Ok(user.filter(|u| u.tenant_id == flow.tenant_id))
@@ -391,18 +399,36 @@ impl Provider {
         if let Some(why) = why_off(&user) {
             return refuse(why, Some(user_id));
         }
-        let accepted = wrong_or(self.authority.check_passkey(
-            Box::new(user.clone()),
-            challenge,
-            PasskeyProof {
-                credential_id: form.credential_id.clone(),
-                client_data: form.client_data,
-                authenticator_data: form.authenticator_data,
-                signature: form.signature,
-            },
-            password,
-            flow.flow_fingerprint.clone(),
-        ))?;
+        let proof = PasskeyProof {
+            credential_id: form.credential_id.clone(),
+            client_data: form.client_data,
+            authenticator_data: form.authenticator_data,
+            signature: form.signature,
+        };
+        let check = |password: Option<String>| {
+            let (user, flow) = (Box::new(user.clone()), flow.flow_fingerprint.clone());
+            let (challenge, proof) = (challenge.clone(), proof.clone());
+            self.authority
+                .check_passkey(user, challenge, proof, password, flow)
+        };
+        let mut accepted = check(password);
+        // Where nobody is told whether there was a right one, this must not say it
+        // either.
+        let is_secret = matches!(flow.stage, LoginStage::Undisclosed { .. });
+        if is_secret && with_password && matches!(accepted, Err(Refusal::Expired)) {
+            // It is from before a restart. The passkey may do by itself, as it
+            // would after a wrong one.
+            if self.config.passkeys == PasskeyPolicy::Off {
+                return refuse(OLD_PAGE, Some(user_id));
+            }
+            with_password = false;
+            accepted = check(None);
+        }
+        let accepted = match accepted {
+            // There has been a restart since then. The next page will do.
+            Err(Refusal::Expired) if !with_password => return refuse(OLD_PAGE, Some(user_id)),
+            accepted => wrong_or(accepted)?,
+        };
         let accepted = match accepted {
             Ok(accepted) => accepted,
             Err(reason) => return refuse(&reason, Some(user_id)),

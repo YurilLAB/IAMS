@@ -26,8 +26,8 @@ use serde::Deserialize;
 
 use crate::alert::{AlertKind, Visitor};
 use crate::authority::{
-    DECOY, DECOY_BUT_RIGHT, Leak, Passwords, Proof, REPEATED, Refusal, Typed, Typing, UNREADABLE,
-    off,
+    DECOY, DECOY_BUT_RIGHT, Leak, MailCode, Passwords, Proof, REPEATED, Refusal, Shown, Typed,
+    Typing, UNREADABLE, off,
 };
 use crate::defence::{Beyond, Entered, sign};
 use crate::passkey::{PasskeyCreation, PasskeyRequest};
@@ -76,14 +76,19 @@ pub const MSG_USE_PASSKEY: &str =
     "This account is protected by a passkey. Use your passkey or a recovery code.";
 
 /// The account changed under a sign-in, or it took too long.
+fn is_over(e: &ProviderError) -> bool {
+    matches!(
+        e,
+        ProviderError::Refused(Refusal::Expired) | ProviderError::Store(StoreError::Conflict(_))
+    )
+}
+
+/// Such a sign-in has to begin again.
 pub(crate) fn or_expired(
     outcome: Result<LoginOutcome, ProviderError>,
 ) -> Result<LoginOutcome, ProviderError> {
     match outcome {
-        Err(
-            ProviderError::Refused(Refusal::Expired)
-            | ProviderError::Store(StoreError::Conflict(_)),
-        ) => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
+        Err(e) if is_over(&e) => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
         other => other,
     }
 }
@@ -107,22 +112,6 @@ fn in_words(browser: Browser) -> &'static str {
         Browser::Known => "known",
         Browser::New => "new",
     }
-}
-
-/// Eight digits. With five tries for each, and five wrong ones for the account
-/// in 15 minutes, guessing one takes centuries.
-fn random_code() -> Secret {
-    let number = u64::from_be_bytes(*random::bytes()) % 100_000_000;
-    format!("{number:08}").into()
-}
-
-/// The flow cookie is a secret of the browser and is not stored, so that nobody
-/// can find the code by trying all of them on this.
-fn code_fingerprint(flow_cookie: Option<&str>, code: &str) -> String {
-    hash::fingerprint(&format!(
-        "iams-email-code:{}:{code}",
-        flow_cookie.unwrap_or_default()
-    ))
 }
 
 /// Retries for optimistic-concurrency conflicts on a single flow.
@@ -488,8 +477,8 @@ impl Provider {
     }
 
     /// Replace a hash that was made with outdated Argon2 parameters by
-    /// `new_hash`, of the same password. Best effort: a concurrent update simply
-    /// skips it.
+    /// `new_hash`, of the same password. Best effort: if the account changes at
+    /// the same time, the next sign-in does it.
     async fn upgrade_hash(
         &self,
         user: &User,
@@ -507,8 +496,8 @@ impl Provider {
             ..before.clone()
         };
         match self.save_user(&before, after, proof).await {
-            Ok(_) | Err(ProviderError::Store(StoreError::Conflict(_))) => Ok(()),
-            Err(e) => Err(e),
+            Err(e) if !is_over(&e) => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -724,7 +713,8 @@ impl Provider {
         // reveal which it was.
         let subject = user.as_ref().filter(|_| counted);
         let flow = &pending.flow_fingerprint;
-        let checked = self.check_password(subject, typed, flow, ip.clone(), browser, turn);
+        let shown = Shown::by(visitor);
+        let checked = self.check_password(subject, typed, flow, ip.clone(), shown, turn);
         let checked = checked.await?;
 
         if matches!(&checked, Err(why) if why == UNREADABLE) {
@@ -773,7 +763,7 @@ impl Provider {
                 }
                 if undisclosed {
                     return self
-                        .say_nothing(&pending, client_name, found, None, None)
+                        .say_nothing(&pending, client_name, found, None, false)
                         .await;
                 }
                 let page = self.password_form(&pending, client_name, Some(MSG_BAD_CREDENTIALS))?;
@@ -833,7 +823,7 @@ impl Provider {
                 self.store.release_login_attempt(user.id, browser).await?;
                 if undisclosed {
                     return self
-                        .say_nothing(&pending, client_name, found, Some(ticket), None)
+                        .say_nothing(&pending, client_name, found, Some(ticket), false)
                         .await;
                 }
                 let next = LoginStage::SecondFactor {
@@ -850,16 +840,30 @@ impl Provider {
             }
             Beyond::Code => {
                 self.store.release_login_attempt(user.id, browser).await?;
-                let code = random_code();
-                let kept = code_fingerprint(flow_cookie, &code);
+                // As it is now: the password may just have got a better hash.
+                let Some(user) = self.store.user(user.id).await? else {
+                    return Ok(LoginOutcome::Failed(MSG_EXPIRED));
+                };
+                // From here on, the ticket is good for nothing without the code.
+                let account = Box::new(user.clone());
+                let sent = match self.authority.mail_code(account, ticket, flow.clone()) {
+                    // The owner has just signed everybody out. To say so would
+                    // say that the password was right.
+                    Err(Refusal::Expired) if undisclosed => {
+                        return self
+                            .say_nothing(&pending, client_name, found, None, false)
+                            .await;
+                    }
+                    sent => sent?,
+                };
+                let MailCode { code, ticket } = sent;
                 let next = if undisclosed {
-                    self.nothing_said(&pending, found, Some(ticket), Some(kept))
+                    self.nothing_said(&pending, found, Some(ticket), true)
                 } else {
                     LoginStage::EmailCode {
                         user_id: user.id,
                         password_at: now,
                         ticket,
-                        code: kept,
                     }
                 };
                 let flow = self.advance(&pending.id, &pending.stage, next.clone());
@@ -906,7 +910,7 @@ impl Provider {
                 self.record(refused)?;
                 if undisclosed {
                     return self
-                        .say_nothing(&pending, client_name, found, None, None)
+                        .say_nothing(&pending, client_name, found, None, false)
                         .await;
                 }
                 let page = self.password_form(&pending, client_name, Some(MSG_HELD_BACK))?;
@@ -966,9 +970,9 @@ impl Provider {
         client_name: String,
         user_id: Option<UserId>,
         ticket: Option<String>,
-        code: Option<String>,
+        by_mail: bool,
     ) -> Result<LoginOutcome, ProviderError> {
-        let next = self.nothing_said(flow, user_id, ticket, code);
+        let next = self.nothing_said(flow, user_id, ticket, by_mail);
         Ok(match self.advance(&flow.id, &flow.stage, next).await? {
             Some(flow) => self.undisclosed_form(&flow, client_name, None),
             None => LoginOutcome::Failed(MSG_EXPIRED),
@@ -980,13 +984,13 @@ impl Provider {
         flow: &PendingAuthorization,
         user_id: Option<UserId>,
         ticket: Option<String>,
-        code: Option<String>,
+        by_mail: bool,
     ) -> LoginStage {
         LoginStage::Undisclosed {
             user_id,
             password_at: self.now(),
             ticket,
-            code,
+            by_mail,
             tries: flow.attempts,
         }
     }
@@ -1050,17 +1054,14 @@ impl Provider {
                 user_id,
                 password_at,
                 ticket,
-                code,
             } => {
                 let after = AfterPassword {
                     user_id,
                     password_at,
                     ticket,
                 };
-                let checked = self
-                    .check_email_code(&pending, after, &code, &form.code, flow_cookie, visitor)
-                    .await?;
-                match checked {
+                let checked = self.check_email_code(&pending, after, &form.code, visitor);
+                match checked.await? {
                     CodeCheck::Right(right) => self.finish_with(&pending, *right, visitor).await,
                     CodeCheck::Wrong(message) => {
                         let page = LoginOutcome::EmailCodeForm {
@@ -1080,7 +1081,7 @@ impl Provider {
                 user_id,
                 password_at,
                 ticket,
-                code,
+                by_mail,
                 ..
             } => {
                 let after = user_id.zip(ticket).map(|(user_id, ticket)| AfterPassword {
@@ -1088,23 +1089,16 @@ impl Provider {
                     password_at,
                     ticket,
                 });
-                let checked = match (after, code) {
-                    (Some(after), Some(code)) => {
-                        self.check_email_code(
-                            &pending,
-                            after,
-                            &code,
-                            &form.code,
-                            flow_cookie,
-                            visitor,
-                        )
-                        .await?
+                let checked = match after {
+                    Some(after) if by_mail => {
+                        self.check_email_code(&pending, after, &form.code, visitor)
+                            .await
                     }
-                    (Some(after), None) => {
+                    Some(after) => {
                         self.check_second_factor(&pending, after, &form.code, visitor)
-                            .await?
+                            .await
                     }
-                    (None, _) => {
+                    None => {
                         let actor = user_id.map_or("unknown".into(), |id| id.to_string());
                         self.record(
                             Event::new(actor, "auth.code_for_nothing", Outcome::Failure)
@@ -1112,11 +1106,18 @@ impl Provider {
                                 .ip(visitor.ip.clone())
                                 .detail("client_id", &pending.client_id),
                         )?;
-                        CodeCheck::Wrong(MSG_BAD_CODE)
+                        Ok(CodeCheck::Wrong(MSG_BAD_CODE))
                     }
                 };
-                if let CodeCheck::Right(right) = checked {
-                    return self.finish_with(&pending, *right, visitor).await;
+                match checked {
+                    Ok(CodeCheck::Right(right)) => {
+                        return self.finish_with(&pending, *right, visitor).await;
+                    }
+                    Ok(_) => {}
+                    // The ticket is from before a restart, say. Only a password
+                    // that was right has one, so that must not show either.
+                    Err(e) if is_over(&e) => {}
+                    Err(e) => return Err(e),
                 }
                 // Whatever was wrong, and also if there is no way to go on.
                 let client_name = self.client_name(&pending.client_id).await?;
@@ -1146,9 +1147,7 @@ impl Provider {
         &self,
         pending: &PendingAuthorization,
         after: AfterPassword,
-        code: &str,
         typed: &Secret,
-        flow_cookie: Option<&str>,
         visitor: &Visitor,
     ) -> Result<CodeCheck, ProviderError> {
         let now = self.now();
@@ -1174,26 +1173,29 @@ impl Provider {
                 .ip(visitor.ip.clone())
                 .detail("client_id", &pending.client_id)
         };
-        let typed: Secret = typed
-            .chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>()
-            .into();
-        let typed = code_fingerprint(flow_cookie, &typed);
-        if !hash::ct_eq(typed.as_bytes(), code.as_bytes()) {
-            self.record(event(Outcome::Failure).detail("reason", "bad_code"))?;
-            let is_locked = self.has_failed(&user, new, Wrong::Code, visitor).await?;
-            return Ok(if is_locked {
-                CodeCheck::Over(MSG_TOO_MANY)
-            } else {
-                CodeCheck::Wrong(MSG_BAD_EMAIL_CODE)
-            });
-        }
+        let digits = typed.chars().filter(char::is_ascii_digit);
+        let (code, flow) = (digits.collect(), pending.flow_fingerprint.clone());
+        let account = Box::new(user.clone());
+        let checked = self
+            .authority
+            .check_mail_code(account, code, after.ticket, flow);
+        let ticket = match wrong_or(checked)? {
+            Ok(ticket) => ticket,
+            Err(reason) => {
+                self.record(event(Outcome::Failure).detail("reason", reason))?;
+                let is_locked = self.has_failed(&user, new, Wrong::Code, visitor).await?;
+                return Ok(if is_locked {
+                    CodeCheck::Over(MSG_TOO_MANY)
+                } else {
+                    CodeCheck::Wrong(MSG_BAD_EMAIL_CODE)
+                });
+            }
+        };
         self.record(event(Outcome::Success))?;
         self.store.record_login_success(user_id, new, now).await?;
         Ok(CodeCheck::Right(Box::new(RightCode {
             user,
-            ticket: after.ticket,
+            ticket,
             extra: Extra::EmailCode,
         })))
     }
@@ -1274,11 +1276,12 @@ impl Provider {
         };
 
         let (typed, flow) = (code.to_string(), pending.flow_fingerprint.clone());
+        let shown = Shown::by(visitor);
         let (checked, method) = if recovery::looks_like_recovery_code(code) {
             let before = Box::new(user.clone());
             let used = self
                 .authority
-                .use_recovery_code(before, typed, after.ticket, flow, browser);
+                .use_recovery_code(before, typed, after.ticket, flow, shown);
             let used = wrong_or(used)?.map(|used| {
                 user = *used.user;
                 used.ticket
@@ -1293,7 +1296,7 @@ impl Provider {
             let ticket = Some(after.ticket);
             let accepted = self
                 .authority
-                .check_totp(account, typed, ticket, flow, browser);
+                .check_totp(account, typed, ticket, flow, shown);
             let accepted = wrong_or(accepted)?.map(|accepted| {
                 if let Some(app) = user.mfa.totp.as_mut() {
                     app.last_used_step = Some(accepted.step);
@@ -1381,7 +1384,11 @@ impl Provider {
         visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
         // Before anything else: an intruder may stop at the passkey page.
-        self.alert_sign_in(user, extra, visitor).await?;
+        let proof = Proof::Ticket {
+            ticket: ticket.clone(),
+            flow: flow.flow_fingerprint.clone(),
+        };
+        self.alert_sign_in(user, &proof, extra, visitor).await?;
         let with_recovery_code = matches!(extra, Extra::RecoveryCode { .. });
         if let Some(required) = self.passkey_offer(user, with_recovery_code) {
             let next = LoginStage::PasskeySetup {

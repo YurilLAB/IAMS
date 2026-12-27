@@ -35,6 +35,11 @@ impl TotpConfig {
     pub fn is_valid(&self) -> bool {
         (6..=8).contains(&self.digits) && (15..=120).contains(&self.period) && self.skew_steps <= 2
     }
+
+    /// The time step that `now` belongs to.
+    pub fn step_at(&self, now: u64) -> u64 {
+        now / self.period
+    }
 }
 
 /// Generate a new random 160-bit TOTP secret.

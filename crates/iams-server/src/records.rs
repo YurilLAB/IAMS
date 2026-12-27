@@ -10,10 +10,13 @@
 use std::fmt;
 
 use iams_core::model::{OAuthClient, Role, User};
-use iams_core::{Store, StoreError};
+use iams_core::{Store, StoreError, UserId};
 use iams_crypto::VerifyingKey;
 use iams_oidc::authority::records::{Record, is_genuine};
 use iams_oidc::authority::{Authority, Proof, Refusal};
+
+/// Attempts to save an account that somebody else is changing, too.
+const TRIES: usize = 8;
 
 /// What went wrong.
 #[derive(Debug, thiserror::Error)]
@@ -120,4 +123,59 @@ impl Unsigned {
         }
         Ok(())
     }
+}
+
+/// Sign which browsers the accounts know, as the store has it. If somebody has
+/// begun with that, it is over, unless it was `interrupted` here. Says how many
+/// browsers there were.
+pub async fn sign_browsers(
+    raw: &dyn Store,
+    key: &VerifyingKey,
+    authority: &dyn Authority,
+    interrupted: bool,
+) -> Result<usize, SignError> {
+    let mut accounts: Vec<UserId> = Vec::new();
+    for tenant in raw.list_tenants().await? {
+        for user in raw.list_users(tenant.id).await? {
+            let known = &user.known_devices;
+            if known.is_empty() || !is_genuine(key, &user) {
+                continue;
+            }
+            for browser in known.iter().filter(|b| !b.signature.is_empty()) {
+                let account = Box::new(user.clone());
+                if !interrupted && authority.is_known_browser(account, browser.clone())? {
+                    return Ok(0);
+                }
+            }
+            accounts.push(user.id);
+        }
+    }
+    let mut signed = 0;
+    for id in accounts {
+        // Another instance may be at work.
+        for _ in 0..TRIES {
+            let Some(mut user) = raw.user(id).await? else {
+                break;
+            };
+            let account = Box::new(user.clone());
+            let unsigned = user.known_devices.iter_mut();
+            let unsigned: Vec<_> = unsigned.filter(|b| b.signature.is_empty()).collect();
+            let count = unsigned.len();
+            for browser in unsigned {
+                let fingerprint = browser.fingerprint.clone();
+                browser.signature =
+                    authority.know_browser(account.clone(), fingerprint, Proof::Setup)?;
+            }
+            match raw.update_user(user).await {
+                Ok(()) => {
+                    signed += count;
+                    break;
+                }
+                Err(StoreError::Conflict(_)) => {}
+                Err(StoreError::NotFound) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(signed)
 }

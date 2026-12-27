@@ -35,6 +35,9 @@ pub enum Attempt {
     ListenOnPort,
     /// Reach other services on this machine or its network.
     ConnectToPort,
+    /// Reach services on this machine that have a socket file, such as a
+    /// database or the service manager.
+    ConnectToSocket,
 }
 
 impl Attempt {
@@ -51,6 +54,7 @@ impl Attempt {
             Self::SignalProcess => "send signals to other processes",
             Self::ListenOnPort => "open another port",
             Self::ConnectToPort => "connect to other services",
+            Self::ConnectToSocket => "connect to other services through socket files",
         }
     }
 
@@ -87,6 +91,7 @@ impl Attempt {
             Self::WriteElsewhere => new_file(&std::env::temp_dir()),
             Self::ListProcesses => fs::read_dir("/proc").map(drop),
             Self::SignalProcess => signal_parent(),
+            Self::ConnectToSocket => connect_to_socket(target),
             Self::ListenOnPort => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(drop),
             Self::ConnectToPort => {
                 // Any port it has no business with. It does not matter whether
@@ -99,6 +104,52 @@ impl Attempt {
             }
         }
     }
+}
+
+/// A service that can be reached unless something is in the way.
+#[derive(Debug)]
+pub struct Service {
+    /// Its socket file.
+    pub path: PathBuf,
+    #[cfg(unix)]
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl Service {
+    /// Goes on until it is dropped. A container may have no folder for temporary
+    /// files, but there is always `data_dir`.
+    #[cfg(unix)]
+    pub fn start(data_dir: &Path) -> io::Result<Self> {
+        use std::os::unix::net::UnixListener;
+        let name = format!("iams-attempt-{}.socket", std::process::id());
+        let start = |folder: &Path| {
+            let path = folder.join(&name);
+            UnixListener::bind(&path).map(|_listener| Self { path, _listener })
+        };
+        start(&std::env::temp_dir()).or_else(|_| start(data_dir))
+    }
+
+    /// Not for this system.
+    #[cfg(not(unix))]
+    pub fn start(_: &Path) -> io::Result<Self> {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn connect_to_socket(path: &Path) -> io::Result<()> {
+    std::os::unix::net::UnixStream::connect(path).map(drop)
+}
+
+#[cfg(not(unix))]
+fn connect_to_socket(_: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 #[cfg(unix)]

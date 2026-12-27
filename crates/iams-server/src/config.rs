@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use iams_core::password::is_strong_enough;
+use iams_core::password::{is_strong_enough, is_weak};
 use iams_core::permission::builtin;
 use iams_core::{Clock, Permission, SystemClock};
 use iams_crypto::Algorithm;
@@ -30,6 +30,9 @@ pub struct Config {
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
+    /// What to tell the administrator about where the data is.
+    #[serde(skip)]
+    pub advice: Option<String>,
 }
 
 /// How to talk to the mail server.
@@ -447,11 +450,49 @@ pub enum ConfigError {
 impl Config {
     /// Load and validate.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let failed = |source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
-        })?;
-        Self::parse(&text)
+        };
+        let mut cfg = Self::parse(&std::fs::read_to_string(path).map_err(failed)?)?;
+        cfg.find_data(path).map_err(failed)?;
+        Ok(cfg)
+    }
+
+    /// A relative `data_dir` belongs to the folder of the configuration file.
+    /// Otherwise a command would find other data, or none, depending on where
+    /// somebody types it. Up to v0.2 it did, so there may be data in the current
+    /// folder. That is where IAMS goes on then.
+    fn find_data(&mut self, config: &Path) -> std::io::Result<()> {
+        let config = std::path::absolute(config)?;
+        let folder = config.parent().unwrap_or(&config);
+        let here = std::path::absolute(&self.server.data_dir)?;
+        let there = std::path::absolute(folder.join(&self.server.data_dir))?;
+        // Every version has recorded at least its start. Without that, somebody
+        // may have used a command in the wrong place.
+        let is_used = |dir: &Path| {
+            let log = std::fs::metadata(dir.join("audit.jsonl"));
+            let keys = ["master.key", "signing"].map(|name| dir.join(name).exists());
+            match log.is_ok_and(|log| log.len() > 0) {
+                true => 2,
+                false => u8::from(keys.contains(&true)),
+            }
+        };
+        let is_same = here == there
+            || matches!((here.canonicalize(), there.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        if is_same || is_used(&here) == 0 || is_used(&here) < is_used(&there) {
+            self.server.data_dir = there;
+            return Ok(());
+        }
+        self.advice = Some(format!(
+            "data_dir is relative, which now means {}, next to the configuration file. IAMS goes \
+             on with the data in the current folder. To have every command find it from \
+             everywhere, write data_dir = {here:?} in {}",
+            there.display(),
+            config.display(),
+        ));
+        self.server.data_dir = here;
+        Ok(())
     }
 
     /// Parse and validate TOML text.
@@ -471,10 +512,131 @@ impl Config {
             .trusted_proxies
             .iter()
             .map(|c| {
-                c.parse()
-                    .map_err(|e| ConfigError::Invalid(format!("server.trusted_proxies: {e}")))
+                let network = c.parse::<crate::limits::Cidr>().and_then(|network| {
+                    let why = "covers everybody, who could then pretend to have any address";
+                    (!network.is_everybody())
+                        .then_some(network)
+                        .ok_or_else(|| format!("{c:?} {why}; list the proxies themselves"))
+                });
+                network.map_err(|e| ConfigError::Invalid(format!("server.trusted_proxies: {e}")))
             })
             .collect()
+    }
+
+    /// Settings that switch a defence off, or as good as, and what that means.
+    pub fn weaknesses(&self) -> Vec<String> {
+        const DAY: u64 = 24 * 60 * 60;
+        let (server, s) = (&self.server, &self.security);
+        let tries = u64::from(s.lockout_max_failures) * DAY / s.lockout_secs.max(1);
+        let alerts = self.email.as_ref().map(|e| e.sign_in_alerts);
+        let mut found: Vec<String> = [
+            (
+                server.isolation == Isolation::Off,
+                "isolation = \"off\"; whoever finds a hole in IAMS gets its keys and its audit log"
+                    .into(),
+            ),
+            (
+                !server.audit_fsync,
+                "audit_fsync = false; a power failure can take the last records of the audit log \
+                 with it"
+                    .into(),
+            ),
+            (
+                s.rate_limit_per_minute == 0 || s.rate_limit_per_minute > 1000,
+                format!(
+                    "rate_limit_per_minute = {}; one address can send as many requests as it likes",
+                    s.rate_limit_per_minute
+                ),
+            ),
+            (
+                // Ten times as many as with the settings IAMS comes with.
+                tries > 5000 || s.lockout_max_failures > 100,
+                format!(
+                    "lockout_max_failures = {} and lockout_secs = {}; strangers can try about \
+                     {tries} passwords a day for each account",
+                    s.lockout_max_failures, s.lockout_secs
+                ),
+            ),
+            (
+                s.max_attempts_per_login > 100,
+                format!(
+                    "max_attempts_per_login = {}; one sign-in page takes that many passwords or \
+                     codes",
+                    s.max_attempts_per_login
+                ),
+            ),
+            (
+                s.attack_accounts > 1000,
+                format!(
+                    "attack_accounts = {}; attacks on fewer accounts than that go unnoticed",
+                    s.attack_accounts
+                ),
+            ),
+            (
+                s.login_min_response_ms < 100,
+                format!(
+                    "login_min_response_ms = {}; how long an answer takes can tell strangers \
+                     which accounts exist",
+                    s.login_min_response_ms
+                ),
+            ),
+            (
+                s.passkeys == PasskeyPolicy::Off,
+                "passkeys = \"off\"; everything else that people sign in with can be typed into a \
+                 fake page"
+                    .into(),
+            ),
+            (
+                alerts == Some(SignInAlerts::Off),
+                "sign_in_alerts = \"off\"; nobody hears of a sign-in that wasn't theirs".into(),
+            ),
+            (
+                s.admin_changes_per_hour == 0 || s.admin_changes_per_hour > 1000,
+                format!(
+                    "admin_changes_per_hour = {}; whoever takes over an administrator can change \
+                     everything before somebody notices",
+                    s.admin_changes_per_hour
+                ),
+            ),
+            (
+                !s.admin_same_network && !s.admin_require_dpop,
+                "admin_same_network = false; an administrator's token works for whoever steals it"
+                    .into(),
+            ),
+            (
+                s.admin_session_max_age_secs > DAY,
+                format!(
+                    "admin_session_max_age_secs = {}; administrators should sign in every day",
+                    s.admin_session_max_age_secs
+                ),
+            ),
+            (
+                s.admin_idle_max_secs > 4 * 60 * 60,
+                format!(
+                    "admin_idle_max_secs = {}; administrators stay signed in for that long after \
+                     they have left",
+                    s.admin_idle_max_secs
+                ),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is_weak, what)| is_weak.then_some(what))
+        .collect();
+        for t in &self.tenants {
+            let users = t.users.iter().map(|u| (&u.username, &u.password_hash));
+            let clients = t.clients.iter().map(|c| (&c.client_id, &c.secret_hash));
+            for (name, hash) in users.chain(clients) {
+                if hash.as_deref().is_some_and(is_weak) {
+                    found.push(format!(
+                        "the hash of {}/{name} is a weak one, which makes trying passwords \
+                         easier for whoever finds this file; make a new one with `iams \
+                         hash-password` or `iams new-client-secret`",
+                        t.slug
+                    ));
+                }
+            }
+        }
+        found
     }
 
     /// Whether the issuer is served over HTTPS.
@@ -680,6 +842,93 @@ mod tests {
         [server]
         issuer = "https://id.example.com/"
     "#;
+
+    #[test]
+    fn a_proxy_is_not_everybody() {
+        let with = |list: &str| {
+            let text =
+                format!("[server]\nissuer = \"https://a.example\"\ntrusted_proxies = {list}");
+            Config::parse(&text).map(drop).map_err(|e| e.to_string())
+        };
+        for list in [
+            "[\"0.0.0.0/0\"]",
+            "[\"::/0\"]",
+            "[\"10.0.0.1\", \"0.0.0.0/0\"]",
+            // Two halves are a whole.
+            "[\"0.0.0.0/1\", \"128.0.0.0/1\"]",
+        ] {
+            assert!(
+                with(list).unwrap_err().contains("covers everybody"),
+                "{list}"
+            );
+        }
+        with("[\"10.0.0.0/8\", \"fc00::/7\", \"192.0.2.1\", \"::1\", \"104.16.0.0/13\"]").unwrap();
+    }
+
+    #[test]
+    fn a_defence_that_is_switched_off_is_pointed_out() {
+        let found = |server: &str, security: &str, rest: &str| {
+            let text = format!("{MIN}\n{server}\n[security]\n{security}\n{rest}");
+            Config::parse(&text).unwrap().weaknesses()
+        };
+        assert_eq!(found("", "", ""), Vec::<String>::new());
+        let harmless = "lockout_max_failures = 10\nlockout_secs = 600\nrate_limit_per_minute = 300";
+        assert_eq!(found("", harmless, ""), Vec::<String>::new());
+        for setting in ["isolation = \"off\"", "audit_fsync = false"] {
+            let found = found(setting, "", "");
+            assert!(
+                found.len() == 1 && found[0].starts_with(setting),
+                "{found:?}"
+            );
+        }
+        for setting in [
+            "rate_limit_per_minute = 0",
+            "rate_limit_per_minute = 1000000",
+            "lockout_max_failures = 1000000",
+            "lockout_max_failures = 1000\nlockout_secs = 86400",
+            "max_attempts_per_login = 1000000",
+            "attack_accounts = 1000000",
+            "login_min_response_ms = 0",
+            "passkeys = \"off\"",
+            "admin_changes_per_hour = 0",
+            "admin_same_network = false",
+            "admin_session_max_age_secs = 10000000",
+            "admin_idle_max_secs = 10000000",
+        ] {
+            let found = found("", setting, "");
+            assert!(
+                found.len() == 1 && found[0].starts_with(setting.lines().next().unwrap()),
+                "{found:?}"
+            );
+        }
+        for secs in [0, 1, 60] {
+            let found = found("", &format!("lockout_secs = {secs}"), "");
+            assert!(
+                found.len() == 1 && found[0].contains("passwords a day"),
+                "{found:?}"
+            );
+        }
+        let mail =
+            "[email]\nsmtp_host = \"a.example\"\nfrom = \"a@b.example\"\nsign_in_alerts = \"off\"";
+        assert!(found("", "", mail)[0].starts_with("sign_in_alerts"));
+        // The token is of no use without the application's key.
+        let bound = "admin_same_network = false\nadmin_require_dpop = true";
+        assert_eq!(found("", bound, ""), Vec::<String>::new());
+
+        let hash = |hasher: iams_core::password::PasswordHasher| {
+            let hash = hasher.hash("a password").unwrap();
+            let user = format!("[[tenants.users]]\nusername = \"a\"\npassword_hash = {hash:?}");
+            found(
+                "",
+                "",
+                &format!("[[tenants]]\nslug = \"acme\"\nname = \"A\"\n{user}"),
+            )
+        };
+        use iams_core::password::PasswordHasher;
+        assert_eq!(hash(PasswordHasher::recommended()), Vec::<String>::new());
+        let weak = hash(PasswordHasher::insecure_fast_for_tests());
+        assert!(weak.len() == 1 && weak[0].contains("acme/a "), "{weak:?}");
+    }
 
     #[test]
     fn minimal_config_gets_safe_defaults() {

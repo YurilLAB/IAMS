@@ -10,13 +10,14 @@ use iams_core::model::{Browser, LoginStage, Passkey, TotpEnrollment, User, UserS
 use iams_core::password::PasswordHasher;
 use iams_crypto::b64;
 use iams_mfa::{recovery, totp};
+use iams_oidc::authority::{Refusal, Shown, Which};
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::login::{
     LoginOutcome, MSG_BAD_CREDENTIALS, MSG_EXPIRED, MSG_TOO_MANY, MSG_USE_PASSKEY, PasswordForm,
     SecondFactorForm,
 };
 use iams_oidc::passkey::{
-    ContinueForm, MSG_BAD_PASSKEY, MSG_SETUP_FAILED, MSG_SETUP_REQUIRED, PasskeyForm,
+    ContinueForm, MSG_AGAIN, MSG_BAD_PASSKEY, MSG_SETUP_FAILED, MSG_SETUP_REQUIRED, PasskeyForm,
     PasskeySetupForm,
 };
 use iams_oidc::token::TokenRequest;
@@ -527,6 +528,21 @@ async fn a_challenge_is_good_for_one_attempt() {
     code_from(use_passkey(&h, &f, &a, &next).await);
 }
 
+/// The authority doesn't know any more whether that page was used.
+#[tokio::test]
+async fn after_a_restart_an_open_page_is_shown_again() {
+    let (mut h, a) = with_passkey(PasskeyPolicy::Offer).await;
+    let f = begin(&h).await;
+    h.p.authority = std::sync::Arc::new(h.restarted());
+    let r = use_passkey(&h, &f, &a, f.challenge()).await;
+    let LoginOutcome::PasswordForm { error, passkey, .. } = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(error, Some(MSG_AGAIN));
+    let done = use_passkey(&h, &f, &a, &passkey.unwrap().challenge).await;
+    code_from(done);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_submissions_yield_one_code() {
     let (h, a) = with_passkey(PasskeyPolicy::Offer).await;
@@ -593,7 +609,7 @@ async fn the_registration_page_belongs_to_one_browser() {
 
 #[tokio::test]
 async fn password_guessing_cannot_lock_out_a_passkey_holder() {
-    let (h, a) = with_passkey(PasskeyPolicy::Offer).await;
+    let (mut h, a) = with_passkey(PasskeyPolicy::Offer).await;
     let guess = async |n: u32| {
         for _ in 0..n {
             let f = begin(&h).await;
@@ -621,6 +637,21 @@ async fn password_guessing_cannot_lock_out_a_passkey_holder() {
     let f = begin(&h).await;
     code_from(use_passkey(&h, &f, &a, f.challenge()).await);
     assert!(user(&h.p, h.user.id).await.is_locked(Browser::New, START));
+
+    // Not even an intruder who uses up all tries that the authority gives, which
+    // it still knows after a restart.
+    let check = |h: &H| {
+        let (user, which) = (Box::new(h.user.clone()), Which::Current);
+        let check = &h.p.authority;
+        let (flow, by) = (String::new(), Shown::Nothing);
+        let checked = check.check_password(Some(user), which, "wrong".into(), flow, None, by);
+        checked.unwrap_err()
+    };
+    while matches!(check(&h), Refusal::Wrong(_)) {}
+    h.p.authority = std::sync::Arc::new(h.restarted());
+    assert!(matches!(check(&h), Refusal::Forbidden(_)));
+    let f = begin(&h).await;
+    code_from(use_passkey(&h, &f, &a, f.challenge()).await);
 }
 
 #[tokio::test]

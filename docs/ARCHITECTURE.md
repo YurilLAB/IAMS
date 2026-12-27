@@ -80,11 +80,11 @@ thread, give up the rest (`iams-server/src/confine/`):
 | Means | What it does here |
 | --- | --- |
 | Capabilities | All dropped, except the one for locking memory if there is a limit on that, and the one for using files of other users if root runs IAMS on such a data folder |
-| Landlock | Server: read system folders (`/etc`, `/usr`, name service, certificates) and the folder of the leaked-password list; replace files in `data_dir/store/`, without reading them back; connect to the TCP ports the settings call for. Keeper: nothing. From Linux 6.12, neither can reach services on abstract sockets |
-| Own root | Only without Landlock (`confine/own_root.rs`): the server moves into an empty file system of its own, made with user and mount namespaces like that of a container. What it may read appears there read-only; what it may replace can't be run |
-| seccomp | A list of allowed system calls per process. Everything else looks as if the kernel didn't have it, so libraries fall back. About 45 that only an intruder would use, such as `execve` and `ptrace`, end the process. No memory can become executable, and no signal reaches another process |
+| Landlock | Server: read system folders (`/etc`, `/usr`, name service, certificates) and the folder of the leaked-password list; replace files in `data_dir/store/`, without reading them back; connect to the TCP ports the settings call for. Keeper: nothing |
+| Own root | Without Landlock, and if the database is reached through a socket file, which Landlock doesn't know (`confine/own_root.rs`): the server moves into an empty file system of its own, made with user and mount namespaces like that of a container. What it may read appears there read-only; what it may replace can't be run |
+| seccomp | A list of allowed system calls per process. Everything else looks as if the kernel didn't have it, so libraries fall back. About 45 that only an intruder would use, such as `execve` and `ptrace`, end the process. No memory can become executable, and no signal reaches another process. Without a database behind a socket file, there are no sockets for services of this machine at all |
 
-`iams check-isolation` makes ten attempts from inside each process on the
+`iams check-isolation` makes eleven attempts from inside each process on the
 machine it runs on. When a library starts to need another system call, the tests
 in `tests/isolation.rs` fail, and `strace -f` shows which call returned
 `ENOSYS`.
@@ -102,6 +102,8 @@ server asks                         authority answers
 /authorize   what is asked for  ──► request: application, address, scopes, browser
 /login       is this password ok ─► ticket: this account, this browser, password
 /login/mfa   and this code? + ticket ► ticket: ..., second factor, complete
+  or         a code for the mail ────► code, and a ticket that waits for it
+/login/code  is it this one? + ticket ► ticket: ..., complete
              finish: request + ticket ► grant for one code, if both fit together
 /token       code + grant       ──► tokens, and the next refresh token with its grant
 ```
@@ -144,10 +146,25 @@ server asks                         authority answers
   instead. Saving can fail, so the server asks every five seconds which accounts it should
   have saved (`Provider::catch_up`), and nobody is locked out by a database that was out
   of reach.
-- **What it remembers** is little and can be lost: wrong guesses, used sign-ins, codes and
-  challenges, and those versions. At the start, it reads in the audit log who was disabled,
-  signed out or relieved of a role since the store was in the state that it shows, and which
-  applications have a new secret.
+- **What it remembers** is little: wrong guesses, used sign-ins, codes, challenges and refresh
+  tokens, and those versions. At the start, it reads in the audit log who was disabled,
+  signed out or relieved of a role since the store was in the state that it shows, whose
+  browsers were forgotten, which applications have a new secret, and which recovery codes were
+  used.
+- **A restart brings nothing back** (`restart.rs`), or whoever can end the server could have
+  that whenever they like. Tickets, challenges and grants for codes say in which run of the
+  authority they were made. Those from before the start don't count: nobody knows any more
+  whether they were used. Other instances make such things as well, so one of another run
+  counts if it is younger than this one. The page that somebody has open is shown again. Wrong
+  guesses, those that were refused after too many, and the last code of an authenticator app
+  that was right are in `data_dir/guesses`, by account and without what was typed. So the
+  answers are the same as without a restart, and so is the moment of the alarm. The file is
+  written anew before it gets long.
+- **Which browsers an account knows** is signed one by one (`browsers.rs`), and not as a part of
+  the account, because it changes with every new browser. A signature takes a ticket for a
+  complete sign-in. It is for one value of `browsers_since`, which is part of the account and
+  changes when the owner has their browsers forgotten. The one that they do it with is signed
+  again, if it was known or they have shown the link from an alert and the password.
 - **Until the server listens, `Proof::Setup` is enough.** That is how accounts
   from the configuration get in, and those of versions before 0.3, once. See
   [the first start](#the-first-start-and-later-ones).
@@ -169,6 +186,7 @@ moment. The folder can, because only the key keeper writes to it:
 | an audit log, but no `records.signed` | has no signatures | Update from a version before 0.3. Everything is signed as it is, once |
 | an audit log, but no `records.signed` | has some | Another instance has done the update. Nothing is signed |
 | `records.signed` says that it was done | | Nothing is signed any more |
+| `records.signed` says so, but nothing about browsers | has browsers without signatures | Update from an earlier build. Those that genuine accounts know are signed, once |
 
 - **`config.created`** lists what the configuration file has created: organisations, roles,
   accounts and applications, by name. If one of them is missing in the store later, it isn't
@@ -177,7 +195,8 @@ moment. The folder can, because only the key keeper writes to it:
 - **`iams sign-records --accept`** is for people who know better. It signs what is there and
   creates what is missing.
 - Everything that is signed, created or missing at a start is recorded:
-  `system.records_signed`, `system.record_created`, `system.record_missing`.
+  `system.records_signed`, `system.browsers_signed`, `system.record_created`,
+  `system.record_missing`.
 
 ## Passwords on their way
 
@@ -333,7 +352,8 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
 - **One page for every password** (`LoginStage::Undisclosed`). Without it, an attack would
   still find out which passwords are right, and use them later or elsewhere. Whatever
   differs behind it, a mail or the search in the list of leaked passwords, doesn't hold up
-  the answer, and wrong codes get the same answers whether there is a right one or not.
+  the answer, and wrong codes get the same answers whether there is a right one or not, or
+  whether the ticket behind it is from before a restart.
 - **Held back.** If the password was right and the account has no way to go on, `held_back`
   is set on the user and stays when the attack is over: the attacker doesn't know that the
   password is right, but still has it. It is part of the counters and not signed, like
@@ -343,18 +363,19 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
   have them: `attempts` for browsers that are new to the account, `known_attempts`
   for the others. Strangers use up only the first. The key keeper has two budgets as well,
   because the server may be the attacker: twice `lockout_max_failures`, at least 10, for each
-  kind of browser in 15 minutes. After that it calls every password wrong, and only
+  kind of browser in 15 minutes. It doesn't believe the server which kind it is, but wants to
+  see something (`Shown`): the cookie, which the store doesn't have, or the access token or
+  link of somebody who changes their own account. After that it calls every password wrong, and only
   when that doesn't stop the questions does it raise the alarm. An honest server never gets
   that far.
 - **Longer pauses** follow wrong codes, not wrong passwords. Whoever gets to enter a code
   knows the password, so strangers can't use that to keep an owner out. The browsers that
   the owner has used before, and passkeys, never have to wait for it.
 - **The code from an e-mail** is a stage of the sign-in flow (`LoginStage::EmailCode`).
-  The store keeps a fingerprint of the code together with the flow cookie, which only
-  that browser has, because eight digits alone could be found by trying. The password's
-  ticket stays with the flow. The keeper doesn't know about the code: it is a hurdle for
-  people with a stolen password, not for an intruder in the server, who can read mail
-  before it is sent.
+  The authority makes the code and seals it into the ticket for the password, which isn't
+  complete until somebody has typed that code. So the store neither knows the code nor can
+  say that none is needed. It is a hurdle for people with a stolen password, not for an
+  intruder in the server, who can read mail before it is sent.
 - **More passwords than can be checked** (`queue.rs`). As many are checked at once as the
   machine can do. Whoever comes with a browser they have used before is next, five for each
   account at most. Strangers wait in a line of two seconds at most, and are told at once if
@@ -383,7 +404,8 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
   owner has signed in from with a browser that was remembered, as fingerprints under a key of the
   keeper, different ones for each account. Of the 20 codes an hour, five are only for them.
   They decide about nothing else, so the signature of the account doesn't cover them.
-  "This wasn't me" forgets all of them but the one it comes from. A code
+  "This wasn't me" forgets all of them but the one it comes from, for good: the fingerprints
+  are for one value of `browsers_since`, like the signatures of browsers. A code
   that couldn't be sent is mentioned on the page, except on the one that everybody gets
   during an attack. Then, `StoppedAfterPassword` tells the owner once the page has expired.
 
@@ -474,11 +496,21 @@ The protocol, attack and HTTP test suites run against either backend
 ## Request handling
 
 ```text
-client ─► body limit / timeout ─► resolve client IP ─► from another site? ─► rate limit* ─► handler ─► security headers
-                                   (X-Forwarded-For only    (Sec-Fetch-*)     (* sign-in, token,
-                                    from trusted proxies)                      revoke, introspect)
+client ─► connection ─► body limit / timeout ─► resolve client IP ─► from another site? ─► rate limit* ─► handler ─► security headers
+           limits                                (X-Forwarded-For only    (Sec-Fetch-*)     (* sign-in, token,
+                                                  from trusted proxies)                      revoke, introspect)
 ```
 
+- **Connections** (`connections.rs`). A wrapper around each one notes when a connection began
+  to wait: for a request, for the rest of one, or for somebody who reads the answer. Each of
+  these has a time limit, and one byte now and then doesn't extend it. When there is no room,
+  the thirty-second part of them that has waited longest is asked to leave (those of the same
+  address, if that has reached its quarter), and the next one is let in as soon as one has
+  gone. So there are never more than the limit, and nobody is turned away. The limit follows
+  from the number of files that the process may open, which it raises as far as it is allowed
+  to, and from the memory of the machine. What a request takes up until all of it is there
+  counts for that: there is a small amount for each, and a few connections can have more. When
+  the server ends, requests have ten seconds.
 - **What has begun is finished.** A request that can change something runs in a task of its
   own (`finish_what_has_begun`), so it goes on when the client hangs up or the time is up.
   Otherwise somebody could have a password checked and leave before it is counted.
@@ -621,8 +653,8 @@ setting, too, and issues and changes nothing for an earlier sign-in.
 Every security-relevant event is recorded with actor, tenant, target, source
 IP and outcome. Records chain through their MACs. On startup the server
 verifies the whole log and refuses to run if it's broken. `iams audit verify`
-does the same offline. The file is locked while in use, so two servers can't mix up
-one chain.
+does the same offline, and fails if there is nothing to verify. The file is locked while in
+use, so two servers can't mix up one chain.
 
 If the disk is full, the last line may be cut off. Nobody has relied on it, because
 whatever can't be recorded doesn't happen. The next record begins on a line of its own and

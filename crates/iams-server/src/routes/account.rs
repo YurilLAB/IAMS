@@ -20,7 +20,7 @@ use iams_crypto::{Secret, b64, hash};
 use iams_mfa::{recovery, totp};
 use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::{
-    Passwords, Proof, Refusal, TYPED_PASSWORD, TotpAccepted, Typed, UNREADABLE,
+    Passwords, Proof, Refusal, Shown, TYPED_PASSWORD, TotpAccepted, Typed, UNREADABLE,
 };
 use iams_oidc::bearer::Authenticated;
 use iams_oidc::{PasskeyPolicy, ProviderError, Replacement, SCOPE_ACCOUNT};
@@ -144,7 +144,8 @@ fn check_totp(
     let (account, code) = (Box::new(user.clone()), code.to_string());
     let with = hash::fingerprint(&auth.token);
     let authority = &s.provider.authority;
-    right(authority.check_totp(account, code, None, with, OWNER))
+    let shown = Shown::Token(auth.token.to_string());
+    right(authority.check_totp(account, code, None, with, shown))
 }
 
 async fn me(State(s): State<Shared>, credentials: Credentials) -> Result<Response, ApiError> {
@@ -213,7 +214,10 @@ async fn change_password(
     let sent = typed.sent();
     let action = "account.password_change";
     let with = hash::fingerprint(&auth.token);
-    let checked = s.provider.check_new_password(&user, false, typed, &with);
+    let shown = Shown::Token(auth.token.to_string());
+    let checked = s
+        .provider
+        .check_new_password(&user, false, typed, &with, shown);
     let Replacement { ticket, hash } = match checked.await? {
         Ok(replacement) => replacement,
         Err(why) if why == UNREADABLE => {
@@ -342,6 +346,7 @@ async fn totp_confirm(
         Box::new(user.clone()),
         sealed.clone(),
         req.code.to_string(),
+        Shown::Token(auth.token.to_string()),
     );
     let Some(step) = right(step)? else {
         let action = "mfa.totp_enrollment_confirm";

@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use axum::serve::ListenerExt;
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
 use iams_audit::{Event, Outcome};
@@ -27,8 +28,9 @@ use iams_oidc::queue::NETWORKS;
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
 };
-use iams_server::confine::attempts::Attempt;
+use iams_server::confine::attempts::{Attempt, Service};
 use iams_server::confine::{self, Needs, Role};
+use iams_server::connections::{Connections, Limits};
 use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
@@ -193,6 +195,8 @@ enum Command {
         config: PathBuf,
         role: Role,
         attempt: Attempt,
+        /// The socket file of another service.
+        service: Option<PathBuf>,
     },
     /// The process that holds the keys, started by `serve`.
     #[command(hide = true)]
@@ -249,7 +253,7 @@ enum AuditCommand {
 /// `iams sign-records`
 async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     let master_key = master_key_credential(cfg)?;
-    let settings = KeySettings::new(cfg, master_key, NonZeroUsize::MIN);
+    let settings = KeySettings::of_a_command(cfg, master_key);
     let (held, _) = runtime::open_keys(settings).map_err(|e| e.to_string())?;
     let store = runtime::open_store(cfg, None).await;
     let store = store.map_err(|e| e.to_string())?;
@@ -343,7 +347,7 @@ async fn enable_account(cfg: &Config, tenant: Option<&str>, name: &str) -> Resul
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let username = validate::username(name).map_err(|e| text(&e))?;
     let master_key = master_key_credential(cfg)?;
-    let settings = KeySettings::new(cfg, master_key, NonZeroUsize::MIN);
+    let settings = KeySettings::of_a_command(cfg, master_key);
     let (held, _) = runtime::open_keys(settings).map_err(|e| text(&e))?;
     if held.signed != Signed::Completely {
         return Err("start the server first: it still has to prepare the store".into());
@@ -440,10 +444,34 @@ fn main() -> ExitCode {
     }
 }
 
+fn load(config: &Path) -> Result<Config, String> {
+    let cfg = Config::load(config).map_err(|e| e.to_string())?;
+    if let Some(advice) = &cfg.advice {
+        tracing::warn!("{advice}");
+    }
+    Ok(cfg)
+}
+
+/// For a command that works with the data of a server.
+fn load_for_data(config: &Path) -> Result<Config, String> {
+    let cfg = load(config)?;
+    let data = &cfg.server.data_dir;
+    // If it isn't there, somebody else says so.
+    if data.exists()
+        && let Some(user) = files::act_for_owner(data)?
+    {
+        eprintln!(
+            "note: going on as the user with ID {user}, whom {} belongs to",
+            data.display()
+        );
+    }
+    Ok(cfg)
+}
+
 fn run(cli: Cli, protection: Protection) -> Result<(), String> {
     match cli.command {
         Command::Serve { config } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load(&config)?;
             for problem in files::check(&config, &cfg.server.data_dir) {
                 tracing::warn!("{problem}");
             }
@@ -454,7 +482,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         #[cfg(not(target_os = "linux"))]
         Command::Keeper => Err("only available on Linux".into()),
         Command::PrepareDatabase { config, role } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load(&config)?;
             if cfg.storage.backend != Backend::Postgres {
                 return Err("storage.backend is not \"postgres\"".into());
             }
@@ -476,7 +504,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         Command::SignRecords { config, accept } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load_for_data(&config)?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -488,7 +516,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             tenant,
             username,
         } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load_for_data(&config)?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -506,12 +534,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             config,
             role,
             attempt,
+            service,
         } => {
+            // Whoever has started this has been given advice already.
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
             let needs = needs_of(role, &cfg);
             let data_dir = &cfg.server.data_dir;
             let master_key = master_key_credential(&cfg)?;
-            let target = attempt.target(data_dir, master_key);
+            let target = service.or_else(|| attempt.target(data_dir, master_key));
             if target.as_ref().is_some_and(|t| !t.exists()) {
                 println!("{NOTHING_THERE}");
                 return Ok(());
@@ -525,7 +555,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         Command::CheckConfig { config } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load(&config)?;
             println!(
                 "ok: issuer {} with {} tenant(s)",
                 cfg.server.issuer,
@@ -577,6 +607,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 ),
                 Some(e) => println!("attacks: reported to {}", e.security_contacts.join(", ")),
                 None => {}
+            }
+            for weakness in cfg.weaknesses() {
+                println!("warning: {weakness}");
             }
             if cfg.security.attack_accounts == 0 {
                 println!("warning: attack_accounts = 0; attacks on many accounts go unnoticed");
@@ -664,7 +697,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             },
         ),
         Command::TestEmail { config, to } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load(&config)?;
             let email = cfg.email.as_ref().ok_or("there is no [email] section")?;
             let unused = Arc::new(iams_audit::AuditLog::new(
                 [0; 32],
@@ -704,7 +737,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Keys {
             command: KeysCommand::Rotate { config },
         } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load_for_data(&config)?;
             let secrets = load_secrets(&cfg)?;
             let kid = keystore::generate_signing_key(
                 &cfg.server.data_dir,
@@ -727,7 +760,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                     refresh_token,
                 },
         } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load_for_data(&config)?;
             let place = Place::named(&place).ok_or_else(|| {
                 format!("--place takes up to {LONGEST_PLACE} letters, digits and signs, no spaces")
             })?;
@@ -743,7 +776,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Decoy {
             command: DecoyCommand::Accounts { config },
         } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load_for_data(&config)?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -753,14 +786,20 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Audit {
             command: AuditCommand::Verify { config },
         } => {
-            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let cfg = load_for_data(&config)?;
             let secrets = load_secrets(&cfg)?;
             let path = runtime::audit_path(&cfg.server.data_dir);
+            std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let v = runtime::verify_audit_log(&path, &secrets.audit_key)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            if v.count == 0 {
+                // Every start of the server is on record.
+                return Err(format!("there is nothing in {}", path.display()));
+            }
             println!(
-                "ok: {} record(s) verified; last MAC {}",
+                "ok: {} record(s) in {} verified; last MAC {}",
                 v.count,
+                path.display(),
                 v.last.as_ref().map_or("-", |r| &r.mac)
             );
             if let Some(note) = runtime::unfinished_records(&v) {
@@ -846,7 +885,8 @@ fn master_key_credential(cfg: &Config) -> Result<Option<PathBuf>, String> {
 
 fn load_secrets(cfg: &Config) -> Result<keystore::Secrets, String> {
     let master_key = master_key_credential(cfg)?;
-    keystore::load_secrets(&cfg.server.data_dir, master_key.as_deref()).map_err(|e| e.to_string())
+    let secrets = keystore::load_existing_secrets(&cfg.server.data_dir, master_key.as_deref());
+    secrets.map_err(|e| e.to_string())
 }
 
 const NOTHING_THERE: &str = "nothing there yet";
@@ -905,8 +945,10 @@ fn find_secrets(paths: &[PathBuf]) -> Result<(), String> {
 
 /// Start a process for each attempt, because some of them are its end.
 fn check_isolation(config: &Path) -> Result<(), String> {
-    let cfg = Config::load(config).map_err(|e| e.to_string())?;
+    let cfg = load(config)?;
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let service = Service::start(&cfg.server.data_dir);
+    let service = service.map_err(|e| format!("cannot start a service to try: {e}"))?;
     let mut possible = 0;
     for (role, name) in [
         (Role::Server, "server, which faces the internet"),
@@ -915,12 +957,14 @@ fn check_isolation(config: &Path) -> Result<(), String> {
         println!("{name}:");
         for attempt in Attempt::value_variants() {
             let to_arg = |v: Option<PossibleValue>| v.map(|v| v.get_name().to_string());
+            let service = (*attempt == Attempt::ConnectToSocket).then_some(&service.path);
             let run = std::process::Command::new(&program)
                 .arg("attempt")
                 .arg("--config")
                 .arg(config)
                 .args(to_arg(role.to_possible_value()))
                 .args(to_arg(attempt.to_possible_value()))
+                .args(service)
                 .stderr(std::process::Stdio::inherit())
                 .output()
                 .map_err(|e| e.to_string())?;
@@ -950,6 +994,9 @@ fn check_isolation(config: &Path) -> Result<(), String> {
     println!("  read      {}", paths(&needs.read));
     println!("  replace   {}", paths(&needs.write));
     println!("  connect   to TCP ports {:?}", needs.connect);
+    if !needs.services.is_empty() {
+        println!("            to services in {}", paths(&needs.services));
+    }
     if possible > 0 {
         return Err(format!("{possible} of these should not be possible"));
     }
@@ -1087,6 +1134,12 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     let machine = Machine::look();
     let listeners = bind(&cfg)?;
     let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
+    let proxies = cfg.trusted_proxies().map_err(|e| e.to_string())?;
+    let database = match cfg.storage.backend {
+        Backend::File => 0,
+        Backend::Postgres => cfg.storage.max_connections,
+    };
+    let limits = Limits::new(harden::open_more_files(), database, machine.memory, proxies);
     let mut opened = isolation::open(&cfg, at_once).map_err(|e| e.to_string())?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
@@ -1095,13 +1148,23 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     }
     isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
-    let server = run_server(cfg, opened.held, opened.file_store, listeners, at_once);
+    let server = run_server(
+        cfg,
+        opened.held,
+        opened.file_store,
+        listeners,
+        limits,
+        at_once,
+    );
     let result = runtime.block_on(server);
     // In this order: whatever is still going on may have to be recorded.
     drop(runtime);
     drop(opened.farewell);
     result
 }
+
+/// When the server ends.
+const LAST_REQUESTS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long it takes at most until somebody hears of an attack.
 const LOOK_AROUND_EVERY: Duration = Duration::from_secs(5);
@@ -1114,6 +1177,7 @@ async fn run_server(
     held: Held,
     file_store: Option<MemoryStore>,
     listeners: Listeners,
+    mut limits: Limits,
     passwords_at_once: NonZeroUsize,
 ) -> Result<(), String> {
     let mut asked_to_stop = Box::pin(shutdown_requested());
@@ -1181,9 +1245,14 @@ async fn run_server(
         }
     });
 
-    let listen = |l| tokio::net::TcpListener::from_std(l).map_err(|e| e.to_string());
-    let public = listen(listeners.public)?;
-    let admin = listeners.admin.map(listen).transpose()?;
+    let listen = |l, limits| {
+        let listener = tokio::net::TcpListener::from_std(l).map_err(|e| e.to_string())?;
+        Ok::<_, String>(Connections::new(listener, limits))
+    };
+    let admin = listeners.admin.map(|l| listen(l, limits.set_aside()));
+    let admin = admin.transpose()?;
+    let public = listen(listeners.public, limits)?;
+    let rooms: Vec<_> = admin.iter().chain([&public]).map(|c| c.room()).collect();
     tracing::info!(
         issuer = %cfg.server.issuer,
         bind = %cfg.server.bind,
@@ -1191,20 +1260,30 @@ async fn run_server(
         "IAMS listening"
     );
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let run = |listener, app: axum::Router| {
+    let run = |listener: Connections, app: axum::Router| {
         let mut stopped = stopped.clone();
         axum::serve(
-            listener,
+            // This way, axum passes on the address of the other side.
+            listener.tap_io(|_| {}),
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             let _ = stopped.wait_for(|s| *s).await;
         })
     };
+    let leaving = state.clone();
     tokio::spawn(async move {
         asked_to_stop.await;
         tracing::info!("shutting down");
         let _ = stop.send(true);
+        // At once: whoever has created them could keep a request open until
+        // somebody loses patience and kills the server.
+        let told = &leaving.new_accounts;
+        told.tell(&leaving.provider, true).await;
+        // Whoever is in the middle of something can finish it, but nobody can
+        // keep the server from ending.
+        tokio::time::sleep(LAST_REQUESTS_WITHIN).await;
+        rooms.iter().for_each(|room| room.close());
     });
     let served = match admin {
         Some(listener) => tokio::try_join!(
@@ -1214,6 +1293,7 @@ async fn run_server(
         .map(|_| ()),
         None => run(public, router(state.clone())).await,
     };
+    // And those from the last requests.
     state.new_accounts.tell(&state.provider, true).await;
     if let Some(mailer) = running.mailer {
         mailer.drain(Duration::from_secs(10)).await;

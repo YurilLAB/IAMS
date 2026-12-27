@@ -44,6 +44,8 @@ pub struct Proof {
     pub key: String,
     /// Unique to this proof and key. Refuse it the second time.
     pub id: String,
+    /// When it was made, by the clock of whoever has the key.
+    pub made: u64,
     /// It is no good after this time.
     pub expires: u64,
 }
@@ -132,6 +134,7 @@ pub fn verify(proof: &str, request: &Request<'_>) -> Result<Proof, DpopError> {
     Ok(Proof {
         key: key.kid().to_string(),
         id: hash::fingerprint(&format!("{} {id}", key.kid())),
+        made: written,
         expires: written.saturating_add(MAX_AGE),
     })
 }
@@ -232,7 +235,7 @@ mod tests {
             let proof = key.sign(&key.header(), &claims());
             let good = verify(&proof, &request()).unwrap();
             assert_eq!(good.key, key.0.kid());
-            assert_eq!(good.expires, NOW + MAX_AGE);
+            assert_eq!((good.made, good.expires), (NOW, NOW + MAX_AGE));
             // The same number from somebody else is another proof.
             let other = App::new(alg);
             let theirs = other.sign(&other.header(), &claims());

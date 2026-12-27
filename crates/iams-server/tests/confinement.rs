@@ -39,15 +39,15 @@ fn confined<T: Send + 'static>(needs: Needs, test: impl FnOnce() -> T + Send + '
         powers: true,
         files: keeper || *LANDLOCK >= 1,
         connections: keeper || *LANDLOCK >= 4,
+        services: needs.services.is_empty(),
         calls: true,
     };
     let run = move || {
         let mut limits = confine_thread(&needs).unwrap();
-        if !expected.files {
-            // What takes the place of Landlock is not for threads among
-            // others; `tests/own_root.rs` is about that.
-            limits.files = false;
-        }
+        // A file system of its own is not for threads among others;
+        // `tests/own_root.rs` is about that.
+        limits.files &= expected.files;
+        limits.services &= expected.services;
         assert_eq!(limits, expected);
         test()
     };
@@ -170,7 +170,10 @@ fn only_ordinary_sockets_exist() {
                 }
             }
         }
-        open(1, number::STREAM, 0).unwrap();
+        // Even without an address, one of these can send to any other.
+        no_such_call(open(1, number::STREAM, 0));
+        no_such_call(Socket::pair(Domain::UNIX, Type::DGRAM, None));
+        Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
         // Which addresses this machine has, for choosing between IPv4 and 6.
         open(number::NETLINK, number::RAW, 0).unwrap();
         no_such_call(TcpListener::bind("127.0.0.1:0"));
@@ -253,6 +256,33 @@ fn each_process_has_only_the_calls_it_uses() {
     });
 }
 
+/// Databases, message queues, the service manager. Landlock doesn't know them.
+#[test]
+fn local_services_are_out_of_reach() {
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+    let dir = tempfile::tempdir().unwrap();
+    let service = dir.path().join("socket");
+    let _service = UnixListener::bind(&service).unwrap();
+    UnixStream::connect(&service).unwrap();
+    for needs in [server(), Needs::of_keeper()] {
+        let service = service.clone();
+        confined(needs, move || {
+            no_such_call(UnixStream::connect(&service));
+            no_such_call(UnixDatagram::unbound());
+        });
+    }
+    // One of them is the database. Where the others are out of sight, that is
+    // tested in `tests/own_root.rs`.
+    let needs = Needs {
+        services: vec![dir.path().to_path_buf()],
+        ..server()
+    };
+    confined(needs, move || {
+        UnixStream::connect(&service).unwrap();
+        no_such_call(UnixDatagram::unbound());
+    });
+}
+
 /// Such sockets have a name but no file, so no file permissions either.
 #[test]
 fn local_services_without_a_file_are_out_of_reach() {
@@ -265,7 +295,11 @@ fn local_services_without_a_file_are_out_of_reach() {
     let address = SocketAddr::from_abstract_name(name).unwrap();
     let _service = UnixListener::bind_addr(&address).unwrap();
     UnixStream::connect_addr(&address).unwrap();
-    confined(server(), move || {
+    let needs = Needs {
+        services: vec!["/run/postgresql".into()],
+        ..server()
+    };
+    confined(needs, move || {
         let refused = UnixStream::connect_addr(&address).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
     });
