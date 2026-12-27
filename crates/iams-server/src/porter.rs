@@ -1,0 +1,578 @@
+//! The porter: a third process, which makes every connection to the outside.
+//!
+//! ```text
+//!              ┌───────────────┐ who is this?  ┌───────────────────┐
+//! internet ──► │ server        │ ────────────► │ keeper            │
+//!              │ HTTP, sign-in │ tokens, please│ keys, audit log   │
+//!              └──────┬────────┘               └─────────▲─────────┘
+//!                     │ look this up,                    │ sent, failed
+//!                     ▼ send that                        │
+//!              ┌───────────────┐                         │
+//!              │ porter        │ ────────────────────────┘
+//!              │ store, mail,  │ ──► database, mail server, Have I Been Pwned
+//!              │ leaked words  │
+//!              └───────────────┘
+//! ```
+//!
+//! Whoever finds a hole in a server that faces the internet needs a way out next:
+//! to fetch tools, to carry off what they find, to look around in the network
+//! behind it. Here, that process has none. It has no files, no way to open a
+//! connection, and has never seen the passwords for the database and the mail
+//! server: it can only answer those who connect to it, and ask the other two
+//! processes for a few things by name. The porter does what the server asks for,
+//! and no more, because one day an intruder may be asking.
+//!
+//! `iams serve` starts as a program that has seen the passwords. It starts the
+//! porter, which inherits them, and then replaces itself with a new copy of the
+//! program that has not. After that there is no trace of them in its memory.
+
+#![cfg(target_os = "linux")]
+
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::io::{self, PipeWriter};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use iams_audit::AuditLog;
+use iams_core::breached::PasswordScreen;
+use iams_core::{MemoryStore, Store, SystemClock};
+use iams_crypto::Secret;
+use iams_oidc::alert::AlertSink;
+use iams_oidc::unused::WARNING_SECS;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
+use tokio::time::MissedTickBehavior;
+
+use crate::checks::{Checks, PublicKeys};
+use crate::config::Config;
+use crate::confine::{self, Needs};
+use crate::errands::{self, Client, Errands, arguments, result, use_store};
+use crate::keeper::{self, Reporter};
+use crate::mail::Mailer;
+use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
+use crate::{output, runtime};
+
+/// Tells a server that its porter is waiting at its standard input.
+pub const FLAG: &str = "--with-porter";
+
+/// What a server gets to know of its surroundings.
+const HARMLESS: &[&str] = &[
+    "CREDENTIALS_DIRECTORY",
+    "GLIBC_TUNABLES",
+    "MALLOC_ARENA_MAX",
+    "NO_COLOR",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "TOKIO_WORKER_THREADS",
+];
+
+/// After the end of the server, mail that is on its way may take this long.
+const LAST_MAIL_WITHIN: Duration = Duration::from_secs(5);
+
+/// What the server says first, before anybody can have taken it over.
+#[derive(Debug, Serialize, Deserialize)]
+struct Start(PublicKeys);
+
+/// The answer to that.
+#[derive(Debug, Serialize, Deserialize)]
+enum Started {
+    /// It is confined, except for this.
+    Confined(Vec<String>),
+    /// It did not work.
+    Failed(String),
+}
+
+/// Start a porter, and become a server that knows none of its secrets. Only
+/// returns if that is impossible. Call it while there is only one thread.
+pub fn launch(config: &Path) -> io::Result<Infallible> {
+    let (ours, theirs) = UnixStream::pair()?;
+    // This very program, even if a newer one has been put in its place.
+    let program = || {
+        let mut command = Command::new("/proc/self/exe");
+        command.arg0("iams");
+        command
+    };
+    let mut porter = program();
+    porter
+        .arg("porter")
+        .arg("--config")
+        .arg(config)
+        // It has nothing to do with the master key.
+        .env_remove("CREDENTIALS_DIRECTORY")
+        // Ctrl-C is for the server, which then has things to finish.
+        .process_group(0)
+        .stdin(OwnedFd::from(theirs))
+        .stdout(Stdio::null());
+    porter.spawn()?;
+    // Closes our copy of its end, or we would not notice when it is gone.
+    drop(porter);
+    let kept = |(name, _): &(OsString, OsString)| HARMLESS.iter().any(|h| name == h);
+    let error = program()
+        .arg("serve")
+        .arg("--config")
+        .arg(config)
+        .arg(FLAG)
+        .env_clear()
+        .envs(std::env::vars_os().filter(kept))
+        .stdin(OwnedFd::from(ours))
+        .exec();
+    Err(error)
+}
+
+/// A porter that is ready to work.
+#[derive(Debug)]
+pub struct Hired {
+    line: UnixStream,
+    /// What whoever takes it over could still do.
+    pub gaps: Vec<String>,
+}
+
+/// What the porter gets from whoever starts the server.
+#[derive(Debug)]
+pub struct Introduction {
+    /// The keeper has the other end.
+    pub audit: OwnedFd,
+    /// Where its own lines for the system's log go.
+    pub output: PipeWriter,
+}
+
+/// The connection to the porter that [`launch`] has started. Get it before
+/// anything else becomes of the standard input.
+pub fn line() -> io::Result<UnixStream> {
+    // For `ps` and `top`, which would show "exe".
+    let _ = rustix::thread::set_name(c"iams");
+    Ok(io::stdin().as_fd().try_clone_to_owned()?.into())
+}
+
+/// Meet the porter. It opens the file store, if that is what it is to use, and
+/// confines itself.
+pub fn meet(
+    mut line: UnixStream,
+    introduction: Introduction,
+    keys: PublicKeys,
+) -> io::Result<Result<Hired, String>> {
+    keeper::send(&mut line, &Start(keys))?;
+    let Introduction { audit, output } = introduction;
+    keeper::pass_on(&line, &[audit, output.into()])?;
+    Ok(match keeper::receive(&mut line)? {
+        Some(Started::Confined(gaps)) => Ok(Hired { line, gaps }),
+        Some(Started::Failed(why)) => Err(why),
+        None => return Err(io::Error::other("the porter has ended early")),
+    })
+}
+
+impl Hired {
+    /// Have it open the store. From here on, the server ends when the porter
+    /// does. Call it on the async runtime.
+    pub async fn begin(self) -> Result<Client, String> {
+        let text = |e: io::Error| e.to_string();
+        self.line.set_nonblocking(true).map_err(text)?;
+        let line = tokio::net::UnixStream::from_std(self.line).map_err(text)?;
+        let client = Client::new(line, |why| keeper::lost("the porter", &why));
+        client.ready().await?;
+        Ok(client)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The porter's side
+// ---------------------------------------------------------------------------
+
+/// What it works with.
+#[derive(Debug)]
+struct Open {
+    store: Arc<dyn Store>,
+    mailer: Option<Mailer>,
+}
+
+#[derive(Debug)]
+struct Porter {
+    cfg: Config,
+    checks: Checks,
+    /// Until it is open.
+    file_store: Mutex<Option<MemoryStore>>,
+    screen: Option<Arc<dyn PasswordScreen>>,
+    audit: Arc<AuditLog>,
+    keeper: Reporter,
+    open: OnceCell<Result<Open, String>>,
+    notices: Mutex<Notices>,
+    unused: Mutex<UnusedReport>,
+}
+
+/// The life of a porter process: `iams porter`, which only `iams serve` starts.
+pub fn run(cfg: Config) -> Result<(), String> {
+    let text = |e: io::Error| e.to_string();
+    let mut line = line().map_err(text)?;
+    let _ = rustix::thread::set_name(c"iams-porter");
+    let Ok(Some(Start(keys))) = keeper::receive(&mut line) else {
+        return Err("`iams serve` starts this by itself; there is no need to".into());
+    };
+    let mut passed = keeper::take_over(&line).map_err(text)?.into_iter();
+    let (Some(to_keeper), Some(output)) = (passed.next(), passed.next()) else {
+        return Err("the server has not passed on what it should".into());
+    };
+    keeper::ignore_signals()?;
+    let ready = Porter::prepare(cfg, &keys, Reporter::new(to_keeper.into())).and_then(|porter| {
+        let limits = confine::confine(&Needs::of_porter(&porter.cfg))?;
+        Ok((porter, limits))
+    });
+    let (porter, limits) = match ready {
+        Ok(ready) => ready,
+        Err(why) => {
+            // The server reports it.
+            let _ = keeper::send(&mut line, &Started::Failed(why));
+            return Ok(());
+        }
+    };
+    let gaps = limits.gaps().into_iter().map(str::to_string).collect();
+    keeper::send(&mut line, &Started::Confined(gaps)).map_err(text)?;
+    output::replace(&PipeWriter::from(output)).map_err(text)?;
+
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        // It mostly waits for others.
+        builder.worker_threads(2);
+    }
+    let runtime = builder.enable_all().build().map_err(text)?;
+    runtime.block_on(async {
+        line.set_nonblocking(true).map_err(text)?;
+        let line = tokio::net::UnixStream::from_std(line).map_err(text)?;
+        let porter = Arc::new(porter);
+        let by_itself = [
+            tokio::spawn(remind(porter.clone())),
+            tokio::spawn(look_around(porter.clone())),
+        ];
+        let served = errands::serve(line, porter.clone()).await;
+        by_itself.iter().for_each(tokio::task::JoinHandle::abort);
+        if let Err(e) = served {
+            tracing::error!(error = %e, "cannot understand the server any more");
+            porter.keeper.alarm("confuse the porter");
+        }
+        // Somebody may have ended the server because of what it has noticed.
+        porter.tell_contacts();
+        if let Some(Ok(Open {
+            mailer: Some(mailer),
+            ..
+        })) = porter.open.get()
+        {
+            mailer.drain(LAST_MAIL_WITHIN).await;
+        }
+        Ok(())
+    })
+}
+
+/// Tell the administrator, once a day, if the list of leaked passwords is old.
+async fn remind(porter: Arc<Porter>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Some(advice) = runtime::outdated_list(&porter.cfg, SystemTime::now()) {
+            tracing::warn!("{advice}");
+        }
+    }
+}
+
+/// Have security contacts told what is going on. The server has no part in it:
+/// somebody who has taken it over would keep that to themselves.
+async fn look_around(porter: Arc<Porter>) {
+    let mut tick = tokio::time::interval(LOOK_AROUND_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        porter.tell_contacts();
+    }
+}
+
+impl Porter {
+    fn tell_contacts(&self) {
+        // What the keeper hands out is gone there.
+        let Some(Ok(Open { mailer, .. })) = self.open.get() else {
+            return;
+        };
+        let new = self.keeper.notices();
+        self.notices.lock().pass_on(new, mailer.as_ref());
+        if let Some(mailer) = mailer {
+            self.unused.lock().pass_on(mailer);
+        }
+    }
+
+    /// Everything that takes files which are out of reach later.
+    fn prepare(cfg: Config, keys: &PublicKeys, keeper: Reporter) -> Result<Self, String> {
+        let text = |e: runtime::StartupError| e.to_string();
+        let days = cfg.security.unused_accounts_days;
+        let unused_after = (days > 0).then(|| u64::from(days) * 24 * 60 * 60 - WARNING_SECS);
+        let issuer = &cfg.server.issuer;
+        Ok(Self {
+            checks: Checks::new(keys, keeper.mail_key()?, issuer, unused_after)?,
+            file_store: Mutex::new(runtime::file_store(&cfg).map_err(text)?),
+            screen: runtime::password_screen(&cfg).map_err(text)?,
+            audit: Arc::new(AuditLog::held_elsewhere(Box::new(keeper.clone()))),
+            keeper,
+            open: OnceCell::new(),
+            notices: Mutex::default(),
+            unused: Mutex::default(),
+            cfg,
+        })
+    }
+
+    async fn open(&self) -> Result<Open, String> {
+        let file_store = self.file_store.lock().take();
+        let store = runtime::open_store(&self.cfg, file_store).await;
+        let mailer = self.cfg.email.as_ref().map(|email| {
+            let clock = Arc::new(SystemClock);
+            Mailer::new(email, &self.cfg.server.issuer, self.audit.clone(), clock)
+        });
+        Ok(Open {
+            store: store.map_err(|e| e.to_string())?,
+            mailer: mailer.transpose().map_err(|e| e.to_string())?,
+        })
+    }
+
+    async fn look_up<T: Serialize + Send + 'static>(
+        &self,
+        what: impl FnOnce(&dyn PasswordScreen) -> io::Result<T> + Send + 'static,
+    ) -> Option<errands::Bytes> {
+        let screen = self.screen.clone()?;
+        let looked = tokio::task::spawn_blocking(move || what(&*screen)).await;
+        let looked = looked.map_err(io::Error::other).flatten();
+        result(&looked.map_err(|e| e.to_string()))
+    }
+
+    /// Nothing if it makes no sense. For everything else that it shouldn't have,
+    /// says what the server tried.
+    async fn errand(
+        &self,
+        name: &str,
+        json: &[u8],
+    ) -> Result<Option<errands::Bytes>, &'static str> {
+        if name == "ready" {
+            let open = self.open.get_or_init(|| self.open()).await;
+            return Ok(result(&open.as_ref().map(|_| ())));
+        }
+        let Some(Ok(Open { store, mailer })) = self.open.get() else {
+            return Ok(None);
+        };
+        let store = store.as_ref();
+        Ok(match name {
+            "open" => {
+                self.checks.open();
+                result(&())
+            }
+            "show" => {
+                let Some(token) = arguments::<Secret>(json) else {
+                    return Ok(None);
+                };
+                self.checks.show(store, &token).await?;
+                result(&())
+            }
+            "near" => match arguments(json) {
+                Some(prefix) => self.look_up(move |list| list.near(prefix)).await,
+                None => None,
+            },
+            "edition" => self.look_up(|list| list.edition()).await,
+            "deliver" => {
+                let (Some(mailer), Some(alert)) = (mailer, arguments(json)) else {
+                    return Ok(None);
+                };
+                let is_on_its_way = match self.checks.alert(store, alert).await? {
+                    Some(alert) => mailer.try_deliver(alert).await,
+                    None => false,
+                };
+                result(&is_on_its_way)
+            }
+            "unused" => {
+                let Some(accounts) = arguments(json) else {
+                    return Ok(None);
+                };
+                let (found, more) = self.checks.unused(store, accounts).await;
+                let zone = runtime::time_zone(&self.cfg);
+                self.unused.lock().add(&found, more, &zone);
+                result(&())
+            }
+            "drain" => {
+                let (Some(mailer), Some(millis)) = (mailer, arguments(json)) else {
+                    return Ok(None);
+                };
+                mailer.drain(Duration::from_millis(millis)).await;
+                result(&())
+            }
+            _ => {
+                self.checks.allow(name, json)?;
+                if name == "update_user" {
+                    self.checks.before_update(store, json).await;
+                }
+                use_store(store, name, json).await
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl Errands for Porter {
+    async fn run(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {
+        let done = self.errand(name, json).await;
+        let done = done.and_then(|result| result.ok_or("have the porter do something else"));
+        // An honest server never gets here, so nobody waits for an answer.
+        done.inspect_err(|tried_to| self.keeper.alarm(tried_to))
+            .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    use iams_core::TenantId;
+    use iams_core::model::{Tenant, User};
+    use iams_oidc::authority::Proof;
+    use serde_json::json;
+
+    use crate::keeper::beside_a_porter;
+    use crate::runtime::{Held, KeySettings};
+
+    /// A porter at work, and the keeper that it reports to.
+    async fn porter() -> (Porter, Held, tempfile::TempDir) {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let cfg = format!(
+            "[server]\nissuer = \"https://id.example.com\"\ndata_dir = {data:?}\n\
+             [email]\nsmtp_host = \"localhost\"\nsmtp_port = 1\nsecurity = \"none\"\n\
+             from = \"iams@example.com\"\n"
+        );
+        let cfg = Config::parse(&cfg).unwrap();
+        let settings = KeySettings::new(&cfg, None, NonZeroUsize::MIN);
+        let (keeper, _, held) = beside_a_porter(settings);
+        let keys = PublicKeys::of(&held.records, &held.keys);
+        let porter = Porter::prepare(cfg, &keys, keeper).unwrap();
+        (porter, held, folder)
+    }
+
+    async fn ask(porter: &Porter, name: &str, arguments: serde_json::Value) -> bool {
+        let answer = porter.run(name, arguments.to_string().as_bytes()).await;
+        answer.is_some()
+    }
+
+    fn alarms(folder: &tempfile::TempDir) -> Vec<String> {
+        let path = runtime::audit_path(&folder.path().join("data"));
+        let records = iams_audit::read_jsonl(&path).unwrap().0;
+        let alarms = records.iter().filter(|r| r.action == "system.keeper_alarm");
+        alarms.map(|r| r.details["tried_to"].clone()).collect()
+    }
+
+    /// Somebody has taken over the server, and asks for things that it never
+    /// does by itself.
+    #[tokio::test]
+    async fn an_intruder_gets_nothing_and_is_reported() {
+        let (porter, held, folder) = porter().await;
+        // It has not even been told to open the store.
+        assert!(!ask(&porter, "list_tenants", json!([])).await);
+        let mut attempts = vec!["have the porter do something else"];
+        assert_eq!(alarms(&folder), attempts);
+        assert!(ask(&porter, "ready", json!(null)).await);
+
+        let tenant = Tenant {
+            id: TenantId::generate(),
+            slug: "acme".into(),
+            name: "Acme".into(),
+            created_at: 1,
+        };
+        assert!(ask(&porter, "create_tenant", json!([tenant])).await);
+        let mut alice = User::new(tenant.id, "alice".into(), 1);
+        alice.email = Some("alice@acme.example".into());
+        let alice = Box::new(alice);
+        let alice = held.authority.change_user(None, alice, Proof::Setup);
+        let alice = alice.unwrap();
+        assert!(ask(&porter, "create_user", json!([alice])).await);
+        assert!(ask(&porter, "list_users", json!([tenant.id])).await);
+        assert!(ask(&porter, "open", json!(null)).await);
+        assert!(ask(&porter, "user", json!([alice.id])).await);
+        assert_eq!(alarms(&folder), attempts);
+
+        let mut taken = alice.clone();
+        taken.email = Some("eve@evil.example".into());
+        let alert = |to: &str, code: &str| {
+            json!({
+                "to": to,
+                "user": alice.id,
+                "tenant": tenant.id,
+                "username": "alice",
+                "organisation": "Acme",
+                "kind": { "SignInCode": { "code": code } },
+                "at": 1,
+                "ip": null,
+                "user_agent": null,
+                "from_known_network": false,
+                "link": "https://id.example.com/security/alert?t=v1.a",
+            })
+        };
+        for (name, arguments, tried_to) in [
+            ("update_user", json!([taken]), "save what nobody has signed"),
+            (
+                "purge_expired",
+                json!([u64::MAX]),
+                "pretend that it is another time",
+            ),
+            (
+                "list_tenants",
+                json!([]),
+                "read which organisations there are",
+            ),
+            (
+                "list_users",
+                json!([tenant.id]),
+                "read a whole list without an administrator",
+            ),
+            (
+                "show",
+                json!("made.up.token"),
+                "pretend that an administrator is there",
+            ),
+            (
+                "deliver",
+                alert("eve@evil.example", "12345678"),
+                "write to an address that nobody has",
+            ),
+            (
+                "deliver",
+                alert("alice@acme.example", "12345678"),
+                "send a code that it made up",
+            ),
+            (
+                "run_program",
+                json!(["/bin/sh"]),
+                "have the porter do something else",
+            ),
+        ] {
+            assert!(!ask(&porter, name, arguments).await, "{name}");
+            // The same thing twice is one alarm.
+            if !attempts.contains(&tried_to) {
+                attempts.push(tried_to);
+            }
+        }
+        assert_eq!(alarms(&folder), attempts);
+        // The store is as it was.
+        let Some(Ok(open)) = porter.open.get() else {
+            panic!("not open");
+        };
+        let kept = open.store.user(alice.id).await.unwrap().unwrap();
+        assert_eq!(kept.email.as_deref(), Some("alice@acme.example"));
+    }
+
+    /// Only the first one who asks gets it, and that is the porter.
+    #[tokio::test]
+    async fn the_key_for_codes_is_handed_out_once() {
+        let (porter, _, folder) = porter().await;
+        assert!(porter.keeper.mail_key().is_err());
+        assert_eq!(alarms(&folder), ["do more than a porter does"]);
+    }
+}

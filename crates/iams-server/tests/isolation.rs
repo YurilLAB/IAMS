@@ -273,6 +273,24 @@ impl Site {
         Running { child, log }
     }
 
+    /// No file may be larger than that, which is what a full disk looks like.
+    fn serve_on_a_full_disk(&self, kilobytes: u32) -> Child {
+        let command = self.command(&["serve"]);
+        let limits = format!("trap '' XFSZ; ulimit -f {kilobytes}; exec \"$0\" \"$@\"");
+        let mut limited = Command::new("bash");
+        limited
+            .args(["-c", &limits])
+            .arg(command.get_program())
+            .args(command.get_args())
+            .current_dir(self.dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if root() {
+            limited.uid(ORDINARY_USER).gid(ORDINARY_USER);
+        }
+        limited.spawn().unwrap()
+    }
+
     fn events(&self) -> Vec<Value> {
         let text = fs::read_to_string(self.data().join("audit.jsonl")).unwrap();
         text.lines()
@@ -437,19 +455,31 @@ impl Running {
     }
 
     fn keeper(&self) -> u32 {
-        let me = self.child.id();
-        let children = fs::read_to_string(format!("/proc/{me}/task/{me}/children"));
-        if let Some(pid) = children.ok().and_then(|c| c.trim().parse().ok()) {
-            return pid;
-        }
-        // Not every kernel lists them there.
-        let all = fs::read_dir("/proc").unwrap().flatten();
-        let mut pids = all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
-        let parent = format!("PPid:\t{me}\n");
-        let is_child = |pid: &u32| {
-            fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| s.contains(&parent))
-        };
-        pids.find(is_child).expect("a keeper")
+        self.process("iams-keeper")
+    }
+
+    fn porter(&self) -> u32 {
+        self.process("iams-porter")
+    }
+
+    /// All three.
+    fn processes(&self) -> [u32; 3] {
+        [self.child.id(), self.keeper(), self.porter()]
+    }
+
+    /// The one with this name that the server, or what it was before, has
+    /// started.
+    fn process(&self, name: &str) -> u32 {
+        let parent = format!("PPid:\t{}\n", self.child.id());
+        let its_name = format!("Name:\t{name}\n");
+        wait_for(name, || {
+            let all = fs::read_dir("/proc").unwrap().flatten();
+            let mut pids = all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+            pids.find(|pid| {
+                fs::read_to_string(format!("/proc/{pid}/status"))
+                    .is_ok_and(|s| s.contains(&parent) && s.contains(&its_name))
+            })
+        })
     }
 
     fn signal(&self, name: &str) {
@@ -462,19 +492,28 @@ impl Running {
         wait_for("end", || self.child.try_wait().unwrap())
     }
 
-    fn stop(mut self) {
-        let keeper = self.keeper();
+    fn stop(self) {
+        // Nothing that an honest server does looks like an intruder.
+        let log = self.stop_after_attacks();
+        assert!(!log.contains("the server tried something"), "{log}");
+    }
+
+    fn stop_after_attacks(mut self) -> String {
+        let [_, others @ ..] = self.processes();
         self.signal("-TERM");
-        assert!(self.ended().success(), "{}", self.log());
-        gone(keeper);
+        let ended = self.ended();
+        let log = self.log();
+        assert!(ended.success(), "{log}");
+        others.into_iter().for_each(gone);
         // That would have been the end of the program as it is released.
-        assert!(!self.log().contains("panicked at"), "{}", self.log());
+        assert!(!log.contains("panicked at"), "{log}");
+        log
     }
 }
 
 fn gone(pid: u32) {
     let status = PathBuf::from(format!("/proc/{pid}/status"));
-    wait_for("end of the keeper", || {
+    wait_for("end of the other processes", || {
         // A process whose parent is gone may stay listed as a zombie.
         let state = fs::read_to_string(&status).unwrap_or_default();
         (state.is_empty() || state.contains("State:\tZ")).then_some(())
@@ -570,9 +609,9 @@ fn pwned_passwords(leaked: &str) -> u16 {
     port
 }
 
-/// Every thread of the server and of its keeper has given up what it should.
+/// Every thread of all three processes has given up what it should.
 fn assert_confined(running: &Running) {
-    for pid in [running.child.id(), running.keeper()] {
+    for pid in running.processes() {
         let threads: Vec<_> = fs::read_dir(format!("/proc/{pid}/task")).unwrap().collect();
         assert!(threads.len() > 1);
         for thread in threads {
@@ -816,7 +855,7 @@ fn a_database_on_this_machine_is_reached_through_its_socket() {
         let what = "connect to other services through socket files";
         assert_eq!(
             said.matches(&format!("refused   {what}")).count(),
-            2,
+            3,
             "{said}"
         );
         assert!(said.contains(&format!("to services in {folder}")), "{said}");
@@ -1006,26 +1045,31 @@ fn an_intruder_gets_nowhere() {
     site.server = "isolation = \"off\"".into();
     let (ok, said) = site.run(&["check-isolation"]);
     assert!(!ok);
-    assert_eq!(attempts(&said, "POSSIBLE "), 22, "{said}");
+    assert_eq!(attempts(&said, "POSSIBLE "), 33, "{said}");
 
     site.server = String::new();
     let (ok, said) = site.run(&["check-isolation"]);
     if have_landlock(4) {
         assert!(ok, "{said}");
-        assert_eq!(attempts(&said, "refused  "), 22, "{said}");
+        assert_eq!(attempts(&said, "refused  "), 33, "{said}");
     }
     if have_own_root() {
         site.old_kernel = true;
         let (ok, said) = site.run(&["check-isolation"]);
         assert!(!ok);
-        assert_eq!(attempts(&said, "refused  "), 21, "{said}");
+        assert_eq!(attempts(&said, "refused  "), 32, "{said}");
+        // Nothing is left to the server, which faces the internet.
+        let porter = said
+            .split_once("porter, which makes connections")
+            .unwrap()
+            .1;
         assert!(
-            said.contains("  POSSIBLE  connect to other services\n"),
+            porter.contains("  POSSIBLE  connect to other services\n"),
             "{said}"
         );
         site.old_kernel = false;
     }
-    for role in ["server", "keeper"] {
+    for role in ["server", "porter", "keeper"] {
         // Not only refused: whoever tries this does not get a second chance.
         let mut attempt = site.command(&["attempt", role, "become-program"]);
         let ended = attempt.output().unwrap().status;
@@ -1047,10 +1091,10 @@ fn the_end_of_one_process_is_noticed_by_the_other() {
     let site = Site::new("", "");
     // The server is gone from one moment to the next.
     let mut running = site.start();
-    let keeper = running.keeper();
+    let [_, others @ ..] = running.processes();
     running.child.kill().unwrap();
     running.ended();
-    gone(keeper);
+    others.into_iter().for_each(gone);
     assert_eq!(site.count("system.stop", "failure"), 1);
 
     // Asked to stop while it is still starting: that is no crash.
@@ -1070,11 +1114,22 @@ fn the_end_of_one_process_is_noticed_by_the_other() {
     // It can't say so in the log, which goes through the keeper.
     assert_eq!(running.ended().code(), Some(3));
 
-    // Service managers send this to both. Only the server listens to it.
+    // Its store is gone.
     let mut running = site.start();
-    let keeper = running.keeper().to_string();
+    let porter = running.porter().to_string();
+    let killed = Command::new("kill").args(["-KILL", &porter]).status();
+    assert!(killed.unwrap().success());
+    assert_eq!(running.ended().code(), Some(3));
+    running.says("lost the porter");
+    wait_for("record", || {
+        (site.count("system.stop", "failure") == 2).then_some(())
+    });
+
+    // Service managers send this to all. Only the server listens to it.
+    let mut running = site.start();
+    let [_, others @ ..] = running.processes().map(|pid| pid.to_string());
     for signal in ["-TERM", "-INT", "-HUP"] {
-        let sent = Command::new("kill").args([signal, &keeper]).status();
+        let sent = Command::new("kill").arg(signal).args(&others).status();
         assert!(sent.unwrap().success());
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -1173,22 +1228,9 @@ fn the_server_does_not_have_the_system_log() {
 /// a power failure.
 #[test]
 fn a_full_disk_does_not_break_the_audit_log() {
-    const LIMIT: u64 = 8 * 1024;
+    const LIMIT: u32 = 8;
     let site = Site::new("", &format!("{QUICK}\nrate_limit_per_minute = 0"));
-    // No file may be larger than that, which is what a full disk looks like.
-    let command = site.command(&["serve"]);
-    let mut limited = Command::new("bash");
-    limited
-        .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
-        .arg(command.get_program())
-        .args(command.get_args())
-        .current_dir(site.dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    if root() {
-        limited.uid(ORDINARY_USER).gid(ORDINARY_USER);
-    }
-    let mut child = limited.spawn().unwrap();
+    let mut child = site.serve_on_a_full_disk(LIMIT);
     let lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut lines = lines.map_while(Result::ok);
     assert!(lines.any(|l| l.contains("IAMS listening")));
@@ -1201,7 +1243,7 @@ fn a_full_disk_does_not_break_the_audit_log() {
     let size = || fs::metadata(&audit).unwrap().len();
     for n in 0.. {
         assert!(n < 100, "{} bytes", size());
-        if size() >= LIMIT {
+        if size() >= u64::from(LIMIT) * 1024 {
             break;
         }
         // Whatever can't be recorded doesn't happen.
@@ -1283,7 +1325,7 @@ fn require_means_all_or_nothing() {
         // It is not much of a root any more. What may be left is the power to
         // use the data, which belongs to somebody else here, and to lock
         // memory.
-        for pid in [running.child.id(), running.keeper()] {
+        for pid in running.processes() {
             for thread in fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
                 let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
                 for set in ["CapPrm:\t", "CapEff:\t", "CapBnd:\t"] {
@@ -1679,22 +1721,24 @@ fn a_restart_gives_no_new_guesses() {
         }
         wrong += 5;
         assert!(wrong < 100, "without end");
-        // The whole machine stops. The keeper may be faster: it ends when the
+        // The whole machine stops. The others may be faster: they end when the
         // server is gone.
-        let keeper = running.keeper();
+        let [_, others @ ..] = running.processes();
         running.signal("-KILL");
         let _ = Command::new("kill")
-            .args(["-KILL", &keeper.to_string()])
+            .arg("-KILL")
+            .args(others.map(|pid| pid.to_string()))
             .output();
         running.ended();
-        gone(keeper);
+        others.into_iter().for_each(gone);
         tamper(&site, forget);
         running = site.start();
     }
     // Ten were checked and ten refused, as without a restart.
     assert_eq!(wrong, 25);
     site.sign_in(PASSWORD, None).unwrap_err();
-    running.stop();
+    let log = running.stop_after_attacks();
+    assert!(log.contains("guess a password or code"), "{log}");
     // Nobody can read there what was tried.
     let guesses = fs::read_to_string(site.path("data/guesses")).unwrap();
     assert!(
@@ -1858,6 +1902,36 @@ fn whoever_looks_after_it_hears_what_happens_to_the_store() {
     running.stop();
 }
 
+/// Whoever has taken over the server could end it as soon as they are noticed.
+#[test]
+fn contacts_hear_of_an_attack_even_if_that_was_the_end_of_the_server() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]\n";
+    let more = format!("{QUICK}\n{}{contacts}", email(smtp));
+    let site = Site::new("", &more);
+    site.start().stop();
+    let (ok, said) = site.run(&["decoy", "secret", "--place", "old-wiki"]);
+    assert!(ok, "{said}");
+    let secret = said.lines().find(|l| l.len() > 40 && !l.contains(' '));
+    let form = "content-type: application/x-www-form-urlencoded\r\n";
+    let used = format!(
+        "grant_type=refresh_token&client_id=app&refresh_token={}",
+        secret.expect(&said)
+    );
+    let mut running = site.start();
+    // Has looked around already, and does so again in a few seconds.
+    std::thread::sleep(Duration::from_millis(500));
+    site.send("POST", "/token", form, &used);
+    let [_, others @ ..] = running.processes();
+    running.child.kill().unwrap();
+    running.ended();
+    others.into_iter().for_each(gone);
+    // Nothing is left that could still send it.
+    let sent = inbox.lock().unwrap();
+    let told = |m: &&String| m.contains("To: it@acme.example") && m.contains("old-wiki");
+    assert_eq!(sent.iter().filter(told).count(), 1, "{sent:?}");
+}
+
 /// The first start often shows what is wrong with the configuration file.
 #[test]
 fn a_first_start_that_failed_can_be_repeated() {
@@ -1984,19 +2058,27 @@ fn a_new_folder_stays_new_when_the_first_start_fails() {
         store["clients"].as_object_mut().unwrap().clear();
     });
     forget_the_folder(&site);
-    site.folder("list");
-    let list = site.file("list/damaged", "not a list");
-    let sections = site.sections.clone();
-    site.sections = format!("{sections}\nbreached_passwords_file = {list:?}");
-    let mut running = site.launch();
-    assert!(!running.ended().success());
-    drop(running);
-    assert_eq!(site.count("system.record_missing", "failure"), 1);
-    assert_eq!(site.count("system.start", "success"), 0);
+    // With so many missing, it doesn't get far.
+    for n in 0..5 {
+        let more = format!(
+            "[[tenants.clients]]\nclient_id = \"app{n}\"\nname = \"App\"\n\
+             redirect_uris = [\"http://localhost:9/cb\"]\nscopes = [\"openid\"]\n"
+        );
+        site.more.push_str(&more);
+    }
+    let failed = site.serve_on_a_full_disk(1).wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    let recorded = || fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
+    let half = recorded();
+    assert!(half.contains("system.record_missing"), "{half}");
+    assert!(
+        !half.contains("system.start") && !half.ends_with('\n'),
+        "{half}"
+    );
 
-    site.sections = sections;
     site.start().stop();
-    assert_eq!(site.count("system.records_signed", "success"), 0);
+    let all = recorded();
+    assert!(all.contains("system.start") && !all.contains("system.records_signed"));
 }
 
 /// A backup is restored, or somebody puts back what they have kept.
@@ -2189,11 +2271,18 @@ fn search(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
 }
 
 #[test]
-fn the_server_does_not_have_the_keys() {
-    let site = Site::new(
-        "",
-        "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0",
-    );
+fn the_server_has_neither_keys_nor_passwords() {
+    let (smtp, _) = mail_server();
+    let mail = email(smtp);
+    let sections = format!("{QUICK}\nnew_browser_code = \"never\"\n{mail}username = \"iams\"");
+    let mut site = Site::new("", &sections);
+    let password = "a password for the mail server";
+    site.env
+        .insert("IAMS_SMTP_PASSWORD".into(), password.into());
+    // Nobody uses this one here, but it is passed on the same way.
+    let database = "a-password-for-the-database";
+    let url = format!("postgres://iams:{database}@localhost/iams");
+    site.env.insert("IAMS_DATABASE_URL".into(), url);
     let running = site.start();
     site.sign_in(PASSWORD, None).unwrap();
     if !root() {
@@ -2207,18 +2296,21 @@ fn the_server_does_not_have_the_keys() {
     let sealed = file["sealed_secret"].as_str().unwrap();
     let signing = secrets.seal.open(b"iams/signing-key/v1", sealed).unwrap();
     let records = secrets.records.secret_bytes().unwrap();
-    let keys = [
+    let secrets = [
         signing.to_vec(),
         records.to_vec(),
         secrets.audit_key.to_vec(),
         secrets.typing.to_vec(),
+        password.into(),
+        database.into(),
     ];
-    let [server, keeper] = [running.child.id(), running.keeper()].map(|pid| search(pid, &keys));
-    assert!(
-        keeper.iter().all(|n| *n > 0),
-        "the search doesn't work: {keeper:?}"
-    );
-    assert_eq!(server, [0; 4], "copies of the keys");
+    let [server, keeper, porter] = running.processes().map(|pid| search(pid, &secrets));
+    assert_eq!(server, [0; 6], "copies of the secrets");
+    // Each of the others has its own, and only those.
+    assert!(keeper[..4].iter().all(|n| *n > 0), "{keeper:?}");
+    assert_eq!(keeper[4..], [0; 2]);
+    assert_eq!(porter[..4], [0; 4]);
+    assert!(porter[4] > 0 && porter[5] > 0, "the search doesn't work");
 }
 
 #[test]

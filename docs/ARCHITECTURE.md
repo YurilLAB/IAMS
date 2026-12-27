@@ -36,23 +36,30 @@ Two rules shape the layout:
 
 ## Processes
 
-`iams serve` is two processes on Linux:
+`iams serve` is three processes on Linux:
 
 ```text
-             ┌────────────────────────┐  is this password ok? ┌──────────────────────┐
-internet ──► │ server                 │  tokens for this code │ key keeper           │
-             │ HTTP, sign-in, admin   │ ────────────────────► │ authority, keys,     │
-             │ API, store, mail       │   record this event   │ audit log            │
-             └────────────────────────┘                       └──────────────────────┘
-              database, mail server,                          no network, no files
-              Have I Been Pwned                               beyond the open log
+             ┌──────────────────────┐  is this password ok? ┌──────────────────────┐
+internet ──► │ server               │  tokens for this code │ key keeper           │
+             │ HTTP, sign-in, admin │ ────────────────────► │ authority, keys,     │
+             │ API                  │   record this event   │ audit log            │
+             └──────────┬───────────┘                       └──────────▲───────────┘
+              no files, │ find this account,                 no files, │ sent, failed,
+              no way    │ save that, send mail             no network  │ any notices?
+              out       ▼                                              │
+             ┌──────────────────────┐                                  │
+             │ porter               │ ─────────────────────────────────┘
+             │ store, mail, leaked  │ ──► database, mail server,
+             │ passwords            │     Have I Been Pwned
+             └──────────────────────┘
 ```
 
-They talk over socket pairs that nobody else can reach: one for questions, one for
-the audit log, and one for each password that can be checked at the same time, because
-that takes long and nothing else should wait for it. `iams-oidc` doesn't know about any of this. It uses the traits
-`Authority` and `Recorder`, which are implemented by the connection to the
-keeper or, with `isolation = "off"`, by a `LocalAuthority` in the same process.
+They talk over socket pairs that nobody else can reach. Between server and keeper, there is
+one for questions, one for the audit log, and one for each password that can be checked at the
+same time, because that takes long and nothing else should wait for it. The porter has one to
+each of the others. `iams-oidc` doesn't know about any of this. It uses the traits
+`Authority`, `Recorder`, `Store`, `PasswordScreen` and `AlertSink`, which are implemented by
+these connections or, with `isolation = "off"`, by the real thing in the same process.
 
 The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
 
@@ -67,22 +74,47 @@ The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
   and stderr of both processes would be the same connection to that log, which either
   of them can shut down for both. So the server gets a pipe instead, and a thread
   of the keeper passes on what comes out of it (`iams-server/src/output.rs`): line by
-  line, with `[server]` in front, and not more than 1000 lines in 10 seconds.
+  line, with `[server]` in front, and not more than 1000 lines in 10 seconds. The porter has
+  one of its own.
 
-If either process ends, so does the other. The service manager then starts both. A
+The porter (`iams-server/src/porter.rs`) doesn't trust the server, either. What it is asked
+for are errands with a name (`iams-server/src/errands.rs`): each method of `Store`, a look at
+the list of leaked passwords, and mail. `iams-server/src/checks.rs` says which of them make
+sense:
+
+- It saves accounts, roles and applications only with a signature of the keeper. Nobody can
+  delete them.
+- A list of all accounts, roles or applications takes the access token of an administrator who
+  may see it, no older than that token. There is no list of all organisations.
+- It goes by its own clock, so nobody can have everything thrown away that expires later.
+- Mail goes to the address in the signed record of the account, or for an hour to the one it
+  had before. The words are IAMS's own, the name is the one in the record, the link leads to
+  IAMS, and a code has to be one that the keeper has made: the keeper encrypts it for the
+  porter, so the server can't read it.
+- It asks the keeper itself what security contacts should hear of, every 5 seconds and once
+  more when the server has ended. A server that asks for that sets off an alarm.
+
+It has no key of the keeper, and may add only one kind of entry to the audit log: that mail
+was sent or not. So whoever takes over the porter, for example with an answer from the mail
+server, can't sign in as anybody.
+
+If one of the processes ends, so do the others. The service manager then starts them again. A
 server that has lost its keeper has nowhere left to say so, and ends with the exit
-status 3.
+status 3. The porter gets 5 seconds for the mail that is still on its way.
 
-At start-up the order matters (`iams-server/src/isolation.rs`): bind the ports,
-start the keeper, open the store, and then, while there is still only one
-thread, give up the rest (`iams-server/src/confine/`):
+At start-up the order matters (`iams-server/src/isolation.rs`). `iams serve` begins as a
+program that has the passwords of the database and the mail server in its environment. It
+starts the porter, which inherits them, and then replaces itself with a new copy of the same
+program that gets neither. That one binds the ports, starts the keeper, and then, while there
+is still only one thread, gives up the rest, as the other two do
+(`iams-server/src/confine/`):
 
 | Means | What it does here |
 | --- | --- |
 | Capabilities | All dropped, except the one for locking memory if there is a limit on that, and the one for using files of other users if root runs IAMS on such a data folder |
-| Landlock | Server: read system folders (`/etc`, `/usr`, name service, certificates) and the folder of the leaked-password list; replace files in `data_dir/store/`, without reading them back; connect to the TCP ports the settings call for. Keeper: nothing |
-| Own root | Without Landlock, and if the database is reached through a socket file, which Landlock doesn't know (`confine/own_root.rs`): the server moves into an empty file system of its own, made with user and mount namespaces like that of a container. What it may read appears there read-only; what it may replace can't be run |
-| seccomp | A list of allowed system calls per process. Everything else looks as if the kernel didn't have it, so libraries fall back. About 45 that only an intruder would use, such as `execve` and `ptrace`, end the process. No memory can become executable, and no signal reaches another process. Without a database behind a socket file, there are no sockets for services of this machine at all |
+| Landlock | Server and keeper: nothing. Porter: read system folders (`/etc`, `/usr`, name service, certificates) and the folder of the leaked-password list; replace files in `data_dir/store/`, without reading them back; connect to the TCP ports the settings call for |
+| Own root | Without Landlock, and for the porter if the database is reached through a socket file, which Landlock doesn't know (`confine/own_root.rs`): the process moves into an empty file system of its own, made with user and mount namespaces like that of a container. What it may read appears there read-only; what it may replace can't be run |
+| seccomp | A list of allowed system calls per process. Everything else looks as if the kernel didn't have it, so libraries fall back. About 45 that only an intruder would use, such as `execve` and `ptrace`, end the process. No memory can become executable, and no signal reaches another process. Server and keeper can make no sockets, connect none and open no files. Without a database behind a socket file, the porter has no sockets for services of this machine, either |
 
 `iams check-isolation` makes eleven attempts from inside each process on the
 machine it runs on. When a library starts to need another system call, the tests

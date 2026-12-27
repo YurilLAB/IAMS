@@ -25,12 +25,13 @@ data_dir = "./data"
 # which can keep it encrypted with a TPM chip. See deploy/iams.service.
 # master_key = "credential"
 # On Linux, the process that faces the internet gives up everything it doesn't
-# need, and another one holds the keys. "on" (default) warns if this system
-# can't do all of it, "require" refuses to start, "off" switches it off.
+# need. Another one holds the keys, and a third one makes all connections. "on"
+# (default) warns if this system can't do all of it, "require" refuses to start,
+# "off" switches it off.
 # `iams check-isolation` shows what holds here.
 isolation = "on"
-# More files or folders the isolated server may read, for example certificates
-# in an unusual place.
+# More files or folders the process that makes connections may read, for example
+# certificates in an unusual place.
 # isolation_read = ["/srv/certificates"]
 # EdDSA (Ed25519, default) or ES256 (P-256) for newly generated signing keys.
 signing_alg = "EdDSA"

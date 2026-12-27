@@ -25,9 +25,11 @@ This document lists what IAMS defends against, how, and what it currently does
 - **IAMS ↔ Have I Been Pwned** (unless a local list is used): sees the first five
   digits of SHA-1 hashes and IAMS's address; its answers are checked for shape
   and never fail open into an error message or a sign-in decision.
-- **Server process ↔ key keeper** (Linux): the process that faces the internet
-  is *not* trusted by the one that holds the keys and the audit log. See
-  [below](#if-the-server-itself-is-taken-over).
+- **Server process ↔ key keeper, porter** (Linux): the process that faces the internet
+  is *not* trusted by the one that holds the keys and the audit log, nor by the one that has
+  the store and makes connections. See [below](#if-the-server-itself-is-taken-over).
+- **Porter ↔ key keeper**: the porter reads what other machines answer, so it is not trusted
+  with keys, passwords or sign-ins, either.
 - **Store ↔ IAMS**: the file or database is *not* trusted to say who somebody
   is. Accounts, roles, applications and the browsers that an account knows are signed,
   and count for nothing if somebody else has written or changed them.
@@ -151,12 +153,13 @@ This document lists what IAMS defends against, how, and what it currently does
 Suppose somebody finds a hole that lets them run code inside the process that
 faces the internet. This section says what they get, with `isolation` on and on
 a kernel that has everything it needs (Linux 6.7 or later with Landlock, or 6.12 if the
-database is reached through a socket file).
+database is reached through a socket file). IAMS is three processes there: the server, the key
+keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 
 | They try to | What happens | Tested |
 | --- | --- | --- |
 | Start a shell or another program | The process is ended | yes |
-| Run code of their own from memory or from a file they wrote | Memory can't become executable; what the server can write, it can't read or map | yes |
+| Run code of their own from memory or from a file they wrote | Memory can't become executable, and the server can write no files | yes |
 | Copy the signing keys or the master key | They were never in this process, and their files can't be opened | yes (including a search of the memory of the running server) |
 | Plant a signing key of their own | The folder can't be written, and the keeper seals nothing for it | yes |
 | Sign in as somebody else | The keeper makes tokens itself, and only for a sign-in whose factors it has checked itself. There is no question that makes it issue one for an account of the intruder's choice | yes (tokens, codes, refresh tokens and proofs of others, made-up ones, swapped ones) |
@@ -179,8 +182,15 @@ database is reached through a socket file).
 | Write lines into the system's log that look like the keeper's, or so many that its own get lost | The server doesn't have that log. What it says goes through the keeper, with `[server]` in front of each line, 1000 lines in 10 seconds at most, and without control characters | yes |
 | Hide one alarm behind another | Each kind is recorded, once a minute at most | yes |
 | Attack other processes, or the kernel through rarely used parts of it | No signals, no debugging; most system calls and all unusual kinds of sockets are gone | yes |
-| Go on to other services of this machine through their socket files: databases, Docker, the service manager | There are no such sockets for the server at all. If its database is reached that way, it sees only the folder of that one | yes (also with the real program) |
-| Open a port to come back through, or go on to other machines | No new listeners; TCP only to the ports in use (this one needs Linux 6.7) | yes |
+| Fetch tools, have the program call home, look around in the network behind it, or go on to other services of this machine: databases, Docker, the service manager | The server can't connect to anything, over any protocol, nor open a port. It can only answer over connections that others have made to it. That goes for old kernels as well | yes (also with the real program) |
+| Read files: settings, certificates, those of other programs | The server can't open any | yes |
+| Copy the passwords of the database or the mail account | They were never in this process. It starts anew without them before the first request arrives | yes (including its environment and a search of its memory) |
+| Copy all accounts at once | The porter reads out a list only for an administrator who is at work and may see it. One account at a time can still be looked up by its name | yes |
+| Delete accounts, or have everything thrown away that is valid | The porter has no way to delete accounts, and goes by its own clock | yes |
+| Save something that isn't genuine, so that it is in the way | The porter saves only what the keeper has signed | yes |
+| Send mail in the name of IAMS to anybody, or with a text or link of their own, for phishing | Only to the address of an account, in IAMS's own words, with links to IAMS | yes |
+| Read a code that IAMS sends by e-mail, without having the mailbox | The keeper encrypts it for the porter. The server hears of it when somebody types it, and where the settings ask for one, the keeper itself insists on it | yes |
+| Keep the security contacts from hearing about it | The porter gets what they should know from the keeper, and sends it even if the server has ended | yes (also with the real program) |
 | Use up the memory with a flood of sign-ins | Only as many passwords are checked at once as there are cores and as fit in a quarter of the memory | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
 
@@ -208,35 +218,41 @@ most, so one entry can stand for many attempts.
   With `admin_require_approval`, the sign-in of one administrator isn't enough to open
   a door. That of two is, if both sign in for the same area meanwhile, or if the second
   one approves a request that the intruder describes to them as something else.
-- **What the store says.** They can read names, addresses, roles and sessions,
-  and they can delete or break things: drop a record, or put back an older one. The
+- **What they can ask for by name.** They can look up accounts whose names they know, with
+  addresses, roles and sessions, and all of them while an administrator is looking. They can
+  put back an older version of a record. The
   keeper doesn't go along with those that have since been disabled or changed, but
   other instances and the next start may (see [Known gaps](#known-gaps)).
-  They get the password of the database and, with `[email]`, of the mail
-  account.
-- **They can turn people away**, sign out whom they like, and send mail in the
-  name of IAMS. They can also keep mail from being sent, to security contacts among
-  others, and stop noticing attacks. What the key keeper finds, it writes to the
-  system's log itself, in lines without `[server]`.
+- **They can turn people away** and sign out whom they like. They can have IAMS's own
+  messages sent to the people they are about, and keep such messages from being sent. They can
+  also keep attacks from outside to themselves that only the server sees. What
+  the key keeper finds, it writes to the system's log itself, in lines without `[server]`, and
+  the security contacts get it from the porter.
 - **They can add failures and notes to the audit log**, though not remove
   anything, and they can pretend that a stop was orderly.
-- **They can send data out**, over UDP to anywhere and over TCP to any address
-  on a port in use, such as 443. The systemd unit has a setting for an address
-  list (`IPAddressAllow`).
-- **They can read** what the user of IAMS can in `/etc` and `/usr`.
+- **They can carry off what they find**, but only as an answer to a request of theirs, through
+  the front door. The log of a proxy in front of IAMS shows such requests.
 
-After a break-in, update or replace the program, and change the database and
-mail passwords. The audit log says which accounts were in use (`auth.login`,
+After a break-in, update or replace the program. The audit log says which accounts were in use (`auth.login`,
 `oauth.token`) and what changed (`record.signed`): give those people new
 passwords, look at the passkeys and roles they got in that time, and sign them
 out. New signing keys aren't needed because of this alone.
 
-What the two processes still share: the machine and its kernel, the user ID and
+**If it is the porter instead**, for example through a hole in the code that reads the answers
+of a mail server, they have the store and its password, the mail account, and connections to
+the ports in use, over UDP to anywhere. The systemd unit has a setting for an address list
+(`IPAddressAllow`). They can read what the user of IAMS can in `/etc` and `/usr`. They can
+read the codes in e-mails, which are of no use without the password, delete or put back records, and keep
+mail to themselves. They can't sign in as anybody, read passwords, sign anything or change the
+audit log. Change the passwords of the database and the mail account after that.
+
+What the three processes still share: the machine and its kernel, the user ID and
 the program file. A hole in the kernel gets around all of this. The wall between
-them is Landlock and seccomp. Without Landlock, the server gets a file system of
-its own in which the key files don't exist, and can connect to every TCP port.
-Only where the system allows neither, which is common inside containers on older
-kernels, can the server open the key files, as its user may. IAMS warns about
+them is Landlock and seccomp. Without Landlock, each gets a file system of
+its own in which the key files don't exist, and the porter can connect to every TCP port.
+Even where the system allows neither, which is common inside containers on older
+kernels, the server can't open files, because seccomp leaves it no way to. The porter
+could then open the key files, as its user may. IAMS warns about
 that when it starts, and `iams check-isolation` shows it. The admin API runs in the same process as sign-in. Its
 separate address (`admin_bind`) keeps outsiders away from it, but not an
 intruder in the server, who can use the tokens of administrators at work.
@@ -286,7 +302,7 @@ only change the store, not against somebody inside the program.
   or restored from a backup, or two people change an account at once, and nobody is
   locked out or let in by that.
 - **The real program under attack** (`tests/isolation.rs` in `iams-server`): the
-  isolated server does everything it is for, with files and with PostgreSQL,
+  three processes do everything they are for, with files and with PostgreSQL,
   while `iams check-isolation` tries what an intruder would. The same attempts
   are made without isolation, where all of them have to succeed.
 - **Older systems**: the same static program on kernels 4.15, 4.18, 5.4 and 5.15
@@ -432,7 +448,7 @@ Tracked in the roadmap:
   in memory. For tokens and for everything that changes something, the key keeper takes no
   proof from before the start.
 - **Services without a file.** Before Linux 6.12, and only if IAMS reaches its database through
-  a socket file, the server can also connect to services that have an abstract socket.
+  a socket file, the porter can also connect to services that have an abstract socket.
 - **Isolation is for Linux.** On other systems, IAMS is one process with the
   rights of its user, and says so when it starts.
 - **Killing a container leaves no last record.** When the first process of a

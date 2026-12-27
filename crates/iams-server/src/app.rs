@@ -53,6 +53,9 @@ pub struct AppState {
     pub time_zone: TimeZone,
     /// Administrators don't know of these yet.
     pub new_accounts: NewAccounts,
+    /// The process that has the store, if that is another one.
+    #[cfg(target_os = "linux")]
+    pub porter: Option<crate::errands::Client>,
 }
 
 impl AppState {
@@ -71,7 +74,20 @@ impl AppState {
             bait: false,
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
+            #[cfg(target_os = "linux")]
+            porter: None,
         }
+    }
+
+    /// Whoever has the store hears that an administrator is at work, and gets
+    /// their token as proof.
+    pub async fn show_at_work(&self, token: &str) {
+        #[cfg(target_os = "linux")]
+        if let Some(porter) = &self.porter {
+            porter.show(token).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = token;
     }
 
     /// Enable per-client rate limiting.

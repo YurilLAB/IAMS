@@ -10,21 +10,25 @@
 //! takes one line, and the worst comes first.
 
 use std::collections::HashMap;
-use std::fmt::Write;
+use std::fmt::{self, Write};
+use std::time::Duration;
 
 use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
-use iams_oidc::Provider;
+use iams_core::UserId;
 use iams_oidc::defence::{is_bait, sign};
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 
 use crate::mail::Mailer;
 use crate::when;
 
+/// How long it takes at most until somebody hears of an attack.
+pub const LOOK_AROUND_EVERY: Duration = Duration::from_secs(5);
 /// Time between messages about the same kind of thing.
 const AGAIN_AFTER_SECS: u64 = 60 * 60;
 /// Lines in one message, unless there are very many kinds.
-const MOST_LINES: usize = 20;
+pub(crate) const MOST_LINES: usize = 20;
 /// So many of a kind in any case.
 const LEAST_LINES: usize = 3;
 
@@ -55,9 +59,14 @@ impl Notices {
         Some(std::mem::take(&mut self.waiting))
     }
 
-    /// Look for something new and pass it on. To be called every few seconds.
-    pub fn pass_on(&mut self, provider: &Provider, mailer: Option<&Mailer>, zone: &TimeZone) {
-        let new = match provider.authority.notices() {
+    /// Pass on what the key keeper has set aside. To be called every few seconds,
+    /// by the process that sends the mail.
+    pub fn pass_on(
+        &mut self,
+        new: Result<Vec<Bundle>, impl fmt::Display>,
+        mailer: Option<&Mailer>,
+    ) {
+        let new = match new {
             Ok(new) => new,
             Err(e) => {
                 tracing::error!(error = %e, "cannot ask for notices");
@@ -77,8 +86,8 @@ impl Notices {
         let Some(mailer) = mailer.filter(|m| m.has_contacts()) else {
             return;
         };
-        if let Some(bundles) = self.due(new, provider.now()) {
-            let (subject, text) = message(bundles, &provider.config.issuer, zone);
+        if let Some(bundles) = self.due(new, mailer.now()) {
+            let (subject, text) = message(bundles, mailer.issuer(), mailer.zone());
             mailer.tell_contacts(&subject, &text);
         }
     }
@@ -345,6 +354,40 @@ fn message(mut bundles: Vec<Bundle>, issuer: &str, zone: &TimeZone) -> (String, 
     (subject, text)
 }
 
+/// Accounts that nobody uses, for the process that sends the mail. It looks at
+/// them itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnusedAccounts {
+    /// Those that are off now: the first [`MOST_LINES`], and how many more.
+    pub switched_off: (Vec<UserId>, usize),
+    /// Those that will be soon, and when.
+    pub warned: (Vec<(UserId, u64)>, usize),
+}
+
+impl From<&Unused> for UnusedAccounts {
+    fn from(found: &Unused) -> Self {
+        fn first<T, U>(all: &[T], id: impl Fn(&T) -> U) -> (Vec<U>, usize) {
+            let first = all.iter().take(MOST_LINES).map(id).collect();
+            (first, all.len().saturating_sub(MOST_LINES))
+        }
+        Self {
+            switched_off: first(&found.switched_off, |user| user.id),
+            warned: first(&found.warned, |(user, at)| (user.id, *at)),
+        }
+    }
+}
+
+/// Say in the system's log what was found.
+pub fn log_unused(found: &Unused, zone: &TimeZone) {
+    for user in &found.switched_off {
+        tracing::info!(user = %user.id, "switched off an account that nobody uses");
+    }
+    for (user, at) in &found.warned {
+        let at = when::describe(*at, zone);
+        tracing::info!(user = %user.id, %at, "nobody uses this account; it will be switched off");
+    }
+}
+
 /// Tells the security contacts about accounts that nobody uses, once a day at
 /// most.
 #[derive(Debug, Default)]
@@ -371,7 +414,7 @@ impl Names {
     }
 
     fn count(&self) -> usize {
-        self.lines.len() + self.more
+        self.lines.len().saturating_add(self.more)
     }
 
     fn write(&self, text: &mut String, title: &str) {
@@ -390,18 +433,18 @@ impl Names {
 }
 
 impl UnusedReport {
-    /// Add what was found.
-    pub fn add(&mut self, found: &Unused, zone: &TimeZone) {
+    /// Add what was found, and how many more there are of both kinds.
+    pub fn add(&mut self, found: &Unused, (off, soon): (usize, usize), zone: &TimeZone) {
         for user in &found.switched_off {
-            tracing::info!(user = %user.id, "switched off an account that nobody uses");
             self.off.add(format!("{} ({})", user.username, user.id));
         }
         for (user, at) in &found.warned {
             let at = when::describe(*at, zone);
-            tracing::info!(user = %user.id, %at, "nobody uses this account; it will be switched off");
             self.soon
                 .add(format!("{} ({}): {at}", user.username, user.id));
         }
+        self.off.more = self.off.more.saturating_add(off);
+        self.soon.more = self.soon.more.saturating_add(soon);
     }
 
     /// Subject and text, if there is something to tell and it is time.
@@ -441,13 +484,13 @@ impl UnusedReport {
     }
 
     /// Pass it on. To be called now and then.
-    pub fn pass_on(&mut self, provider: &Provider, mailer: Option<&Mailer>) {
-        let Some(mailer) = mailer.filter(|m| m.has_contacts()) else {
+    pub fn pass_on(&mut self, mailer: &Mailer) {
+        if !mailer.has_contacts() {
             // It is in the system's log.
             (self.off, self.soon) = Default::default();
             return;
-        };
-        if let Some((subject, text)) = self.due(&provider.config.issuer, provider.now()) {
+        }
+        if let Some((subject, text)) = self.due(mailer.issuer(), mailer.now()) {
             mailer.tell_contacts(&subject, &text);
         }
     }
@@ -687,7 +730,7 @@ mod tests {
         let user = |name: &str| User::new(TenantId::generate(), name.into(), 0);
         let mut report = UnusedReport::default();
         let mut due = |found: Unused, now| {
-            report.add(&found, &TimeZone::UTC);
+            report.add(&found, (0, 0), &TimeZone::UTC);
             report.due("https://id.example.com", now)
         };
         let off = |names: &[&str]| Unused {

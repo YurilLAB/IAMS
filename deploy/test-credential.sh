@@ -37,7 +37,7 @@ sudo rm "$key"
 sudo systemctl start iams
 ready
 # Whoever takes over the server doesn't get at it here either.
-with_key check-isolation | tee /dev/stderr | grep -c 'refused   read the master key' | grep -x 2
+with_key check-isolation | tee /dev/stderr | grep -c 'refused   read the master key' | grep -x 3
 # Without it, nothing works, and nobody makes up a new one.
 fails sudo -u iams /usr/local/bin/iams audit verify -c "$config"
 sudo systemctl stop iams

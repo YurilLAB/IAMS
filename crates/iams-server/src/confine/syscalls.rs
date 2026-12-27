@@ -16,7 +16,7 @@ use super::{Needs, Role};
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
 /// Reading and writing what is already open, memory, threads and time.
-const BOTH: &[i64] = &[
+const ALL: &[i64] = &[
     libc::SYS_brk,
     libc::SYS_clock_getres,
     libc::SYS_clock_gettime,
@@ -64,26 +64,33 @@ const BOTH: &[i64] = &[
     libc::SYS_writev,
 ];
 
-/// Opening files, which Landlock or `own_root` limits further, and handling
-/// connections.
+/// Handling connections that are there, or that somebody else makes.
 const SERVER: &[i64] = &[
     libc::SYS_accept,
     libc::SYS_accept4,
-    libc::SYS_connect,
     libc::SYS_dup,
     libc::SYS_dup3,
     libc::SYS_epoll_create1,
     libc::SYS_epoll_ctl,
     libc::SYS_epoll_pwait,
     libc::SYS_eventfd2,
+    libc::SYS_getpeername,
+    libc::SYS_getsockname,
+    // For the end of the keeper.
+    libc::SYS_wait4,
+    libc::SYS_waitid,
+];
+
+/// Making connections, and opening files, which Landlock or `own_root` limits
+/// further.
+const PORTER: &[i64] = &[
+    libc::SYS_connect,
     libc::SYS_faccessat,
     libc::SYS_faccessat2,
     libc::SYS_fadvise64,
     libc::SYS_fstatfs,
     libc::SYS_getcwd,
     libc::SYS_getdents64,
-    libc::SYS_getpeername,
-    libc::SYS_getsockname,
     libc::SYS_newfstatat,
     libc::SYS_openat,
     libc::SYS_pipe2,
@@ -96,16 +103,18 @@ const SERVER: &[i64] = &[
     libc::SYS_statx,
     libc::SYS_sysinfo,
     libc::SYS_uname,
-    libc::SYS_wait4,
-    libc::SYS_waitid,
 ];
 
 /// Older forms of the above, which newer architectures leave out.
 #[cfg(target_arch = "x86_64")]
-const SERVER_OLD: &[i64] = &[
+const SERVER_OLD: &[i64] = &[libc::SYS_dup2, libc::SYS_epoll_wait];
+#[cfg(not(target_arch = "x86_64"))]
+const SERVER_OLD: &[i64] = &[];
+
+/// The same.
+#[cfg(target_arch = "x86_64")]
+const PORTER_OLD: &[i64] = &[
     libc::SYS_access,
-    libc::SYS_dup2,
-    libc::SYS_epoll_wait,
     libc::SYS_getrlimit,
     libc::SYS_lstat,
     libc::SYS_open,
@@ -118,9 +127,9 @@ const SERVER_OLD: &[i64] = &[
     libc::SYS_time,
 ];
 #[cfg(target_arch = "aarch64")]
-const SERVER_OLD: &[i64] = &[libc::SYS_getrlimit, libc::SYS_renameat];
+const PORTER_OLD: &[i64] = &[libc::SYS_getrlimit, libc::SYS_renameat];
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SERVER_OLD: &[i64] = &[];
+const PORTER_OLD: &[i64] = &[];
 
 /// Starting programs, taking over other processes, changing the system or the
 /// limits set here. Whoever tries this is inside the server and doesn't
@@ -253,8 +262,13 @@ fn conditional(rules: &mut Rules, needs: &Needs) -> Result<(), BackendError> {
     }
     // "TCP fast open" connects without asking Landlock.
     let fast_open = flag(libc::MSG_FASTOPEN);
-    when(rules, libc::SYS_sendto, [d.masked(fast_open, 0)])?;
-    when(rules, libc::SYS_sendmsg, [c.masked(fast_open, 0)])?;
+    if needs.role == Role::Porter {
+        when(rules, libc::SYS_sendto, [d.masked(fast_open, 0)])?;
+        when(rules, libc::SYS_sendmsg, [c.masked(fast_open, 0)])?;
+    } else {
+        // Only to whoever is at the other end already.
+        when(rules, libc::SYS_sendto, [Arg(4).is_null()])?;
+    }
     // Asking for limits, not setting them.
     when(rules, libc::SYS_prlimit64, [c.is_null()])?;
 
@@ -262,47 +276,11 @@ fn conditional(rules: &mut Rules, needs: &Needs) -> Result<(), BackendError> {
         return Ok(());
     }
 
-    // Name service plug-ins are loaded from files. The limits on files see to
-    // it that the server can't load what it can write.
-    when(
-        rules,
-        libc::SYS_mmap,
-        [
-            c.masked(flag(libc::PROT_EXEC | libc::PROT_WRITE), libc::PROT_EXEC),
-            d.masked(flag(libc::MAP_ANONYMOUS), 0),
-        ],
-    )?;
-    when(rules, libc::SYS_sendmmsg, [d.masked(fast_open, 0)])?;
-    // TCP and UDP. Other protocols are a way around Landlock (MPTCP), of no
-    // use here, or known for holes in the kernel.
     let kind = 0xf;
-    for family in [libc::AF_INET, libc::AF_INET6] {
-        for (ty, protocol) in [
-            (libc::SOCK_STREAM, 0),
-            (libc::SOCK_STREAM, libc::IPPROTO_TCP),
-            (libc::SOCK_DGRAM, 0),
-            (libc::SOCK_DGRAM, libc::IPPROTO_UDP),
-        ] {
-            let conditions = [a.is(family), b.masked(kind, ty), c.is(protocol)];
-            when(rules, libc::SYS_socket, conditions)?;
-        }
-    }
-    // Other services on this machine, only if the settings call for one. Pairs
-    // are for the program itself. They have to be streams, because anything
+    // Pairs are for the program itself. They have to be streams, because anything
     // else could still be sent to somebody else.
     let local = || [a.is(libc::AF_UNIX), b.masked(kind, libc::SOCK_STREAM)];
-    if !needs.services.is_empty() {
-        when(rules, libc::SYS_socket, local())?;
-    }
     when(rules, libc::SYS_socketpair, local())?;
-    // Which addresses this machine has.
-    let routes = [a.is(libc::AF_NETLINK), c.is(libc::NETLINK_ROUTE)];
-    when(rules, libc::SYS_socket, routes)?;
-    // No way in besides the listeners opened at the start: `listen` is not on
-    // any list, and `bind` only takes the 12 bytes of a netlink address, too
-    // few for an internet one.
-    when(rules, libc::SYS_bind, [c.is(12)])?;
-    pretended(rules)?;
     for (level, options) in [
         (
             libc::SOL_SOCKET,
@@ -352,6 +330,46 @@ fn conditional(rules: &mut Rules, needs: &Needs) -> Result<(), BackendError> {
         #[allow(clippy::unnecessary_cast, reason = "it is not everywhere")]
         when(rules, libc::SYS_ioctl, [b.is(what as i64)])?;
     }
+    if needs.role == Role::Server {
+        return Ok(());
+    }
+
+    // Name service plug-ins are loaded from files. The limits on files see to
+    // it that the server can't load what it can write.
+    when(
+        rules,
+        libc::SYS_mmap,
+        [
+            c.masked(flag(libc::PROT_EXEC | libc::PROT_WRITE), libc::PROT_EXEC),
+            d.masked(flag(libc::MAP_ANONYMOUS), 0),
+        ],
+    )?;
+    when(rules, libc::SYS_sendmmsg, [d.masked(fast_open, 0)])?;
+    // TCP and UDP. Other protocols are a way around Landlock (MPTCP), of no
+    // use here, or known for holes in the kernel.
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        for (ty, protocol) in [
+            (libc::SOCK_STREAM, 0),
+            (libc::SOCK_STREAM, libc::IPPROTO_TCP),
+            (libc::SOCK_DGRAM, 0),
+            (libc::SOCK_DGRAM, libc::IPPROTO_UDP),
+        ] {
+            let conditions = [a.is(family), b.masked(kind, ty), c.is(protocol)];
+            when(rules, libc::SYS_socket, conditions)?;
+        }
+    }
+    // Other services on this machine, only if the settings call for one.
+    if !needs.services.is_empty() {
+        when(rules, libc::SYS_socket, local())?;
+    }
+    // Which addresses this machine has.
+    let routes = [a.is(libc::AF_NETLINK), c.is(libc::NETLINK_ROUTE)];
+    when(rules, libc::SYS_socket, routes)?;
+    // No way in besides the listeners opened at the start: `listen` is not on
+    // any list, and `bind` only takes the 12 bytes of a netlink address, too
+    // few for an internet one.
+    when(rules, libc::SYS_bind, [c.is(12)])?;
+    pretended(rules)?;
     Ok(())
 }
 
@@ -393,9 +411,11 @@ pub(super) fn limit(needs: &Needs) -> Result<bool, String> {
         }
         let mut rules = Rules::new();
         conditional(&mut rules, needs)?;
-        let plain = match needs.role {
-            Role::Keeper => [BOTH, &[], &[]],
-            Role::Server => [BOTH, SERVER, SERVER_OLD],
+        let plain: &[_] = match needs.role {
+            Role::Keeper => &[ALL],
+            Role::Server => &[ALL, SERVER, SERVER_OLD],
+            // Without a porter, one process does both.
+            Role::Porter => &[ALL, SERVER, SERVER_OLD, PORTER, PORTER_OLD],
         };
         rules.extend(plain.concat().into_iter().map(|call| (call, vec![])));
         let allowed = SeccompFilter::new(

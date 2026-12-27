@@ -12,7 +12,7 @@ use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
-use iams_oidc::defence::{NOTABLE, kind_of};
+use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
@@ -23,8 +23,9 @@ use crate::app::AppState;
 use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
 use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
+use crate::isolation::Outside;
 use crate::limits::ChangeBudget;
-use crate::mail::Mailer;
+use crate::mail::{Mailer, Post};
 use crate::records::{self, Unsigned};
 use crate::{bootstrap, keystore, when};
 
@@ -114,6 +115,12 @@ pub fn password_screen(cfg: &Config) -> Result<Option<Arc<dyn PasswordScreen>>, 
     })
 }
 
+/// Whether there is something to look passwords up in.
+fn screens_passwords(cfg: &Config) -> bool {
+    let sec = &cfg.security;
+    sec.breached_passwords_file.is_some() || sec.breached_passwords != BreachedPasswordsMode::Off
+}
+
 /// How long a server that was told to stop can take to finish.
 const OTHER_IAMS_ENDS_WITHIN: Duration = Duration::from_secs(15);
 
@@ -141,7 +148,7 @@ pub struct Running {
     /// For the routers.
     pub state: AppState,
     /// Alert e-mail, if configured; drain it before exiting.
-    pub mailer: Option<Mailer>,
+    pub mailer: Option<Post>,
 }
 
 /// Everything that takes keys, or the connection to somebody who has them.
@@ -309,6 +316,14 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     Ok((held, authority))
 }
 
+/// The file store, if that is what the settings ask for.
+pub fn file_store(cfg: &Config) -> Result<Option<MemoryStore>, StartupError> {
+    let is_file = cfg.storage.backend == Backend::File;
+    is_file
+        .then(|| open_file_store(&cfg.server.data_dir))
+        .transpose()
+}
+
 /// Open the file store. It has a folder of its own, because a process that may
 /// replace one file in a folder may replace all of them.
 pub fn open_file_store(data: &Path) -> Result<MemoryStore, StartupError> {
@@ -422,10 +437,11 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
 /// What the authority goes by.
 pub fn rules(cfg: &Config) -> Rules {
     let sec = &cfg.security;
-    let recheck = sec.breached_passwords_file.is_some()
-        || sec.breached_passwords != BreachedPasswordsMode::Off;
+    let recheck = screens_passwords(cfg);
     let changes = (sec.admin_changes_per_hour > 0).then_some(sec.admin_changes_per_hour);
+    let always = sec.new_browser_code == NewBrowserCode::Always;
     Rules::new(&provider_config(cfg), recheck, changes)
+        .with_codes_by_mail(always && cfg.email.is_some())
 }
 
 /// Whether somebody uses the store already. If the organisations are gone,
@@ -551,18 +567,71 @@ pub async fn open_store(
     })
 }
 
-/// Build the application state from configuration. `file_store` is only used
-/// if the configuration asks for one. For `passwords_at_once`, see
+/// What the server needs from outside.
+struct Supplies {
+    #[cfg(target_os = "linux")]
+    porter: Option<crate::errands::Client>,
+    store: Arc<dyn Store>,
+    screen: Option<Arc<dyn PasswordScreen>>,
+    mailer: Option<Post>,
+}
+
+impl Outside {
+    async fn open(
+        self,
+        cfg: &Config,
+        audit: &Arc<AuditLog>,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<Supplies, StartupError> {
+        Ok(match self {
+            Self::Here(file_store) => {
+                let mailer = cfg.email.as_ref().map(|email| {
+                    let issuer = &cfg.server.issuer;
+                    Mailer::new(email, issuer, audit.clone(), clock.clone())
+                });
+                Supplies {
+                    #[cfg(target_os = "linux")]
+                    porter: None,
+                    store: open_store(cfg, *file_store).await?,
+                    screen: password_screen(cfg)?,
+                    mailer: mailer
+                        .transpose()
+                        .map_err(|e| StartupError::Other(e.to_string()))?
+                        .map(Post::Here),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::Porter(porter) => {
+                let porter = porter.begin().await.map_err(StartupError::Other)?;
+                let screens = screens_passwords(cfg);
+                Supplies {
+                    porter: Some(porter.clone()),
+                    store: Arc::new(porter.clone()),
+                    screen: screens.then(|| Arc::new(porter.clone()) as Arc<dyn PasswordScreen>),
+                    mailer: cfg.email.as_ref().map(|_| Post::Porter(porter)),
+                }
+            }
+        })
+    }
+}
+
+/// Build the application state from configuration. For `passwords_at_once`, see
 /// [`crate::hardware::Machine::hashes_at_once`].
 pub async fn build(
     cfg: &Config,
     held: Held,
-    file_store: Option<MemoryStore>,
+    outside: Outside,
     passwords_at_once: NonZeroUsize,
 ) -> Result<Running, StartupError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
-    let raw = open_store(cfg, file_store).await?;
+    let Supplies {
+        #[cfg(target_os = "linux")]
+        porter,
+        store: raw,
+        screen,
+        mailer,
+    } = outside.open(cfg, &held.audit, &clock).await?;
     if held.signed == Signed::NewFolder {
         enter_new_folder(raw.as_ref(), held.authority.as_ref(), cfg).await?;
     }
@@ -601,23 +670,16 @@ pub async fn build(
         );
     }
 
-    let mailer = match &cfg.email {
-        Some(email) => {
-            let mailer = Mailer::new(email, &pc.issuer, audit.clone(), clock.clone());
-            Some(mailer.map_err(|e| StartupError::Other(e.to_string()))?)
-        }
-        None => {
-            tracing::warn!(
-                "no [email] section: users are not told about suspicious sign-ins, and a \
-                 password is enough in new browsers"
-            );
-            None
-        }
-    };
+    if cfg.email.is_none() {
+        tracing::warn!(
+            "no [email] section: users are not told about suspicious sign-ins, and a password is \
+             enough in new browsers"
+        );
+    }
     let provider = Provider {
         seen: Arc::default(),
         watch: Arc::default(),
-        breached: password_screen(cfg)?,
+        breached: screen,
         screened: Arc::default(),
         alerts: mailer
             .clone()
@@ -642,6 +704,11 @@ pub async fn build(
     // that needs no other reason.
     let opened = provider.authority.open_for_business();
     opened.map_err(|e| StartupError::Other(e.to_string()))?;
+    #[cfg(target_os = "linux")]
+    if let Some(porter) = &porter {
+        let opened = porter.open_for_business().await;
+        opened.map_err(StartupError::Other)?;
+    }
 
     let mut state = AppState::new(provider).with_trusted_proxies(
         cfg.trusted_proxies()
@@ -656,6 +723,8 @@ pub async fn build(
     state.separate_admin = cfg.server.admin_bind.is_some();
     state.bait = sec.bait;
     state.time_zone = time_zone(cfg);
+    #[cfg(target_os = "linux")]
+    state.porter.clone_from(&porter);
     Ok(Running { state, mailer })
 }
 
@@ -700,7 +769,7 @@ mod tests {
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
         let one = NonZeroUsize::MIN;
         let (held, _) = open_keys(KeySettings::new(&cfg, None, one)).unwrap();
-        let running = build(&cfg, held, None, one).await;
+        let running = build(&cfg, held, Outside::Here(Box::default()), one).await;
         let p = running.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);
         assert!(p.breached.is_some(), "online unless switched off");

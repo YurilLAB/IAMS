@@ -6,6 +6,7 @@
 //! refresh-token-reuse detection work.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::ids::{TenantId, UserId};
 use crate::model::{
@@ -15,7 +16,7 @@ use crate::model::{
 use crate::policy::LockoutPolicy;
 
 /// Storage errors.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum StoreError {
     /// A unique constraint was violated.
     #[error("already exists: {0}")]
@@ -35,7 +36,7 @@ pub enum StoreError {
 }
 
 /// Result of reserving a sign-in attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoginGate {
     /// An attempt was reserved; the credential may be checked.
     Reserved,
@@ -46,7 +47,7 @@ pub enum LoginGate {
 }
 
 /// Result of a single-use redemption.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Redemption<T> {
     /// First use. The record is now marked used.
     Fresh(T),
@@ -57,7 +58,7 @@ pub enum Redemption<T> {
 }
 
 /// Some of the accounts that nobody uses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleUsers {
     /// Each with the ID that the store has it under. Somebody who changes the
     /// store may have put a copy of one in the place of another.

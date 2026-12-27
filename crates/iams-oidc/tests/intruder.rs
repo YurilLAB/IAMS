@@ -19,7 +19,7 @@ use iams_core::model::{
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
 use iams_crypto::dpop::testing::App;
-use iams_crypto::{Algorithm, SealKey, SigningKey, b64, hash, random};
+use iams_crypto::{Algorithm, SealKey, Secret, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_oidc::ProviderError;
 use iams_oidc::authority::decoy::Decoys;
@@ -2951,6 +2951,63 @@ async fn a_code_from_the_mail_is_for_one_sign_in() {
         .check_mail_code(user, asked.code.to_string(), asked.ticket, FLOW.into());
     let done = tokens_for(&s, &done.unwrap(), &alice, "iams:account");
     assert_eq!(forbidden(done), "skip the second factor");
+}
+
+/// Whether a browser is new, and what follows from that, is not for the server to
+/// say. Neither does it get to read the code if there is a porter.
+#[tokio::test]
+async fn a_password_in_a_new_browser_takes_a_code_whatever_the_server_says() {
+    let s = site().await;
+    let rules = Rules::new(&s.p.config, false, None);
+    s.authority.set_rules(rules.with_codes_by_mail(true));
+    let check = |user: &User, shown: Shown| {
+        let user = Some(Box::new(user.clone()));
+        let password = Typed::from(Secret::from(PASSWORD));
+        let checked =
+            s.asks()
+                .check_password(user, Which::Current, password, FLOW.into(), None, shown);
+        checked.unwrap()
+    };
+    let mut mallory = s.mallory.clone();
+    mallory.email = Some("mallory@acme.example".into());
+    let mallory = s.h.signed(mallory);
+    let checked = check(&mallory, Shown::Browser("never seen".into()));
+    assert!(checked.needs_code);
+    let without = tokens_for(&s, &checked.ticket, &mallory, "iams:account");
+    assert_eq!(forbidden(without), "skip the second factor");
+    let refused = s.asks().know_browser(
+        Box::new(mallory.clone()),
+        device_fingerprint(mallory.id, "never seen"),
+        shown(checked.ticket.clone()),
+    );
+    assert_eq!(forbidden(refused), "make a browser known");
+    // With the code, everything is as usual.
+    let account = || Box::new(mallory.clone());
+    let sent = s.asks().mail_code(account(), checked.ticket, FLOW.into());
+    let sent = sent.unwrap();
+    let ticket =
+        s.asks()
+            .check_mail_code(account(), sent.code.to_string(), sent.ticket, FLOW.into());
+    let ticket = ticket.unwrap();
+    let this = device_fingerprint(mallory.id, "never seen");
+    let known = s
+        .asks()
+        .know_browser(account(), this, shown(ticket.clone()));
+    let mut mallory = mallory.clone();
+    mallory.known_devices.push(known.unwrap());
+    tokens_for(&s, &ticket, &mallory, "iams:account").unwrap();
+
+    // Nobody is asked twice, or without an address, or with a second factor.
+    let known = Shown::Browser("never seen".into());
+    assert!(!check(&mallory, known).needs_code);
+    let mut nowhere = mallory.clone();
+    nowhere.email = None;
+    let nowhere = s.h.signed(nowhere);
+    let checked = check(&nowhere, Shown::Nothing);
+    assert!(!checked.needs_code);
+    tokens_for(&s, &checked.ticket, &nowhere, "iams:account").unwrap();
+    let (alice, _) = s.with_totp().await;
+    assert!(!check(&alice, Shown::Nothing).needs_code);
 }
 
 /// They count together with passwords, and asking for new ones doesn't help.

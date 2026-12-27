@@ -29,7 +29,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite |
-| **Isolation** | On Linux, the process that talks to the internet can't start programs, read the keys, change the audit log or open other files. The keys are held by **a second process** that signs only ordinary, short-lived tokens. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
+| **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -609,8 +609,8 @@ followed by a checksum. Other scanners can find them with
 Every program can have a hole that nobody has found yet, in its own code or in a
 library. On Linux, IAMS gives up in advance what an intruder would want to use:
 
-- **Another process decides who somebody is.** `iams serve` starts a second
-  process, the key keeper, which holds the master key, the signing keys and the
+- **Another process decides who somebody is.** `iams serve` starts the key
+  keeper, a process which holds the master key, the signing keys and the
   audit log. It has no network and can't open files. It checks passwords, codes
   and passkeys itself, and makes tokens only for people who have passed. So
   whoever takes over the server can't sign in as somebody who isn't signing in
@@ -631,21 +631,29 @@ library. On Linux, IAMS gives up in advance what an intruder would want to use:
 - **A stolen store or backup is no use for guessing passwords.** The hashes in it
   are encrypted with a key that is kept elsewhere, in `data/master.key`. Never
   keep the two in the same backup.
-- **The process that faces the internet is locked in.** It can't start programs
-  or run code it brought along, open further ports, or connect to TCP ports
-  other than the ones your settings call for. Services of this machine that have a socket
-  file, such as a database or Docker, are out of reach as well, except for the database
-  that IAMS uses. Of the data folder, it can only
-  replace the file store. If it crashes or is killed, the audit log says so
-  (`system.stop` with the outcome `failure`). What it writes to the system's log
-  goes through the key keeper and begins with `[server]`. Lines without that are from
-  the key keeper itself, so an intruder can't make them up.
+- **The process that faces the internet has no way out.** It can't start programs
+  or run code it brought along, open files or further ports, or connect to
+  anything: it can only answer those who connect to it. So there are no tools to fetch,
+  nothing to look around in the network behind it, and nowhere to send what an intruder finds
+  except back through the front door. It has never seen the passwords of the database and
+  the mail server, either.
+- **A third process does the errands.** The porter has the store and makes every
+  connection: to the database, the mail server and Have I Been Pwned. It can't see what is
+  typed, holds no keys, and does only what is on its list. It saves nothing
+  that the key keeper hasn't signed, reads out whole lists only for administrators, and
+  sends mail in IAMS's own words, only to an address that the account has. Mail about
+  attacks to your `security_contacts` doesn't depend on the server at all.
+- **An intruder doesn't go unnoticed by leaving.** If the server crashes or is killed, the
+  audit log says so (`system.stop` with the outcome `failure`). What the server writes to the
+  system's log goes through the key keeper and begins with `[server]`, and what the porter
+  writes with `[porter]`. Lines without that are from the key keeper itself, so an intruder
+  can't make them up.
 
 This is on by default and needs no set-up. See what holds on your machine, as
 the same user as the server:
 
 ```sh
-iams check-isolation -c iams.toml    # tries 11 attacks on each process
+iams check-isolation -c iams.toml    # tries 11 attacks in each process
 ```
 
 | Setting in `[server]` | Meaning |
@@ -653,22 +661,23 @@ iams check-isolation -c iams.toml    # tries 11 attacks on each process
 | `isolation = "on"` (default) | Use everything this system has, and warn about what is missing |
 | `isolation = "require"` | Refuse to start if anything is missing, or as root. Recommended once `check-isolation` is clean |
 | `isolation = "off"` | One process with all the rights of its user |
-| `isolation_read = ["/path"]` | More files or folders the server may read, for example certificates in an unusual place |
+| `isolation_read = ["/path"]` | More files or folders the porter may read, for example certificates in an unusual place |
 
 Complete isolation needs Linux 6.7 or later with Landlock switched on. Older
 systems, which many companies run for years to come, get everything but one
-thing: an intruder could connect to any TCP port. There, a firewall or
-`IPAddressAllow` in the systemd unit has to do that. Files are out of reach
-either way: without Landlock (before Linux 5.13, or where it is switched off, as
-on RHEL 8), the server gets a file system of its own with nothing in it but what
+thing: the porter could connect to any TCP port, not only to those your settings call for.
+There, a firewall or `IPAddressAllow` in the systemd unit has to do that. The server, which
+faces the internet, can't connect to anything on those systems, either. Files are out of
+reach as well: without Landlock (before Linux 5.13, or where it is switched off, as
+on RHEL 8), each process gets a file system of its own with nothing in it but what
 it needs. `isolation = "require"` insists on all of it, so it refuses to start on
 those systems.
 
 If IAMS reaches its **database through a socket file**
-(`postgres://iams:secret@localhost/iams?host=/run/postgresql`), it gets a file system
+(`postgres://iams:secret@localhost/iams?host=/run/postgresql`), the porter gets a file system
 of its own in any case, so that it sees no other socket. That takes permission
 to use user namespaces, which containers usually don't have, and Linux 6.12. Otherwise
-IAMS warns that an intruder could get to other services, and with `isolation = "require"` it
+IAMS warns that the porter could get to other services, and with `isolation = "require"` it
 doesn't start. A database on a TCP port needs none of this. If the folder of the socket is
 removed and created again, restart IAMS.
 
@@ -948,6 +957,10 @@ off people who were there only yesterday.
     unless people sign in with a passkey. The mail and the page say when it begins to work. Is
     everybody about to add a passkey on one day? Then set `new_sign_in_method_wait_secs = 0`
     until that is done. What people already have goes on working.
+42. **IAMS is three processes now**, no longer two (Linux). `ps` shows them as `iams`,
+    `iams-keeper` and `iams-porter`. The last one makes the connections, so a firewall rule or a security module
+    that goes by the process has to allow it. Lines in the system's log that come from it begin
+    with `[porter]`. Nothing changes in the settings and in the systemd unit.
 
 ### Connect an application
 

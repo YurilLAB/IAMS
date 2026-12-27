@@ -50,8 +50,10 @@ mod syscalls {
 /// The processes IAMS consists of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Role {
-    /// Talks to the internet.
+    /// Answers the internet.
     Server,
+    /// Holds the store, and talks to other machines (see [`crate::porter`]).
+    Porter,
     /// Holds the keys and the audit log (see [`crate::keeper`]).
     Keeper,
 }
@@ -73,7 +75,7 @@ pub struct Needs {
     pub services: Vec<PathBuf>,
 }
 
-/// What the C library and TLS read while the server runs: name service
+/// What the C library and TLS read while the porter runs: name service
 /// settings and plug-ins, certificates. Folders, because these files are often
 /// replaced as a whole, for example by a DHCP client.
 const SYSTEM: &[&str] = &[
@@ -129,8 +131,18 @@ impl Needs {
     /// The process that holds the keys needs nothing: it only answers over
     /// connections it already has.
     pub fn of_keeper() -> Self {
+        Self::nothing(Role::Keeper)
+    }
+
+    /// The process that answers the internet needs nothing, either, except for
+    /// whoever comes in through the listeners it already has.
+    pub fn of_server() -> Self {
+        Self::nothing(Role::Server)
+    }
+
+    fn nothing(role: Role) -> Self {
         Self {
-            role: Role::Keeper,
+            role,
             read: Vec::new(),
             write: Vec::new(),
             connect: Vec::new(),
@@ -138,8 +150,9 @@ impl Needs {
         }
     }
 
-    /// The process that talks to the internet.
-    pub fn of_server(cfg: &Config) -> Self {
+    /// The process that holds the store and talks to other machines. Without a
+    /// porter, the server is that, too.
+    pub fn of_porter(cfg: &Config) -> Self {
         let mut read: Vec<PathBuf> = SYSTEM.iter().map(PathBuf::from).collect();
         read.extend(LINKS.iter().filter_map(|l| linked_folder(Path::new(l))));
         read.extend(cfg.server.isolation_read.iter().cloned());
@@ -189,7 +202,7 @@ impl Needs {
         connect.sort_unstable();
         connect.dedup();
         Self {
-            role: Role::Server,
+            role: Role::Porter,
             read,
             write,
             connect,
@@ -321,7 +334,7 @@ pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
         scopes,
     } = limit_files_and_ports(needs).map_err(|e| format!("Landlock: {e}"))?;
     files |= out_of_sight;
-    if !files && needs.role == Role::Server && needs.services.is_empty() {
+    if !files && needs.role == Role::Porter && needs.services.is_empty() {
         files = own_root();
     }
     let powers = keep
@@ -334,8 +347,8 @@ pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
     } else {
         out_of_sight && scopes
     };
-    if needs.role == Role::Keeper {
-        // It has no calls at all for opening files and connections.
+    if needs.role != Role::Porter {
+        // They have no calls at all for opening files and connections.
         files |= calls;
         connections |= calls;
     }
@@ -466,11 +479,11 @@ mod tests {
 
     fn needs(server: &str, rest: &str) -> Needs {
         let cfg = format!("[server]\nissuer = \"https://id.example.com\"\n{server}\n{rest}");
-        Needs::of_server(&Config::parse(&cfg).unwrap())
+        Needs::of_porter(&Config::parse(&cfg).unwrap())
     }
 
     #[test]
-    fn a_server_gets_what_its_settings_call_for() {
+    fn a_porter_gets_what_its_settings_call_for() {
         let n = needs(
             "data_dir = \"/srv/iams\"\nisolation_read = [\"/srv/ca\"]",
             "[email]\nsmtp_host = \"smtp.example.com\"\nfrom = \"a@b.example\"",

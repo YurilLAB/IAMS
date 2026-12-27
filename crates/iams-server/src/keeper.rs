@@ -1,12 +1,5 @@
 //! The key keeper: a second process that holds what an intruder wants most.
-//!
-//! ```text
-//!              ┌───────────────────────┐ who is this?  ┌──────────────────────┐
-//! internet ──► │ server                │ tokens, please│ keeper               │
-//!              │ HTTP, sign-in, store, │ ────────────► │ authority, keys,     │
-//!              │ database, mail        │ record event  │ audit log            │
-//!              └───────────────────────┘               └──────────────────────┘
-//! ```
+//! There is a picture of all three in [`crate::porter`].
 //!
 //! The server never sees a private key. It asks questions over a pair of
 //! connected sockets that nobody else can reach. The keeper has no network and
@@ -19,6 +12,8 @@
 //!   What the authority records itself, nobody else can;
 //! * a question that the server never asks is an alarm, and so is a server
 //!   that ends without saying so;
+//! * what the security contacts should hear of, and the codes in e-mails, are
+//!   for the porter only;
 //! * what it has to say itself goes to the system's log, which the server can
 //!   only reach through it (see [`crate::output`]). It is on record before
 //!   that, so nothing is lost if nobody reads the log.
@@ -37,9 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use iams_audit::{AuditError, AuditLog, Event, Outcome, Record, Recorder};
+use iams_audit::{AuditError, AuditLog, Bundle, Event, Outcome, Record, Recorder};
 use iams_core::{Clock, SystemClock};
-use iams_crypto::{KeyRing, SigningKey, VerifyingKey};
+use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
 use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Signed};
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -56,13 +51,15 @@ use crate::runtime::{self, Held, KeySettings, StartupError};
 
 /// More than any question or answer needs.
 const MAX_MESSAGE: u32 = 1024 * 1024;
+/// Longer than it takes for its last mail (see [`crate::porter`]).
+const PORTER_ENDS_WITHIN: Duration = Duration::from_secs(7);
 /// Writing to a busy disk can take a while, but not this long.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// Lines for hard questions at most. The kernel passes on no more than 253, and
-/// two more are for the server's output.
+/// four more are for the output of the others, and for the porter.
 const MOST_LINES: usize = 128;
-/// How a server ends that has lost its keeper. With it, it has lost the way to
-/// the system's log.
+/// How a server ends that has lost its keeper, or its porter. With the first, it
+/// has lost the way to the system's log.
 const LOST: i32 = 3;
 /// Events that the authority records itself, when they are true.
 const ITS_OWN: [&str; 5] = [
@@ -75,10 +72,20 @@ const ITS_OWN: [&str; 5] = [
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Question {
-    /// Asked once, before the server listens to anybody.
-    Start(Box<KeySettings>),
+    /// Asked once, before the server listens to anybody. Says whether there is a
+    /// porter.
+    Start(Box<KeySettings>, bool),
     Ask(Box<Ask>),
     Record(Event),
+    /// Only from the porter: the server wants something that it has no business
+    /// wanting.
+    Alarm(String),
+    /// Only from the porter, and only once: what the codes in e-mails are sealed
+    /// with.
+    MailKey,
+    /// Only from the porter: what the security contacts should hear of. The
+    /// server could keep it from them.
+    Notices,
     /// The server is about to end, as it should.
     Goodbye,
 }
@@ -88,6 +95,8 @@ enum Answer {
     Started(Started),
     Reply(Box<Result<Reply, Refusal>>),
     Recorded(Box<Record>),
+    MailKey([u8; 32]),
+    Notices(Vec<Bundle>),
     Goodbye,
     /// It did not work.
     Failed(String),
@@ -104,7 +113,7 @@ struct Started {
     gaps: Vec<String>,
 }
 
-fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
+pub(crate) fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
     let json = Zeroizing::new(serde_json::to_vec(message)?);
     let len = u32::try_from(json.len()).ok().filter(|n| *n <= MAX_MESSAGE);
     let len = len.ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "message too long"))?;
@@ -116,7 +125,9 @@ fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
 }
 
 /// The next message, or nothing if the other side is gone.
-fn receive<T: for<'a> Deserialize<'a>>(stream: &mut UnixStream) -> io::Result<Option<T>> {
+pub(crate) fn receive<T: for<'a> Deserialize<'a>>(
+    stream: &mut UnixStream,
+) -> io::Result<Option<T>> {
     let mut len = [0; 4];
     match stream.read_exact(&mut len) {
         Ok(()) => {}
@@ -140,7 +151,7 @@ fn receive<T: for<'a> Deserialize<'a>>(stream: &mut UnixStream) -> io::Result<Op
 }
 
 /// Give the other side these connections, too.
-fn pass_on(stream: &UnixStream, lines: &[OwnedFd]) -> io::Result<()> {
+pub(crate) fn pass_on(stream: &UnixStream, lines: &[OwnedFd]) -> io::Result<()> {
     let lines: Vec<_> = lines.iter().map(AsFd::as_fd).collect();
     let message = SendAncillaryMessage::ScmRights(&lines);
     let mut space = vec![MaybeUninit::uninit(); message.size()];
@@ -159,8 +170,8 @@ fn pass_on(stream: &UnixStream, lines: &[OwnedFd]) -> io::Result<()> {
 }
 
 /// Get what the other side passes on.
-fn take_over(stream: &UnixStream) -> io::Result<Vec<OwnedFd>> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_LINES + 2))];
+pub(crate) fn take_over(stream: &UnixStream) -> io::Result<Vec<OwnedFd>> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_LINES + 4))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut byte = [0];
     let mut into = [IoSliceMut::new(&mut byte)];
@@ -181,10 +192,10 @@ fn take_over(stream: &UnixStream) -> io::Result<Vec<OwnedFd>> {
 fn ask(stream: &mut UnixStream, question: &Question) -> Answer {
     match send(stream, question).and_then(|()| receive(stream)) {
         Ok(Some(answer)) => answer,
-        Ok(None) => lost("it has ended"),
+        Ok(None) => lost(KEEPER, "it has ended"),
         // The question itself was impossible; the connection is fine.
         Err(e) if e.kind() == ErrorKind::InvalidInput => Answer::Failed(e.to_string()),
-        Err(e) => lost(&e.to_string()),
+        Err(e) => lost(KEEPER, &e.to_string()),
     }
 }
 
@@ -231,11 +242,13 @@ impl Lines {
     }
 }
 
-/// Without its keys and audit log the server can do nothing right, so it stops
+const KEEPER: &str = "the key keeper";
+
+/// Without its keys and audit log, or without its store, the server can do nothing right, so it stops
 /// and leaves starting afresh to the service manager.
-fn lost(why: &str) -> ! {
+pub(crate) fn lost(whom: &str, why: &str) -> ! {
     // Only if the keeper is still there to pass this on.
-    tracing::error!("lost the key keeper ({why}); stopping");
+    tracing::error!("lost {whom} ({why}); stopping");
     output::finish();
     std::process::exit(LOST);
 }
@@ -290,8 +303,17 @@ pub enum HireError {
     Startup(String),
 }
 
+/// The keeper's ends of its connections to a porter.
+#[derive(Debug)]
+pub struct Porter {
+    /// What it writes for the system's log.
+    pub output: PipeReader,
+    /// What it reports.
+    pub line: UnixStream,
+}
+
 /// Start the keeper of this program, and have it open the keys and the log.
-pub fn hire(settings: &KeySettings) -> Result<Hired, HireError> {
+pub fn hire(settings: &KeySettings, porter: Option<Porter>) -> Result<Hired, HireError> {
     let pair = || -> io::Result<(UnixStream, Stdio)> {
         let (ours, theirs) = UnixStream::pair()?;
         Ok((ours, OwnedFd::from(theirs).into()))
@@ -314,7 +336,8 @@ pub fn hire(settings: &KeySettings) -> Result<Hired, HireError> {
     // Closes our copies of its ends, or we would not notice when it is gone.
     drop(command);
 
-    send(&mut keys, &Question::Start(Box::new(settings.clone())))?;
+    let start = Question::Start(Box::new(settings.clone()), porter.is_some());
+    send(&mut keys, &start)?;
     let at_once = settings.hashing.at_once.get().min(MOST_LINES);
     let (passwords, theirs) = (0..at_once)
         .map(|_| UnixStream::pair())
@@ -322,8 +345,10 @@ pub fn hire(settings: &KeySettings) -> Result<Hired, HireError> {
     let (from_us, output) = io::pipe()?;
     let (passed_on, done) = UnixStream::pair()?;
     let theirs = theirs.into_iter().map(OwnedFd::from);
+    let of_porter = porter.map(|p| [p.output.into(), p.line.into()]);
     let theirs: Vec<_> = [from_us.into(), done.into()]
         .into_iter()
+        .chain(of_porter.into_iter().flatten())
         .chain(theirs)
         .collect();
     pass_on(&keys, &theirs)?;
@@ -377,7 +402,10 @@ impl Process {
             .spawn(move || {
                 let ended = self.child.wait();
                 if !self.leaving.load(Ordering::SeqCst) {
-                    lost(&ended.map_or_else(|e| e.to_string(), |status| status.to_string()));
+                    lost(
+                        KEEPER,
+                        &ended.map_or_else(|e| e.to_string(), |status| status.to_string()),
+                    );
                 }
             })
             .map(drop)
@@ -390,6 +418,53 @@ impl Client {
     pub fn goodbye(&self) {
         self.leaving.store(true, Ordering::SeqCst);
         self.log.ask(&Question::Goodbye);
+    }
+}
+
+/// Where the porter reports what has become of the mail, and what it was asked.
+#[derive(Debug, Clone)]
+pub struct Reporter(Arc<Line>);
+
+impl Reporter {
+    /// Use this connection.
+    pub fn new(line: UnixStream) -> Self {
+        Self(Arc::new(Line(Mutex::new(line))))
+    }
+
+    /// Say that somebody seems to have taken over the server: it `tried_to` do
+    /// something.
+    pub fn alarm(&self, tried_to: &str) {
+        self.0.ask(&Question::Alarm(tried_to.into()));
+    }
+
+    /// What the codes in e-mails are sealed with. The keeper says so once.
+    pub fn mail_key(&self) -> Result<SealKey, String> {
+        match self.0.ask(&Question::MailKey) {
+            Answer::MailKey(key) => Ok(SealKey::new(&key)),
+            other => Err(no_answer(other)),
+        }
+    }
+
+    /// What has happened since the last time that the security contacts should
+    /// hear of.
+    pub fn notices(&self) -> Result<Vec<Bundle>, String> {
+        match self.0.ask(&Question::Notices) {
+            Answer::Notices(new) => Ok(new),
+            other => Err(no_answer(other)),
+        }
+    }
+}
+
+impl Recorder for Reporter {
+    fn record(&self, event: Event) -> Result<Record, AuditError> {
+        recorded(self.0.ask(&Question::Record(event)))
+    }
+}
+
+fn recorded(answer: Answer) -> Result<Record, AuditError> {
+    match answer {
+        Answer::Recorded(record) => Ok(*record),
+        other => Err(io::Error::other(no_answer(other)).into()),
     }
 }
 
@@ -415,10 +490,7 @@ impl Authority for Client {
 
 impl Recorder for Client {
     fn record(&self, event: Event) -> Result<Record, AuditError> {
-        match self.log.ask(&Question::Record(event)) {
-            Answer::Recorded(record) => Ok(*record),
-            other => Err(io::Error::other(no_answer(other)).into()),
-        }
+        recorded(self.log.ask(&Question::Record(event)))
     }
 }
 
@@ -434,6 +506,10 @@ struct Keeper {
     in_use: AtomicBool,
     /// It has said goodbye. Whoever still asks for something is not the server.
     closed: AtomicBool,
+    /// There is one.
+    has_porter: AtomicBool,
+    /// For the porter, until that has it.
+    mail_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
 }
 
 /// The life of a keeper process: `iams keeper`, which only `iams serve` starts.
@@ -444,8 +520,8 @@ pub fn run() -> Result<(), String> {
     let line = |fd: io::Result<OwnedFd>| fd.map(UnixStream::from).map_err(text);
     let mut keys = line(io::stdin().as_fd().try_clone_to_owned())?;
     let mut log = line(io::stdout().as_fd().try_clone_to_owned())?;
-    let settings = match receive(&mut keys) {
-        Ok(Some(Question::Start(settings))) => settings,
+    let (settings, has_porter) = match receive(&mut keys) {
+        Ok(Some(Question::Start(settings, has_porter))) => (settings, has_porter),
         _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
     };
     let mut passed = take_over(&keys).map_err(text)?.into_iter();
@@ -455,24 +531,21 @@ pub fn run() -> Result<(), String> {
     // Not the one that the rest of this process uses, which would have to wait
     // while a line of the server is being written.
     let system_log = File::from(io::stderr().as_fd().try_clone_to_owned().map_err(text)?);
-    // Service managers often send this to every process of a service. The
-    // server still has events to record then, and ends the keeper by hanging up.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let _ignored = {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _on = runtime.enter();
-        [
-            SignalKind::terminate(),
-            SignalKind::interrupt(),
-            SignalKind::hangup(),
-        ]
-        .map(signal)
+    let porter = if has_porter {
+        let (Some(output), Some(line)) = (passed.next(), passed.next()) else {
+            return Err("the server has not passed on its porter".into());
+        };
+        let system_log = system_log.try_clone().map_err(text)?;
+        Some((PipeReader::from(output), UnixStream::from(line), system_log))
+    } else {
+        None
     };
+    ignore_signals()?;
 
     let ready = Keeper::open(*settings).and_then(|keeper| {
+        if has_porter {
+            keeper.expect_porter();
+        }
         let limits = confine::confine(&Needs::of_keeper()).map_err(StartupError::Other)?;
         Ok((Arc::new(keeper), limits))
     });
@@ -490,7 +563,8 @@ pub fn run() -> Result<(), String> {
     std::thread::Builder::new()
         .name("keeper-output".into())
         .spawn(move || {
-            output::pass_on(PipeReader::from(from_server), system_log, Instant::now);
+            let from_server = PipeReader::from(from_server);
+            output::pass_on(output::SERVER, from_server, system_log, Instant::now);
             drop((done, finished));
         })
         .map_err(text)?;
@@ -499,6 +573,12 @@ pub fn run() -> Result<(), String> {
         .name("keeper-log".into())
         .spawn(move || for_log.serve(&mut log))
         .map_err(text)?;
+    let porter_ended = match porter {
+        Some((output, line, log)) => {
+            Some(listen_to_porter(&keeper, output, line, log).map_err(text)?)
+        }
+        None => None,
+    };
     for mut line in passed.map(UnixStream::from) {
         let keeper = keeper.clone();
         std::thread::Builder::new()
@@ -516,12 +596,65 @@ pub fn run() -> Result<(), String> {
     } else {
         Ok(())
     };
+    // It may have mail to send, and says what becomes of it.
+    if let Some(porter) = porter_ended {
+        let _ = porter.recv_timeout(PORTER_ENDS_WITHIN);
+    }
     // Its last words, unless nobody takes them.
     let _ = all_passed_on.recv_timeout(output::LAST_LINES_WITHIN);
     if crashed {
         tracing::error!("the server ended without saying so: it crashed or was killed");
     }
     recorded.map_err(|e| e.to_string())
+}
+
+/// Service managers often send these to every process of a service. The server
+/// still has things to finish then, and ends the others by hanging up. Call it
+/// before the process is confined.
+pub(crate) fn ignore_signals() -> Result<(), String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _on = runtime.enter();
+    for kind in [
+        SignalKind::terminate(),
+        SignalKind::interrupt(),
+        SignalKind::hangup(),
+    ] {
+        // It stays caught when nobody listens any more.
+        drop(signal(kind).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
+/// Pass on what the porter writes, and answer it. The result hears nothing, and
+/// is cut off when the porter has ended.
+fn listen_to_porter(
+    keeper: &Arc<Keeper>,
+    output: PipeReader,
+    mut line: UnixStream,
+    system_log: File,
+) -> io::Result<mpsc::Receiver<()>> {
+    let (running, ended) = mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("porter-output".into())
+        .spawn(move || {
+            output::pass_on(output::PORTER, output, system_log, Instant::now);
+            drop(running);
+        })?;
+    let keeper = keeper.clone();
+    std::thread::Builder::new()
+        .name("keeper-porter".into())
+        .spawn(move || {
+            while let Ok(Some(question)) = receive(&mut line) {
+                if send(&mut line, &keeper.answer_porter(question)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(ended)
 }
 
 impl Keeper {
@@ -532,7 +665,18 @@ impl Keeper {
             authority,
             in_use: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            has_porter: AtomicBool::new(false),
+            mail_key: Mutex::default(),
         })
+    }
+
+    /// Only the porter gets to read the codes in e-mails, and what the security
+    /// contacts should hear of.
+    fn expect_porter(&self) {
+        self.has_porter.store(true, Ordering::SeqCst);
+        let key = iams_crypto::random::bytes::<32>();
+        self.authority.hide_codes(SealKey::new(&key));
+        *self.mail_key.lock() = Some(key);
     }
 
     fn introduce(&self, limits: &Confinement) -> Started {
@@ -566,9 +710,47 @@ impl Keeper {
         Ok(())
     }
 
+    /// The porter only talks to other machines, some of which may be up to
+    /// something. So it can't have much, either.
+    fn answer_porter(&self, question: Question) -> Answer {
+        match question {
+            Question::Record(event) if event.action == "alert.email" => self.record(event),
+            Question::Alarm(tried_to) => {
+                self.authority.alarm(&tried_to);
+                Answer::Goodbye
+            }
+            Question::MailKey if self.mail_key.lock().is_some() => {
+                let key = self.mail_key.lock().take();
+                key.map_or(Answer::Refused, |key| Answer::MailKey(*key))
+            }
+            Question::Notices => match self.authority.ask(Ask::Notices {}) {
+                Ok(Reply::Notices(new)) => Answer::Notices(new),
+                _ => Answer::Failed("there are no notices".into()),
+            },
+            _ => {
+                self.authority.alarm("do more than a porter does");
+                Answer::Refused
+            }
+        }
+    }
+
+    fn record(&self, event: Event) -> Answer {
+        match self.held.audit.record(SystemClock.now(), event) {
+            Ok(record) => Answer::Recorded(Box::new(record)),
+            Err(e) => Answer::Failed(e.to_string()),
+        }
+    }
+
     fn answer(&self, question: Question) -> Answer {
         let now = SystemClock.now();
         match question {
+            Question::Ask(ask)
+                if matches!(*ask, Ask::Notices {}) && self.has_porter.load(Ordering::SeqCst) =>
+            {
+                self.authority
+                    .alarm("keep a notice from the security contacts");
+                Answer::Refused
+            }
             Question::Ask(ask) => Answer::Reply(Box::new(self.authority.ask(*ask))),
             Question::Record(event) => {
                 let its_own = match event.outcome {
@@ -583,10 +765,7 @@ impl Keeper {
                 if event.action == "system.start" {
                     self.in_use.store(true, Ordering::SeqCst);
                 }
-                match self.held.audit.record(now, event) {
-                    Ok(record) => Answer::Recorded(Box::new(record)),
-                    Err(e) => Answer::Failed(e.to_string()),
-                }
+                self.record(event)
             }
             Question::Goodbye => {
                 self.closed.store(true, Ordering::SeqCst);
@@ -597,12 +776,38 @@ impl Keeper {
                     Err(e) => Answer::Failed(e.to_string()),
                 }
             }
-            Question::Start(_) => {
+            Question::Start(..) => {
                 self.authority.alarm("start again");
+                Answer::Refused
+            }
+            Question::Alarm(_) | Question::MailKey | Question::Notices => {
+                self.authority.alarm("pretend to be the porter");
                 Answer::Refused
             }
         }
     }
+}
+
+/// A keeper that listens to a porter in the same process, and what it holds.
+#[cfg(test)]
+pub(crate) fn beside_a_porter(settings: KeySettings) -> (Reporter, Arc<LocalAuthority>, Held) {
+    let keeper = Keeper::open(settings.clone()).unwrap();
+    keeper.expect_porter();
+    let authority = keeper.authority.clone();
+    let held = Held {
+        keys: keeper.held.keys.clone(),
+        records: keeper.held.records.clone(),
+        signed: keeper.held.signed,
+        audit: keeper.held.audit.clone(),
+        authority: authority.clone(),
+    };
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        while let Ok(Some(question)) = receive(&mut theirs) {
+            send(&mut theirs, &keeper.answer_porter(question)).unwrap();
+        }
+    });
+    (Reporter::new(ours), authority, held)
 }
 
 #[cfg(test)]
@@ -656,7 +861,7 @@ mod tests {
     #[test]
     fn it_starts_only_once() {
         let (k, dir) = keeper();
-        let again = k.answer(Question::Start(Box::new(settings(&dir))));
+        let again = k.answer(Question::Start(Box::new(settings(&dir)), false));
         assert!(matches!(again, Answer::Refused));
         assert_eq!(alarms(&dir), ["start again"]);
     }
@@ -677,6 +882,29 @@ mod tests {
         let decoy = Event::new("system", "decoy.used", Outcome::Denied);
         assert!(matches!(k.answer(Question::Record(decoy)), Answer::Refused));
         assert_eq!(alarms(&dir), ["record what did not happen"]);
+    }
+
+    #[test]
+    fn what_contacts_should_hear_of_goes_past_the_server() {
+        let (k, dir) = keeper();
+        let ask = || k.answer(Question::Ask(Box::new(Ask::Notices {})));
+        // It passes them on itself if there is nobody else.
+        assert!(matches!(ask(), Answer::Reply(r) if r.is_ok()));
+        k.expect_porter();
+        assert!(matches!(ask(), Answer::Refused));
+        assert!(matches!(k.answer(Question::Notices), Answer::Refused));
+        let tried = [
+            "keep a notice from the security contacts",
+            "pretend to be the porter",
+        ];
+        assert_eq!(alarms(&dir), tried);
+        let Answer::Notices(new) = k.answer_porter(Question::Notices) else {
+            panic!("no notices");
+        };
+        // They hear of that, too.
+        let told = format!("{new:?}");
+        assert!(tried.iter().all(|t| told.contains(t)), "{told}");
+        assert_eq!(alarms(&dir).len(), 2);
     }
 
     #[test]

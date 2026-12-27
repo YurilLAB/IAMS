@@ -5,10 +5,12 @@
 
 pub mod app;
 pub mod bootstrap;
+pub mod checks;
 pub mod config;
 pub mod confine;
 pub mod connections;
 pub mod created;
+pub mod errands;
 pub mod files;
 pub mod find;
 pub mod harden;
@@ -23,6 +25,7 @@ pub mod limits;
 pub mod mail;
 pub mod notices;
 pub mod output;
+pub mod porter;
 pub mod records;
 pub mod routes;
 pub mod runtime;

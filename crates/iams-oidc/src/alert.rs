@@ -17,11 +17,13 @@
 //! afterwards. Links are sealed, not stored. They expire after
 //! [`LINK_TTL_SECS`], and securing the account kills all earlier ones.
 
+use async_trait::async_trait;
 use iams_audit::{Event, Outcome};
 use iams_core::model::{Browser, KnownDevice, LinkProofs, Passkey, User};
 use iams_core::policy::PasswordProblem;
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::{Secret, hash};
+use serde::{Deserialize, Serialize};
 
 use crate::authority::{Proof, Refusal, Shown, Typed, UNREADABLE, device_fingerprint};
 use crate::discovery::ALERT_PATH;
@@ -57,13 +59,14 @@ impl From<Option<String>> for Visitor {
 }
 
 /// What happened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlertKind {
     /// A complete sign-in from a browser not seen before.
     NewSignIn,
     /// The right password in such a browser. This is the rest of it.
     SignInCode {
         /// What to type there.
+        #[serde(serialize_with = "crate::authority::typed::as_text")]
         code: Secret,
     },
     /// A complete sign-in with a recovery code.
@@ -183,7 +186,7 @@ const EMAIL_CHANGE_ASKED: &str = "email_change_asked";
 pub(crate) const NEW_METHOD_WAITS: &str = "new_method_waits";
 
 /// An alert ready to be delivered.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Alert {
     /// Address to send it to.
     pub to: String,
@@ -220,13 +223,14 @@ impl std::fmt::Debug for Alert {
     }
 }
 
-/// Delivers alerts. Must not block: sign-in waits for this call.
+/// Delivers alerts. Must not take long: sign-in waits for this call.
+#[async_trait]
 pub trait AlertSink: Send + Sync + std::fmt::Debug {
     /// Take an alert for delivery.
     fn deliver(&self, alert: Alert);
 
     /// The same, if somebody waits for it. Returns whether it is on its way.
-    fn try_deliver(&self, alert: Alert) -> bool {
+    async fn try_deliver(&self, alert: Alert) -> bool {
         self.deliver(alert);
         true
     }
@@ -372,6 +376,7 @@ impl Provider {
             user_agent: visitor.user_agent.clone(),
             link: format!("{}{ALERT_PATH}?t={token}", self.config.issuer),
         })
+        .await
     }
 
     /// What to remember the visitor's network by. Nothing if that is unknown:

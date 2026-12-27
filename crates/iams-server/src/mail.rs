@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::{Clock, UserId};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
@@ -219,6 +220,21 @@ impl Mailer {
         }
     }
 
+    /// Where this IAMS is.
+    pub fn issuer(&self) -> &str {
+        &self.0.issuer
+    }
+
+    /// For the times in messages.
+    pub fn zone(&self) -> &TimeZone {
+        &self.0.zone
+    }
+
+    /// The time, as messages go by it.
+    pub fn now(&self) -> u64 {
+        self.0.clock.now()
+    }
+
     /// Whether anybody is told when IAMS is attacked.
     pub fn has_contacts(&self) -> bool {
         !self.0.contacts.is_empty()
@@ -388,12 +404,69 @@ impl Inner {
     }
 }
 
-impl AlertSink for Mailer {
-    fn deliver(&self, alert: Alert) {
-        self.try_deliver(alert);
+/// Who sends the mail: this process, or the one that may talk to a mail server.
+#[derive(Debug, Clone)]
+pub enum Post {
+    /// This one.
+    Here(Mailer),
+    /// The porter.
+    #[cfg(target_os = "linux")]
+    Porter(crate::errands::Client),
+}
+
+impl Post {
+    /// See [`Mailer::drain`].
+    pub async fn drain(&self, limit: Duration) {
+        match self {
+            Self::Here(mailer) => mailer.drain(limit).await,
+            #[cfg(target_os = "linux")]
+            Self::Porter(porter) => porter.drain(limit).await,
+        }
     }
 
-    fn try_deliver(&self, alert: Alert) -> bool {
+    /// The mailer, unless another process has it.
+    pub fn here(&self) -> Option<&Mailer> {
+        match self {
+            Self::Here(mailer) => Some(mailer),
+            #[cfg(target_os = "linux")]
+            Self::Porter(_) => None,
+        }
+    }
+}
+
+#[async_trait]
+impl AlertSink for Post {
+    fn deliver(&self, alert: Alert) {
+        match self {
+            Self::Here(mailer) => mailer.deliver(alert),
+            #[cfg(target_os = "linux")]
+            Self::Porter(porter) => porter.deliver(alert),
+        }
+    }
+
+    async fn try_deliver(&self, alert: Alert) -> bool {
+        match self {
+            Self::Here(mailer) => mailer.try_deliver(alert).await,
+            #[cfg(target_os = "linux")]
+            Self::Porter(porter) => porter.try_deliver(alert).await,
+        }
+    }
+}
+
+#[async_trait]
+impl AlertSink for Mailer {
+    fn deliver(&self, alert: Alert) {
+        self.take(alert);
+    }
+
+    async fn try_deliver(&self, alert: Alert) -> bool {
+        self.take(alert)
+    }
+}
+
+impl Mailer {
+    /// Take an alert for delivery. Returns whether it is on its way.
+    pub fn take(&self, alert: Alert) -> bool {
         let inner = self.0.clone();
         let problem = if inner.lane(&alert).waiting.load(Ordering::SeqCst) >= MAX_WAITING {
             "too many alerts waiting"

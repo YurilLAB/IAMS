@@ -48,6 +48,9 @@ property ships with a test proving it.
   owner, enforced by the key keeper.
 - **v0.3, a day's wait** for passkeys, authenticator apps and recovery codes that are added
   from a new browser, so that a thief with a password and a code can't stay.
+- **v0.3, a third process**, the porter: it has the store and makes every connection. The one
+  that faces the internet has no files, no way out and no passwords, and what security contacts
+  should hear goes past it.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
   emergencies, whose every use is reported.
 

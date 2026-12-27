@@ -45,15 +45,16 @@ impl AlertSink for Inbox {
 #[derive(Debug, Default)]
 struct NoCodes(Inbox);
 
+#[async_trait::async_trait]
 impl AlertSink for NoCodes {
     fn deliver(&self, alert: Alert) {
-        self.try_deliver(alert);
+        self.0.deliver(alert);
     }
 
-    fn try_deliver(&self, alert: Alert) -> bool {
+    async fn try_deliver(&self, alert: Alert) -> bool {
         let takes_it = !matches!(alert.kind, AlertKind::SignInCode { .. });
         if takes_it {
-            self.0.deliver(alert);
+            self.deliver(alert);
         }
         takes_it
     }

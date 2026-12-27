@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::breached::{LookupHash, Near};
@@ -40,7 +40,7 @@ use super::{
     Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
     Leak, LinkClaims, MailCode, NewPassword, PasskeyAccepted, PasskeyProof, Passwords, Possession,
     Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens,
-    TotpAccepted, Which, browsers, network_of, off, reason,
+    TotpAccepted, Which, browsers, mail_code_context, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -87,6 +87,8 @@ pub struct Rules {
     new_method_wait: u64,
     /// Changes one administrator can make in an hour.
     admin_changes: Option<u32>,
+    /// See [`Rules::with_codes_by_mail`].
+    codes_by_mail: bool,
 }
 
 impl Rules {
@@ -126,7 +128,16 @@ impl Rules {
             unused_after: config.unused_after,
             new_method_wait: config.new_method_wait,
             admin_changes: admin_changes.map(|n| n.saturating_mul(2)),
+            codes_by_mail: false,
         }
+    }
+
+    /// Whether a password alone is not enough in a browser that is new to an
+    /// account with an e-mail address, whatever the server says.
+    #[must_use]
+    pub fn with_codes_by_mail(mut self, codes_by_mail: bool) -> Self {
+        self.codes_by_mail = codes_by_mail;
+        self
     }
 
     /// Accounts that nobody has used for this many seconds are switched off.
@@ -551,6 +562,8 @@ pub struct LocalAuthority {
     run: Run,
     journal: Mutex<Journal>,
     memory: Mutex<Memory>,
+    /// For the codes in e-mails, if another process sends them.
+    codes: OnceLock<SealKey>,
 }
 
 impl Authority for LocalAuthority {
@@ -594,6 +607,7 @@ impl LocalAuthority {
             run,
             journal: Mutex::default(),
             memory: Mutex::default(),
+            codes: OnceLock::new(),
         }
     }
 
@@ -701,6 +715,13 @@ impl LocalAuthority {
     pub fn with_configured(self, configured: Configured) -> Self {
         *self.configured.lock() = configured;
         self
+    }
+
+    /// From now on, nobody but whoever has this key can read the codes that are to
+    /// be sent. Not a question: only for the process it lives in.
+    pub fn hide_codes(&self, key: SealKey) {
+        // The first one counts.
+        let _ = self.codes.set(key);
     }
 
     /// The key that shows whether a record is genuine.
@@ -1180,6 +1201,7 @@ impl LocalAuthority {
         };
         Ok(Checked {
             ticket: self.password_ticket(&user, which, stored, flow, &shown),
+            needs_code: self.needs_code(&user, &shown),
             leak: is_current.then(|| self.offer_lookup(&password)).flatten(),
             upgraded,
         })
@@ -1357,6 +1379,15 @@ impl LocalAuthority {
         Ok(hash)
     }
 
+    /// Whether somebody who has the password of `user` has to show that they get
+    /// the mail as well.
+    fn needs_code(&self, user: &User, shown: &Shown) -> bool {
+        self.rules.read().codes_by_mail
+            && user.email.is_some()
+            && !user.mfa.enabled(self.now())
+            && self.who_tries(user, shown) == Browser::New
+    }
+
     fn password_ticket(
         &self,
         user: &User,
@@ -1368,7 +1399,9 @@ impl LocalAuthority {
         let ticket = Ticket {
             password: Some((which, hash::fingerprint(stored))),
             known_since: self.known_since(user, shown),
-            complete: which == Which::Current && !user.mfa.enabled(self.now()),
+            complete: which == Which::Current
+                && !user.mfa.enabled(self.now())
+                && !self.needs_code(user, shown),
             ..self.new_ticket(user.id, flow)
         };
         self.seal(TICKET, &ticket)
@@ -1446,6 +1479,10 @@ impl LocalAuthority {
         let ticket = Ticket {
             mail_code: Some(code.clone()),
             ..ticket
+        };
+        let code = match self.codes.get() {
+            Some(key) => key.seal(&mail_code_context(user.id), code.as_bytes()),
+            None => code,
         };
         Ok(MailCode {
             code: code.into(),

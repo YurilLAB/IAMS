@@ -825,6 +825,9 @@ impl Provider {
         }
         let beyond = if user.mfa.enabled(now) {
             Beyond::SecondFactor
+        } else if checked.needs_code {
+            // The authority goes no further without one.
+            Beyond::Code
         } else {
             self.beyond_the_password(&user, browser, undisclosed)
         };

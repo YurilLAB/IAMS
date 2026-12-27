@@ -32,13 +32,13 @@ static LANDLOCK: LazyLock<i64> = LazyLock::new(|| {
 
 /// Run `test` in a thread that has been confined.
 fn confined<T: Send + 'static>(needs: Needs, test: impl FnOnce() -> T + Send + 'static) -> T {
-    // The keeper has no calls that open anything, on any kernel.
-    let keeper = needs.role == Role::Keeper;
+    // The others have no calls that open anything, on any kernel.
+    let shut = needs.role != Role::Porter;
     let expected = Confinement {
         whole: false,
         powers: true,
-        files: keeper || *LANDLOCK >= 1,
-        connections: keeper || *LANDLOCK >= 4,
+        files: shut || *LANDLOCK >= 1,
+        connections: shut || *LANDLOCK >= 4,
         services: needs.services.is_empty(),
         calls: true,
     };
@@ -63,14 +63,19 @@ fn have_landlock(abi: i64) -> bool {
     have >= abi
 }
 
-fn server() -> Needs {
+/// The one that uses files and makes connections.
+fn porter() -> Needs {
     Needs {
-        role: Role::Server,
+        role: Role::Porter,
         read: vec!["/etc".into(), "/usr".into(), "/lib".into()],
         write: Vec::new(),
         connect: Vec::new(),
         services: Vec::new(),
     }
+}
+
+fn all() -> [Needs; 3] {
+    [Needs::of_server(), porter(), Needs::of_keeper()]
 }
 
 /// Refused by IAMS, not by the kernel for some reason of its own.
@@ -86,7 +91,7 @@ fn nobody_can_bring_code() {
         memory.make_exec().map(drop)
     };
     assert!(make_code().is_ok(), "possible without protection");
-    for needs in [server(), Needs::of_keeper()] {
+    for needs in all() {
         no_such_call(confined(needs, make_code));
     }
 }
@@ -123,7 +128,7 @@ fn an_open_log_can_only_grow() {
     for change in changes {
         let file = log();
         change(&file).unwrap_or_else(|e| eprintln!("note: this system has no such call: {e}"));
-        for needs in [server(), Needs::of_keeper()] {
+        for needs in all() {
             let file = log();
             no_such_call(confined(needs, move || change(&file)));
         }
@@ -155,7 +160,7 @@ fn only_ordinary_sockets_exist() {
         (number::VSOCK, number::STREAM, 0),
         (number::NETLINK, number::RAW, 12),
     ];
-    confined(server(), move || {
+    confined(porter(), move || {
         for (domain, ty, protocol) in kinds {
             no_such_call(open(domain, ty, protocol));
         }
@@ -185,10 +190,51 @@ fn only_ordinary_sockets_exist() {
             no_such_call(udp);
         }
     });
-    confined(Needs::of_keeper(), move || {
-        no_such_call(open(number::INET, number::STREAM, 0));
-        no_such_call(open(1, number::STREAM, 0));
+    for needs in [Needs::of_server(), Needs::of_keeper()] {
+        confined(needs, move || {
+            for (domain, ty, protocol) in kinds {
+                no_such_call(open(domain, ty, protocol));
+            }
+            for domain in [number::INET, number::INET6, number::NETLINK, 1] {
+                no_such_call(open(domain, number::STREAM, 0));
+                no_such_call(open(domain, number::DGRAM, 0));
+            }
+        });
+    }
+}
+
+/// Whoever takes over the process that faces the internet can answer those who
+/// connect to it, and that is all. Also not with a socket that they got somehow.
+#[test]
+fn the_server_has_no_way_out() {
+    let there = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = there.local_addr().unwrap();
+    let unused = || Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let datagrams = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    let front_door = TcpListener::bind("127.0.0.1:0").unwrap();
+    let door = front_door.local_addr().unwrap();
+    let (socket, another) = (unused(), unused());
+    let visitor = std::thread::spawn(move || {
+        let mut line = TcpStream::connect(door).unwrap();
+        line.write_all(b"hello").unwrap();
+        let mut answer = String::new();
+        line.read_to_string(&mut answer).unwrap();
+        answer
     });
+    confined(Needs::of_server(), move || {
+        no_such_call(TcpStream::connect(to));
+        no_such_call(TcpStream::connect_timeout(&to, Duration::from_secs(5)));
+        no_such_call(socket.connect(&to.into()));
+        no_such_call(another.bind(&to.into()));
+        no_such_call(datagrams.send_to(b"secrets", &to.into()));
+        no_such_call(File::open("/etc/passwd"));
+        no_such_call(fs::read_dir("/"));
+        // What it is there for.
+        let (mut line, _) = front_door.accept().unwrap();
+        line.read_exact(&mut [0; 5]).unwrap();
+        line.write_all(b"welcome").unwrap();
+    });
+    assert_eq!(visitor.join().unwrap(), "welcome");
 }
 
 /// Linux's numbers, which are the same everywhere.
@@ -215,7 +261,7 @@ fn only_known_ports_can_be_reached() {
     TcpStream::connect(to_bad).unwrap();
     let needs = Needs {
         connect: vec![to_good.port()],
-        ..server()
+        ..porter()
     };
     confined(needs, move || {
         TcpStream::connect(to_good).unwrap();
@@ -239,7 +285,7 @@ fn each_process_has_only_the_calls_it_uses() {
     let pid = Pid::from_child(&other);
     let signal_other = move || Ok(test_kill_process(pid)?);
     signal_other().unwrap();
-    for needs in [server(), Needs::of_keeper()] {
+    for needs in all() {
         confined(needs, move || {
             no_such_call(signal_other());
             test_kill_process(getpid()).unwrap();
@@ -249,7 +295,8 @@ fn each_process_has_only_the_calls_it_uses() {
     other.wait().unwrap();
     let open = || File::open("/etc/passwd").map(drop);
     let look = || fs::metadata("/etc/passwd").map(drop);
-    confined(server(), move || open().and_then(|()| look()).unwrap());
+    confined(porter(), move || open().and_then(|()| look()).unwrap());
+    confined(Needs::of_server(), move || no_such_call(open()));
     confined(Needs::of_keeper(), move || {
         no_such_call(open());
         no_such_call(look());
@@ -264,7 +311,7 @@ fn local_services_are_out_of_reach() {
     let service = dir.path().join("socket");
     let _service = UnixListener::bind(&service).unwrap();
     UnixStream::connect(&service).unwrap();
-    for needs in [server(), Needs::of_keeper()] {
+    for needs in all() {
         let service = service.clone();
         confined(needs, move || {
             no_such_call(UnixStream::connect(&service));
@@ -275,7 +322,7 @@ fn local_services_are_out_of_reach() {
     // tested in `tests/own_root.rs`.
     let needs = Needs {
         services: vec![dir.path().to_path_buf()],
-        ..server()
+        ..porter()
     };
     confined(needs, move || {
         UnixStream::connect(&service).unwrap();
@@ -297,7 +344,7 @@ fn local_services_without_a_file_are_out_of_reach() {
     UnixStream::connect_addr(&address).unwrap();
     let needs = Needs {
         services: vec!["/run/postgresql".into()],
-        ..server()
+        ..porter()
     };
     confined(needs, move || {
         let refused = UnixStream::connect_addr(&address).unwrap_err();
@@ -319,7 +366,7 @@ fn what_can_be_written_cannot_be_read() {
     let needs = Needs {
         read: vec![lists.clone(), "/does/not/exist".into()],
         write: vec![store.clone()],
-        ..server()
+        ..porter()
     };
     let read = |p: &Path| File::open(p).and_then(|mut f| f.read(&mut [0; 9]));
     let denied = |r: std::io::Result<()>| r.unwrap_err().kind() == ErrorKind::PermissionDenied;
@@ -352,7 +399,7 @@ fn what_can_be_written_cannot_be_read() {
 #[test]
 fn threads_started_later_are_confined_too() {
     let attempt = || TcpListener::bind("127.0.0.1:0").map(drop);
-    confined(server(), move || {
+    confined(Needs::of_server(), move || {
         no_such_call(std::thread::spawn(attempt).join().unwrap());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -371,7 +418,7 @@ fn threads_started_later_are_confined_too() {
 #[test]
 fn names_can_still_be_looked_up() {
     use std::net::ToSocketAddrs;
-    confined(server(), || {
+    confined(porter(), || {
         assert!(("localhost", 80).to_socket_addrs().unwrap().count() > 0);
         // Reads the settings and asks the network. There may be none here, but
         // that has to be the only problem.

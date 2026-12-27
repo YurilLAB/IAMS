@@ -46,7 +46,7 @@ mod newest;
 pub mod records;
 mod repeated;
 mod restart;
-mod typed;
+pub(crate) mod typed;
 mod unused;
 
 pub use browsers::fingerprint as device_fingerprint;
@@ -269,6 +269,8 @@ pub struct Requested {
 pub struct Checked {
     /// Proves it.
     pub ticket: String,
+    /// It is not enough: a code has to be sent (see `mail_code`).
+    pub needs_code: bool,
     /// To find out whether attackers have it too, if there is a list.
     pub leak: Option<Leak>,
     /// The hash of the same password with the settings of today, if it was
@@ -301,6 +303,12 @@ pub struct Leak {
     pub prefix: u32,
     /// For the question. Good once, and only for a minute or two.
     pub id: String,
+}
+
+/// What the code for `user` is sealed for, if the server isn't to read it (see
+/// [`LocalAuthority::hide_codes`]).
+pub fn mail_code_context(user: UserId) -> Vec<u8> {
+    format!("iams/mail-code/v1/{user}").into_bytes()
 }
 
 /// A code that is to be sent to somebody who has entered the right password.

@@ -1,0 +1,492 @@
+//! What the server has the porter do, and how it asks (see [`crate::porter`]).
+//!
+//! ```text
+//! question:  length │ number │ length of the name │ name │ arguments (JSON)
+//! answer:    length │ number │ result (JSON)
+//! ```
+//!
+//! Many can be under way at the same time. Answers carry the number of their
+//! question, because the quick ones don't wait for the slow ones.
+
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use iams_core::breached::{Near, PasswordScreen};
+use iams_core::model::{
+    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    Tenant, User, Wrong,
+};
+use iams_core::policy::LockoutPolicy;
+use iams_core::store::{IdleUsers, LoginGate, Redemption, Store, StoreError};
+use iams_core::{TenantId, UserId};
+use iams_oidc::alert::{Alert, AlertSink};
+use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use zeroize::Zeroizing;
+
+use crate::notices::UnusedAccounts;
+
+/// More than any question needs. It may be an intruder who asks.
+const LONGEST_QUESTION: usize = 1024 * 1024;
+/// All accounts of a large organisation.
+const LONGEST_ANSWER: usize = 1024 * 1024 * 1024;
+/// Questions that the porter works on at the same time. More have to wait.
+const AT_ONCE: usize = 1024;
+/// Shorter than any message can be.
+const HEAD: usize = 8;
+
+/// May hold passwords' hashes, tokens and codes.
+pub type Bytes = Zeroizing<Vec<u8>>;
+
+fn frame(number: u64, parts: &[&[u8]]) -> io::Result<Bytes> {
+    let len = HEAD + parts.iter().map(|p| p.len()).sum::<usize>();
+    let short = u32::try_from(len).map_err(io::Error::other)?;
+    let mut frame = Zeroizing::new(Vec::with_capacity(len + 4));
+    frame.extend_from_slice(&short.to_le_bytes());
+    frame.extend_from_slice(&number.to_le_bytes());
+    parts.iter().for_each(|part| frame.extend_from_slice(part));
+    Ok(frame)
+}
+
+/// The next message, or nothing if the other side is gone.
+async fn receive(
+    from: &mut (impl AsyncRead + Unpin),
+    longest: usize,
+) -> io::Result<Option<(u64, Bytes)>> {
+    let len = match from.read_u32_le().await {
+        Ok(len) => len as usize,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !(HEAD..=longest).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "impossible length",
+        ));
+    }
+    let number = from.read_u64_le().await?;
+    let mut rest = Zeroizing::new(vec![0; len - HEAD]);
+    from.read_exact(&mut rest).await?;
+    Ok(Some((number, rest)))
+}
+
+/// Write what comes through `messages`, as much of it at once as there is.
+async fn write_all(
+    mut messages: mpsc::UnboundedReceiver<Bytes>,
+    mut to: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    while let Some(first) = messages.recv().await {
+        to.write_all(&first).await?;
+        while let Ok(more) = messages.try_recv() {
+            to.write_all(&more).await?;
+        }
+        to.flush().await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The server's side
+// ---------------------------------------------------------------------------
+
+/// The server's connection to the porter.
+#[derive(Debug, Clone)]
+pub struct Client(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    questions: mpsc::UnboundedSender<Bytes>,
+    waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>>,
+    next: AtomicU64,
+}
+
+impl Client {
+    /// Use a connection. If it breaks, `lost` hears why. Call it on the async
+    /// runtime.
+    pub fn new(line: UnixStream, lost: impl FnOnce(String) + Send + 'static) -> Self {
+        let (from, to) = line.into_split();
+        let (questions, to_send) = mpsc::unbounded_channel();
+        let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>> = Arc::default();
+        let answers = waiting.clone();
+        tokio::spawn(async move {
+            let read = async {
+                let mut from = tokio::io::BufReader::new(from);
+                while let Some((number, answer)) = receive(&mut from, LONGEST_ANSWER).await? {
+                    let whose = answers.lock().remove(&number);
+                    if let Some(whose) = whose {
+                        // They may have stopped waiting.
+                        let _ = whose.send(answer);
+                    }
+                }
+                Ok::<_, io::Error>(())
+            };
+            let ended = tokio::select! {
+                read = read => read,
+                written = write_all(to_send, tokio::io::BufWriter::new(to)) => match written {
+                    // Nobody has any more questions.
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                },
+            };
+            // Whoever is waiting for an answer gets none.
+            answers.lock().clear();
+            lost(ended.map_or_else(|e| e.to_string(), |()| "it has ended".into()));
+        });
+        Self(Arc::new(Inner {
+            questions,
+            waiting,
+            next: AtomicU64::new(0),
+        }))
+    }
+
+    fn ask(&self, name: &str, arguments: &impl Serialize) -> io::Result<oneshot::Receiver<Bytes>> {
+        let arguments = Zeroizing::new(serde_json::to_vec(arguments)?);
+        if arguments.len() > LONGEST_QUESTION - 1024 {
+            return Err(io::Error::other("too long"));
+        }
+        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
+        let len = u8::try_from(name.len()).map_err(io::Error::other)?;
+        let question = frame(number, &[&[len], name.as_bytes(), &arguments])?;
+        let (answer, to_wait_for) = oneshot::channel();
+        self.0.waiting.lock().insert(number, answer);
+        self.0.questions.send(question).map_err(io::Error::other)?;
+        Ok(to_wait_for)
+    }
+
+    /// Have something done, and wait for the result.
+    async fn run<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        arguments: &impl Serialize,
+    ) -> io::Result<T> {
+        let answer = self.ask(name, arguments)?.await;
+        Ok(serde_json::from_slice(&answer.map_err(io::Error::other)?)?)
+    }
+
+    /// The same, for a thread that may be held up.
+    fn run_blocking<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        arguments: &impl Serialize,
+    ) -> io::Result<T> {
+        let answer = self.ask(name, arguments)?.blocking_recv();
+        Ok(serde_json::from_slice(&answer.map_err(io::Error::other)?)?)
+    }
+
+    /// The first question: whether the store can be used.
+    pub async fn ready(&self) -> Result<(), String> {
+        let ready: io::Result<Result<(), String>> = self.run("ready", &()).await;
+        ready.map_err(|e| e.to_string())?
+    }
+
+    /// The server is about to listen to strangers. From then on, it gets less.
+    pub async fn open_for_business(&self) -> Result<(), String> {
+        let done: io::Result<()> = self.run("open", &()).await;
+        done.map_err(|e| e.to_string())
+    }
+
+    /// An administrator is at work, with this token. Without one, nobody gets
+    /// to read whole lists.
+    pub async fn show(&self, token: &str) {
+        let shown: io::Result<()> = self.run("show", &token).await;
+        if let Err(e) = shown {
+            tracing::error!(error = %e, "cannot say who is at work");
+        }
+    }
+
+    /// Have the security contacts told about accounts that nobody uses. The
+    /// porter looks at them itself, and finds the words.
+    pub fn tell_of_unused(&self, found: &UnusedAccounts) {
+        if let Err(e) = self.ask("unused", found) {
+            tracing::error!(error = %e, "cannot write to the security contacts");
+        }
+    }
+
+    /// See [`crate::mail::Mailer::drain`].
+    pub async fn drain(&self, limit: Duration) {
+        let done: io::Result<()> = self.run("drain", &limit.as_millis()).await;
+        if let Err(e) = done {
+            tracing::error!(error = %e, "cannot wait for e-mails");
+        }
+    }
+}
+
+#[async_trait]
+impl AlertSink for Client {
+    fn deliver(&self, alert: Alert) {
+        if let Err(e) = self.ask("deliver", &alert) {
+            tracing::error!(error = %e, alert = alert.kind.code(), "cannot send an alert");
+        }
+    }
+
+    async fn try_deliver(&self, alert: Alert) -> bool {
+        let is_on_its_way = self.run("deliver", &alert).await;
+        is_on_its_way.unwrap_or_else(|e| {
+            tracing::error!(error = %e, alert = alert.kind.code(), "cannot send an alert");
+            false
+        })
+    }
+}
+
+/// Failed look-ups are errors here, as they are there.
+type Looked<T> = Result<T, String>;
+
+impl PasswordScreen for Client {
+    fn near(&self, prefix: u32) -> io::Result<Option<Near>> {
+        let near: Looked<_> = self.run_blocking("near", &prefix)?;
+        near.map_err(io::Error::other)
+    }
+
+    fn edition(&self) -> io::Result<Option<String>> {
+        let edition: Looked<_> = self.run_blocking("edition", &())?;
+        edition.map_err(io::Error::other)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The porter's side
+// ---------------------------------------------------------------------------
+
+/// Whoever does what the server asks for.
+#[async_trait]
+pub trait Errands: Send + Sync + 'static {
+    /// The result as JSON, or nothing if the server has no business asking.
+    async fn run(&self, name: &str, arguments: &[u8]) -> Option<Bytes>;
+}
+
+/// A result, to be sent.
+pub fn result(result: &impl Serialize) -> Option<Bytes> {
+    let json = serde_json::to_vec(result).map(Zeroizing::new);
+    json.inspect_err(|e| tracing::error!(error = %e, "cannot pass on a result"))
+        .ok()
+}
+
+/// Arguments that make sense.
+pub fn arguments<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Option<T> {
+    serde_json::from_slice(json).ok()
+}
+
+/// Do what the server asks for, until it is gone. The error is that it makes no
+/// sense any more.
+pub async fn serve(line: UnixStream, errands: Arc<impl Errands>) -> io::Result<()> {
+    let (from, to) = line.into_split();
+    let (answers, to_send) = mpsc::unbounded_channel();
+    let writing = write_all(to_send, tokio::io::BufWriter::new(to));
+    let room = Arc::new(Semaphore::new(AT_ONCE));
+    // Whatever is still going on when this ends is given up.
+    let mut under_way = tokio::task::JoinSet::new();
+    let reading = async move {
+        let mut from = tokio::io::BufReader::new(from);
+        let nonsense = || io::Error::new(io::ErrorKind::InvalidData, "not a question");
+        while let Some((number, question)) = receive(&mut from, LONGEST_QUESTION).await? {
+            let (len, rest) = question.split_first().ok_or_else(nonsense)?;
+            let (name, _) = rest.split_at_checked(*len as usize).ok_or_else(nonsense)?;
+            let name = String::from_utf8(name.to_vec()).map_err(|_| nonsense())?;
+            let seat = room.clone().acquire_owned().await;
+            let (errands, answers) = (errands.clone(), answers.clone());
+            while under_way.try_join_next().is_some() {}
+            under_way.spawn(async move {
+                let arguments = &question[1 + name.len()..];
+                if let Some(result) = errands.run(&name, arguments).await
+                    && let Ok(answer) = frame(number, &[&result])
+                {
+                    // Nobody is there any more otherwise.
+                    let _ = answers.send(answer);
+                }
+                drop(seat);
+            });
+        }
+        Ok(())
+    };
+    let ended = tokio::select! {
+        read = reading => read,
+        written = writing => written,
+    };
+    // A server that ends may still have been asking for something, or waiting for
+    // an answer.
+    ended.or_else(|e| match e.kind() {
+        io::ErrorKind::InvalidData => Err(e),
+        _ => Ok(()),
+    })
+}
+
+/// The store, once for each side: the name of a function, what it takes, what
+/// it returns, and how the porter passes on what it got.
+macro_rules! store {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty = [$($own:ty),*] ($($pass:expr),*);)*) => {
+        #[async_trait]
+        impl Store for Client {
+            $(async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
+                let result = self.run(stringify!($name), &($(&$arg,)*)).await;
+                result.unwrap_or_else(|e| Err(StoreError::Backend(e.to_string())))
+            })*
+        }
+
+        /// Do something with `store`. Nothing if there is no such function, or
+        /// the arguments are not for it.
+        pub async fn use_store(store: &dyn Store, name: &str, json: &[u8]) -> Option<Bytes> {
+            match name {
+                $(stringify!($name) => {
+                    let ($($arg,)*): ($($own,)*) = arguments(json)?;
+                    result(&store.$name($($pass),*).await)
+                })*
+                _ => None,
+            }
+        }
+    };
+}
+
+store! {
+    create_tenant(tenant: Tenant) -> () = [Tenant](tenant);
+    tenant(id: TenantId) -> Option<Tenant> = [TenantId](id);
+    tenant_by_slug(slug: &str) -> Option<Tenant> = [String](&slug);
+    list_tenants() -> Vec<Tenant> = []();
+    create_user(user: User) -> () = [User](user);
+    user(id: UserId) -> Option<User> = [UserId](id);
+    user_by_username(tenant: TenantId, username: &str) -> Option<User> =
+        [TenantId, String](tenant, &username);
+    update_user(user: User) -> () = [User](user);
+    reserve_login_attempt(user: UserId, from: Browser, now: u64, policy: &LockoutPolicy)
+        -> LoginGate = [UserId, Browser, u64, LockoutPolicy](user, from, now, &policy);
+    fail_login_attempt(
+        user: UserId, from: Browser, wrong: Wrong, now: u64, policy: &LockoutPolicy
+    ) -> Option<User> =
+        [UserId, Browser, Wrong, u64, LockoutPolicy](user, from, wrong, now, &policy);
+    release_login_attempt(user: UserId, from: Browser) -> () = [UserId, Browser](user, from);
+    hold_back(user: UserId, now: u64) -> bool = [UserId, u64](user, now);
+    record_login_success(user: UserId, from: Browser, now: u64) -> () =
+        [UserId, Browser, u64](user, from, now);
+    list_users(tenant: TenantId) -> Vec<User> = [TenantId](tenant);
+    idle_users(then: u64, after: Option<UserId>, most: usize) -> IdleUsers =
+        [u64, Option<UserId>, usize](then, after, most);
+    create_role(role: Role) -> () = [Role](role);
+    role_by_name(tenant: TenantId, name: &str) -> Option<Role> =
+        [TenantId, String](tenant, &name);
+    update_role(role: Role) -> () = [Role](role);
+    list_roles(tenant: TenantId) -> Vec<Role> = [TenantId](tenant);
+    create_client(client: OAuthClient) -> () = [OAuthClient](client);
+    client(client_id: &str) -> Option<OAuthClient> = [String](&client_id);
+    update_client(client: OAuthClient) -> () = [OAuthClient](client);
+    list_clients(tenant: TenantId) -> Vec<OAuthClient> = [TenantId](tenant);
+    create_pending(pending: PendingAuthorization) -> () = [PendingAuthorization](pending);
+    pending(id: &str) -> Option<PendingAuthorization> = [String](&id);
+    update_pending(pending: PendingAuthorization) -> () = [PendingAuthorization](pending);
+    take_pending(id: &str) -> Option<PendingAuthorization> = [String](&id);
+    put_code(code: AuthCode) -> () = [AuthCode](code);
+    redeem_code(code_hash: &str) -> Redemption<AuthCode> = [String](&code_hash);
+    put_refresh(token: RefreshToken) -> () = [RefreshToken](token);
+    refresh(token_hash: &str) -> Option<RefreshToken> = [String](&token_hash);
+    consume_refresh(token_hash: &str) -> Redemption<RefreshToken> = [String](&token_hash);
+    family_marked(mark: &str) -> Option<RefreshToken> = [String](&mark);
+    revoke_family(family_id: &str, now: u64) -> usize = [String, u64](&family_id, now);
+    revoke_user_tokens(user: UserId) -> usize = [UserId](user);
+    create_change_request(request: ChangeRequest) -> () = [ChangeRequest](request);
+    change_request(id: &str) -> Option<ChangeRequest> = [String](&id);
+    list_change_requests(tenant: TenantId) -> Vec<ChangeRequest> = [TenantId](tenant);
+    delete_change_request(id: &str) -> bool = [String](&id);
+    purge_expired(now: u64) -> usize = [u64](now);
+    ping() -> () = []();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iams_core::MemoryStore;
+
+    #[derive(Debug)]
+    struct OnlyStore(MemoryStore);
+
+    #[async_trait]
+    impl Errands for OnlyStore {
+        async fn run(&self, name: &str, arguments: &[u8]) -> Option<Bytes> {
+            use_store(&self.0, name, arguments).await
+        }
+    }
+
+    fn connected() -> (Client, oneshot::Receiver<String>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(theirs, Arc::new(OnlyStore(MemoryStore::new()))));
+        let (lost, why) = oneshot::channel();
+        let client = Client::new(ours, |e| {
+            let _ = lost.send(e);
+        });
+        (client, why)
+    }
+
+    #[tokio::test]
+    async fn a_store_behind_a_line_is_as_good_as_any() {
+        iams_core::conformance::run(|| async { Arc::new(connected().0) as Arc<dyn Store> }).await;
+    }
+
+    #[tokio::test]
+    async fn questions_do_not_wait_for_each_other() {
+        struct Slow;
+        #[async_trait]
+        impl Errands for Slow {
+            async fn run(&self, _: &str, millis: &[u8]) -> Option<Bytes> {
+                let millis: u64 = arguments(millis)?;
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                result(&millis)
+            }
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(theirs, Arc::new(Slow)));
+        let client = Client::new(ours, |_| ());
+        let wait = async |millis: u64| client.run::<u64>("wait", &millis).await.unwrap();
+        let slow = wait(30_000);
+        let quick = async {
+            for millis in [20, 0, 10] {
+                assert_eq!(wait(millis).await, millis);
+            }
+        };
+        tokio::select! {
+            _ = slow => panic!("the others waited for it"),
+            () = quick => {}
+        }
+        // Whoever gives up waiting leaves nothing behind but the number.
+        assert_eq!(client.0.waiting.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_makes_no_sense_ends_the_conversation() {
+        // Too long, too short, and a name that is longer than the message.
+        let long = u32::try_from(LONGEST_QUESTION + 1).unwrap().to_le_bytes();
+        let short = 7u32.to_le_bytes();
+        let nameless = frame(1, &[&[200], b"abc"]).unwrap();
+        let empty = frame(1, &[]).unwrap();
+        for bytes in [&long[..], &short, &nameless, &empty] {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            let store = Arc::new(OnlyStore(MemoryStore::new()));
+            let served = tokio::spawn(serve(theirs, store));
+            ours.write_all(bytes).await.unwrap();
+            let ended = served.await.unwrap().unwrap_err();
+            assert_eq!(ended.kind(), io::ErrorKind::InvalidData, "{bytes:?}");
+        }
+        // Without an answer, the other side finds out that nobody is there.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let (lost, why) = oneshot::channel();
+        let _client = Client::new(ours, |e| lost.send(e).unwrap());
+        assert_eq!(why.await.unwrap(), "it has ended");
+    }
+
+    #[tokio::test]
+    async fn what_is_too_long_is_refused_and_nothing_else_breaks() {
+        let (client, _why) = connected();
+        let name = "x".repeat(LONGEST_QUESTION);
+        let err = client.tenant_by_slug(&name).await.unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)), "{err}");
+        assert_eq!(client.tenant_by_slug("acme").await, Ok(None));
+    }
+}

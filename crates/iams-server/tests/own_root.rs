@@ -1,4 +1,4 @@
-//! The file system that the server gets on kernels without Landlock. It takes
+//! The file system that the porter gets on kernels without Landlock. It takes
 //! a process with a single thread, which tests usually aren't, so this program
 //! starts itself once per case, with Landlock out of sight.
 //!
@@ -120,7 +120,7 @@ mod linux {
     fn needs(read: &[&Path], write: &[&Path]) -> Needs {
         let all = |paths: &[&Path]| paths.iter().map(|p| p.to_path_buf()).collect();
         Needs {
-            role: Role::Server,
+            role: Role::Porter,
             read: all(read),
             write: all(write),
             connect: Vec::new(),

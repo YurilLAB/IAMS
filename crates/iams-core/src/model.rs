@@ -145,7 +145,7 @@ pub enum Browser {
 }
 
 /// What was wrong in an attempt to sign in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Wrong {
     /// The password. Anybody can type a wrong one.
     Password,

@@ -133,6 +133,7 @@ impl Admin {
         if !auth.signed_in_recently(s.provider.now(), config.admin_session_max_age) {
             return Err(ApiError::login_required());
         }
+        s.show_at_work(&auth.token).await;
         let roles = s.provider.store.list_roles(auth.user.tenant_id).await?;
         Ok(Self {
             auth,

@@ -1,31 +1,43 @@
 //! Start-up in the order that isolation needs: hand the keys to the keeper,
 //! open what has to be opened, and only then give up the right to open more.
 
+#[cfg(target_os = "linux")]
+use std::io;
 use std::num::NonZeroUsize;
 
 use iams_core::MemoryStore;
 
-use crate::config::{Backend, Config, Isolation, MasterKey};
+use crate::config::{Config, Isolation, MasterKey};
 use crate::confine::{self, Confinement, Needs};
 use crate::keystore;
 use crate::runtime::{self, Held, KeySettings, StartupError};
 
 #[cfg(target_os = "linux")]
-use crate::keeper;
+use crate::{checks::PublicKeys, keeper, porter};
 
 /// Everything that is opened before the server is confined.
 #[derive(Debug)]
 pub struct Opened {
     /// Keys and audit log, or the connection to the keeper.
     pub held: Held,
-    /// The file store, if configured.
-    pub file_store: Option<MemoryStore>,
+    /// The store, and everything on other machines.
+    pub outside: Outside,
     /// Tells the keeper about an orderly end.
     pub farewell: Farewell,
     #[cfg(target_os = "linux")]
     keeper: Option<keeper::Process>,
     /// What is missing in the separation of the keys.
     gaps: Vec<String>,
+}
+
+/// Who has the store, sends mail and looks up passwords.
+#[derive(Debug)]
+pub enum Outside {
+    /// The server itself. It has opened the file store already, if there is one.
+    Here(Box<Option<MemoryStore>>),
+    /// Another process.
+    #[cfg(target_os = "linux")]
+    Porter(porter::Hired),
 }
 
 /// Says goodbye to the keeper when dropped, so that it can tell an orderly end
@@ -43,25 +55,53 @@ impl Drop for Farewell {
 }
 
 /// Open keys, audit log and file store. Unless isolation is off, a process of
-/// its own keeps the first two.
+/// its own keeps the first two, and another one the store, if [`porter::launch`]
+/// has started it.
 /// Checks so many `passwords_at_once`.
-pub fn open(cfg: &Config, passwords_at_once: NonZeroUsize) -> Result<Opened, StartupError> {
+pub fn open(
+    cfg: &Config,
+    passwords_at_once: NonZeroUsize,
+    with_porter: bool,
+) -> Result<Opened, StartupError> {
     let mut gaps = Vec::new();
     let credential = keystore::credential(cfg.server.master_key == MasterKey::Credential)?;
     let settings = KeySettings::new(cfg, credential, passwords_at_once);
     #[cfg(target_os = "linux")]
     if cfg.server.isolation != Isolation::Off {
-        match keeper::hire(&settings) {
+        let failed = |e: io::Error| StartupError::Other(format!("cannot start the porter: {e}"));
+        let waiting = with_porter.then(|| Ok((porter::line()?, introduce()?)));
+        let (porter, for_keeper) = match waiting.transpose().map_err(failed)? {
+            Some((line, (introduction, for_keeper))) => {
+                (Some((line, introduction)), Some(for_keeper))
+            }
+            None => (None, None),
+        };
+        match keeper::hire(&settings, for_keeper) {
             Ok(hired) => {
-                let client = hired.client;
+                // If the next lines fail, this tells the keeper.
+                let farewell = Farewell(Some(hired.client));
+                gaps.extend(hired.gaps);
+                let outside = match porter {
+                    Some((line, introduction)) => {
+                        let keys = PublicKeys::of(&hired.held.records, &hired.held.keys);
+                        let met = porter::meet(line, introduction, keys).map_err(failed)?;
+                        let porter = met.map_err(StartupError::Other)?;
+                        gaps.extend(porter.gaps.iter().cloned());
+                        Outside::Porter(porter)
+                    }
+                    None => Outside::Here(Box::new(runtime::file_store(cfg)?)),
+                };
                 return Ok(Opened {
                     held: hired.held,
-                    // If the next line fails, this tells the keeper.
-                    farewell: Farewell(Some(client)),
-                    file_store: file_store(cfg)?,
+                    farewell,
+                    outside,
                     keeper: Some(hired.process),
-                    gaps: hired.gaps,
+                    gaps,
                 });
+            }
+            // It holds what this process doesn't have, so nobody can stand in.
+            Err(e @ keeper::HireError::Unavailable(_)) if with_porter => {
+                return Err(StartupError::Other(e.to_string()));
             }
             Err(keeper::HireError::Startup(e)) => return Err(StartupError::Other(e)),
             Err(e) => gaps.push(format!("copy its keys and change the audit log ({e})")),
@@ -74,17 +114,27 @@ pub fn open(cfg: &Config, passwords_at_once: NonZeroUsize) -> Result<Opened, Sta
             #[cfg(target_os = "linux")]
             None,
         ),
-        file_store: file_store(cfg)?,
+        outside: Outside::Here(Box::new(runtime::file_store(cfg)?)),
         #[cfg(target_os = "linux")]
         keeper: None,
         gaps,
     })
 }
 
-fn file_store(cfg: &Config) -> Result<Option<MemoryStore>, StartupError> {
-    (cfg.storage.backend == Backend::File)
-        .then(|| runtime::open_file_store(&cfg.server.data_dir))
-        .transpose()
+/// Connections between keeper and porter: the ends of each.
+#[cfg(target_os = "linux")]
+fn introduce() -> io::Result<(porter::Introduction, keeper::Porter)> {
+    let (audit, line) = std::os::unix::net::UnixStream::pair()?;
+    let (from_porter, output) = io::pipe()?;
+    let introduction = porter::Introduction {
+        audit: audit.into(),
+        output,
+    };
+    let for_keeper = keeper::Porter {
+        output: from_porter,
+        line,
+    };
+    Ok((introduction, for_keeper))
 }
 
 /// Give up everything the running server has no use for. Call this after
@@ -106,14 +156,25 @@ pub fn enter(cfg: &Config, opened: &mut Opened) -> Result<(), StartupError> {
                 .to_string(),
         );
     }
-    let needs = Needs::of_server(cfg);
-    if needs.can_read(&cfg.server.data_dir.join("master.key")) {
+    let outside = Needs::of_porter(cfg);
+    if outside.can_read(&cfg.server.data_dir.join("master.key")) {
         problems.push(format!(
             "it has to read a folder that contains data_dir ({}), and with it the keys; keep \
              data_dir away from /etc and /usr, and breached_passwords_file in a folder of its own",
             cfg.server.data_dir.display()
         ));
     }
+    let needs = match &opened.outside {
+        Outside::Here(_) => {
+            #[cfg(target_os = "linux")]
+            opened
+                .gaps
+                .push("take the passwords for the database and the mail server".into());
+            outside
+        }
+        #[cfg(target_os = "linux")]
+        Outside::Porter(_) => Needs::of_server(),
+    };
     let limits = match confine::confine(&needs) {
         Ok(limits) => limits,
         Err(e) if cfg.server.isolation == Isolation::On => {

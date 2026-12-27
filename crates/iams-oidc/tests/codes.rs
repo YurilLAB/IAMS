@@ -38,15 +38,16 @@ struct Inbox {
     is_full: AtomicBool,
 }
 
+#[async_trait::async_trait]
 impl AlertSink for Inbox {
     fn deliver(&self, alert: Alert) {
-        self.try_deliver(alert);
+        self.all.lock().push(alert);
     }
 
-    fn try_deliver(&self, alert: Alert) -> bool {
+    async fn try_deliver(&self, alert: Alert) -> bool {
         let takes_it = !self.is_full.load(Ordering::SeqCst);
         if takes_it {
-            self.all.lock().push(alert);
+            self.deliver(alert);
         }
         takes_it
     }

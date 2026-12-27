@@ -50,7 +50,7 @@ pub enum Typed {
 }
 
 /// Only for the authority to read, and for the server what it is to send.
-pub(super) fn as_text<S: Serializer>(secret: &Secret, to: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn as_text<S: Serializer>(secret: &Secret, to: S) -> Result<S::Ok, S::Error> {
     to.serialize_str(secret)
 }
 

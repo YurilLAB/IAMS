@@ -19,7 +19,7 @@ use iams_core::breached::{self, BreachedPasswords};
 use iams_core::model::Opening;
 use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
-use iams_core::{Clock, MemoryStore, Store, SystemClock, validate};
+use iams_core::{Clock, Store, SystemClock, validate};
 use iams_crypto::issued::Kind;
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
@@ -34,13 +34,13 @@ use iams_server::connections::{Connections, Limits};
 use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
+use iams_server::isolation::{self, Outside};
 use iams_server::mail::Mailer;
-use iams_server::notices::{Notices, UnusedReport};
+use iams_server::mail::Post;
+use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
-use iams_server::{
-    admin_router, bootstrap, files, find, isolation, keystore, router, runtime, when,
-};
+use iams_server::{admin_router, bootstrap, files, find, keystore, router, runtime, when};
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 use zeroizing_alloc::ZeroAlloc;
@@ -63,6 +63,10 @@ enum Command {
         /// Configuration file.
         #[arg(short, long, default_value = "iams.toml")]
         config: PathBuf,
+        /// It has started another process for connections, and left all secrets
+        /// behind.
+        #[arg(long, hide = true)]
+        with_porter: bool,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -201,6 +205,12 @@ enum Command {
     /// The process that holds the keys, started by `serve`.
     #[command(hide = true)]
     Keeper,
+    /// The process that makes connections, started by `serve`.
+    #[command(hide = true)]
+    Porter {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -470,17 +480,29 @@ fn load_for_data(config: &Path) -> Result<Config, String> {
 
 fn run(cli: Cli, protection: Protection) -> Result<(), String> {
     match cli.command {
-        Command::Serve { config } => {
+        Command::Serve {
+            config,
+            with_porter,
+        } => {
             let cfg = load(&config)?;
+            #[cfg(target_os = "linux")]
+            if cfg.server.isolation != Isolation::Off && !with_porter {
+                let Err(e) = iams_server::porter::launch(&config);
+                tracing::warn!("cannot start a process for connections: {e}");
+            }
             for problem in files::check(&config, &cfg.server.data_dir) {
                 tracing::warn!("{problem}");
             }
-            serve(cfg, protection)
+            serve(cfg, protection, with_porter)
         }
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
+        #[cfg(target_os = "linux")]
+        Command::Porter { config } => {
+            iams_server::porter::run(Config::load(&config).map_err(|e| e.to_string())?)
+        }
         #[cfg(not(target_os = "linux"))]
-        Command::Keeper => Err("only available on Linux".into()),
+        Command::Keeper | Command::Porter { .. } => Err("only available on Linux".into()),
         Command::PrepareDatabase { config, role } => {
             let cfg = load(&config)?;
             if cfg.storage.backend != Backend::Postgres {
@@ -893,7 +915,8 @@ const NOTHING_THERE: &str = "nothing there yet";
 
 fn needs_of(role: Role, cfg: &Config) -> Needs {
     match role {
-        Role::Server => Needs::of_server(cfg),
+        Role::Server => Needs::of_server(),
+        Role::Porter => Needs::of_porter(cfg),
         Role::Keeper => Needs::of_keeper(),
     }
 }
@@ -952,6 +975,7 @@ fn check_isolation(config: &Path) -> Result<(), String> {
     let mut possible = 0;
     for (role, name) in [
         (Role::Server, "server, which faces the internet"),
+        (Role::Porter, "porter, which makes connections"),
         (Role::Keeper, "key keeper"),
     ] {
         println!("{name}:");
@@ -984,13 +1008,13 @@ fn check_isolation(config: &Path) -> Result<(), String> {
             println!("  {verdict:<9} {what}{}", in_brackets(why));
         }
     }
-    let needs = Needs::of_server(&cfg);
+    let needs = Needs::of_porter(&cfg);
     let paths = |paths: &[PathBuf]| {
         let there = paths.iter().filter(|p| p.exists());
         let names: Vec<_> = there.map(|p| p.display().to_string()).collect();
         names.join(", ")
     };
-    println!("the server may still");
+    println!("the porter may still");
     println!("  read      {}", paths(&needs.read));
     println!("  replace   {}", paths(&needs.write));
     println!("  connect   to TCP ports {:?}", needs.connect);
@@ -1118,7 +1142,7 @@ fn bind(cfg: &Config) -> Result<Listeners, String> {
     })
 }
 
-fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
+fn serve(cfg: Config, protection: Protection, with_porter: bool) -> Result<(), String> {
     if !cfg.is_https() {
         tracing::warn!("issuer is not HTTPS: development mode only (cookies are not Secure)");
     }
@@ -1140,7 +1164,7 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
         Backend::Postgres => cfg.storage.max_connections,
     };
     let limits = Limits::new(harden::open_more_files(), database, machine.memory, proxies);
-    let mut opened = isolation::open(&cfg, at_once).map_err(|e| e.to_string())?;
+    let mut opened = isolation::open(&cfg, at_once, with_porter).map_err(|e| e.to_string())?;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         // The runtime would work this out from files it can't read any more.
@@ -1148,14 +1172,7 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
     }
     isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
-    let server = run_server(
-        cfg,
-        opened.held,
-        opened.file_store,
-        listeners,
-        limits,
-        at_once,
-    );
+    let server = run_server(cfg, opened.held, opened.outside, listeners, limits, at_once);
     let result = runtime.block_on(server);
     // In this order: whatever is still going on may have to be recorded.
     drop(runtime);
@@ -1166,23 +1183,21 @@ fn serve(cfg: Config, protection: Protection) -> Result<(), String> {
 /// When the server ends.
 const LAST_REQUESTS_WITHIN: Duration = Duration::from_secs(10);
 
-/// How long it takes at most until somebody hears of an attack.
-const LOOK_AROUND_EVERY: Duration = Duration::from_secs(5);
-
 /// The key keeper doesn't wait for that: nobody can sign in to such an account.
 const LOOK_FOR_UNUSED_EVERY: Duration = Duration::from_secs(60 * 60);
 
 async fn run_server(
     cfg: Config,
     held: Held,
-    file_store: Option<MemoryStore>,
+    outside: Outside,
     listeners: Listeners,
     mut limits: Limits,
     passwords_at_once: NonZeroUsize,
 ) -> Result<(), String> {
     let mut asked_to_stop = Box::pin(shutdown_requested());
+    let with_porter = !matches!(outside, Outside::Here(_));
     let running = tokio::select! {
-        built = runtime::build(&cfg, held, file_store, passwords_at_once) => built.map_err(|e| e.to_string())?,
+        built = runtime::build(&cfg, held, outside, passwords_at_once) => built.map_err(|e| e.to_string())?,
         () = &mut asked_to_stop => {
             tracing::info!("asked to stop before the start was complete");
             return Ok(());
@@ -1191,14 +1206,16 @@ async fn run_server(
     let state = Arc::new(running.state);
 
     let purge_state = state.clone();
-    let settings = cfg.clone();
+    // With a porter, only that gets to see the list, and says so itself.
+    let settings = (!with_porter).then(|| cfg.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         let mut minute = 0u64;
         loop {
             tick.tick().await;
             if minute.is_multiple_of(24 * 60)
-                && let Some(advice) = runtime::outdated_list(&settings, SystemTime::now())
+                && let Some(settings) = &settings
+                && let Some(advice) = runtime::outdated_list(settings, SystemTime::now())
             {
                 tracing::warn!("{advice}");
             }
@@ -1225,7 +1242,10 @@ async fn run_server(
             if let Err(e) = watching.provider.catch_up().await {
                 tracing::error!(error = %e, "cannot save accounts that have been changed");
             }
-            notices.pass_on(&watching.provider, mailer.as_ref(), &watching.time_zone);
+            if !with_porter {
+                let new = watching.provider.authority.notices();
+                notices.pass_on(new, mailer.as_ref().and_then(Post::here));
+            }
             watching.new_accounts.tell(&watching.provider, false).await;
         }
     });
@@ -1238,10 +1258,20 @@ async fn run_server(
         loop {
             tick.tick().await;
             match tidying.provider.switch_off_unused().await {
-                Ok(found) => report.add(&found, &tidying.time_zone),
+                Ok(found) => {
+                    log_unused(&found, &tidying.time_zone);
+                    report.add(&found, (0, 0), &tidying.time_zone);
+                    #[cfg(target_os = "linux")]
+                    if let Some(Post::Porter(porter)) = &mailer {
+                        porter.tell_of_unused(&(&found).into());
+                        report = UnusedReport::default();
+                    }
+                }
                 Err(e) => tracing::error!(error = %e, "cannot look for unused accounts"),
             }
-            report.pass_on(&tidying.provider, mailer.as_ref());
+            if let Some(mailer) = mailer.as_ref().and_then(Post::here) {
+                report.pass_on(mailer);
+            }
         }
     });
 

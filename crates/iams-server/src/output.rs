@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 
-/// In front of every line of the server.
-const MARK: &str = "[server] ";
+/// In front of every line of the server,
+pub const SERVER: &str = "[server] ";
+/// and of the porter.
+pub const PORTER: &str = "[porter] ";
 /// The rest of a longer line is cut off.
 const LONGEST_LINE: usize = 4096;
 /// Much less than a system's log takes from one service before it begins to
@@ -39,12 +41,18 @@ static PASSED_ON: Mutex<Option<UnixStream>> = Mutex::new(None);
 /// into `pipe`. Whoever reads it closes the other end of `done` at the end.
 pub fn redirect(pipe: &PipeWriter, done: UnixStream) -> io::Result<()> {
     done.set_read_timeout(Some(LAST_LINES_WITHIN))?;
+    replace(pipe)?;
+    *PASSED_ON.lock() = Some(done);
+    Ok(())
+}
+
+/// The same, for a process that nobody waits for.
+pub fn replace(pipe: &PipeWriter) -> io::Result<()> {
     let nothing = File::open("/dev/null")?;
     // On a terminal, this is the same one.
     dup2_stdin(&nothing)?;
     dup2_stdout(pipe)?;
     dup2_stderr(pipe)?;
-    *PASSED_ON.lock() = Some(done);
     Ok(())
 }
 
@@ -61,10 +69,11 @@ pub fn finish() {
     }
 }
 
-/// Pass on lines until there are no more. `to` may be out of order, but whoever
+/// Pass on lines until there are no more, with a `mark` in front. `to` may be out of order, but whoever
 /// writes them must not have to wait for that.
-pub fn pass_on(mut from: impl Read, to: impl Write, now: impl Fn() -> Instant) {
+pub fn pass_on(mark: &str, mut from: impl Read, to: impl Write, now: impl Fn() -> Instant) {
     let mut lines = Lines {
+        mark,
         to,
         line: Vec::new(),
         since: now(),
@@ -86,7 +95,8 @@ pub fn pass_on(mut from: impl Read, to: impl Write, now: impl Fn() -> Instant) {
     lines.say_what_is_missing();
 }
 
-struct Lines<W> {
+struct Lines<'a, W> {
+    mark: &'a str,
     to: W,
     /// The one that has begun.
     line: Vec<u8>,
@@ -95,7 +105,7 @@ struct Lines<W> {
     left_out: usize,
 }
 
-impl<W: Write> Lines<W> {
+impl<W: Write> Lines<'_, W> {
     fn push(&mut self, byte: u8, now: &impl Fn() -> Instant) {
         if byte == b'\n' {
             self.end_line(now());
@@ -130,7 +140,9 @@ impl<W: Write> Lines<W> {
 
     /// In one piece, or the keeper's own lines could get in between.
     fn write(&mut self, text: &str) {
-        let _ = self.to.write_all(format!("{MARK}{text}\n").as_bytes());
+        let _ = self
+            .to
+            .write_all(format!("{}{text}\n", self.mark).as_bytes());
     }
 }
 
@@ -157,7 +169,7 @@ mod tests {
 
     fn passed_on(text: &[u8]) -> String {
         let (mut to, now) = (Vec::new(), Instant::now());
-        pass_on(text, &mut to, || now);
+        pass_on(SERVER, text, &mut to, || now);
         String::from_utf8(to).unwrap()
     }
 
@@ -202,7 +214,7 @@ mod tests {
         }
         let mut to = Vec::new();
         let now = || start + Duration::from_secs(later.get());
-        pass_on(Flood(5001, &later), &mut to, now);
+        pass_on(SERVER, Flood(5001, &later), &mut to, now);
         let text = String::from_utf8(to).unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 1000 + 3);
@@ -211,7 +223,7 @@ mod tests {
         assert_eq!(lines[1002], "[server] calm again");
 
         let long = vec![b'x'; 100_000];
-        assert_eq!(passed_on(&long).len(), MARK.len() + LONGEST_LINE + 1);
+        assert_eq!(passed_on(&long).len(), SERVER.len() + LONGEST_LINE + 1);
     }
 
     /// Nobody reads the system's log any more.
@@ -228,7 +240,7 @@ mod tests {
             }
         }
         let (mut to, now) = (Broken(0), Instant::now());
-        pass_on(&b"one\ntwo\nthree\n"[..], &mut to, || now);
+        pass_on(SERVER, &b"one\ntwo\nthree\n"[..], &mut to, || now);
         assert_eq!(to.0, 3);
     }
 }

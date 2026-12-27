@@ -117,6 +117,19 @@ pub mod builtin {
     /// `iams:clients:*` on purpose: running ordinary applications must not
     /// come with a way into the identity system.
     pub const TRUSTED_CLIENTS_WRITE: &str = "iams:trusted-clients:write";
+
+    /// Whoever has one of these is an administrator.
+    pub const ALL: &[&str] = &[
+        USERS_READ,
+        USERS_WRITE,
+        ROLES_READ,
+        ROLES_WRITE,
+        ROLES_ASSIGN,
+        USERS_MFA_RESET,
+        CLIENTS_READ,
+        CLIENTS_WRITE,
+        TRUSTED_CLIENTS_WRITE,
+    ];
 }
 
 #[cfg(test)]

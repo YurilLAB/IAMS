@@ -583,7 +583,7 @@ async fn some_codes_are_kept_for_networks_that_the_owner_knows() {
         let code = AlertKind::SignInCode {
             code: "01234567".into(),
         };
-        mailer.try_deliver(Alert {
+        mailer.take(Alert {
             from_known_network,
             ..some_alert(user, code)
         })
@@ -594,7 +594,7 @@ async fn some_codes_are_kept_for_networks_that_the_owner_knows() {
     assert_eq!(count(true), 5);
     assert_eq!(count(false), 0);
     assert!(send(UserId::generate(), false), "others have their own");
-    assert!(mailer.try_deliver(some_alert(bob, AlertKind::PasswordChanged)));
+    assert!(mailer.take(some_alert(bob, AlertKind::PasswordChanged)));
     clock.advance(3600);
     // The other way round, nobody gets more either.
     assert_eq!(count(true), 20);
@@ -612,7 +612,7 @@ async fn slow_messages_do_not_hold_up_codes() {
     let mail = mail_server(None).await;
     let (mailer, audit, _) = lone_mailer(&email_config(mail.port));
     let slow = |kind| {
-        mailer.try_deliver(Alert {
+        mailer.take(Alert {
             to: "slow@acme.example".into(),
             ..some_alert(UserId::generate(), kind)
         })
@@ -623,7 +623,7 @@ async fn slow_messages_do_not_hold_up_codes() {
     let taken = (0..1100).filter(|_| slow(AlertKind::StoppedAfterPassword));
     assert_eq!(taken.count(), 1000, "there is an end to it");
     let bob = UserId::generate();
-    assert!(mailer.try_deliver(some_alert(bob, code())));
+    assert!(mailer.take(some_alert(bob, code())));
     let is_sent = |r: &iams_audit::Record| r.outcome == Outcome::Success;
     for _ in 0..100 {
         if audit.records().iter().any(is_sent) {
@@ -637,7 +637,7 @@ async fn slow_messages_do_not_hold_up_codes() {
     // that don't count as sent.
     assert_eq!((0..1100).filter(|_| slow(code())).count(), 1000);
     for _ in 0..100 {
-        assert!(!mailer.try_deliver(some_alert(bob, code())));
+        assert!(!mailer.take(some_alert(bob, code())));
     }
     let records = audit.records();
     let last = records.last().unwrap();
@@ -844,7 +844,7 @@ async fn using_the_bait_does_not_hide_the_use_of_another_decoy() {
     .await;
     let (mailer, provider) = (mailer.unwrap(), provider.unwrap());
     let mut notices = Notices::default();
-    let mut tell = || notices.pass_on(&provider, Some(&mailer), &jiff::tz::TimeZone::UTC);
+    let mut tell = || notices.pass_on(provider.authority.notices(), Some(&mailer));
     let decoys = Decoys::new(DECOYS.into());
     let handed_to = |ip: &str| {
         let ip = ip.parse::<std::net::Ipv4Addr>().unwrap();
