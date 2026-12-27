@@ -5,10 +5,12 @@
 //! codes, tokens and recovery codes are stored as SHA-256 fingerprints.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{RoleId, TenantId, UserId};
+use crate::network::Cidr;
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
 
@@ -863,6 +865,10 @@ pub struct OAuthClient {
     /// Back-Channel Logout).
     #[serde(default)]
     pub backchannel_logout_uri: Option<String>,
+    /// The only networks that its secret or key is good in. Everywhere, if there
+    /// are none.
+    #[serde(default)]
+    pub networks: Vec<String>,
     /// Unix time.
     pub created_at: u64,
     /// Covers everything.
@@ -874,6 +880,19 @@ impl OAuthClient {
     /// Whether the client is a public client.
     pub fn is_public(&self) -> bool {
         matches!(self.kind, ClientKind::Public)
+    }
+
+    /// Whether its secret or key is good in the hands of whoever sends it from
+    /// there.
+    pub fn may_be_at(&self, address: Option<&str>) -> bool {
+        if self.networks.is_empty() {
+            return true;
+        }
+        let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
+            return false;
+        };
+        let is_there = |n: &String| n.parse::<Cidr>().is_ok_and(|n| n.contains(ip));
+        self.networks.iter().any(is_there)
     }
 
     /// Whether the client can call IAMS's own APIs (it may request an

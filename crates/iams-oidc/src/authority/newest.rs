@@ -107,7 +107,7 @@ impl Newest {
         let changes = || detail("changes").unwrap_or_default().split(", ");
         let is = |change: &str, what: Change| change == what.to_string();
         if detail("kind") == Some("application") {
-            if changes().any(|c| c == "secret" || c == "keys") {
+            if changes().any(|c| ["secret", "keys", "networks"].contains(&c)) {
                 self.secrets.insert(target.clone(), serial);
             }
             return;
@@ -202,13 +202,14 @@ impl Newest {
         accounts
     }
 
-    /// The secret or the keys of an application were replaced.
+    /// The secret or the keys of an application were replaced, or are only good in
+    /// other networks from now on.
     pub(super) fn has_new_secret(&mut self, client_id: &str, serial: u64) {
         self.secrets.insert(client_id.to_string(), serial);
     }
 
-    /// Since which version an application has its secret or its keys, as far as
-    /// is known.
+    /// Since which version an application has its secret or its keys, and where
+    /// they are good, as far as is known.
     pub(super) fn secret_since(&self, client_id: &str) -> u64 {
         self.secrets.get(client_id).copied().unwrap_or_default()
     }

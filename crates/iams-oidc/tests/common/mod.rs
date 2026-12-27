@@ -193,6 +193,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
             redirect_uris: vec![WEB_REDIRECT.into()],
             allowed_scopes: scopes.clone(),
             backchannel_logout_uri: None,
+            networks: Vec::new(),
             created_at: START,
             card: Default::default(),
         }))
@@ -207,6 +208,7 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
             redirect_uris: vec![SPA_REDIRECT.into()],
             allowed_scopes: scopes,
             backchannel_logout_uri: None,
+            networks: Vec::new(),
             created_at: START,
             card: Default::default(),
         }))

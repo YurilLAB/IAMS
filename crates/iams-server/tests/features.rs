@@ -673,3 +673,119 @@ async fn an_application_gets_a_key_instead_of_a_secret() {
         .filter(|r| r.action == "admin.client_keys_replaced");
     assert_eq!(replaced.count(), 1);
 }
+
+/// From the admin API to a stolen secret that is no good, as an administrator
+/// does it.
+#[tokio::test]
+async fn an_application_stays_in_its_networks() {
+    let t = setup().await;
+    let tok = access(&sign_in(&t, "admin", "openid iams:admin:clients").await);
+    let create = |more: Value| {
+        let mut body = json!({
+            "name": "Wiki", "redirect_uris": ["https://wiki.example/cb"], "scopes": ["openid"],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        api(Method::POST, "/admin/v1/clients", &tok, Some(body))
+    };
+    let networks = async |id: &str| {
+        let r = send(&t, api(Method::GET, "/admin/v1/clients", &tok, None)).await;
+        let all = r.json();
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|c| c["client_id"] == *id).unwrap()["networks"].clone()
+    };
+    let id_of = |r: &Resp| r.json()["client_id"].as_str().unwrap().to_string();
+    let asks = async |id: &str, secret: &str, ip: &str| {
+        let body = form(&[("token", "x"), ("client_id", id), ("client_secret", secret)]);
+        let request = Request::post("/introspect")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let request = request.body(Body::from(body)).unwrap();
+        send(&t, from_peer(request, ip)).await
+    };
+
+    let r = send(
+        &t,
+        create(json!({ "networks": ["203.0.113.0/24", "203.0.113.0/24"] })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let id = id_of(&r);
+    let secret = r.json()["client_secret"].as_str().unwrap().to_string();
+    assert_eq!(networks(&id).await, json!(["203.0.113.0/24"]));
+    let fine = asks(&id, &secret, "203.0.113.9").await;
+    assert_eq!(fine.status, StatusCode::OK, "{}", fine.body);
+    let stolen = asks(&id, &secret, "198.51.100.9").await;
+    let wrong = asks(&id, "wrong", "198.51.100.9").await;
+    assert_eq!(stolen.status, StatusCode::UNAUTHORIZED);
+    assert_eq!((stolen.status, &stolen.body), (wrong.status, &wrong.body));
+
+    let put = |id: &str, body: Value| {
+        let path = format!("/admin/v1/clients/{id}/networks");
+        api(Method::PUT, &path, &tok, Some(body))
+    };
+    for (wrong, why) in [
+        (json!(["0.0.0.0/0"]), "most of the internet"),
+        (
+            json!(["203.0.113.9/24"]),
+            "write 203.0.113.9 or 203.0.113.0/24",
+        ),
+        (json!(["wiki.example"]), "invalid IP address"),
+        (json!(vec!["192.0.2.1"; 21]), "more than 20"),
+        (json!("192.0.2.1"), "networks"),
+    ] {
+        for request in [
+            create(json!({ "networks": wrong })),
+            put(&id, json!({ "networks": wrong })),
+        ] {
+            let r = send(&t, request).await;
+            assert!(r.status.is_client_error(), "{wrong}");
+            assert!(r.body.contains(why), "{wrong}: {}", r.body);
+        }
+    }
+    // Whoever forgets them means something else.
+    let r = send(&t, put(&id, json!({}))).await;
+    assert!(r.status.is_client_error(), "{}", r.body);
+    assert_eq!(networks(&id).await, json!(["203.0.113.0/24"]));
+
+    let r = send(&t, put(&id, json!({ "networks": ["198.51.100.9"] }))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(networks(&id).await, json!(["198.51.100.9/32"]));
+    for (ip, status) in [
+        ("198.51.100.9", StatusCode::OK),
+        ("203.0.113.9", StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(asks(&id, &secret, ip).await.status, status, "{ip}");
+    }
+    let r = send(&t, put(&id, json!({ "networks": [] }))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(
+        asks(&id, &secret, "192.0.2.77").await.status,
+        StatusCode::OK
+    );
+
+    // These are used by the browsers of people.
+    let public = json!({ "public": true, "networks": ["192.0.2.1"] });
+    assert_eq!(
+        send(&t, create(public)).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let public = id_of(&send(&t, create(json!({ "public": true }))).await);
+    let some = json!({ "networks": ["192.0.2.1"] });
+    let r = send(&t, put(&public, some.clone())).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = send(&t, put("nobody", some)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    let records = t.audit.records();
+    let changed = records
+        .iter()
+        .filter(|r| r.action == "admin.client_networks_changed");
+    let told: Vec<_> = changed.map(|r| r.details["networks"].as_str()).collect();
+    assert_eq!(told, ["198.51.100.9/32", "everywhere"]);
+    let alarms = records
+        .iter()
+        .filter(|r| r.action == "access.application_elsewhere");
+    let from: Vec<_> = alarms.map(|r| r.source_ip.as_deref().unwrap()).collect();
+    assert_eq!(from, ["198.51.100.9", "203.0.113.9"]);
+}

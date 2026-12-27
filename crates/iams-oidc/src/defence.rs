@@ -808,12 +808,15 @@ pub(crate) enum Beyond {
 pub const ADMINISTRATOR_ADDED: &str = "access.administrator_added";
 /// An application is new, or has another secret or other keys. So is this.
 pub const APPLICATION_ACCESS: &str = "access.application";
+/// The right secret or key of an application, but from a network that it isn't in.
+pub const APPLICATION_ELSEWHERE: &str = "access.application_elsewhere";
 
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
+    APPLICATION_ELSEWHERE,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",
@@ -869,7 +872,7 @@ pub fn kind_of(record: &Record) -> String {
         ADMINISTRATOR_ADDED => and(record.target.as_deref()),
         // One that is new has no access to anything yet.
         APPLICATION_ACCESS if detail("what") == Some("created") => and(Some("new")),
-        APPLICATION_ACCESS => and(record.target.as_deref()),
+        APPLICATION_ACCESS | APPLICATION_ELSEWHERE => and(record.target.as_deref()),
         _ => {}
     }
     kind

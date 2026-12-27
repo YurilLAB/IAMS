@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
 use crate::authority::{DECOY, FreshRefreshToken, Refusal, Sender, Tokens, reason};
+use crate::defence::APPLICATION_ELSEWHERE;
 use crate::{ADMIN_SCOPES, Provider, ProviderError, parse_scopes};
 
 /// Form body of a token request.
@@ -324,29 +325,39 @@ impl Provider {
             return fail("unknown_client", shown);
         };
         match (&client.kind, shown) {
-            (ClientKind::Public, Shown::Nothing) => Ok(client),
-            (ClientKind::Public, shown) => fail("secret_sent_by_public_client", shown),
+            (ClientKind::Public, Shown::Nothing) => return Ok(client),
+            (ClientKind::Public, shown) => return fail("secret_sent_by_public_client", shown),
             (ClientKind::Confidential { secret_hash }, Shown::Secret(s)) => {
                 let is_right = self.check_client_secret(&client, secret_hash, &s, from);
-                if is_right.await? {
-                    Ok(client)
-                } else {
-                    fail("bad_secret", Shown::Secret(s))
+                if !is_right.await? {
+                    return fail("bad_secret", Shown::Secret(s));
                 }
             }
-            (ClientKind::Confidential { .. }, shown) => fail("missing_secret", shown),
+            (ClientKind::Confidential { .. }, shown) => return fail("missing_secret", shown),
             (ClientKind::Keys { .. }, Shown::Assertion(assertion)) => {
                 let asked = self
                     .authority
                     .check_client_assertion(client.clone(), assertion.into());
-                match asked.map_err(ProviderError::from)? {
-                    None => Ok(client),
-                    Some(why) => fail(&why, Shown::Nothing),
+                if let Some(why) = asked.map_err(ProviderError::from)? {
+                    return fail(&why, Shown::Nothing);
                 }
             }
             // A secret from before it had a key, for example.
-            (ClientKind::Keys { .. }, shown) => fail("missing_assertion", shown),
+            (ClientKind::Keys { .. }, shown) => return fail("missing_assertion", shown),
         }
+        if !client.may_be_at(from) {
+            // Somebody has it who shouldn't. They hear the same as if it were
+            // wrong.
+            self.record(
+                Event::new(&client.client_id, APPLICATION_ELSEWHERE, Outcome::Denied)
+                    .tenant(client.tenant_id)
+                    .target(&client.client_id)
+                    .ip(from.map(String::from))
+                    .detail("application", &client.name),
+            )?;
+            return fail("wrong_network", Shown::Nothing);
+        }
+        Ok(client)
     }
 
     /// Whether a sign-in made at `auth_time` can still be turned into tokens.

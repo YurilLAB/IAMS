@@ -535,6 +535,7 @@ mod tests {
                 redirect_uris: uri.iter().cloned().collect(),
                 allowed_scopes: ["openid".to_string()].into(),
                 backchannel_logout_uri: uri,
+                networks: Vec::new(),
                 created_at: 1,
                 card: Card::default(),
             };

@@ -1091,6 +1091,7 @@ mod tests {
             redirect_uris: vec!["https://app/cb".into()],
             allowed_scopes: BTreeSet::from(["openid".to_string()]),
             backchannel_logout_uri: None,
+            networks: Vec::new(),
             created_at: 0,
             card: Default::default(),
         };

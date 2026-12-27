@@ -521,6 +521,7 @@ mod tests {
             redirect_uris: vec!["https://app.example/cb".into()],
             allowed_scopes: ["openid".to_string()].into(),
             backchannel_logout_uri: None,
+            networks: Vec::new(),
             created_at: 1,
             card: Card::default(),
         };

@@ -372,12 +372,19 @@ fn change_of_client(
         backchannel_logout_uri: after.backchannel_logout_uri.clone(),
         ..before.clone()
     };
+    let same_but_networks = OAuthClient {
+        networks: after.networks.clone(),
+        ..before.clone()
+    };
     let same_but_secret = OAuthClient {
         kind: after.kind.clone(),
         ..before.clone()
     };
     if *after == same_but_address {
         return Some(("backchannel_logout_uri", "backchannel-logout-uri"));
+    }
+    if *after == same_but_networks {
+        return Some(("networks", "networks"));
     }
     if *after != same_but_secret {
         return None;
@@ -3021,6 +3028,12 @@ impl LocalAuthority {
         {
             return Err(Refusal::forbidden("send requests to somebody else"));
         }
+        let is_good = |good: Vec<String>| good == after.networks;
+        if !validate::networks(&after.networks).is_ok_and(is_good)
+            || (after.is_public() && !after.networks.is_empty())
+        {
+            return Err(Refusal::forbidden("register something that is no network"));
+        }
         let context = client_context(&after.client_id);
         match &mut after.kind {
             ClientKind::Confidential { secret_hash } => {
@@ -3045,7 +3058,7 @@ impl LocalAuthority {
         records::sign(&self.records, &mut after, self.now());
         if let Some((by, what)) = by {
             self.log_change(by.id.to_string(), &after, what)?;
-            if ["created", "secret", "keys"].contains(&what) {
+            if ["created", "secret", "keys", "networks"].contains(&what) {
                 // For whoever gets in, that is a way to stay.
                 self.record(
                     Event::new(by.id.to_string(), APPLICATION_ACCESS, Outcome::Success)
@@ -3057,7 +3070,10 @@ impl LocalAuthority {
                 )?;
             }
         }
-        if before.is_some_and(|before| before.kind != after.kind) {
+        let is_other = |before: OAuthClient| {
+            (before.kind, before.networks) != (after.kind.clone(), after.networks.clone())
+        };
+        if before.is_some_and(is_other) {
             let serial = after.card.serial;
             let newest = &mut self.memory.lock().newest;
             newest.has_new_secret(&after.client_id, serial);

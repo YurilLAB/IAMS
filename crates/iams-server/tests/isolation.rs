@@ -2011,6 +2011,31 @@ fn one_process_tells_applications_of_sign_outs_as_well() {
     );
 }
 
+#[test]
+fn applications_stay_in_the_networks_of_the_configuration() {
+    let mut site = Site::new("", QUICK);
+    let hash = plain_hash(NEW);
+    let app = |id: &str, networks: &str| {
+        format!(
+            "[[tenants.clients]]\nclient_id = \"{id}\"\nname = \"{id}\"\nscopes = [\"openid\"]\n\
+             redirect_uris = [\"https://{id}.example/cb\"]\nsecret_hash = {hash}\n\
+             networks = [{networks}]\n"
+        )
+    };
+    site.more = app("till", "\"127.0.0.0/8\"") + &app("shop", "\"192.0.2.0/24\"");
+    let running = site.start();
+    assert_confined(&running);
+    let asks = |id: &str| {
+        let body = format!("token=x&client_id={id}&client_secret={NEW}");
+        site.send("POST", "/introspect", FORM, &body)
+    };
+    assert!(asks("till").ok());
+    let refused = asks("shop");
+    assert!(refused.body.contains("invalid_client"), "{}", refused.body);
+    assert_eq!(site.count("access.application_elsewhere", "denied"), 1);
+    running.stop();
+}
+
 /// Whoever has stolen the session of an application keeps it until that hears
 /// of the sign-out. An intruder in the server can't hold the message back.
 #[test]

@@ -115,6 +115,7 @@ async fn site() -> Site {
         redirect_uris: vec![CONSOLE_REDIRECT.into()],
         allowed_scopes: ALL_SCOPES.into_iter().map(String::from).collect(),
         backchannel_logout_uri: None,
+        networks: Vec::new(),
         created_at: START,
         card: Default::default(),
     };
@@ -1232,6 +1233,7 @@ async fn a_signed_request_is_good_for_what_it_says() {
     let tell = |client: &OAuthClient, possession| {
         let after = OAuthClient {
             backchannel_logout_uri: Some("https://console.acme.example/out".into()),
+            networks: Vec::new(),
             ..client.clone()
         };
         let by = by_admin(&clients, possession);
@@ -1973,7 +1975,7 @@ async fn new_accounts_and_applications_come_without_rights() {
         forbidden(sign(None, client(|_| {}), proof));
     }
     // Later, only the secret can change, or where it hears of sign-outs.
-    let changes: [fn(&mut OAuthClient); 5] = [
+    let changes: [fn(&mut OAuthClient); 6] = [
         api,
         |c| c.redirect_uris = vec!["https://evil.example/cb".into()],
         |c| c.kind = ClientKind::Public,
@@ -1984,6 +1986,10 @@ async fn new_accounts_and_applications_come_without_rights() {
             c.kind = ClientKind::Confidential {
                 secret_hash: "mine".into(),
             };
+        },
+        |c| {
+            c.networks = vec!["192.0.2.0/24".into()];
+            c.backchannel_logout_uri = Some("https://console.acme.example/out".into());
         },
     ];
     for change in changes {
@@ -2027,7 +2033,42 @@ async fn new_accounts_and_applications_come_without_rights() {
     for proof in [Proof::Setup, Proof::Nothing] {
         forbidden(sign(Some(&new), after.clone(), proof));
     }
-    sign(Some(&new), after, proof(caller)).unwrap();
+    let new = sign(Some(&new), after, proof(caller.clone())).unwrap();
+
+    let within = |networks: &[&str]| OAuthClient {
+        networks: networks.iter().map(|n| (*n).to_string()).collect(),
+        ..new.clone()
+    };
+    let refused = "register something that is no network";
+    for networks in [
+        &["0.0.0.0/0"][..],
+        &["10.1.2.3/8"],
+        &["10.0.0.0/08"],
+        &["everywhere"],
+        &["192.0.2.0/24", "192.0.2.0/24"],
+        &["192.0.2.0/24", ""],
+    ] {
+        let changed = sign(Some(&new), within(networks), proof(caller.clone()));
+        assert_eq!(forbidden(changed), refused, "{networks:?}");
+    }
+    let mut public = client(|c| c.kind = ClientKind::Public);
+    public.networks = vec!["192.0.2.0/24".into()];
+    let made = sign(None, public, proof(caller.clone()));
+    assert_eq!(forbidden(made), refused);
+    // Whoever has stolen the secret would like to use it at home.
+    let at_home = within(&["198.51.100.0/24"]);
+    for proof in [Proof::Setup, Proof::Nothing] {
+        forbidden(sign(Some(&new), at_home.clone(), proof));
+    }
+    let new = sign(Some(&new), at_home, proof(caller.clone())).unwrap();
+    assert!(new.may_be_at(Some("198.51.100.7")) && !new.may_be_at(Some("192.0.2.1")));
+    let anywhere = OAuthClient {
+        networks: Vec::new(),
+        ..new.clone()
+    };
+    forbidden(sign(Some(&new), anywhere.clone(), Proof::Nothing));
+    let new = sign(Some(&new), anywhere, proof(caller)).unwrap();
+    assert!(new.may_be_at(None));
 }
 
 fn jwk_of(key: &SigningKey) -> String {
@@ -2143,6 +2184,46 @@ async fn only_administrators_give_an_application_another_key() {
     }
 }
 
+/// Whoever can write to the store could put the application back as it was before
+/// it had networks, which is genuine as well.
+#[tokio::test]
+async fn an_application_from_before_it_had_networks_does_not_come_back() {
+    let mut s = site().await;
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    let ClientKind::Confidential { secret_hash } = &web.kind else {
+        panic!()
+    };
+    let derived = b64::encode(s.p.hasher.derive(&s.web_secret, secret_hash).unwrap());
+    let is_right = |s: &Site, client: &OAuthClient| {
+        let asked = s.asks();
+        asked
+            .check_client_secret(client.clone(), derived.clone())
+            .unwrap()
+    };
+    let change = |before: &OAuthClient, networks: &[&str]| {
+        let caller = s.caller(&s.admin, "iams:admin:clients", &[&s.admin_role]);
+        let after = OAuthClient {
+            networks: networks.iter().map(|n| (*n).to_string()).collect(),
+            ..before.clone()
+        };
+        let changed = s
+            .asks()
+            .change_client(Some(before.clone()), after, proof(caller));
+        changed.unwrap()
+    };
+    assert!(is_right(&s, &web));
+    let wide = change(&web, &["192.0.2.0/24"]);
+    let narrow = change(&wide, &["192.0.2.8/29"]);
+    let now = [(&web, false), (&wide, false), (&narrow, true)];
+    for (client, expected) in now {
+        assert_eq!(is_right(&s, client), expected, "{:?}", client.networks);
+    }
+    s.h.p.authority = Arc::new(s.restarted());
+    for (client, expected) in now {
+        assert_eq!(is_right(&s, client), expected, "{:?}", client.networks);
+    }
+}
+
 /// The keeper remembers nothing after a restart, but what matters is written
 /// down, or refused.
 #[tokio::test]
@@ -2205,6 +2286,7 @@ async fn nobody_is_signed_out_of_an_application_who_was_not_of_iams() {
         let client = OAuthClient {
             tenant_id: tenant,
             backchannel_logout_uri: Some("https://console.acme.example/out".into()),
+            networks: Vec::new(),
             ..client.clone()
         };
         s.signed_client(client)
@@ -2403,15 +2485,29 @@ async fn whatever_gives_lasting_access_is_reported() {
     );
     let key = jwk_of(&SigningKey::generate(Algorithm::ES256));
     let web = sign(Some(&web), with_keys(&web, &[&key]));
+    let networks = vec!["198.51.100.0/24".to_string()];
+    let web = sign(
+        Some(&web),
+        OAuthClient {
+            networks,
+            ..web.clone()
+        },
+    );
     let new = sign(
         None,
         OAuthClient {
             backchannel_logout_uri: None,
+            networks: Vec::new(),
             ..web.clone()
         },
     );
     let id = web.client_id;
-    let all = [(&id, "secret"), (&id, "keys"), (&new.client_id, "created")];
+    let all = [
+        (&id, "secret"),
+        (&id, "keys"),
+        (&id, "networks"),
+        (&new.client_id, "created"),
+    ];
     let all = all.map(|(id, what)| (id.clone(), what.to_string()));
     assert_eq!(told(&s)[1..], all);
 }

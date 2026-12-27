@@ -430,6 +430,10 @@ pub struct ClientSeed {
     pub scopes: Vec<String>,
     /// Where it wants to hear that somebody was signed out.
     pub backchannel_logout_uri: Option<String>,
+    /// The only networks that its secret or keys are good in, e.g.
+    /// `["203.0.113.0/24"]`. Everywhere, if there are none.
+    #[serde(default)]
+    pub networks: Vec<String>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -749,6 +753,17 @@ impl Config {
                         ConfigError::Invalid(format!("client {}: {e}", client.client_id))
                     })?;
             }
+            let is_public = client.secret_hash.is_none() && client.keys.is_empty();
+            let problem = match validate::networks(&client.networks) {
+                Err(e) => e.to_string(),
+                Ok(networks) if is_public && !networks.is_empty() => {
+                    "networks need a secret_hash or keys: without them, it is the people who sign \
+                     in that ask for tokens, from wherever they are"
+                        .into()
+                }
+                Ok(_) => continue,
+            };
+            return bad(&format!("client {}: {problem}", client.client_id));
         }
         if let Some(e) = &self.email {
             let loopback = matches!(e.smtp_host.as_str(), "localhost" | "127.0.0.1" | "::1");

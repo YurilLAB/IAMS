@@ -119,11 +119,20 @@ fn a_key_for_an_application_stays_where_it_is_made() {
     };
     let read = config(found("keys = ")).unwrap();
     assert_eq!(read.tenants[0].clients[0].keys[0], json["keys"][0]);
+    let within = |networks: &str| format!("{}\nnetworks = {networks}", found("keys = "));
+    config(&within("[\"192.0.2.9\", \"2001:db8::/32\"]")).unwrap();
+    config(&within("[]")).unwrap();
     let both = format!("{}\nsecret_hash = \"{hash}\"", found("keys = "));
     for (wrong, why) in [
         (both.as_str(), "not both"),
         ("keys = [{ kty = \"EC\" }]", "not a public key"),
         ("keys = [{ kty = \"oct\", k = \"AAAA\" }]", "private part"),
+        (&within("[\"0.0.0.0/0\"]"), "most of the internet"),
+        (
+            &within("[\"192.0.2.9/24\"]"),
+            "write 192.0.2.9 or 192.0.2.0/24",
+        ),
+        ("networks = [\"192.0.2.9\"]", "need a secret_hash or keys"),
     ] {
         let refused = config(wrong).unwrap_err();
         assert!(

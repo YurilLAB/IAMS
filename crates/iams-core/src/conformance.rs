@@ -507,6 +507,7 @@ async fn clients(s: S) {
         redirect_uris: vec!["https://app.example/cb".into()],
         allowed_scopes: BTreeSet::from(["openid".to_string()]),
         backchannel_logout_uri: None,
+        networks: Vec::new(),
         created_at: 1,
         card: Default::default(),
     };

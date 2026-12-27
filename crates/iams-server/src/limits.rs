@@ -2,80 +2,13 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 use iams_core::UserId;
+pub use iams_core::network::Cidr;
+use iams_core::network::canonical;
 use parking_lot::Mutex;
-
-/// An IP network in CIDR notation, e.g. `10.0.0.0/8` or `fd00::/8`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cidr {
-    addr: IpAddr,
-    prefix: u8,
-}
-
-impl FromStr for Cidr {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (addr, prefix) = match s.split_once('/') {
-            Some((a, p)) => (a, Some(p)),
-            None => (s, None),
-        };
-        let addr: IpAddr = addr
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid IP address in {s:?}"))?;
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            Some(p) => p
-                .trim()
-                .parse::<u8>()
-                .ok()
-                .filter(|p| *p <= max)
-                .ok_or_else(|| format!("invalid prefix length in {s:?}"))?,
-            None => max,
-        };
-        Ok(Self { addr, prefix })
-    }
-}
-
-impl Cidr {
-    /// Whether this is most of the internet. The largest networks that belong to
-    /// somebody are `10.0.0.0/8` and `fc00::/7`.
-    pub fn is_everybody(&self) -> bool {
-        self.prefix < if self.addr.is_ipv4() { 8 } else { 7 }
-    }
-
-    /// Whether `ip` is inside this network.
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, canonical(ip)) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX
-                    .checked_shl(32 - u32::from(self.prefix))
-                    .unwrap_or(0);
-                u32::from(net) & mask == u32::from(ip) & mask
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = u128::MAX
-                    .checked_shl(128 - u32::from(self.prefix))
-                    .unwrap_or(0);
-                u128::from(net) & mask == u128::from(ip) & mask
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Unwrap IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`).
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
-    }
-}
 
 /// Work out the real client address.
 ///
@@ -236,25 +169,6 @@ mod tests {
         let wait = b.spend(one).unwrap_err();
         assert!(wait > Duration::from_secs(1190) && wait <= Duration::from_secs(1200));
         assert!(b.spend(two).is_ok());
-    }
-
-    #[test]
-    fn cidr_matching() {
-        let net: Cidr = "10.0.0.0/8".parse().unwrap();
-        assert!(net.contains(ip("10.255.1.2")));
-        assert!(!net.contains(ip("11.0.0.1")));
-        assert!(net.contains(ip("::ffff:10.1.2.3")), "IPv4-mapped IPv6");
-        let host: Cidr = "127.0.0.1".parse().unwrap();
-        assert!(host.contains(ip("127.0.0.1")));
-        assert!(!host.contains(ip("127.0.0.2")));
-        let v6: Cidr = "fd00::/8".parse().unwrap();
-        assert!(v6.contains(ip("fd12::1")));
-        assert!(!v6.contains(ip("fe80::1")));
-        let all: Cidr = "0.0.0.0/0".parse().unwrap();
-        assert!(all.contains(ip("8.8.8.8")));
-        for bad in ["10.0.0.0/33", "nope", "10.0.0.0/x", "::/129"] {
-            assert!(bad.parse::<Cidr>().is_err(), "{bad}");
-        }
     }
 
     #[test]

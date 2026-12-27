@@ -200,6 +200,9 @@ struct ClientFacts<'a> {
     // Applications from before it existed keep their signature.
     #[serde(skip_serializing_if = "Option::is_none")]
     backchannel_logout_uri: Option<&'a str>,
+    // Likewise.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    networks: &'a [String],
 }
 
 impl private::Sealed for OAuthClient {}
@@ -222,6 +225,7 @@ impl Record for OAuthClient {
             allowed_scopes: &self.allowed_scopes,
             created_at: self.created_at,
             backchannel_logout_uri: self.backchannel_logout_uri.as_deref(),
+            networks: &self.networks,
         };
         message("client", serial, &facts)
     }
@@ -873,12 +877,13 @@ mod tests {
             redirect_uris: vec!["https://app.example/cb".into()],
             allowed_scopes: BTreeSet::from(["openid".into()]),
             backchannel_logout_uri: None,
+            networks: Vec::new(),
             created_at: NOW,
             card: Card::default(),
         };
         sign(&key, &mut client, NOW);
         assert!(is_genuine(public, &client));
-        let tries: [fn(&mut OAuthClient); 8] = [
+        let tries: [fn(&mut OAuthClient); 9] = [
             |c| c.client_id = "other".into(),
             |c| c.tenant_id = TenantId::generate(),
             |c| c.name = "Bank".into(),
@@ -893,6 +898,7 @@ mod tests {
             },
             |c| c.created_at = 0,
             |c| c.backchannel_logout_uri = Some("https://app.example/out".into()),
+            |c| c.networks = vec!["203.0.113.0/24".into()],
         ];
         for attempt in tries {
             let mut other = client.clone();
@@ -902,12 +908,21 @@ mod tests {
         // Applications from before that existed are still genuine.
         let facts = String::from_utf8(client.message(client.card.serial)).unwrap();
         assert!(!facts.contains("logout"), "{facts}");
+        assert!(!facts.contains("networks"), "{facts}");
         // Nobody can keep them from hearing of it.
         client.backchannel_logout_uri = Some("https://app.example/out".into());
         sign(&key, &mut client, NOW);
         assert!(is_genuine(public, &client));
         client.backchannel_logout_uri = None;
         assert!(!is_genuine(public, &client));
+        // Nobody can take a stolen secret elsewhere by writing to the store.
+        client.networks = vec!["10.0.0.0/8".into()];
+        sign(&key, &mut client, NOW);
+        assert!(is_genuine(public, &client));
+        for networks in [vec![], vec!["10.0.0.0/8".into(), "192.0.2.0/24".into()]] {
+            client.networks = networks;
+            assert!(!is_genuine(public, &client));
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Input normalisation and validation for identifiers people type.
 
+use crate::network::Cidr;
 use crate::store::StoreError;
 
 /// Why an input was rejected.
@@ -137,6 +138,23 @@ pub fn backchannel_logout_uri(
         ));
     }
     Ok(input.to_string())
+}
+
+/// The networks that the servers of an application are in.
+pub fn networks(input: &[String]) -> Result<Vec<String>, InvalidInput> {
+    if input.len() > 20 {
+        return Err(invalid("networks", "are more than 20"));
+    }
+    let mut networks = Vec::new();
+    for network in input {
+        let network = Cidr::of_somebody(network)
+            .map_err(|e| invalid("networks", e))?
+            .to_string();
+        if !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
+    Ok(networks)
 }
 
 fn is_this_computer(url: &url::Url) -> bool {

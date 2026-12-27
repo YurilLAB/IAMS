@@ -14,6 +14,7 @@ pub mod conformance;
 pub mod ids;
 pub mod memory;
 pub mod model;
+pub mod network;
 pub mod password;
 pub mod permission;
 pub mod policy;

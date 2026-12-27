@@ -972,6 +972,7 @@ mod tests {
             redirect_uris: vec!["https://shop.example/cb".into()],
             allowed_scopes: ["openid".to_string()].into(),
             backchannel_logout_uri: Some("https://shop.example/out".into()),
+            networks: Vec::new(),
             created_at: 1,
             card: Default::default(),
         };

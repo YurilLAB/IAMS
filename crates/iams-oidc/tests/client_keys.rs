@@ -8,6 +8,7 @@ use iams_core::model::{ClientKind, OAuthClient};
 use iams_crypto::client_key::{ASSERTION_TYPE, ClientKey};
 use iams_crypto::{Algorithm, SigningKey, b64};
 use iams_oidc::authority::Proof;
+use iams_oidc::defence::APPLICATION_ELSEWHERE;
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::token::{BasicCredentials, RevokeRequest, TokenError, TokenRequest};
 use serde_json::{Value, json};
@@ -345,4 +346,103 @@ async fn a_key_takes_the_place_of_the_secret() {
         .await;
     assert_eq!(oauth_error(r), "invalid_client");
     assert_eq!(reason(&h), "assertion_with_unknown_key");
+}
+
+/// What a thief finds in a backup or on a developer's computer.
+#[tokio::test]
+async fn a_stolen_secret_is_no_good_outside_the_networks_of_the_application() {
+    let h = harness().await;
+    let refresh = sign_in_web(&h, "openid offline_access")
+        .await
+        .refresh_token
+        .unwrap();
+    let web = h.p.store.client("web").await.unwrap().unwrap();
+    let web = OAuthClient {
+        networks: vec!["203.0.113.0/28".into(), "2001:db8:5::/48".into()],
+        ..web
+    };
+    let web = ask(&h.setup)
+        .change_client(None, web, Proof::Setup)
+        .unwrap();
+    h.raw.update_client(web.clone()).await.unwrap();
+
+    let wrong_secret = Some(BasicCredentials {
+        client_id: "web".into(),
+        client_secret: "wrong".into(),
+    });
+    let token = |token: &str| Some(token.into());
+    let from = |ip: &str| Some(ip.to_string());
+    let alarms = || {
+        let records = h.audit.records();
+        let all = records.iter().filter(|r| r.action == APPLICATION_ELSEWHERE);
+        all.map(|r| r.source_ip.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    let wrong = h.p.token(renew(&refresh), wrong_secret, from("192.0.2.9"));
+    let wrong = format!("{:?}", wrong.await.unwrap_err());
+    assert_eq!(alarms().len(), 0, "anybody can send something wrong");
+
+    // Everywhere that IAMS asks for it, and with the same answer.
+    let elsewhere = [
+        "203.0.113.16",
+        "192.0.2.9",
+        "2001:db8:6::1",
+        "::ffff:192.0.2.9",
+    ];
+    for ip in elsewhere {
+        let r = h.p.token(renew(&refresh), web_creds(&h), from(ip));
+        assert_eq!(format!("{:?}", r.await.unwrap_err()), wrong, "{ip}");
+        assert_eq!(reason(&h), "wrong_network");
+        let request = IntrospectRequest {
+            token: token(&refresh),
+            ..IntrospectRequest::default()
+        };
+        let r = h.p.introspect(request, web_creds(&h), Some(ip)).await;
+        assert_eq!(format!("{:?}", r.unwrap_err()), wrong, "{ip}");
+        let request = RevokeRequest {
+            token: token(&refresh),
+            ..RevokeRequest::default()
+        };
+        let r = h.p.revoke(request, web_creds(&h), from(ip)).await;
+        assert_eq!(format!("{:?}", r.unwrap_err()), wrong, "{ip}");
+    }
+    assert_eq!(alarms(), elsewhere.map(|ip| [ip; 3]).concat());
+    // Nor if nobody knows where it is.
+    for ip in [None, Some("unknown".to_string())] {
+        let r = h.p.token(renew(&refresh), web_creds(&h), ip).await;
+        assert_eq!(oauth_error(r), "invalid_client");
+    }
+
+    // None of that has cost anybody their sign-in.
+    let mut refresh = refresh;
+    for ip in ["203.0.113.15", "::ffff:203.0.113.1", "2001:db8:5:1::2"] {
+        let r = h.p.token(renew(&refresh), web_creds(&h), from(ip));
+        refresh = r.await.expect(ip).refresh_token.unwrap();
+    }
+
+    // The same goes for its key.
+    let key = SigningKey::generate(Algorithm::ES256);
+    let web = OAuthClient {
+        kind: public(&[&key]),
+        ..web
+    };
+    let web = ask(&h.setup)
+        .change_client(None, web, Proof::Setup)
+        .unwrap();
+    h.raw.update_client(web).await.unwrap();
+    let before = alarms().len();
+    let signed = |id: &str| with(&sign(&key, &claims(&h, id)), renew(&refresh));
+    let r = h.p.token(signed("1"), None, from("192.0.2.9")).await;
+    assert_eq!(oauth_error(r), "invalid_client");
+    assert_eq!(
+        (reason(&h).as_str(), alarms().len()),
+        ("wrong_network", before + 1)
+    );
+    // The thief has used it up.
+    let r = h.p.token(signed("1"), None, from("203.0.113.1")).await;
+    assert_eq!(oauth_error(r), "invalid_client");
+    assert_eq!(alarms().len(), before + 1);
+    h.p.token(signed("2"), None, from("203.0.113.1"))
+        .await
+        .unwrap();
 }

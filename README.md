@@ -992,6 +992,9 @@ off people who were there only yesterday.
     in with a browser there, or set `admin_same_network = false`.
 46. The `security_contacts` get mail when there is another administrator or application, and when an
     application gets another secret or key. If a script of yours replaces keys regularly, expect one each time.
+47. Applications can be [kept in their own networks](#keep-applications-in-their-own-networks). Nothing
+    changes for those that you have. Once one has networks, you can't go back to an earlier version of
+    IAMS, which wouldn't understand it.
 
 ### Connect an application
 
@@ -1049,6 +1052,31 @@ curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/jwks \
   you can get its public part as a JWK.
 - **A new key**: register both, let the application change over, then register only the new one.
 - **There is no way back** to a secret for that application. Register it again if you need one.
+
+### Keep applications in their own networks
+
+The servers of an application are usually in one place. Say where, and a stolen secret is no good
+anywhere else. The same goes for a stolen key:
+
+```toml
+# In [[tenants.clients]], for a new application
+networks = ["203.0.113.0/28", "2001:db8:5::/48"]
+```
+
+```sh
+# For one that exists. [] means everywhere again.
+curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/networks \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"networks": ["203.0.113.0/28"]}'
+```
+
+- **If somebody uses the right secret or key elsewhere**, they are turned away as if it were wrong, and
+  the `security_contacts` hear of it within seconds. It isn't a guess that went wrong: somebody has it.
+- **What counts** is the address that the application's servers have when they call `/token`,
+  `/introspect` and `/revoke`, not that of the people who sign in. In the audit log, it is the
+  `source_ip`. Behind a proxy, IAMS needs `trusted_proxies` to know it.
+- **If the servers move**, add the new network first. Until then nobody can sign in to the application.
+- **Not for public clients**, such as pages that run in the browser: people use them from everywhere.
 
 ### Programs on people's own computers
 
@@ -1117,7 +1145,7 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
-| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
 (switched off by IAMS). `last_used_at` is exact to the day. `held_back_at` is there if somebody

@@ -79,6 +79,7 @@ pub fn router() -> Router<Shared> {
             "/clients/{id}/backchannel-logout-uri",
             put(change_logout_uri),
         )
+        .route("/clients/{id}/networks", put(change_networks))
         .merge(super::approvals::router())
 }
 
@@ -598,6 +599,9 @@ struct CreateClient {
     scopes: Vec<String>,
     #[serde(default)]
     backchannel_logout_uri: Option<String>,
+    /// The only networks that its secret or keys are good in.
+    #[serde(default)]
+    networks: Vec<String>,
     /// Public keys that it signs in with instead of a secret.
     #[serde(default)]
     jwks: Option<Jwks>,
@@ -642,6 +646,16 @@ fn logout_uri(
     checked.transpose().map_err(ApiError::bad_request)
 }
 
+/// The networks of an application, unless there is nothing that they protect.
+fn networks(networks: &[String], is_public: bool) -> Result<Vec<String>, ApiError> {
+    if is_public && !networks.is_empty() {
+        return Err(ApiError::bad_request(
+            "networks: public clients are used from wherever people are",
+        ));
+    }
+    validate::networks(networks).map_err(|e| ApiError::bad_request(e.to_string()))
+}
+
 async fn create_client(
     State(s): State<Shared>,
     Who(visitor): Who,
@@ -671,6 +685,7 @@ async fn create_client(
         .map_err(bad)?;
     let backchannel_logout_uri =
         logout_uri(&s, req.backchannel_logout_uri.as_ref(), &redirect_uris)?;
+    let networks = networks(&req.networks, req.public)?;
     if allowed_scopes.iter().any(|sc| sc.starts_with("iams:")) {
         // Such an application collects tokens for IAMS itself from whoever
         // can be talked into signing in to it. Creating one takes access to
@@ -708,6 +723,7 @@ async fn create_client(
         redirect_uris,
         allowed_scopes,
         backchannel_logout_uri,
+        networks,
         created_at: s.provider.now(),
         card: Card::default(),
     };
@@ -868,6 +884,7 @@ struct ClientView {
     redirect_uris: Vec<String>,
     scopes: Vec<String>,
     backchannel_logout_uri: Option<String>,
+    networks: Vec<String>,
     created_at: u64,
 }
 
@@ -903,6 +920,7 @@ async fn list_clients(
             redirect_uris: c.redirect_uris,
             scopes: c.allowed_scopes.into_iter().collect(),
             backchannel_logout_uri: c.backchannel_logout_uri,
+            networks: c.networks,
             created_at: c.created_at,
         })
         .collect();
@@ -961,6 +979,65 @@ async fn change_logout_uri(
             &s,
             format!(
                 "changed where the application {} hears of sign-outs: {told}",
+                client.name
+            ),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Networks {
+    networks: Vec<String>,
+}
+
+/// From then on, its secret or keys are only good in these networks.
+async fn change_networks(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<Networks>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE)?;
+    let req = body(json)?;
+    let before = s
+        .provider
+        .store
+        .client(&id)
+        .await?
+        .filter(|c| c.tenant_id == admin.tenant())
+        .ok_or_else(|| ApiError::not_found("client"))?;
+    if before.is_trusted() {
+        admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
+    }
+    let after = OAuthClient {
+        networks: networks(&req.networks, before.is_public())?,
+        ..before.clone()
+    };
+    let client = s
+        .provider
+        .authority
+        .change_client(Some(before), after, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
+    s.provider.store.update_client(client.clone()).await?;
+    let now = match client.networks.as_slice() {
+        [] => "everywhere".to_string(),
+        some => some.join(", "),
+    };
+    s.provider.record(
+        admin
+            .event("admin.client_networks_changed", Outcome::Success)
+            .target(&client.client_id)
+            .detail("networks", &now),
+    )?;
+    admin
+        .report(
+            &s,
+            format!(
+                "changed where the secret or keys of the application {} are good: {now}",
                 client.name
             ),
         )

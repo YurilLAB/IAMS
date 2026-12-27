@@ -5,6 +5,7 @@
 
 #![no_main]
 
+use iams_core::network::Cidr;
 use iams_core::validate;
 use iams_crypto::{b64, issued};
 use iams_mfa::{recovery, totp};
@@ -43,6 +44,12 @@ fuzz_target!(|text: &str| {
             "readable on the way: {address}"
         );
         assert!(url.username().is_empty() && url.password().is_none());
+    }
+
+    if let Ok(network) = Cidr::of_somebody(text) {
+        let written = network.to_string();
+        assert_eq!(Cidr::of_somebody(&written), Ok(network), "{written}");
+        assert_eq!(validate::networks(&[text.into()]), Ok(vec![written]));
     }
 
     let scopes = parse_scopes(text);

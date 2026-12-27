@@ -55,6 +55,8 @@ property ships with a test proving it.
   computers, are noticed in another network.
 - **v0.3, applications with a key** instead of a secret (`private_key_jwt`), so that there is no
   secret to find.
+- **v0.3, applications in their own networks**: a stolen secret or key is no good elsewhere, and
+  whoever tries it there gives themselves away.
 - **v0.3, fuzzing** of requests, tokens, passkeys and fields, which looks for wrong answers as
   well as for crashes.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for

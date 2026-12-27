@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
-use iams_oidc::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS, is_bait, sign};
+use iams_oidc::defence::{
+    ADMINISTRATOR_ADDED, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, is_bait, sign,
+};
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -116,6 +118,7 @@ fn weight(record: &Record) -> usize {
         "system.records_signed",
         "system.record_missing",
         "system.record_refused",
+        APPLICATION_ELSEWHERE,
         "decoy.used",
         "system.keeper_alarm",
     ]
@@ -141,8 +144,10 @@ fn subject(worst: &Record) -> String {
         ADMINISTRATOR_ADDED => "there is another administrator",
         APPLICATION_ACCESS => match worst.details.get("what").map(String::as_str) {
             Some("created") => "there is another application",
+            Some("networks") => "the networks of an application were changed",
             _ => "an application got another secret or key",
         },
+        APPLICATION_ELSEWHERE => "somebody else has the secret of an application",
         _ => "somebody is trying passwords",
     };
     format!("IAMS: {what}")
@@ -195,6 +200,22 @@ fn describe(thing: &Happened) -> String {
                 false => String::new(),
             },
             detail("by"),
+        ),
+        APPLICATION_ACCESS if detail("what") == "networks" => format!(
+            "Administrator {:?} has changed the networks that the secret or key of the application \
+             {:?} ({account}) is good in. If nobody planned that, somebody else may be using the \
+             sign-in of {:?}, and has the secret or key as well: disable that account, change the \
+             networks back, and give the application a new secret or key.",
+            detail("by"),
+            detail("application"),
+            detail("by"),
+        ),
+        APPLICATION_ELSEWHERE => format!(
+            "Somebody used the right secret or key of the application {:?} ({account}){from}, which \
+             is not in one of its networks. They were turned away. Unless its servers have moved, \
+             it was stolen: give the application a new one now, and look for how they got it. \
+             Whatever else was kept in the same place is in their hands, too.",
+            detail("application"),
         ),
         APPLICATION_ACCESS => format!(
             "Administrator {:?} has {} ({account}). Whoever has the secret or key can speak to \
@@ -745,6 +766,12 @@ mod tests {
             ("created", "c_1", "another application", "registered"),
             ("secret", "c_2", "another secret or key", "another secret"),
             ("keys", "c_3", "another secret or key", "other keys"),
+            (
+                "networks",
+                "c_5",
+                "networks of an app",
+                "has changed the networks",
+            ),
         ] {
             let new = n.due(after([change(what, id)]), 1000);
             let (subject, text) = in_words(new.expect(what));
@@ -757,6 +784,30 @@ mod tests {
         assert!(in_words(both.unwrap()).0.contains("another administrator"));
         assert!(n.due(after([admin("b")]), 1003).is_some());
         assert!(n.due(after([admin("b")]), 1004).is_none());
+    }
+
+    #[test]
+    fn a_stolen_secret_is_news_for_each_application() {
+        let used = |id: &str, from: &str| {
+            let event = event(APPLICATION_ELSEWHERE).target(id);
+            event
+                .ip(Some(from.to_string()))
+                .detail("application", "Payroll")
+        };
+        let mut n = Notices::default();
+        let created = event(APPLICATION_ACCESS).detail("what", "created");
+        assert!(n.due(after([created]), 1000).is_some());
+        let first = n.due(after([used("c_1", "192.0.2.1")]), 1001);
+        let (subject, text) = in_words(first.unwrap());
+        assert!(
+            subject.contains("somebody else has the secret"),
+            "{subject}"
+        );
+        for word in ["\"Payroll\"", "c_1", "from 192.0.2.1", "turned away"] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        assert!(n.due(after([used("c_1", "192.0.2.2")]), 1002).is_none());
+        assert!(n.due(after([used("c_2", "192.0.2.2")]), 1003).is_some());
     }
 
     #[test]

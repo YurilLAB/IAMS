@@ -721,6 +721,12 @@ ones (`private_key_jwt`: OpenID Connect Core 1.0, section 9, RFC 7523 and RFC 10
   the audit log, so an earlier version of the application, with keys or a secret that no longer
   count, is refused after a restart as well.
 
+An application can also have `networks` (`iams-core/src/network.rs`) that its secret or its keys are
+good in. They are part of what the key keeper signs, and an earlier version of the application from
+before they were changed is refused in the same way. The server compares the address, after it has
+checked the secret, so that only somebody who has the right one causes `access.application_elsewhere`.
+An intruder in the server can skip that. But they would still need the secret.
+
 ## Telling applications about sign-outs
 
 An application that has made a session of its own doesn't notice when somebody is signed out. If it
