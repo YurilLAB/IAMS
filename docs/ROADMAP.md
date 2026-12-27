@@ -1,6 +1,6 @@
 # Roadmap
 
-Ordered by priority. Each milestone keeps the rule that every security
+Each step keeps the rule that every security
 property ships with a test proving it.
 
 ## Done
@@ -66,33 +66,40 @@ property ships with a test proving it.
 - **v0.3, accounts nobody uses** are switched off after 45 days, except for those kept for
   emergencies, whose every use is reported.
 
-## v0.3: stronger authentication
+## Next, in this order
+
+What protects the most people for the least risk comes first.
+
+1. **Metrics and an anchor for the audit log.** Prometheus metrics, so that somebody sees an
+   attack while it goes on. The end of the audit log is sent somewhere else regularly, so that
+   whoever takes over the machine can't cut off what they did.
+2. **The key keepers tell each other** who was disabled, signed out or relieved of a role, so
+   that an older version of an account that somebody puts back into the database is refused at every
+   instance.
+3. **SCIM 2.0 provisioning.** Accounts of people who have left are the ones that nobody
+   misses when they are stolen. The system that knows who works there disables them at once.
+4. **Keys in a KMS or HSM** for signing and sealing, so that a copy of the machine or its backup is
+   worth nothing.
+5. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
+   `acr_values`, logout from all of them (`sid`), and a session that is bound to the device. The fewer
+   passwords people type, the fewer a fake page gets.
+6. **An administrator console** in the browser, for organisations without programmers. It gets no
+   more rights than the admin API gives it, and comes after the sessions, because it depends on
+   them.
+7. **Attribute-based policies** layered on roles: time, network, device posture.
+8. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+   products to anybody, so it gets a process of its own.
+
+## Later
 
 - Password reset by e-mail with single-use, short-lived tokens.
 - Tell browsers when a passkey was removed (WebAuthn Signal API), so that phones
   stop offering it.
-- Have the key keepers of several instances tell each other who was disabled, signed out or
-  relieved of a role, so that an older version of an account that somebody puts back into the
-  database is refused everywhere.
-- Published container images for x86-64 and ARM64. Prometheus metrics.
-
-## v0.4: sessions and federation
-
-- SSO sessions with `prompt`, `max_age` and `acr_values` support; RP-initiated logout.
-- Tell applications also when only one sign-in ends (`sid` in Back-Channel Logout), and
-  when `sign_ins_since` signs everybody out.
+- Published container images for x86-64 and ARM64.
+- Tell applications also when `sign_ins_since` signs everybody out.
 - Resource indicators (RFC 8707) so access tokens can target other APIs.
-- Upstream identity providers (OIDC/SAML federation) per tenant.
-- SCIM 2.0 provisioning API.
-
-## v0.5: governance
-
-- Admin web console.
-- Attribute-based policies layered on RBAC (time, network, device posture).
 - Access reviews.
-- Audit log streaming (syslog / OTLP / SIEM), a database-backed audit chain
-  for multi-instance deployments, and external MAC anchoring.
-- KMS / HSM-backed signing and sealing keys.
+- Audit log streaming (syslog / OTLP / SIEM), and one audit chain for several instances.
 - The admin API as a process of its own. The process that faces the internet can
   no longer make somebody an administrator, but it still sees the tokens of
   administrators at work.
