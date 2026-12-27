@@ -1435,11 +1435,12 @@ fn requests_that_never_end_keep_nobody_out() {
     }
     // Nobody had to wait until their time was up.
     assert!(began.elapsed() < Duration::from_secs(50));
-    let files = || {
-        let all = fs::read_dir(format!("/proc/{}/fd", running.child.id()));
-        all.unwrap().count()
-    };
-    assert!((100..256).contains(&files()), "{}", files());
+    // Only root can look into the server.
+    if root() {
+        let files = fs::read_dir(format!("/proc/{}/fd", running.child.id()));
+        let files = files.unwrap().count();
+        assert!((100..256).contains(&files), "{files}");
+    }
     // Nor can they keep the server from ending.
     let asked = Instant::now();
     running.stop();
