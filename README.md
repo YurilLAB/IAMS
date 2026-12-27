@@ -593,6 +593,13 @@ iams find-secrets /etc /srv /var/log /home     # files and folders
 journalctl -u my-app | iams find-secrets -     # or anything else
 ```
 
+Git keeps what you delete, and attackers look there first: AI agents have got into
+companies with a key from a history that had been cleaned up. In each repository:
+
+```sh
+git cat-file --batch-all-objects --batch | iams find-secrets -
+```
+
 It finds client secrets and refresh tokens of IAMS, tokens that are still valid,
 keys of AWS, GitHub, GitLab, Slack, Google, Stripe and others, private keys, and
 addresses with a password in them. It says where, never what, and fails if there is anything, so that

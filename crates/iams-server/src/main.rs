@@ -953,6 +953,14 @@ fn find_secrets(paths: &[PathBuf]) -> Result<(), String> {
         let path = path.display().to_string();
         eprintln!("not searched: {}: {why}", path.escape_debug());
     }
+    for path in &files.histories {
+        // Not a command with the path in it: that can be anything.
+        eprintln!(
+            "not searched: {}: the history of git, which keeps what was deleted. Do that in this \
+             folder: git cat-file --batch-all-objects --batch | iams find-secrets -",
+            path.display().to_string().escape_debug()
+        );
+    }
     if found > 0 {
         return Err(format!(
             "{found} secret(s) that somebody else could use. Replace each one where it was \

@@ -243,6 +243,9 @@ pub struct Files {
     pub files: Vec<PathBuf>,
     /// For example folders without permission.
     pub skipped: Vec<(PathBuf, String)>,
+    /// What git has kept, compressed: everything that ever was in there, and
+    /// often what was deleted from the history as well.
+    pub histories: Vec<PathBuf>,
 }
 
 impl Files {
@@ -266,6 +269,9 @@ impl Files {
             if meta.is_file() {
                 self.files.push(path.to_path_buf());
             } else if meta.is_dir() {
+                if is_history(path) {
+                    self.histories.push(path.to_path_buf());
+                }
                 let mut entries: Vec<PathBuf> = fs::read_dir(path)?
                     .map(|entry| entry.map(|e| e.path()))
                     .collect::<io::Result<_>>()?;
@@ -280,6 +286,11 @@ impl Files {
             self.skipped.push((path.to_path_buf(), e.to_string()));
         }
     }
+}
+
+/// Whether git keeps its objects there: `.git`, or a repository on a server.
+fn is_history(folder: &Path) -> bool {
+    folder.join("HEAD").is_file() && folder.join("objects").is_dir()
 }
 
 /// Search one file.
