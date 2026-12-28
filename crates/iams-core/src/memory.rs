@@ -26,9 +26,9 @@ use crate::model::{
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{
-    ENDED_FAMILY_SECS, IdleUsers, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS,
-    LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING, Redemption, Store, StoreError,
-    USED_TOKENS_KEPT, budget_in_ms,
+    ENDED_FAMILY_SECS, FoundUsers, IdleUsers, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS,
+    KEEPERS_KEPT_SECS, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING, Redemption,
+    Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
 };
 
 /// Codes are kept this long past expiry so a late replay is still detected.
@@ -473,6 +473,32 @@ impl Store for MemoryStore {
             .collect();
         users.sort_by(|a, b| a.username.cmp(&b.username));
         Ok(users)
+    }
+
+    async fn find_users(
+        &self,
+        tenant: TenantId,
+        text: &str,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<FoundUsers, StoreError> {
+        let text = text.to_lowercase();
+        let has = |field: Option<&str>| field.is_some_and(|f| f.to_lowercase().contains(&text));
+        let durable = self.durable.read();
+        let users = durable.users.values().filter(|u| u.tenant_id == tenant);
+        let users = users.filter(|u| after.is_none_or(|after| u.username.as_str() > after));
+        let mut found: Vec<&User> = users
+            .filter(|u| {
+                has(Some(&u.username)) || has(u.email.as_deref()) || has(u.display_name.as_deref())
+            })
+            .collect();
+        found.sort_by(|a, b| a.username.cmp(&b.username));
+        let is_all = found.len() <= most;
+        found.truncate(most);
+        Ok(FoundUsers {
+            more_after: found.last().filter(|_| !is_all).map(|u| u.username.clone()),
+            users: found.into_iter().cloned().collect(),
+        })
     }
 
     async fn idle_users(

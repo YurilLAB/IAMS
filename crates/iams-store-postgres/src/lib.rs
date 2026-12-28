@@ -30,7 +30,9 @@ use iams_core::store::{
     MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_KEEPERS, MOST_PENDING, USED_TOKENS_KEPT,
     budget_in_ms,
 };
-use iams_core::{IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId};
+use iams_core::{
+    FoundUsers, IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx_core::query::query;
@@ -681,6 +683,44 @@ impl Store for PostgresStore {
             .iter()
             .map(Self::user_from)
             .collect()
+    }
+
+    async fn find_users(
+        &self,
+        tenant: TenantId,
+        text: &str,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<FoundUsers, StoreError> {
+        // One more than wanted shows whether there are others.
+        let most = i64::try_from(most).unwrap_or(i64::MAX - 1);
+        let rows = query(
+            r#"SELECT username, data, version FROM users
+             WHERE tenant_id = $1
+               AND ($3::text IS NULL OR username COLLATE "C" > $3)
+               AND ($2 = '' OR strpos(lower(username), lower($2)) > 0
+                    OR strpos(lower(data->>'email'), lower($2)) > 0
+                    OR strpos(lower(data->>'display_name'), lower($2)) > 0)
+             ORDER BY username COLLATE "C" LIMIT $4"#,
+        )
+        .bind(tenant.0)
+        .bind(text)
+        .bind(after)
+        .bind(most + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        let is_all = rows.len() as i64 <= most;
+        let mut found = FoundUsers::default();
+        for row in rows.iter().take(most as usize) {
+            found.more_after = Some(row.try_get("username").map_err(db)?);
+            // Not an account of IAMS, and no reason to hide the others.
+            found.users.extend(Self::user_from(row).ok());
+        }
+        if is_all {
+            found.more_after = None;
+        }
+        Ok(found)
     }
 
     async fn idle_users(

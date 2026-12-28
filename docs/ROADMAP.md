@@ -80,15 +80,15 @@ property ships with a test proving it.
   nothing.
 - **v0.3, one sign-in for all applications**, with a cookie that is bound to the computer or to the
   network, never for IAMS itself, and signing out that reaches the applications.
+- **v0.3, an administrator console** in the browser, from a process and an address of its own. It signs
+  what the administrator has seen, and the key keeper compares that with what arrives.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **An administrator console** in the browser, for organisations without programmers. It gets no
-   more rights than the admin API gives it.
-2. **Attribute-based policies** layered on roles: time, network, device posture.
-3. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+1. **Attribute-based policies** layered on roles: time, network, device posture.
+2. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later

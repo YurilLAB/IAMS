@@ -3807,3 +3807,243 @@ fn everybody_can_be_signed_out_with_a_setting() {
     assert!(me(&site.sign_in(PASSWORD, None).unwrap()));
     running.stop();
 }
+
+/// Everything that administrators do in the console, with its real page and the real
+/// program: each time, the page signs what it has shown, and the key keeper compares.
+#[test]
+fn administrators_do_everything_in_the_console() {
+    let (smtp, _) = mail_server();
+    let port = free_port();
+    let console = format!("http://localhost:{port}");
+    let mut site = Site::new(
+        "",
+        &format!(
+            "{QUICK}\nadmin_require_approval = true\nadmin_require_mfa = false\n\
+             new_browser_code = \"never\"\nrate_limit_per_minute = 0\n\
+             admin_changes_per_hour = 100\n{}\
+             [console]\nbind = \"127.0.0.1:{port}\"\nurl = \"{console}\"",
+            email(smtp)
+        ),
+    );
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    let hash = hash.unwrap();
+    site.more = "[[tenants.roles]]\nname = \"iam-admin\"\npermissions = [\"*\"]\n".into();
+    for name in ["helen", "greg"] {
+        site.more += &format!(
+            "[[tenants.users]]\nusername = \"{name}\"\nemail = \"{name}@acme.example\"\n\
+             password_hash = \"{hash}\"\nroles = [\"iam-admin\"]\n"
+        );
+    }
+    let running = site.start();
+    let node = Command::new("node")
+        .args(["-e", include_str!("common/administrators.js")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut node = match node {
+        Err(e) if e.kind() == ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("note: skipped, this takes Node.js");
+            return;
+        }
+        started => started.unwrap(),
+    };
+    let issuer = format!("http://localhost:{}", site.port);
+    let input = json!({ "console": console, "issuer": issuer, "password": PASSWORD });
+    let mut stdin = node.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let done = node.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{said}");
+    let told: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(told["areas"].as_array().unwrap().len(), 4);
+    assert_eq!(told["changes"], 28);
+    // `stop` looks for alarms.
+    running.stop();
+    assert_eq!(site.count("request.not_as_shown", "denied"), 0);
+    for (action, times) in [
+        ("admin.user_created", 2),
+        ("admin.user_disabled", 1),
+        ("admin.approval_asked", 5),
+        ("admin.email_changed", 1),
+        ("admin.role_created", 1),
+        ("admin.role_assigned", 2),
+        ("admin.role_removed", 1),
+        ("admin.client_created", 2),
+        ("admin.client_secret_rotated", 1),
+    ] {
+        assert_eq!(site.count(action, "success"), times, "{action}");
+    }
+}
+
+/// The console has a port, and answers there. Returns that, and its section.
+fn with_console(site: &mut Site) -> u16 {
+    let port = free_port();
+    let url = format!("http://localhost:{port}");
+    site.sections += &format!("\n[console]\nbind = \"127.0.0.1:{port}\"\nurl = \"{url}\"\n");
+    port
+}
+
+fn console_page(port: u16) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.write_all(b"GET /acme HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")?;
+    let mut page = String::new();
+    stream.read_to_string(&mut page)?;
+    Ok(page)
+}
+
+#[test]
+fn the_console_is_a_process_that_knows_nothing() {
+    let (smtp, _) = mail_server();
+    let mail = email(smtp);
+    let sections = format!("{QUICK}\nnew_browser_code = \"never\"\n{mail}username = \"iams\"");
+    let mut site = Site::new("", &sections);
+    let port = with_console(&mut site);
+    let secrets = [
+        ("IAMS_SMTP_PASSWORD", "a password for the mail server"),
+        (
+            "IAMS_DATABASE_URL",
+            "postgres://iams:a-password-for-the-database@localhost/iams",
+        ),
+    ];
+    for (name, value) in secrets {
+        site.env.insert(name.into(), value.into());
+    }
+    let running = site.start();
+    let console = running.process("iams-console");
+    assert!(console_page(port).unwrap().contains("iams-console.acme"));
+
+    // As confined as the server: `check-isolation` tries what that can do.
+    let status = fs::read_to_string(format!("/proc/{console}/status")).unwrap();
+    for line in ["NoNewPrivs:\t1", "Seccomp:\t2", "CapEff:\t0000000000000000"] {
+        assert!(status.contains(line), "{line}\n{status}");
+    }
+    // Everybody on the machine can read this.
+    let command = fs::read(format!("/proc/{console}/cmdline")).unwrap();
+    let command = String::from_utf8(command).unwrap();
+    assert!(command.starts_with("iams\0console\0"), "{command:?}");
+    assert!(!command.contains("cme"), "{command:?}");
+    if root() {
+        let environment = fs::read(format!("/proc/{console}/environ")).unwrap();
+        let environment = String::from_utf8(environment).unwrap();
+        assert!(environment.contains("IAMS_CONSOLE="));
+        let master = fs::read(site.path("data/master.key")).unwrap();
+        let master = String::from_utf8(master).unwrap();
+        let mut needles: Vec<_> = secrets.map(|(_, s)| s.as_bytes().to_vec()).into();
+        needles.push(master.trim().as_bytes().to_vec());
+        needles.push(b"alice@acme.example".to_vec());
+        for (_, secret) in secrets {
+            assert!(!environment.contains(secret));
+        }
+        assert_eq!(search(console, &needles), [0; 4]);
+        let known = format!("http://localhost:{port}").into_bytes();
+        assert!(search(console, &[known])[0] > 0, "the search doesn't work");
+        // It has its port, and nothing that belongs to the others. What was open before
+        // anything of this began is somebody else's, such as the script that runs the
+        // tests.
+        let open = |process: &str| -> Vec<PathBuf> {
+            let all = fs::read_dir(format!("/proc/{process}/fd")).unwrap();
+            all.filter_map(|f| fs::read_link(f.unwrap().path()).ok())
+                .filter(|f| f.to_string_lossy().starts_with('/'))
+                .collect()
+        };
+        let before = open("self");
+        let mut its_own = open(&console.to_string());
+        its_own.retain(|f| !before.contains(f) || f.starts_with(site.path("")));
+        assert!(
+            its_own.iter().all(|f| f == Path::new("/dev/null")),
+            "{its_own:?}"
+        );
+    }
+
+    // Whoever stops the service stops this one with it, however that happens.
+    running.stop();
+    gone(console);
+    for at_once in [true, false] {
+        let mut running = site.start();
+        let console = running.process("iams-console");
+        console_page(port).unwrap();
+        running.child.kill().unwrap();
+        running.ended();
+        // The next one has to get the port even if this one still has it.
+        if !at_once {
+            gone(console);
+        }
+    }
+    let running = site.start();
+    let console = running.process("iams-console");
+    // The others go on without it.
+    let pid = console.to_string();
+    let killed = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(killed.unwrap().success());
+    gone(console);
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+}
+
+#[test]
+fn the_console_needs_its_port() {
+    let mut site = Site::new("", QUICK);
+    let port = with_console(&mut site);
+    let _taken = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    let log = running.log();
+    assert!(log.contains("console: cannot bind"), "{log}");
+
+    // Without isolation, the server has it itself.
+    let mut site = Site::new("isolation = \"off\"", QUICK);
+    let port = with_console(&mut site);
+    let mut running = site.start();
+    let page = console_page(port).unwrap();
+    assert!(page.contains("iams-console.acme"), "{page}");
+    running.signal("-TERM");
+    assert!(running.ended().success());
+}
+
+#[test]
+fn people_are_sent_to_the_console_where_it_is_now() {
+    let sent_to = |site: &Site, port: u16| {
+        let page = site.send(
+            "GET",
+            &format!(
+                "/authorize?response_type=code&client_id=iams-console.acme&scope=openid\
+                 &redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Facme&code_challenge_method=S256\
+                 &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            ),
+            "",
+            "",
+        );
+        page.ok()
+    };
+    // One that is in use already gets a console.
+    let mut site = Site::new("", QUICK);
+    let running = site.start();
+    assert!(!sent_to(&site, 9));
+    running.stop();
+    let before = with_console(&mut site);
+    let running = site.start();
+    assert!(sent_to(&site, before));
+    assert!(!sent_to(&site, 9));
+    running.stop();
+    assert_eq!(site.count("system.console_moved", "success"), 0);
+
+    // It moves.
+    site.sections = QUICK.into();
+    let after = with_console(&mut site);
+    let running = site.start();
+    assert!(sent_to(&site, after));
+    assert!(!sent_to(&site, before));
+    running.stop();
+    assert_eq!(site.count("system.console_moved", "success"), 1);
+    site.start().stop();
+    assert_eq!(site.count("system.console_moved", "success"), 1);
+
+    // There is none any more, and somebody else may have the address tomorrow.
+    site.sections = QUICK.into();
+    let running = site.start();
+    assert!(!sent_to(&site, after));
+    running.stop();
+    assert_eq!(site.count("system.console_moved", "success"), 2);
+}

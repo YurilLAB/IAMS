@@ -12,7 +12,8 @@ pub mod session;
 
 use std::collections::BTreeMap;
 
-use iams_core::model::{Browser, User, UserStatus};
+use iams_core::model::{Browser, Role, User, UserStatus};
+use iams_core::rbac;
 use serde::Serialize;
 
 /// Public view of a user: no hashes, no MFA secrets.
@@ -30,6 +31,12 @@ pub struct UserView {
     pub status: UserStatus,
     /// Role IDs.
     pub roles: Vec<String>,
+    /// What they are called, by ID, for administrators.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_names: BTreeMap<String, String>,
+    /// Whether one of them opens something in IAMS itself, for administrators.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub administrator: bool,
     /// When some of them end (Unix time), by ID.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub role_ends: BTreeMap<String, u64>,
@@ -79,6 +86,8 @@ impl UserView {
             display_name: u.display_name.clone(),
             status: u.status,
             roles: u.roles_at(now).map(ToString::to_string).collect(),
+            role_names: BTreeMap::new(),
+            administrator: false,
             role_ends: u
                 .roles_at(now)
                 .filter_map(|r| Some((r.to_string(), *u.role_ends.get(r)?)))
@@ -99,6 +108,17 @@ impl UserView {
             }),
             last_used_at: u.last_use.as_ref().map(|l| l.at),
             created_at: u.created_at,
+        }
+    }
+
+    /// The same for an administrator, who may read which `roles` there are.
+    pub fn for_admin(u: &User, roles: &[Role], now: u64) -> Self {
+        let held = |r: &&Role| u.has_role(r.id, now);
+        let name = |r: &Role| (r.id.to_string(), r.name.clone());
+        Self {
+            role_names: roles.iter().filter(held).map(name).collect(),
+            administrator: roles.iter().filter(held).any(rbac::is_for_admins),
+            ..Self::new(u, now)
         }
     }
 }

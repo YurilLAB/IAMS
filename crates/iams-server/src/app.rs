@@ -51,6 +51,8 @@ pub struct AppState {
     /// The admin API has a listener of its own ([`admin_router`]) and is not
     /// part of [`router`].
     pub separate_admin: bool,
+    /// The address of the administrator console, as browsers say it.
+    pub console: Option<String>,
     /// Hand decoys to whoever looks for forgotten configuration files.
     pub bait: bool,
     /// Time zone for times shown to people.
@@ -80,6 +82,7 @@ impl AppState {
             trusted_proxies: Vec::new(),
             admin_budget: None,
             separate_admin: false,
+            console: None,
             bait: false,
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
@@ -224,6 +227,7 @@ pub fn router(state: Shared) -> Router {
         .route(SESSION_BIND_PATH, post(session::bind))
         .route(SESSION_REFRESH_PATH, post(session::refresh))
         .route(LOGOUT_PATH, post(session::post_logout));
+    let from_console = middleware::from_fn_with_state(state.clone(), sites::console);
     let applications = Router::new()
         .route(TOKEN_PATH, post(oidc::token))
         .route(REVOKE_PATH, post(oidc::revoke));
@@ -234,11 +238,15 @@ pub fn router(state: Shared) -> Router {
         .route(USERINFO_PATH, get(oidc::userinfo).post(oidc::userinfo))
         .merge(limited(pages).route_layer(middleware::from_fn(sites::pages)))
         .merge(limited(browsers).route_layer(middleware::from_fn(sites::browsers)))
-        .merge(limited(applications).route_layer(middleware::from_fn(sites::applications)))
+        .merge(
+            limited(applications)
+                .route_layer(middleware::from_fn(sites::applications))
+                .route_layer(from_console.clone()),
+        )
         .merge(limited(servers).route_layer(middleware::from_fn(sites::servers)))
         .nest("/account/v1", account::router());
     if !state.separate_admin {
-        routes = routes.nest("/admin/v1", admin::router());
+        routes = routes.nest("/admin/v1", admin::router().route_layer(from_console));
     }
     if !state.sources.is_empty() {
         let scim = scim::router().route_layer(middleware::from_fn(sites::servers));
@@ -254,7 +262,9 @@ pub fn router(state: Shared) -> Router {
 
 /// Router for a listener that serves the admin API and nothing else.
 pub fn admin_router(state: Shared) -> Router {
-    finish(Router::new().nest("/admin/v1", admin::router()), state)
+    let from_console = middleware::from_fn_with_state(state.clone(), sites::console);
+    let admin = admin::router().route_layer(from_console);
+    finish(Router::new().nest("/admin/v1", admin), state)
 }
 
 /// Health checks and the layers every listener has.

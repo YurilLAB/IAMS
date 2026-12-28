@@ -168,6 +168,12 @@ argon2_parallelism = 1
 # [metrics]
 # bind = "127.0.0.1:9464"
 
+# The administrator console, at <url>/<slug of the organisation>. It needs a name that
+# nothing else has, with TLS in your reverse proxy. Let only administrators reach it.
+# [console]
+# bind = "127.0.0.1:8484"
+# url = "https://console.example.com"
+
 [[tenants]]
 slug = "acme"
 name = "Acme Pty Ltd"

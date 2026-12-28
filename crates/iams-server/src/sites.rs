@@ -8,14 +8,15 @@
 //! browsers don't either.
 
 use axum::Json;
-use axum::extract::{Query, Request};
-use axum::http::header::HeaderMap;
+use axum::extract::{Query, Request, State};
+use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::app::Shared;
 use crate::routes::oidc::error_page;
 
 /// Set on requests that may be the doing of another page, but that applications
@@ -50,6 +51,55 @@ struct Prompt {
 fn is_without_a_page(uri: &Uri) -> bool {
     let asked: Prompt = Query::try_from_uri(uri).map_or_else(|_| Prompt::default(), |q| q.0);
     asked.prompt.split(' ').any(|p| p == "none")
+}
+
+/// Set on requests of the administrator console: another address, but not somebody
+/// else's page.
+#[derive(Debug, Clone, Copy)]
+struct FromTheConsole;
+
+/// What a page needs to know of an answer: the time, to sign its requests by, and
+/// how long to wait.
+const FOR_THE_CONSOLE: &str = "date, retry-after";
+
+/// Middleware for what the administrator console asks for. It is the only page of
+/// another address that may read an answer, and browsers ask here first.
+pub async fn console(State(s): State<Shared>, mut req: Request, next: Next) -> Response {
+    let console = s.console.as_deref().map(str::as_bytes);
+    if console.is_none() || says(req.headers(), "origin") != console {
+        return next.run(req).await;
+    }
+    let asks_first = says(req.headers(), "access-control-request-method").is_some();
+    let mut res = if req.method() == Method::OPTIONS && asks_first {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        let allowed = [
+            (
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                "GET, POST, PUT, DELETE",
+            ),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, content-type, dpop",
+            ),
+            (header::ACCESS_CONTROL_MAX_AGE, "600"),
+        ];
+        let allowed = allowed.map(|(name, value)| (name, HeaderValue::from_static(value)));
+        res.headers_mut().extend(allowed);
+        res
+    } else {
+        req.extensions_mut().insert(FromTheConsole);
+        next.run(req).await
+    };
+    let headers = res.headers_mut();
+    if let Some(Ok(origin)) = console.map(HeaderValue::from_bytes) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(FOR_THE_CONSOLE),
+    );
+    headers.append(header::VARY, HeaderValue::from_static("origin"));
+    res
 }
 
 fn refused() -> Response {
@@ -100,7 +150,7 @@ pub async fn applications(mut req: Request, next: Next) -> Response {
     if req.method() == Method::POST && !by_script {
         return forbidden();
     }
-    if is_other_site(req.headers()) {
+    if is_other_site(req.headers()) && req.extensions().get::<FromTheConsole>().is_none() {
         req.extensions_mut().insert(ByAPage);
     }
     next.run(req).await

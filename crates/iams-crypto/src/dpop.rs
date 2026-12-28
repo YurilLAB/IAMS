@@ -23,6 +23,9 @@ pub const MAX_AGE: u64 = 60;
 /// Algorithms for the `dpop_signing_alg_values_supported` of a server. The last
 /// two are the same: RFC 9864 gave it a new name.
 pub const ALGORITHMS: [&str; 3] = ["ES256", "EdDSA", "Ed25519"];
+/// A claim of our own (the RFC allows more than its own): what the request
+/// changes, in the words in which the application has shown it to somebody.
+pub const CHANGE: &str = "iams_change";
 
 /// What a request has to be for a proof to fit.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +51,8 @@ pub struct Proof {
     pub made: u64,
     /// It is no good after this time.
     pub expires: u64,
+    /// See [`CHANGE`].
+    pub change: Option<Value>,
 }
 
 /// Why a proof was refused.
@@ -136,6 +141,7 @@ pub fn verify(proof: &str, request: &Request<'_>) -> Result<Proof, DpopError> {
         id: hash::fingerprint(&format!("{} {id}", key.kid())),
         made: written,
         expires: written.saturating_add(MAX_AGE),
+        change: claims.get(CHANGE).cloned(),
     })
 }
 
@@ -156,7 +162,7 @@ fn same_address(given: &str, expected: &str) -> bool {
 pub mod testing {
     use serde_json::{Value, json};
 
-    use super::TYP;
+    use super::{CHANGE, TYP};
     use crate::keys::{Algorithm, SigningKey};
     use crate::{b64, hash, random};
 
@@ -194,11 +200,26 @@ pub mod testing {
 
         /// A correct proof for a request.
         pub fn proof(&self, method: &str, url: &str, token: Option<&str>, now: u64) -> String {
+            self.proof_of(method, url, token, now, None)
+        }
+
+        /// The same, which also says what the request changes.
+        pub fn proof_of(
+            &self,
+            method: &str,
+            url: &str,
+            token: Option<&str>,
+            now: u64,
+            change: Option<&Value>,
+        ) -> String {
             let mut claims = json!({
                 "jti": random::token(), "htm": method, "htu": url, "iat": now
             });
             if let Some(token) = token {
                 claims["ath"] = json!(b64::encode(hash::sha256(token.as_bytes())));
+            }
+            if let Some(change) = change {
+                claims[CHANGE] = change.clone();
             }
             self.sign(&self.header(), &claims)
         }

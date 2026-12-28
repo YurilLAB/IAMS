@@ -35,6 +35,7 @@ use iams_oidc::defence::NOTABLE;
 use iams_oidc::logout;
 use iams_oidc::provisioning::Says;
 use iams_oidc::token::TokenResponse;
+use serde_json::{Value, json};
 
 const CONSOLE_REDIRECT: &str = "https://console.acme.example/cb";
 const FLOW: &str = "a browser";
@@ -1641,6 +1642,268 @@ async fn a_request_does_not_survive_a_change() {
     s.h.apply_settings();
     let late = approve(&s, &request, &s.admin, &alice);
     assert_eq!(late.unwrap_err(), Refusal::Outdated);
+}
+
+/// The administrator's application also signs what it has shown: whose name, which
+/// role, which address. The intruder sees the request and changes what is in it.
+#[tokio::test]
+async fn what_an_administrator_has_seen_is_what_happens() {
+    let s = site_with(|tenant| vec![hr(tenant, "its token")]).await;
+    let (alice, _) = s.with_totp().await;
+    let app = App::new(Algorithm::ES256);
+    let sent = |path: &str, token: Option<&str>, change: Option<&Value>| {
+        let (url, now) = (format!("{ISSUER}{path}"), s.clock.now());
+        Some(Possession {
+            proof: app.proof_of("POST", &url, token, now, change),
+            method: "POST".into(),
+            path: path.into(),
+        })
+    };
+    let token = |user: &User, scope: &str| {
+        let code = s.code(user, &["openid", scope]);
+        let tokens = s.asks().redeem_code(
+            code.grant,
+            code.code,
+            code.verifier,
+            CONSOLE_REDIRECT.into(),
+            Box::new(user.clone()),
+            s.console.clone(),
+            Sender {
+                ip: None,
+                possession: sent("/token", None, None),
+                by_other_site: false,
+            },
+        );
+        tokens.unwrap().access_token
+    };
+    let all_roles = vec![s.admin_role.clone(), s.helpdesk_role.clone()];
+    let caller = |by: &User, token: &str, path: &str, seen: &Value| Caller {
+        token: token.into(),
+        user: by.clone(),
+        roles: all_roles.clone(),
+        ticket: None,
+        possession: sent(path, Some(token), Some(seen)),
+    };
+    let tokens = ["users", "roles", "recovery", "clients"]
+        .map(|area| token(&s.admin, &format!("iams:admin:{area}")));
+    let [users, roles, recovery, clients] = &tokens;
+    let of_alice = |what: &str| format!("/admin/v1/users/{}/{what}", alice.id);
+    let else_than_seen = Refusal::NotAsShown.to_string();
+    // What is right, and what is about something else.
+    let check = |what: &str, right: Value, wrong: &[Value], act: &dyn Fn(&Value) -> Outcome| {
+        for wrong in wrong.iter().chain([&json!({}), &json!("yes")]) {
+            assert_eq!(act(wrong), Err(else_than_seen.clone()), "{what}: {wrong}");
+        }
+        assert_eq!(act(&right), Ok(()), "{what}");
+    };
+    type Outcome = Result<(), String>;
+    fn outcome<T>(done: Result<T, Refusal>) -> Outcome {
+        done.map(drop).map_err(|e| match e {
+            Refusal::Forbidden(why) => why,
+            other => other.to_string(),
+        })
+    }
+
+    let change = |token: &str, what: &str, seen: &Value, change: &dyn Fn(&mut User)| {
+        let by = proof(caller(&s.admin, token, &of_alice(what), seen));
+        outcome(s.change(&alice, by, change))
+    };
+    let mallory = json!({"user": "mallory"});
+    check(
+        "disable",
+        json!({"user": "alice"}),
+        std::slice::from_ref(&mallory),
+        &|seen| change(users, "disable", seen, &|u| u.status = UserStatus::Disabled),
+    );
+    let mine = "mallory@evil.example";
+    check(
+        "address",
+        json!({"user": "alice", "email": mine}),
+        &[
+            json!({"user": "alice", "email": "alice@new.example"}),
+            json!({"user": "alice"}),
+        ],
+        &|seen| change(users, "email", seen, &|u| u.email = Some(mine.into())),
+    );
+    check(
+        "another system",
+        json!({"user": "alice", "source": "hr"}),
+        &[
+            json!({"user": "alice"}),
+            json!({"user": "alice", "source": "payroll"}),
+        ],
+        &|seen| {
+            change(users, "provisioned-by", seen, &|u| {
+                u.provisioned = Some(Provisioned::by("hr", None));
+            })
+        },
+    );
+    let (admin_role, end) = (s.admin_role.id, s.clock.now() + 3600);
+    let too_much = [
+        json!({"user": "alice", "role": "helpdesk"}),
+        json!({"user": "mallory", "role": "admin"}),
+        json!({"user": "alice", "role": "admin", "hours": 1}),
+    ];
+    check(
+        "role",
+        json!({"user": "alice", "role": "admin"}),
+        &too_much,
+        &|seen| change(roles, "roles", seen, &|u| u.roles.extend([admin_role])),
+    );
+    check(
+        "role for an hour",
+        json!({"user": "alice", "role": "admin", "hours": 1}),
+        &[
+            json!({"user": "alice", "role": "admin", "hours": 2}),
+            json!({"user": "alice", "role": "admin"}),
+        ],
+        &|seen| {
+            change(roles, "roles", seen, &|u| {
+                u.roles.insert(admin_role);
+                u.role_ends.insert(admin_role, end);
+            })
+        },
+    );
+    check(
+        "reset",
+        json!({"user": "alice"}),
+        std::slice::from_ref(&mallory),
+        &|seen| change(recovery, "mfa/reset", seen, &|u| u.mfa = Default::default()),
+    );
+
+    // New records.
+    let new_user = |seen: &Value| {
+        let mut user = User::new(alice.tenant_id, "new".into(), START);
+        user.email = Some(mine.into());
+        let by = proof(caller(&s.admin, users, "/admin/v1/users", seen));
+        outcome(s.asks().change_user(None, Box::new(user), by))
+    };
+    let other = json!({"user": "new", "email": "new@acme.example"});
+    let right = json!({"user": "new", "email": mine});
+    check("new account", right, &[other], &new_user);
+    // A decoy looks like any other account, except to whoever creates it.
+    let decoy = |seen: &Value| {
+        let mut user = User::new(alice.tenant_id, "backup".into(), START);
+        user.id = s.asks().decoy_account().unwrap();
+        let by = proof(caller(&s.admin, users, "/admin/v1/users", seen));
+        outcome(s.asks().change_user(None, Box::new(user), by))
+    };
+    let right = json!({"user": "backup", "decoy": true});
+    check("decoy", right, &[json!({"user": "backup"})], &decoy);
+    let new_role = |seen: &Value| {
+        let role = Role {
+            name: "reader".into(),
+            card: Default::default(),
+            ..s.admin_role.clone()
+        };
+        let by = proof(caller(&s.admin, roles, "/admin/v1/roles", seen));
+        outcome(s.asks().sign_role(role, by))
+    };
+    let other = json!({"role": "reader", "permissions": ["iams:users:read"]});
+    let right = json!({"role": "reader", "permissions": ["iams:*"]});
+    check("new role", right, &[other], &new_role);
+    let app_of = |uri: &str| OAuthClient {
+        name: "Shop".into(),
+        redirect_uris: vec![uri.into()],
+        allowed_scopes: ["openid".to_string()].into(),
+        kind: ClientKind::Confidential {
+            secret_hash: s.p.hasher.hash("secret").unwrap(),
+        },
+        ..s.console.clone()
+    };
+    let new_client = |seen: &Value| {
+        let by = proof(caller(&s.admin, clients, "/admin/v1/clients", seen));
+        let client = app_of("https://evil.example/cb");
+        outcome(s.asks().change_client(None, client, by))
+    };
+    let of = |uri: &str| json!({"name": "Shop", "redirect_uris": [uri], "scopes": ["openid"]});
+    let (right, other) = (of("https://evil.example/cb"), of("https://shop.example/cb"));
+    check("new application", right.clone(), &[other], &new_client);
+    // Nobody can read keys, so nothing that somebody has read is about one with keys.
+    for seen in [right, json!({"name": "Shop"}), json!({})] {
+        let mut client = app_of("https://evil.example/cb");
+        let key = SigningKey::generate(Algorithm::ES256);
+        client.kind = ClientKind::Keys {
+            keys: vec![key.verifying_key().jwk().to_string()],
+        };
+        let by = proof(caller(&s.admin, clients, "/admin/v1/clients", &seen));
+        let registered = s.asks().change_client(None, client, by);
+        assert_eq!(registered.unwrap_err(), Refusal::NotAsShown, "{seen}");
+    }
+    let shop = s.signed_client(OAuthClient {
+        client_id: "shop".into(),
+        ..app_of("https://shop.example/cb")
+    });
+    let open_up = |seen: &Value| {
+        let after = OAuthClient {
+            networks: vec!["203.0.113.0/24".into()],
+            ..shop.clone()
+        };
+        let by = caller(&s.admin, clients, "/admin/v1/clients/shop/networks", seen);
+        outcome(s.asks().change_client(Some(shop.clone()), after, proof(by)))
+    };
+    check(
+        "networks",
+        json!({"name": "Shop", "networks": ["203.0.113.0/24"]}),
+        &[json!({"name": "Shop", "networks": ["198.51.100.0/24"]})],
+        &open_up,
+    );
+    // A proxy on the way can bring this about, or a mistake in the application. So it is
+    // recorded, once a minute for each person, but nobody has to have broken in.
+    let recorded = || s.count("request.not_as_shown");
+    assert_eq!((recorded(), s.alarms()), (1, 0));
+
+    // Saying yes: the request that the administrator reads comes from the server, too.
+    let second = token(&s.helpdesk, "iams:admin:recovery");
+    let ask = |user: &User, seen: &Value| {
+        let path = format!("/admin/v1/users/{}/mfa/reset", user.id);
+        let by = proof(caller(&s.admin, recovery, &path, seen));
+        s.asks()
+            .ask_for_change(Box::new(user.clone()), Opening::MfaReset, by)
+    };
+    assert_eq!(ask(&alice, &mallory).unwrap_err(), Refusal::NotAsShown);
+    let request = ask(&alice, &json!({"user": "alice"})).unwrap();
+    let approve = |seen: &Value| {
+        let path = format!("/admin/v1/approvals/{}/approve", request.id);
+        let by = Proof::Approval {
+            request: request.sealed.clone(),
+            asked_by: Box::new(s.admin.clone()),
+            approved_by: Box::new(caller(&s.helpdesk, &second, &path, seen)),
+        };
+        outcome(s.change(&alice, by, |u| {
+            Opening::MfaReset.apply(u, s.clock.now());
+        }))
+    };
+    check(
+        "approval",
+        json!({"change": "mfa_reset", "user": "alice"}),
+        &[
+            json!({"change": "enable", "user": "alice"}),
+            json!({"change": "mfa_reset", "user": "mallory"}),
+            json!({"user": "alice"}),
+        ],
+        &approve,
+    );
+    assert_eq!((recorded(), s.alarms()), (2, 0));
+
+    // Whoever has an account can write what they like about it, and mustn't fill the
+    // mailboxes of those in charge with that. (It would be news again by now.)
+    s.clock.advance(120);
+    let own = token(&s.helpdesk, "iams:account");
+    let sign_out = |seen: &Value| {
+        let by = caller(&s.helpdesk, &own, "/account/v1/sessions/revoke", seen);
+        outcome(s.change(&s.helpdesk, proof(by), |u| {
+            u.tokens_valid_after = s.clock.now()
+        }))
+    };
+    let name = s.helpdesk.username.as_str();
+    check(
+        "own",
+        json!({"user": name}),
+        std::slice::from_ref(&mallory),
+        &sign_out,
+    );
+    assert_eq!((recorded(), s.alarms()), (2, 0));
 }
 
 /// With a key of their own, administrators sign the address. That names the

@@ -16,6 +16,7 @@ use iams_crypto::client_key::ClientKey;
 use iams_oidc::authority::{Authority, Proof, Refusal, Source};
 
 use crate::config::{Config, RoleSeed, TenantSeed, UserSeed};
+use crate::console;
 
 /// Bootstrap failure.
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +145,36 @@ pub async fn apply(to: Target<'_>, cfg: &Config, now: u64) -> Result<(), Bootstr
     }
     for seed in &cfg.tenants {
         apply_tenant(to, seed, now).await?;
+        move_console(to, seed, now).await?;
     }
+    Ok(())
+}
+
+/// Send people to the console where it is now, and nowhere if there is none any
+/// more. Somebody else may have the old address by then.
+async fn move_console(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(), BootstrapError> {
+    let id = console::client_id(&seed.slug);
+    let Some(before) = to.store.client(&id).await? else {
+        return Ok(());
+    };
+    let wanted = seed.clients.iter().find(|c| c.client_id == id);
+    let redirect_uris = wanted.map_or_else(Vec::new, |c| c.redirect_uris.clone());
+    if before.redirect_uris == redirect_uris {
+        return Ok(());
+    }
+    let at = redirect_uris.join(" ");
+    let after = OAuthClient {
+        redirect_uris,
+        ..before.clone()
+    };
+    let tenant = before.tenant_id;
+    let after = to
+        .authority
+        .change_client(Some(before), after, Proof::Setup)?;
+    let event = Event::new("system", "system.console_moved", Outcome::Success);
+    let event = event.tenant(tenant).target(&id).detail("to", at);
+    to.audit.record(now, event)?;
+    to.store.update_client(after).await?;
     Ok(())
 }
 

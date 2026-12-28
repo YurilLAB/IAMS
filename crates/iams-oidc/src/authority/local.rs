@@ -38,6 +38,7 @@ use super::newest::{Newest, SIGNED, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
+use super::said::Said;
 use super::sources::{self, Shown as ShownToken, Source, Sources};
 use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
@@ -52,7 +53,7 @@ use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED, NOT_AS_SHOWN,
     SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use crate::invite::INVITATION_TTL_SECS;
@@ -2637,6 +2638,7 @@ impl LocalAuthority {
         caller: &Caller,
         claims: &AccessClaims,
         about: &About<'_>,
+        said: &Said,
     ) -> Result<(), Refusal> {
         let Some(Confirmation { jkt: key }) = &claims.cnf else {
             return Ok(());
@@ -2661,6 +2663,21 @@ impl LocalAuthority {
                 .first_time_for(&proof.id, &about.subject(), proof.expires, self.now())
         {
             return Err(Refusal::forbidden("make something else of a request"));
+        }
+        // What is in the request is for the application to say, if it does.
+        let is_that = |claim| said.is(claim, proof.made);
+        if !proof.change.as_ref().is_none_or(is_that) {
+            // Not an alarm: that is for what only a break-in brings about. And everybody can
+            // write what they like about their own account.
+            let is_own = matches!(about, About::Own(_));
+            if !is_own && self.is_news(&format!("{NOT_AS_SHOWN} {}", claims.sub)) {
+                let event = Event::new(claims.sub.to_string(), NOT_AS_SHOWN, Outcome::Denied)
+                    .tenant(claims.tid)
+                    .detail("client_id", &claims.client_id)
+                    .detail("path", &possession.path);
+                self.record(event)?;
+            }
+            return Err(Refusal::NotAsShown);
         }
         Ok(())
     }
@@ -2915,11 +2932,14 @@ impl LocalAuthority {
             Proof::Token(caller) => {
                 let (caller, claims) = &self.check_caller(caller)?;
                 if claims.has_scope(SCOPE_ACCOUNT) && user.id == claims.sub {
-                    self.check_possession(caller, claims, &About::Own(changes))?;
+                    let said = Said::of_user(after, changes, &[]);
+                    self.check_possession(caller, claims, &About::Own(changes), &said)?;
                     self.may_change_own(user, changes, caller, claims)?;
                 } else {
                     let about = About::Account(user.id, changes, &caller.roles);
-                    self.check_possession(caller, claims, &about)?;
+                    let said = Said::of_user(after, changes, &caller.roles);
+                    let said = said.with_source(user, after);
+                    self.check_possession(caller, claims, &about, &said)?;
                     self.may_administrate(user, changes, caller, claims)?;
                     if self.rules.read().admin_requires_approval
                         && changes.iter().any(Change::opens_a_door)
@@ -2938,7 +2958,9 @@ impl LocalAuthority {
                 let request: Asked = self
                     .open(APPROVAL, request)
                     .ok_or_else(|| Refusal::forbidden("make up a request"))?;
-                self.check_possession(caller, claims, &About::Approval(&request.id))?;
+                let said = Said::of_user(after, changes, &caller.roles);
+                let said = said.in_answer_to(&request.change);
+                self.check_possession(caller, claims, &About::Approval(&request.id), &said)?;
                 self.may_administrate(user, changes, caller, claims)?;
                 if request.by == claims.sub {
                     return Err(Refusal::forbidden("have only one administrator"));
@@ -3106,7 +3128,7 @@ impl LocalAuthority {
     fn administrator(
         &self,
         proof: &Proof,
-        about: &About<'_>,
+        (about, said): (&About<'_>, &Said),
         scope: &str,
         permission: &str,
     ) -> Result<Caller, Refusal> {
@@ -3114,7 +3136,7 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("do without an administrator"));
         };
         let (caller, claims) = self.check_caller(caller)?;
-        self.check_possession(&caller, &claims, about)?;
+        self.check_possession(&caller, &claims, about, said)?;
         self.check_admin(&caller, &claims, scope, permission)?;
         Ok(caller)
     }
@@ -3231,7 +3253,9 @@ impl LocalAuthority {
             (source.name, "created".into())
         } else {
             let (scope, permission) = (SCOPE_ADMIN_USERS, builtin::USERS_WRITE);
-            let caller = self.administrator(&proof, &About::New("users"), scope, permission)?;
+            let said = Said::of_new_user(&after, self.decoys.is_account(after.id));
+            let what = (&About::New("users"), &said);
+            let caller = self.administrator(&proof, what, scope, permission)?;
             if after.tenant_id != caller.user.tenant_id || !records::is_blank(&after) {
                 return Err(Refusal::forbidden(
                     "create an account that is more than new",
@@ -3361,7 +3385,8 @@ impl LocalAuthority {
         let changes = records::changes(&user, &after, now).map_err(Refusal::forbidden)?;
         let (caller, claims) = self.check_caller(&caller)?;
         let about = About::Account(user.id, &changes, &caller.roles);
-        self.check_possession(&caller, &claims, &about)?;
+        let said = Said::of_user(&after, &changes, &caller.roles);
+        self.check_possession(&caller, &claims, &about, &said)?;
         self.may_administrate(&user, &changes, &caller, &claims)?;
         self.look_out_for_decoys(&user, &claims.sub.to_string())?;
         let asked = Asked {
@@ -3398,7 +3423,8 @@ impl LocalAuthority {
             None
         } else {
             let (scope, permission) = (SCOPE_ADMIN_ROLES, builtin::ROLES_WRITE);
-            let caller = self.administrator(&proof, &About::New("roles"), scope, permission)?;
+            let what = (&About::New("roles"), &Said::of_new_role(&role));
+            let caller = self.administrator(&proof, what, scope, permission)?;
             let tenant = caller.user.tenant_id;
             let wanted = role.permissions.iter();
             let (user, roles, now) = (&caller.user, &caller.roles, self.now());
@@ -3432,15 +3458,20 @@ impl LocalAuthority {
             None
         } else {
             let (scope, permission) = (SCOPE_ADMIN_CLIENTS, builtin::CLIENTS_WRITE);
-            let (what, about) = match &before {
+            let (what, about, said) = match &before {
                 Some(before) => {
                     let (what, path) = change_of_client(before, &after)
                         .ok_or_else(|| Refusal::forbidden("change an application"))?;
-                    (what, About::Client(&before.client_id, path))
+                    let said = Said::of_client(&after, path);
+                    (what, About::Client(&before.client_id, path), said)
                 }
-                None => ("created", About::New("clients")),
+                None => {
+                    let said = Said::of_new_client(&after);
+                    ("created", About::New("clients"), said)
+                }
             };
-            let caller = self.administrator(&proof, &about, scope, permission)?;
+            let about = (&about, &said);
+            let caller = self.administrator(&proof, about, scope, permission)?;
             match &before {
                 None if after.is_trusted() => {
                     return Err(Refusal::forbidden("register an application of its own"));
@@ -3450,7 +3481,7 @@ impl LocalAuthority {
                     self.genuine_client(before)?;
                     if after.is_trusted() {
                         let permission = builtin::TRUSTED_CLIENTS_WRITE;
-                        self.administrator(&proof, &about, scope, permission)?;
+                        self.administrator(&proof, about, scope, permission)?;
                     }
                 }
             }

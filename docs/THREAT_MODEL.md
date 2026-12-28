@@ -23,6 +23,9 @@ This document lists what IAMS defends against, how, and what it currently does
 - **Mailbox ↔ IAMS**: a mailbox is *not* trusted to prove who somebody is. What
   an alert link can do on its own is limited to signing the account out. The exception is
   an account that nobody has ever used: whoever reads its mail chooses the first password.
+- **Console ↔ admin API**: the page that administrators work with comes from another process and
+  another address than the API. The API believes it no more than any other application, and the key
+  keeper believes only what the page has signed.
 - **System that says who works there ↔ IAMS** (SCIM): trusted to say that somebody has left, and for
   little else. Its token is long-lived and lies in a system that isn't ours, so it is limited as if it
   had been stolen already.
@@ -249,11 +252,13 @@ most, so one entry can stand for many attempts.
   there is none.
   An administrator whose application has a key (DPoP) is better off: their
   requests are signed, so the intruder can't turn one into a change to another
-  account, another kind of record, or a second one a minute later. They can still
-  change the contents of a request, such as the address in it.
+  account, another kind of record, or a second one a minute later. In the console, and in applications
+  that sign what they have shown, they can't change what is in the request, either, nor have
+  somebody approve something that they describe as something else. What they can still do is to use the
+  sign-in of an administrator, when its code comes by, for a key of their own: then the
+  requests are theirs, for as long as that sign-in is good and in that area.
   With `admin_require_approval`, the sign-in of one administrator isn't enough to open
-  a door. That of two is, if both sign in for the same area meanwhile, or if the second
-  one approves a request that the intruder describes to them as something else.
+  a door. That of two is, if both sign in for the same area meanwhile.
 - **What they can ask for by name.** They can look up accounts whose names they know, with
   addresses, roles and sessions, and all of them while an administrator is looking. They can
   put back an older version of a record. The
@@ -285,6 +290,12 @@ They can read what the user of IAMS can in `/etc` and `/usr`. They can read the 
 which are of no use without the password, delete or put back records, and keep mail and messages to
 applications to themselves. They can't sign in as anybody, read passwords, sign anything or change
 the audit log. Change the passwords of the database and the mail account after that.
+
+**If it is the console**, they can send administrators a page of their own, which then does what they
+like with the sign-ins of those who open it. Getting there takes a hole in the part that reads
+requests, because this process reads nothing else. It has no secrets, no accounts and no connections, and the
+other processes don't listen to it. The browser goes by the headers that come with the page, so they don't help
+here. Restart IAMS, which starts it afresh.
 
 What the three processes still share: the machine and its kernel, the user ID and the program file.
 A hole in the kernel gets around all of this. The wall between them is Landlock and seccomp. Without

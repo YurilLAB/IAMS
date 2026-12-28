@@ -23,7 +23,9 @@ use iams_core::model::{
     Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
-use iams_core::store::{IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError};
+use iams_core::store::{
+    FoundUsers, IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError,
+};
 use iams_core::{TenantId, UserId};
 use iams_oidc::alert::{Alert, AlertSink};
 use parking_lot::Mutex;
@@ -378,6 +380,8 @@ store! {
     record_login_success(user: UserId, from: Browser, now: u64) -> () =
         [UserId, Browser, u64](user, from, now);
     list_users(tenant: TenantId) -> Vec<User> = [TenantId](tenant);
+    find_users(tenant: TenantId, text: &str, after: Option<&str>, most: usize) -> FoundUsers =
+        [TenantId, String, Option<String>, usize](tenant, &text, after.as_deref(), most);
     idle_users(then: u64, after: Option<UserId>, most: usize) -> IdleUsers =
         [u64, Option<UserId>, usize](then, after, most);
     create_role(role: Role) -> () = [Role](role);

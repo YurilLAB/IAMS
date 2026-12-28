@@ -1246,6 +1246,9 @@ pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
 /// not in the store.
 pub const MESSAGES_MISSING: &str = "system.messages_missing";
 
+/// An application has shown its user something else than what arrived here.
+pub const NOT_AS_SHOWN: &str = "request.not_as_shown";
+
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
@@ -1260,6 +1263,7 @@ pub const NOTABLE: &[&str] = &[
     SOURCE_ELSEWHERE,
     SOURCE_ENDS,
     TOO_MANY_LEFT,
+    NOT_AS_SHOWN,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",

@@ -34,6 +34,7 @@ where
 {
     tenants(make().await).await;
     users(make().await).await;
+    finding_users(make().await).await;
     user_versions(make().await).await;
     user_round_trip(make().await).await;
     idle_users(make().await).await;
@@ -185,6 +186,56 @@ async fn users(s: S) {
     assert_eq!(s.user(a.id).await.unwrap().unwrap().id, a.id);
     assert!(s.user_by_username(t.id, "ALICE").await.unwrap().is_none());
     assert!(s.user(UserId::generate()).await.unwrap().is_none());
+}
+
+async fn finding_users(s: S) {
+    let (t, t2) = (
+        with_tenant(&s, "acme").await,
+        with_tenant(&s, "globex").await,
+    );
+    let new = async |tenant: &Tenant, name: &str, email: Option<&str>, read: Option<&str>| {
+        let mut user = User::new(tenant.id, name.into(), 1);
+        user.email = email.map(Into::into);
+        user.display_name = read.map(Into::into);
+        s.create_user(user).await.unwrap();
+    };
+    new(&t, "zoe", Some("Zoe.Li@acme.example"), Some("Zoe Li")).await;
+    new(&t, "a_b", None, Some("100% Alice")).await;
+    new(&t, "a-b", None, None).await;
+    new(&t, "alice", Some("alice@acme.example"), None).await;
+    new(&t, "a.b", None, None).await;
+    new(&t2, "alice", Some("alice@globex.example"), None).await;
+    let find = async |text: &str, after: Option<&str>, most: usize| {
+        let found = s.find_users(t.id, text, after, most).await.unwrap();
+        assert!(found.users.iter().all(|u| u.tenant_id == t.id));
+        let names: Vec<_> = found.users.into_iter().map(|u| u.username).collect();
+        (names.join(" "), found.more_after)
+    };
+    let all = |names: &str| (names.to_string(), None);
+    assert_eq!(find("", None, 9).await, all("a-b a.b a_b alice zoe"));
+    assert_eq!(find("", None, 5).await, all("a-b a.b a_b alice zoe"));
+    assert_eq!(find("ALICE", None, 9).await, all("a_b alice"));
+    assert_eq!(find("zoe.li", None, 9).await, all("zoe"));
+    assert_eq!(find("zoe li", None, 9).await, all("zoe"));
+    assert_eq!(find("acme", None, 9).await, all("alice zoe"));
+    // These would mean something else in a pattern.
+    assert_eq!(find("_", None, 9).await, all("a_b"));
+    assert_eq!(find("%", None, 9).await, all("a_b"));
+    assert_eq!(find("\\", None, 9).await, all(""));
+    assert_eq!(find("' OR 1=1 --", None, 9).await, all(""));
+    // One part after the other, and nobody is left out or comes twice.
+    let (mut after, mut names) = (None, Vec::new());
+    loop {
+        let (some, more_after) = find("", after.as_deref(), 2).await;
+        names.push(some);
+        after = more_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(names, ["a-b a.b", "a_b alice", "zoe"]);
+    assert_eq!(find("", Some("zoe"), 2).await, all(""));
+    assert_eq!(find("", Some("b"), 2).await, all("zoe"));
 }
 
 async fn user_versions(s: S) {

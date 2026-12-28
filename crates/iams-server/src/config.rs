@@ -36,6 +36,9 @@ pub struct Config {
     /// Numbers for a monitoring system. Without this section there are none.
     #[serde(default)]
     pub metrics: Option<MetricsConfig>,
+    /// The administrator console. Without this section there is none.
+    #[serde(default)]
+    pub console: Option<ConsoleConfig>,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
@@ -112,6 +115,69 @@ pub struct MetricsConfig {
     /// only be left out if no other machine can reach `bind`.
     #[serde(default = "default_metrics_token_env")]
     pub token_env: String,
+}
+
+/// `[console]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleConfig {
+    /// Serve it here.
+    pub bind: SocketAddr,
+    /// How administrators reach that, e.g. `https://console.example.com`. An
+    /// address that nothing else has.
+    pub url: String,
+}
+
+impl ConsoleConfig {
+    /// What is wrong with it.
+    fn problem(&self, cfg: &Config) -> Option<String> {
+        let server = &cfg.server;
+        let metrics = cfg.metrics.as_ref().map(|m| m.bind);
+        if [Some(server.bind), server.admin_bind, metrics].contains(&Some(self.bind)) {
+            return Some("console.bind must differ from the other addresses".into());
+        }
+        let origin = |url: &str| url::Url::parse(url).ok().map(|u| u.origin());
+        let own = origin(&self.url).filter(|o| o.ascii_serialization() == self.url);
+        // Browsers have what it takes only with TLS, or on the machine itself.
+        let is_safe = validate::redirect_uri(&format!("{}/", self.url)).is_ok();
+        let Some(own) = own.filter(|_| is_safe) else {
+            return Some(format!(
+                "console.url {:?} must be an https:// URL with a name and perhaps a port, such as \
+                 https://console.example.com",
+                self.url
+            ));
+        };
+        let api = server.admin_url.as_deref();
+        if [Some(server.issuer.as_str()), api]
+            .into_iter()
+            .flatten()
+            .any(|other| origin(other).as_ref() == Some(&own))
+        {
+            return Some(
+                "console.url must be an address of its own, or a hole in one of the pages there \
+                 would be one in the console"
+                    .into(),
+            );
+        }
+        if server.admin_bind.is_some() && api.is_none() {
+            return Some(
+                "the console has to know how browsers reach the admin API: set server.admin_url"
+                    .into(),
+            );
+        }
+        if cfg.tenants.is_empty() {
+            return Some("the console needs at least one of the [[tenants]]".into());
+        }
+        let taken = |t: &TenantSeed| {
+            let id = crate::console::client_id(&t.slug);
+            let mut all = cfg.tenants.iter().flat_map(|t| &t.clients);
+            all.any(|c| c.client_id == id).then_some(id)
+        };
+        let taken = cfg.tenants.iter().find_map(taken)?;
+        Some(format!(
+            "client {taken} is the console, which registers itself"
+        ))
+    }
 }
 
 /// Nobody is stopped from guessing it.
@@ -779,7 +845,16 @@ impl Config {
         if let Some(url) = &mut cfg.server.admin_url {
             *url = url.trim_end_matches('/').to_string();
         }
+        if let Some(console) = &mut cfg.console {
+            console.url = console.url.trim_end_matches('/').to_string();
+        }
         cfg.validate()?;
+        if let Some(console) = &cfg.console {
+            for tenant in &mut cfg.tenants {
+                let client = crate::console::client(console, &tenant.slug);
+                tenant.clients.push(client);
+            }
+        }
         Ok(cfg)
     }
 
@@ -1017,6 +1092,9 @@ impl Config {
         {
             return bad("metrics.bind must differ from server.bind and server.admin_bind");
         }
+        if let Some(problem) = self.console.as_ref().and_then(|c| c.problem(self)) {
+            return bad(&problem);
+        }
         if let Some(url) = &self.server.admin_url {
             let local =
                 url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:");
@@ -1223,6 +1301,66 @@ mod tests {
         [server]
         issuer = "https://id.example.com/"
     "#;
+
+    #[test]
+    fn the_console_has_an_address_of_its_own() {
+        let with = |server: &str, console: &str, more: &str| {
+            let text = format!(
+                "[server]\nissuer = \"https://id.acme.example\"\n{server}\n\
+                 [console]\nbind = \"127.0.0.1:8484\"\n{console}\n{more}"
+            );
+            Config::parse(&text).map_err(|e| e.to_string())
+        };
+        let acme = "[[tenants]]\nslug = \"acme\"\nname = \"Acme\"\n";
+        let url = "url = \"https://console.acme.example/\"";
+        let cfg = with("", url, acme).unwrap();
+        assert_eq!(cfg.console.unwrap().url, "https://console.acme.example");
+        let client = &cfg.tenants[0].clients[0];
+        assert_eq!(client.client_id, "iams-console.acme");
+        let to = ["https://console.acme.example/acme"];
+        assert_eq!(client.redirect_uris, to);
+        assert!(client.own_sign_in && client.secret_hash.is_none());
+        assert!(!client.scopes.iter().any(|s| s == "offline_access"));
+        for (at, port) in [("https://localhost", ""), ("http://localhost", ":8484")] {
+            with("", &format!("url = \"{at}{port}\""), acme).unwrap();
+        }
+
+        let own = |at: &str| format!("url = \"{at}\"");
+        for (at, why) in [
+            // Whatever has a hole there would have one in the console.
+            ("https://id.acme.example", "an address of its own"),
+            ("https://id.acme.example:443", "https:// URL"),
+            ("http://console.acme.example", "https:// URL"),
+            ("https://console.acme.example/admin", "https:// URL"),
+            ("https://console.acme.example/?a=b", "https:// URL"),
+            ("https://CONSOLE.acme.example", "https:// URL"),
+            ("https://203.0.113.7:x", "https:// URL"),
+            ("javascript:alert(1)", "https:// URL"),
+            ("console.acme.example", "https:// URL"),
+        ] {
+            let error = with("", &own(at), acme).unwrap_err();
+            assert!(error.contains(why), "{at}: {error}");
+        }
+        let inside = "admin_bind = \"127.0.0.1:8181\"";
+        let error = with(inside, url, acme).unwrap_err();
+        assert!(error.contains("set server.admin_url"), "{error}");
+        let api = format!("{inside}\nadmin_url = \"https://admin.acme.example\"");
+        with(&api, url, acme).unwrap();
+        let error = with(&api, &own("https://admin.acme.example"), acme).unwrap_err();
+        assert!(error.contains("an address of its own"), "{error}");
+        for taken in ["bind", "admin_bind"] {
+            let api = api.replace(inside, "");
+            let taken = format!("{taken} = \"127.0.0.1:8484\"\n{api}");
+            let error = with(&taken, url, acme).unwrap_err();
+            assert!(error.contains("must differ"), "{error}");
+        }
+        assert!(with("", url, "").unwrap_err().contains("[[tenants]]"));
+        let taken = "[[tenants.clients]]\nclient_id = \"iams-console.acme\"\n\
+                     name = \"Mine\"\nredirect_uris = [\"https://evil.example/\"]\n\
+                     scopes = [\"openid\"]";
+        let error = with("", url, &format!("{acme}{taken}")).unwrap_err();
+        assert!(error.contains("registers itself"), "{error}");
+    }
 
     #[test]
     fn a_proxy_is_not_everybody() {

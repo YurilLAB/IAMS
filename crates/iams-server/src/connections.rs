@@ -100,6 +100,14 @@ impl Limits {
         Self::of(16, Vec::new())
     }
 
+    /// For pages that only administrators open. All of them may come through one proxy.
+    pub fn for_pages() -> Self {
+        Self {
+            from_one: 256,
+            ..Self::of(256, Vec::new())
+        }
+    }
+
     /// Set some aside for another listener, which strangers can't use up then.
     #[must_use]
     pub fn set_aside(&mut self) -> Self {

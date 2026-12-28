@@ -70,7 +70,7 @@ use crate::{output, runtime};
 pub const FLAG: &str = "--with-porter";
 
 /// What a server gets to know of its surroundings.
-const HARMLESS: &[&str] = &[
+pub(crate) const HARMLESS: &[&str] = &[
     "CREDENTIALS_DIRECTORY",
     "GLIBC_TUNABLES",
     "MALLOC_ARENA_MAX",

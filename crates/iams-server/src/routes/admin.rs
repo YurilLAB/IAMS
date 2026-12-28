@@ -31,8 +31,8 @@
 
 use std::collections::BTreeSet;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -160,6 +160,11 @@ impl Admin {
             roles,
             visitor,
         })
+    }
+
+    /// What they get to see of an account.
+    pub(super) fn view(&self, s: &Shared, user: &User) -> UserView {
+        UserView::for_admin(user, &self.roles, s.provider.now())
     }
 
     pub(super) fn tenant(&self) -> iams_core::TenantId {
@@ -308,7 +313,7 @@ impl Admin {
         let mut user = before.clone();
         user.provisioned = source;
         if user.provisioned == before.provisioned {
-            return Ok(Json(UserView::new(&user, s.provider.now())).into_response());
+            return Ok(Json(self.view(s, &user)).into_response());
         }
         user.updated_at = s.provider.now();
         let proof = self.proof(Some(&before), None);
@@ -325,7 +330,7 @@ impl Admin {
             None => format!("took {} away from the system that said so", user.username),
         };
         self.report(s, what).await;
-        Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+        Ok(Json(self.view(s, &user)).into_response())
     }
 
     async fn user_in_tenant(&self, s: &Shared, id: &str) -> Result<User, ApiError> {
@@ -344,23 +349,76 @@ fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
         .map_err(|e| ApiError::bad_request(e.body_text()))
 }
 
+/// Whom to list. With one of these, the answer says whether there are more.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wanted {
+    /// Part of the name, the e-mail address or the display name.
+    search: Option<String>,
+    /// Begin after this username.
+    after: Option<String>,
+    /// At most so many.
+    limit: Option<usize>,
+}
+
+/// So many accounts come at once, if the caller doesn't say.
+const USUAL_PAGE: usize = 50;
+/// So many can.
+const LONGEST_PAGE: usize = 500;
+
+/// Some of the accounts.
+#[derive(Debug, Serialize)]
+struct UserPage {
+    users: Vec<UserView>,
+    /// For `after`, if there are more.
+    more_after: Option<String>,
+}
+
 async fn list_users(
     State(s): State<Shared>,
     Who(visitor): Who,
     credentials: Credentials,
+    wanted: Result<Query<Wanted>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
-    let now = s.provider.now();
-    let users: Vec<UserView> = s
-        .provider
-        .store
-        .list_users(admin.tenant())
-        .await?
+    let Query(wanted) = wanted.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let store = &s.provider.store;
+    let view = |u: &User| admin.view(&s, u);
+    if matches!(
+        wanted,
+        Wanted {
+            search: None,
+            after: None,
+            limit: None
+        }
+    ) {
+        let all = store.list_users(admin.tenant()).await?;
+        return Ok(Json(all.iter().map(view).collect::<Vec<_>>()).into_response());
+    }
+    let most = wanted.limit.unwrap_or(USUAL_PAGE);
+    if !(1..=LONGEST_PAGE).contains(&most) {
+        return Err(ApiError::bad_request(format!(
+            "limit must be between 1 and {LONGEST_PAGE}"
+        )));
+    }
+    let words = [&wanted.search, &wanted.after].map(|w| w.as_deref().unwrap_or_default().trim());
+    if words
         .iter()
-        .map(|u| UserView::new(u, now))
-        .collect();
-    Ok(Json(users).into_response())
+        .any(|w| w.len() > 254 || w.chars().any(char::is_control))
+    {
+        return Err(ApiError::bad_request(
+            "search and after must be at most 254 printable characters",
+        ));
+    }
+    let after = wanted.after.as_ref().map(|_| words[1]);
+    let found = store.find_users(admin.tenant(), words[0], after, most);
+    let found = found.await?;
+    let page = UserPage {
+        users: found.users.iter().map(view).collect(),
+        more_after: found.more_after,
+    };
+    Ok(Json(page).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -443,7 +501,7 @@ async fn create_user(
             .invite(&user, Some(admin.auth.user.id), &admin.visitor)
             .await?;
     let created = Created {
-        user: UserView::new(&user, now),
+        user: admin.view(&s, &user),
         invited,
     };
     Ok((StatusCode::CREATED, Json(created)).into_response())
@@ -524,7 +582,7 @@ async fn disable_user(
     admin
         .report(&s, format!("disabled the account {}", user.username))
         .await;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    Ok(Json(admin.view(&s, &user)).into_response())
 }
 
 async fn enable_user(
@@ -628,7 +686,7 @@ async fn keep_for_emergencies(
     let before = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &before, false)?;
     if before.for_emergencies == for_emergencies {
-        return Ok(Json(UserView::new(&before, s.provider.now())).into_response());
+        return Ok(Json(admin.view(&s, &before)).into_response());
     }
     if for_emergencies && before.provisioned.is_some() {
         return Err(ApiError::bad_request(
@@ -653,7 +711,7 @@ async fn keep_for_emergencies(
         "stopped keeping for emergencies the account"
     };
     admin.report(&s, format!("{what} {}", user.username)).await;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    Ok(Json(admin.view(&s, &user)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -989,7 +1047,7 @@ async fn get_user(
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
     let user = admin.user_in_tenant(&s, &id).await?;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    Ok(Json(admin.view(&s, &user)).into_response())
 }
 
 async fn unlock_user(
@@ -1008,7 +1066,7 @@ async fn unlock_user(
             .event("admin.user_unlocked", Outcome::Success)
             .target(user.id),
     )?;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    Ok(Json(admin.view(&s, &user)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1034,7 +1092,7 @@ async fn set_email(
     admin.require_authority_over(&s, &user, true)?;
     let change = Opening::Email { email };
     if !change.matters_to(&user) {
-        return Ok(Json(UserView::new(&user, s.provider.now())).into_response());
+        return Ok(Json(admin.view(&s, &user)).into_response());
     }
     admin.open_door(&s, &user, change).await
 }
@@ -1095,7 +1153,7 @@ async fn remove_role(
             format!("removed the role {} from {}", role.name, user.username),
         )
         .await;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    Ok(Json(admin.view(&s, &user)).into_response())
 }
 
 #[derive(Debug, Serialize)]

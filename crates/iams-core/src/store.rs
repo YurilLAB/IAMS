@@ -57,6 +57,16 @@ pub enum Redemption<T> {
     Missing,
 }
 
+/// Some of the accounts that somebody has looked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundUsers {
+    /// By name.
+    pub users: Vec<User>,
+    /// The name to go on after, if there may be more: also when nothing of what
+    /// there was is good for `users`.
+    pub more_after: Option<String>,
+}
+
 /// Some of the accounts that nobody uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleUsers {
@@ -182,6 +192,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     ) -> Result<(), StoreError>;
     /// All users of a tenant.
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError>;
+    /// Up to `most` users of a tenant with this `text` in their name, their e-mail
+    /// address or what people read, in capitals or not. By name, starting after
+    /// `after`.
+    async fn find_users(
+        &self,
+        tenant: TenantId,
+        text: &str,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<FoundUsers, StoreError>;
     /// Up to `most` users of all tenants that are [idle](User::is_idle_since)
     /// since `then`, by ID, starting after `after`.
     async fn idle_users(

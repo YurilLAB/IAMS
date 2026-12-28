@@ -49,6 +49,7 @@ mod newest;
 pub mod records;
 mod repeated;
 mod restart;
+mod said;
 pub mod sources;
 pub(crate) mod typed;
 mod unused;
@@ -103,6 +104,11 @@ pub enum Refusal {
     /// The record has changed in the meantime.
     #[error("the record is out of date")]
     Outdated,
+    /// The application has signed that it has shown its user something else. It may have
+    /// a mistake in it, or something on the way has changed the request: a proxy, or
+    /// a server that belongs to somebody else.
+    #[error("the request is not what the application has shown")]
+    NotAsShown,
     /// No server that is still itself asks for this.
     #[error("refused: {0}")]
     Forbidden(String),

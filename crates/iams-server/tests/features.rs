@@ -8,8 +8,10 @@ mod common;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
+use iams_core::model::User;
 use iams_crypto::{Algorithm, SigningKey};
 use iams_mfa::totp;
+use iams_oidc::authority::Proof;
 use serde_json::{Value, json};
 
 fn token_probe() -> Request<Body> {
@@ -788,4 +790,80 @@ async fn an_application_stays_in_its_networks() {
         .filter(|r| r.action == "access.application_elsewhere");
     let from: Vec<_> = alarms.map(|r| r.source_ip.as_deref().unwrap()).collect();
     assert_eq!(from, ["198.51.100.9", "203.0.113.9"]);
+}
+
+/// Large organisations don't load everybody to find one person.
+#[tokio::test]
+async fn administrators_look_for_people_one_page_at_a_time() {
+    let t = setup().await;
+    let admin = access(&sign_in(&t, "admin", "openid iams:admin:users").await);
+    for (name, email, read) in [
+        ("a.one", "one@wiki.example", "First Person"),
+        ("b.two", "two@wiki.example", "Second Person"),
+        ("c.three", "three@shop.example", "Third Person"),
+    ] {
+        let mut user = User::new(t.tenant, name.into(), 1);
+        (user.email, user.display_name) = (Some(email.into()), Some(read.into()));
+        let user = ask(&t.setup).change_user(None, Box::new(user), Proof::Setup);
+        t.store.create_user(*user.unwrap()).await.unwrap();
+    }
+    let look = async |query: &str| {
+        let uri = format!("/admin/v1/users{query}");
+        send(&t, api(Method::GET, &uri, &admin, None)).await
+    };
+    let names = |users: &Value| -> Vec<String> {
+        let users = users.as_array().unwrap().iter();
+        users
+            .map(|u| u["username"].as_str().unwrap().into())
+            .collect()
+    };
+    // As it always was.
+    let all = names(&look("").await.json());
+    assert!(all.len() > 3 && all.is_sorted());
+
+    let r = look("?search=WIKI.example").await.json();
+    assert_eq!(names(&r["users"]), ["a.one", "b.two"]);
+    assert_eq!(r["more_after"], Value::Null);
+    let r = look("?search=person&limit=2").await.json();
+    assert_eq!(names(&r["users"]), ["a.one", "b.two"]);
+    assert_eq!(r["more_after"], "b.two");
+    let r = look("?search=person&limit=2&after=b.two").await.json();
+    assert_eq!(names(&r["users"]), ["c.three"]);
+    assert_eq!(r["more_after"], Value::Null);
+    let r = look("?limit=500").await.json();
+    assert_eq!(names(&r["users"]), all);
+    let r = look("?search=").await.json();
+    assert_eq!(names(&r["users"]), all);
+
+    // What an administrator needs to know about somebody else's roles.
+    let r = look("?search=admin").await.json();
+    let root = &r["users"][0];
+    assert_eq!(root["administrator"], true);
+    let role = root["roles"][0].as_str().unwrap();
+    assert_eq!(root["role_names"][role], "iam-admin");
+    let r = look("?search=a.one").await.json();
+    assert!(r["users"][0].get("administrator").is_none());
+    // It isn't everybody's business.
+    let own = access(&sign_in(&t, "bob", "openid iams:account").await);
+    let me = send(&t, api(Method::GET, "/account/v1/me", &own, None)).await;
+    assert!(me.json().get("role_names").is_none());
+
+    for nonsense in [
+        "?limit=0",
+        "?limit=501",
+        "?limit=many",
+        "?limit=-1",
+        "?serach=x",
+        "?search=%00",
+        "?after=a%0ab",
+        &format!("?search={}", "x".repeat(255)),
+    ] {
+        assert_eq!(
+            look(nonsense).await.status,
+            StatusCode::BAD_REQUEST,
+            "{nonsense}"
+        );
+    }
+    let r = send(&t, api(Method::GET, "/admin/v1/users?search=a", &own, None)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }

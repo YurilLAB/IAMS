@@ -16,8 +16,8 @@ use iams_core::model::{
 use iams_core::password::PasswordHasher;
 use iams_core::policy::LockoutPolicy;
 use iams_core::{
-    Clock, IdleUsers, InstanceMessage, LoginGate, Redemption, RoleId, Store, StoreError, TenantId,
-    UserId,
+    Clock, FoundUsers, IdleUsers, InstanceMessage, LoginGate, Redemption, RoleId, Store,
+    StoreError, TenantId, UserId,
 };
 use iams_crypto::{b64, hash, random};
 use iams_mfa::totp;
@@ -752,6 +752,17 @@ impl Store for Swapped {
         let mut all = self.more.lock().clone();
         all.extend(self.inner.list_users(tenant).await?);
         Ok(all)
+    }
+    async fn find_users(
+        &self,
+        tenant: TenantId,
+        text: &str,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<FoundUsers, StoreError> {
+        let mut found = self.inner.find_users(tenant, text, after, most).await?;
+        found.users.extend(self.more.lock().clone());
+        Ok(found)
     }
     async fn idle_users(
         &self,

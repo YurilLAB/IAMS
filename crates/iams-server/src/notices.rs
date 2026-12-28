@@ -17,8 +17,8 @@ use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
-    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, MESSAGES_MISSING, SOURCE_ELSEWHERE,
-    SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
+    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, MESSAGES_MISSING, NOT_AS_SHOWN,
+    SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -124,6 +124,7 @@ fn weight(record: &Record) -> usize {
         TOO_MANY_LEFT,
         ADMINISTRATOR_LEFT,
         "authz.escalation_blocked",
+        NOT_AS_SHOWN,
         "oauth.code_replay",
         "attack.methods_added",
         "logout.failed",
@@ -161,6 +162,7 @@ fn subject(worst: &Record) -> String {
         "logout.failed" => "somebody may still be signed in to an application",
         "oauth.refresh_reuse" | "oauth.code_replay" => "a sign-in may have been stolen",
         "authz.escalation_blocked" => "an administrator wanted more than they may have",
+        NOT_AS_SHOWN => "somebody may have changed a request on its way",
         "admin.approval_refused" => "an administrator has refused a change",
         "attack.ended" => "the attack is over",
         "attack.methods_added" => "one address has added keys to several accounts",
@@ -389,6 +391,14 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              have themselves.",
             record.actor,
             detail("permission"),
+        ),
+        NOT_AS_SHOWN => format!(
+            "Something else has arrived than {} was shown by the application {}, so it was \
+             refused ({}). Either that application has a mistake in it, or somebody changes \
+             requests on their way: in a proxy, or in the server itself.",
+            record.actor,
+            detail("client_id"),
+            detail("path"),
         ),
         "system.record_refused" if detail("reason").contains("another") => format!(
             "Record {account} in the store ({}) is in the place of another one and is ignored. \

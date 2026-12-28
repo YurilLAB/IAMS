@@ -163,6 +163,10 @@ impl Checks {
             "list_users" | "list_clients" | "list_change_requests" => {
                 arguments(json).map_or(Ok(()), |(tenant,)| self.lists(tenant))
             }
+            "find_users" => {
+                let tenant = arguments(json).map(|(t, ..): (_, Value, Value, Value)| t);
+                tenant.map_or(Ok(()), |tenant| self.lists(tenant))
+            }
             "list_tenants" => Err("read which organisations there are"),
             "idle_users" => {
                 let then = arguments(json).map(|(then, ..): (u64, Value, Value)| then);
@@ -622,7 +626,9 @@ mod tests {
         let tenant = site.tenant.id;
         let lists = ["list_users", "list_clients", "list_change_requests"];
         let can_list = |site: &Site, tenant: TenantId| {
-            let can: Vec<_> = lists.map(|l| site.allows(l, &(tenant,))).into();
+            let mut can: Vec<_> = lists.map(|l| site.allows(l, &(tenant,))).into();
+            let some = (tenant, "a", None::<String>, 1);
+            can.push(site.allows("find_users", &some));
             assert!(can.iter().all(|c| *c == can[0]));
             can[0]
         };

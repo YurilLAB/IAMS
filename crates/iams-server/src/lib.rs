@@ -10,6 +10,7 @@ pub mod checks;
 pub mod config;
 pub mod confine;
 pub mod connections;
+pub mod console;
 pub mod created;
 pub mod errands;
 pub mod fetch;

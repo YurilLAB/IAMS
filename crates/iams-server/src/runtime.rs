@@ -781,6 +781,7 @@ pub async fn build(
     }
     state.admin_budget = (sec.admin_changes_per_hour > 0).then_some(sec.admin_changes_per_hour);
     state.separate_admin = cfg.server.admin_bind.is_some();
+    state.console = cfg.console.as_ref().map(|c| c.url.clone());
     state.bait = sec.bait;
     state.time_zone = time_zone(cfg);
     state.sources = sources;

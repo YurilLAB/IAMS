@@ -36,7 +36,7 @@ Two rules shape the layout:
 
 ## Processes
 
-`iams serve` is three processes on Linux:
+`iams serve` is three processes on Linux, and a [fourth](#the-console) if there is a console:
 
 ```text
              ┌──────────────────────┐  is this password ok? ┌──────────────────────┐
@@ -124,6 +124,37 @@ is still only one thread, gives up the rest, as the other two do
 machine it runs on. When a library starts to need another system call, the tests
 in `tests/isolation.rs` fail, and `strace -f` shows which call returned
 `ENOSYS`.
+
+### The console
+
+With a `[console]` section, there is a fourth process (`iams-server/src/console.rs`):
+
+```text
+             ┌──────────────────────┐
+browser ───► │ console: one page    │   has nothing to do with the other three
+             └──────────────────────┘
+   │ the page signs in like any application, and calls the admin API
+   └───────► server ───► key keeper: is this what the page has signed?
+```
+
+It starts first, before the porter, gets its port and a line with addresses and the names of the
+organisations, and is confined like the server. Afterwards, it can't even write to the
+system's log. When the server ends, so does it. It has to look for that by itself, twice a
+second: the kernel's signal for it doesn't arrive, because a server that is confined can send
+none, not even with its end. Without isolation, and outside Linux, the server hands out the page
+on the same address.
+
+The page (`console/page.js`) is one script without libraries. The browser is told what it is by its
+hash, that it may ask `/token` and `/admin/v1/`, and that no text ever becomes markup (Trusted Types).
+Its application is `iams-console.<slug>`, a public one that takes a sign-in of its own; if the address changes,
+so does its `redirect_uri`, and without a console it has none. The key for its proofs is in the
+IndexedDB of its address and can't be exported. Tokens are in the memory of the tab, one for each
+area, without refresh tokens.
+
+`iams_oidc::authority::said` compares the claim `iams_change` with the change that the authority
+has worked out from the records before and after, and not with the words of the server. A
+difference is no alarm: it takes no break-in, only a mistake in an application or a proxy that
+changes something. It is recorded as `request.not_as_shown`.
 
 ## Who decides who somebody is
 
@@ -846,7 +877,8 @@ A bearer token works for whoever has it. Two things tie a token to its owner:
   for the method, address and token (`iams_crypto::dpop`), and remembers it in
   `seen::Seen` for as long as it could be used again. For changes, the authority
   checks the proof once more by itself: the signed address has to name the record
-  that is being changed, and one proof is good for one record.
+  that is being changed, and one proof is good for one record. If the application has
+  signed [what it has shown](#the-console), that has to be the change.
 - **A network.** The authority writes the network of an administrator into the
   grant and the access token (`net`). The server compares it on every call, the
   authority whenever the token is renewed. A claim and not a session record,

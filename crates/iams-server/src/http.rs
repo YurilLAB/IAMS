@@ -374,6 +374,12 @@ impl From<ProviderError> for ApiError {
         match e {
             ProviderError::Store(s) => s.into(),
             ProviderError::Refused(Refusal::Expired) => Self::login_required(),
+            ProviderError::Refused(Refusal::NotAsShown) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "not_as_shown",
+                "something else has arrived than the application says that it has shown you, so \
+                 nothing was changed; tell whoever looks after IAMS",
+            ),
             ProviderError::Busy => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "busy",

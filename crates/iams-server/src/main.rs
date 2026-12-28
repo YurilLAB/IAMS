@@ -31,6 +31,7 @@ use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation, Sec
 use iams_server::confine::attempts::{Attempt, Service};
 use iams_server::confine::{self, Needs, Role};
 use iams_server::connections::{Connections, Limits};
+use iams_server::console::{self, Settings};
 use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
@@ -71,6 +72,12 @@ enum Command {
         /// behind.
         #[arg(long, hide = true)]
         with_porter: bool,
+    },
+    /// The process that has the administrator console. The server starts it.
+    #[command(hide = true)]
+    Console {
+        /// Who has started it.
+        parent: u32,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -511,6 +518,10 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let token = token.transpose().map_err(|e| e.to_string())?.flatten();
             #[cfg(target_os = "linux")]
             if cfg.server.isolation != Isolation::Off && !with_porter {
+                if let Some((console, settings)) = cfg.console.as_ref().zip(Settings::of(&cfg)) {
+                    let started = console::launch(console::bind(console)?, &settings);
+                    started.map_err(|e| format!("cannot start the console: {e}"))?;
+                }
                 let metrics = metrics.zip(token.as_ref());
                 let Err(e) = iams_server::porter::launch(&config, metrics);
                 tracing::warn!("cannot start a process for connections: {e}");
@@ -523,11 +534,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
         #[cfg(target_os = "linux")]
+        Command::Console { parent } => console::run(parent),
+        #[cfg(target_os = "linux")]
         Command::Porter { config } => {
             iams_server::porter::run(Config::load(&config).map_err(|e| e.to_string())?)
         }
         #[cfg(not(target_os = "linux"))]
-        Command::Keeper | Command::Porter { .. } => Err("only available on Linux".into()),
+        Command::Keeper | Command::Porter { .. } | Command::Console { .. } => {
+            Err("only available on Linux".into())
+        }
         Command::PrepareDatabase { config, role } => {
             let cfg = load(&config)?;
             if cfg.storage.backend != Backend::Postgres {
@@ -1232,10 +1247,12 @@ struct Listeners {
     public: std::net::TcpListener,
     admin: Option<std::net::TcpListener>,
     metrics: Option<(std::net::TcpListener, Option<Token>)>,
+    console: Option<std::net::TcpListener>,
 }
 
-/// Open the ports, which the server can't do any more once it is isolated.
-fn bind(cfg: &Config, metrics_token: Option<Token>) -> Result<Listeners, String> {
+/// Open the ports, which the server can't do any more once it is isolated. Another
+/// process has the console, unless there is none.
+fn bind(cfg: &Config, metrics_token: Option<Token>, alone: bool) -> Result<Listeners, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()
@@ -1251,6 +1268,10 @@ fn bind(cfg: &Config, metrics_token: Option<Token>) -> Result<Listeners, String>
         public: bind(cfg.server.bind)?,
         admin: cfg.server.admin_bind.map(bind).transpose()?,
         metrics: metrics.map(|listener| (listener, metrics_token)),
+        console: match &cfg.console {
+            Some(console) if alone => Some(console::bind(console)?),
+            _ => None,
+        },
     })
 }
 
@@ -1273,7 +1294,7 @@ fn serve(
         );
     }
     let machine = Machine::look();
-    let listeners = bind(&cfg, metrics_token)?;
+    let listeners = bind(&cfg, metrics_token, !with_porter)?;
     let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
     let proxies = cfg.trusted_proxies().map_err(|e| e.to_string())?;
     let database = match cfg.storage.backend {
@@ -1455,6 +1476,7 @@ async fn run_server(
         bind = %cfg.server.bind,
         admin_bind = ?cfg.server.admin_bind,
         metrics_bind = ?cfg.metrics.as_ref().map(|m| m.bind),
+        console = ?cfg.console.as_ref().map(|c| &c.url),
         "IAMS listening"
     );
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -1487,6 +1509,10 @@ async fn run_server(
         Some((listener, app)) => run(listener, app).await,
         None => Ok(()),
     };
+    if let Some((listener, settings)) = listeners.console.zip(Settings::of(&cfg)) {
+        // It has nothing to finish.
+        tokio::spawn(console::serve(listener, settings));
+    }
     let admin = admin.map(|listener| (listener, admin_router(state.clone())));
     let served = tokio::try_join!(
         run(public, router(state.clone())).into_future(),

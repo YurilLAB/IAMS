@@ -31,7 +31,6 @@ use iams_oidc::{SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use serde::Serialize;
 use serde_json::json;
 
-use super::UserView;
 use super::admin::Admin;
 use crate::app::Shared;
 use crate::http::{ApiError, Credentials, Who};
@@ -164,7 +163,7 @@ impl Admin {
         }
         let proof = self.proof(Some(user), given(&change, &self.roles).map(|r| r.id));
         let user = self.make(s, user, &change, proof, None).await?;
-        Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+        Ok(Json(self.view(s, &user)).into_response())
     }
 
     async fn make(
@@ -424,7 +423,7 @@ async fn approve(
         .make(&s, &user, change, proof, Some(&asked_by))
         .await?;
     s.provider.store.delete_change_request(&request.id).await?;
-    Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    Ok(Json(admin.view(&s, &user)).into_response())
 }
 
 /// Say no, or withdraw one's own request.

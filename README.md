@@ -23,6 +23,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
+| **Administrator console** | [In the browser](#administrator-console), also on a phone, from a process and at an address of its own. It signs **what the administrator has seen**, and the key keeper compares that with what arrives. Each area takes a sign-in of its own, for ten minutes, and a copied token is worth nothing |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back. New people are **invited** and choose their own password |
 | **People who come and go** | The system that knows who works there (Entra ID, Okta, an HR system) creates and **switches off accounts through SCIM 2.0**. It gets a token with narrow limits of its own: no roles, no accounts that aren't its own, and not very many switched off at once |
 | **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, quickly or over hours, and reacts within seconds by itself: new browsers then need more than a password and aren't told whether it was right, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
@@ -31,7 +32,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed** |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks, count requests and remember disabled accounts **as one** |
-| **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
+| **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. The administrator console, if there is one, comes from a fourth. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -474,6 +475,12 @@ decoy exactly where a real one used to be, not next to it.
    [what they get then](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
    Don't rely on its e-mails from then on. The key keeper writes the alarm to the
    system's log by itself, so send that log to another machine beforehand.
+5. **If somebody had full control of the machine**, as root, all of this isn't enough. They may
+   have a copy of the master key, and that stays good whatever you change here: with it,
+   they can make accounts that IAMS believes in, wherever they can write to the store. Set
+   IAMS up anew on another machine with a new data folder, and give everybody a new
+   password. A [KMS or HSM](#get-the-master-key-from-a-kms-an-hsm-or-a-vault) keeps the key from
+   being copied with a disk or a backup, but not from root on the running machine.
 
 ### Refuse leaked passwords
 
@@ -627,6 +634,46 @@ will happen to an administrator:
   not even an intruder inside the server can turn a request about one account
   into a change to another. If administrators reach the admin API at an address
   of its own, set `admin_url` to it.
+- **The [console](#administrator-console) does all of that**, and also signs which name,
+  role and address the administrator has seen. Your own tools can do that, too: see
+  [below](#sign-what-somebody-has-seen).
+
+### Administrator console
+
+For organisations that don't write their own tools. It is off until it has an address:
+
+```toml
+[console]
+bind = "127.0.0.1:8484"                  # where the console listens
+url = "https://console.acme.example"     # how administrators reach it
+```
+
+It answers at `https://console.acme.example/acme`, where `acme` is the short name (`slug`) of your
+organisation. Point a name of its own at it in your reverse proxy, with TLS, and let
+only your office or VPN reach that. It can look people up, create accounts and switch them off, help
+people who have lost their phone, give roles for some hours or for good, register applications,
+and approve what [another administrator](#two-administrators-for-what-opens-doors) has asked for.
+It registers itself as an application; you don't have to.
+
+Whatever an administrator does begins on this page, so it is built for the case that something
+else breaks:
+
+- **It has a process of its own** on Linux, which hands out one page, the same to everybody. It
+  doesn't have your settings, can't open files or connections, and nobody signs in to it.
+- **It has an address of its own**, because pages of one address share everything in a browser. The admin
+  API answers scripts from that address and no other.
+- **A copied token is worth nothing.** Tokens belong to a key that the browser keeps and
+  doesn't give away, not even to the page. There is no token that renews others: each area closes
+  after ten minutes and takes a sign-in of its own. (Malicious software on the administrator's
+  computer can still use all of that while they work. Keep that computer for administration, if you can.)
+- **It signs what you see.** Whose name, which role, which address: that goes along with each
+  change, signed with that key. The key keeper compares it with what the server asks for. If the two
+  differ, nothing happens, the audit log says `request.not_as_shown`, and your `security_contacts` hear of it.
+- **What people write stays text.** The browser refuses to make anything else of a name, to
+  run any other script, and to talk to any other address.
+
+It has the rights of whoever has signed in, and no others. All limits [above](#keep-the-parts-of-iams-apart)
+apply. Administrators whose network changes all the time sign in again.
 
 ### Two administrators for what opens doors
 
@@ -1332,6 +1379,11 @@ off people who were there only yesterday.
     somebody has signed out of one browser, an earlier version doesn't let that person in any more, nor does it
     know an application that has got `post_logout_redirect_uris` or `own_sign_in`, so going back to one
     takes the backup of the store.
+58. There is an [administrator console](#administrator-console) in the browser. It is off until there
+    is a `[console]` section, and needs an address of its own. If your firewall or your log
+    collector goes by processes, there is a fourth one then, `iams-console`. Applications that sign their requests
+    can also [sign what somebody has seen](#sign-what-somebody-has-seen). `GET /admin/v1/users` can look for people
+    now. Without parameters, it answers as before, with two more fields: `role_names` and `administrator`.
 
 ### Connect an application
 
@@ -1544,7 +1596,7 @@ Every call needs the area's scope in the token **and** the permission.
 
 | Method & path | Scope | Permission |
 | --- | --- | --- |
-| `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read` |
+| `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read`; [some at a time](#look-for-people) with `?search=`, `?after=` and `?limit=` |
 | `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write`; with `"decoy": true`, the new account is a [decoy](#decoys) |
 | `POST /users/{id}/invite` | `iams:admin:users` | `iams:users:write`; sends another [invitation](#invite-people) to somebody who hasn't chosen a password yet |
 | `PUT /users/{id}/provisioned-by` · `DELETE /users/{id}/provisioned-by` | `iams:admin:users` | `iams:users:write`; [another system](#let-another-system-say-who-works-there) looks after the account, or doesn't any more |
@@ -1564,7 +1616,8 @@ The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
 has entered the right password [during an attack](#when-somebody-attacks) and could not be told
 from the owner; `/unlock` ends that, along with every pause after wrong passwords and codes.
 `provisioned_by` says which other system looks after the account, and whether that says the person has
-left.
+left. `role_names` has the name of each role, and `administrator` says whether one of them opens
+anything in IAMS itself.
 
 With `admin_require_approval`, resetting MFA, changing an address, giving a role and
 enabling an account answer `202` with `{"approval_required": true, "request": {"id",
@@ -1573,10 +1626,42 @@ could approve it.
 
 Refusals say what to do: `mfa_required`, `passkey_required` and `login_required`
 mean sign in again, `too_many_changes` means wait, and `invalid_dpop_proof` that
-the application has to sign its requests.
+the application has to sign its requests. `not_as_shown` means that something else has
+arrived than the application says that it [has shown](#sign-what-somebody-has-seen).
 
 Every action *on* another account also requires the caller to hold all of that
 account's permissions, and nobody can grant a permission they don't hold.
+
+#### Look for people
+
+`GET /users` alone lists everybody. With `?search=`, `?after=` or `?limit=` (1 to 500, otherwise 50),
+the answer is `{"users": [...], "more_after": "matilda"}`: those with the text somewhere in their
+username, name or address, by username. If `more_after` isn't `null`, ask again with it as `after`.
+
+#### Sign what somebody has seen
+
+An application that signs its requests (DPoP) signs the address. That says which account it
+is about, by a number that no administrator has read, and not what is in the request. It
+can add that to the same proof, as the claim `iams_change`:
+
+```json
+{"htm": "POST", "htu": "https://id.acme.example/admin/v1/users/0f…/roles", "ath": "…", "jti": "…", "iat": 1798434250,
+ "iams_change": {"user": "matilda", "role": "helpdesk", "hours": 8}}
+```
+
+Say what was on the screen, not what the API has answered. The key keeper refuses the change if it comes down to anything
+else. Without the claim, everything is as before.
+
+| To | `iams_change` has |
+| --- | --- |
+| change an account | `user` (its username), and what is new: `email`, `role`, `for_emergencies` if it is `true`, `source` for another system. A role for some hours also has `hours`, as in the request, or `until` |
+| create one | `user`, `email`, `name` (what people read), and whichever is `true` of `for_emergencies`, `decoy`, `password` (there is one already) |
+| approve a request | the same as for the change, and `change`: `mfa_reset`, `email`, `role` (with `until` if it ends) or `enable` |
+| create a role | `role`, `permissions` |
+| register an application | `name`, `redirect_uris`, `scopes`, and `public`, `own_sign_in`, `networks`, `backchannel_logout_uri`, `post_logout_redirect_uris` if they are in the request |
+| change one | `name`, and what is new: `networks`, `backchannel_logout_uri`, `post_logout_redirect_uris`, `own_sign_in`. A new secret has only the name |
+
+The order in lists doesn't matter. A change that brings public keys along (`jwks`) can't have this claim.
 
 ### Account API (`/account/v1`, needs the `iams:account` scope)
 
