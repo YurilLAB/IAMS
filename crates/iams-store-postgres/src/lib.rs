@@ -1420,27 +1420,7 @@ impl Store for PostgresStore {
         after: Option<&str>,
         most: usize,
     ) -> Result<Vec<Listed>, StoreError> {
-        // As text, or one row in which somebody has written a word instead of a number
-        // would end it with an error. The text of an ID is in the same order as the ID.
-        let sql = match kind {
-            RecordKind::Account => {
-                "SELECT id::text AS id, data->'card'->>'serial' AS serial,
-                        data->'card'->>'signature' AS signature FROM users
-                 WHERE $1::text IS NULL OR id > $1::uuid ORDER BY users.id LIMIT $2"
-            }
-            RecordKind::Role => {
-                "SELECT id::text AS id, data->'card'->>'serial' AS serial,
-                        data->'card'->>'signature' AS signature FROM roles
-                 WHERE $1::text IS NULL OR id > $1::uuid ORDER BY roles.id LIMIT $2"
-            }
-            RecordKind::Application => {
-                r#"SELECT client_id AS id, data->'card'->>'serial' AS serial,
-                          data->'card'->>'signature' AS signature FROM clients
-                 WHERE $1::text IS NULL OR client_id COLLATE "C" > $1
-                 ORDER BY client_id COLLATE "C" LIMIT $2"#
-            }
-        };
-        let rows = query(sql)
+        let rows = query(list_of(kind))
             .bind(after)
             .bind(i64::try_from(most).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
@@ -1559,6 +1539,38 @@ impl Store for PostgresStore {
     }
 }
 
+/// Everything of this kind that comes after `$1`, or from the start, but no more than `$2`.
+/// As text, or one row in which somebody has written a word instead of a number would end
+/// it with an error. The text of an ID is in the same order as the ID.
+///
+/// PostgreSQL may make one plan for every `$1`. `$1 IS NULL OR id > $1` would then read
+/// everything from the start for each page, so the index gets a condition that is always
+/// there. There can be very many accounts, but not very many applications.
+fn list_of(kind: RecordKind) -> &'static str {
+    match kind {
+        RecordKind::Account => {
+            "SELECT id::text AS id, data->'card'->>'serial' AS serial,
+                    data->'card'->>'signature' AS signature FROM users
+             WHERE id >= COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000')
+               AND ($1::text IS NULL OR id <> $1::uuid)
+             ORDER BY users.id LIMIT $2"
+        }
+        RecordKind::Role => {
+            "SELECT id::text AS id, data->'card'->>'serial' AS serial,
+                    data->'card'->>'signature' AS signature FROM roles
+             WHERE id >= COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000')
+               AND ($1::text IS NULL OR id <> $1::uuid)
+             ORDER BY roles.id LIMIT $2"
+        }
+        RecordKind::Application => {
+            r#"SELECT client_id AS id, data->'card'->>'serial' AS serial,
+                      data->'card'->>'signature' AS signature FROM clients
+             WHERE $1::text IS NULL OR client_id COLLATE "C" > $1
+             ORDER BY client_id COLLATE "C" LIMIT $2"#
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1570,6 +1582,39 @@ mod tests {
         assert!(parts.iter().all(|p| !p.contains(';') && !p.contains("--")));
         assert!(parts[0].starts_with("CREATE TABLE tenants"));
         assert_eq!(statements(MIGRATIONS[2].1).len(), 6);
+    }
+
+    /// Or a list of a million accounts reads half a billion rows.
+    #[tokio::test]
+    async fn no_page_of_a_list_reads_what_came_before() {
+        let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+            eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+            return;
+        };
+        let options = PostgresOptions {
+            schema: Some(format!("t_{}", UserId::generate()).replace('-', "")),
+            max_connections: 1,
+            ..PostgresOptions::default()
+        };
+        let store = PostgresStore::connect(&url, options).await.unwrap();
+        // As if there were many of them.
+        for setting in [
+            "plan_cache_mode = force_generic_plan",
+            "enable_seqscan = off",
+            "enable_bitmapscan = off",
+        ] {
+            let set = format!("SET {setting}");
+            query(&set).execute(&store.pool).await.unwrap();
+        }
+        for kind in [RecordKind::Account, RecordKind::Role] {
+            let explain = format!("EXPLAIN {}", list_of(kind));
+            let explain = query(&explain).bind(None::<&str>).bind(1000_i64);
+            let plan = explain.fetch_all(&store.pool).await.unwrap();
+            let plan: Vec<String> = plan.iter().map(|r| r.try_get(0).unwrap()).collect();
+            let plan = plan.join("\n");
+            assert!(plan.contains("Index Cond: (id >= "), "{plan}");
+            assert!(!plan.contains("Sort"), "{plan}");
+        }
     }
 
     #[test]

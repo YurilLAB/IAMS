@@ -290,6 +290,10 @@ enum BackupCommand {
         /// Go on although a later log says nothing about this backup.
         #[arg(long)]
         not_on_record: bool,
+        /// Keep what is signed with the master key, although the log doesn't say that IAMS
+        /// has done that. Only if you know where all of it comes from.
+        #[arg(long)]
+        keep_unexplained: bool,
     },
 }
 
@@ -1183,6 +1187,7 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
             config,
             backup,
             not_on_record,
+            keep_unexplained,
         } => {
             // Only the caller may be able to read these, not whom the data belongs to.
             let opened = backup.open()?;
@@ -1197,8 +1202,19 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
                         .into(),
                 );
             }
-            let master_key = master_key(&cfg)?;
             let since = backup.intruder_since;
+            let kept = opened.unexplained_but_kept(since);
+            if !kept.is_empty() && !keep_unexplained {
+                return Err(format!(
+                    "nothing was restored: {} are signed with the master key, but the log doesn't \
+                     say that IAMS has done that, and they would count again (see above). Give the \
+                     logs of all other instances with --log. If somebody may have been in, say since \
+                     when with --intruder-since. If you know where all of them come from, run this \
+                     again with --keep-unexplained",
+                    kept.len()
+                ));
+            }
+            let master_key = master_key(&cfg)?;
             print!(
                 "{}",
                 block_on(backup::restore(&opened, &cfg, master_key, since))?

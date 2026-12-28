@@ -346,6 +346,23 @@ impl Machine {
         backup::restore(backup, &self.cfg, FOLDER, Some(since)).await
     }
 
+    /// The master key and what comes from it.
+    fn secrets(&self) -> (Vec<u8>, Secrets) {
+        let key = keystore::existing_master_key(self.data(), &FOLDER).unwrap();
+        (key.to_vec(), Secrets::derive(&key).unwrap())
+    }
+
+    /// Change an account with a copy of the master key.
+    async fn forge(&self, name: &str, change: impl FnOnce(&mut User, &Secrets)) {
+        let mut there = self.contents().await;
+        let secrets = self.secrets().1;
+        let mut user = of(&there, name).clone();
+        change(&mut user, &secrets);
+        user.card = sign(&secrets.records, &user, user.card.serial + 1);
+        there.users = vec![user];
+        self.put(there).await;
+    }
+
     fn log(&self) -> Vec<u8> {
         fs::read(self.data().join("audit.jsonl")).unwrap()
     }
@@ -357,6 +374,14 @@ impl Machine {
     fn count(&self, action: &str) -> usize {
         let all = self.records();
         all.iter().filter(|r| r.action == action).count()
+    }
+}
+
+/// Sign a record as only the authority should.
+fn sign<R: records::Record>(key: &SigningKey, record: &R, serial: u64) -> Card {
+    Card {
+        serial,
+        signature: b64::encode(key.sign(&record.message(serial))),
     }
 }
 
@@ -380,6 +405,11 @@ async fn everything_comes_back() {
             assert!(!made.says.contains(word), "{}", made.says);
         }
         assert!(made.says.contains("can change it: \"alice\""));
+        let records = old.records();
+        let signed = records.iter().filter(|r| r.action == "record.signed");
+        let mut signed: Vec<_> = signed.map(|r| r.details["name"].as_str()).collect();
+        signed.sort_unstable();
+        assert_eq!(signed, ["App", "alice", "bob", "boss", "carol", "reader"]);
         let before = old.contents().await;
         assert_eq!(names(&before), EVERYBODY);
 
@@ -692,15 +722,7 @@ async fn an_intruder_does_not_come_back_with_it() {
 async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
     for site in Site::each() {
         let old = site.running().await;
-        let stolen = fs::read_to_string(old.data().join("master.key")).unwrap();
-        let stolen = keystore::parse_master_key(&stolen).unwrap();
-        let key = Secrets::derive(&stolen).unwrap().records;
-        fn sign<R: records::Record>(key: &SigningKey, record: &R, serial: u64) -> Card {
-            Card {
-                serial,
-                signature: b64::encode(key.sign(&record.message(serial))),
-            }
-        }
+        let key = old.secrets().1.records;
         // Long before anybody noticed anything.
         let then = 1_700_000_000;
         let there = old.contents().await;
@@ -777,6 +799,64 @@ async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
             assert_eq!(of(&now, name).is_active(), is_on, "{name}");
         }
     }
+}
+
+/// Whoever is in a hurry doesn't read every line. So the command ends with an error if
+/// something would come back that nobody can explain.
+#[tokio::test]
+async fn what_nobody_can_explain_only_comes_back_on_request() {
+    let site = Site::new();
+    let old = site.running().await;
+    old.start().await;
+    let first = old.backup().await;
+    old.forge("bob", |u, _| u.email = Some("bob@evil.example".into()))
+        .await;
+    let forged = old.backup_to(&old.path("forged")).await.unwrap();
+    let key = old.path("key");
+    fs::write(&key, &*site.keys[0].to_text()).unwrap();
+    let restore = |made: &Made, args: &[&str]| {
+        let new = site.machine();
+        let settings = new.path("iams.toml");
+        fs::write(&settings, &new.settings).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        command.args(["backup", "restore", "-c"]).arg(settings);
+        command.arg(&made.path).arg("--key").arg(&key).args(args);
+        let done = command.output().unwrap();
+        let says = String::from_utf8(done.stderr).unwrap();
+        assert_eq!(done.status.success(), new.data().exists(), "{says}");
+        (done.status.success(), says)
+    };
+    let (is_done, says) = restore(&first, &[]);
+    assert!(is_done, "{says}");
+    let (is_done, says) = restore(&forged, &[]);
+    assert!(
+        !is_done && says.contains("1 are signed with the master key"),
+        "{says}"
+    );
+    assert!(says.contains("--keep-unexplained"), "{says}");
+    let (is_done, says) = restore(&forged, &["--keep-unexplained"]);
+    assert!(is_done, "{says}");
+    // Then it is switched off.
+    let since = "2100-01-01T00:00:00Z";
+    let (is_done, says) = restore(&forged, &["--intruder-since", since]);
+    assert!(is_done, "{says}");
+
+    // The same with a backup that a later log doesn't have.
+    old.start().await;
+    let log = old.path("log");
+    fs::write(&log, old.log()).unwrap();
+    let other = {
+        let mut packed = Forged::from(&first, &site.keys[0]);
+        packed.about["made_at"] = json!(5);
+        let path = old.path("false.backup");
+        fs::write(&path, packed.lock(&site.keys[0].public())).unwrap();
+        Made { path, ..first }
+    };
+    let log = ["--log", log.to_str().unwrap()];
+    let (is_done, says) = restore(&other, &log);
+    assert!(!is_done && says.contains("says nothing about it"), "{says}");
+    let (is_done, says) = restore(&other, &[&log[..], &["--not-on-record"]].concat());
+    assert!(is_done, "{says}");
 }
 
 /// Rows that somebody else has written count for nothing, and aren't taken along.

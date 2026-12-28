@@ -485,6 +485,19 @@ impl Backup {
         self.longer.len() > self.log.len() && !self.is_on_record()
     }
 
+    /// What is signed with the master key, although the log doesn't say that IAMS has done
+    /// that, and would count again after restoring this with `since`.
+    pub fn unexplained_but_kept(&self, since: Option<u64>) -> Vec<String> {
+        let (genuine, history) = (self.genuine(), self.history());
+        let mut all = history.unexplained(&genuine, None);
+        if since.is_some() {
+            let suspects = history.unexplained(&genuine, since);
+            let suspects: BTreeSet<_> = suspects.iter().map(|f| (f.kind, &*f.id)).collect();
+            all.retain(|f| !suspects.contains(&(f.kind, &*f.id)));
+        }
+        all.iter().map(called).collect()
+    }
+
     fn made(&self) -> impl Iterator<Item = &Record> + Clone {
         let logs = self.others.iter().map(Vec::as_slice);
         let logs = logs.chain([self.newest_log()]).flatten();
@@ -686,11 +699,7 @@ impl Backup {
             );
         }
         if let Some(since) = since {
-            let suspects = history.unexplained(&genuine, Some(since));
-            let suspects: BTreeSet<_> = suspects.iter().map(|f| (f.kind, &*f.id)).collect();
-            let spared = unexplained.iter();
-            let spared = spared.filter(|f| !suspects.contains(&(f.kind, &*f.id)));
-            let spared: Vec<_> = spared.map(called).collect();
+            let spared = self.unexplained_but_kept(Some(since));
             if !spared.is_empty() {
                 let _ = writeln!(
                     says,

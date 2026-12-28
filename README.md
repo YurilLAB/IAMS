@@ -1353,7 +1353,8 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
   with any date they like. IAMS can't tell that it isn't genuine, but the log doesn't have it. With
   `--intruder-since`, those are switched off or left out as well, also if the store had them long before that. If
   you have several instances, pass the logs of all of them, or the changes that were made at the others look the
-  same: then what was there before that time stays, and the command names it.
+  same. `restore` doesn't bring back anything like that unless you say so: it names them, and ends with an error. If
+  you know where all of them come from, add `--keep-unexplained`.
 - **Everybody has to sign in again.**
 - **If there are several instances**, stop all of them first, restore at one of them, and start the others again. What
   is restored is newer to them than anything they remember, so nobody is turned away.
@@ -1650,8 +1651,11 @@ off people who were there only yesterday.
 NN. **IAMS says if accounts have been taken out of the database**, or if it is older than the audit log. If you have
     deleted some there yourself, there is one mail about it after the update. The first start writes into
     the audit log which version of every account, role and application there is (`system.records_found`, one
-    line for each hundred). If somebody had copied your master key by then, that doesn't show what they have
-    done before.
+    line for each hundred): about 1 MB for 10,000 accounts, and 95 MB for a million. The key keeper then
+    takes 250 MB more memory for a million, and 3 MB for 10,000. **What the store has at that moment counts as
+    known**, also if somebody had copied your master key before and made an account of their own. If you aren't sure
+    about that, look at the accounts and roles before the update (`GET /admin/v1/users` and
+    `GET /admin/v1/roles`): is there anybody you don't know, or an administrator who shouldn't be one?
 
 ### Connect an application
 

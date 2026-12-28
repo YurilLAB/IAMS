@@ -1134,10 +1134,14 @@ async fn lists_of_records(s: S) {
     let mut all = [Vec::new(), Vec::new(), Vec::new()];
     let of = [&acme, &globex, &acme, &globex, &acme];
     for (tenant, (n, serial)) in of.into_iter().zip((10..).enumerate()) {
-        let user = User {
+        let mut user = User {
             card: card(serial),
             ..User::new(tenant.id, format!("user{n}"), 1)
         };
+        if n == 0 {
+            // IAMS doesn't make this one, but somebody else may.
+            user.id = UserId::from_slice(&[0; 16]).unwrap();
+        }
         all[0].push((user.id.to_string(), serial));
         s.create_user(user).await.unwrap();
         let role = Role {
