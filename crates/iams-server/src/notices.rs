@@ -16,11 +16,11 @@ use std::time::Duration;
 use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM, ALARM_ELSEWHERE,
-    APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED,
-    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COUNTS, LONG_SILENCE, MESSAGES_MISSING,
-    NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
-    STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
+    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
+    ALARM_ELSEWHERE, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
+    AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COUNTS, LONG_SILENCE,
+    MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
+    SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -108,7 +108,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 37] = [
+const BY_WEIGHT: [&str; 38] = [
     "attack.ended",
     "bait",
     "auth.held_back",
@@ -130,6 +130,7 @@ const BY_WEIGHT: [&str; 37] = [
     "emergency.used",
     BACKUP_OVERDUE,
     LONG_SILENCE,
+    ACCOUNT_ENABLED,
     "system.records_signed",
     AUDIT_LOG_BEGUN,
     BACKUP_RESTORED,
@@ -164,6 +165,7 @@ fn subject(worst: &Record) -> String {
         ALARM_ELSEWHERE => "the server of another instance may have been taken over",
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
+        ACCOUNT_ENABLED => "an account was enabled at the machine",
         AUDIT_LOG_BEGUN => "there is another audit log",
         BACKUP_OVERDUE => "it is time for a backup",
         BACKUP_RESTORED => "a backup was restored",
@@ -469,6 +471,12 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             detail("others"),
             detail("records"),
             date("at"),
+        ),
+        ACCOUNT_ENABLED => format!(
+            "Somebody has enabled the account {:?} ({account}), with `iams enable-account` at the \
+             machine that IAMS runs on. If nobody of yours has done that, somebody has got at that \
+             machine.",
+            detail("username"),
         ),
         BACKUP_RESTORED => format!(
             "IAMS goes on from a backup ({}). Everybody has to sign in again. {} record(s) of it \

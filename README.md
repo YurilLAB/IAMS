@@ -903,6 +903,8 @@ iams enable-account -c iams.toml alice        # --tenant acme, if there are seve
 systemctl start iams
 ```
 
+The `security_contacts` hear of that as soon as IAMS runs again, in case it was somebody else.
+
 Good to know:
 
 - **This is a net, not a procedure.** Disable the account of somebody who leaves on the
@@ -1665,6 +1667,7 @@ NN. **IAMS says if accounts have been taken out of the database**, or if it is o
     known**, also if somebody had copied your master key before and made an account of their own. If you aren't sure
     about that, look at the accounts and roles before the update (`GET /admin/v1/users` and
     `GET /admin/v1/roles`): is there anybody you don't know, or an administrator who shouldn't be one?
+    The `security_contacts` hear of `iams enable-account` from now on.
 
 ### Connect an application
 

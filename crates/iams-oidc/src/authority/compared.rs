@@ -15,6 +15,7 @@ pub use iams_core::store::RecordKind as Kind;
 
 use super::newest::{ELSEWHERE, SIGNED};
 use super::records::{self, Change};
+use crate::defence::ACCOUNT_ENABLED;
 
 /// In the audit log: what people call a record that was signed.
 pub(super) const NAME: &str = "name";
@@ -22,8 +23,6 @@ pub(super) const NAME: &str = "name";
 pub(super) const FINGERPRINT: &str = "fingerprint";
 /// `iams sign-records`, or an update.
 pub const RECORDS_SIGNED: &str = "system.records_signed";
-/// `iams enable-account`.
-pub const ACCOUNT_ENABLED: &str = "system.account_enabled";
 /// Somebody knows that the store lacks what the log says it had: after going on from a
 /// backup, or because they have taken it out themselves. See [`accepted`].
 pub const STORE_ACCEPTED: &str = "system.store_accepted";

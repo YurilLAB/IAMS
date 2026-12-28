@@ -2806,6 +2806,8 @@ fn an_unused_account_is_switched_off_and_can_be_enabled_here() {
     assert!(ok && said.contains("nothing was changed"), "{said}");
     assert_eq!(site.count("system.account_enabled", "success"), 1);
     let running = site.start();
+    // In case it was somebody else.
+    mail("it@acme.example", "enabled the account \"alice\"");
     site.sign_in(PASSWORD, None).unwrap();
     running.stop();
     assert_eq!(site.count("account.unused", "success"), 1);

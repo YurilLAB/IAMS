@@ -32,13 +32,14 @@ use iams_core::{Contents, RoleId, UserId};
 use iams_crypto::{b64, hash};
 
 use super::compared::{
-    ACCOUNT_ENABLED, EVERYTHING, FoundOne, LONGEST_ID, RECORDS_FOUND, STORE_ACCEPTED, Signing, all,
-    found, found_everything, found_in, ids_in, in_lists, seen_in,
+    EVERYTHING, FoundOne, LONGEST_ID, RECORDS_FOUND, STORE_ACCEPTED, Signing, all, found,
+    found_everything, found_in, ids_in, in_lists, seen_in,
 };
 use super::newest::PutBack;
 use super::records::{self, Change};
 use crate::defence::{
-    AFTER_A_RESTART, BACKUP_RESTORED, COUNTS, LONG_SILENCE, RECORDS_GONE, STORE_OLDER,
+    ACCOUNT_ENABLED, AFTER_A_RESTART, BACKUP_RESTORED, COUNTS, LONG_SILENCE, RECORDS_GONE,
+    STORE_OLDER,
 };
 
 /// If the machine stops, what was signed at the last moment may never get there.

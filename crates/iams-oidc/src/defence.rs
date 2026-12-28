@@ -1244,6 +1244,8 @@ pub const TOO_MANY_LEFT: &str = "provisioning.too_many";
 pub const AUDIT_LOG_CUT: &str = "system.audit_log_cut";
 /// There is a new audit log, and the store knows of others.
 pub const AUDIT_LOG_BEGUN: &str = "system.audit_log_begun";
+/// Somebody at the machine has enabled an account, with `iams enable-account`.
+pub const ACCOUNT_ENABLED: &str = "system.account_enabled";
 /// A backup was restored.
 pub const BACKUP_RESTORED: &str = "system.backup_restored";
 /// Nobody has made a backup for longer than the settings say.
@@ -1286,6 +1288,7 @@ pub const BROWSER_SWAPPED: &str = "account.browser_swapped";
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
+    ACCOUNT_ENABLED,
     AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
@@ -1360,7 +1363,9 @@ pub fn kind_of(record: &Record) -> String {
         RECORDS_GONE => and(detail("kind")),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
-        ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT => and(record.target.as_deref()),
+        ACCOUNT_ENABLED | ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT => {
+            and(record.target.as_deref());
+        }
         SOURCE_ELSEWHERE | TOO_MANY_LEFT => and(record.target.as_deref()),
         SOURCE_ENDS => {
             and(record.target.as_deref());

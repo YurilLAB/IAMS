@@ -43,10 +43,11 @@ use iams_oidc::authority::{
     Signed, StoreList,
 };
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS, AUDIT_LOG_BEGUN,
-    AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED,
-    BROWSER_SWAPPED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED,
-    RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
+    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS,
+    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED,
+    BROWSER_CONFIRMED, BROWSER_SWAPPED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN,
+    POLICY_REFUSED, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
+    STORE_OLDER,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -92,7 +93,8 @@ const ITS_OWN: [&str; 9] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 25] = [
+const NOT_FOR_THE_SERVER: [&str; 26] = [
+    ACCOUNT_ENABLED,
     ALARM_ELSEWHERE,
     BACKUP_MADE,
     BACKUP_OVERDUE,
@@ -1115,6 +1117,7 @@ mod tests {
             "record.signed_elsewhere",
             "request.not_as_shown",
             "session.overused",
+            "system.account_enabled",
             "system.backup_made",
             "system.backup_restored",
             "session.refused",

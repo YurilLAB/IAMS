@@ -13,7 +13,9 @@ use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
-use iams_oidc::defence::{BACKUP_RESTORED, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of};
+use iams_oidc::defence::{
+    ACCOUNT_ENABLED, BACKUP_RESTORED, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of,
+};
 use iams_oidc::logout::SignOuts;
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
@@ -39,7 +41,7 @@ pub const RESTORING: &str = "restoring";
 
 /// Records of commands that administrators should hear of. A command tells nobody
 /// itself, so the next start does.
-const BY_COMMANDS: [&str; 2] = [BACKUP_RESTORED, RECORDS_SIGNED];
+const BY_COMMANDS: [&str; 3] = [ACCOUNT_ENABLED, BACKUP_RESTORED, RECORDS_SIGNED];
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
