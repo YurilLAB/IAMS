@@ -1242,8 +1242,9 @@ back_key = "iams-link:..."                # the public key of the back machine
 ```
 
 Start `iams serve -c iams.toml` on the back machine, as always, and
-`iams front -c /etc/iams/front.toml` in front of it (`deploy/iams-front.service`). `bind`, `admin_bind`
-and `[metrics]` in `iams.toml` are addresses of the front machine then.
+`iams front -c /etc/iams/front.toml` in front of it (`deploy/iams-front.service`). `bind`, `admin_bind`,
+`[metrics]` and `[console]` in `iams.toml` are for the front machine then, and the file is still only on the back
+machine: the front gets those settings from there that a server needs, and no others.
 
 - **Somebody with root on the front machine has what an intruder in the server has**, see
   [what that is](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over): they can use what people send
@@ -1260,8 +1261,7 @@ and `[metrics]` in `iams.toml` are addresses of the front machine then.
   machine goes on, and what it knows about attacks stays. Without the back machine, nobody can sign in.
 - Both need the same version of IAMS, Linux, and clocks that agree within a minute. Update the back machine
   first, then the front.
-- The page for administrators (`[console]`) still runs next to the back machine, so its address has to be
-  one of that machine. Each back machine has one front. Several pairs work like [several
+- Each back machine has one front. Several pairs work like [several
   instances](#postgresql): the back machines share a master key, and the front machines have none.
 
 #### If somebody had a whole machine

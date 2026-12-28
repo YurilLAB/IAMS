@@ -464,16 +464,27 @@ mod tests {
         thief.client_auth_cert_resolver = Arc::new(stolen);
         meet(accepts(&front), thief).await.unwrap_err();
         // Nor is coming without any.
-        let nobody = ClientConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Only {
-                peer: back.public(),
-                provider: provider(),
-            }))
-            .with_no_client_auth();
+        let mut nobody = connects(&front, &back);
+        nobody.client_auth_cert_resolver = Arc::new(Nothing);
         meet(accepts(&front), nobody).await.unwrap_err();
+    }
+
+    /// Speaks the language, and shows nothing when it is asked.
+    #[derive(Debug)]
+    struct Nothing;
+
+    impl rustls::client::ResolvesClientCert for Nothing {
+        fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+            None
+        }
+
+        fn only_raw_public_keys(&self) -> bool {
+            true
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
     }
 
     #[test]

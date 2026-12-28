@@ -1828,14 +1828,24 @@ fn a_front_that_comes_back_finds_the_same_key_keeper() {
     assert_eq!(site.count("system.start", "success"), 1);
     assert_eq!(site.count("front.connected", "success"), 2);
     let events = site.events();
-    let gone = events.iter().find(|e| e["action"] == "front.gone").unwrap();
-    assert_ne!(gone["details"]["how"], "as asked");
+    let end = events.iter().find(|e| e["action"] == "front.gone").unwrap();
+    assert_ne!(end["details"]["how"], "as asked");
 
     // Without the other machine, it is of no use to anybody.
     running.signal("-TERM");
     assert!(running.ended().success(), "{}", running.log());
     assert_eq!(front.ended().code(), Some(3), "{}", front.log());
     assert_eq!(site.count("system.stop", "success"), 1);
+
+    // One that gives up waiting leaves nobody behind who would go on.
+    let mut front = site.launch_front("front");
+    front.is_ready("no connection to the back machine yet");
+    let cable = front.process("iams-cable");
+    front.signal("-TERM");
+    front.ended();
+    let since = Instant::now();
+    gone(cable);
+    assert!(since.elapsed() < Duration::from_secs(10));
 }
 
 #[test]

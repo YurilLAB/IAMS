@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iams_core::{Clock, SystemClock};
+use rustix::net::RecvFlags;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::TcpStream;
@@ -192,7 +193,7 @@ pub fn run(file: &Path) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(text)?;
-    let arranged = runtime.block_on(arrange(file));
+    let arranged = runtime.block_on(arrange(file, &line));
     let (welcome, control, lines) = match arranged {
         Ok(arranged) => arranged,
         Err(why) => {
@@ -218,9 +219,18 @@ pub fn run(file: &Path) -> Result<(), String> {
     runtime.block_on(pass_on(line, control, lines, ours))
 }
 
+/// Whether the server is gone. It says nothing before it has its lines.
+fn has_ended(server: &UnixStream) -> bool {
+    let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+    matches!(rustix::net::recv(server, &mut [0; 1], flags), Ok((0, _)))
+}
+
 /// Connect, and get all the lines that a server needs: for keys, for the log, to the
 /// porter, and for passwords.
-async fn arrange(file: &Path) -> Result<(Welcome, Stream, Vec<Stream>), String> {
+async fn arrange(
+    file: &Path,
+    server: &UnixStream,
+) -> Result<(Welcome, Stream, Vec<Stream>), String> {
     let cfg = FrontConfig::load(file)?;
     if !cfg.key_file.exists() {
         return Err(format!(
@@ -252,6 +262,10 @@ async fn arrange(file: &Path) -> Result<(Welcome, Stream, Vec<Stream>), String> 
             has_said_so = true;
         }
         sleep(AGAIN_AFTER).await;
+        if has_ended(server) {
+            // Or this would take the place of the next one.
+            return Err("nobody is waiting for this any more".into());
+        }
     };
     let kinds = [
         What::Keeper(Lane::Keys),
