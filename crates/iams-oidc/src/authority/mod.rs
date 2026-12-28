@@ -61,7 +61,7 @@ pub mod sources;
 pub(crate) mod typed;
 mod unused;
 
-pub use alarms::LONGEST_HOLD_SECS;
+pub use alarms::{LONGEST_HOLD_SECS, held_until};
 pub use browsers::fingerprint as device_fingerprint;
 pub use local::UNREADABLE;
 

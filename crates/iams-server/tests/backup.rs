@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iams_audit::Record;
+use iams_audit::{Event, Outcome, Record};
 use iams_core::model::{Card, ClientKind, Role, User, UserStatus};
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Contents, RoleId, SystemClock};
@@ -15,7 +15,7 @@ use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::{SigningKey, b64, hash, jwt, random};
 use iams_oidc::authority::records::{self, is_genuine};
-use iams_oidc::authority::{Caller, Proof};
+use iams_oidc::authority::{Caller, Proof, Refusal};
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use iams_server::backup::{self, Backup, Made, portable_store};
 use iams_server::config::Config;
@@ -1538,6 +1538,41 @@ async fn an_older_store_is_noticed() {
         assert_eq!(older.unwrap().details["changes"], "2");
         assert_eq!(machine.start().await, [""; 0]);
     }
+}
+
+/// Somebody was in the server, and the machine is given up. What the alarm holds up is
+/// held up at the new one, too, and the command says until when.
+#[tokio::test]
+async fn an_alarm_from_before_still_counts() {
+    let site = Site::new();
+    let machine = site.running().await;
+    let alarm = Event::new("system", "system.keeper_alarm", Outcome::Denied);
+    let alarm = alarm.detail("tried_to", "read the keys");
+    let held = machine.open();
+    held.audit.record(SystemClock.now(), alarm).unwrap();
+    drop(held);
+    let backup = site.open(&machine.backup().await);
+    let hire = async |machine: &Machine| {
+        let held = machine.open();
+        let by = machine.alice(&held, SCOPE_ADMIN_USERS).await;
+        let tenant = machine.contents().await.tenants[0].id;
+        let user = User::new(tenant, "dora".into(), SystemClock.now());
+        held.authority.change_user(None, user.into(), by)
+    };
+    let mut new = site.machine();
+    let says = new.restore(&backup).await.unwrap();
+    let warning = "warning: there was an alarm shortly before, so until ";
+    assert!(says.starts_with(warning), "{says}");
+    assert!(says.contains("alarms_since"), "{says}");
+    assert!(matches!(hire(&new).await, Err(Refusal::Held(_))));
+    new.cfg.security.alarms_since = SystemClock.now() + 1;
+    assert!(hire(&new).await.is_ok());
+
+    // Whoever knows that already hears nothing of it.
+    let mut other = site.machine();
+    other.cfg.security.alarms_since = new.cfg.security.alarms_since;
+    assert_eq!(other.restore(&backup).await.unwrap(), "");
+    assert!(hire(&other).await.is_ok());
 }
 
 /// Backups that have stopped are the usual reason why there is none on the day that

@@ -222,6 +222,12 @@ impl Alarms {
     }
 }
 
+/// Until when administrators can't open a door, if IAMS starts with this log at `now`.
+/// Alarms hold something up for `secs`, and only from `since` on.
+pub fn held_until(log: &[Record], secs: u64, since: u64, now: u64) -> Option<u64> {
+    Alarms::on_record(log, now).held_until(HoldRules { secs, since }, now)
+}
+
 fn is_near(at: u64, now: u64, within: u64) -> bool {
     at.abs_diff(now) < within
 }

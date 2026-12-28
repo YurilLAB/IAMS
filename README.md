@@ -1358,6 +1358,8 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
 - **Everybody has to sign in again.**
 - **If there are several instances**, stop all of them first, restore at one of them, and start the others again. What
   is restored is newer to them than anything they remember, so nobody is turned away.
+- **If there was an alarm** in the last hours before the end, [nobody new gets in](#after-an-alarm-nobody-new-gets-in)
+  at the new place either, and the command says until when. `iams enable-account` works all the same.
 - **If it is interrupted**, run the same command again. IAMS doesn't start with half of a backup.
 - It is on record as `system.backup_restored`, and the `security_contacts` get mail: whoever has the machine could
   otherwise go back to a day on which they still knew a password.

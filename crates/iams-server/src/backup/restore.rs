@@ -10,9 +10,9 @@ use std::path::Path;
 
 use iams_audit::{Event, Outcome};
 use iams_core::{Clock, Contents, Portable, SystemClock};
-use iams_oidc::authority::LocalAuthority;
 use iams_oidc::authority::compared::{self, Kind};
 use iams_oidc::authority::records::is_genuine;
+use iams_oidc::authority::{LocalAuthority, held_until};
 use iams_oidc::defence::BACKUP_RESTORED;
 
 use super::{AUDIT_LOG, Backup, MASTER_KEY, SIGNING, hex, portable_store, sync_folder};
@@ -20,6 +20,7 @@ use crate::config::{Backend, Config};
 use crate::confine::store_dir;
 use crate::keystore::{self, MasterKeyFrom};
 use crate::runtime::{self, KeySettings, RESTORING};
+use crate::when;
 
 /// A new disk has this folder, and nothing in it.
 const LOST_AND_FOUND: &str = "lost+found";
@@ -290,6 +291,15 @@ fn says(backup: &Backup, cfg: &Config, sifted: &Sifted) -> String {
             "warning: there is no administrator who can sign in. Once you are sure of one of \
              them, run `iams enable-account NAME`.\n",
         );
+    }
+    let (log, rules, now) = (backup.newest_log(), &cfg.security, SystemClock.now());
+    if let Some(until) = held_until(log, rules.alarm_hold_secs, rules.alarms_since, now) {
+        says.push_str(&format!(
+            "warning: there was an alarm shortly before, so until {} no administrator can create \
+             an account, give a role or change an application. Once you know what it was, end \
+             that with alarms_since in [security]. `iams enable-account` works all the same.\n",
+            when::describe(until, &runtime::time_zone(cfg)),
+        ));
     }
     says
 }
