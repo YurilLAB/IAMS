@@ -166,7 +166,11 @@ mod tests {
             ("echo oops; exit 3", "has failed: exit status: 3"),
             ("echo oops", "printed something else"),
             ("exit 0", "printed something else"),
-            ("head -c 9000 /dev/zero", "printed something else"),
+            // In one piece: nobody reads all of it, and a second one could fail.
+            (
+                "dd if=/dev/zero bs=9000 count=1 2>/dev/null",
+                "printed something else",
+            ),
         ] {
             let e = master_key(&sh(script)).unwrap_err();
             assert!(e.contains(says) && e.contains("/bin/sh"), "{e}");

@@ -102,7 +102,8 @@ fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         if let Some(t) = ready() {
             return t;
         }
-        assert!(started.elapsed() < Duration::from_secs(30), "no {what}");
+        // On a busy machine, it can take a while until a server listens.
+        assert!(started.elapsed() < Duration::from_secs(120), "no {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
