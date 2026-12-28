@@ -9,10 +9,12 @@ use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome, Record, Sink};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
-use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
+use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock, TenantId};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
 use iams_oidc::authority::compared::RECORDS_SIGNED;
-use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
+use iams_oidc::authority::{
+    Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
+};
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, BACKUP_RESTORED, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of,
 };
@@ -31,7 +33,7 @@ use crate::isolation::Outside;
 use crate::keystore::{MasterKeyFrom, Signs};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
-use crate::policies::{self, ManagedHeader};
+use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::records::{self, Unsigned};
 use crate::sending::Destination;
 use crate::signing::SigningAgent;
@@ -709,16 +711,88 @@ impl Outside {
     }
 }
 
-/// Build the application state from configuration. For `passwords_at_once`, see
+/// What a start finds out, and a server goes by.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Found {
+    sources: Vec<Source>,
+    policies: Vec<(TenantId, PolicySeed)>,
+}
+
+/// Do everything that only a server does which nobody can have reached yet: sign what
+/// an older version has left, and create what the configuration file has. From then on,
+/// key keeper and porter take nobody's word any more.
+async fn set_up(
+    cfg: &Config,
+    held: &Held,
+    raw: &dyn Store,
+    store: &dyn Store,
+    #[cfg(target_os = "linux")] porter: Option<&crate::errands::Client>,
+) -> Result<Found, StartupError> {
+    let now = SystemClock.now();
+    let failed = |e: &dyn std::fmt::Display| StartupError::Other(e.to_string());
+    let authority = held.authority.as_ref();
+    if held.signed == Signed::NewFolder {
+        enter_new_folder(raw, authority, cfg).await?;
+    }
+    if sign_existing(raw, held, now).await? {
+        sign_browsers(raw, held, now).await?;
+    }
+    let target = bootstrap::Target {
+        raw,
+        store,
+        authority,
+        audit: held.audit.as_ref(),
+        again: false,
+    };
+    bootstrap::apply(target, cfg, now).await?;
+    let found = Found {
+        sources: bootstrap::sources(store, authority, cfg).await?,
+        policies: policies::apply(store, authority, cfg, false).await?,
+    };
+    let start = Event::new("system", "system.start", Outcome::Success)
+        .detail("version", env!("CARGO_PKG_VERSION"))
+        .detail("kid", held.keys.active().kid());
+    let recorded = held.audit.record(SystemClock.now(), start);
+    recorded.map_err(|e| failed(&e))?;
+    // Nobody can reach the server yet. This is the last moment for anything
+    // that needs no other reason.
+    authority.open_for_business().map_err(|e| failed(&e))?;
+    #[cfg(target_os = "linux")]
+    if let Some(porter) = porter {
+        let opened = porter.open_for_business().await;
+        opened.map_err(StartupError::Other)?;
+    }
+    Ok(found)
+}
+
+/// The same for a server on another machine, which can't be trusted with it.
+#[cfg(target_os = "linux")]
+pub async fn set_up_for_another(
+    cfg: &Config,
+    held: &Held,
+    outside: Outside,
+) -> Result<(Found, crate::errands::Client), StartupError> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let supplies = outside.open(cfg, &held.audit, &clock).await?;
+    let porter = supplies.porter;
+    let porter = porter.ok_or_else(|| StartupError::Other("there is no porter".into()))?;
+    let (raw, records) = (supplies.store, held.records.clone());
+    let store = GuardedStore::new(raw.clone(), records, held.audit.clone(), clock);
+    let found = set_up(cfg, held, raw.as_ref(), &store, Some(&porter)).await?;
+    Ok((found, porter))
+}
+
+/// Build the application state from configuration, and from what another machine has
+/// `found`, if that has done the rest. For `passwords_at_once`, see
 /// [`crate::hardware::Machine::hashes_at_once`].
 pub async fn build(
     cfg: &Config,
     held: Held,
     outside: Outside,
+    found: Option<Found>,
     passwords_at_once: NonZeroUsize,
 ) -> Result<Running, StartupError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let now = clock.now();
     let Supplies {
         #[cfg(target_os = "linux")]
         porter,
@@ -726,19 +800,6 @@ pub async fn build(
         screen,
         mailer,
     } = outside.open(cfg, &held.audit, &clock).await?;
-    if held.signed == Signed::NewFolder {
-        enter_new_folder(raw.as_ref(), held.authority.as_ref(), cfg).await?;
-    }
-    if sign_existing(raw.as_ref(), &held, now).await? {
-        sign_browsers(raw.as_ref(), &held, now).await?;
-    }
-    let Held {
-        keys,
-        records,
-        authority,
-        audit,
-        ..
-    } = held;
     #[cfg(target_os = "linux")]
     let is_told_here = porter.is_none();
     #[cfg(not(target_os = "linux"))]
@@ -746,25 +807,36 @@ pub async fn build(
     let messenger = (is_told_here && !cfg.server.app_ports.is_empty()).then(|| {
         Messenger::new(
             raw.clone(),
-            records.clone(),
-            Box::new(Here(authority.clone())),
-            audit.clone(),
+            held.records.clone(),
+            Box::new(Here(held.authority.clone())),
+            held.audit.clone(),
             clock.clone(),
         )
     });
     let sign_outs = messenger.clone().map(|m| Arc::new(m) as Arc<dyn SignOuts>);
-    let guarded = GuardedStore::new(raw.clone(), records, audit.clone(), clock.clone());
+    let (records, log) = (held.records.clone(), held.audit.clone());
+    let guarded = GuardedStore::new(raw.clone(), records, log, clock.clone());
     let store: Arc<dyn Store> = Arc::new(guarded.telling(sign_outs));
-    let target = bootstrap::Target {
-        raw: raw.as_ref(),
-        store: store.as_ref(),
-        authority: authority.as_ref(),
-        audit: audit.as_ref(),
-        again: false,
+    let Found { sources, policies } = match found {
+        Some(found) => found,
+        None => {
+            set_up(
+                cfg,
+                &held,
+                raw.as_ref(),
+                store.as_ref(),
+                #[cfg(target_os = "linux")]
+                porter.as_ref(),
+            )
+            .await?
+        }
     };
-    bootstrap::apply(target, cfg, now).await?;
-    let sources = bootstrap::sources(store.as_ref(), authority.as_ref(), cfg).await?;
-    let policies = policies::apply(store.as_ref(), authority.as_ref(), cfg, false).await?;
+    let Held {
+        keys,
+        authority,
+        audit,
+        ..
+    } = held;
 
     let sec = &cfg.security;
     // Secrets of applications take no more than a part of the machine, whoever
@@ -810,23 +882,6 @@ pub async fn build(
         audit,
         config: pc,
     };
-    provider
-        .record(
-            Event::new("system", "system.start", Outcome::Success)
-                .detail("version", env!("CARGO_PKG_VERSION"))
-                .detail("kid", provider.keys.active().kid()),
-        )
-        .map_err(|e| StartupError::Other(e.to_string()))?;
-    // Nobody can reach the server yet. This is the last moment for anything
-    // that needs no other reason.
-    let opened = provider.authority.open_for_business();
-    opened.map_err(|e| StartupError::Other(e.to_string()))?;
-    #[cfg(target_os = "linux")]
-    if let Some(porter) = &porter {
-        let opened = porter.open_for_business().await;
-        opened.map_err(StartupError::Other)?;
-    }
-
     let mut state = AppState::new(provider).with_trusted_proxies(
         cfg.trusted_proxies()
             .map_err(|e| StartupError::Other(e.to_string()))?,
@@ -896,7 +951,7 @@ mod tests {
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
         let one = NonZeroUsize::MIN;
         let (held, _) = open_keys(KeySettings::new(&cfg, MasterKeyFrom::Folder, one)).unwrap();
-        let running = build(&cfg, held, Outside::Here(Box::default()), one).await;
+        let running = build(&cfg, held, Outside::Here(Box::default()), None, one).await;
         let p = running.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);
         assert!(p.breached.is_some(), "online unless switched off");

@@ -37,10 +37,12 @@ This document lists what IAMS defends against, how, and what it currently does
   the store and makes connections. See [below](#if-the-server-itself-is-taken-over).
 - **Porter ↔ key keeper**: the porter reads what other machines answer, so it is not trusted
   with keys, passwords or sign-ins, either.
+- **Front machine ↔ back machine** (if there are two): the one that answers the internet is trusted as little
+  as the server process, whoever is root there, and from its first moment on. They know each other by their keys alone.
 - **Store ↔ IAMS**: the file or database is *not* trusted to say who somebody
   is. Accounts, roles, applications and the browsers that an account knows are signed,
   and count for nothing if somebody else has written or changed them.
-- **Host / data directory**: trusted. Anyone who can read `data/master.key` can
+- **Host / data directory**: trusted, on the machine with the key keeper. Anyone who can read `data/master.key` can
   decrypt sealed secrets, and forge accounts and audit records. With `master_key_command`, that file
   is not there, and the folder alone is worth nothing.
 - **IAMS ↔ KMS or signing agent**: trusted to give out the right key and to sign for nobody else.
@@ -331,7 +333,8 @@ other processes don't listen to it. The browser goes by the headers that come wi
 here. Restart IAMS, which starts it afresh.
 
 What the three processes still share: the machine and its kernel, the user ID and the program file.
-A hole in the kernel gets around all of this. The wall between them is Landlock and seccomp. Without
+A hole in the kernel gets around all of this. Therefore the server can [have a machine of its
+own](#if-a-whole-machine-is-taken-over). The wall between them is Landlock and seccomp. Without
 Landlock, each gets a file system of its own in which the key files don't exist, and the porter can
 connect to every TCP port. Even where the system allows neither, which is common inside containers
 on older kernels, the server can't open files, because seccomp leaves it no way to. The porter could
@@ -343,6 +346,35 @@ tokens of administrators at work.
 With `isolation = "off"`, and outside Linux, the same checks are made, but in
 the same process as everything else: they still hold against somebody who can
 only change the store, not against somebody inside the program.
+
+## If a whole machine is taken over
+
+Which one it is makes all the difference:
+
+| Machine | What somebody with root there has | Tested |
+| --- | --- | --- |
+| Front machine (`iams front`) | What an intruder in the server has, see above, and the key for the connection to the back machine. No master key, no key for anything that is signed or sealed, no password for database or mail, no hash of anybody's password, no path on the other machine, in memory or in files | yes (memory and files searched, with the real programs) |
+| Back machine, or the only one | **Everything**, and because all instances have the same master key, that of every other instance as well. Not: the key for tokens if an HSM has it, what the collector already has, and what only the recovery key opens | - |
+| Collector | Hashes and sizes of records, and when they came. It can't read them, and can't change them unnoticed | yes |
+| Database | What is encrypted and signed. Old versions can be put back, which is [noticed](#known-gaps) in most cases | yes |
+
+What the back machine does about a front machine that may have been taken over:
+
+| Attempt | What stops it | Tested |
+| --- | --- | --- |
+| Doing what only a start may do: signing records without a reason, creating accounts | The back machine does the start itself, and lets the front in when that is over | yes |
+| Sending the key keeper away, so that everything it has counted is forgotten | It doesn't go on the word of a front (`system.keeper_alarm`), and neither do questions that make no sense end it, as they do on one machine | yes |
+| Writing into the audit log that it started, stopped, connected or went | Only the back machine writes that | yes |
+| Being two machines at once, or opening more lines for more guesses | One front at a time, and each line once. A second machine with the same key is on record, and the security contacts hear of it | yes |
+| Ending the porter with something that it can't read | The process at the end of the connection reads the frame of every question before it passes it on | yes |
+| Going on from another machine with the key of the front | Works until the key is replaced in `[back]`, but not at the same time as the real one | yes (the second half) |
+| Strangers who reach the port | TLS 1.3 with one key at each end (RFC 7250), and no other name or authority counts. At most one record a minute, with the number of attempts, so that they can't fill the audit log | yes |
+| Pretending to be the back machine | The front has its public key | yes |
+
+**Noticing it.** On a machine whose kernel somebody else has, nothing that a program finds out can be believed, so IAMS
+doesn't claim to notice that there. What it can do is leave traces elsewhere before that: the
+[collector](ARCHITECTURE.md#the-audit-log-on-another-machine) has each alarm before whoever caused it gets an answer, hears
+within a minute if an instance falls silent, and has contradictions side by side.
 
 ## How this is tested
 
@@ -571,6 +603,14 @@ Tracked in the roadmap:
   last five seconds before somebody ends IAMS by force isn't known anywhere else. With the file
   store, there is no comparison at the start at all. Damage to the last line looks like a record that was cut off, which
   `iams audit verify` mentions. With several instances, each keeps its own audit chain.
+- **The machine with the key keeper is worth everything.** Root there has the master key, which every instance has.
+  There is no command yet to replace it and go on, no trap that shows that somebody uses a copy of it, and no way for one
+  instance to tell the others to stop trusting it. Its memory is kept out of swap and crash dumps, but root can read
+  it. Two machines move the internet away from it. They don't help against somebody who comes from the inside.
+- **Two machines share a line.** Whoever has the front machine can keep the key keeper busy with questions, up to the limits
+  that a server has, and can cut the connection. Then nobody can sign in, which was so before.
+  TLS between the two isn't safe against somebody who records it for a quantum computer; typed passwords in it
+  are encrypted once more, but no better in that respect.
 - **With a collector, some things remain.** What happens in the last second before somebody takes over the
   machine or cuts the connection is on it alone. They can't change that unnoticed, but they can remove it, and then it is
   only known that something is missing, from the next record on. From then on, they can write whatever they

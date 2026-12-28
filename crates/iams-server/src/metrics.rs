@@ -258,6 +258,11 @@ impl Token {
         b64::encode(self.0)
     }
 
+    /// From [`Token::hash`].
+    pub fn of_hash(hash: &str) -> Option<Self> {
+        b64::decode(hash)?.try_into().ok().map(Self)
+    }
+
     /// As configured. `is_set` finds a variable. If this server has a porter, the
     /// one with the token is gone.
     pub fn configured(

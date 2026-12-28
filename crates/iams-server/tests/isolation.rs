@@ -81,6 +81,8 @@ struct Site {
     /// What people type, if that is not the port of this one but that of a load
     /// balancer.
     in_front: Option<u16>,
+    /// The server is on another machine, and connects to this port.
+    back: Option<u16>,
 }
 
 /// Messages, as they were sent.
@@ -89,6 +91,8 @@ type Inbox = Arc<Mutex<Vec<String>>>;
 struct Running {
     child: Child,
     log: PathBuf,
+    /// The one that answers on another machine.
+    front: Option<Box<Running>>,
 }
 
 impl Drop for Running {
@@ -131,6 +135,7 @@ impl Site {
             inbox: Mutex::default(),
             said: Mutex::default(),
             in_front: None,
+            back: None,
         };
         site.folder("");
         site
@@ -171,6 +176,26 @@ impl Site {
         let to = File::create(&path).unwrap();
         iams_core::breached::import(text.as_bytes(), text.len() as u64, to).unwrap();
         path
+    }
+
+    /// The public key of one of the two machines.
+    fn link_key(&self, file: &Path) -> String {
+        let made = self.program(&["link-key"]).arg(file).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        String::from_utf8(made.stdout).unwrap().trim().into()
+    }
+
+    /// Put the server on a machine of its own, which has these two files.
+    fn split(&mut self) {
+        let port = free_port();
+        self.back = Some(port);
+        let (data, front) = (self.folder("data"), self.folder("front"));
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = self.link_key(&front.join("link.key"));
+        self.sections += &format!("\n[back]\nlisten = \"127.0.0.1:{port}\"\nfront = \"{key}\"");
+        let key = self.link_key(&data.join("link.key"));
+        let file = format!("back = \"localhost:{port}\"\nback_key = \"{key}\"");
+        self.file("front/front.toml", file);
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -214,6 +239,12 @@ impl Site {
             hash = hash.unwrap(),
         );
         let config = self.file("iams.toml", config);
+        let mut command = self.program(args);
+        command.arg("-c").arg(config);
+        command
+    }
+
+    fn program(&self, args: &[&str]) -> Command {
         let program = Path::new(env!("CARGO_BIN_EXE_iams"));
         let start = |program: &Path| {
             let Some(files) = self.files else {
@@ -242,7 +273,7 @@ impl Site {
         } else {
             start(program)
         };
-        command.args(args).arg("-c").arg(config);
+        command.args(args);
         let started_in = self.started_in.as_deref().unwrap_or(self.dir.path());
         command.current_dir(started_in).envs(&self.env);
         for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
@@ -274,11 +305,31 @@ impl Site {
 
     fn start(&self) -> Running {
         let mut running = self.launch();
-        wait_for("server", || {
-            assert_eq!(running.child.try_wait().unwrap(), None, "{}", running.log());
-            running.log().contains("IAMS listening").then_some(())
-        });
+        if self.back.is_some() {
+            running.is_ready("waiting for the machine in front");
+            let mut front = self.launch_front("front");
+            front.is_ready("IAMS listening");
+            running.front = Some(front.into());
+        } else {
+            running.is_ready("IAMS listening");
+        }
         running
+    }
+
+    /// The machine that has these files, and nothing else.
+    fn launch_front(&self, folder: &str) -> Running {
+        let folder = self.path(folder);
+        let log = folder.with_extension("log");
+        let to = File::create(&log).unwrap();
+        let mut command = self.program(&["front", "-c", "front.toml"]);
+        command.current_dir(&folder).env_clear();
+        command.stdout(Stdio::null()).stderr(to);
+        let child = self.on_its_kernel(|| command.spawn()).unwrap();
+        Running {
+            child,
+            log,
+            front: None,
+        }
     }
 
     fn launch(&self) -> Running {
@@ -287,7 +338,11 @@ impl Site {
         let mut command = self.command(&["serve"]);
         command.stdout(Stdio::null()).stderr(to);
         let child = self.on_its_kernel(|| command.spawn()).unwrap();
-        Running { child, log }
+        Running {
+            child,
+            log,
+            front: None,
+        }
     }
 
     /// No file may be larger than that, which is what a full disk looks like.
@@ -482,6 +537,13 @@ impl Reply {
 }
 
 impl Running {
+    fn is_ready(&mut self, says: &str) {
+        wait_for("server", || {
+            assert_eq!(self.child.try_wait().unwrap(), None, "{}", self.log());
+            self.log().contains(says).then_some(())
+        });
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(&self.log).unwrap()
     }
@@ -538,6 +600,15 @@ impl Running {
     }
 
     fn stop_after_attacks(mut self) -> String {
+        if let Some(mut front) = self.front.take() {
+            let cable = front.process("iams-cable");
+            front.signal("-TERM");
+            let ended = front.ended();
+            let log = front.log();
+            assert!(ended.success() && !log.contains("panicked at"), "{log}");
+            assert!(!log.contains("ERROR"), "{log}");
+            gone(cable);
+        }
         let [_, others @ ..] = self.processes();
         self.signal("-TERM");
         let ended = self.ended();
@@ -650,9 +721,13 @@ fn pwned_passwords(leaked: &str) -> u16 {
 
 /// Every thread of all three processes has given up what it should.
 fn assert_confined(running: &Running) {
-    for pid in running.processes() {
+    let mut pids = running.processes().to_vec();
+    if let Some(front) = &running.front {
+        pids.extend([front.child.id(), front.process("iams-cable")]);
+    }
+    for pid in pids {
         let threads: Vec<_> = fs::read_dir(format!("/proc/{pid}/task")).unwrap().collect();
-        assert!(threads.len() > 1);
+        assert!(!threads.is_empty());
         for thread in threads {
             let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
             for line in [
@@ -712,7 +787,11 @@ fn a_day_at_work(site: &Site, inbox: &Inbox) -> String {
     assert!(page.ok(), "{link} {}", page.head);
 
     let mut logs = running.stop();
+    assert_eq!(site.count("system.start", "success"), 1);
     assert_eq!(site.count("system.stop", "success"), 1);
+    let has_front = usize::from(site.back.is_some());
+    assert_eq!(site.count("front.connected", "success"), has_front);
+    assert_eq!(site.count("front.gone", "success"), has_front);
 
     // The server passed the passwords on, but could not read them.
     let sent: Vec<_> = site
@@ -945,7 +1024,11 @@ impl Collector {
             assert_eq!(child.try_wait().unwrap(), None, "{}", says());
             TcpStream::connect(("127.0.0.1", self.site.port)).ok()
         });
-        Running { child, log }
+        Running {
+            child,
+            log,
+            front: None,
+        }
     }
 
     /// The audit log of an instance, as it is here, and whether nothing is wrong with it.
@@ -1604,7 +1687,168 @@ fn unique() -> String {
 }
 
 #[test]
+fn everything_works_with_the_server_on_another_machine() {
+    let (smtp, inbox) = mail_server();
+    let pwned = pwned_passwords(LEAKED);
+    let mut site = Site::new(
+        "",
+        &format!(
+            "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
+             breached_passwords_url = \"http://localhost:{pwned}/range/\"\n{}",
+            email(smtp)
+        ),
+    );
+    site.split();
+    a_day_at_work(&site, &inbox);
+    let ends = site
+        .events()
+        .into_iter()
+        .filter(|e| e["action"] == "front.gone");
+    let how: Vec<_> = ends.map(|e| e["details"]["how"].clone()).collect();
+    assert_eq!(how, ["as asked", "as asked"]);
+    // It has written nothing down there.
+    let mut files: Vec<_> = fs::read_dir(site.path("front")).unwrap().collect();
+    files.sort_by_key(|f| f.as_ref().unwrap().file_name());
+    let names = files.into_iter().map(|f| f.unwrap().file_name());
+    assert_eq!(names.collect::<Vec<_>>(), ["front.toml", "link.key"]);
+}
+
+/// Whoever is root there finds the key for the connection, and what a server knows that
+/// somebody has taken over.
+#[test]
+fn a_front_machine_has_nothing_worth_stealing() {
+    let (smtp, _) = mail_server();
+    let mail = email(smtp);
+    let sections = format!("{QUICK}\nnew_browser_code = \"never\"\n{mail}username = \"iams\"");
+    let mut site = Site::new("", &sections);
+    let password = "a password for the mail server";
+    site.env
+        .insert("IAMS_SMTP_PASSWORD".into(), password.into());
+    site.more = "[[tenants.users]]\nusername = \"helen\"\n\
+                 password_hash = \"$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHRzb21l$\
+                 RdescudvJCsgt3ub+b7dWRWJTmaaJObG\"\n"
+        .into();
+    site.split();
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    if !root() {
+        eprintln!("note: skipped, only root can search the memory of the server");
+        return;
+    }
+    let master = fs::read_to_string(site.data().join("master.key")).unwrap();
+    let link = fs::read_to_string(site.path("front/link.key")).unwrap();
+    let secrets = keystore::load_secrets(&site.data(), &MasterKeyFrom::Folder).unwrap();
+    let records = secrets.records.secret_bytes().unwrap();
+    let secrets = [
+        records.to_vec(),
+        secrets.audit_key.to_vec(),
+        secrets.typing.to_vec(),
+        keystore::parse_master_key(&master).unwrap().to_vec(),
+        password.into(),
+        // Of somebody who has not signed in, and what the file is called.
+        b"RdescudvJCsgt3ub".to_vec(),
+        site.data().to_str().unwrap().into(),
+        keystore::parse_master_key(&link).unwrap().to_vec(),
+    ];
+    let front = running.front.as_ref().unwrap();
+    assert_eq!(search(front.child.id(), &secrets), [0; 8]);
+    // Not even the key for the connection, once there is one.
+    assert_eq!(search(front.process("iams-cable"), &secrets), [0; 8]);
+    let keeper = search(running.keeper(), &secrets);
+    assert!(
+        keeper[..3].iter().all(|n| *n > 0),
+        "the search doesn't work"
+    );
+}
+
+/// Everybody who can reach the address can try.
+#[test]
+fn only_the_front_machine_gets_in() {
+    let mut site = Site::new("", QUICK);
+    site.split();
+    let mut running = site.launch();
+    running.is_ready("waiting for the machine in front");
+    let other = site.folder("other");
+    let file = fs::read_to_string(site.path("front/front.toml")).unwrap();
+    site.link_key(&other.join("link.key"));
+    site.file("other/front.toml", &file);
+    let mut refused = site.launch_front("other");
+    assert!(!refused.ended().success());
+    let said = refused.log();
+    assert!(said.contains("doesn't know the key of this one"), "{said}");
+    wait_for("record", || {
+        (site.count("front.refused", "denied") == 1).then_some(())
+    });
+    assert_eq!(site.count("front.connected", "success"), 0);
+
+    // Somebody has put another machine in the place of the one with the keys.
+    let key = site.link_key(&other.join("link.key"));
+    let start = file.split("back_key").next().unwrap();
+    site.file("front/front.toml", format!("{start}back_key = \"{key}\""));
+    let mut refused = site.launch_front("front");
+    assert!(!refused.ended().success());
+    let said = refused.log();
+    assert!(said.contains("another key than back_key says"), "{said}");
+    site.file("front/front.toml", &file);
+
+    // Two machines with the same key can't be there at once, and that is noticed.
+    let mut front = site.launch_front("front");
+    front.is_ready("IAMS listening");
+    let twin = site.folder("twin");
+    fs::copy(site.path("front/link.key"), twin.join("link.key")).unwrap();
+    Site::give_away(&twin.join("link.key"));
+    site.file("twin/front.toml", &file);
+    let twin = site.launch_front("twin");
+    twin.says("another machine with the key of this one is connected");
+    running.says("two machines have the key of the front machine");
+    assert_eq!(site.count("front.connected", "success"), 1);
+    site.sign_in(PASSWORD, None).unwrap();
+    drop(twin);
+    running.front = Some(front.into());
+    running.stop();
+}
+
+/// Otherwise it would be enough to connect once more for another try at everything.
+#[test]
+fn a_front_that_comes_back_finds_the_same_key_keeper() {
+    let mut site = Site::new("", QUICK);
+    site.split();
+    let mut running = site.start();
+    let before = running.processes();
+    let mut front = running.front.take().unwrap();
+    // Somebody pulls the plug.
+    let cable = front.process("iams-cable");
+    front.signal("-KILL");
+    front.ended();
+    gone(cable);
+    let mut front = site.launch_front("front");
+    front.is_ready("IAMS listening");
+    site.sign_in(PASSWORD, None).unwrap();
+    assert_eq!(running.processes(), before);
+    assert_eq!(site.count("system.start", "success"), 1);
+    assert_eq!(site.count("front.connected", "success"), 2);
+    let events = site.events();
+    let gone = events.iter().find(|e| e["action"] == "front.gone").unwrap();
+    assert_ne!(gone["details"]["how"], "as asked");
+
+    // Without the other machine, it is of no use to anybody.
+    running.signal("-TERM");
+    assert!(running.ended().success(), "{}", running.log());
+    assert_eq!(front.ended().code(), Some(3), "{}", front.log());
+    assert_eq!(site.count("system.stop", "success"), 1);
+}
+
+#[test]
 fn everything_works_with_postgres_and_a_local_list() {
+    with_postgres_and_a_local_list(|_| ());
+}
+
+#[test]
+fn everything_works_with_postgres_and_the_server_on_another_machine() {
+    with_postgres_and_a_local_list(Site::split);
+}
+
+fn with_postgres_and_a_local_list(change: impl FnOnce(&mut Site)) {
     let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
         eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
         return;
@@ -1621,6 +1865,7 @@ fn everything_works_with_postgres_and_a_local_list() {
         email(smtp)
     );
     site.env.insert("DB".into(), url);
+    change(&mut site);
     a_day_at_work(&site, &inbox);
     assert!(!site.data().join("store").exists());
 }
@@ -1987,6 +2232,7 @@ fn start_with_a_socket(site: &Site) -> (Running, UnixStream) {
     let running = Running {
         child,
         log: site.file("log", ""),
+        front: None,
     };
     let reader = ours.try_clone().unwrap();
     let mut lines = BufReader::new(reader).lines().map_while(Result::ok);
@@ -2075,6 +2321,7 @@ fn a_full_disk_does_not_break_the_audit_log() {
     let running = Running {
         child,
         log: site.file("log", ""),
+        front: None,
     };
     let audit = site.data().join("audit.jsonl");
     let size = || fs::metadata(&audit).unwrap().len();

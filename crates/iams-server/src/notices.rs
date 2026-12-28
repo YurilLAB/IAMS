@@ -19,8 +19,8 @@ use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
     ALARM_ELSEWHERE, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
     AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
-    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS, LONG_SILENCE,
-    MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
+    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED,
+    LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
     SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
@@ -109,7 +109,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 42] = [
+const BY_WEIGHT: [&str; 43] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -118,6 +118,7 @@ const BY_WEIGHT: [&str; 42] = [
     APPLICATION_ACCESS,
     ADMINISTRATOR_ADDED,
     "attack.started",
+    FRONT_REFUSED,
     SOURCE_ENDS,
     TOO_MANY_LEFT,
     ADMINISTRATOR_LEFT,
@@ -194,6 +195,7 @@ fn subject(worst: &Record) -> String {
         "authz.escalation_blocked" => "an administrator wanted more than they may have",
         NOT_AS_SHOWN => "somebody may have changed a request on its way",
         BROWSER_SWAPPED => "somebody may be using the sign-in of an administrator",
+        FRONT_REFUSED => "another machine wants to be a front of IAMS",
         "admin.approval_refused" => "an administrator has refused a change",
         "attack.ended" => "the attack is over",
         "attack.methods_added" => "one address has added keys to several accounts",
@@ -607,6 +609,14 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              restored from a backup or its key was replaced, that is why. If not, somebody has got \
              at that machine, or answers in its place. What it had before can be compared with \
              what it has now: `iams collector verify` says how.",
+            detail("why"),
+        ),
+        FRONT_REFUSED => format!(
+            "Something at {} has reached the address that is only for the machines in front of \
+             this one, and {}. It got nowhere. If you are setting one of them up, compare the \
+             keys at both ends. If not, somebody is looking around in the network behind them: \
+             no other machine should be able to reach this address.",
+            record.source_ip.as_deref().unwrap_or("an unknown address"),
             detail("why"),
         ),
         MESSAGES_MISSING => format!(

@@ -47,6 +47,7 @@ landlock.workspace = true
 libc.workspace = true
 rustix.workspace = true
 seccompiler.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 iams-store-postgres.workspace = true

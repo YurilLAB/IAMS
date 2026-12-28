@@ -91,6 +91,8 @@ property ships with a test proving it.
   use their sign-in with a key of its own.
 - **v0.3, an audit log outside**: a collector on another machine keeps every record where not even root on
   the server can change it, encrypted, in a Merkle tree with signed states, and notices silence.
+- **v0.3, a machine for the internet**: the server can run where there is no key and no password at all,
+  connected to the rest by one key at each end.
 
 ## Next, in this order
 
@@ -113,6 +115,9 @@ What protects the most people for the least risk comes first.
 - Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM) for whoever wants to search it. The collector is for proving
   what was there.
+- After the loss of a whole machine: a new master key without starting from nothing, and one command that makes all
+  instances stop trusting the old one. Until then also: keys that nobody uses, so that whoever does gives themselves away.
+- Several front machines for one back machine, so that a load balancer doesn't need several copies of the master key.
 - Several collectors at once, and one that sends its state to witnesses by itself (C2SP `tlog-cosignature`).
 - Post-quantum encryption for what goes to the collector.
 - The admin API as a process of its own. The process that faces the internet can

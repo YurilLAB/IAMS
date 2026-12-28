@@ -42,13 +42,14 @@ use iams_server::hibp::{self, DownloadOptions};
 use iams_server::instances::{self, Exchange};
 use iams_server::isolation::{self, Outside};
 use iams_server::keystore::MasterKeyFrom;
+use iams_server::link::LinkKey;
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
 use iams_server::metrics::{self, Token};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
 use iams_server::others::Others;
 use iams_server::records::{self, Unsigned};
-use iams_server::runtime::{Held, KeySettings, StartupError};
+use iams_server::runtime::{Found, Held, KeySettings, StartupError};
 use iams_server::sending::{self, Way};
 use iams_server::{
     admin_router, bootstrap, collector, files, find, keystore, policies, router, runtime, stock,
@@ -88,6 +89,25 @@ enum Command {
     Console {
         /// Who has started it.
         parent: u32,
+    },
+    /// Answer the internet for an IAMS on another machine, which has a section [back] in
+    /// its configuration file. This one has no keys, no database and no mail.
+    Front {
+        /// Its own, small configuration file.
+        #[arg(short, long, default_value = "front.toml")]
+        config: PathBuf,
+    },
+    /// Show the public key of this machine for the connection between a front and a back
+    /// machine, which the other one has to know. Makes the key if there is none.
+    LinkKey {
+        /// The file with the private part.
+        file: PathBuf,
+    },
+    /// The process that has this connection, started by `front`.
+    #[command(hide = true)]
+    Cable {
+        #[arg(short, long)]
+        config: PathBuf,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -707,13 +727,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let token = token.transpose().map_err(|e| e.to_string())?.flatten();
             #[cfg(target_os = "linux")]
             if cfg.server.isolation != Isolation::Off && !with_porter {
-                if let Some((console, settings)) = cfg.console.as_ref().zip(Settings::of(&cfg)) {
-                    let started = console::launch(console::bind(console)?, &settings);
-                    started.map_err(|e| format!("cannot start the console: {e}"))?;
+                if cfg.back.is_none() {
+                    launch_console(&cfg)?;
                 }
                 let metrics = metrics.zip(token.as_ref());
                 let Err(e) = iams_server::porter::launch(&config, metrics);
                 tracing::warn!("cannot start a process for connections: {e}");
+            }
+            if cfg.back.is_some() {
+                return serve_front(&config, &cfg, token.as_ref(), protection, with_porter);
             }
             for problem in files::check(&config, &cfg.server.data_dir) {
                 tracing::warn!("{problem}");
@@ -729,6 +751,17 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         }
         Command::Collector { command } => collector::run(command, shutdown_requested),
         #[cfg(target_os = "linux")]
+        Command::Front { config } => serve_as_front(&config, protection),
+        Command::LinkKey { file } => {
+            let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
+            files::act_for_owner(folder.unwrap_or(Path::new(".")))?;
+            let key = LinkKey::open(&file).map_err(|e| e.to_string())?;
+            println!("{}", key.public());
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::Cable { config } => iams_server::link::front::run(&config),
+        #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
         #[cfg(target_os = "linux")]
         Command::Console { parent } => console::run(parent),
@@ -737,9 +770,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             iams_server::porter::run(Config::load(&config).map_err(|e| e.to_string())?)
         }
         #[cfg(not(target_os = "linux"))]
-        Command::Keeper | Command::Porter { .. } | Command::Console { .. } => {
-            Err("only available on Linux".into())
-        }
+        Command::Keeper
+        | Command::Porter { .. }
+        | Command::Console { .. }
+        | Command::Front { .. }
+        | Command::Cable { .. } => Err("only available on Linux".into()),
         Command::PrepareDatabase { config, role } => {
             let cfg = load(&config)?;
             if cfg.storage.backend != Backend::Postgres {
@@ -1574,12 +1609,126 @@ fn bind(cfg: &Config, metrics_token: Option<Token>, alone: bool) -> Result<Liste
     })
 }
 
-fn serve(
-    cfg: Config,
-    metrics_token: Option<Token>,
+#[cfg(target_os = "linux")]
+fn launch_console(cfg: &Config) -> Result<(), String> {
+    if let Some((console, settings)) = cfg.console.as_ref().zip(Settings::of(cfg)) {
+        let started = console::launch(console::bind(console)?, &settings);
+        started.map_err(|e| format!("cannot start the console: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `iams serve` with a section `[back]`: do the start, and leave the rest to a server on
+/// another machine.
+#[cfg(target_os = "linux")]
+fn serve_front(
+    config: &Path,
+    cfg: &Config,
+    metrics_token: Option<&Token>,
     protection: Protection,
     with_porter: bool,
 ) -> Result<(), String> {
+    use iams_server::link::back::{self, Notes, Workers};
+    use iams_server::link::{key_file, view};
+
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let Some(settings) = cfg.back.as_ref().filter(|_| with_porter) else {
+        return Err("a back machine needs a process for connections, and there is none".into());
+    };
+    warn_of(cfg, protection);
+    let view = std::fs::read_to_string(config).map_err(|e| text(&e))?;
+    let view = view::of(&view).map_err(|e| text(&e))?;
+    let at = settings.listen;
+    let listener = std::net::TcpListener::bind(at);
+    let listener = listener.map_err(|e| format!("cannot bind {at}: {e}"))?;
+    let machine = Machine::look();
+    let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
+    harden::open_more_files();
+    let mut opened = isolation::open(cfg, at_once, true).map_err(|e| text(&e))?;
+    let key = LinkKey::open(&key_file(&cfg.server.data_dir)).map_err(|e| text(&e))?;
+    isolation::enter(cfg, &mut opened).map_err(|e| text(&e))?;
+    let keeper = opened.farewell.keeper().cloned();
+    let keeper = keeper.ok_or("a back machine needs a key keeper, and there is none")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(machine.cores.get())
+        .max_blocking_threads(back::waiting_threads(at_once.get()))
+        .enable_all()
+        .build()
+        .map_err(|e| text(&e))?;
+    let (held, outside) = (opened.held, opened.outside);
+    let served = runtime.block_on(async {
+        let mut asked_to_stop = Box::pin(shutdown_requested());
+        let (found, porter) = tokio::select! {
+            done = runtime::set_up_for_another(cfg, &held, outside) => done.map_err(|e| text(&e))?,
+            () = &mut asked_to_stop => {
+                tracing::info!("asked to stop before the start was complete");
+                return Ok(());
+            }
+        };
+        tracing::info!(
+            issuer = %cfg.server.issuer,
+            listen = %at,
+            key = %key.public(),
+            "waiting for the machine in front of this one"
+        );
+        let notes = Notes {
+            config: view,
+            metrics: metrics_token.map(Token::hash),
+            found,
+        };
+        let workers = (Workers { keeper, porter }, &held);
+        back::serve(
+            listener,
+            &key,
+            settings.front,
+            workers,
+            notes,
+            asked_to_stop,
+        )
+        .await
+    });
+    drop(runtime);
+    drop(opened.farewell);
+    served
+}
+
+/// `iams front`
+#[cfg(target_os = "linux")]
+fn serve_as_front(config: &Path, protection: Protection) -> Result<(), String> {
+    let mut arrived = iams_server::link::front::connect(config)?;
+    let cfg = arrived.cfg;
+    if cfg.server.isolation != Isolation::Off {
+        launch_console(&cfg)?;
+    }
+    warn_of(&cfg, protection);
+    let machine = Machine::look();
+    let listeners = bind(&cfg, arrived.metrics, false)?;
+    let proxies = cfg.trusted_proxies().map_err(|e| e.to_string())?;
+    let limits = Limits::new(harden::open_more_files(), 0, machine.memory, proxies);
+    let mut opened = isolation::from_afar(arrived.held, arrived.porter);
+    isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        builder.worker_threads(machine.cores.get());
+    }
+    let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
+    let server = run_server(
+        cfg,
+        opened.held,
+        (opened.outside, None),
+        Some(arrived.found),
+        listeners,
+        limits,
+        arrived.passwords_at_once,
+    );
+    let result = runtime.block_on(server);
+    arrived.cable.say_goodbye();
+    drop(runtime);
+    result
+}
+
+/// What is not as it should be on this machine.
+fn warn_of(cfg: &Config, protection: Protection) {
     if !cfg.is_https() {
         tracing::warn!("issuer is not HTTPS: development mode only (cookies are not Secure)");
     }
@@ -1592,6 +1741,15 @@ fn serve(
              allow iams to lock it (LimitMEMLOCK=infinity, or --ulimit memlock=-1)"
         );
     }
+}
+
+fn serve(
+    cfg: Config,
+    metrics_token: Option<Token>,
+    protection: Protection,
+    with_porter: bool,
+) -> Result<(), String> {
+    warn_of(&cfg, protection);
     let machine = Machine::look();
     let listeners = bind(&cfg, metrics_token, !with_porter)?;
     let at_once = machine.hashes_at_once(cfg.security.argon2_memory_kib);
@@ -1612,8 +1770,8 @@ fn serve(
     }
     isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
-    let outside = opened.outside;
-    let server = run_server(cfg, opened.held, outside, way, listeners, limits, at_once);
+    let outside = (opened.outside, way);
+    let server = run_server(cfg, opened.held, outside, None, listeners, limits, at_once);
     let result = runtime.block_on(server);
     // In this order: whatever is still going on may have to be recorded.
     drop(runtime);
@@ -1630,8 +1788,8 @@ const LOOK_FOR_UNUSED_EVERY: Duration = Duration::from_secs(60 * 60);
 async fn run_server(
     cfg: Config,
     held: Held,
-    outside: Outside,
-    way: Option<Arc<Way>>,
+    (outside, way): (Outside, Option<Arc<Way>>),
+    found: Option<Found>,
     listeners: Listeners,
     mut limits: Limits,
     passwords_at_once: NonZeroUsize,
@@ -1639,7 +1797,7 @@ async fn run_server(
     let mut asked_to_stop = Box::pin(shutdown_requested());
     let with_porter = !matches!(outside, Outside::Here(_));
     let running = tokio::select! {
-        built = runtime::build(&cfg, held, outside, passwords_at_once) => built.map_err(|e| e.to_string())?,
+        built = runtime::build(&cfg, held, outside, found, passwords_at_once) => built.map_err(|e| e.to_string())?,
         () = &mut asked_to_stop => {
             tracing::info!("asked to stop before the start was complete");
             return Ok(());

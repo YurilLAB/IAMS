@@ -26,6 +26,9 @@ pub struct Opened {
     pub farewell: Farewell,
     #[cfg(target_os = "linux")]
     keeper: Option<keeper::Process>,
+    /// Keys, audit log and store are on another machine.
+    #[cfg(target_os = "linux")]
+    is_front: bool,
     /// What is missing in the separation of the keys.
     gaps: Vec<String>,
 }
@@ -44,6 +47,14 @@ pub enum Outside {
 /// from a crash. Keep it until nothing is left to be recorded.
 #[derive(Debug)]
 pub struct Farewell(#[cfg(target_os = "linux")] Option<keeper::Client>);
+
+#[cfg(target_os = "linux")]
+impl Farewell {
+    /// The connection to the keeper, if there is one.
+    pub fn keeper(&self) -> Option<&keeper::Client> {
+        self.0.as_ref()
+    }
+}
 
 impl Drop for Farewell {
     fn drop(&mut self) {
@@ -76,7 +87,7 @@ pub fn open(
             }
             None => (None, None),
         };
-        match keeper::hire(&settings, for_keeper) {
+        match keeper::hire(&settings, for_keeper, cfg.back.is_some()) {
             Ok(hired) => {
                 // If the next lines fail, this tells the keeper.
                 let farewell = Farewell(Some(hired.client));
@@ -96,6 +107,7 @@ pub fn open(
                     farewell,
                     outside,
                     keeper: Some(hired.process),
+                    is_front: false,
                     gaps,
                 });
             }
@@ -117,8 +129,24 @@ pub fn open(
         outside: Outside::Here(Box::new(runtime::file_store(cfg)?)),
         #[cfg(target_os = "linux")]
         keeper: None,
+        #[cfg(target_os = "linux")]
+        is_front: false,
         gaps,
     })
+}
+
+/// Of a server that has got its connections from another machine (see [`crate::link`]).
+#[cfg(target_os = "linux")]
+pub fn from_afar(held: Held, porter: porter::Hired) -> Opened {
+    Opened {
+        held,
+        outside: Outside::Porter(porter),
+        // The back machine sees for itself when a front goes.
+        farewell: Farewell(None),
+        keeper: None,
+        is_front: true,
+        gaps: Vec::new(),
+    }
 }
 
 /// Connections between keeper and porter: the ends of each.
@@ -178,8 +206,14 @@ pub fn enter(cfg: &Config, opened: &mut Opened) -> Result<(), StartupError> {
                 .to_string(),
         );
     }
+    #[cfg(target_os = "linux")]
+    let is_front = opened.is_front;
+    #[cfg(not(target_os = "linux"))]
+    let is_front = false;
     let outside = Needs::of_porter(cfg);
-    problems.extend(too_close(cfg, &outside));
+    if !is_front {
+        problems.extend(too_close(cfg, &outside));
+    }
     let needs = match &opened.outside {
         Outside::Here(_) => {
             #[cfg(target_os = "linux")]
@@ -211,7 +245,9 @@ pub fn enter(cfg: &Config, opened: &mut Opened) -> Result<(), StartupError> {
         let watched = keeper.watch();
         watched.map_err(|e| StartupError::Other(format!("cannot watch the key keeper: {e}")))?;
     }
-    if problems.is_empty() {
+    if problems.is_empty() && is_front {
+        tracing::info!("the server is isolated, and there are no keys on this machine");
+    } else if problems.is_empty() {
         tracing::info!("the server is isolated and its keys are kept by another process");
     } else if cfg.server.isolation == Isolation::Require {
         return Err(StartupError::Other(format!(

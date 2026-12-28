@@ -201,7 +201,8 @@ fn credential_in(folder: Option<&Path>, required: bool) -> Result<Option<PathBuf
     Ok(path)
 }
 
-fn read_master_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+/// The 32 bytes in a file such as `master.key`.
+pub(crate) fn read_master_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let text = Zeroizing::new(fs::read_to_string(path).map_err(io(path))?);
     parse_master_key(&text)
         .ok_or_else(|| KeystoreError::Invalid(format!("{} is corrupt", path.display())))

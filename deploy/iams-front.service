@@ -1,0 +1,91 @@
+# The server of IAMS on a machine of its own, without any keys. Everything else runs on
+# another one (iams.service there, with a section [back] in iams.toml).
+#
+#   sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin iams
+#   sudo install -m 755 target/release/iams /usr/local/bin/
+#   sudo install -d -o iams -g iams -m 700 /etc/iams
+#   sudo -u iams iams link-key /etc/iams/link.key   # shows what goes into [back]
+#   sudo install -m 640 -g iams front.toml /etc/iams/
+#   sudo install -m 644 deploy/iams-front.service /etc/systemd/system/
+#   sudo systemctl enable --now iams-front
+
+[Unit]
+Description=IAMS identity provider, the part that answers the internet
+Documentation=https://github.com/YurilLAB/IAMS
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/iams front -c /etc/iams/front.toml
+# It ends when it loses the back machine, and has to find it again.
+Restart=on-failure
+RestartSec=5
+
+# A user of its own. There is nothing for it to write.
+User=iams
+Group=iams
+UMask=0077
+
+# Passwords must not reach swap space or crash dumps.
+LimitMEMLOCK=infinity
+LimitCORE=0
+
+# As many connections as IAMS ever takes, and some files.
+LimitNOFILE=16384
+
+# No special powers, now or later. To listen on a port below 1024 without a
+# reverse proxy, set both of these to CAP_NET_BIND_SERVICE and remove
+# PrivateUsers; IAMS gives it up as soon as it is listening.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+
+# The rest of the machine is read-only or not there.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RemoveIPC=yes
+KeyringMode=private
+
+# Only what a network service needs from the kernel, and what IAMS needs to put
+# limits on itself, which then leave it without most of this. They are listed
+# one by one because systemd before 254 doesn't know @sandbox, and would leave
+# IAMS without its limits.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=capset seccomp
+SystemCallFilter=landlock_create_ruleset
+SystemCallFilter=landlock_add_rule
+SystemCallFilter=landlock_restrict_self
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# Kernels older than 5.13, and those without Landlock, limit files this way. If
+# yours has it (iams check-hardware), use "RestrictNamespaces=yes" instead and
+# remove @mount.
+SystemCallFilter=@mount
+RestrictNamespaces=user mnt
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# Whoever takes this machine over shouldn't get to the database, for example. This lets it
+# answer everybody all the same if a reverse proxy on it takes the connections:
+#IPAddressDeny=any
+#IPAddressAllow=localhost 10.0.0.5
+
+[Install]
+WantedBy=multi-user.target

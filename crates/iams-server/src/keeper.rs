@@ -46,9 +46,9 @@ use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS,
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
     AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED,
-    BROWSER_SWAPPED, COLLECTOR_CHANGED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN,
-    POLICY_REFUSED, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
-    STORE_OLDER,
+    BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, LONG_SILENCE,
+    MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_GONE,
+    SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -94,9 +94,17 @@ const ITS_OWN: [&str; 9] = [
     "system.keeper_alarm",
 ];
 
-/// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 30] = [
+/// Events that only the process at the end of the line to other machines knows of.
+const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
+
+/// Events that only the authority or this process can know of, whatever became of
+/// them.
+const NOT_FOR_THE_SERVER: [&str; 34] = [
     ACCOUNT_ENABLED,
+    "system.stop",
+    FRONT_CONNECTED,
+    FRONT_GONE,
+    FRONT_REFUSED,
     ALARM_ELSEWHERE,
     BACKUP_MADE,
     BACKUP_OVERDUE,
@@ -130,9 +138,8 @@ const NOT_FOR_THE_SERVER: [&str; 30] = [
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Question {
-    /// Asked once, before the server listens to anybody. Says whether there is a
-    /// porter.
-    Start(Box<KeySettings>, bool),
+    /// Asked once, before the server listens to anybody. Says who else there is.
+    Start(Box<KeySettings>, Around),
     Ask(Box<Ask>),
     Record(Event),
     /// Only from the porter: the server wants something that it has no business
@@ -174,6 +181,16 @@ enum Question {
     Goodbye,
 }
 
+/// Who else there is.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Around {
+    /// A porter.
+    porter: bool,
+    /// The server is on another machine (see [`crate::link`]). It gets the lines of the
+    /// process that has started this one, as soon as that has nothing left to set up.
+    front: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Answer {
     Started(Started),
@@ -198,8 +215,9 @@ enum Answer {
     Refused,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Started {
+/// What a server has to know of the keeper.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Started {
     active: Value,
     retired: Vec<Value>,
     records: Value,
@@ -207,14 +225,33 @@ struct Started {
     gaps: Vec<String>,
 }
 
+impl Started {
+    /// What to tell a server on another machine.
+    pub(crate) fn of(held: &Held) -> Self {
+        let jwk = |key: &VerifyingKey| key.jwk().clone();
+        Self {
+            active: jwk(held.keys.active().verifying_key()),
+            retired: held.keys.retired().iter().map(jwk).collect(),
+            records: jwk(&held.records),
+            signed: held.signed,
+            gaps: Vec::new(),
+        }
+    }
+}
+
 pub(crate) fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
     let json = Zeroizing::new(serde_json::to_vec(message)?);
-    let len = u32::try_from(json.len()).ok().filter(|n| *n <= MAX_MESSAGE);
+    send_bytes(stream, &json, MAX_MESSAGE)
+}
+
+/// The same, whatever is in it.
+pub(crate) fn send_bytes(stream: &mut UnixStream, json: &[u8], longest: u32) -> io::Result<()> {
+    let len = u32::try_from(json.len()).ok().filter(|n| *n <= longest);
     let len = len.ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "message too long"))?;
     // In one piece, or the other side wakes up twice.
     let mut frame = Zeroizing::new(Vec::with_capacity(json.len() + 4));
     frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(&json);
+    frame.extend_from_slice(json);
     stream.write_all(&frame)
 }
 
@@ -222,6 +259,15 @@ pub(crate) fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Res
 pub(crate) fn receive<T: for<'a> Deserialize<'a>>(
     stream: &mut UnixStream,
 ) -> io::Result<Option<T>> {
+    let json = receive_bytes(stream, MAX_MESSAGE)?;
+    Ok(json.map(|json| serde_json::from_slice(&json)).transpose()?)
+}
+
+/// The same, whatever is in it.
+pub(crate) fn receive_bytes(
+    stream: &mut UnixStream,
+    longest: u32,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut len = [0; 4];
     match stream.read_exact(&mut len) {
         Ok(()) => {}
@@ -236,12 +282,12 @@ pub(crate) fn receive<T: for<'a> Deserialize<'a>>(
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(len);
-    if len > MAX_MESSAGE {
+    if len > longest {
         return Err(io::Error::new(ErrorKind::InvalidData, "message too long"));
     }
     let mut json = Zeroizing::new(vec![0; len as usize]);
     stream.read_exact(&mut json)?;
-    Ok(Some(serde_json::from_slice(&json)?))
+    Ok(Some(json))
 }
 
 /// Give the other side these connections, too.
@@ -303,10 +349,21 @@ impl Line {
     }
 }
 
+/// Pass on a question that somebody else has asked, and get the answer for them.
+fn pass_on_question(stream: &mut UnixStream, question: &[u8]) -> Zeroizing<Vec<u8>> {
+    let asked = send_bytes(stream, question, MAX_MESSAGE);
+    match asked.and_then(|()| receive_bytes(stream, MAX_MESSAGE)) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => lost(KEEPER, "it has ended"),
+        Err(e) => lost(KEEPER, &e.to_string()),
+    }
+}
+
 /// Connections for hard questions, one for each that the keeper works on at the
 /// same time. The others wait.
 #[derive(Debug)]
 struct Lines {
+    all: usize,
     free: Mutex<Vec<UnixStream>>,
     one_is_free: Condvar,
 }
@@ -314,12 +371,18 @@ struct Lines {
 impl Lines {
     fn new(all: Vec<UnixStream>) -> Self {
         Self {
+            all: all.len(),
             free: Mutex::new(all),
             one_is_free: Condvar::new(),
         }
     }
 
     fn ask(&self, question: &Question) -> Answer {
+        self.with_one(|line| ask(line, question))
+    }
+
+    /// Use the next one that is free.
+    fn with_one<T>(&self, work: impl FnOnce(&mut UnixStream) -> T) -> T {
         let mut line = {
             let mut free = self.free.lock();
             loop {
@@ -329,7 +392,7 @@ impl Lines {
                 }
             }
         };
-        let answer = ask(&mut line, question);
+        let answer = work(&mut line);
         self.free.lock().push(line);
         self.one_is_free.notify_one();
         answer
@@ -363,7 +426,20 @@ pub struct Client {
     keys: Arc<Line>,
     passwords: Arc<Lines>,
     log: Arc<Line>,
+    /// The others are for a server on another machine. This one isn't.
+    own: Option<Reporter>,
     leaving: Arc<AtomicBool>,
+}
+
+/// Which of its lines to the keeper a server uses for a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Lane {
+    /// The one for keys.
+    Keys,
+    /// One of those for passwords.
+    Passwords,
+    /// The one for the audit log.
+    Log,
 }
 
 /// The process of a keeper.
@@ -406,8 +482,14 @@ pub struct Porter {
     pub line: UnixStream,
 }
 
-/// Start the keeper of this program, and have it open the keys and the log.
-pub fn hire(settings: &KeySettings, porter: Option<Porter>) -> Result<Hired, HireError> {
+/// Start the keeper of this program, and have it open the keys and the log. If there is
+/// a machine in front of this one, the caller is only the server until it has set up
+/// everything.
+pub fn hire(
+    settings: &KeySettings,
+    porter: Option<Porter>,
+    has_front: bool,
+) -> Result<Hired, HireError> {
     let pair = || -> io::Result<(UnixStream, Stdio)> {
         let (ours, theirs) = UnixStream::pair()?;
         Ok((ours, OwnedFd::from(theirs).into()))
@@ -430,7 +512,11 @@ pub fn hire(settings: &KeySettings, porter: Option<Porter>) -> Result<Hired, Hir
     // Closes our copies of its ends, or we would not notice when it is gone.
     drop(command);
 
-    let start = Question::Start(Box::new(settings.clone()), porter.is_some());
+    let around = Around {
+        porter: porter.is_some(),
+        front: has_front,
+    };
+    let start = Question::Start(Box::new(settings.clone()), around);
     send(&mut keys, &start)?;
     let at_once = settings.hashing.at_once.get().min(MOST_LINES);
     let (passwords, theirs) = (0..at_once)
@@ -438,11 +524,14 @@ pub fn hire(settings: &KeySettings, porter: Option<Porter>) -> Result<Hired, Hir
         .collect::<io::Result<(Vec<_>, Vec<_>)>>()?;
     let (from_us, output) = io::pipe()?;
     let (passed_on, done) = UnixStream::pair()?;
+    let own = has_front.then(UnixStream::pair).transpose()?;
+    let (own, of_the_back) = own.unzip();
     let theirs = theirs.into_iter().map(OwnedFd::from);
     let of_porter = porter.map(|p| [p.output.into(), p.line.into()]);
     let theirs: Vec<_> = [from_us.into(), done.into()]
         .into_iter()
         .chain(of_porter.into_iter().flatten())
+        .chain(of_the_back.map(OwnedFd::from))
         .chain(theirs)
         .collect();
     pass_on(&keys, &theirs)?;
@@ -454,7 +543,7 @@ pub fn hire(settings: &KeySettings, porter: Option<Porter>) -> Result<Hired, Hir
         _ => return Err(io::Error::other("it ended early").into()),
     };
     output::redirect(&output, passed_on)?;
-    for stream in passwords.iter().chain([&keys, &log]) {
+    for stream in passwords.iter().chain([&keys, &log]).chain(&own) {
         stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
     }
@@ -462,22 +551,11 @@ pub fn hire(settings: &KeySettings, porter: Option<Porter>) -> Result<Hired, Hir
         keys: Arc::new(Line(Mutex::new(keys))),
         passwords: Arc::new(Lines::new(passwords)),
         log: Arc::new(Line(Mutex::new(log))),
+        own: own.map(Reporter::new),
         leaving: Arc::default(),
     };
-    let public = |jwk: &Value| {
-        VerifyingKey::from_jwk(jwk).map_err(|e| HireError::Startup(format!("signing key: {e}")))
-    };
-    let active = SigningKey::held_elsewhere(public(&started.active)?);
-    let retired = started.retired.iter().map(public);
-    let keys = KeyRing::with_retired(active, retired.collect::<Result<_, _>>()?);
     Ok(Hired {
-        held: Held {
-            keys: Arc::new(keys),
-            records: public(&started.records)?,
-            authority: Arc::new(client.clone()),
-            audit: Arc::new(AuditLog::held_elsewhere(Box::new(client.clone()))),
-            signed: started.signed,
-        },
+        held: client.held(&started).map_err(HireError::Startup)?,
         process: Process {
             child,
             leaving: client.leaving.clone(),
@@ -507,11 +585,68 @@ impl Process {
 }
 
 impl Client {
+    /// Of a server that has got these lines to the keeper of another machine.
+    pub(crate) fn from_afar(
+        keys: UnixStream,
+        log: UnixStream,
+        passwords: Vec<UnixStream>,
+    ) -> io::Result<Self> {
+        for stream in passwords.iter().chain([&keys, &log]) {
+            stream.set_read_timeout(Some(PATIENCE))?;
+            stream.set_write_timeout(Some(PATIENCE))?;
+        }
+        Ok(Self {
+            keys: Arc::new(Line(Mutex::new(keys))),
+            passwords: Arc::new(Lines::new(passwords)),
+            log: Arc::new(Line(Mutex::new(log))),
+            own: None,
+            leaving: Arc::default(),
+        })
+    }
+
+    /// What a server may have that asks here.
+    pub(crate) fn held(&self, started: &Started) -> Result<Held, String> {
+        let public =
+            |jwk: &Value| VerifyingKey::from_jwk(jwk).map_err(|e| format!("signing key: {e}"));
+        let active = SigningKey::held_elsewhere(public(&started.active)?);
+        let retired = started.retired.iter().map(public);
+        let keys = KeyRing::with_retired(active, retired.collect::<Result<_, _>>()?);
+        Ok(Held {
+            keys: Arc::new(keys),
+            records: public(&started.records)?,
+            authority: Arc::new(self.clone()),
+            audit: Arc::new(AuditLog::held_elsewhere(Box::new(self.clone()))),
+            signed: started.signed,
+        })
+    }
+
     /// Tell the keeper that the server ends because it was asked to. Nothing
     /// can be signed or recorded afterwards.
     pub fn goodbye(&self) {
         self.leaving.store(true, Ordering::SeqCst);
-        self.log.ask(&Question::Goodbye);
+        let line = self.own.as_ref().map_or(&self.log, |own| &own.0);
+        line.ask(&Question::Goodbye);
+    }
+
+    /// What this process itself has to say, if the server is on another machine.
+    pub(crate) fn own(&self) -> Option<&Reporter> {
+        self.own.as_ref()
+    }
+
+    /// How many hard questions the keeper works on at the same time.
+    pub(crate) fn hard_at_once(&self) -> usize {
+        self.passwords.all
+    }
+
+    /// Ask what a server on another machine wants to know. Nobody has looked at it, and
+    /// this waits for the answer.
+    pub(crate) fn pass_on(&self, lane: Lane, question: &[u8]) -> Zeroizing<Vec<u8>> {
+        let ask = |line: &mut UnixStream| pass_on_question(line, question);
+        match lane {
+            Lane::Keys => ask(&mut self.keys.0.lock()),
+            Lane::Log => ask(&mut self.log.0.lock()),
+            Lane::Passwords => self.passwords.with_one(ask),
+        }
     }
 }
 
@@ -697,10 +832,25 @@ struct Keeper {
     closed: AtomicBool,
     /// It has ended, and that is on record.
     over: AtomicBool,
+    /// Who has the other ends of the lines.
+    front: Front,
     /// There is one.
     has_porter: AtomicBool,
     /// For the porter, until that has it.
     mail_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
+}
+
+/// Whether the server is on another machine, and has been let in.
+#[derive(Debug, Default)]
+struct Front {
+    expected: AtomicBool,
+    let_in: AtomicBool,
+}
+
+impl Front {
+    fn is_in(&self) -> bool {
+        self.expected.load(Ordering::SeqCst) && self.let_in.load(Ordering::SeqCst)
+    }
 }
 
 /// The life of a keeper process: `iams keeper`, which only `iams serve` starts.
@@ -711,8 +861,8 @@ pub fn run() -> Result<(), String> {
     let line = |fd: io::Result<OwnedFd>| fd.map(UnixStream::from).map_err(text);
     let mut keys = line(io::stdin().as_fd().try_clone_to_owned())?;
     let mut log = line(io::stdout().as_fd().try_clone_to_owned())?;
-    let (settings, has_porter) = match receive(&mut keys) {
-        Ok(Some(Question::Start(settings, has_porter))) => (settings, has_porter),
+    let (settings, around) = match receive(&mut keys) {
+        Ok(Some(Question::Start(settings, around))) => (settings, around),
         _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
     };
     let mut passed = take_over(&keys).map_err(text)?.into_iter();
@@ -722,7 +872,7 @@ pub fn run() -> Result<(), String> {
     // Not the one that the rest of this process uses, which would have to wait
     // while a line of the server is being written.
     let system_log = File::from(io::stderr().as_fd().try_clone_to_owned().map_err(text)?);
-    let porter = if has_porter {
+    let porter = if around.porter {
         let (Some(output), Some(line)) = (passed.next(), passed.next()) else {
             return Err("the server has not passed on its porter".into());
         };
@@ -731,12 +881,14 @@ pub fn run() -> Result<(), String> {
     } else {
         None
     };
+    let of_the_back = around.front.then(|| passed.next()).flatten();
     ignore_signals()?;
 
     let ready = Keeper::open(*settings).and_then(|keeper| {
-        if has_porter {
+        if around.porter {
             keeper.expect_porter();
         }
+        keeper.front.expected.store(around.front, Ordering::SeqCst);
         let limits = confine::confine(&Needs::of_keeper()).map_err(StartupError::Other)?;
         Ok((Arc::new(keeper), limits))
     });
@@ -770,6 +922,19 @@ pub fn run() -> Result<(), String> {
         }
         None => None,
     };
+    if let Some(mut line) = of_the_back.map(UnixStream::from) {
+        let keeper = keeper.clone();
+        std::thread::Builder::new()
+            .name("keeper-back".into())
+            .spawn(move || {
+                while let Ok(Some(question)) = receive(&mut line) {
+                    if send(&mut line, &keeper.answer_back(question)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(text)?;
+    }
     for mut line in passed.map(UnixStream::from) {
         let keeper = keeper.clone();
         std::thread::Builder::new()
@@ -857,6 +1022,7 @@ impl Keeper {
             in_use: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             over: AtomicBool::new(false),
+            front: Front::default(),
             has_porter: AtomicBool::new(false),
             mail_key: Mutex::default(),
         })
@@ -872,25 +1038,26 @@ impl Keeper {
     }
 
     fn introduce(&self, limits: &Confinement) -> Started {
-        let jwk = |key: &VerifyingKey| key.jwk().clone();
-        let keys = &self.held.keys;
         Started {
-            active: jwk(keys.active().verifying_key()),
-            retired: keys.retired().iter().map(jwk).collect(),
-            records: jwk(&self.held.records),
-            signed: self.held.signed,
             gaps: limits.gaps().into_iter().map(str::to_string).collect(),
+            ..Started::of(&self.held)
         }
     }
 
     /// Answer until the server is gone.
     fn serve(&self, stream: &mut UnixStream) {
-        // Anything unreadable ends the conversation, and with it the server.
-        while let Ok(Some(question)) = receive(stream) {
-            if self.closed.load(Ordering::SeqCst) {
-                break;
-            }
-            let answer = self.answer(question);
+        while let Ok(Some(json)) = receive_bytes(stream, MAX_MESSAGE) {
+            let answer = match serde_json::from_slice(&json) {
+                Ok(question) if !self.closed.load(Ordering::SeqCst) => self.answer(question),
+                // On another machine, this would do nothing to an intruder, and keep the
+                // others out.
+                Err(_) if self.front.is_in() => {
+                    self.authority.alarm("confuse the key keeper");
+                    Answer::Refused
+                }
+                // Anything unreadable ends the conversation, and with it the server.
+                _ => break,
+            };
             if self.has_porter.load(Ordering::SeqCst) {
                 // Whoever has caused an alarm shouldn't get any further before it is gone.
                 self.authority.let_alarms_go_first();
@@ -909,6 +1076,37 @@ impl Keeper {
         }
         self.over.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// The process that a machine in front of this one connects to. It knows who that
+    /// is, and that is all it has to say.
+    fn answer_back(&self, question: Question) -> Answer {
+        match question {
+            Question::Record(event) if OF_THE_BACK.contains(&event.action.as_str()) => {
+                self.record(event)
+            }
+            Question::Alarm(tried_to) => {
+                self.authority.alarm(&tried_to);
+                Answer::Goodbye
+            }
+            Question::Goodbye => self.farewell(),
+            _ => {
+                self.authority.alarm("do more than pass on questions");
+                Answer::Refused
+            }
+        }
+    }
+
+    /// The server ends as it should.
+    fn farewell(&self) -> Answer {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.authority.ask(Ask::SayGoodbye {});
+        // Before answering: in a container, the end of the server is the end of every
+        // other process.
+        match self.record_stop(Outcome::Success, "as asked", SystemClock.now()) {
+            Ok(()) => Answer::Goodbye,
+            Err(e) => Answer::Failed(e.to_string()),
+        }
     }
 
     /// The porter only talks to other machines, some of which may be up to
@@ -1000,7 +1198,6 @@ impl Keeper {
     }
 
     fn answer(&self, question: Question) -> Answer {
-        let now = SystemClock.now();
         match question {
             Question::Ask(ask) => {
                 if let Some(tried_to) = only_for_a_porter(&ask)
@@ -1009,7 +1206,13 @@ impl Keeper {
                     self.authority.alarm(tried_to);
                     return Answer::Refused;
                 }
-                Answer::Reply(Box::new(self.authority.ask(*ask)))
+                // Whoever asks next may be on another machine.
+                let opens = matches!(*ask, Ask::Open {});
+                let reply = self.authority.ask(*ask);
+                if opens && reply.is_ok() {
+                    self.front.let_in.store(true, Ordering::SeqCst);
+                }
+                Answer::Reply(Box::new(reply))
             }
             Question::Record(event) => {
                 // Would accuse somebody, bury the real one, or be believed after the
@@ -1019,25 +1222,23 @@ impl Keeper {
                         && ITS_OWN.contains(&event.action.as_str());
                 let of_the_porter = self.has_porter.load(Ordering::SeqCst)
                     && OF_THE_PORTER.contains(&event.action.as_str());
-                if its_own || of_the_porter {
+                // The one start that there was is on record already.
+                let is_start = event.action == "system.start";
+                if its_own || of_the_porter || is_start && self.front.is_in() {
                     self.authority.alarm("record what did not happen");
                     return Answer::Refused;
                 }
-                if event.action == "system.start" {
+                if is_start {
                     self.in_use.store(true, Ordering::SeqCst);
                 }
                 self.record(event)
             }
-            Question::Goodbye => {
-                self.closed.store(true, Ordering::SeqCst);
-                let _ = self.authority.ask(Ask::SayGoodbye {});
-                // Before answering: in a container, the end of the server is
-                // the end of every other process.
-                match self.record_stop(Outcome::Success, "as asked", now) {
-                    Ok(()) => Answer::Goodbye,
-                    Err(e) => Answer::Failed(e.to_string()),
-                }
+            // It would be the end of everybody else, too.
+            Question::Goodbye if self.front.is_in() => {
+                self.authority.alarm("send the key keeper away");
+                Answer::Refused
             }
+            Question::Goodbye => self.farewell(),
             Question::Start(..) => {
                 self.authority.alarm("start again");
                 Answer::Refused
@@ -1080,6 +1281,36 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The lines to a keeper in the same process that expects a server on another machine, and
+/// what whoever starts that may have.
+#[cfg(test)]
+pub(crate) fn behind_a_front(settings: KeySettings) -> (Client, Held) {
+    let keeper = Arc::new(Keeper::open(settings).unwrap());
+    keeper.front.expected.store(true, Ordering::SeqCst);
+    let held = keeper.introduce(&Confinement::NONE);
+    let serve = |keeper: &Arc<Keeper>| {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let keeper = keeper.clone();
+        std::thread::spawn(move || keeper.serve(&mut theirs));
+        ours
+    };
+    let [keys, log, one, two] = [(); 4].map(|()| serve(&keeper));
+    let mut client = Client::from_afar(keys, log, vec![one, two]).unwrap();
+    let (own, mut theirs) = UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        while let Ok(Some(question)) = receive(&mut theirs) {
+            send(&mut theirs, &keeper.answer_back(question)).unwrap();
+        }
+    });
+    client.own = Some(Reporter::new(own));
+    let held = client.held(&held).unwrap();
+    (client, held)
+}
+
+/// What a server says at its end.
+#[cfg(test)]
+pub(crate) const GOODBYE: &[u8] = b"\"Goodbye\"";
 
 /// A keeper that listens to a porter in the same process, and what it holds.
 #[cfg(test)]
@@ -1158,7 +1389,7 @@ mod tests {
     #[test]
     fn it_starts_only_once() {
         let (k, dir) = keeper();
-        let again = k.answer(Question::Start(Box::new(settings(&dir)), false));
+        let again = k.answer(Question::Start(Box::new(settings(&dir)), Around::default()));
         assert!(matches!(again, Answer::Refused));
         assert_eq!(alarms(&dir), ["start again"]);
     }
@@ -1216,6 +1447,10 @@ mod tests {
             "system.signing_agent_lost",
             "system.store_accepted",
             "system.store_older",
+            "system.stop",
+            "front.connected",
+            "front.gone",
+            "front.refused",
         ] {
             for outcome in [Outcome::Success, Outcome::Denied, Outcome::Failure] {
                 let (k, dir) = keeper();
@@ -1225,6 +1460,69 @@ mod tests {
                 assert_eq!(alarms(&dir), ["record what did not happen"]);
             }
         }
+    }
+
+    /// Whoever has the machine with the server can ask whatever they like, from the
+    /// first moment on.
+    #[test]
+    fn a_server_on_another_machine_starts_and_ends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, held) = behind_a_front(settings(&dir));
+        let start = || Event::new("system", "system.start", Outcome::Success);
+        // Until it is let in, that is this machine.
+        held.audit.record(1, start()).unwrap();
+        held.authority.open_for_business().unwrap();
+        assert!(alarms(&dir).is_empty());
+
+        let ask = |lane, question: &[u8]| {
+            let answer = client.pass_on(lane, question);
+            String::from_utf8(answer.to_vec()).unwrap()
+        };
+        let record = |event| serde_json::to_vec(&Question::Record(event)).unwrap();
+        let refused = "\"Refused\"";
+        assert_eq!(ask(Lane::Log, GOODBYE), refused);
+        assert_eq!(ask(Lane::Log, &record(start())), refused);
+        assert_eq!(ask(Lane::Keys, b"no question"), refused);
+        assert_eq!(ask(Lane::Passwords, b""), refused);
+        let tried = [
+            "send the key keeper away",
+            "record what did not happen",
+            "confuse the key keeper",
+        ];
+        assert_eq!(alarms(&dir), tried);
+        // The others are still served.
+        let real = Event::new("alice", "auth.password", Outcome::Failure);
+        for lane in [Lane::Log, Lane::Keys, Lane::Passwords, Lane::Passwords] {
+            assert!(ask(lane, &record(real.clone())).starts_with("{\"Recorded\""));
+        }
+        let starts = records(&dir);
+        let starts = starts.iter().filter(|r| r.action == "system.start");
+        assert_eq!(starts.count(), 1);
+
+        client.goodbye();
+        assert_eq!(records(&dir).pop().unwrap().action, "system.stop");
+    }
+
+    /// Strangers can reach it before anybody knows who they are.
+    #[test]
+    fn whoever_has_the_connection_to_a_front_gets_nothing_else() {
+        let (k, dir) = keeper();
+        for action in OF_THE_BACK {
+            let event = Event::new("system", action, Outcome::Success);
+            let recorded = k.answer_back(Question::Record(event));
+            assert!(matches!(recorded, Answer::Recorded(_)), "{action}");
+        }
+        assert!(alarms(&dir).is_empty());
+        let made_up = Event::new("system", "auth.password", Outcome::Failure);
+        for question in [
+            Question::Record(made_up),
+            Question::Ask(Box::new(Ask::WatchKey {})),
+            Question::MailKey,
+            Question::Notices,
+        ] {
+            assert!(matches!(k.answer_back(question), Answer::Refused));
+        }
+        assert_eq!(alarms(&dir), ["do more than pass on questions"]);
     }
 
     /// It could say something else, or use up the only comparison there is.
@@ -1675,6 +1973,7 @@ mod tests {
             keys,
             passwords: Arc::new(Lines::new(mine)),
             log,
+            own: None,
             leaving: Arc::default(),
         };
         (client, threads)

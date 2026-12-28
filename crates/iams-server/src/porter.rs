@@ -182,6 +182,14 @@ pub fn meet(
 }
 
 impl Hired {
+    /// The porter of another machine.
+    pub(crate) fn from_afar(line: UnixStream) -> Self {
+        Self {
+            line,
+            gaps: Vec::new(),
+        }
+    }
+
     /// Have it open the store. From here on, the server ends when the porter
     /// does. Call it on the async runtime.
     pub async fn begin(self) -> Result<Client, String> {

@@ -182,7 +182,9 @@ impl Machine {
         let (held, _) = runtime::open_keys(settings).unwrap();
         let audit = held.audit.clone();
         let outside = Outside::Here(Box::default());
-        let running = runtime::build(&self.cfg, held, outside, ONE).await.unwrap();
+        let running = runtime::build(&self.cfg, held, outside, None, ONE)
+            .await
+            .unwrap();
         let provider = &running.state.provider;
         let (authority, store) = (&*provider.authority, provider.store.as_ref());
         let ends = store.audit_ends().await.unwrap();

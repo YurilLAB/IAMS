@@ -41,18 +41,18 @@ use crate::mail::Sent;
 use crate::notices::UnusedAccounts;
 
 /// More than any question needs. It may be an intruder who asks.
-const LONGEST_QUESTION: usize = 1024 * 1024;
+pub(crate) const LONGEST_QUESTION: usize = 1024 * 1024;
 /// All accounts of a large organisation.
-const LONGEST_ANSWER: usize = 1024 * 1024 * 1024;
+pub(crate) const LONGEST_ANSWER: usize = 1024 * 1024 * 1024;
 /// Questions that the porter works on at the same time. More have to wait.
 const AT_ONCE: usize = 1024;
 /// Shorter than any message can be.
-const HEAD: usize = 8;
+pub(crate) const HEAD: usize = 8;
 
 /// May hold passwords' hashes, tokens and codes.
 pub type Bytes = Zeroizing<Vec<u8>>;
 
-fn frame(number: u64, parts: &[&[u8]]) -> io::Result<Bytes> {
+pub(crate) fn frame(number: u64, parts: &[&[u8]]) -> io::Result<Bytes> {
     let len = HEAD + parts.iter().map(|p| p.len()).sum::<usize>();
     let short = u32::try_from(len).map_err(io::Error::other)?;
     let mut frame = Zeroizing::new(Vec::with_capacity(len + 4));
@@ -63,7 +63,7 @@ fn frame(number: u64, parts: &[&[u8]]) -> io::Result<Bytes> {
 }
 
 /// The next message, or nothing if the other side is gone.
-async fn receive(
+pub(crate) async fn receive(
     from: &mut (impl AsyncRead + Unpin),
     longest: usize,
 ) -> io::Result<Option<(u64, Bytes)>> {
@@ -161,11 +161,33 @@ impl Client {
         }
         let number = self.0.next.fetch_add(1, Ordering::Relaxed);
         let len = u8::try_from(name.len()).map_err(io::Error::other)?;
-        let question = frame(number, &[&[len], name.as_bytes(), &arguments])?;
+        self.send(
+            number,
+            frame(number, &[&[len], name.as_bytes(), &arguments])?,
+        )
+    }
+
+    fn send(&self, number: u64, question: Bytes) -> io::Result<oneshot::Receiver<Bytes>> {
         let (answer, to_wait_for) = oneshot::channel();
         self.0.waiting.lock().insert(number, answer);
         self.0.questions.send(question).map_err(io::Error::other)?;
         Ok(to_wait_for)
+    }
+
+    /// Have something done for a server on another machine: `question` is what it sent,
+    /// without the number. Nobody has looked at it. There may never be an answer, and
+    /// whoever stops waiting for it leaves nothing behind.
+    pub(crate) async fn pass_on(&self, question: &[u8]) -> io::Result<Bytes> {
+        struct Waiting<'a>(&'a Inner, u64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.waiting.lock().remove(&self.1);
+            }
+        }
+        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.0, number);
+        let answer = self.send(number, frame(number, &[question])?)?;
+        answer.await.map_err(io::Error::other)
     }
 
     /// Have something done, and wait for the result.
@@ -284,6 +306,13 @@ pub fn result(result: &impl Serialize) -> Option<Bytes> {
     let json = serde_json::to_vec(result).map(Zeroizing::new);
     json.inspect_err(|e| tracing::error!(error = %e, "cannot pass on a result"))
         .ok()
+}
+
+/// Whether this has the form of a question, which begins with the name of the errand.
+pub(crate) fn is_question(question: &[u8]) -> bool {
+    let named = question.split_first();
+    let name = named.and_then(|(len, rest)| rest.get(..usize::from(*len)));
+    name.is_some_and(|name| str::from_utf8(name).is_ok())
 }
 
 /// Arguments that make sense.

@@ -17,6 +17,7 @@ use iams_oidc::{LocalhostCodes, PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::link::Peer;
 use crate::logout::at_known_port;
 use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::signing::SigningAgent;
@@ -49,6 +50,9 @@ pub struct Config {
     /// there is only the one here.
     #[serde(default)]
     pub audit_collector: Option<AuditCollectorConfig>,
+    /// Another machine answers the internet. Without this section, this one does.
+    #[serde(default)]
+    pub back: Option<BackConfig>,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
@@ -144,6 +148,31 @@ fn public_halves<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PublicHalf>, 
     let all = all.iter().map(|key| key.parse());
     all.collect::<Result<_, String>>()
         .map_err(serde::de::Error::custom)
+}
+
+/// `[back]`: this machine has the keys, the audit log, the store and the mail, and one in
+/// front of it has none of that (see [`crate::link`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackConfig {
+    /// Wait for that one here. Nobody else has to reach this.
+    pub listen: SocketAddr,
+    /// Its public key. Nobody else gets an answer.
+    pub front: Peer,
+}
+
+impl BackConfig {
+    /// What is wrong with it.
+    fn problem(&self, cfg: &Config) -> Option<String> {
+        if !cfg!(target_os = "linux") {
+            return Some("[back] is only available on Linux".into());
+        }
+        (cfg.server.isolation == Isolation::Off).then(|| {
+            "with [back], server.isolation can't be \"off\": the keys and the store have to be in \
+             processes of their own"
+                .into()
+        })
+    }
 }
 
 /// `[metrics]`
@@ -928,7 +957,19 @@ impl Config {
 
     /// Parse and validate TOML text.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let mut cfg: Config = toml::from_str(text)?;
+        toml::from_str::<Self>(text)?.checked()
+    }
+
+    /// What a front machine got from the one with the configuration file (see
+    /// [`crate::link::view`]).
+    pub fn from_view(view: serde_json::Value) -> Result<Self, ConfigError> {
+        let view = serde_json::from_value::<Self>(view);
+        let view = view.map_err(|e| ConfigError::Invalid(format!("from the back machine: {e}")))?;
+        view.checked()
+    }
+
+    fn checked(self) -> Result<Self, ConfigError> {
+        let mut cfg = self;
         cfg.server.issuer = cfg.server.issuer.trim_end_matches('/').to_string();
         if let Some(url) = &mut cfg.server.admin_url {
             *url = url.trim_end_matches('/').to_string();
@@ -1186,6 +1227,9 @@ impl Config {
         }
         let collector = self.audit_collector.as_ref();
         if let Some(problem) = collector.and_then(crate::sending::problem) {
+            return bad(&problem);
+        }
+        if let Some(problem) = self.back.as_ref().and_then(|b| b.problem(self)) {
             return bad(&problem);
         }
         if let Some(url) = &self.server.admin_url {

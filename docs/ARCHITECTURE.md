@@ -135,6 +135,33 @@ machine it runs on. When a library starts to need another system call, the tests
 in `tests/isolation.rs` fail, and `strace -f` shows which call returned
 `ENOSYS`.
 
+### On two machines
+
+```text
+front machine                          │  back machine
+                                       │
+           ┌────────┐      ┌───────┐  TLS  ┌──────┐ ──► key keeper
+internet ► │ server │ ───► │ cable │ ══╪══►│ back │
+           └────────┘      └───────┘   │   └──────┘ ──► porter
+```
+
+With `[back]`, `iams serve` starts key keeper and porter as always, but the third process has no HTTP: it does
+what a server does at its start (`runtime::set_up`), and then waits for the front (`link/back.rs`). `iams front` is
+the server alone. Its ends of the socket pairs lead to another small process, the cable (`link/front.rs`), which
+has the key and passes on bytes.
+
+- **One connection for each line**, so that nothing has to be sorted out: `control`, one for questions, one for the audit
+  log, one for each password at a time, and one for the porter. The first says hello, with version and clock. The
+  others show the number they got for that, and each can be had once.
+- **What crosses is what crossed before**: the questions of `keeper.rs` and `errands.rs`. The back process checks that each one
+  is whole, and for the porter also that it is a question, because that ends when it can't read something. For
+  the key keeper that isn't necessary: with a front, it raises an alarm and goes on.
+- **The front gets a part of the settings** (`link/view.rs`): a list says of each one whether it may be seen
+  there, and a test fails if a new one is on neither side of it.
+- **Signs of life** go both ways every two seconds. After ten without one, the front ends, and the back is ready for
+  the next.
+- The key keeper takes `front.*` records only from the back process, over a line of its own, which can do nothing else.
+
 ### The console
 
 With a `[console]` section, there is a fourth process (`iams-server/src/console.rs`):

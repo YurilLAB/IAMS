@@ -1285,6 +1285,13 @@ pub const ALARM: &str = "system.keeper_alarm";
 /// That of another instance has.
 pub const ALARM_ELSEWHERE: &str = "system.keeper_alarm_elsewhere";
 
+/// A machine that answers the internet for this one has connected.
+pub const FRONT_CONNECTED: &str = "front.connected";
+/// It has gone.
+pub const FRONT_GONE: &str = "front.gone";
+/// Another machine wanted to be one of those.
+pub const FRONT_REFUSED: &str = "front.refused";
+
 /// Somebody has signed in, and a policy of their organisation doesn't let them go on.
 pub const POLICY_REFUSED: &str = "policy.refused";
 
@@ -1321,6 +1328,7 @@ pub const NOTABLE: &[&str] = &[
     SESSION_OVERUSED,
     NOT_AS_SHOWN,
     BROWSER_SWAPPED,
+    FRONT_REFUSED,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",

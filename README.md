@@ -33,7 +33,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed**. A **collector on another machine** keeps every record where not even root on the server can change it, encrypted, with receipts that anybody can check |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks, count requests and remember disabled accounts **as one** |
-| **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. The administrator console, if there is one, comes from a fourth. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
+| **Isolation** | On Linux, IAMS is **three processes**, and the one that faces the internet can have **a machine of its own**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. The administrator console, if there is one, comes from a fourth. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -1208,6 +1208,84 @@ list a folder of its own.
 What a break-in still gets is in the [threat
 model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
 
+#### Give the internet a machine of its own
+
+The three processes share one kernel. Whoever gets through that has all of them, with the master
+key, and that is worth [as much as every instance together](#if-somebody-had-a-whole-machine). So the one that
+answers the internet can have a machine to itself, where there is nothing to be had: no master key, no
+password for the database, no audit log.
+
+```text
+front machine                            back machine
+iams front    ── TLS, one key each ──►   iams serve: key keeper, porter
+```
+
+```sh
+# On the front machine, as the user that IAMS runs as there
+iams link-key /etc/iams/link.key          # makes the key, prints the public part
+
+# On the back machine
+iams link-key /var/lib/iams/data/link.key # the same for this one
+```
+
+```toml
+# iams.toml on the back machine: all the settings, as before, and
+[back]
+listen = "10.0.0.5:8443"
+front = "iams-link:..."                   # the public key of the front machine
+```
+
+```toml
+# /etc/iams/front.toml on the front machine: this is all
+back = "10.0.0.5:8443"
+back_key = "iams-link:..."                # the public key of the back machine
+```
+
+Start `iams serve -c iams.toml` on the back machine, as always, and
+`iams front -c /etc/iams/front.toml` in front of it (`deploy/iams-front.service`). `bind`, `admin_bind`
+and `[metrics]` in `iams.toml` are addresses of the front machine then.
+
+- **Somebody with root on the front machine has what an intruder in the server has**, see
+  [what that is](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over): they can use what people send
+  while they are there, but can't sign in as anybody else, make tokens or give rights, and the audit log is out of
+  reach. It isn't a potential loss of everything. Install that machine anew, give it
+  a new key and enter that in `[back]`.
+- **The two know each other by their keys alone.** No authority can vouch for anybody else. The back
+  machine writes down who comes and goes (`front.connected`, `front.gone`), and tells your
+  `security_contacts` if anybody else tries (`front.refused`), or if two machines have the same key.
+- **Let only the front machine connect to that port**, and don't let the front machine connect to the database.
+- The back machine makes no exception for the front when it starts: it creates accounts from the configuration file
+  and signs them itself, before it lets anybody in.
+- If the connection breaks, the front ends, and starts again if systemd looks after it. The back
+  machine goes on, and what it knows about attacks stays. Without the back machine, nobody can sign in.
+- Both need the same version of IAMS, Linux, and clocks that agree within a minute. Update the back machine
+  first, then the front.
+- The page for administrators (`[console]`) still runs next to the back machine, so its address has to be
+  one of that machine. Each back machine has one front. Several pairs work like [several
+  instances](#postgresql): the back machines share a master key, and the front machines have none.
+
+#### If somebody had a whole machine
+
+Processes on one machine keep an intruder in the server away from the keys. They don't against somebody
+who has **root on the machine with the key keeper**, or got through its kernel. Take that as a loss of the *whole*
+installation, not of one instance: every instance has the same master key, and with that anybody can read the
+sealed secrets, sign accounts and write an audit log. No program can be sure to notice that on the machine
+itself, because everything it asks can lie. So prepare for it elsewhere:
+
+1. **[Keep the audit log on another machine](#keep-the-audit-log-where-an-intruder-cant-reach-it).** It hears of an
+   alarm before an intruder gets an answer, of silence within a minute, and of a changed audit log. It is also what
+   tells you afterwards since when things weren't true.
+2. **Put the internet in front of it** as described above, so that a hole in the server is not yet a hole in that machine.
+3. **Keep the keys for tokens [in an HSM](#keep-the-key-for-tokens-in-an-hsm)**, which nobody can copy.
+4. **Have [backups](#back-up-and-go-on-after-losing-everything) that only a recovery key opens**, somewhere this machine
+   can't delete them.
+
+When it has happened, stop *all* instances, not only that one. Read the audit log at the collector to find out
+since when. Then go on from a backup from before that, on machines that were installed anew, with new
+passwords for the database and the mail server. **A restored backup has the old master key.** There is no command yet that
+replaces it, so after such a loss, begin with an empty data folder and an empty database, and take over people and
+applications from the configuration file or by [invitation](#invite-people).
+
 #### As a service or in a container
 
 [`deploy/iams.service`](deploy/iams.service) (systemd) and
@@ -1785,6 +1863,9 @@ off people who were there only yesterday.
     audit log where nobody can change it who has taken over the one with IAMS. Nothing changes until there is
     an `[audit_collector]` section. An earlier version doesn't know that section, so take it out before you
     go back to one.
+68. [The server can have a machine of its own](#give-the-internet-a-machine-of-its-own), without any keys. Nothing changes
+    until there is a `[back]` section, which earlier versions don't know. Unlike before, a server can't write
+    `system.stop` into the audit log itself: only the key keeper does, which knows when that is true.
 
 ### Connect an application
 
@@ -2092,6 +2173,8 @@ browsers have built in.
 
 ```text
 iams serve            -c iams.toml   run the server
+iams front            -c front.toml  only the server, on a machine without keys
+iams link-key         FILE           generate the key for the connection between the two, or show its public part
 iams check-config     -c iams.toml   validate configuration, and point out what weakens it
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
