@@ -1315,6 +1315,11 @@ off people who were there only yesterday.
     and the key for tokens can stay [in an HSM](#keep-the-key-for-tokens-in-an-hsm). Nothing changes without
     the settings for that. An earlier version doesn't start with a `data/signing` folder that has a key of an
     HSM in it: to go back to one, delete that file first.
+56. **With several instances, look once whether everybody who should be disabled still is**
+    (`GET /admin/v1/users`). If somebody changed their password at one instance in the very moment in which
+    an administrator disabled their account at another one, it could be active again a few seconds later.
+    Likewise, a sign-out could get lost, or a new password give way to the old one. Now both changes
+    count. A single instance never had this.
 
 ### Connect an application
 

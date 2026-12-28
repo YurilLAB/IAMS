@@ -1895,7 +1895,9 @@ async fn an_administrators_token_wears_out() {
     let roles = [&s.admin_role];
     let caller = s.caller(&s.admin, "iams:admin:users", &roles);
     let mut disable = |caller: &Caller, s: &Site| {
-        alice.card.serial += 1; // something different each time
+        // Somebody has enabled it again each time, at another instance.
+        alice.card.serial += 1;
+        alice.enabled_at += 1;
         let alice = s.signed(alice.clone());
         s.change(&alice, proof(caller.clone()), |u| {
             u.status = UserStatus::Disabled;

@@ -17,6 +17,11 @@
 //! secret. It doesn't say which password was replaced or which passkey removed:
 //! after the store was restored from a backup, their owners may have no other.
 //!
+//! Two instances can change the same account at the same moment, going by the same
+//! version. The store takes one of the two. The other instance then sees a version
+//! that isn't an older one, but doesn't have its own change either, and puts the two
+//! together, see [`Unsaved`].
+//!
 //! The authorities of other instances say what they have signed, see
 //! [`super::keepers`]. That is in the audit log here as well. It can come in any
 //! order, so each part of an account has a serial number of its own.
@@ -24,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iams_audit::{Outcome, Record};
-use iams_core::model::{Passkey, User, UserStatus};
+use iams_core::model::{Card, Passkey, User, UserStatus};
 use iams_core::{RoleId, UserId};
 
 use super::records::Change;
@@ -37,6 +42,8 @@ pub(super) const ELSEWHERE: &str = "record.signed_elsewhere";
 const AT_ONCE: usize = 500;
 /// Without other instances, nobody ever asks for these.
 const MOST_REPLACED: usize = 100_000;
+/// Nobody changes an account more often without the store getting any of it.
+const MOST_OWN: usize = 100;
 /// What another instance has signed should be in the store by then.
 const SAVED_WITHIN_SECS: u64 = 30;
 
@@ -77,7 +84,7 @@ pub(super) struct Newest {
     accounts: HashMap<UserId, Account>,
     /// Versions that take something away and that nobody has saved yet, as far
     /// as the server says.
-    unsaved: HashMap<UserId, User>,
+    unsaved: HashMap<UserId, Box<Unsaved>>,
     /// Which version took something away for the last time, until the store has
     /// got it and other instances can be told.
     replaced: HashMap<UserId, u64>,
@@ -90,6 +97,54 @@ pub(super) struct Newest {
     /// before the start: it hears that again, too. Two can sign in the same second,
     /// so the serial number doesn't say which it was.
     heard: HashSet<(String, u64, String)>,
+}
+
+/// The newest version of an account, as far as this instance knows, which the store
+/// doesn't have yet.
+#[derive(Debug)]
+struct Unsaved {
+    newest: User,
+    /// The version from the store that it was made from. It is the last one here that
+    /// both have in common, if another instance changes the account as well.
+    base: User,
+    /// What the audit log said until then is in `newest`.
+    known_until: u64,
+    /// Up to this serial number, versions are older ones.
+    old_until: u64,
+    /// The versions that were signed here since then. They are in `newest`, or it is
+    /// in them.
+    own: Vec<Card>,
+}
+
+impl Unsaved {
+    fn add_own(&mut self, card: &Card) {
+        if self.own.len() >= MOST_OWN {
+            self.old_until = self.old_until.max(self.own.remove(0).serial);
+        }
+        self.own.push(card.clone());
+    }
+
+    /// The account when the server shows this version, and up to which serial number
+    /// it has what others have signed. Nothing if it has `newest` in it.
+    fn version_of(&self, shown: &User) -> Option<(User, u64)> {
+        let (card, newest) = (&shown.card, &self.newest);
+        let is_own = self.own.contains(card);
+        if is_own && card.serial >= newest.card.serial {
+            return None;
+        }
+        if is_own || card.serial <= self.old_until {
+            let now = on_top_of(newest, shown, shown.clone());
+            return Some((now, self.known_until));
+        }
+        // Another instance has signed this at the same moment, and the store took it.
+        // Whoever made that change was told that it is done, so it counts, and what
+        // was changed here comes on top.
+        let mut now = on_top_of(newest, &self.base, shown.clone());
+        if card.serial >= newest.card.serial {
+            now.card = card.clone();
+        }
+        Some((now, card.serial))
+    }
 }
 
 /// What is known about the versions of an account.
@@ -125,9 +180,10 @@ struct Taken {
 }
 
 impl Taken {
-    fn from(&self, shown: &User) -> User {
+    /// `shown` without what was taken from it. It has all there is until that version.
+    fn from(&self, shown: &User, until: u64) -> User {
         let mut left = shown.clone();
-        let is_gone = |(serial, gone): (u64, bool)| gone && shown.card.serial < serial;
+        let is_gone = |(serial, gone): (u64, bool)| gone && until < serial;
         if is_gone(self.disabled) {
             left.status = UserStatus::Disabled;
         }
@@ -268,20 +324,17 @@ impl Newest {
     /// The account that the server shows, as it is now. Nothing if this version
     /// has been replaced for good: the store has a newer one.
     pub(super) fn version_of(&self, shown: &User) -> Option<User> {
-        let serial = shown.card.serial;
-        if let Some(newer) = self.unsaved.get(&shown.id)
-            && serial < newer.card.serial
-        {
-            return Some(on_top_of(newer, shown, shown.clone()));
-        }
-        let Some(account) = self.accounts.get(&shown.id) else {
-            return Some(shown.clone());
+        let account = self.accounts.get(&shown.id);
+        let unsaved = self.unsaved.get(&shown.id);
+        let (now, until) = match unsaved.and_then(|u| u.version_of(shown)) {
+            Some(newer) => newer,
+            None if account.is_some_and(|a| shown.card.serial < a.saved) => return None,
+            None => (shown.clone(), shown.card.serial),
         };
-        if serial < account.saved {
-            return None;
-        }
-        let taken = account.on_record.as_ref().filter(|t| serial < t.serial);
-        Some(taken.map_or_else(|| shown.clone(), |t| t.from(shown)))
+        // What others have taken away in the meantime counts, whatever isn't saved here.
+        let taken = account.and_then(|a| a.on_record.as_ref());
+        let taken = taken.filter(|t| until < t.serial);
+        Some(taken.map_or_else(|| now.clone(), |t| t.from(&now, until)))
     }
 
     /// The serial number for the next version of an account: larger than that of
@@ -292,10 +345,35 @@ impl Newest {
         account.signed
     }
 
+    /// This instance has signed this version, whatever has changed.
+    pub(super) fn is_signed_here(&mut self, user: &User) {
+        if let Some(unsaved) = self.unsaved.get_mut(&user.id) {
+            unsaved.add_own(&user.card);
+        }
+    }
+
     /// The server gets this version, and has to save it. From now on, no older
-    /// one counts.
-    pub(super) fn has_taken_away(&mut self, user: &User) {
-        self.unsaved.insert(user.id, user.clone());
+    /// one counts. It was made when the server showed `shown`.
+    pub(super) fn has_taken_away(&mut self, user: &User, shown: &User) {
+        let account = self.accounts.get(&user.id);
+        let on_record = account.and_then(|a| a.on_record.as_ref());
+        let known_until = on_record.map_or(0, |t| t.serial).max(shown.card.serial);
+        let unsaved = self.unsaved.entry(user.id).or_insert_with(|| {
+            Box::new(Unsaved {
+                newest: user.clone(),
+                base: shown.clone(),
+                known_until,
+                old_until: shown.card.serial,
+                own: vec![user.card.clone()],
+            })
+        });
+        unsaved.newest = user.clone();
+        unsaved.known_until = unsaved.known_until.max(known_until);
+        if unsaved.base.card.serial < shown.card.serial {
+            // Whatever the store had before that is in there.
+            unsaved.base = shown.clone();
+            unsaved.old_until = unsaved.old_until.max(shown.card.serial);
+        }
         if self.replaced.len() < MOST_REPLACED || self.replaced.contains_key(&user.id) {
             self.replaced.insert(user.id, user.card.serial);
         }
@@ -313,7 +391,7 @@ impl Newest {
         let account = self.accounts.entry(user.id).or_default();
         account.saved = account.saved.max(serial);
         let unsaved = self.unsaved.get(&user.id);
-        if unsaved.is_some_and(|newest| newest.card.serial <= serial) {
+        if unsaved.is_some_and(|u| u.newest.card.serial <= serial) {
             self.unsaved.remove(&user.id);
         }
     }
@@ -619,13 +697,217 @@ mod tests {
         let mut newest = Newest::default();
         let id = version(6, |_| {}).id;
         assert!(!newest.is_saved_here(id, 6), "it took nothing away");
-        newest.has_taken_away(&version(6, |_| {}));
+        newest.has_taken_away(&version(6, |_| {}), &version(5, |_| {}));
         assert!(!newest.is_saved_here(id, 5));
         assert!(newest.is_saved_here(id, 6));
         assert!(!newest.is_saved_here(id, 6));
         // Something else was changed at the same moment, on top of it.
-        newest.has_taken_away(&version(7, |_| {}));
+        newest.has_taken_away(&version(7, |_| {}), &version(5, |_| {}));
         assert!(newest.is_saved_here(id, 8));
+    }
+
+    /// Whoever saves something first wins, but nothing gets lost.
+    #[test]
+    fn a_change_from_elsewhere_at_the_same_moment_is_kept_as_well() {
+        let role = RoleId::generate();
+        let by = |serial, who: &str, change: &dyn Fn(&mut User)| {
+            version(serial, |u| {
+                u.roles = [role].into();
+                change(u);
+                u.card.signature = who.into();
+                // Nobody signs that, so it comes from the store.
+                u.updated_at = 1;
+            })
+        };
+        let base = by(50, "both", &|_| {});
+        let mine = by(100, "here", &|u| {
+            u.alert_links_after = 70;
+            u.take_role(role);
+        });
+        let signed_from = |newest: &mut Newest, user: &User, shown: &User| {
+            newest.is_signed_here(user);
+            newest.has_taken_away(user, shown);
+        };
+        let theirs = |u: &mut User| {
+            u.status = UserStatus::Disabled;
+            u.password_hash = Some("theirs".into());
+            u.tokens_valid_after = 80;
+            u.attempts.failed_logins = 3;
+        };
+        // Whatever number it has.
+        for serial in [99, 100, 101] {
+            let mut newest = Newest::default();
+            signed_from(&mut newest, &mine, &base);
+            assert_eq!(newest.version_of(&base), Some(mine.clone()));
+            let theirs = by(serial, "elsewhere", &theirs);
+            let both = newest.version_of(&theirs).unwrap();
+            assert_eq!(both.status, UserStatus::Disabled, "{serial}");
+            assert_eq!(both.password_hash.as_deref(), Some("theirs"));
+            assert_eq!((both.alert_links_after, both.tokens_valid_after), (70, 80));
+            assert!(both.roles.is_empty());
+            assert_eq!(both.attempts.failed_logins, 3, "of the store");
+            assert_eq!(both.card.serial, serial.max(100));
+
+            // The next one is made from both, and signed here. Nobody has saved it.
+            let next = newest.next_serial(mine.id, both.card.serial + 1);
+            let mut signed = both.clone();
+            signed.card = by(next, "here", &|_| {}).card;
+            signed_from(&mut newest, &signed, &theirs);
+            for older in [&base, &mine, &theirs] {
+                let mut now = newest.version_of(older).unwrap();
+                now.attempts.clone_from(&signed.attempts);
+                assert_eq!(now, signed, "{serial}");
+            }
+            // And they change something else.
+            let more = by(next, "elsewhere", &|u| {
+                theirs_and_name(u, &theirs);
+            });
+            let all = newest.version_of(&more).unwrap();
+            assert_eq!(all.display_name.as_deref(), Some("Alice"));
+            assert!(all.alert_links_after == 70 && all.roles.is_empty());
+            // Once the store has it, that is all.
+            newest.note_saved(&signed);
+            assert_eq!(newest.version_of(&signed), Some(signed.clone()));
+            assert_eq!(newest.version_of(&mine), None);
+        }
+    }
+
+    fn theirs_and_name(u: &mut User, theirs: &User) {
+        let card = u.card.clone();
+        *u = theirs.clone();
+        (u.card, u.display_name) = (card, Some("Alice".into()));
+    }
+
+    fn hears(newest: &mut Newest, serial: u64, change: Change) {
+        let log = AuditLog::new([1; 32], Box::new(MemorySink::default()), None);
+        let id = version(0, |_| {}).id.to_string();
+        let mut event = signed(Some(serial), &id, "account", &[change]);
+        event.action = ELSEWHERE.into();
+        newest.hear(&log.record(100, event.detail("at", 90)).unwrap());
+    }
+
+    /// Once both changes are together, what others do goes on from there.
+    #[test]
+    fn what_others_do_after_that_counts_and_what_was_before_does_not() {
+        let [here, there] = [(); 2].map(|()| RoleId::generate());
+        let base = version(50, |u| u.roles = [here, there].into());
+        let mine = version(100, |u| u.roles = [there].into());
+        // They change it twice. Only the second time is the same moment.
+        let before = version(60, |u| {
+            u.roles = [here, there].into();
+            u.display_name = Some("Alice".into());
+        });
+        let theirs = version(99, |u| {
+            u.roles = [here].into();
+            u.display_name = Some("Alice".into());
+            u.status = UserStatus::Disabled;
+        });
+        let mut newest = Newest::default();
+        newest.is_signed_here(&mine);
+        newest.has_taken_away(&mine, &base);
+        let mut both = newest.version_of(&theirs).unwrap();
+        assert!(both.roles.is_empty());
+        both.card.serial = 101;
+        newest.is_signed_here(&both);
+        newest.has_taken_away(&both, &theirs);
+        assert_eq!(newest.version_of(&before), Some(both.clone()), "older");
+        // Nobody has saved that, and they give back what they took.
+        let back = version(105, |u| {
+            u.roles = [here, there].into();
+            (u.status, u.enabled_at) = (UserStatus::Active, 105);
+        });
+        let now = newest.version_of(&back).unwrap();
+        assert_eq!((now.status, now.enabled_at), (UserStatus::Active, 105));
+        assert_eq!(now.roles, [there].into());
+        assert_eq!(now.card.serial, 105);
+    }
+
+    /// Others have enabled the account again, and that hasn't got around yet.
+    #[test]
+    fn the_version_of_others_has_what_they_have_signed_before() {
+        let mut newest = Newest::default();
+        let (base, mine) = (
+            version(50, |_| {}),
+            version(100, |u| u.alert_links_after = 7),
+        );
+        newest.is_signed_here(&mine);
+        newest.has_taken_away(&mine, &base);
+        hears(&mut newest, 60, Change::Disabled);
+        let status = |shown: &User| newest.version_of(shown).unwrap().status;
+        assert_eq!(status(&base), UserStatus::Disabled);
+        assert_eq!(
+            status(&version(99, |u| u.enabled_at = 80)),
+            UserStatus::Active
+        );
+    }
+
+    /// Something else was changed here after that, which takes nothing away. The
+    /// server hasn't said that it has saved it.
+    #[test]
+    fn a_later_change_from_here_has_the_earlier_one_in_it() {
+        let role = RoleId::generate();
+        let base = version(50, |u| u.roles = [role].into());
+        let mine = version(100, |_| {});
+        let back = version(101, |u| u.roles = [role].into());
+        let mut newest = Newest::default();
+        newest.is_signed_here(&mine);
+        newest.has_taken_away(&mine, &base);
+        newest.is_signed_here(&back);
+        assert_eq!(newest.version_of(&back), Some(back.clone()));
+        assert_eq!(newest.version_of(&base), Some(mine));
+    }
+
+    /// The server can't hide what others have taken away by not saving something.
+    #[test]
+    fn what_others_say_counts_for_what_is_not_saved_here() {
+        let hear = |newest: &mut Newest, serial| hears(newest, serial, Change::Disabled);
+        let status = |newest: &Newest, shown: &User| newest.version_of(shown).unwrap().status;
+        let (base, mine) = (
+            version(50, |_| {}),
+            version(100, |u| u.tokens_valid_after = 7),
+        );
+        // Signed before the one here, but nobody here knew.
+        for serial in [99, 100, 101] {
+            let mut newest = Newest::default();
+            newest.is_signed_here(&mine);
+            newest.has_taken_away(&mine, &base);
+            assert_eq!(status(&newest, &base), UserStatus::Active);
+            hear(&mut newest, serial);
+            assert_eq!(status(&newest, &base), UserStatus::Disabled, "{serial}");
+            assert_eq!(newest.version_of(&base).unwrap().tokens_valid_after, 7);
+        }
+        // Known, and enabled again after that.
+        let mut newest = Newest::default();
+        hear(&mut newest, 60);
+        let again = version(100, |u| u.enabled_at = 100);
+        newest.is_signed_here(&again);
+        newest.has_taken_away(&again, &base);
+        assert_eq!(status(&newest, &base), UserStatus::Active);
+        // Also if there was something that nobody had saved.
+        hear(&mut newest, 101);
+        assert_eq!(status(&newest, &base), UserStatus::Disabled);
+        let again = version(102, |u| u.enabled_at = 102);
+        newest.is_signed_here(&again);
+        newest.has_taken_away(&again, &base);
+        assert_eq!(status(&newest, &base), UserStatus::Active);
+    }
+
+    /// The oldest ones are forgotten, and count as old.
+    #[test]
+    fn nobody_fills_the_memory_with_changes_that_are_not_saved() {
+        let base = version(50, |_| {});
+        let mut newest = Newest::default();
+        let own = |n: u64| version(n, |u| u.password_hash = Some(n.to_string()));
+        for n in 100..100 + 3 * MOST_OWN as u64 {
+            newest.is_signed_here(&own(n));
+            newest.has_taken_away(&own(n), &base);
+        }
+        let unsaved = &newest.unsaved[&base.id];
+        assert_eq!(unsaved.own.len(), MOST_OWN);
+        let last = own(99 + 3 * MOST_OWN as u64);
+        for older in [base, own(100), own(250), own(398)] {
+            assert_eq!(newest.version_of(&older), Some(last.clone()));
+        }
     }
 
     #[test]
@@ -639,7 +921,7 @@ mod tests {
         assert_eq!(counts, [AT_ONCE, 100, 0]);
         // Until it has saved what was signed since the start.
         let user = version(9, |u| u.status = UserStatus::Disabled);
-        newest.has_taken_away(&user);
+        newest.has_taken_away(&user, &version(7, |_| {}));
         for _ in 0..2 {
             assert_eq!(newest.take_unsaved(100), [user.id]);
         }

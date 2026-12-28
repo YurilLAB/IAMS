@@ -904,6 +904,7 @@ impl LocalAuthority {
     fn sign_user(&self, user: &mut User) {
         let serial = self.next_serial(user.id, user.card.serial.saturating_add(1));
         records::sign_as(&self.records, user, serial);
+        self.memory.lock().newest.is_signed_here(user);
     }
 
     fn next_serial(&self, user: UserId, at_least: u64) -> u64 {
@@ -3068,6 +3069,7 @@ impl LocalAuthority {
         let mut asked_by = None;
         let mut takes_away = false;
         let mut about_admin = None;
+        let made_from = before.clone();
         let (by, what) = if let Some(shown) = before {
             // Saving it may have failed the last time, and the server makes the
             // same change to an older version again.
@@ -3085,7 +3087,7 @@ impl LocalAuthority {
             }
             if changes.is_empty() {
                 if is_behind && !is_genuine(self.records_key(), &*after) {
-                    return self.catch_up(after);
+                    return self.catch_up(after, &shown);
                 }
                 return Ok(after);
             }
@@ -3170,8 +3172,9 @@ impl LocalAuthority {
         if let Some(event) = about_admin {
             self.record(event)?;
         }
-        if takes_away {
-            self.memory.lock().newest.has_taken_away(&after);
+        if let Some(shown) = made_from.filter(|_| takes_away) {
+            let newest = &mut self.memory.lock().newest;
+            newest.has_taken_away(&after, &shown);
         }
         Ok(after)
     }
@@ -3244,10 +3247,10 @@ impl LocalAuthority {
         })
     }
 
-    fn catch_up(&self, mut user: Box<User>) -> Result<Box<User>, Refusal> {
+    fn catch_up(&self, mut user: Box<User>, shown: &User) -> Result<Box<User>, Refusal> {
         self.sign_user(&mut user);
         self.log_change("system".into(), &*user, "taken away before")?;
-        self.memory.lock().newest.has_taken_away(&user);
+        self.memory.lock().newest.has_taken_away(&user, shown);
         Ok(user)
     }
 

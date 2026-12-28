@@ -11,7 +11,7 @@ use common::*;
 use iams_core::model::{User, UserStatus};
 use iams_core::{Clock, StoreError};
 use iams_oidc::ProviderError;
-use iams_oidc::authority::{LocalAuthority, Passwords, Proof, Shown, Typed};
+use iams_oidc::authority::{Authority, LocalAuthority, Passwords, Proof, Shown, Typed};
 use iams_oidc::login::LoginOutcome;
 
 const NEW: &str = "something new entirely";
@@ -48,15 +48,27 @@ fn is_conflict<T>(result: &Result<T, ProviderError>) -> bool {
 
 /// Alice's new password, signed and not saved yet.
 fn new_password(h: &H, alice: &User) -> (User, Proof) {
+    new_password_at(h, &*h.p.authority, alice)
+}
+
+fn new_password_at(h: &H, authority: &dyn Authority, alice: &User) -> (User, Proof) {
+    replace_password(h, authority, alice, PASSWORD, NEW)
+}
+
+fn replace_password(
+    h: &H,
+    authority: &dyn Authority,
+    alice: &User,
+    old: &str,
+    new: &str,
+) -> (User, Proof) {
     let typed = Typed::Readable(Passwords {
-        password: PASSWORD.into(),
-        new_password: Some(NEW.into()),
+        password: old.into(),
+        new_password: Some(new.into()),
     });
     let user = Box::new(alice.clone());
     let flow = "with this token".to_string();
-    let answer =
-        h.p.authority
-            .check_new_password(user, false, typed, flow.clone(), Shown::Nothing);
+    let answer = authority.check_new_password(user, false, typed, flow.clone(), Shown::Nothing);
     let answer = answer.unwrap();
     let mut after = alice.clone();
     after.change_password(answer.new.unwrap().hash, h.clock.now(), true);
@@ -129,6 +141,30 @@ async fn what_could_not_be_saved_counts_and_is_saved_later() {
     assert_eq!(alice(&h).await.version, version, "nothing left to do");
 }
 
+/// Nobody has saved any of them, and the server shows what it likes.
+#[tokio::test]
+async fn the_last_of_several_passwords_counts() {
+    let h = harness().await;
+    let before = alice(&h).await;
+    let sign = |before: &User, (after, proof): (User, Proof)| {
+        let before = Some(Box::new(before.clone()));
+        let signed = h.p.authority.change_user(before, Box::new(after), proof);
+        *signed.unwrap()
+    };
+    let replace = |old: &str, new: &str| {
+        let change = replace_password(&h, &*h.p.authority, &before, old, new);
+        sign(&before, change)
+    };
+    let first = replace(PASSWORD, NEW);
+    let second = replace(NEW, "the second one of them");
+    let last = replace("the second one of them", "the third and last one");
+    assert_ne!(second.password_hash, last.password_hash);
+    for older in [&before, &first, &second, &last] {
+        let now = sign(older, (older.clone(), Proof::Nothing));
+        assert_eq!(now.password_hash, last.password_hash);
+    }
+}
+
 /// Somebody signs in at the last moment, while their account is being switched
 /// off because nobody uses it.
 #[tokio::test]
@@ -184,6 +220,70 @@ async fn a_restored_backup_locks_nobody_out() {
     let (after, proof) = new_password(&h, &now);
     h.p.save_user(&now, after, proof).await.unwrap();
     assert!(signs_in(&h, NEW).await && !signs_in(&h, PASSWORD).await);
+}
+
+/// Two instances change the same account at the same moment, going by the same
+/// version. The store takes the change of one of them. The other one must neither get
+/// lost nor undo it.
+#[tokio::test]
+async fn what_two_instances_change_at_the_same_moment_counts() {
+    // The other instance signs in the same second, in the one before, or in the next.
+    // One of the two has the new password, the other one the sign-out.
+    let moments = [(true, 0), (true, 1), (false, 1)];
+    let cases = moments.map(|(is_first, secs)| [true, false].map(|p| (is_first, secs, p)));
+    for (is_first, secs, has_password) in cases.into_iter().flatten() {
+        let h = harness().await;
+        h.clock.advance(100);
+        let before = alice(&h).await;
+        let (other, _) = h.elsewhere();
+        let change = |authority: &LocalAuthority, before: &User, has_password: bool| {
+            let (after, proof) = match has_password {
+                true => new_password_at(&h, ask(authority), before),
+                false => (signed_out(&h, before), wasnt_me(&h)),
+            };
+            let shown = Some(Box::new(before.clone()));
+            *ask(authority)
+                .change_user(shown, Box::new(after), proof)
+                .unwrap()
+        };
+        let theirs = || change(&other, &before, !has_password);
+        let mine = || change(&h.authority, &before, has_password);
+        let (theirs, mine) = if is_first {
+            let theirs = theirs();
+            h.clock.advance(secs);
+            (theirs, mine())
+        } else {
+            let mine = mine();
+            h.clock.advance(secs);
+            (theirs(), mine)
+        };
+        h.p.store.update_user(theirs.clone()).await.unwrap();
+        let late = h.p.store.update_user(mine.clone()).await;
+        assert!(matches!(late, Err(StoreError::Conflict(_))));
+
+        // Before both are together in the store, there is another change elsewhere.
+        let stored = Box::new(alice(&h).await);
+        let shown = Some(stored.clone());
+        let both = ask(&h.authority).change_user(shown, stored.clone(), Proof::Nothing);
+        both.unwrap();
+        h.clock.advance(10);
+        let third = change(&other, &stored, false);
+        h.p.store.update_user(third.clone()).await.unwrap();
+
+        let case = format!("first {is_first}, {secs} s, password here {has_password}");
+        let new = if has_password { &mine } else { &theirs };
+        for _ in 0..2 {
+            h.p.catch_up().await.unwrap();
+            let now = alice(&h).await;
+            assert_eq!(now.password_hash, new.password_hash, "{case}");
+            assert_eq!(now.tokens_valid_after, third.tokens_valid_after, "{case}");
+        }
+        assert!(signs_in(&h, NEW).await, "{case}");
+        assert!(!signs_in(&h, PASSWORD).await, "{case}");
+        let version = alice(&h).await.version;
+        h.p.catch_up().await.unwrap();
+        assert_eq!(alice(&h).await.version, version, "nothing left to do");
+    }
 }
 
 /// The store keeps what the key keepers tell each other for a while, and each
