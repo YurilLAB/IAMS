@@ -43,18 +43,18 @@ use super::sources::{self, Shown as ShownToken, Source, Sources};
 use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
-    Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
-    InvitationClaims, Invited, Leak, LinkClaims, MailCode, NewPassword, NewSession, Once,
-    PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, REPEATED, Refusal, Replacing,
-    Reply, Requested, Sender, Shown, TOO_MANY, Tokens, TotpAccepted, Which, Wish, browsers,
-    invitation_context, mail_code_context, network_of, off, reason,
+    AsItIs, Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished,
+    FreshRefreshToken, InvitationClaims, Invited, Leak, LinkClaims, MailCode, NewPassword,
+    NewSession, Once, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, REPEATED,
+    Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens, TotpAccepted, Which,
+    Wish, browsers, invitation_context, mail_code_context, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED, NOT_AS_SHOWN,
-    SOURCE_ELSEWHERE, SOURCE_ENDS,
+    RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
@@ -931,7 +931,41 @@ impl LocalAuthority {
     fn current(&self, user: &User) -> Result<Box<User>, Refusal> {
         self.genuine_user(user)?;
         let now = self.memory.lock().newest.version_of(user);
+        if now.is_none() {
+            self.is_outdated(user)?;
+        }
         now.map(Box::new).ok_or(Refusal::Outdated)
+    }
+
+    /// The store had a newer version of this account, and has this one again: somebody
+    /// has changed it, or it was restored from a backup.
+    fn is_outdated(&self, user: &User) -> Result<(), Refusal> {
+        let had = self.memory.lock().newest.is_put_back(user, self.now());
+        let Some(had) = had else { return Ok(()) };
+        let event = Event::new("system", RECORD_OUTDATED, Outcome::Denied);
+        let event = event.tenant(user.tenant_id).target(user.id);
+        self.record(
+            event
+                .detail("username", &user.username)
+                .detail("serial", user.card.serial)
+                .detail("had", had),
+        )
+    }
+
+    pub(super) fn which_changed(&self, shown: Vec<(UserId, u64)>) -> Result<Vec<UserId>, Refusal> {
+        let newest = &self.memory.lock().newest;
+        let shown = shown.into_iter();
+        let changed = shown.filter(|(id, serial)| newest.has_changed(*id, *serial));
+        Ok(changed.map(|(id, _)| id).collect())
+    }
+
+    pub(super) fn as_it_is(&self, user: Box<User>) -> Result<AsItIs, Refusal> {
+        self.genuine_user(&user)?;
+        let now = self.memory.lock().newest.look_at(&user);
+        if now.replaced {
+            self.is_outdated(&user)?;
+        }
+        Ok(now)
     }
 
     /// Sign the next version of an account.
@@ -1495,7 +1529,7 @@ impl LocalAuthority {
         }
         for (account, serial) in heard.saved {
             let newest = &mut self.memory.lock().newest;
-            newest.is_saved_elsewhere(account, serial);
+            newest.is_saved_elsewhere(account, serial, now);
         }
         Ok(HeardKeepers {
             strange: heard.strange,
@@ -2543,6 +2577,7 @@ impl LocalAuthority {
         }
         let recorded = self.audit.record(self.now(), event);
         let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
+        self.memory.lock().newest.learn_from(&recorded);
         if let Some(news) = News::of(&recorded) {
             self.keepers.lock().add(news);
         }
@@ -3413,7 +3448,7 @@ impl LocalAuthority {
 
     pub(super) fn saved(&self, user: Box<User>) -> Result<(), Refusal> {
         self.genuine_user(&user)?;
-        self.memory.lock().newest.note_saved(&user);
+        self.memory.lock().newest.note_saved(&user, self.now());
         Ok(())
     }
 

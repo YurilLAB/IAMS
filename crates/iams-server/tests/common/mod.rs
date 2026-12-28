@@ -1,6 +1,8 @@
 //! Shared test harness.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+pub mod faulty;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -212,9 +214,23 @@ pub fn another(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
     instance(shared, known, (audit, log), config, setup, customise)
 }
 
+/// The same instance after a restart. It has its audit log, and nothing else.
+pub fn restarted(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
+    let clock = Arc::new(ManualClock::new(t.clock.now()));
+    let config = t.state.provider.config.clone();
+    let audit = t.audit.clone();
+    let log = audit_log(&audit);
+    let setup = authority_of(&t.keys, &config, &clock, &log);
+    let shared = (t.raw.clone(), clock, t.keys.clone());
+    let known = (t.tenant, t.secret.clone());
+    instance(shared, known, (audit, log), config, setup, customise)
+}
+
+/// It goes on after what is in there.
 fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
+    let last = sink.records().last().cloned();
     Arc::new(
-        AuditLog::new(AUDIT_KEY, Box::new(sink.clone()), None)
+        AuditLog::new(AUDIT_KEY, Box::new(sink.clone()), last.as_ref())
             .watching(NOTABLE)
             .sharing(SHARED)
             .sorted_by(kind_of),
@@ -265,7 +281,8 @@ fn instance(
     setup: LocalAuthority,
     customise: impl FnOnce(AppState) -> AppState,
 ) -> T {
-    let authority = Arc::new(authority_of(&keys, &config, &clock, &log));
+    let authority = authority_of(&keys, &config, &clock, &log);
+    let authority = Arc::new(authority.with_history(&audit.records()));
     let store = guarded(&raw, &authority, &clock, &log);
     let provider = Provider {
         watch: Arc::default(),

@@ -18,7 +18,7 @@ use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, MESSAGES_MISSING, NOT_AS_SHOWN,
-    SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
+    RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -137,6 +137,7 @@ fn weight(record: &Record) -> usize {
         SOURCE_ELSEWHERE,
         APPLICATION_ELSEWHERE,
         "decoy.used",
+        RECORD_OUTDATED,
         MESSAGES_MISSING,
         AUDIT_LOG_TOUCHED,
         AUDIT_LOG_CUT,
@@ -156,6 +157,7 @@ fn subject(worst: &Record) -> String {
         AUDIT_LOG_CUT => "the audit log has lost records",
         AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
         MESSAGES_MISSING => "somebody has removed messages from the database",
+        RECORD_OUTDATED => "the database has an older version of an account",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
         "decoy.used" => "somebody has used a decoy",
         "emergency.used" => "an account for emergencies was used",
@@ -459,6 +461,14 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              backup of the database, that is why. If not, somebody has removed them who can write \
              to it, perhaps to use an account that was disabled.",
             detail("missing"),
+        ),
+        RECORD_OUTDATED => format!(
+            "The database had a newer version of the account {:?} ({account}), and has an older \
+             one again. If you have restored a backup of the database, that is why. If not, \
+             somebody can write to it, perhaps to use a password that was replaced or an account \
+             that was disabled. Nobody can use this account until the newer version is back. \
+             Restarting IAMS would make it take what the database has now.",
+            detail("username"),
         ),
         "system.keeper_alarm" => format!(
             "The server tried to {}, which it never does by itself. Somebody may have taken it \

@@ -597,6 +597,16 @@ impl Ask {
     }
 }
 
+/// An account as it is now, only to look at: nobody has signed this.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AsItIs {
+    /// Without what is known to have been taken from it since then.
+    pub user: Box<User>,
+    /// The version that the store has shown was replaced for good, so it decides about
+    /// nothing. More may be different than what `user` says.
+    pub replaced: bool,
+}
+
 /// Something that is worth nothing the second time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Once {
@@ -943,6 +953,14 @@ questions! {
     /// When will this account be switched off, if nobody uses it before? Once
     /// that has passed, the server can do it with [`Proof::Nothing`].
     SwitchedOffAt = switched_off_at(user: Box<User>) -> Option<u64>;
+
+    /// The store has these accounts, in the versions with these serial numbers. Which
+    /// of them may be different by now? It gives out what it likes.
+    WhichChanged = which_changed(shown: Vec<(UserId, u64)>) -> Vec<UserId>;
+
+    /// What is such an account now? This is for reading. Whoever wants to change
+    /// something shows what the store has.
+    AsItIs = as_it_is(user: Box<User>) -> AsItIs;
 
     /// An account has been saved: from now on, nothing older counts.
     Saved = saved(user: Box<User>) -> ();

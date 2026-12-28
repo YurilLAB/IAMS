@@ -228,8 +228,9 @@ impl Provider {
         let Some(here) = or_nothing(self.authority.show_here(name, proof))? else {
             return Ok(None);
         };
-        let (session, user) = (&here.session, self.store.user(here.session.user).await?);
-        let goes_on = user.is_some_and(|user| {
+        let session = &here.session;
+        let user = self.user_as_it_is(session.user).await?;
+        let goes_on = user.is_some_and(|(_, user)| {
             user.is_active()
                 && user.accepts_token_issued_at(session.at)
                 && !user.has_ended(&session.id)

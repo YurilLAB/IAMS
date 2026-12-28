@@ -8,6 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use iams_audit::{Event, Outcome};
 use iams_core::TenantId;
 use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
 use iams_crypto::dbsc::testing::Browser;
@@ -17,6 +18,7 @@ use iams_oidc::authority::{
     Authority, Finished, GuardedStore, NewSession, Presence, Proof, Refusal, Rules, Wish,
 };
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
+use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::LoginOutcome;
 use iams_oidc::logout::{Ended, SignOuts};
 use iams_oidc::sessions::{GoOnForm, LogoutOutcome, LogoutParams, MSG_SESSION_OVER};
@@ -677,7 +679,17 @@ async fn a_key_ends_with_its_session() {
     let (second, _) = bound(&h).await;
     assert!(shows(&first).await);
     let nothing = LogoutParams::default();
+    let mut old = alice(&h).await;
     h.p.logout(&nothing, &first.at(OFFICE), true).await.unwrap();
+    assert!(!shows(&first).await && shows(&second).await);
+    // Nor does it come back with the version of the account from before.
+    let now = alice(&h).await;
+    old.version = now.version;
+    h.p.store.update_user(old).await.unwrap();
+    assert!(!shows(&first).await);
+    let version = alice(&h).await.version;
+    let now = User { version, ..now };
+    h.p.store.update_user(now).await.unwrap();
     assert!(!shows(&first).await && shows(&second).await);
     h.clock.advance(1);
     let mut out = alice(&h).await;
@@ -717,6 +729,52 @@ async fn a_key_ends_with_its_session() {
     let proof = Browser::default().register(&challenge);
     let late = h.p.bind_session(&first.cookies.at(OFFICE), proof);
     assert_eq!(late.unwrap(), None);
+}
+
+/// An account is disabled, and nothing else happens to it. That ends its session and its
+/// tokens, also if this is a restart later and the store has the account from before.
+#[tokio::test]
+async fn disabling_an_account_is_enough() {
+    let mut h = site().await;
+    let (cookies, _) = bound(&h).await;
+    let tokens = sign_in_web(&h, "openid offline_access").await;
+    let bearer = format!("Bearer {}", tokens.access_token);
+    let good_for = async |h: &H| {
+        let session = h.p.show_here(cookies.name.clone(), None).await.unwrap();
+        let caller =
+            h.p.authenticate_bearer(Some(bearer.as_str()), "openid")
+                .await;
+        let mut seen = vec![session.is_some(), caller.unwrap().is_ok()];
+        for token in [&tokens.access_token, tokens.refresh_token.as_ref().unwrap()] {
+            let request = IntrospectRequest {
+                token: Some(token.as_str().into()),
+                ..IntrospectRequest::default()
+            };
+            let answer = h.p.introspect(request, web_creds(h), None).await.unwrap();
+            seen.push(answer["active"] == true);
+        }
+        seen
+    };
+    let old = alice(&h).await;
+    assert_eq!(good_for(&h).await, [true; 4]);
+    let mut disabled = old.clone();
+    disabled.status = iams_core::model::UserStatus::Disabled;
+    let disabled = h.signed(disabled);
+    // The test has done that before the server listens. Later it would be on record.
+    let event = Event::new("admin", "record.signed", Outcome::Success)
+        .target(disabled.id)
+        .detail("kind", "account")
+        .detail("changes", "disabled")
+        .detail("serial", disabled.card.serial);
+    h.p.audit.record(h.p.now(), event).unwrap();
+    h.p.store.update_user(disabled).await.unwrap();
+    assert_eq!(good_for(&h).await, [false; 4]);
+    let version = alice(&h).await.version;
+    let old = User { version, ..old };
+    h.p.store.update_user(old).await.unwrap();
+    assert_eq!(good_for(&h).await, [true; 4], "nobody has told this one");
+    h.p.authority = Arc::new(h.restarted());
+    assert_eq!(good_for(&h).await, [false; 4]);
 }
 
 /// A thief who was first with a key of their own can't use it for what comes later.

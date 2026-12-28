@@ -3369,6 +3369,31 @@ async fn tickets_from_before_an_update_count_once_as_well() {
     assert_eq!(forbidden(again), "use one sign-in twice");
 }
 
+/// The keeper records that the store has an older version of an account. The server can't
+/// have it say that of one that it made up.
+#[tokio::test]
+async fn nobody_makes_up_an_older_version() {
+    let s = site().await;
+    let old = s.helpdesk.clone();
+    let caller = s.caller(
+        &s.admin,
+        "iams:admin:users",
+        &[&s.admin_role, &s.helpdesk_role],
+    );
+    let new = s.change(&old, proof(caller), |u| {
+        u.email = Some("h@new.example".into())
+    });
+    s.asks().saved(new.unwrap()).unwrap();
+    s.clock.advance(60);
+    let count = || s.count("system.record_outdated");
+    let mut made_up = old.clone();
+    made_up.username = "nobody of that name".into();
+    forbidden(s.asks().as_it_is(Box::new(made_up)));
+    assert_eq!(count(), 0);
+    assert!(s.asks().as_it_is(Box::new(old)).unwrap().replaced);
+    assert_eq!(count(), 1);
+}
+
 /// The keeper remembers nothing after a restart, but the audit log does.
 #[tokio::test]
 async fn a_restart_brings_nothing_back() {

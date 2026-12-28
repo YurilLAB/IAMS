@@ -149,7 +149,8 @@ They defend themselves as one, with nothing to set up:
 - **Within five seconds:** whose account was disabled or signed out, who lost a role, which password
   or sign-in method was replaced, and which application got another secret. The new version is in the
   database in any case. But if somebody who can write to it puts an older one back, every instance
-  refuses it, and not just the one that made the change. These messages go from key keeper to key
+  refuses it, and not just the one that made the change: for signing in, for tokens that were
+  issued before, and for what administrators get to see. These messages go from key keeper to key
   keeper, past the servers, and stay in the database for 30 days, for instances that were off.
 - **One of them writes to the `security_contacts`** about an attack, and the others have
   `attack.noticed_elsewhere` in their audit logs. If the one that wanted to doesn't say
@@ -1384,6 +1385,12 @@ off people who were there only yesterday.
     collector goes by processes, there is a fourth one then, `iams-console`. Applications that sign their requests
     can also [sign what somebody has seen](#sign-what-somebody-has-seen). `GET /admin/v1/users` can look for people
     now. Without parameters, it answers as before, with two more fields: `role_names` and `administrator`.
+59. **An access token that was taken away could count again** at `/introspect`, UserInfo and for reading in
+    the APIs, if somebody who can write to the database put back the account as it was before. Until the
+    token ended, that is, 10 minutes by default. Now these go by what the key keeper knows as well.
+    There is a new record, `system.record_outdated`, for an older version of an account in the
+    database. After restoring a backup of the database, restart all instances, as before: until then,
+    accounts that have changed since the backup can't be used, and the `security_contacts` get mail.
 
 ### Connect an application
 

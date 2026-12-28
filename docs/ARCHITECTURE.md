@@ -903,6 +903,14 @@ Disabling the user, changing their password, resetting their MFA or "sign out
 everywhere" moves it forward. IAMS's own APIs and `/introspect` refuse any
 token issued earlier, so resource servers that introspect see revocation
 immediately; those that only verify signatures locally see it at `exp`.
+
+The database may show an older version of the account, from before that date. So the server doesn't go
+by what it reads there: it asks the key keeper whether there is anything newer (`which_changed`), which
+is one short question, and if so, what the account is now (`as_it_is`). The same goes for the roles
+that open the admin API, for the lists of accounts that administrators see, and for SCIM. Somebody else
+may have saved the next version right after the server has read this one, so it reads up to three times
+before it takes an account for one that was put back.
+
 `security.sign_ins_since` does the same for everybody. The key keeper has the
 setting, too, and issues and changes nothing for an earlier sign-in.
 

@@ -163,15 +163,17 @@ impl Provider {
                 return Ok(Err(BearerError::InvalidToken(e)));
             }
         };
-        let user = self
-            .store
-            .user(claims.sub)
+        let found = self
+            .user_as_it_is(claims.sub)
             .await?
-            .filter(|u| (u.id, u.tenant_id) == (claims.sub, claims.tid) && u.is_active());
-        let Some(user) = user else {
+            .filter(|(_, u)| (u.id, u.tenant_id) == (claims.sub, claims.tid) && u.is_active());
+        let Some((user, now)) = found else {
             return Ok(Err(BearerError::InactiveUser));
         };
-        if !self.still_counts(&user, claims.iat) {
+        // A role that was taken away a moment ago, too: whoever goes on from here looks at
+        // what the store has.
+        let has_roles = (&now.roles, &now.role_ends) == (&user.roles, &user.role_ends);
+        if !self.still_counts(&now, claims.iat) || !has_roles {
             return Ok(Err(BearerError::Revoked));
         }
         if !claims.has_scope(required_scope) {

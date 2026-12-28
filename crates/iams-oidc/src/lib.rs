@@ -16,6 +16,7 @@
 //! Not supported on purpose: implicit and password grants, `plain` PKCE,
 //! wildcard redirect URIs, `alg` negotiation.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use iams_audit::{AuditError, AuditLog, Event};
@@ -56,6 +57,10 @@ pub mod unused;
 /// How often to try to save a change to an account that others are using. The
 /// one whom an administrator wants to disable may be doing that on purpose.
 const SAVE_RETRIES: usize = 50;
+/// How often to read an account again that may have been saved in the meantime.
+const LOOKS: usize = 3;
+/// About so many accounts at a time, or the question gets too long.
+const ASKED_AT_ONCE: usize = 1000;
 
 /// Standard OIDC scope.
 pub const SCOPE_OPENID: &str = "openid";
@@ -377,6 +382,55 @@ impl Provider {
     /// Whether something that somebody did at `at` still counts for `user`.
     pub(crate) fn still_counts(&self, user: &User, at: u64) -> bool {
         user.accepts_token_issued_at(at) && at >= self.config.sign_ins_since
+    }
+
+    /// An account as the store shows it, and as it is, for whatever the authority isn't
+    /// asked about: whether a token still counts, and who may read something. An older
+    /// version is as genuine as the newest one, so the signature doesn't say. Nothing if
+    /// there is no such account, or the store only has a version that was replaced for
+    /// good.
+    pub(crate) async fn user_as_it_is(
+        &self,
+        id: UserId,
+    ) -> Result<Option<(User, User)>, ProviderError> {
+        for _ in 0..LOOKS {
+            let Some(shown) = self.store.user(id).await? else {
+                return Ok(None);
+            };
+            let version = (id, shown.card.serial);
+            if self.authority.which_changed(vec![version])?.is_empty() {
+                return Ok(Some((shown.clone(), shown)));
+            }
+            let now = self.authority.as_it_is(Box::new(shown.clone()))?;
+            if !now.replaced {
+                return Ok(Some((shown, *now.user)));
+            }
+            // Somebody may have saved another one right after this was read.
+        }
+        Ok(None)
+    }
+
+    /// An account from the store as it is, only to look at.
+    pub fn as_it_is(&self, mut user: User) -> Result<User, ProviderError> {
+        self.bring_up_to_date(std::slice::from_mut(&mut user))?;
+        Ok(user)
+    }
+
+    /// The same for all of these.
+    pub fn as_they_are(&self, mut users: Vec<User>) -> Result<Vec<User>, ProviderError> {
+        for some in users.chunks_mut(ASKED_AT_ONCE) {
+            self.bring_up_to_date(some)?;
+        }
+        Ok(users)
+    }
+
+    fn bring_up_to_date(&self, users: &mut [User]) -> Result<(), ProviderError> {
+        let shown = users.iter().map(|u| (u.id, u.card.serial)).collect();
+        let changed: HashSet<_> = self.authority.which_changed(shown)?.into_iter().collect();
+        for user in users.iter_mut().filter(|u| changed.contains(&u.id)) {
+            *user = *self.authority.as_it_is(Box::new(user.clone()))?.user;
+        }
+        Ok(())
     }
 
     /// Whether this is the first time, at any instance, that something happens

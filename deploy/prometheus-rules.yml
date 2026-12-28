@@ -50,7 +50,7 @@ groups:
       - alert: IamsIntruder
         # None of this happens by accident.
         expr: >-
-          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.record_refused|system.record_missing|system.audit_log_cut|system.audit_log_touched|system.messages_missing|authz.escalation_blocked"}[10m])) > 0
+          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.record_refused|system.record_missing|system.record_outdated|system.audit_log_cut|system.audit_log_touched|system.messages_missing|authz.escalation_blocked"}[10m])) > 0
         labels: { severity: critical }
         annotations:
           summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."

@@ -1245,6 +1245,8 @@ pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
 /// Messages of another instance, by which it says whose account was disabled, are
 /// not in the store.
 pub const MESSAGES_MISSING: &str = "system.messages_missing";
+/// The store has an older version of an account than it had before.
+pub const RECORD_OUTDATED: &str = "system.record_outdated";
 
 /// An application has shown its user something else than what arrived here.
 pub const NOT_AS_SHOWN: &str = "request.not_as_shown";
@@ -1277,6 +1279,7 @@ pub const NOTABLE: &[&str] = &[
     "oauth.refresh_reuse",
     "system.keeper_alarm",
     "system.record_missing",
+    RECORD_OUTDATED,
     "system.record_refused",
     "system.records_signed",
 ];

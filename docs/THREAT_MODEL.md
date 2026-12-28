@@ -65,7 +65,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Taking an account out of the database, so that the next start creates it again with the password in the configuration file | The key keeper has a list of what the file has created. If something on it is missing, it stays away, a warning says so, and it is recorded as `system.record_missing`. `iams sign-records --accept` creates it again | yes (also with the real program) |
 | Waiting until an instance starts with a new data folder, which could take planted records for those of an earlier version | A folder without an audit log signs nothing that it finds, and creates nothing in a store that is in use. Signing it takes `iams sign-records --accept` | yes (also with the real program) |
 | Putting back a browser or a network that the owner has had forgotten with "This wasn't me" | The signature of a browser and the fingerprint of a network are only good until then. This is part of the signed account, and the audit log has it as well, so neither an older version of the account nor a restart brings them back | yes |
-| Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used | yes |
+| Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used. What IAMS only reads goes by this, too: whether a token still counts for its APIs, UserInfo and `/introspect`, which roles open the admin API, and what administrators and SCIM get to see of an account. An older version that is there a minute after a newer one was saved is recorded as `system.record_outdated`, and the `security_contacts` hear of it | yes |
 | The same at another instance than the one that made the change | The key keepers tell each other within five seconds, past the servers. Replaced passwords and removed keys count as soon as the store has the new version, and until a restart, as above | yes (also with two real servers) |
 | Changing an account at one instance in the very moment in which it is disabled at another, so that one of the two changes gets lost | The store takes one of them. The key keeper of the other instance knows which version its own change was made from, and adds that change to the version in the store instead of putting its own version over it | yes (also with two real servers) |
 | Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
@@ -488,10 +488,12 @@ Tracked in the roadmap:
   against that, disabling it does. The same goes for what versions before this one have recorded,
   and for everything if the audit log is moved away. A change that two administrators have agreed on
   could be made once more in the same way, for up to 24 hours after the request.
-- **Each instance knows what it has signed itself.** An account that one has disabled can be
-  used at another one if somebody puts back the old version in the database. A sign-in or a
-  code counts once per instance for an intruder in the server; for everybody else, the
-  database sees to it that it counts once.
+- **Other instances hear within five seconds, not at once.** For that long, an account that one
+  has disabled can be used at another one if somebody puts back the old version in the database
+  right away. Without that, the change counts everywhere as soon as it is saved: every instance
+  asks the database each time.
+- **Codes count once per instance for an intruder in the server.** The same goes for sign-ins.
+  For everybody else, the database sees to it that they count once.
 - **The key keeper forgets which refresh tokens were used** when it restarts, and after 50,000
   to 100,000 others. For everybody but an intruder in the server, the database sees to it
   that each is used once. Making all of them worthless at a restart would sign everybody out.

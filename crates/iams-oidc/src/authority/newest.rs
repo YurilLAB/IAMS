@@ -32,6 +32,7 @@ use iams_audit::{Outcome, Record};
 use iams_core::model::{Card, Passkey, User, UserStatus};
 use iams_core::{RoleId, UserId};
 
+use super::AsItIs;
 use super::records::Change;
 
 /// In the audit log: something was signed here.
@@ -79,6 +80,14 @@ pub(super) fn matters_elsewhere(kind: &str, changes: &str) -> bool {
 
 const NEW_SECRET: [&str; 3] = ["secret", "keys", "networks"];
 
+/// The server may have read an account just before somebody saved the next version.
+/// It doesn't wait longer than this until it asks.
+const READ_BEFORE_SECS: u64 = 60;
+/// Time between records that the store has an older version of the same account.
+const OUTDATED_EVERY_SECS: u64 = 60 * 60;
+/// So many of these at most in that time, whoever writes to the store.
+const MOST_OUTDATED: usize = 100;
+
 /// Versions of accounts and applications.
 #[derive(Debug, Default)]
 pub(super) struct Newest {
@@ -98,6 +107,9 @@ pub(super) struct Newest {
     /// before the start: it hears that again, too. Two can sign in the same second,
     /// so the serial number doesn't say which it was.
     heard: HashSet<(String, u64, String)>,
+    /// Of which accounts the store has shown an older version, and when that was
+    /// recorded.
+    outdated: HashMap<UserId, u64>,
 }
 
 /// The newest version of an account, as far as this instance knows, which the store
@@ -155,6 +167,8 @@ struct Account {
     signed: u64,
     /// This one has been saved, so nobody needs an older one.
     saved: u64,
+    /// Since when that is known.
+    saved_at: u64,
     on_record: Option<Taken>,
 }
 
@@ -162,6 +176,12 @@ impl Account {
     /// Going by the audit log.
     fn has_lost_something(&self) -> bool {
         self.on_record.as_ref().is_some_and(|t| t.serial > 0)
+    }
+
+    fn is_saved(&mut self, serial: u64, now: u64) {
+        if self.saved < serial {
+            (self.saved, self.saved_at) = (serial, now);
+        }
     }
 }
 
@@ -241,13 +261,14 @@ impl Newest {
     }
 
     /// The store has got this version of an account from another instance.
-    pub(super) fn is_saved_elsewhere(&mut self, id: UserId, serial: u64) {
+    pub(super) fn is_saved_elsewhere(&mut self, id: UserId, serial: u64, now: u64) {
         let account = self.accounts.entry(id).or_default();
-        account.saved = account.saved.max(serial);
+        account.is_saved(serial, now);
         account.signed = account.signed.max(serial);
     }
 
-    fn learn_from(&mut self, record: &Record) {
+    /// What the log says about an account, as soon as it does.
+    pub(super) fn learn_from(&mut self, record: &Record) {
         // The server can record that something went wrong, but not that a
         // record was signed.
         if ![SIGNED, ELSEWHERE].contains(&&*record.action) || record.outcome != Outcome::Success {
@@ -346,6 +367,51 @@ impl Newest {
         Some(taken.map_or_else(|| now.clone(), |t| t.from(&now, until)))
     }
 
+    /// Whether there may be more to say about an account than what is in the version
+    /// with this serial number.
+    pub(super) fn has_changed(&self, id: UserId, serial: u64) -> bool {
+        let is_newer = |a: &Account| {
+            serial < a.saved || a.on_record.as_ref().is_some_and(|t| serial < t.serial)
+        };
+        self.accounts.get(&id).is_some_and(is_newer)
+    }
+
+    /// The account that the store shows, only to look at. Even if that version has been
+    /// replaced for good, this says what is known to have been taken from it.
+    pub(super) fn look_at(&self, shown: &User) -> AsItIs {
+        if let Some(now) = self.version_of(shown) {
+            return AsItIs {
+                user: Box::new(now),
+                replaced: false,
+            };
+        }
+        let account = self.accounts.get(&shown.id);
+        let taken = account.and_then(|a| a.on_record.as_ref());
+        let until = shown.card.serial;
+        let now = taken.map_or_else(|| shown.clone(), |t| t.from(shown, until));
+        AsItIs {
+            user: Box::new(now),
+            replaced: true,
+        }
+    }
+
+    /// The store has shown this version of an account, which was replaced for good.
+    /// Whether that is worth a record: which version the store had before, and that
+    /// this isn't only somebody who has read it a moment too early.
+    pub(super) fn is_put_back(&mut self, shown: &User, now: u64) -> Option<u64> {
+        let account = self.accounts.get(&shown.id)?;
+        if shown.card.serial >= account.saved || now < account.saved_at + READ_BEFORE_SECS {
+            return None;
+        }
+        self.outdated
+            .retain(|_, at| now < *at + OUTDATED_EVERY_SECS);
+        if self.outdated.len() >= MOST_OUTDATED || self.outdated.contains_key(&shown.id) {
+            return None;
+        }
+        self.outdated.insert(shown.id, now);
+        Some(account.saved)
+    }
+
     /// The serial number for the next version of an account: larger than that of
     /// any version so far, or one of those could pass for the newest later.
     pub(super) fn next_serial(&mut self, id: UserId, at_least: u64) -> u64 {
@@ -395,10 +461,12 @@ impl Newest {
     }
 
     /// The server says that it has saved this version.
-    pub(super) fn note_saved(&mut self, user: &User) {
+    pub(super) fn note_saved(&mut self, user: &User, now: u64) {
         let serial = user.card.serial;
-        let account = self.accounts.entry(user.id).or_default();
-        account.saved = account.saved.max(serial);
+        self.accounts
+            .entry(user.id)
+            .or_default()
+            .is_saved(serial, now);
         let unsaved = self.unsaved.get(&user.id);
         if unsaved.is_some_and(|u| u.newest.card.serial <= serial) {
             self.unsaved.remove(&user.id);
@@ -699,9 +767,56 @@ mod tests {
         assert_eq!(newest.take_unsaved(100 + SAVED_WITHIN_SECS), [user]);
         assert!(newest.take_unsaved(999).is_empty());
         // If the store has got it, nobody needs an older one, whatever was in it.
-        newest.is_saved_elsewhere(user, 6);
+        newest.is_saved_elsewhere(user, 6, 100);
         assert_eq!(newest.version_of(&version(5, |_| {})), None);
         assert!(newest.version_of(&version(6, |_| {})).is_some());
+    }
+
+    /// Whether there is more to say about an account goes by what the store had, and by
+    /// what the log says.
+    #[test]
+    fn it_knows_which_versions_are_not_the_last() {
+        let disabled = |user: UserId| {
+            let changes = [Change::Disabled];
+            learn([signed(Some(7), &user.to_string(), "account", &changes)])
+        };
+        let mut newest = Newest::default();
+        let (five, six) = (version(5, |_| {}), version(6, |_| {}));
+        let user = five.id;
+        assert!(!newest.has_changed(user, 5) && !newest.look_at(&five).replaced);
+        newest.is_saved_elsewhere(user, 6, 100);
+        assert!(newest.has_changed(user, 5) && newest.look_at(&five).replaced);
+        assert!(!newest.has_changed(user, 6) && !newest.look_at(&six).replaced);
+        let newest = disabled(user);
+        assert!(newest.has_changed(user, 6) && !newest.has_changed(user, 7));
+        for shown in [&five, &six] {
+            assert_eq!(newest.look_at(shown).user.status, UserStatus::Disabled);
+        }
+    }
+
+    /// Whoever can write to the store can't fill the log with it.
+    #[test]
+    fn so_many_older_versions_are_on_record() {
+        let mut newest = Newest::default();
+        let mut shown = |id: UserId, now: u64| {
+            let mut user = version(5, |_| {});
+            user.id = id;
+            newest.is_saved_elsewhere(id, 6, 100);
+            newest.is_put_back(&user, now)
+        };
+        let ids = [(); MOST_OUTDATED + 5].map(|()| UserId::generate());
+        let count = |shown: &mut dyn FnMut(UserId, u64) -> Option<u64>, now| {
+            let on_record = ids.iter().filter_map(|id| shown(*id, now));
+            on_record.inspect(|had| assert_eq!(*had, 6)).count()
+        };
+        assert_eq!(count(&mut shown, 159), 0);
+        assert_eq!(count(&mut shown, 160), MOST_OUTDATED);
+        assert_eq!(count(&mut shown, 160 + OUTDATED_EVERY_SECS - 1), 0);
+        assert_eq!(count(&mut shown, 160 + OUTDATED_EVERY_SECS), MOST_OUTDATED);
+        // Nor is the version that was saved an older one.
+        let last = version(6, |_| {});
+        newest.is_saved_elsewhere(last.id, 6, 100);
+        assert_eq!(newest.is_put_back(&last, 99_999), None);
     }
 
     /// Others are told of a version when the store has got it, and once.
@@ -783,7 +898,7 @@ mod tests {
             assert!(all.alert_links_after == 70 && all.roles.is_empty());
             assert!(all.has_ended("mine"));
             // Once the store has it, that is all.
-            newest.note_saved(&signed);
+            newest.note_saved(&signed, 100);
             assert_eq!(newest.version_of(&signed), Some(signed.clone()));
             assert_eq!(newest.version_of(&mine), None);
         }
@@ -942,9 +1057,9 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(newest.take_unsaved(100), [user.id]);
         }
-        newest.note_saved(&version(8, |_| {}));
+        newest.note_saved(&version(8, |_| {}), 100);
         assert_eq!(newest.take_unsaved(100), [user.id]);
-        newest.note_saved(&user);
+        newest.note_saved(&user, 100);
         assert!(newest.take_unsaved(100).is_empty());
         assert_eq!(newest.version_of(&version(8, |_| {})), None);
     }

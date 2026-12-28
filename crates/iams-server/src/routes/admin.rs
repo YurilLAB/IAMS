@@ -394,6 +394,7 @@ async fn list_users(
         }
     ) {
         let all = store.list_users(admin.tenant()).await?;
+        let all = s.provider.as_they_are(all)?;
         return Ok(Json(all.iter().map(view).collect::<Vec<_>>()).into_response());
     }
     let most = wanted.limit.unwrap_or(USUAL_PAGE);
@@ -414,8 +415,9 @@ async fn list_users(
     let after = wanted.after.as_ref().map(|_| words[1]);
     let found = store.find_users(admin.tenant(), words[0], after, most);
     let found = found.await?;
+    let users = s.provider.as_they_are(found.users)?;
     let page = UserPage {
-        users: found.users.iter().map(view).collect(),
+        users: users.iter().map(view).collect(),
         more_after: found.more_after,
     };
     Ok(Json(page).into_response())
@@ -1047,6 +1049,7 @@ async fn get_user(
     let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
     admin.require(&s, builtin::USERS_READ)?;
     let user = admin.user_in_tenant(&s, &id).await?;
+    let user = s.provider.as_it_is(user)?;
     Ok(Json(admin.view(&s, &user)).into_response())
 }
 

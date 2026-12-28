@@ -157,8 +157,18 @@ impl Provider {
         }))
     }
 
-    /// The account with this ID, if `by` looks after it.
+    /// The account with this ID, if `by` looks after it, to look at.
     pub async fn provisioned(
+        &self,
+        by: &Provisioner,
+        id: UserId,
+    ) -> Result<Option<User>, ProviderError> {
+        let user = self.in_the_store(by, id).await?;
+        user.map(|u| self.as_it_is(u)).transpose()
+    }
+
+    /// The same, to change it.
+    async fn in_the_store(
         &self,
         by: &Provisioner,
         id: UserId,
@@ -179,7 +189,8 @@ impl Provider {
         };
         let tenant = by.source.tenant;
         let user = self.store.user_by_username(tenant, &username).await?;
-        Ok(user.filter(|u| by.source.looks_after(u) && !u.for_emergencies))
+        let user = user.filter(|u| by.source.looks_after(u) && !u.for_emergencies);
+        user.map(|u| self.as_it_is(u)).transpose()
     }
 
     /// Somebody is new. They choose a password themselves, by a link in a mail.
@@ -262,7 +273,10 @@ impl Provider {
         let mut may_switch_off = false;
         let mut tries = 0;
         loop {
-            let user = self.provisioned(by, id).await?.ok_or(Problem::NoSuchUser)?;
+            let user = self
+                .in_the_store(by, id)
+                .await?
+                .ok_or(Problem::NoSuchUser)?;
             let roles = self.store.list_roles(user.tenant_id).await?;
             let Plan { after, but } = plan(self, &user, &roles)?;
             let done = self
