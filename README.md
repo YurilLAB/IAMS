@@ -483,6 +483,35 @@ decoy exactly where a real one used to be, not next to it.
    password. A [KMS or HSM](#get-the-master-key-from-a-kms-an-hsm-or-a-vault) keeps the key from
    being copied with a disk or a backup, but not from root on the running machine.
 
+#### After an alarm, nobody new gets in
+
+Whoever takes over the server gets the sign-ins of the administrators who are at work, and would
+like to leave something behind that lasts longer: another administrator, an application with
+a secret that they know, an account without its second factor. So once the key keeper has
+recorded `system.keeper_alarm`, it signs none of that for 4 hours, for no administrator, not even for two of them
+together, and at every instance that uses the same database. The API answers `on_hold` and says
+until when, and the audit log has `authz.on_hold`. The next alarm begins the 4 hours anew.
+
+- **Held up**: new accounts, roles and applications, everything that changes an application, giving
+  a role, enabling an account, resetting a second factor, changing an address, and leaving
+  an account to another system. Passkeys, authenticator apps and recovery codes that people add
+  themselves wait for a day in every browser, also in those that the account knows.
+- **Not held up**: signing in, disabling an account, signing somebody out, taking a role away, asking
+  another administrator for an approval, what people change about their own accounts, what
+  another system says by SCIM, what the configuration file creates at the next start, and
+  `iams enable-account`.
+
+Once you know what it was and the server is clean, end it with the time from which alarms count again, and
+restart IAMS at every instance. Those that come later count:
+
+```toml
+[security]
+alarms_since = "2026-12-28T09:00:00+11:00"   # now
+```
+
+It doesn't stop somebody who never sets off an alarm, so look at `record.signed`
+from before it as well.
+
 ### Refuse leaked passwords
 
 Most account takeovers use passwords that have already leaked elsewhere. IAMS
@@ -609,6 +638,7 @@ These limits apply to everybody, including full administrators:
 | `admin_require_passkey` | `false` | The admin API only accepts sign-ins with a passkey |
 | `admin_require_dpop` | `false` | Admin tokens only go to applications with a key of their own |
 | `admin_require_approval` | `false` | What opens a door takes [two administrators](#two-administrators-for-what-opens-doors) |
+| `alarm_hold_secs` | 4 hours | For so long after an [alarm of the key keeper](#after-an-alarm-nobody-new-gets-in), no administrator can let anybody in or create anything. 0 for not waiting, at most 7 days |
 | `admin_role_max_hours` | 0 (no limit) | For how long the admin API can make somebody [an administrator](#administrators-for-some-hours) |
 
 ### Make stolen administrator sign-ins useless
@@ -1487,6 +1517,11 @@ off people who were there only yesterday.
 61. `iams backup` makes [backups](#back-up-and-go-on-after-losing-everything) that only a recovery key opens,
     and goes on from one. Nothing changes without `[backup]`. If you copy the data folder and the
     database yourself, that still works, but such copies are worth as much to a thief as the machine.
+62. **After an alarm of the key keeper, [nobody new gets in for 4 hours](#after-an-alarm-nobody-new-gets-in)**: no
+    administrator can create an account, give a role or change an application until then (`alarm_hold_secs`).
+    That goes for alarms from before the update as well, if they are less than 4 hours old. Those about guessed
+    passwords and about copies of a session are left out. For any other one that you have looked into, set
+    `alarms_since`. While instances of an earlier version are still running, those hold nothing up.
 
 ### Connect an application
 
@@ -1731,7 +1766,8 @@ enabling an account answer `202` with `{"approval_required": true, "request": {"
 could approve it.
 
 Refusals say what to do: `mfa_required`, `passkey_required` and `login_required`
-mean sign in again, `too_many_changes` means wait, and `invalid_dpop_proof` that
+mean sign in again, `too_many_changes` means wait, `on_hold` that there was
+[an alarm](#after-an-alarm-nobody-new-gets-in), and `invalid_dpop_proof` that
 the application has to sign its requests. `not_as_shown` means that something else has
 arrived than the application says that it [has shown](#sign-what-somebody-has-seen).
 

@@ -127,7 +127,7 @@ fn open_journal(file: &tempfile::NamedTempFile) -> Journal {
     Journal::read(file.unwrap()).unwrap()
 }
 
-fn test_keys(tokens: Arc<KeyRing>) -> Keys {
+pub fn test_keys(tokens: Arc<KeyRing>) -> Keys {
     Keys {
         tokens,
         records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap(),

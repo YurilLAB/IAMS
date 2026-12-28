@@ -257,6 +257,26 @@ async fn a_thief_who_adds_a_passkey_gets_nothing_from_it_before_the_owner_has_ha
     assert_eq!(error(&r), MSG_BAD_PASSKEY);
 }
 
+/// Somebody who sits in the server sees people sign in, in browsers that their accounts
+/// know. After an alarm, not even those can add something that works at once.
+#[tokio::test]
+async fn an_alarm_makes_new_passkeys_wait_in_every_browser() {
+    for (after, waits) in [(0, true), (4 * 3600 - 1, true), (4 * 3600, false)] {
+        let (mut h, inbox) = setup().await;
+        h.p.config.alarm_hold = 4 * 3600;
+        h.apply_settings();
+        h.authority.alarm("read the keys");
+        h.clock.advance(after);
+        let key = Authenticator::new(ISSUER);
+        let (_, from_when) = sign_in_and_add(&h, "laptop", &key).await;
+        assert_eq!(from_when, waits.then(|| h.p.now() + DAY), "{after}");
+        // The owner can throw it out all the time.
+        let mail = inbox.last();
+        let link = mail.link.split_once("?t=").unwrap().1;
+        assert_eq!(stop_it(&h, link).await, ["Passkey \u{201c}Phone\u{201d}"]);
+    }
+}
+
 /// Thieves delete the mail about what they have added.
 #[tokio::test]
 async fn the_owner_is_asked_when_signing_in_and_the_thief_is_not() {

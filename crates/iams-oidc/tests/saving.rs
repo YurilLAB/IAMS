@@ -398,6 +398,56 @@ async fn what_two_instances_change_at_the_same_moment_counts() {
     }
 }
 
+/// Somebody has got into one instance. The others hold up as well what an intruder
+/// would like to leave behind, and don't pass it on.
+#[tokio::test]
+async fn an_alarm_counts_at_every_instance() {
+    let mut h = harness().await;
+    h.p.config.alarm_hold = 4 * 3600;
+    h.apply_settings();
+    let (other, log) = h.elsewhere();
+    let on_record = || {
+        let all = log.records().into_iter();
+        let all = all.filter(|r| r.action == "system.keeper_alarm_elsewhere");
+        all.collect::<Vec<_>>()
+    };
+    let message = |authority: &LocalAuthority, got| {
+        let told = ask(authority).tell_keepers(got, vec![]).unwrap();
+        told.message
+    };
+    let hear = |authority: &LocalAuthority, message: &str| {
+        let heard = ask(authority).hear_keepers(vec![message.into()], None);
+        assert_eq!(heard.unwrap().strange, 0);
+    };
+    h.authority.alarm("guess a password or code");
+    assert_eq!(message(&h.authority, None), None, "that can be an accident");
+    h.authority.alarm("read the keys");
+    let (number, told) = message(&h.authority, None).unwrap();
+    // The store may never have got it, so it comes again.
+    assert_eq!(message(&h.authority, None), Some((number, told.clone())));
+    assert_eq!(message(&h.authority, Some(number)), None);
+    assert!(!told.contains("keys"), "nobody reads it in the store");
+
+    for _ in 0..2 {
+        hear(&other, &told);
+        let records = on_record();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].details["tried_to"], "read the keys");
+    }
+    assert_eq!(message(&other, None), None);
+    // One that starts only now hears of it, and so does everybody after a restart of
+    // the one that it was about, if that has not told them.
+    let (third, log) = h.elsewhere();
+    hear(&third, &told);
+    assert_eq!(
+        log.records().last().unwrap().action,
+        "system.keeper_alarm_elsewhere"
+    );
+    let (_, again) = message(&h.restarted(), None).unwrap();
+    hear(&other, &again);
+    assert_eq!(on_record().len(), 1, "it is the same one");
+}
+
 /// The store keeps what the key keepers tell each other for a while, and each
 /// start is a new one that hears all of it.
 #[tokio::test]

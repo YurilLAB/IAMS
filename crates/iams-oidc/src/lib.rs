@@ -211,6 +211,11 @@ pub struct ProviderConfig {
     /// browser which the account hasn't known for this many seconds don't count
     /// until as many have passed. 0 for no waiting.
     pub new_method_wait: u64,
+    /// For this many seconds after an alarm of the authority, no administrator can
+    /// let anybody in or create anything. 0 for not waiting.
+    pub alarm_hold: u64,
+    /// Alarms from before this Unix time have been looked into and hold nothing up.
+    pub alarms_since: u64,
     /// TOTP parameters.
     pub totp: TotpConfig,
     /// Passkey enrolment.
@@ -276,6 +281,8 @@ impl ProviderConfig {
             sign_ins_since: 0,
             unused_after: 45 * 24 * 60 * 60,
             new_method_wait: 24 * 60 * 60,
+            alarm_hold: 0,
+            alarms_since: 0,
             totp: TotpConfig::default(),
             passkeys: PasskeyPolicy::default(),
             sign_in_alerts: SignInAlerts::default(),

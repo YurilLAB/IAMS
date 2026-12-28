@@ -11,7 +11,9 @@ use common::*;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use iams_audit::{AuditLog, MemorySink, Record, Sink};
 use iams_core::model::{
     Card, ClientKind, KnownDevice, OAuthClient, Opening, Passkey, PreviousPassword, Provisioned,
     Role, Tenant, TotpEnrollment, User, UserStatus,
@@ -28,8 +30,9 @@ use iams_oidc::alert::Visitor;
 use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
-    Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Rules, Sender, Shown, Source, TOO_MANY, Tokens, Typed, Which, Wish, device_fingerprint, off,
+    Authority, Caller, FreshRefreshToken, LocalAuthority, PasskeyProof, Passwords, Possession,
+    Proof, Refusal, Rules, Sender, Shown, Source, TOO_MANY, Tokens, Typed, Which, Wish,
+    device_fingerprint, off,
 };
 use iams_oidc::defence::NOTABLE;
 use iams_oidc::logout;
@@ -322,6 +325,31 @@ impl Site {
         let mut user = user.clone();
         user.known_devices.push(known.unwrap());
         user
+    }
+
+    /// `user` says "this wasn't me", and chooses another password.
+    fn new_password(&self, user: &User, now: &str, next: &str) -> User {
+        let link = self.asks().alert_link(user.id, "x".into()).unwrap();
+        self.clock.advance(1);
+        let typed = Typed::Readable(Passwords {
+            password: now.into(),
+            new_password: Some(next.into()),
+        });
+        let (with, by) = (hash::fingerprint(&link), Shown::Link(link.clone()));
+        let account = Box::new(user.clone());
+        let checked = self
+            .asks()
+            .check_new_password(account, true, typed, with, by);
+        let checked = checked.unwrap();
+        let proof = Proof::Link {
+            token: link,
+            ticket: Some(checked.ticket),
+        };
+        let done = self.change(user, proof, |u| {
+            u.password_hash = Some(checked.new.unwrap().hash);
+            u.alert_links_after = self.clock.now();
+        });
+        *done.unwrap()
     }
 
     fn code_now(&self, seed: &[u8]) -> String {
@@ -1655,7 +1683,10 @@ async fn a_request_does_not_survive_a_change() {
 /// role, which address. The intruder sees the request and changes what is in it.
 #[tokio::test]
 async fn what_an_administrator_has_seen_is_what_happens() {
-    let s = site_with(|tenant| vec![hr(tenant, "its token")]).await;
+    let mut s = site_with(|tenant| vec![hr(tenant, "its token")]).await;
+    // None of this is an alarm, so it holds nothing up either.
+    s.h.p.config.alarm_hold = HOLD;
+    s.apply_settings();
     let (alice, _) = s.with_totp().await;
     let app = App::new(Algorithm::ES256);
     let sent = |path: &str, token: Option<&str>, change: Option<&Value>| {
@@ -2222,6 +2253,244 @@ async fn an_administrators_token_wears_out() {
         ..caller
     };
     assert_eq!(forbidden(disable(&forged, &s)), "make up an access token");
+}
+
+const HOLD: u64 = 4 * 3600;
+
+/// After an alarm, nobody can leave anything behind with the token of an administrator
+/// who is at work. The administrator can still take things away.
+#[tokio::test]
+async fn an_alarm_holds_up_what_an_intruder_would_leave_behind() {
+    let mut s = site_with(|tenant| vec![hr(tenant, "its token")]).await;
+    s.h.p.config.alarm_hold = HOLD;
+    s.apply_settings();
+    let (alice, _) = s.with_totp().await;
+    let by = |s: &Site, area: &str| {
+        let roles = [&s.admin_role, &s.helpdesk_role];
+        proof(s.caller(&s.admin, &format!("iams:admin:{area}"), &roles))
+    };
+    let mut disabled = s.mallory.clone();
+    disabled.status = UserStatus::Disabled;
+    let disabled = s.signed(disabled);
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    // Everything that lets somebody in, as the area it takes and what is held up.
+    let all = |s: &Site| -> Vec<(&'static str, Result<(), Refusal>)> {
+        let mut done = Vec::new();
+        for (area, what) in [
+            ("users", "address"),
+            ("roles", "role"),
+            ("recovery", "no second factor"),
+        ] {
+            let mut takeovers = takeovers(s).into_iter();
+            let (_, change) = takeovers.find(|(name, _)| *name == what).unwrap();
+            done.push((what, s.change(&alice, by(s, area), change).map(drop)));
+        }
+        let enable = |u: &mut User| {
+            u.status = UserStatus::Active;
+            u.enabled_at = s.clock.now();
+        };
+        done.push((
+            "enable",
+            s.change(&disabled, by(s, "users"), enable).map(drop),
+        ));
+        let give = |u: &mut User| u.provisioned = Some(Provisioned::by("hr", None));
+        let handed_over = s.change(&alice, by(s, "users"), give);
+        done.push(("another system", handed_over.map(drop)));
+        let new = User::new(alice.tenant_id, "eve".into(), s.clock.now());
+        let made = s.asks().change_user(None, Box::new(new), by(s, "users"));
+        done.push(("new account", made.map(drop)));
+        let mut role = s.helpdesk_role.clone();
+        role.id = RoleId::generate();
+        done.push((
+            "new role",
+            s.asks().sign_role(role, by(s, "roles")).map(drop),
+        ));
+        let mut app = web.clone();
+        app.client_id = "new".into();
+        app.kind = ClientKind::Confidential {
+            secret_hash: s.p.hasher.hash("mine").unwrap(),
+        };
+        let made = s.asks().change_client(None, app, by(s, "clients"));
+        done.push(("new application", made.map(drop)));
+        let mut after = web.clone();
+        after.own_sign_in = !web.own_sign_in;
+        let changed = s
+            .asks()
+            .change_client(Some(web.clone()), after, by(s, "clients"));
+        done.push(("application", changed.map(drop)));
+        done
+    };
+    s.authority.alarm("read the keys");
+    let until = s.clock.now() + HOLD;
+    let held = all(&s);
+    assert_eq!(held.len(), 9);
+    for (what, done) in held {
+        assert_eq!(done, Err(Refusal::Held(until)), "{what}");
+    }
+    let records = s.h.audit.records();
+    let alarm = records.iter().find(|r| r.action == "system.keeper_alarm");
+    assert_eq!(alarm.unwrap().details["hold_until"], until.to_string());
+    let on_hold = records.iter().filter(|r| r.action == "authz.on_hold");
+    let on_hold: Vec<_> = on_hold.collect();
+    assert_eq!(on_hold.len(), 9);
+    for record in on_hold {
+        assert_eq!(record.actor, s.admin.id.to_string());
+        assert_eq!(record.details["hold_until"], until.to_string());
+        assert!(record.target.is_some() && !record.details["changes"].is_empty());
+    }
+    // Whatever takes something away works as always, and so do people's own changes.
+    let fired = s.change(&s.helpdesk, by(&s, "roles"), |u| u.roles.clear());
+    fired.unwrap();
+    let bob = s.signed(User::new(alice.tenant_id, "bob".into(), START));
+    let signed_out = s.change(&bob, by(&s, "users"), |u| u.revoke_access_tokens(START + 1));
+    let off = |u: &mut User| u.status = UserStatus::Disabled;
+    s.change(&signed_out.unwrap(), by(&s, "users"), off)
+        .unwrap();
+    s.new_password(&s.mallory, PASSWORD, "something new entirely");
+
+    // It ends by itself.
+    s.clock.set(until - 1);
+    for (what, done) in all(&s) {
+        assert_eq!(done, Err(Refusal::Held(until)), "{what}");
+    }
+    s.clock.set(until);
+    for (what, done) in all(&s) {
+        assert_eq!(done, Ok(()), "{what}");
+    }
+    assert_eq!(s.alarms(), 1);
+
+    // Whoever may not do it is told so, and that is another alarm.
+    let nobody = s.caller(&s.user, "iams:admin:users", &[]);
+    for _ in 0..2 {
+        let refused = s.change(&s.mallory, proof(nobody.clone()), |u| {
+            u.email = Some("eve@evil.example".into());
+        });
+        assert_eq!(forbidden(refused), "do what an administrator may not do");
+    }
+}
+
+/// Neither does it help to have the change approved. Asking for that is possible.
+#[tokio::test]
+async fn an_alarm_holds_up_what_two_administrators_agree_on() {
+    let mut s = site().await;
+    s.h.p.config.admin_requires_approval = true;
+    s.h.p.config.alarm_hold = HOLD;
+    s.apply_settings();
+    let by = |user: &User| {
+        let roles = [&s.admin_role, &s.helpdesk_role];
+        s.caller(user, "iams:admin:users", &roles)
+    };
+    let change = Opening::Email {
+        email: "bob@acme.example".into(),
+    };
+    s.authority.alarm("read the keys");
+    let until = s.clock.now() + HOLD;
+    let user = Box::new(s.mallory.clone());
+    let request = s
+        .asks()
+        .ask_for_change(user, change.clone(), proof(by(&s.admin)));
+    let request = request.unwrap();
+    let approve = || {
+        let proof = Proof::Approval {
+            request: request.sealed.clone(),
+            asked_by: Box::new(s.admin.clone()),
+            approved_by: Box::new(by(&s.helpdesk)),
+        };
+        let now = s.clock.now();
+        s.change(&s.mallory, proof, |u| change.apply(u, now))
+            .map(drop)
+    };
+    assert_eq!(approve(), Err(Refusal::Held(until)));
+    // The request is still good afterwards.
+    s.clock.set(until);
+    assert_eq!(approve(), Ok(()));
+}
+
+/// Whoever is in the server can end it. The alarm still counts after that, until
+/// somebody who can change the configuration has looked into it.
+#[tokio::test]
+async fn only_the_settings_end_a_hold_early() {
+    let mut s = site().await;
+    s.h.p.config.alarm_hold = HOLD;
+    s.apply_settings();
+    let create = |s: &Site| {
+        let by = s.caller(&s.admin, "iams:admin:users", &[&s.admin_role]);
+        let new = User::new(s.user.tenant_id, "eve".into(), s.clock.now());
+        let made = s.asks().change_user(None, Box::new(new), proof(by));
+        made.map(drop)
+    };
+    create(&s).unwrap();
+    s.authority.alarm("read the keys");
+    let (at, held) = (s.clock.now(), Err(Refusal::Held(s.clock.now() + HOLD)));
+    assert_eq!(create(&s), held);
+    s.clock.advance(3600);
+    s.h.p.authority = Arc::new(s.restarted());
+    assert_eq!(create(&s), held);
+    // For one that has only just begun as well, and for as long.
+    s.h.p.config.alarms_since = at;
+    s.h.p.authority = Arc::new(s.restarted());
+    assert_eq!(create(&s), held);
+    s.h.p.config.alarms_since = at + 1;
+    let again = Arc::new(s.restarted());
+    s.h.p.authority = again.clone();
+    assert_eq!(create(&s), Ok(()));
+    // The next one counts again, unless nobody wants any of it.
+    again.alarm("read the keys");
+    assert!(matches!(create(&s), Err(Refusal::Held(_))));
+    // Never for longer than a week, whatever anybody asks for.
+    const WEEK: u64 = 7 * 24 * 3600;
+    s.h.p.config.alarm_hold = 52 * WEEK;
+    s.h.p.authority = Arc::new(s.restarted());
+    assert_eq!(create(&s), Err(Refusal::Held(s.clock.now() + WEEK)));
+    s.h.p.config.alarm_hold = 0;
+    s.h.p.authority = Arc::new(s.restarted());
+    assert_eq!(create(&s), Ok(()));
+}
+
+/// A disk that is full from some moment on.
+#[derive(Debug, Default)]
+struct Disk {
+    is_full: AtomicBool,
+    log: MemorySink,
+}
+
+impl Sink for Disk {
+    fn write(&self, record: &Record) -> std::io::Result<()> {
+        if self.is_full.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.log.write(record)
+    }
+}
+
+#[tokio::test]
+async fn an_alarm_that_cannot_be_recorded_counts_as_well() {
+    let mut s = site().await;
+    s.h.p.config.alarm_hold = HOLD;
+    let disk = Arc::new(Disk::default());
+    let log = Arc::new(AuditLog::new([7; 32], Box::new(disk.clone()), None));
+    let (keys, hasher) = (test_keys(s.p.keys.clone()), s.p.hasher.clone());
+    let rules = Rules::new(&s.p.config, false, None);
+    let authority = LocalAuthority::new(keys, hasher, rules, s.clock.clone(), log);
+    let authority = Arc::new(authority);
+    ask(&authority).open_for_business().unwrap();
+    s.h.p.authority = authority.clone();
+    let create = |s: &Site| {
+        let by = s.caller(&s.admin, "iams:admin:users", &[&s.admin_role]);
+        let new = User::new(s.user.tenant_id, "eve".into(), s.clock.now());
+        s.asks()
+            .change_user(None, Box::new(new), proof(by))
+            .map(drop)
+    };
+    create(&s).unwrap();
+    disk.is_full.store(true, Ordering::Relaxed);
+    authority.alarm("read the keys");
+    disk.is_full.store(false, Ordering::Relaxed);
+    let records = disk.log.records();
+    assert!(records.iter().all(|r| r.action != "system.keeper_alarm"));
+    assert_eq!(create(&s), Err(Refusal::Held(s.clock.now() + HOLD)));
+    let told = s.asks().tell_keepers(None, vec![]).unwrap();
+    assert!(told.message.is_some(), "the others hear of it");
 }
 
 /// An application that may use the APIs of IAMS is worth as much as an administrator, so
@@ -3724,33 +3993,12 @@ async fn a_new_password_ends_nothing_for_others() {
     let s = site().await;
     let guess = || s.check(&s.user, Which::Current, "guess").map(drop);
     let names = ["something new entirely", "something else entirely"];
-    let new_password = |user: &User, now: &str, next: &str| {
-        let link = s.asks().alert_link(user.id, "x".into()).unwrap();
-        s.clock.advance(1);
-        let typed = Typed::Readable(Passwords {
-            password: now.into(),
-            new_password: Some(next.into()),
-        });
-        let (with, by) = (hash::fingerprint(&link), Shown::Link(link.clone()));
-        let account = Box::new(user.clone());
-        let checked = s.asks().check_new_password(account, true, typed, with, by);
-        let checked = checked.unwrap();
-        let proof = Proof::Link {
-            token: link,
-            ticket: Some(checked.ticket),
-        };
-        let done = s.change(user, proof, |u| {
-            u.password_hash = Some(checked.new.unwrap().hash);
-            u.alert_links_after = s.clock.now();
-        });
-        *done.unwrap()
-    };
     let (mut mallory, mut now) = (s.mallory.clone(), PASSWORD);
     for n in 0..20 {
         assert!(matches!(guess(), Err(Refusal::Wrong(_))), "{n}");
         if n % 5 == 4 {
             let next = names[n / 5 % 2];
-            mallory = new_password(&mallory, now, next);
+            mallory = s.new_password(&mallory, now, next);
             now = next;
         }
     }

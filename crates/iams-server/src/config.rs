@@ -11,6 +11,7 @@ use iams_crypto::Algorithm;
 use iams_crypto::agent::is_fingerprint;
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::locked::{MOST_KEYS, PublicHalf};
+use iams_oidc::authority::LONGEST_HOLD_SECS;
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::{LocalhostCodes, PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
@@ -447,6 +448,13 @@ pub struct SecurityConfig {
     /// signing everybody out after a break-in.
     #[serde(deserialize_with = "moment")]
     pub sign_ins_since: u64,
+    /// For so long after an alarm of the key keeper, no administrator can let
+    /// anybody in or create anything (0 disables this).
+    pub alarm_hold_secs: u64,
+    /// Alarms from before this moment (RFC 3339) don't count any more. For whoever
+    /// has looked into them.
+    #[serde(deserialize_with = "moment")]
+    pub alarms_since: u64,
     /// Accounts that nobody has used for this many days are switched off (0:
     /// never), except for those kept for emergencies.
     pub unused_accounts_days: u32,
@@ -516,6 +524,8 @@ impl Default for SecurityConfig {
             attack_accounts: 30,
             bait: false,
             sign_ins_since: 0,
+            alarm_hold_secs: 4 * 3600,
+            alarms_since: 0,
             unused_accounts_days: 45,
             passkeys: PasskeyPolicy::Offer,
             password_min_length: 12,
@@ -1225,6 +1235,13 @@ impl Config {
             // Nobody could sign in until then.
             return bad("security.sign_ins_since must not be in the future");
         }
+        if s.alarms_since > SystemClock.now() {
+            // Those that are still to come count.
+            return bad("security.alarms_since must not be in the future");
+        }
+        if s.alarm_hold_secs > LONGEST_HOLD_SECS {
+            return bad("security.alarm_hold_secs must be at most 7 days");
+        }
         if s.unused_accounts_days != 0 && !(14..=3650).contains(&s.unused_accounts_days) {
             // People are warned a week before.
             return bad(
@@ -1854,6 +1871,16 @@ mod tests {
         assert!(since("yesterday").is_err());
         let e = since("2999-01-01T00:00:00Z").unwrap_err().to_string();
         assert!(e.contains("future"), "{e}");
+
+        assert_eq!((s.alarm_hold_secs, s.alarms_since), (4 * 3600, 0));
+        let s = with("alarm_hold_secs = 0\nalarms_since = \"2026-01-01T00:00:00Z\"");
+        let s = s.unwrap().security;
+        assert_eq!((s.alarm_hold_secs, s.alarms_since), (0, 1_767_225_600));
+        assert!(with("alarm_hold_secs = 604800").is_ok());
+        assert!(with("alarm_hold_secs = 604801").is_err());
+        let e = with("alarms_since = \"2999-01-01T00:00:00Z\"").unwrap_err();
+        assert!(e.to_string().contains("future"), "{e}");
+        assert!(with("alarms_since = \"now\"").is_err());
     }
 
     #[test]

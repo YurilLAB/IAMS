@@ -426,8 +426,8 @@ pub fn passkey_added(
     let wait = from.map_or(String::new(), |from| {
         format!(
             "<p class=\"note\"><strong>Your passkey starts working on {from}.</strong> Until then, \
-             sign in as you did today. This browser is new to your account, and the wait gives you the \
-             time to stop a passkey that somebody else has added.</p>",
+             sign in as you did today. This browser is new to your account, or there was an alarm in \
+             IAMS. The wait gives you the time to stop a passkey that somebody else has added.</p>",
             from = esc(from),
         )
     });

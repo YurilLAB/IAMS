@@ -20,6 +20,7 @@ use iams_core::store::KEEPER_MESSAGES_KEPT_SECS;
 use iams_crypto::{SealKey, random};
 use serde::{Deserialize, Serialize};
 
+use super::alarms::{self, Alarm};
 use super::newest::{ELSEWHERE, SIGNED, matters_elsewhere};
 use crate::defence::MESSAGES_MISSING;
 
@@ -139,6 +140,9 @@ struct Message {
     number: u64,
     at: u64,
     news: Vec<News>,
+    /// Earlier versions don't know these, and leave them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alarms: Vec<Alarm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +206,8 @@ pub(super) struct Heard {
     pub signed: Vec<(String, u64, String, Event)>,
     /// Versions of accounts that the store has got.
     pub saved: Vec<(UserId, u64)>,
+    /// Alarms of others.
+    pub alarms: Vec<Alarm>,
     /// Messages are missing: whose, and how many.
     pub missing: Vec<(String, u64)>,
     /// What no keeper with this `master.key` has written.
@@ -225,6 +231,7 @@ pub(super) struct Keepers {
     me: String,
     began: u64,
     news: VecDeque<News>,
+    alarms: Vec<Alarm>,
     last: u64,
     untold: Option<(u64, String)>,
     /// Numbers of messages that the store has got, and when.
@@ -238,6 +245,7 @@ impl Keepers {
             me: random::token(),
             began: now,
             news: VecDeque::new(),
+            alarms: Vec::new(),
             last: 0,
             untold: None,
             told: VecDeque::new(),
@@ -265,6 +273,14 @@ impl Keepers {
         self.news.push_back(news);
     }
 
+    /// These go first, whatever else there is to say.
+    pub(super) fn add_alarms(&mut self, alarms: Vec<Alarm>) {
+        self.alarms.extend(alarms);
+        // The store may be out of reach for days.
+        let too_many = self.alarms.len().saturating_sub(alarms::MOST_UNTOLD);
+        self.alarms.drain(..too_many);
+    }
+
     /// What there is for the others. The store has `got` the message with that
     /// number.
     pub(super) fn tell(&mut self, key: &SealKey, got: Option<u64>, now: u64) -> ForKeepers {
@@ -272,7 +288,8 @@ impl Keepers {
             self.told.push_back((number, now));
             self.last = number;
         }
-        if self.untold.is_none() && !self.news.is_empty() {
+        let has_more = !self.news.is_empty() || !self.alarms.is_empty();
+        if self.untold.is_none() && has_more {
             let (mut news, mut size) = (Vec::new(), 0);
             while let Some(next) = self.news.front()
                 && news.len() < MOST_NEWS
@@ -286,6 +303,7 @@ impl Keepers {
                 number: self.last + 1,
                 at: now,
                 news,
+                alarms: std::mem::take(&mut self.alarms),
             };
             self.untold = Some((message.number, seal(key, MESSAGE, &message)));
         }
@@ -325,6 +343,7 @@ impl Keepers {
                 number,
                 at,
                 news,
+                alarms,
             }) = open(key, MESSAGE, message)
             else {
                 heard.strange += 1;
@@ -338,6 +357,7 @@ impl Keepers {
             if !self.other(from, now).is_some_and(|o| o.is_new(number)) {
                 continue;
             }
+            heard.alarms.extend(alarms);
             for news in news {
                 match news {
                     News::Signed { .. } => heard.signed.extend(news.signed_elsewhere()),
@@ -453,6 +473,52 @@ mod tests {
         heard.signed.iter().map(|(t, ..)| &**t).collect()
     }
 
+    /// Instances of the version before are still running. They leave the alarms out, and
+    /// say nothing about any themselves.
+    #[test]
+    fn an_earlier_version_understands_it() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Before {
+            from: String,
+            number: u64,
+            at: u64,
+            news: Vec<News>,
+        }
+        let mut one = Keepers::new(NOW);
+        one.add(signed(1));
+        one.add_alarms(vec![Alarm::unrecorded(NOW, "read the keys").unwrap()]);
+        let (messages, _) = all_of(&mut one, NOW);
+        assert_eq!(messages.len(), 1);
+        let theirs: Before = open(&key(), MESSAGE, &messages[0]).unwrap();
+        assert_eq!((theirs.number, theirs.at, theirs.news.len()), (1, NOW, 1));
+
+        let mut two = Keepers::new(NOW);
+        assert_eq!(two.hear(&key(), &messages, None, NOW).alarms.len(), 1);
+        let from = "somebody".into();
+        let ours = seal(&key(), MESSAGE, &Before { from, ..theirs });
+        let heard = two.hear(&key(), &[ours], None, NOW);
+        assert_eq!((heard.strange, heard.alarms.len()), (0, 0));
+        assert_eq!(targets(&heard), ["account 1"]);
+    }
+
+    /// The alarms go first, and there is always room for them.
+    #[test]
+    fn alarms_do_not_wait_for_the_news() {
+        let mut one = Keepers::new(NOW);
+        for n in 0..2 * MOST_NEWS as u64 {
+            one.add(signed(n));
+        }
+        let alarm = |n| Alarm::unrecorded(NOW + n, "read the keys").unwrap();
+        one.add_alarms((0..99).map(alarm).collect());
+        one.add_alarms(vec![alarm(99)]);
+        let (messages, _) = all_of(&mut one, NOW);
+        let heard = Keepers::new(NOW).hear(&key(), &messages[..1], None, NOW);
+        let expected: Vec<_> = (80..100).map(alarm).collect();
+        assert_eq!(heard.alarms, expected);
+        let rest = Keepers::new(NOW).hear(&key(), &messages[1..], None, NOW);
+        assert!(rest.alarms.is_empty());
+    }
+
     #[test]
     fn everybody_else_hears_it_once() {
         let [mut one, mut two, mut three] = [(); 3].map(|()| Keepers::new(NOW));
@@ -485,6 +551,7 @@ mod tests {
             number: 1,
             at: NOW,
             news: vec![signed(1)],
+            alarms: vec![],
         };
         let strange = [
             "x".to_string(),

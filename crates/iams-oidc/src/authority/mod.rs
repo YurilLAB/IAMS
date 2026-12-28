@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::alert::Visitor;
 use crate::seen::Full;
 
+mod alarms;
 mod browsers;
 pub mod compared;
 mod configured;
@@ -57,6 +58,7 @@ pub mod sources;
 pub(crate) mod typed;
 mod unused;
 
+pub use alarms::LONGEST_HOLD_SECS;
 pub use browsers::fingerprint as device_fingerprint;
 pub use local::UNREADABLE;
 
@@ -116,6 +118,9 @@ pub enum Refusal {
     /// No server that is still itself asks for this.
     #[error("refused: {0}")]
     Forbidden(String),
+    /// Nobody can do this until that Unix time, because there was an alarm.
+    #[error("an alarm holds this up")]
+    Held(u64),
     /// It should have worked and didn't.
     #[error("{0}")]
     Failed(String),

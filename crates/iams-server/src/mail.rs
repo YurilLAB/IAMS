@@ -636,7 +636,7 @@ struct Rendered {
 
 fn in_new_browser(counts_from: Option<u64>) -> &'static str {
     if counts_from.is_some() {
-        ", in a browser that is new to your account"
+        ", in a browser that is new to your account or after an alarm in IAMS"
     } else {
         ""
     }

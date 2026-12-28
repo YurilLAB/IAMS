@@ -84,6 +84,8 @@ property ships with a test proving it.
   network, never for IAMS itself, and signing out that reaches the applications.
 - **v0.3, an administrator console** in the browser, from a process and an address of its own. It signs
   what the administrator has seen, and the key keeper compares that with what arrives.
+- **v0.3, an alarm has consequences**: people who use IAMS can't set one off by accident any more, and
+  after one, no administrator can let anybody in for some hours, at any instance.
 
 ## Next, in this order
 

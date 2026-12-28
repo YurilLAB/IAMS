@@ -378,7 +378,8 @@ async fn totp_confirm(
         .alert(&user, AlertKind::TotpEnabled { counts_from }, &visitor)
         .await;
     let status = if counts_from.is_some() {
-        "TOTP added; it doesn't count yet, because it was added in a browser that is new to the account"
+        "TOTP added; it doesn't count yet, because it was added in a browser that is new to the \
+         account or after an alarm"
     } else {
         "TOTP enabled"
     };

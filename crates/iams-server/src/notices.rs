@@ -16,10 +16,10 @@ use std::time::Duration;
 use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
-    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED, MESSAGES_MISSING,
-    NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT,
-    is_bait, sign,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, ALARM_ELSEWHERE, APPLICATION_ACCESS,
+    APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED,
+    MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE,
+    SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -86,8 +86,7 @@ impl Notices {
             // The others are logged where they happen, even if this process has
             // been taken over.
             let action = thing.record.action.as_str();
-            let is_news =
-                !["decoy.used", "system.keeper_alarm", "system.record_refused"].contains(&action);
+            let is_news = !["decoy.used", ALARM, "system.record_refused"].contains(&action);
             if is_news {
                 tracing::warn!(action, times = thing.times, "{}", describe(thing, &zone));
             }
@@ -144,7 +143,8 @@ fn weight(record: &Record) -> usize {
         MESSAGES_MISSING,
         AUDIT_LOG_TOUCHED,
         AUDIT_LOG_CUT,
-        "system.keeper_alarm",
+        ALARM_ELSEWHERE,
+        ALARM,
     ]
     .iter()
     .position(|a| *a == record.action)
@@ -153,7 +153,8 @@ fn weight(record: &Record) -> usize {
 
 fn subject(worst: &Record) -> String {
     let what = match worst.action.as_str() {
-        "system.keeper_alarm" => "the server may have been taken over",
+        ALARM => "the server may have been taken over",
+        ALARM_ELSEWHERE => "the server of another instance may have been taken over",
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
         AUDIT_LOG_BEGUN => "there is another audit log",
@@ -493,10 +494,28 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              Restarting IAMS would make it take what the database has now.",
             detail("username"),
         ),
-        "system.keeper_alarm" => format!(
-            "The server tried to {}, which it never does by itself. Somebody may have taken it \
-             over: disconnect it from the network, and don't trust e-mail from it any more.",
+        ALARM => {
+            let mut text = format!(
+                "The server tried to {}, which it never does by itself. Somebody may have taken \
+                 it over: disconnect it from the network, and don't trust e-mail from it any more.",
+                detail("tried_to"),
+            );
+            if record.details.contains_key("hold_until") {
+                let _ = write!(
+                    text,
+                    " Until {}, no administrator can let anybody in or create anything. \
+                     alarms_since in the configuration file ends that.",
+                    date("hold_until"),
+                );
+            }
+            text
+        }
+        ALARM_ELSEWHERE => format!(
+            "The server of another instance tried to {} ({}), which it never does by itself. \
+             Somebody may have taken it over: disconnect that one from the network. This one \
+             has heard of it by way of the database.",
             detail("tried_to"),
+            date("at"),
         ),
         other => other.to_string(),
     }
@@ -973,6 +992,30 @@ mod tests {
         }
         assert!(n.due(after([used("c_1", "192.0.2.2")]), 1002).is_none());
         assert!(n.due(after([used("c_2", "192.0.2.2")]), 1003).is_some());
+    }
+
+    #[test]
+    fn an_alarm_says_what_follows_from_it() {
+        let alarm = |action: &str| event(action).detail("tried_to", "read the keys");
+        let mut n = Notices::default();
+        let held = alarm(ALARM).detail("hold_until", 1_800_000_000);
+        let (subject, text) = in_words(n.due(after([held]), 1000).unwrap());
+        assert!(subject.contains("may have been taken over"), "{subject}");
+        for words in ["read the keys", "Until 15 January 2027", "alarms_since"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+        let (_, text) = in_words(after([alarm(ALARM)]));
+        assert!(
+            !text.contains("Until") && !text.contains("alarms_since"),
+            "{text}"
+        );
+        // This one is all right.
+        let elsewhere = alarm(ALARM_ELSEWHERE).detail("at", 1_800_000_000);
+        let (subject, text) = in_words(after([elsewhere]));
+        assert!(subject.contains("another instance"), "{subject}");
+        for words in ["read the keys", "15 January 2027", "disconnect that one"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
     }
 
     /// Mostly somebody who is trying things out, so it doesn't look like the worst, and

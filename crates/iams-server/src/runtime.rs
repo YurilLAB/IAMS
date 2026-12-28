@@ -492,6 +492,8 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.new_browser_code = sec.new_browser_code;
     pc.localhost_codes = sec.localhost_codes;
     pc.new_method_wait = sec.new_sign_in_method_wait_secs;
+    pc.alarm_hold = sec.alarm_hold_secs;
+    pc.alarms_since = sec.alarms_since;
     pc.attack_accounts = sec.attack_accounts;
     pc.network_tries_per_minute = network_tries(sec.rate_limit_per_minute);
     pc.sign_ins_since = sec.sign_ins_since;

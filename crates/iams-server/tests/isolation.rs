@@ -20,6 +20,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::password::PasswordHasher;
 use iams_crypto::agent::testing::{fingerprint_of, serve};
 use iams_crypto::b64;
@@ -3933,6 +3934,124 @@ fn a_command_gets_the_master_key() {
         );
     }
     assert!(!file.exists());
+}
+
+/// Helen looks after the accounts.
+fn with_helen(settings: &str) -> Site {
+    let mut site = Site::new("trusted_proxies = [\"127.0.0.1\"]", settings);
+    let hash = plain_hash(PASSWORD);
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"staff\"\npermissions = [\"iams:users:*\"]\n\
+         [[tenants.users]]\nusername = \"helen\"\nemail = \"helen@acme.example\"\n\
+         password_hash = {hash}\nroles = [\"staff\"]\n\
+         [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+         redirect_uris = [\"http://localhost:9/cb\"]\n\
+         scopes = [\"openid\", \"iams:admin\"]\n"
+    );
+    site
+}
+
+fn create_as_helen(site: &Site, name: &str) -> Reply {
+    let token = site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None);
+    let headers = format!(
+        "content-type: application/json\r\nauthorization: Bearer {}\r\n",
+        token.unwrap()
+    );
+    let body = json!({ "username": name, "email": format!("{name}@acme.example") });
+    site.send("POST", "/admin/v1/users", &headers, &body.to_string())
+}
+
+/// What the key keeper writes if it has just noticed somebody. IAMS is not running.
+fn an_alarm_was_the_last_thing(site: &Site) {
+    let path = site.data().join("audit.jsonl");
+    let secrets = keystore::load_secrets(&site.data(), &MasterKeyFrom::Folder).unwrap();
+    let (_, all) = iams_audit::verify_jsonl(&secrets.audit_key, &path).unwrap();
+    let sink = iams_audit::JsonlFileSink::open(&path, false).unwrap();
+    let log = AuditLog::new(secrets.audit_key, Box::new(sink), all.last.as_ref());
+    let alarm = Event::new("system", "system.keeper_alarm", Outcome::Denied);
+    let alarm = alarm.detail("tried_to", "read the keys");
+    log.record(now(), alarm).unwrap();
+}
+
+/// Somebody had got into the server, and it was started again. Until some hours have
+/// passed, or whoever looks after it says so, no administrator can let anybody in.
+#[test]
+fn a_restart_does_not_end_what_an_alarm_holds_up() {
+    let settings = format!("{QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"");
+    let mut site = with_helen(&settings);
+    let running = site.start();
+    let made = create_as_helen(&site, "one");
+    assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
+    running.stop();
+    an_alarm_was_the_last_thing(&site);
+    for _ in 0..2 {
+        let running = site.start();
+        let refused = create_as_helen(&site, "two");
+        assert!(refused.head.starts_with("http/1.1 403"), "{}", refused.head);
+        assert_eq!(refused.json()["error"], "on_hold", "{}", refused.body);
+        running.stop();
+    }
+    assert_eq!(site.count("authz.on_hold", "denied"), 2);
+    std::thread::sleep(Duration::from_secs(1));
+    let since = jiff::Timestamp::now().to_string();
+    site.sections = format!("{settings}\nalarms_since = \"{since}\"");
+    let running = site.start();
+    let made = create_as_helen(&site, "two");
+    assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
+    running.stop();
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 1);
+}
+
+/// Somebody has got into the server of one instance. Those who look after the accounts
+/// at the other one can't let anybody in either, and its own keeper tells them why.
+#[test]
+fn an_alarm_at_one_server_counts_at_the_other() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let schema = format!("iso{}", unique());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n\
+         {}security_contacts = [\"it@acme.example\"]\n",
+        email(smtp)
+    );
+    let mut one = with_helen(&sections);
+    one.env.insert("DB".into(), url.clone());
+    one.start().stop();
+    let mut two = another_one(&one, &sections);
+    two.more.clone_from(&one.more);
+    let second = two.start();
+    let made = create_as_helen(&two, "one");
+    assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
+
+    an_alarm_was_the_last_thing(&one);
+    let first = one.start();
+    let heard = || two.count("system.keeper_alarm_elsewhere", "denied");
+    wait_for("word of it", || (heard() == 1).then_some(()));
+    for site in [&one, &two] {
+        let refused = create_as_helen(site, "two");
+        assert_eq!(refused.json()["error"], "on_hold", "{}", refused.body);
+    }
+    let mail = wait_for("mail", || {
+        let inbox = inbox.lock().unwrap();
+        let mail = inbox.iter().map(|m| m.replace("=\n", ""));
+        let mut about = mail.filter(|m| m.contains("the server of another instance"));
+        about.next()
+    });
+    assert!(mail.contains("read the keys"), "{mail}");
+    // Signing in works as always, and nobody has heard of it twice.
+    two.sign_in(PASSWORD, None).unwrap();
+    first.stop();
+    let first = one.start();
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(heard(), 1);
+    assert_eq!(one.count("system.keeper_alarm_elsewhere", "denied"), 0);
+    first.stop();
+    second.stop();
+    sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
 }
 
 #[test]

@@ -230,6 +230,7 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Read files: settings, certificates, those of other programs | The server can't open any | yes |
 | Copy the passwords of the database or the mail account | They were never in this process. It starts anew without them before the first request arrives | yes (including its environment and a search of its memory) |
 | Copy all accounts at once | The porter reads out a list only for an administrator who is at work and may see it. One account at a time can still be looked up by its name | yes |
+| Leave another administrator, an application or an account behind with the sign-in of an administrator who is at work, after they have set off an alarm | The keeper signs no such change for some hours, at any instance, and a restart doesn't end that. Only the configuration file does | yes (several instances with the database, a restart with the real program) |
 | Delete accounts, or have everything thrown away that is valid | The porter has no way to delete accounts, and goes by its own clock | yes |
 | Save something that isn't genuine, so that it is in the way | The porter saves only what the keeper has signed | yes |
 | Send mail in the name of IAMS to anybody, or with a text or link of their own, for phishing | Only to the address of an account, in IAMS's own words, with links to IAMS | yes |
@@ -246,6 +247,10 @@ by pressing a button twice, doing two things at the same time or sending an old
 copy of their own cookie: tested, with two rare exceptions (see
 [Known gaps](#known-gaps)). The same kind is recorded once a minute at
 most, so one entry can stand for many attempts.
+
+For 4 hours after an alarm (`alarm_hold_secs`), the keeper signs nothing that would let somebody in, for
+no administrator and at no instance, however many sign-ins of administrators the
+intruder has caught. The kinds of alarm that can have another reason are left out (see below).
 
 **What they do get**, for as long as they are inside:
 
@@ -513,6 +518,15 @@ Tracked in the roadmap:
   an administrator lifts the lockout of one account four times within 15 minutes while somebody goes on
   guessing there. The one "pretend that it is another time" also comes if the clock of the machine jumps by more
   than five minutes in the very moment of a request, for example when a virtual machine wakes up.
+- **An alarm holds up only those who set one off.** Whoever takes over the server and does nothing but what
+  the administrators at work could do as well is not noticed by the key keeper. What it signs for them is in the
+  audit log and goes to the `security_contacts` if it makes somebody an administrator.
+  `admin_require_approval` and applications with a key (DPoP) are what helps against that.
+- **The hold can be brought about and kept up by an intruder.** Then no administrator can let
+  anybody in until the server is clean, at any instance. Signing in, disabling
+  and signing out are not affected. Another instance hears of the alarm within some seconds, by way of the
+  database. Whoever controls the database as well can keep that back, which the other keepers notice
+  (`system.messages_missing`).
 - **What the key keeper has to remember doesn't wait for the disk.** After a power failure, the
   last wrong passwords may be missing. Nobody can cause one through the server.
 - **Many addresses at once can still slow things down.** Somebody with thousands of them who

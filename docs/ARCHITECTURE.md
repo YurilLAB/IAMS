@@ -68,6 +68,10 @@ The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
 - It stamps audit records with the time itself. The file is open for appending,
   and the system calls that could change what is already there are not
   available.
+- After an alarm, it signs no change that opens a door (`authority/alarms.rs`, `is_not_held`) until
+  `alarm_hold_secs` have passed. It checks everything else first, so nobody hears of the hold
+  who couldn't make the change anyway. When it starts, it takes the last alarm from the audit log. With several instances,
+  alarms go along with the messages between the keepers, one a minute at most.
 - What no honest server asks for is an alarm (`Refusal::Forbidden`). An honest one is a moment
   behind, though: it looks at an account, and when the keeper does, a role has ended, an
   authenticator app begins to count, or somebody else has changed the same thing. The keeper then

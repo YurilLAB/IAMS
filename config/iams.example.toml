@@ -121,6 +121,13 @@ unused_accounts_days = 45
 bait = false
 # After a break-in: sign-ins from before this moment don't count any more.
 # sign_ins_since = "2026-12-26T14:30:00+11:00"
+# For so long after an alarm of the key keeper, which means that somebody may be in the
+# server, no administrator can let anybody in or create anything. Taking away works as
+# always. 0: don't wait. See "After an alarm, nobody new gets in" in the
+# README.
+alarm_hold_secs = 14400
+# Alarms from before this moment have been looked into and hold nothing up any more.
+# alarms_since = "2026-12-28T09:00:00+11:00"
 # Passkeys can't be phished. "offer": suggest one after sign-in (default);
 # "require": nobody finishes signing in without one; "off": don't suggest.
 # They are tied to the issuer's host name: changing it later invalidates them.

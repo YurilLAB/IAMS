@@ -14,10 +14,11 @@ use iams_oidc::ProviderError;
 use iams_oidc::alert::Visitor;
 use iams_oidc::authority::{Possession, Refusal, Sender};
 use iams_oidc::bearer::{BearerError, Presented};
+use jiff::tz::TimeZone;
 use serde_json::json;
 
 use crate::app::Shared;
-use crate::{limits, sites};
+use crate::{limits, sites, when};
 
 /// The client address after trusted-proxy resolution (set by [`resolve_ip`]).
 #[derive(Debug, Clone, Copy)]
@@ -379,6 +380,15 @@ impl From<ProviderError> for ApiError {
                 "not_as_shown",
                 "something else has arrived than the application says that it has shown you, so \
                  nothing was changed; tell whoever looks after IAMS",
+            ),
+            ProviderError::Refused(Refusal::Held(until)) => Self::new(
+                StatusCode::FORBIDDEN,
+                "on_hold",
+                format!(
+                    "there was an alarm, so no administrator can let anybody in or create \
+                     anything until {}; disabling and signing out work as always",
+                    when::describe(until, &TimeZone::UTC)
+                ),
             ),
             ProviderError::Busy => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,

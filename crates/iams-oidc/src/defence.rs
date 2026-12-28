@@ -1257,6 +1257,11 @@ pub const RECORD_OUTDATED: &str = "system.record_outdated";
 /// An application has shown its user something else than what arrived here.
 pub const NOT_AS_SHOWN: &str = "request.not_as_shown";
 
+/// The server has tried something that it never does by itself.
+pub const ALARM: &str = "system.keeper_alarm";
+/// That of another instance has.
+pub const ALARM_ELSEWHERE: &str = "system.keeper_alarm_elsewhere";
+
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
@@ -1285,7 +1290,8 @@ pub const NOTABLE: &[&str] = &[
     "logout.failed",
     "oauth.code_replay",
     "oauth.refresh_reuse",
-    "system.keeper_alarm",
+    ALARM,
+    ALARM_ELSEWHERE,
     "system.record_missing",
     RECORD_OUTDATED,
     "system.record_refused",

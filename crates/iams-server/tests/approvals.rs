@@ -16,6 +16,9 @@ use iams_core::{Clock, TenantId, UserId};
 use iams_crypto::Algorithm;
 use iams_crypto::dpop::testing::App;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_oidc::authority::{Proof, Refusal};
+use iams_server::when::describe;
+use jiff::tz::TimeZone;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
@@ -524,6 +527,53 @@ async fn a_request_that_was_changed_in_the_store_does_nothing() {
     assert!(user(&t, "mallory").await.roles.is_empty());
     assert!(user(&t, "bob").await.roles.is_empty());
     assert_eq!(recorded(&t, "system.keeper_alarm").len(), 1);
+}
+
+/// The server has tried something that it never does by itself. What administrators
+/// hear after that, and that no request is lost.
+#[tokio::test]
+async fn an_alarm_holds_it_up_and_loses_nothing() {
+    let t = setup_with(|mut s| {
+        s.provider.config.admin_requires_approval = true;
+        s.provider.config.alarm_hold = 4 * 3600;
+        s
+    })
+    .await;
+    let helen = token(&t, "helen", "users").await;
+    let admin = token(&t, "admin", "users").await;
+    let body = json!({ "email": "bob@mail.example" });
+    let path = format!("/users/{}/email", user_id(&t, "bob").await);
+    let id = ask(&t, Method::PUT, &path, &helen, Some(body)).await;
+    let eve = User::new(t.tenant, "eve".into(), START);
+    let authority = &t.state.provider.authority;
+    let made = authority.change_user(None, Box::new(eve), Proof::Nothing);
+    assert!(matches!(made, Err(Refusal::Forbidden(_))), "{made:?}");
+
+    let until = describe(START + 4 * 3600, &TimeZone::UTC);
+    let on_hold = |r: Resp| {
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+        assert_eq!(r.json()["error"], "on_hold");
+        let message = r.json()["message"].as_str().unwrap().to_string();
+        assert!(message.contains(&until), "{message}");
+    };
+    on_hold(decide(&t, &id, "approve", &admin).await);
+    let new = json!({ "username": "carol", "email": "carol@acme.example" });
+    on_hold(call(&t, Method::POST, "/users", &admin, Some(new.clone())).await);
+    assert_eq!(recorded(&t, "authz.on_hold").len(), 2);
+    assert_eq!(recorded(&t, "system.keeper_alarm").len(), 1);
+
+    // Asking and disabling are possible all the time.
+    let disable = format!("/users/{}/disable", user_id(&t, "helen").await);
+    let r = call(&t, Method::POST, &disable, &admin, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let enable = format!("/users/{}/enable", user_id(&t, "helen").await);
+    let r = call(&t, Method::POST, &enable, &admin, None).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+
+    t.clock.advance(4 * 3600);
+    let admin = token(&t, "admin", "users").await;
+    let r = call(&t, Method::POST, "/users", &admin, Some(new)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
 }
 
 #[tokio::test]

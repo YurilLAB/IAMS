@@ -29,6 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::alarms::{Alarm, Alarms, HoldRules, LONGEST_HOLD_SECS};
 use super::compared::NAME;
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
@@ -55,8 +56,8 @@ use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED, NOT_AS_SHOWN,
-    RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED,
+    NOT_AS_SHOWN, RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
@@ -113,6 +114,8 @@ pub struct Rules {
     session_max: u64,
     session_idle: u64,
     session_same_network: bool,
+    /// See [`ProviderConfig::alarm_hold`] and [`ProviderConfig::alarms_since`].
+    hold: HoldRules,
 }
 
 impl Rules {
@@ -158,6 +161,10 @@ impl Rules {
             session_max: config.session_max,
             session_idle: config.session_idle,
             session_same_network: config.session_same_network,
+            hold: HoldRules {
+                secs: config.alarm_hold.min(LONGEST_HOLD_SECS),
+                since: config.alarms_since,
+            },
         }
     }
 
@@ -326,6 +333,30 @@ struct CodeGrant {
     network: Option<String>,
 }
 
+/// Who makes a change.
+struct By {
+    /// For the audit log.
+    name: String,
+    /// They change somebody else's account, or what goes for all of them.
+    is_admin: bool,
+}
+
+impl By {
+    fn administrator(id: UserId) -> Self {
+        Self {
+            name: id.to_string(),
+            is_admin: true,
+        }
+    }
+
+    fn somebody(name: impl ToString) -> Self {
+        Self {
+            name: name.to_string(),
+            is_admin: false,
+        }
+    }
+}
+
 /// What a request to an API is for, going by its address.
 enum About<'a> {
     /// These changes to the caller's own account.
@@ -408,6 +439,14 @@ fn decoded(path: &str) -> Option<String> {
         bytes.extend_from_slice(rest.as_bytes());
     }
     String::from_utf8(bytes).ok()
+}
+
+/// Whether an administrator can't make these changes while an alarm holds them up:
+/// all that would let somebody in, or let another system say who may come in.
+fn waits_for_an_alarm(before: &User, after: &User, changes: &BTreeSet<Change>) -> bool {
+    let source = |u: &User| u.provisioned.as_ref().map(|p| p.source.clone());
+    let is_handed_over = source(after).is_some_and(|now| source(before) != Some(now));
+    is_handed_over || changes.iter().any(Change::opens_a_door)
 }
 
 /// What has changed about an application, for the audit log and in the address of
@@ -544,8 +583,7 @@ struct Memory {
     challenges: HashMap<String, u64>,
     /// Passwords that may be looked up, and until when.
     leaks: HashMap<String, (u64, LookupHash)>,
-    /// What was tried, and when that will be recorded again.
-    alarms: HashMap<String, u64>,
+    alarms: Alarms,
 }
 
 /// How many of the records in the store have been signed.
@@ -632,14 +670,9 @@ impl Mark {
     }
 }
 
-/// Attempts of the same kind are recorded this often at most, so that nobody can
-/// fill the disk with them, or hide one behind another.
-const ALARM_EVERY_SECS: u64 = 60;
 /// The server looks at an account, and asks right away. Between the two, a role can
 /// end, or an app begins to count. That is nobody's fault.
 const JUST_NOW_SECS: u64 = 60;
-/// More than there are.
-const MOST_KINDS: usize = 200;
 
 /// Looking a password up takes a request to an online service at most.
 const LEAK_TTL_SECS: u64 = 120;
@@ -796,6 +829,7 @@ impl LocalAuthority {
         {
             let memory = &mut self.memory.lock();
             memory.newest = Newest::on_record(log);
+            memory.alarms = Alarms::on_record(log, self.now());
             memory.recovery_codes.extend(used_codes(log));
         }
         self
@@ -922,13 +956,19 @@ impl LocalAuthority {
     /// Someone other than the server's own code is asking, or has changed what
     /// the server keeps. Not a question: only for the process it lives in.
     pub fn alarm(&self, attempt: &str) {
-        if !self.is_news(attempt) {
+        if !self.memory.lock().alarms.rings(attempt, self.now()) {
             return;
         }
         // Recorded first: whoever is behind this may be able to stop the log.
-        let event = Event::new("system", "system.keeper_alarm", Outcome::Denied)
-            .detail("tried_to", attempt);
-        let recorded = self.record(event);
+        let mut event = Event::new("system", ALARM, Outcome::Denied).detail("tried_to", attempt);
+        if let Some(until) = self.held_until() {
+            event = event.detail("hold_until", until);
+        }
+        let recorded = self.audit.record(self.now(), event);
+        let alarm = match &recorded {
+            Ok(record) => Alarm::of(record),
+            Err(_) => Alarm::unrecorded(self.now(), attempt),
+        };
         tracing::error!(
             attempt,
             "the server tried something that it never does by itself; someone may have taken it \
@@ -936,26 +976,37 @@ impl LocalAuthority {
         );
         if let Err(e) = recorded {
             tracing::error!(error = %e, "cannot record it");
-            // Not for a whole minute, but not all the time either.
-            let again = self.now() + 1;
-            let alarms = &mut self.memory.lock().alarms;
-            alarms.insert(attempt.to_string(), again);
+            self.memory.lock().alarms.try_again(attempt, self.now());
+        }
+        if let Some(alarm) = alarm {
+            self.memory.lock().alarms.tell(alarm);
         }
     }
 
-    /// Whether it is time to record this attempt, which happens next.
-    fn is_news(&self, attempt: &str) -> bool {
-        let now = self.now();
-        let alarms = &mut self.memory.lock().alarms;
-        if alarms.len() >= MOST_KINDS {
-            alarms.retain(|_, next| now < *next);
-        }
-        let is_known = alarms.get(attempt).is_some_and(|next| now < *next);
-        if is_known || alarms.len() >= MOST_KINDS {
-            return false;
-        }
-        alarms.insert(attempt.to_string(), now + ALARM_EVERY_SECS);
-        true
+    /// Whether it is time to record this, which happens next.
+    fn is_news(&self, what: &str) -> bool {
+        self.memory.lock().alarms.is_news(what, self.now())
+    }
+
+    /// Until when there are things that no administrator can do, because of an
+    /// alarm here or in another instance.
+    fn held_until(&self) -> Option<u64> {
+        let rules = self.rules.read().hold;
+        self.memory.lock().alarms.held_until(rules, self.now())
+    }
+
+    /// For whatever an intruder would like to leave behind.
+    fn is_not_held(&self, by: &str, target: impl ToString, what: &str) -> Result<(), Refusal> {
+        let Some(until) = self.held_until() else {
+            return Ok(());
+        };
+        self.record(
+            Event::new(by, "authz.on_hold", Outcome::Denied)
+                .target(target)
+                .detail("changes", what)
+                .detail("hold_until", until),
+        )?;
+        Err(Refusal::Held(until))
     }
 
     fn seal(&self, context: &[u8], contents: &impl Serialize) -> String {
@@ -1237,6 +1288,8 @@ impl LocalAuthority {
         let (now, wait) = (self.now(), self.rules.read().new_method_wait);
         // Nobody has much to lose in an account that has only just been made.
         let is_new = user.created_at.saturating_add(wait) > now;
+        // Somebody else may be sitting in the server that passes this sign-in on.
+        let is_settled = is_settled && self.held_until().is_none();
         let at_once = wait == 0 || is_settled || is_new;
         Ok(if at_once { 0 } else { now + wait })
     }
@@ -1559,6 +1612,7 @@ impl LocalAuthority {
                 keepers.add(News::Saved { account, serial });
             }
         }
+        keepers.add_alarms(self.memory.lock().alarms.untold());
         Ok(keepers.tell(&self.seal, got, self.now()))
     }
 
@@ -1571,6 +1625,13 @@ impl LocalAuthority {
         let mut keepers = self.keepers.lock();
         let heard = keepers.hear(&self.seal, &messages, signs.as_deref(), now);
         drop(keepers);
+        for alarm in heard.alarms.clone() {
+            let rules = self.rules.read().hold;
+            let event = self.memory.lock().alarms.hear(alarm, rules, now);
+            if let Some(event) = event {
+                self.record(event)?;
+            }
+        }
         for event in heard.missing_events() {
             self.record(event)?;
         }
@@ -3014,7 +3075,7 @@ impl LocalAuthority {
         after: &User,
         changes: &BTreeSet<Change>,
         proof: &Proof,
-    ) -> Result<String, Refusal> {
+    ) -> Result<By, Refusal> {
         let too_far = || Err(Refusal::forbidden("change an account without the owner"));
         // People choose their passwords through `check_new_password`. A server
         // that only passes on a sign-in has none to offer but its own.
@@ -3025,7 +3086,7 @@ impl LocalAuthority {
         match proof {
             Proof::Setup => {
                 self.check_setup()?;
-                Ok("system".into())
+                Ok(By::somebody("system"))
             }
             Proof::Nothing => {
                 let unused = changes.contains(&Change::Unused) && self.is_unused(user);
@@ -3036,7 +3097,7 @@ impl LocalAuthority {
                 if !changes.iter().all(ok) {
                     return too_far();
                 }
-                Ok("system".into())
+                Ok(By::somebody("system"))
             }
             Proof::Ticket { ticket, flow } => {
                 let ticket = self.ticket(ticket, user.id, flow)?;
@@ -3053,7 +3114,7 @@ impl LocalAuthority {
                 if !self.still_counts(user, ticket.at) {
                     return Err(Refusal::Expired);
                 }
-                Ok(user.id.to_string())
+                Ok(By::somebody(user.id))
             }
             Proof::Link { token, ticket } => {
                 let link = self.open_alert_link(token.clone())?;
@@ -3077,14 +3138,14 @@ impl LocalAuthority {
                 if !changes.iter().all(ok) || !Self::removes_only_suspects(user, after, link.t) {
                     return too_far();
                 }
-                Ok(user.id.to_string())
+                Ok(By::somebody(user.id))
             }
             Proof::Invitation { token } => {
                 self.is_invited(user, token)?;
                 if !changes.iter().all(|c| *c == Change::Password && chosen) {
                     return too_far();
                 }
-                Ok(user.id.to_string())
+                Ok(By::somebody(user.id))
             }
             Proof::Token(caller) => {
                 let (caller, claims) = &self.check_caller(caller)?;
@@ -3092,20 +3153,20 @@ impl LocalAuthority {
                     let said = Said::of_user(after, changes, &[]);
                     self.check_possession(caller, claims, &About::Own(changes), &said)?;
                     self.may_change_own(user, changes, caller, claims)?;
-                } else {
-                    let about = About::Account(user.id, changes, &caller.roles);
-                    let said = Said::of_user(after, changes, &caller.roles);
-                    let said = said.with_source(user, after);
-                    self.check_possession(caller, claims, &about, &said)?;
-                    let may = self.may_administrate(user, changes, caller, claims);
-                    self.unless_over(proof, may)?;
-                    if self.rules.read().admin_requires_approval
-                        && changes.iter().any(Change::opens_a_door)
-                    {
-                        return Err(Refusal::forbidden("do without a second administrator"));
-                    }
+                    return Ok(By::somebody(claims.sub));
                 }
-                Ok(claims.sub.to_string())
+                let about = About::Account(user.id, changes, &caller.roles);
+                let said = Said::of_user(after, changes, &caller.roles);
+                let said = said.with_source(user, after);
+                self.check_possession(caller, claims, &about, &said)?;
+                let may = self.may_administrate(user, changes, caller, claims);
+                self.unless_over(proof, may)?;
+                if self.rules.read().admin_requires_approval
+                    && changes.iter().any(Change::opens_a_door)
+                {
+                    return Err(Refusal::forbidden("do without a second administrator"));
+                }
+                Ok(By::administrator(claims.sub))
             }
             Proof::Approval {
                 request,
@@ -3125,10 +3186,10 @@ impl LocalAuthority {
                     return Err(Refusal::forbidden("have only one administrator"));
                 }
                 self.check_request(&request, asked_by, user, after, changes)?;
-                Ok(claims.sub.to_string())
+                Ok(By::administrator(claims.sub))
             }
             // The authority has made this change itself.
-            Proof::Session { .. } => Ok(user.id.to_string()),
+            Proof::Session { .. } => Ok(By::somebody(user.id)),
             Proof::Provisioning { token, from, roles } => {
                 let source = self.good_source(token, from.as_deref())?;
                 let key = self.records_key();
@@ -3137,7 +3198,7 @@ impl LocalAuthority {
                 if changes.contains(&Change::Disabled) {
                     self.may_switch_off(&source)?;
                 }
-                Ok(source.name)
+                Ok(By::somebody(source.name))
             }
         }
     }
@@ -3369,7 +3430,7 @@ impl LocalAuthority {
             takes_away =
                 changes.iter().any(Change::takes_away) && !changes.contains(&Change::Unused);
             let by = self.may_change(&before, &after, &changes, &proof);
-            let by = by.map_err(|no| match (&no, wanted) {
+            let By { name: by, is_admin } = by.map_err(|no| match (&no, wanted) {
                 (Refusal::Forbidden(_), Some(wanted)) if self.was_fine(&shown, &wanted, &proof) => {
                     Refusal::Outdated
                 }
@@ -3408,14 +3469,18 @@ impl LocalAuthority {
                 }
                 _ => {}
             }
+            let names: Vec<_> = changes.iter().map(ToString::to_string).collect();
+            let names = names.join(", ");
+            if is_admin && waits_for_an_alarm(&before, &after, &changes) {
+                self.is_not_held(&by, after.id, &names)?;
+            }
             about_admin = match &proof {
                 Proof::Provisioning { roles, .. } => {
                     self.switches_off_admin(&before, &changes, roles, &by)
                 }
                 proof => self.makes_admin(&after, &changes, proof),
             };
-            let names: Vec<_> = changes.iter().map(ToString::to_string).collect();
-            (by, names.join(", "))
+            (by, names)
         } else if matches!(proof, Proof::Setup) {
             self.check_setup()?;
             after.card = Card::default();
@@ -3437,6 +3502,7 @@ impl LocalAuthority {
                     "create an account that is more than new",
                 ));
             }
+            self.is_not_held(&caller.user.id.to_string(), &after.username, "created")?;
             // Nobody else has this ID, and it is as new as it says.
             let is_decoy = self.decoys.is_account(after.id);
             let id = is_decoy.then(|| self.decoys.account());
@@ -3655,6 +3721,7 @@ impl LocalAuthority {
                 let too_far = Refusal::forbidden("reach further than an administrator may");
                 return self.unless_over(&proof, Err(too_far));
             }
+            self.is_not_held(&caller.user.id.to_string(), &role.name, "created")?;
             // Nobody has this one yet.
             (role.id, role.created_at) = (RoleId::generate(), self.now());
             Some(caller.user.id.to_string())
@@ -3715,6 +3782,12 @@ impl LocalAuthority {
             if after.tenant_id != caller.user.tenant_id {
                 return Err(Refusal::forbidden("reach into another organisation"));
             }
+            let target = if before.is_some() {
+                &after.client_id
+            } else {
+                &after.name
+            };
+            self.is_not_held(&caller.user.id.to_string(), target, what)?;
             if before.is_none() {
                 // Another one of this name would send people somewhere else.
                 after.client_id = format!("c_{}", b64::encode(*random::bytes::<16>()));

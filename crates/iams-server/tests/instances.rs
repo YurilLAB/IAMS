@@ -14,6 +14,7 @@ use iams_crypto::client_key::ClientKey;
 use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, SigningKey};
 use iams_oidc::alert::{Alert, AlertKind};
+use iams_oidc::authority::{Proof, Refusal};
 use iams_oidc::defence::Watch;
 use iams_server::AppState;
 use iams_server::config::{EmailConfig, SmtpSecurity};
@@ -486,6 +487,47 @@ async fn an_account_that_was_disabled_stays_so_at_every_instance() {
     // Hearing it again changes nothing.
     tell_keepers(&mut [(&two, &mut Others::default(), vec![])]).await;
     assert_eq!(recorded(&two, "record.signed_elsewhere"), 1);
+}
+
+/// Somebody has taken over the server of one instance. Administrators at the other one
+/// can't let anybody in either, as they would share the same store.
+#[tokio::test]
+async fn an_alarm_at_one_holds_things_up_at_the_others() {
+    let hold = |mut s: AppState| {
+        s.provider.config.alarm_hold = 4 * 3600;
+        one_of_several(s)
+    };
+    let one = setup_with(hold).await;
+    let two = another(&one, hold);
+    let (mut a, mut b) = (Others::default(), Others::default());
+    let token = access(&sign_in(&two, "admin", "openid iams:admin:users").await);
+    let create = async |name: &str| {
+        let body = json!({ "username": name, "email": format!("{name}@acme.example") });
+        let request = api(Method::POST, "/admin/v1/users", &token, Some(body));
+        let answer = send(&two, request).await;
+        (answer.status, answer.body)
+    };
+    let (status, body) = create("carol").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let eve = User::new(one.tenant, "eve".into(), one.clock.now());
+    let authority = &one.state.provider.authority;
+    let made = authority.change_user(None, Box::new(eve), Proof::Nothing);
+    assert!(matches!(made, Err(Refusal::Forbidden(_))), "{made:?}");
+    assert_eq!(
+        create("dave").await.0,
+        StatusCode::CREATED,
+        "nobody has told it"
+    );
+    for _ in 0..2 {
+        tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+        assert_eq!(recorded(&two, "system.keeper_alarm_elsewhere"), 1);
+    }
+    let (status, body) = create("frank").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("on_hold"), "{body}");
+    assert_eq!(recorded(&one, "system.keeper_alarm"), 1);
+    assert_eq!(recorded(&one, "system.keeper_alarm_elsewhere"), 0);
+    assert_eq!(recorded(&two, "system.keeper_alarm"), 0);
 }
 
 /// Bob has another password because somebody knows the old one.
