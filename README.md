@@ -1659,7 +1659,7 @@ off people who were there only yesterday.
     settings and refuse to start with them. If you go back to one, take them out, and remember that nothing of
     this holds then. If you restore a database in which the organisation has another number, IAMS doesn't
     start until you say with `iams sign-records --accept` that it is the right one.
-NN. **IAMS says if accounts have been taken out of the database**, or if it is older than the audit log. If you have
+65. **IAMS says if accounts have been taken out of the database**, or if it is older than the audit log. If you have
     deleted some there yourself, there is one mail about it after the update. The first start writes into
     the audit log which version of every account, role and application there is (`system.records_found`, one
     line for each hundred): about 1 MB for 10,000 accounts, and 95 MB for a million. The key keeper then

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iams_audit::{Event, Outcome, Record};
-use iams_core::model::{Card, ClientKind, Role, User, UserStatus};
+use iams_core::model::{Card, ClientKind, Role, Tenant, User, UserStatus};
 use iams_core::password::PasswordHasher;
-use iams_core::{Clock, Contents, RoleId, SystemClock};
+use iams_core::{Clock, Contents, RoleId, SystemClock, TenantId};
 use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::{SigningKey, b64, hash, jwt, random};
@@ -873,9 +873,19 @@ async fn what_iams_has_not_written_is_left_out() {
     mallory["id"] = json!(id);
     mallory["username"] = json!("mallory\n\u{1b}[2J");
     users.insert(id, mallory);
+    // Neither a role nor an application that nobody has signed.
+    for (kind, id, name) in [("roles", "id", "name"), ("clients", "client_id", "name")] {
+        let all = store[kind].as_object_mut().unwrap();
+        let mut forged = all.values().next().unwrap().clone();
+        let new = RoleId::generate().to_string();
+        forged[id] = json!(new);
+        forged[name] = json!("mallory's");
+        all.insert(new, forged);
+    }
     fs::write(&path, store.to_string()).unwrap();
+    assert_eq!(names(&old.contents().await).len(), EVERYBODY.len() + 3);
     let made = old.backup().await;
-    assert!(made.says.contains("not written 1 of them"), "{}", made.says);
+    assert!(made.says.contains("not written 3 of them"), "{}", made.says);
     assert!(!made.says.contains('\u{1b}'), "{}", made.says);
     let new = site.machine();
     new.restore(&site.open(&made)).await.unwrap();
@@ -1132,9 +1142,14 @@ async fn only_an_empty_machine_takes_a_backup() {
             assert!(!old.data().exists());
             fs::rename(old.path("before"), old.data()).unwrap();
         }
-        let new = site.machine();
+        let mut new = site.machine();
         fs::create_dir_all(new.data().join("lost+found")).unwrap();
-        new.restore(&backup).await.unwrap();
+        // Applications and passkeys go by the name.
+        new.cfg.server.issuer = "http://localhost:2".into();
+        let says = new.restore(&backup).await.unwrap();
+        let warning = "warning: the backup is of \"http://localhost:1\", and the issuer here is \
+                       \"http://localhost:2\"";
+        assert!(says.starts_with(warning), "{says}");
         let error = new.restore(&backup).await.unwrap_err();
         assert!(error.contains("isn't empty"), "{error}");
 
@@ -1302,12 +1317,47 @@ async fn it_goes_on_after_an_interruption() {
         assert!(error.contains("in the store already"), "{error}");
         assert_eq!(names(&other.contents().await), EVERYBODY);
 
+        // Not even with an organisation that hasn't got anybody yet: nobody signs those.
+        let another = site.machine();
+        fs::create_dir(another.data()).unwrap();
+        fs::write(another.data().join(RESTORING), &text).unwrap();
+        let tenant = Tenant {
+            id: TenantId::generate(),
+            slug: "acme".into(),
+            name: "Acme".into(),
+            created_at: 1,
+        };
+        {
+            // This is how the store of an earlier attempt is opened.
+            let store = portable_store(&another.cfg).await.unwrap();
+            let only = Contents {
+                tenants: vec![tenant.clone()],
+                ..Contents::default()
+            };
+            store.fill(only).await.unwrap();
+        }
+        let error = another.restore(&backup).await.unwrap_err();
+        assert!(error.contains("in the store already"), "{error}");
+        assert_eq!(another.contents().await.tenants, [tenant]);
+
         // It has to be the same command.
         let error = done.restore_since(&backup, 5).await.unwrap_err();
         assert!(error.contains("run that command again"), "{error}");
         let another = site.open(&old.backup_to(&old.path("y")).await.unwrap());
         let error = done.restore(&another).await.unwrap_err();
         assert!(error.contains("run that command again"), "{error}");
+        // With the later log, too: what that takes away is only half taken away by now.
+        old.change("bob", |u| u.status = UserStatus::Disabled).await;
+        let new = site.machine();
+        fs::create_dir(new.data()).unwrap();
+        fs::write(new.data().join(RESTORING), &text).unwrap();
+        fs::write(new.data().join("config.created"), "x").unwrap();
+        let mut later = site.open(&made);
+        later.add_log(&old.log()).unwrap();
+        let error = new.restore(&later).await.unwrap_err();
+        assert!(error.contains("run that command again"), "{error}");
+        new.restore(&backup).await.unwrap();
+        assert!(of(&new.contents().await, "bob").is_active());
     }
 }
 
