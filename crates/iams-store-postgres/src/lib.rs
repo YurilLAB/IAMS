@@ -865,25 +865,13 @@ impl Store for PostgresStore {
         after: Option<UserId>,
         most: usize,
     ) -> Result<IdleUsers, StoreError> {
-        // `User::is_idle_since`, where the data is. Compared as JSON, or one
-        // row in which somebody has written a word instead of a number would
-        // end the search with an error.
-        let rows = query(
-            "SELECT id, data, version FROM users
-             WHERE data->>'status' = 'active'
-               AND COALESCE(data->>'for_emergencies', 'false') = 'false'
-               AND COALESCE(data->'created_at' < to_jsonb($1), true)
-               AND COALESCE(data->'enabled_at' < to_jsonb($1), true)
-               AND COALESCE(data->'last_use'->'at' < to_jsonb($1), true)
-               AND ($2::uuid IS NULL OR id > $2)
-             ORDER BY id LIMIT $3",
-        )
-        .bind(ts(then))
-        .bind(after.map(|id| id.0))
-        .bind(i64::try_from(most).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)?;
+        let rows = query(IDLE_USERS)
+            .bind(ts(then))
+            .bind(after.map(|id| id.0))
+            .bind(i64::try_from(most).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
         let mut found = IdleUsers::default();
         for row in rows {
             let id = UserId(row.try_get("id").map_err(db)?);
@@ -1539,6 +1527,19 @@ impl Store for PostgresStore {
     }
 }
 
+/// `User::is_idle_since`, where the data is. Compared as JSON, or one row in which somebody
+/// has written a word instead of a number would end the search with an error. For the
+/// condition on the ID, see [`list_of`].
+const IDLE_USERS: &str = "SELECT id, data, version FROM users
+     WHERE data->>'status' = 'active'
+       AND COALESCE(data->>'for_emergencies', 'false') = 'false'
+       AND COALESCE(data->'created_at' < to_jsonb($1), true)
+       AND COALESCE(data->'enabled_at' < to_jsonb($1), true)
+       AND COALESCE(data->'last_use'->'at' < to_jsonb($1), true)
+       AND id >= COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000')
+       AND ($2::uuid IS NULL OR id <> $2)
+     ORDER BY id LIMIT $3";
+
 /// Everything of this kind that comes after `$1`, or from the start, but no more than `$2`.
 /// As text, or one row in which somebody has written a word instead of a number would end
 /// it with an error. The text of an ID is in the same order as the ID.
@@ -1606,10 +1607,14 @@ mod tests {
             let set = format!("SET {setting}");
             query(&set).execute(&store.pool).await.unwrap();
         }
-        for kind in [RecordKind::Account, RecordKind::Role] {
-            let explain = format!("EXPLAIN {}", list_of(kind));
-            let explain = query(&explain).bind(None::<&str>).bind(1000_i64);
-            let plan = explain.fetch_all(&store.pool).await.unwrap();
+        let lists = [RecordKind::Account, RecordKind::Role].map(list_of);
+        for sql in lists.into_iter().chain([IDLE_USERS]) {
+            let explain = format!("EXPLAIN {sql}");
+            let explain = match sql == IDLE_USERS {
+                true => query(&explain).bind(5_i64).bind(None::<uuid::Uuid>),
+                false => query(&explain).bind(None::<&str>),
+            };
+            let plan = explain.bind(1000_i64).fetch_all(&store.pool).await.unwrap();
             let plan: Vec<String> = plan.iter().map(|r| r.try_get(0).unwrap()).collect();
             let plan = plan.join("\n");
             assert!(plan.contains("Index Cond: (id >= "), "{plan}");

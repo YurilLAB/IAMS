@@ -438,7 +438,8 @@ async fn idle_users(s: S) {
         s.create_user(u.clone()).await.unwrap();
         all.push(u);
     };
-    add("never", |_| {}).await;
+    // IAMS doesn't make this ID, but somebody else may.
+    add("never", |u| u.id = UserId::from_slice(&[0; 16]).unwrap()).await;
     add("used", |u| u.last_use = last_use(20)).await;
     add("lately", |u| u.last_use = last_use(30)).await;
     add("new", |u| u.created_at = 30).await;
