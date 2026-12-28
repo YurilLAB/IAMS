@@ -20,8 +20,8 @@ use iams_core::model::Opening;
 use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, Store, SystemClock, validate};
-use iams_crypto::client_key;
 use iams_crypto::issued::Kind;
+use iams_crypto::{client_key, hash};
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
@@ -89,6 +89,13 @@ enum Command {
     NewClientKey {
         /// File to create for the private part (PEM).
         output: PathBuf,
+    },
+    /// Generate a token for the system that says who works there, such as the
+    /// personnel system or a directory, and what goes into the configuration file.
+    /// It is good for a year.
+    NewProvisioningToken {
+        /// What to call that system.
+        name: String,
     },
     /// Download the whole Have I Been Pwned password list, free, for
     /// `security.breached_passwords_file`: about 12 GB, or 450 MB with
@@ -688,6 +695,12 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                     );
                 }
             }
+            for source in cfg.tenants.iter().flat_map(|t| &t.provisioning) {
+                println!(
+                    "provisioning: {} says who works there, until {}",
+                    source.name, source.expires
+                );
+            }
             if !cfg.security.admin_require_mfa {
                 println!("warning: the admin API accepts sign-ins with only a password");
             } else if !cfg.security.admin_require_passkey {
@@ -722,6 +735,23 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("client_secret = {secret}   # give this to the application, then discard");
             println!("secret_hash   = \"{hash}\"   # put this in iams.toml");
+            Ok(())
+        }
+        Command::NewProvisioningToken { name } => {
+            validate::slug(&name).map_err(|e| e.to_string())?;
+            let token = Kind::ProvisioningToken.generate();
+            let today = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            let day = today.date();
+            let expires = day.checked_add(jiff::Span::new().days(365));
+            println!("token = {token}   # give this to {name}, then discard");
+            println!();
+            println!("# put this in iams.toml, below the [[tenants]] that it is for");
+            println!("[[tenants.provisioning]]");
+            println!("name = {name:?}");
+            println!("token_hash = {:?}", hash::fingerprint(&token));
+            println!("expires = \"{}\"", expires.map_err(|e| e.to_string())?);
+            println!("email_domains = [\"example.com\"]   # where new accounts have their address");
+            println!("# networks = [\"203.0.113.0/24\"]   # the only ones the token is good in");
             Ok(())
         }
         Command::NewClientKey { output } => {

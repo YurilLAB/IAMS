@@ -17,6 +17,7 @@ use iams_crypto::dpop::testing::App;
 use iams_crypto::{Algorithm, hash, random};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
 use iams_oidc::authority::Proof;
+use iams_server::AppState;
 use serde_json::{Value, json};
 
 const AREAS: [&str; 4] = ["users", "recovery", "roles", "clients"];
@@ -84,9 +85,21 @@ fn endpoints(id: &str) -> Vec<(&'static str, Method, String, Option<Value>)> {
             Some(json!({"keys": [{"kty": "OKP", "crv": "Ed25519",
                 "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]})),
         ),
+        (
+            "users",
+            Method::PUT,
+            u("/provisioned-by"),
+            Some(json!({"source": "hr", "external_id": "7"})),
+        ),
         ("users", post.clone(), u("/disable"), None),
         ("users", post, u("/enable"), None),
+        ("users", Method::DELETE, u("/provisioned-by"), None),
     ]
+}
+
+fn with_a_source(mut s: AppState) -> AppState {
+    s.sources = vec![source("hr", "nobody has it")];
+    s
 }
 
 async fn token(t: &T, user: &str, area: &str) -> String {
@@ -95,7 +108,7 @@ async fn token(t: &T, user: &str, area: &str) -> String {
 
 #[tokio::test]
 async fn a_token_opens_one_area_and_nothing_else() {
-    let t = setup().await;
+    let t = setup_with(with_a_source).await;
     let bob = user_id(&t, "bob").await;
     for area in AREAS {
         let tok = token(&t, "admin", area).await;
@@ -131,7 +144,7 @@ async fn every_endpoint_works_with_a_key() {
         let t = setup_with(|mut s| {
             s.provider.config.admin_url = admin_url.map(String::from);
             s.provider.config.admin_requires_dpop = true;
-            s
+            with_a_source(s)
         })
         .await;
         let app = App::new(Algorithm::ES256);

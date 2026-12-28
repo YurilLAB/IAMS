@@ -365,6 +365,12 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     if new.for_emergencies == before.for_emergencies {
         new.for_emergencies = newer.for_emergencies;
     }
+    if new.display_name == before.display_name {
+        new.display_name.clone_from(&newer.display_name);
+    }
+    if new.provisioned == before.provisioned {
+        new.provisioned.clone_from(&newer.provisioned);
+    }
     let role = |u: &User, r: &RoleId| {
         let has = u.roles.contains(r);
         has.then(|| u.role_ends.get(r).copied())

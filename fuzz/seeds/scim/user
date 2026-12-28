@@ -1,0 +1,1 @@
+0{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"dana","externalId":"7","displayName":"Dana","name":{"givenName":"Dana","familyName":"Smith"},"emails":[{"type":"work","primary":true,"value":"dana@acme.example"}],"active":true}

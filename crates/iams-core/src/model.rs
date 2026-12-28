@@ -278,6 +278,42 @@ pub struct LinkProofs {
     pub since: u64,
 }
 
+/// What a system that knows who works there has to do with an account. It says so
+/// through SCIM (RFC 7643).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provisioned {
+    /// Which system, as in the configuration file.
+    pub source: String,
+    /// What it calls the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// It says that this person is not there any more. The account stays off until
+    /// it says something else, or no longer looks after the account.
+    #[serde(default)]
+    pub has_left: bool,
+    /// The account is off for that reason and no other, so it can be on again
+    /// when the system says that they are back.
+    #[serde(default)]
+    pub switched_off: bool,
+    /// The system has deleted the account, as far as it can tell. IAMS keeps it, or
+    /// somebody else could get the name and what applications know under it.
+    #[serde(default)]
+    pub removed: bool,
+}
+
+impl Provisioned {
+    /// By `source`, for somebody who is there.
+    pub fn by(source: impl Into<String>, external_id: Option<String>) -> Self {
+        Self {
+            source: source.into(),
+            external_id,
+            has_left: false,
+            switched_off: false,
+            removed: false,
+        }
+    }
+}
+
 /// The password an account had before it was changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviousPassword {
@@ -445,6 +481,9 @@ pub struct User {
     /// administrators hear of it when somebody does.
     #[serde(default)]
     pub for_emergencies: bool,
+    /// Another system says whether this person is still there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioned: Option<Provisioned>,
     /// When it was last enabled again. Being unused counts from then on.
     #[serde(default)]
     pub enabled_at: u64,
@@ -483,9 +522,13 @@ impl User {
     /// Whether nobody has ever signed in to this account, and nobody can: it is
     /// waiting for its owner to choose a password.
     pub fn is_waiting_for_owner(&self) -> bool {
+        self.status == UserStatus::Active && self.has_no_owner_yet()
+    }
+
+    /// Whether nobody has ever signed in to this account, or could have.
+    pub fn has_no_owner_yet(&self) -> bool {
         let mfa = &self.mfa;
-        self.status == UserStatus::Active
-            && self.password_hash.is_none()
+        self.password_hash.is_none()
             && self.previous_password.is_none()
             && mfa.passkeys.is_empty()
             && mfa.totp.is_none()
@@ -517,6 +560,7 @@ impl User {
             browsers_since: 0,
             link_proofs: LinkProofs::default(),
             for_emergencies: false,
+            provisioned: None,
             enabled_at: 0,
             last_use: None,
             warned_of: 0,
@@ -660,6 +704,12 @@ impl User {
         self.is_active()
             && !self.for_emergencies
             && self.created_at.max(self.enabled_at).max(last_use) < then
+    }
+
+    /// Whether another system says that this person is not there any more. As long
+    /// as it does, nobody enables the account.
+    pub fn has_left(&self) -> bool {
+        self.provisioned.as_ref().is_some_and(|p| p.has_left)
     }
 
     /// Let somebody sign in again.

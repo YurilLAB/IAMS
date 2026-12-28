@@ -75,6 +75,17 @@ struct UserFacts<'a> {
     codes_count_from: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     role_ends: &'a BTreeMap<RoleId, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provisioned: Option<ProvisionedFacts<'a>>,
+}
+
+#[derive(Serialize)]
+struct ProvisionedFacts<'a> {
+    source: &'a str,
+    external_id: Option<&'a str>,
+    has_left: bool,
+    switched_off: bool,
+    removed: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -137,6 +148,13 @@ impl Record for User {
             totp_counts_from: totp.map_or(0, |t| t.counts_from),
             codes_count_from: self.mfa.codes_count_from,
             role_ends: &self.role_ends,
+            provisioned: self.provisioned.as_ref().map(|p| ProvisionedFacts {
+                source: &p.source,
+                external_id: p.external_id.as_deref(),
+                has_left: p.has_left,
+                switched_off: p.switched_off,
+                removed: p.removed,
+            }),
         };
         message("user", serial, &facts)
     }
@@ -270,7 +288,11 @@ pub(super) enum Change {
     Password,
     PreviousPassword,
     PreviousPasswordExpired,
+    /// What people read, not the user name.
+    Name,
     Email,
+    /// What another system has to do with it, and says about it.
+    Provisioned,
     Disabled,
     /// Switched off because nobody uses it.
     Unused,
@@ -307,6 +329,7 @@ impl Change {
             self,
             Self::Password
                 | Self::Disabled
+                | Self::Provisioned
                 | Self::NotForEmergencies
                 | Self::RoleTaken(_)
                 | Self::TotpRemoved
@@ -348,7 +371,9 @@ impl fmt::Display for Change {
             Self::Password => "password",
             Self::PreviousPassword => "previous password",
             Self::PreviousPasswordExpired => "previous password expired",
+            Self::Name => "name",
             Self::Email => "e-mail address",
+            Self::Provisioned => "what another system says",
             Self::Disabled => "disabled",
             Self::Unused => "switched off because nobody uses it",
             Self::Enabled => "enabled",
@@ -402,10 +427,7 @@ pub(super) fn changes(
     after: &User,
     now: u64,
 ) -> Result<BTreeSet<Change>, &'static str> {
-    let fixed = |u: &User| {
-        let name = (u.username.clone(), u.display_name.clone());
-        (u.id, u.tenant_id, name, u.created_at)
-    };
+    let fixed = |u: &User| (u.id, u.tenant_id, u.username.clone(), u.created_at);
     if fixed(before) != fixed(after) {
         return Err("change what cannot change");
     }
@@ -433,7 +455,9 @@ pub(super) fn changes(
             _ => return Err("make up a previous password"),
         }
     }
+    note(before.display_name != after.display_name, Change::Name);
     note(before.email != after.email, Change::Email);
+    note(before.provisioned != after.provisioned, Change::Provisioned);
     if before.status != after.status {
         note(after.status == UserStatus::Active, Change::Enabled);
         note(after.status == UserStatus::Disabled, Change::Disabled);
@@ -540,6 +564,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         alert_links_after,
         browsers_since,
         enabled_at,
+        provisioned,
         ..
     } = user;
     *status == UserStatus::Active
@@ -551,12 +576,13 @@ pub(super) fn is_blank(user: &User) -> bool {
         && *alert_links_after == 0
         && *browsers_since == 0
         && *enabled_at == 0
+        && provisioned.is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iams_core::model::{LastUse, TotpEnrollment};
+    use iams_core::model::{LastUse, Provisioned, TotpEnrollment};
     use iams_crypto::Algorithm;
 
     const NOW: u64 = 1_800_000_000;
@@ -597,6 +623,16 @@ mod tests {
     fn all_fields() -> Vec<(&'static str, fn(&mut User), Option<Change>)> {
         vec![
             ("email", |u| u.email = None, Some(Change::Email)),
+            (
+                "display_name",
+                |u| u.display_name = Some("Alice".into()),
+                Some(Change::Name),
+            ),
+            (
+                "provisioned",
+                |u| u.provisioned = Some(Provisioned::by("hr", None)),
+                Some(Change::Provisioned),
+            ),
             (
                 "password_hash",
                 |u| u.password_hash = Some("new".into()),
@@ -784,6 +820,29 @@ mod tests {
         assert!(!is_genuine(other_key.verifying_key(), &signed));
     }
 
+    /// Everything that another system says decides something.
+    #[test]
+    fn what_another_system_says_is_covered_entirely() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let mut signed = user();
+        signed.provisioned = Some(Provisioned::by("hr", None));
+        sign(&key, &mut signed, NOW);
+        let tries: [fn(&mut Provisioned); 5] = [
+            |p| p.source = "other".into(),
+            |p| p.external_id = Some("7".into()),
+            |p| p.has_left = true,
+            |p| p.switched_off = true,
+            |p| p.removed = true,
+        ];
+        for attempt in tries {
+            let mut other = signed.clone();
+            attempt(other.provisioned.as_mut().unwrap());
+            assert!(!is_genuine(key.verifying_key(), &other), "{other:?}");
+            let found = changes(&signed, &other, NOW).unwrap();
+            assert_eq!(found, BTreeSet::from([Change::Provisioned]));
+        }
+    }
+
     #[test]
     fn a_new_signature_is_newer() {
         let key = SigningKey::generate(Algorithm::EdDSA);
@@ -800,11 +859,10 @@ mod tests {
     #[test]
     fn some_things_cannot_be_changed_by_anybody() {
         let u = user();
-        let tries: [fn(&mut User); 12] = [
+        let tries: [fn(&mut User); 11] = [
             |u| u.id = UserId::generate(),
             |u| u.tenant_id = TenantId::generate(),
             |u| u.username = "bob".into(),
-            |u| u.display_name = Some("The CEO".into()),
             |u| u.created_at = 0,
             |u| {
                 u.previous_password = Some(PreviousPassword {
@@ -856,13 +914,19 @@ mod tests {
     /// Accounts signed before these properties existed stay genuine.
     #[test]
     fn what_was_added_later_is_only_covered_once_it_is_used() {
-        let words = ["for_emergencies", "enabled_at", "browsers_since"];
+        let words = [
+            "for_emergencies",
+            "enabled_at",
+            "browsers_since",
+            "provisioned",
+        ];
         let mut u = user();
         let text = |u: &User| String::from_utf8(u.message(1)).unwrap();
         assert!(words.iter().all(|w| !text(&u).contains(w)), "{}", text(&u));
         u.for_emergencies = true;
         u.enabled_at = NOW;
         u.browsers_since = 1;
+        u.provisioned = Some(Provisioned::by("hr", None));
         assert!(words.iter().all(|w| text(&u).contains(w)), "{}", text(&u));
     }
 
@@ -1034,6 +1098,7 @@ mod tests {
                 counts,
                 None | Some(
                     Change::Email
+                        | Change::Name
                         | Change::Password
                         | Change::ForEmergencies
                         | Change::TotpRemoved

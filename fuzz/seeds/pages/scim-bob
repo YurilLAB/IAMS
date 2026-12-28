@@ -1,0 +1,13 @@
+PUT /admin/v1/users/{id}/provisioned-by
+authorization: Bearer {users}
+
+{"source":"hr","external_id":"x9"}
+===
+PATCH /scim/v2/Users/{id}
+authorization: Bearer {hr}
+
+{"Operations":[{"op":"Replace","path":"active","value":"False"}]}
+===
+DELETE /scim/v2/Users/{id}
+authorization: Bearer {hr}
+

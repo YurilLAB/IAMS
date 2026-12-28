@@ -34,6 +34,7 @@ pub mod porter;
 pub mod records;
 pub mod routes;
 pub mod runtime;
+pub mod scim;
 pub mod sites;
 pub mod when;
 

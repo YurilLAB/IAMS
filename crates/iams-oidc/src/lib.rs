@@ -45,6 +45,7 @@ pub mod invite;
 pub mod login;
 pub mod logout;
 pub mod passkey;
+pub mod provisioning;
 pub mod queue;
 pub mod screened;
 pub mod seen;

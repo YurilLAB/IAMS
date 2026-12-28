@@ -13,7 +13,7 @@ use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::is_weak;
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
 use iams_crypto::client_key::ClientKey;
-use iams_oidc::authority::{Authority, Proof, Refusal};
+use iams_oidc::authority::{Authority, Proof, Refusal, Source};
 
 use crate::config::{Config, RoleSeed, TenantSeed, UserSeed};
 
@@ -146,6 +146,40 @@ pub async fn apply(to: Target<'_>, cfg: &Config, now: u64) -> Result<(), Bootstr
         apply_tenant(to, seed, now).await?;
     }
     Ok(())
+}
+
+/// The systems that say who works there. The authority learns of them now or never.
+pub async fn sources(
+    store: &dyn Store,
+    authority: &dyn Authority,
+    cfg: &Config,
+) -> Result<Vec<Source>, BootstrapError> {
+    let mut all = Vec::new();
+    for seed in &cfg.tenants {
+        let slug = validate::slug(&seed.slug)?;
+        for p in &seed.provisioning {
+            let Some(tenant) = store.tenant_by_slug(&slug).await? else {
+                tracing::warn!(source = %p.name, "there is no organisation {slug}");
+                continue;
+            };
+            let expires = p.expires_at();
+            let expires =
+                expires.ok_or_else(|| BootstrapError(format!("{}: no such day", p.name)))?;
+            let source = Source {
+                name: p.name.clone(),
+                tenant: tenant.id,
+                token_hash: p.token_hash.clone(),
+                expires,
+                networks: validate::networks(&p.networks)?,
+                email_domains: p.email_domains.clone(),
+                most_disabled: p.most_disabled_per_hour,
+                changes_addresses: p.change_addresses,
+            };
+            authority.add_source(source.clone())?;
+            all.push(source);
+        }
+    }
+    Ok(all)
 }
 
 async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(), BootstrapError> {

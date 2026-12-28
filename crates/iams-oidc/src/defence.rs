@@ -1226,6 +1226,16 @@ pub const APPLICATION_ACCESS: &str = "access.application";
 /// The right secret or key of an application, but from a network that it isn't in.
 pub const APPLICATION_ELSEWHERE: &str = "access.application_elsewhere";
 
+/// The token of a system that says who works there was right, but in a network that
+/// it isn't in. The key keeper writes this and the next two.
+pub const SOURCE_ELSEWHERE: &str = "provisioning.elsewhere";
+/// That token will soon be over, or is.
+pub const SOURCE_ENDS: &str = "provisioning.token_ends";
+/// Such a system has switched off the account of an administrator.
+pub const ADMINISTRATOR_LEFT: &str = "provisioning.administrator_left";
+/// Such a system wanted to switch off more accounts than it may in an hour.
+pub const TOO_MANY_LEFT: &str = "provisioning.too_many";
+
 /// The audit log has lost records, going by where it ended before.
 pub const AUDIT_LOG_CUT: &str = "system.audit_log_cut";
 /// There is a new audit log, and the store knows of others.
@@ -1246,6 +1256,10 @@ pub const NOTABLE: &[&str] = &[
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
     APPLICATION_ELSEWHERE,
+    ADMINISTRATOR_LEFT,
+    SOURCE_ELSEWHERE,
+    SOURCE_ENDS,
+    TOO_MANY_LEFT,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",
@@ -1298,7 +1312,12 @@ pub fn kind_of(record: &Record) -> String {
         "emergency.used" => and(record.target.as_deref()),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
-        ADMINISTRATOR_ADDED => and(record.target.as_deref()),
+        ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT => and(record.target.as_deref()),
+        SOURCE_ELSEWHERE | TOO_MANY_LEFT => and(record.target.as_deref()),
+        SOURCE_ENDS => {
+            and(record.target.as_deref());
+            and(detail("is_over"));
+        }
         // One that is new has no access to anything yet.
         APPLICATION_ACCESS if detail("what") == Some("created") => and(Some("new")),
         APPLICATION_ACCESS | APPLICATION_ELSEWHERE => and(record.target.as_deref()),

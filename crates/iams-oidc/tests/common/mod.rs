@@ -10,7 +10,8 @@ use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash, hpke};
 use iams_oidc::authority::{
-    Authority, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules, TYPED_PASSWORD, Typing,
+    Authority, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules, Source, TYPED_PASSWORD,
+    Typing,
 };
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
@@ -133,6 +134,15 @@ fn test_keys(tokens: Arc<KeyRing>) -> Keys {
 
 /// Harness over any store.
 pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H {
+    harness_with_sources(hasher, raw, |_| Vec::new()).await
+}
+
+/// Harness with systems that say who works at Acme.
+pub async fn harness_with_sources(
+    hasher: PasswordHasher,
+    raw: Arc<dyn Store>,
+    sources: impl FnOnce(TenantId) -> Vec<Source>,
+) -> H {
     let clock = Arc::new(ManualClock::new(START));
     let audit = Arc::new(MemorySink::default());
     let config = ProviderConfig {
@@ -227,6 +237,9 @@ pub async fn harness_with_arc(hasher: PasswordHasher, raw: Arc<dyn Store>) -> H 
         .await
         .unwrap();
 
+    for source in sources(tenant.id) {
+        ask(&authority).add_source(source).unwrap();
+    }
     ask(&authority).open_for_business().unwrap();
     let p = Provider {
         watch: Arc::default(),

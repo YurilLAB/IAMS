@@ -49,6 +49,7 @@ mod newest;
 pub mod records;
 mod repeated;
 mod restart;
+pub mod sources;
 pub(crate) mod typed;
 mod unused;
 
@@ -86,6 +87,7 @@ pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Report
 pub use keepers::{ForKeepers, HeardKeepers};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use restart::Journal;
+pub use sources::Source;
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
 pub use unused::Counting;
 
@@ -175,6 +177,16 @@ pub enum Proof {
     Invitation {
         /// From the link.
         token: String,
+    },
+    /// A system that knows who works there says so.
+    Provisioning {
+        /// Its token.
+        token: String,
+        /// The address that it has sent it from.
+        from: Option<String>,
+        /// The roles of the account that this is about. Without them it counts as
+        /// that of an administrator.
+        roles: Vec<Role>,
     },
 }
 
@@ -624,6 +636,13 @@ questions! {
         token: String,
         typed: Typed,
     ) -> Result<NewPassword, PasswordProblem>;
+
+    /// Before anybody can reach the server: this is one of the systems that say who
+    /// works there.
+    AddSource = add_source(source: Source) -> ();
+
+    /// Which of them does this token belong to, if it is good at that address?
+    SourceOf = source_of(token: String, from: Option<String>) -> Option<Source>;
 
     /// By this, all instances recognise the names and addresses that they tell
     /// each other of. Nobody else can tell whose they are.

@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use iams_core::breached::Screening;
 use iams_core::policy::PasswordProblem;
 use iams_oidc::Provider;
+use iams_oidc::authority::Source;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
     INTROSPECT_PATH, INVITATION_ACCEPT_PATH, INVITATION_AGAIN_PATH, INVITATION_PATH, JWKS_PATH,
@@ -25,7 +26,7 @@ use crate::created::NewAccounts;
 use crate::http::ApiError;
 use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
-use crate::routes::{account, admin, decoys, invitation, oidc, security};
+use crate::routes::{account, admin, decoys, invitation, oidc, scim, security};
 use crate::{html, http, sites};
 
 /// Everything handlers need.
@@ -55,6 +56,9 @@ pub struct AppState {
     pub time_zone: TimeZone,
     /// Administrators don't know of these yet.
     pub new_accounts: NewAccounts,
+    /// The systems that say who works there. Without any, there is nowhere to say
+    /// it.
+    pub sources: Vec<Source>,
     /// Requests that got an answer.
     pub metrics: Metrics,
     /// The process that has the store, if that is another one.
@@ -78,6 +82,7 @@ impl AppState {
             bait: false,
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
+            sources: Vec::new(),
             metrics: Metrics::default(),
             #[cfg(target_os = "linux")]
             porter: None,
@@ -204,6 +209,10 @@ pub fn router(state: Shared) -> Router {
         .nest("/account/v1", account::router());
     if !state.separate_admin {
         routes = routes.nest("/admin/v1", admin::router());
+    }
+    if !state.sources.is_empty() {
+        let scim = scim::router().route_layer(middleware::from_fn(sites::servers));
+        routes = routes.nest(crate::scim::PATH, scim);
     }
     if state.bait {
         for path in decoys::BAIT_PATHS {

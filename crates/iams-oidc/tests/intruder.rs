@@ -13,24 +13,27 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iams_core::model::{
-    Card, ClientKind, KnownDevice, OAuthClient, Opening, Passkey, PreviousPassword, Role, Tenant,
-    TotpEnrollment, User, UserStatus,
+    Card, ClientKind, KnownDevice, OAuthClient, Opening, Passkey, PreviousPassword, Provisioned,
+    Role, Tenant, TotpEnrollment, User, UserStatus,
 };
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::dpop::testing::App;
+use iams_crypto::issued::Kind;
 use iams_crypto::{Algorithm, SealKey, Secret, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_oidc::ProviderError;
+use iams_oidc::alert::Visitor;
 use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Rules, Sender, Shown, TOO_MANY, Tokens, Typed, Which, device_fingerprint, off,
+    Rules, Sender, Shown, Source, TOO_MANY, Tokens, Typed, Which, device_fingerprint, off,
 };
 use iams_oidc::defence::NOTABLE;
 use iams_oidc::logout;
+use iams_oidc::provisioning::Says;
 use iams_oidc::token::TokenResponse;
 
 const CONSOLE_REDIRECT: &str = "https://console.acme.example/cb";
@@ -80,7 +83,13 @@ fn permissions(names: &[&str]) -> BTreeSet<Permission> {
 }
 
 async fn site() -> Site {
-    let mut h = harness().await;
+    site_with(|_| Vec::new()).await
+}
+
+/// With systems that say who works there.
+async fn site_with(sources: impl FnOnce(TenantId) -> Vec<Source>) -> Site {
+    let hasher = PasswordHasher::insecure_fast_for_tests();
+    let mut h = harness_with_sources(hasher, default_store().await, sources).await;
     h.p.config.admin_requires_mfa = false;
     h.apply_settings();
     let tenant = h.user.tenant_id;
@@ -3841,4 +3850,94 @@ async fn who_is_an_administrator_until_tonight_is_none_tomorrow() {
         assert_eq!(forbidden(refused), "make an administrator for that long");
     }
     by_root(&s, &s.helpdesk_role, Some(now + 4 * 3600)).unwrap();
+}
+
+fn hr(tenant: TenantId, token: &str) -> Source {
+    Source {
+        name: "hr".into(),
+        tenant,
+        token_hash: hash::fingerprint(token),
+        expires: START + 90 * 24 * 3600,
+        networks: Vec::new(),
+        email_domains: vec!["acme.example".into()],
+        most_disabled: 3,
+        changes_addresses: false,
+    }
+}
+
+/// If something else happens to an account at the same moment, it takes a second try
+/// to switch it off. That is still one person who has left.
+#[tokio::test]
+async fn somebody_who_leaves_counts_once() {
+    let token = Kind::ProvisioningToken.generate();
+    let s = site_with(|tenant| vec![hr(tenant, &token)]).await;
+    let store = &s.h.p.store;
+    for name in ["dana", "finn", "gina"] {
+        let mut user = User::new(s.h.user.tenant_id, name.into(), START);
+        user.provisioned = Some(Provisioned::by("hr", None));
+        let user = s.h.signed(user);
+        store.create_user(user.clone()).await.unwrap();
+        // An administrator signs them out. The store hasn't heard of that yet.
+        let by = s.caller(&s.admin, "iams:admin:users", &[&s.admin_role]);
+        let newer = s.change(&user, proof(by), |u| u.revoke_access_tokens(START));
+        assert!(newer.unwrap().is_active());
+        let by = s.h.p.provisioner(token.as_str().into(), Visitor::default());
+        let by = by.await.unwrap().unwrap();
+        let gone = Says {
+            active: Some(false),
+            ..Says::default()
+        };
+        let left = s.h.p.change_provided(&by, user.id, &gone).await;
+        let left = left.unwrap().user;
+        assert!(!left.is_active() && left.card.serial > user.card.serial + 1);
+    }
+}
+
+/// The token of an administrator is not the word of the system that knows who works
+/// there.
+#[tokio::test]
+async fn an_administrator_cannot_speak_for_another_system() {
+    let s = site_with(|tenant| vec![hr(tenant, "its token")]).await;
+    let change = |before: &User, change: &dyn Fn(&mut User)| {
+        let by = s.caller(&s.admin, "iams:admin:users", &[&s.admin_role]);
+        s.change(before, proof(by), change)
+    };
+    let theirs = |change: fn(&mut Provisioned)| {
+        let mut theirs = Provisioned::by("hr", None);
+        change(&mut theirs);
+        Some(theirs)
+    };
+    for made_up in [
+        Some(Provisioned::by("payroll", None)),
+        theirs(|p| p.has_left = true),
+        theirs(|p| p.removed = true),
+        theirs(|p| p.switched_off = true),
+    ] {
+        forbidden(change(&s.mallory, &|u| u.provisioned.clone_from(&made_up)));
+    }
+    let handed_over = change(&s.mallory, &|u| u.provisioned = theirs(|_| {}));
+    let handed_over = handed_over.unwrap();
+    for made_up in [
+        theirs(|p| p.has_left = true),
+        theirs(|p| p.removed = true),
+        theirs(|p| p.switched_off = true),
+    ] {
+        forbidden(change(&handed_over, &|u| {
+            u.provisioned.clone_from(&made_up)
+        }));
+    }
+
+    // Whoever has left stays out, until the other system says something else or an
+    // administrator takes the account back.
+    let mut left = User::new(s.h.user.tenant_id, "dana".into(), START);
+    left.status = UserStatus::Disabled;
+    left.provisioned = theirs(|p| (p.has_left, p.switched_off) = (true, true));
+    let left = s.h.signed(left);
+    let on = change(&left, &|u| u.enable(START));
+    assert!(matches!(on, Err(Refusal::Expired)), "{on:?}");
+    let taken_back = change(&left, &|u| {
+        u.provisioned = None;
+        u.enable(START);
+    });
+    assert!(taken_back.unwrap().is_active());
 }

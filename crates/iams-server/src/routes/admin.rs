@@ -4,7 +4,7 @@
 //!
 //! | Area | Scope | Opens |
 //! | --- | --- | --- |
-//! | users | `iams:admin:users` | accounts: create, disable, unlock, e-mail |
+//! | users | `iams:admin:users` | accounts: create, disable, unlock, e-mail, hand over |
 //! | recovery | `iams:admin:recovery` | resetting someone's second factors |
 //! | roles | `iams:admin:roles` | defining and assigning roles |
 //! | clients | `iams:admin:clients` | registering applications |
@@ -38,7 +38,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use iams_audit::{Event, Outcome};
-use iams_core::model::{Card, ClientKind, OAuthClient, Opening, Role, User, UserStatus};
+use iams_core::model::{
+    Card, ClientKind, OAuthClient, Opening, Provisioned, Role, User, UserStatus,
+};
 use iams_core::permission::builtin;
 use iams_core::{Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::Secret;
@@ -66,6 +68,10 @@ pub fn router() -> Router<Shared> {
         .route("/users/{id}/disable", post(disable_user))
         .route("/users/{id}/enable", post(enable_user))
         .route("/users/{id}/for-emergencies", put(keep_for_emergencies))
+        .route(
+            "/users/{id}/provisioned-by",
+            put(hand_over).delete(take_back),
+        )
         .route("/users/{id}/unlock", post(unlock_user))
         .route("/users/{id}/email", put(set_email))
         .route("/users/{id}/invite", post(invite_user))
@@ -286,6 +292,37 @@ impl Admin {
         Ok(())
     }
 
+    /// Which system looks after this account.
+    async fn set_source(
+        &self,
+        s: &Shared,
+        before: User,
+        source: Option<Provisioned>,
+    ) -> Result<Response, ApiError> {
+        self.require_authority_over(s, &before, false)?;
+        let mut user = before.clone();
+        user.provisioned = source;
+        if user.provisioned == before.provisioned {
+            return Ok(Json(UserView::new(&user, s.provider.now())).into_response());
+        }
+        user.updated_at = s.provider.now();
+        let proof = self.proof(Some(&before), None);
+        let user = s.provider.save_user(&before, user, proof).await?;
+        let source = user.provisioned.as_ref().map(|p| p.source.clone());
+        let event = self.event("admin.source_changed", Outcome::Success);
+        let event = event.target(user.id);
+        s.provider.record(match &source {
+            Some(source) => event.detail("source", source),
+            None => event,
+        })?;
+        let what = match &source {
+            Some(source) => format!("let {source} say whether {} works there", user.username),
+            None => format!("took {} away from the system that said so", user.username),
+        };
+        self.report(s, what).await;
+        Ok(Json(UserView::new(&user, s.provider.now())).into_response())
+    }
+
     async fn user_in_tenant(&self, s: &Shared, id: &str) -> Result<User, ApiError> {
         let id: UserId = id.parse().map_err(|_| ApiError::not_found("user"))?;
         s.provider
@@ -465,6 +502,10 @@ async fn disable_user(
     let mut user = before.clone();
     user.status = UserStatus::Disabled;
     user.revoke_access_tokens(s.provider.now());
+    if let Some(theirs) = &mut user.provisioned {
+        // It stays so, even if the other system says that this person is back.
+        theirs.switched_off = false;
+    }
     let proof = admin.proof(Some(&before), None);
     let user = s.provider.save_user(&before, user, proof).await?;
     let revoked = s.provider.store.revoke_user_tokens(user.id).await?;
@@ -491,7 +532,73 @@ async fn enable_user(
     admin.require_change(&s, builtin::USERS_WRITE).await?;
     let user = admin.user_in_tenant(&s, &id).await?;
     admin.require_authority_over(&s, &user, true)?;
+    if let Some(theirs) = user.provisioned.as_ref().filter(|p| p.has_left) {
+        return Err(ApiError::conflict(format!(
+            "{} says that this person is not there any more. If that is wrong, put it right there. \
+             If {} is not to decide this, take the account back first: DELETE \
+             /admin/v1/users/{}/provisioned-by",
+            theirs.source, theirs.source, user.id
+        )));
+    }
     admin.open_door(&s, &user, Opening::Enable).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandOver {
+    source: String,
+    external_id: Option<String>,
+}
+
+/// From now on, another system says whether this person is still there.
+async fn hand_over(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<HandOver>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
+    let HandOver {
+        source,
+        external_id,
+    } = body(json)?;
+    let tenant = admin.tenant();
+    if !s
+        .sources
+        .iter()
+        .any(|known| known.name == source && known.tenant == tenant)
+    {
+        return Err(ApiError::bad_request(
+            "there is no [[tenants.provisioning]] of this name in the configuration file",
+        ));
+    }
+    let external_id = external_id
+        .map(|id| validate::display_text("external_id", &id))
+        .transpose()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let before = admin.user_in_tenant(&s, &id).await?;
+    if before.for_emergencies {
+        return Err(ApiError::bad_request(
+            "this account is kept for emergencies: it must not depend on another system",
+        ));
+    }
+    let new = Some(Provisioned::by(source, external_id));
+    admin.set_source(&s, before, new).await
+}
+
+/// The other system has nothing to do with this account any more.
+async fn take_back(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
+    let before = admin.user_in_tenant(&s, &id).await?;
+    admin.set_source(&s, before, None).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -517,6 +624,12 @@ async fn keep_for_emergencies(
     admin.require_authority_over(&s, &before, false)?;
     if before.for_emergencies == for_emergencies {
         return Ok(Json(UserView::new(&before, s.provider.now())).into_response());
+    }
+    if for_emergencies && before.provisioned.is_some() {
+        return Err(ApiError::bad_request(
+            "another system says whether this person is still there, and an account for \
+             emergencies must not depend on one: DELETE /admin/v1/users/{id}/provisioned-by first",
+        ));
     }
     let mut user = before.clone();
     user.for_emergencies = for_emergencies;

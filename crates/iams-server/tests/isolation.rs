@@ -3388,6 +3388,117 @@ fn new_people_choose_their_own_password() {
     assert!(!log.contains(&token) && !log.contains(chosen));
 }
 
+/// From the command that makes the token to the mail about an administrator who is
+/// gone. The key keeper knows the system, and tells the security contacts itself.
+#[test]
+fn another_system_says_who_works_there() {
+    let (smtp, inbox) = mail_server();
+    let settings = format!(
+        "{QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n{}\
+         security_contacts = [\"it@acme.example\"]\n",
+        email(smtp)
+    );
+    let mut site = Site::new("", &settings);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+    let made = command.args(["new-provisioning-token", "hr"]).output();
+    let made = String::from_utf8(made.unwrap().stdout).unwrap();
+    let token = between(&made, "token = ", " ").to_string();
+    let section = &made[made.find("[[tenants.provisioning]]").unwrap()..];
+    let section = section.replace("example.com", "acme.example");
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    let hash = hash.unwrap();
+    let accounts = ["helen", "bob"].map(|name| {
+        let roles = if name == "helen" { "\"staff\"" } else { "" };
+        format!(
+            "[[tenants.users]]\nusername = \"{name}\"\nemail = \"{name}@acme.example\"\n\
+             password_hash = \"{hash}\"\nroles = [{roles}]\n"
+        )
+    });
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"staff\"\npermissions = [\"iams:users:*\"]\n{}\
+         [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+         redirect_uris = [\"http://localhost:9/cb\"]\n\
+         scopes = [\"openid\", \"iams:admin\"]\n{section}",
+        accounts.join("")
+    );
+    let running = site.start();
+    let (ok, checked) = site.run(&["check-config"]);
+    assert!(
+        ok && checked.contains("hr says who works there"),
+        "{checked}"
+    );
+    assert!(checked.contains("for_emergencies"), "{checked}");
+    let headers =
+        format!("content-type: application/scim+json\r\nauthorization: Bearer {token}\r\n");
+    let new = json!({ "userName": "dana", "emails": [{ "value": "dana@acme.example" }] });
+    let dana = site.send("POST", "/scim/v2/Users", &headers, &new.to_string());
+    assert!(dana.head.starts_with("http/1.1 201"), "{}", dana.body);
+    wait_for("the invitation", || {
+        let all = inbox.lock().unwrap();
+        let mut all = all.iter();
+        all.any(|m| m.contains("To: dana@") && m.contains("/invitation?t"))
+            .then_some(())
+    });
+
+    // Two who were there before.
+    let admin = site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None);
+    let admin = format!(
+        "content-type: application/json\r\nauthorization: Bearer {}\r\n",
+        admin.unwrap()
+    );
+    let all = site.send("GET", "/admin/v1/users", &admin, "").json();
+    let id = |name: &str| {
+        let user = all.as_array().unwrap().iter();
+        let mut user = user.filter(|u| u["username"] == name);
+        user.next().unwrap()["id"].as_str().unwrap().to_string()
+    };
+    // It hasn't been told yet that these are its own.
+    let left = |name: &str| {
+        let gone =
+            json!({ "Operations": [{ "op": "Replace", "path": "active", "value": "False" }] });
+        let path = format!("/scim/v2/Users/{}", id(name));
+        site.send("PATCH", &path, &headers, &gone.to_string())
+    };
+    assert!(left("bob").head.starts_with("http/1.1 404"));
+    for name in ["bob", "helen"] {
+        let path = format!("/admin/v1/users/{}/provisioned-by", id(name));
+        let body = json!({ "source": "hr" }).to_string();
+        let done = site.send("PUT", &path, &admin, &body);
+        assert!(done.ok(), "{}", done.body);
+    }
+    site.sign_in_to("console", "", "bob", PASSWORD, None)
+        .unwrap();
+    for name in ["bob", "helen"] {
+        let done = left(name);
+        assert!(done.ok(), "{}", done.body);
+        assert_eq!(done.json()["active"], false);
+        let entered = site.sign_in_to("console", "", name, PASSWORD, None);
+        assert!(entered.is_err(), "{name}");
+    }
+    assert!(!site.send("GET", "/admin/v1/users", &admin, "").ok());
+    let mail = wait_for("the mail about the administrator", || {
+        let all = inbox.lock().unwrap();
+        let mut all = all.iter().map(|m| m.replace("=\n", ""));
+        all.find(|m| m.contains("the account of an administrator was switched off"))
+    });
+    assert!(mail.contains("helen") && !mail.contains("bob"), "{mail}");
+    let events = format!("{:?}", site.events());
+    let log = format!("{events}{}", running.stop());
+    assert!(!log.contains(&token), "somebody could read the token");
+    assert!(!events.contains("system.keeper_alarm"), "{events}");
+
+    // It is all the same after a restart: off, whose accounts they are, and the
+    // token.
+    let running = site.start();
+    let path = format!("/scim/v2/Users/{}", id("bob"));
+    let back = json!({ "Operations": [{ "op": "replace", "value": { "active": true } }] });
+    let bob = site.send("PATCH", &path, &headers, &back.to_string());
+    assert_eq!(bob.json()["active"], true, "{}", bob.body);
+    site.sign_in_to("console", "", "bob", PASSWORD, None)
+        .unwrap();
+    running.stop();
+}
+
 #[test]
 fn everybody_can_be_signed_out_with_a_setting() {
     let mut site = Site::new("", QUICK);

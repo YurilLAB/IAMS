@@ -425,6 +425,122 @@ pub struct TenantSeed {
     /// OAuth clients.
     #[serde(default)]
     pub clients: Vec<ClientSeed>,
+    /// Systems that say who works there.
+    #[serde(default)]
+    pub provisioning: Vec<ProvisioningSeed>,
+}
+
+/// `[[tenants.provisioning]]`: a system that says through SCIM who works there.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvisioningSeed {
+    /// What to call it. Accounts keep this name, so it stays the same when it gets
+    /// another token.
+    pub name: String,
+    /// Of its token, from `iams new-provisioning-token`.
+    pub token_hash: String,
+    /// The first day that the token is no good any more, such as `2027-06-30`
+    /// (UTC). At most a year ahead.
+    pub expires: String,
+    /// New accounts have an e-mail address at one of these, e.g.
+    /// `["acme.example"]`, or `["*"]` for any.
+    pub email_domains: Vec<String>,
+    /// The only networks that the token is good in, e.g. `["203.0.113.0/24"]`.
+    /// Everywhere, if there are none.
+    #[serde(default)]
+    pub networks: Vec<String>,
+    /// So many accounts it can switch off in an hour.
+    #[serde(default = "default_most_disabled")]
+    pub most_disabled_per_hour: u32,
+    /// Whether it changes the e-mail address of accounts that are in use.
+    #[serde(default)]
+    pub change_addresses: bool,
+}
+
+impl ProvisioningSeed {
+    /// When the token ends, in Unix time.
+    pub fn expires_at(&self) -> Option<u64> {
+        let day: jiff::civil::Date = self.expires.parse().ok()?;
+        let start = day.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?;
+        u64::try_from(start.timestamp().as_second()).ok()
+    }
+
+    /// Allowed, but something to think about.
+    fn weaknesses(&self, now: u64) -> Vec<String> {
+        const MONTH: u64 = 30 * 24 * 60 * 60;
+        let ends = self.expires_at().unwrap_or_default();
+        let everywhere = self.networks.is_empty() && self.email_domains.iter().any(|d| d == "*");
+        [
+            (
+                ends <= now + MONTH,
+                format!(
+                    "the token of {} is only good until {}; after that, those who leave keep \
+                     their accounts",
+                    self.name, self.expires
+                ),
+            ),
+            (
+                everywhere,
+                format!(
+                    "the token of {} is good everywhere, and new accounts can have any address; \
+                     whoever steals it makes themselves one",
+                    self.name
+                ),
+            ),
+            (
+                self.most_disabled_per_hour > 1000,
+                format!(
+                    "most_disabled_per_hour = {}; whoever steals the token of {} can lock out \
+                     everybody",
+                    self.most_disabled_per_hour, self.name
+                ),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is_weak, what)| is_weak.then_some(what))
+        .collect()
+    }
+
+    fn problem(&self, now: u64) -> Option<String> {
+        const YEAR: u64 = 366 * 24 * 60 * 60;
+        if validate::slug(&self.name).as_ref() != Ok(&self.name) {
+            return Some("name must be 1-63 characters of a-z, 0-9 and '-'".into());
+        }
+        // A fingerprint: 256 bits in base64url.
+        let is_hash = |h: &str| {
+            let letters = h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+            letters && h.len() == 43
+        };
+        if !is_hash(&self.token_hash) {
+            return Some("token_hash must come from `iams new-provisioning-token`".into());
+        }
+        match self.expires_at() {
+            None => return Some("expires must be a day such as \"2027-06-30\"".into()),
+            Some(at) if at > now + YEAR => {
+                return Some("expires must be at most a year ahead".into());
+            }
+            Some(_) => {}
+        }
+        let is_domain = |d: &String| d == "*" || validate::email(&format!("a@{d}")).is_ok();
+        if self.email_domains.is_empty() || !self.email_domains.iter().all(is_domain) {
+            return Some(
+                "email_domains must say where new accounts may have their address, e.g. \
+                 [\"acme.example\"]; whoever steals the token could make themselves one otherwise"
+                    .into(),
+            );
+        }
+        if self.most_disabled_per_hour == 0 {
+            return Some(
+                "most_disabled_per_hour must be at least 1, or those who leave keep their accounts"
+                    .into(),
+            );
+        }
+        validate::networks(&self.networks)
+            .err()
+            .map(|e| e.to_string())
+    }
 }
 
 /// `[[tenants.roles]]`
@@ -493,6 +609,10 @@ fn default_app_ports() -> Vec<u16> {
 }
 fn default_metrics_token_env() -> String {
     "IAMS_METRICS_TOKEN".into()
+}
+
+fn default_most_disabled() -> u32 {
+    25
 }
 
 fn default_audit_log_mail_days() -> u32 {
@@ -722,6 +842,17 @@ impl Config {
                     ));
                 }
             }
+            for source in &t.provisioning {
+                found.extend(source.weaknesses(SystemClock.now()));
+            }
+            if !t.provisioning.is_empty() && !t.users.iter().any(|u| u.for_emergencies) {
+                found.push(format!(
+                    "{} has no account with for_emergencies = true in this file; if another \
+                     system says that all administrators have left, nobody can sign in to put it \
+                     right",
+                    t.slug
+                ));
+            }
         }
         found
     }
@@ -832,6 +963,22 @@ impl Config {
                 Ok(_) => continue,
             };
             return bad(&format!("client {}: {problem}", client.client_id));
+        }
+        let sources = || self.tenants.iter().flat_map(|t| &t.provisioning);
+        for source in sources() {
+            if let Some(problem) = source.problem(SystemClock.now()) {
+                return bad(&format!("provisioning {:?}: {problem}", source.name));
+            }
+            // Whose account it is has to be clear, even if it is another
+            // organisation.
+            let same =
+                |s: &&ProvisioningSeed| s.name == source.name || s.token_hash == source.token_hash;
+            if sources().filter(same).count() > 1 {
+                return bad(&format!(
+                    "provisioning {:?}: there is another one with the same name or token",
+                    source.name
+                ));
+            }
         }
         if let Some(e) = &self.email {
             let loopback = matches!(e.smtp_host.as_str(), "localhost" | "127.0.0.1" | "::1");
@@ -973,6 +1120,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     const MIN: &str = r#"
@@ -1000,6 +1149,108 @@ mod tests {
             );
         }
         with("[\"10.0.0.0/8\", \"fc00::/7\", \"192.0.2.1\", \"::1\", \"104.16.0.0/13\"]").unwrap();
+    }
+
+    #[test]
+    fn a_system_that_says_who_works_there_needs_limits() {
+        let hash = "a".repeat(43);
+        let in_days = |days| {
+            let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            let day = now.date().checked_add(jiff::Span::new().days(days));
+            day.unwrap().to_string()
+        };
+        let source = |change: &dyn Fn(&mut BTreeMap<&str, String>)| {
+            let mut all = BTreeMap::from([
+                ("name", "\"hr\"".to_string()),
+                ("token_hash", format!("{hash:?}")),
+                ("expires", format!("{:?}", in_days(300))),
+                ("email_domains", "[\"acme.example\"]".into()),
+            ]);
+            change(&mut all);
+            let lines: Vec<_> = all.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+            format!("[[tenants.provisioning]]\n{}", lines.concat())
+        };
+        let parse = |sources: &[String]| {
+            let tenant = "[[tenants]]\nslug = \"acme\"\nname = \"Acme\"\n";
+            Config::parse(&format!("{MIN}\n{tenant}{}", sources.concat()))
+        };
+        let good = parse(&[source(&|_| {})]).unwrap();
+        let hr = &good.tenants[0].provisioning[0];
+        assert_eq!(
+            (hr.most_disabled_per_hour, hr.change_addresses),
+            (25, false)
+        );
+        let weak = good.weaknesses();
+        assert!(
+            weak.iter().any(|w| w.contains("for_emergencies")),
+            "{weak:?}"
+        );
+        assert!(!weak.iter().any(|w| w.contains("token of hr")), "{weak:?}");
+
+        for (field, value, says) in [
+            ("name", "\"H R\"".to_string(), "name must be"),
+            ("name", "\"\"".into(), "name must be"),
+            ("token_hash", "\"iams_pt_secret\"".into(), "token_hash"),
+            ("token_hash", format!("{:?}", "+".repeat(43)), "token_hash"),
+            ("expires", "\"soon\"".into(), "expires must be a day"),
+            ("expires", "\"2027-02-30\"".into(), "expires must be a day"),
+            ("expires", format!("{:?}", in_days(400)), "at most a year"),
+            ("email_domains", "[]".into(), "email_domains"),
+            ("email_domains", "[\"acme\"]".into(), "email_domains"),
+            (
+                "email_domains",
+                "[\"@acme.example\"]".into(),
+                "email_domains",
+            ),
+            ("networks", "[\"the office\"]".into(), "networks"),
+            (
+                "most_disabled_per_hour",
+                "0".into(),
+                "most_disabled_per_hour",
+            ),
+        ] {
+            let error = parse(&[source(&|s| {
+                s.insert(field, value.clone());
+            })]);
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains(says) && error.contains("provisioning"),
+                "{error}"
+            );
+        }
+        for missing in ["name", "token_hash", "expires", "email_domains"] {
+            let without = source(&|s| {
+                s.remove(missing);
+            });
+            let error = parse(&[without]).unwrap_err().to_string();
+            assert!(error.contains(missing), "{error}");
+        }
+        // One that is over is no reason not to start.
+        for (days, field, value, says) in [
+            (-5, "networks", "[]", "is only good until"),
+            (20, "networks", "[]", "is only good until"),
+            (300, "email_domains", "[\"*\"]", "is good everywhere"),
+            (300, "most_disabled_per_hour", "5000", "lock out everybody"),
+        ] {
+            let odd = parse(&[source(&|s| {
+                s.insert("expires", format!("{:?}", in_days(days)));
+                s.insert(field, value.into());
+            })]);
+            let weak = odd.unwrap().weaknesses();
+            assert!(weak.iter().any(|w| w.contains(says)), "{says}: {weak:?}");
+        }
+        // Each has a name and a token of its own.
+        let other = |field: &'static str, value: String| {
+            source(&move |s| {
+                s.insert(field, value.clone());
+            })
+        };
+        let same_token = other("name", "\"payroll\"".into());
+        let same_name = other("token_hash", format!("{:?}", "b".repeat(43)));
+        for same in [same_token, same_name] {
+            let error = parse(&[source(&|_| {}), same]).unwrap_err().to_string();
+            assert!(error.contains("another one with the same"), "{error}");
+        }
     }
 
     #[test]

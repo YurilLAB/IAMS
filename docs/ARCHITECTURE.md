@@ -384,6 +384,31 @@ authority       is it genuine, recent, for this address, and is the account stil
 - **Of two who come at the same moment**, one gets the account: the authority signs one first password.
 - Invitations have a queue of their own in the porter, so that hundreds of them hold up no warning.
 
+## Systems that say who works there
+
+```text
+HR system   PATCH /scim/v2/Users/{id}  active: false, with its token
+server      scim.rs: what does it want? ─► provisioning.rs: what becomes of the account?
+authority   sources.rs: whose token, good here and today? may it do this to this account? ─► signature
+store       saved ─► porter tells applications ─► every token of the account has ended
+```
+
+- **The authority decides.** `Proof::Provisioning` has the token itself, so the server can't speak for a
+  source that hasn't sent it. Which sources there are comes from the configuration file, and the authority
+  takes them only before it opens (`add_source`): no administrator can add one.
+- **`User::provisioned`** says whose account it is, and what that source says: that the person has left,
+  that the source is what switched the account off, and that it doesn't want to hear of it any more. It is
+  covered by the signature. So one side can't undo what the other has done: a source switches on only what it
+  has switched off itself, and an administrator only those who haven't left.
+- **The important part first.** `scim.rs` reads `false`, `"False"` and the like, wherever the common systems
+  put it. If the request says that somebody has left, whatever else is wrong with it is left out.
+- **Two counters** for how many are switched off: one in the store, which all instances share and which
+  tells the other system when to go on, and one in the authority, which allows twice as many. That one is
+  for a server that has been taken over.
+- **At the same moment** as a sign-in or an administrator, a source is told that its version is outdated,
+  and the server tries again with the new one. Its changes are never put on top of a version that it hasn't
+  seen: that could switch on what an administrator has just switched off.
+
 ## Attacks on many accounts at once
 
 ```text

@@ -9,8 +9,8 @@
 //! ```
 //!
 //! What is in braces is filled in. Whoever doesn't use `{password}`, `{secret}`,
-//! `{token}` or one of an administrator, such as `{users}`, knows nothing and must get nothing: no token, no code. And whatever is
-//! sent, no answer breaks out of the page it is in or leads anywhere else.
+//! `{token}`, `{hr}` or one of an administrator, such as `{users}`, knows nothing and
+//! must get nothing: no token, no code. And whatever is sent, no answer breaks out of the page it is in or leads anywhere else.
 
 #![no_main]
 
@@ -18,10 +18,12 @@
 mod common;
 
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
 use common::*;
+use iams_crypto::issued::Kind;
 use libfuzzer_sys::fuzz_target;
 use tokio::runtime::{Builder, Runtime};
 
@@ -41,7 +43,11 @@ thread_local! {
 }
 
 async fn fresh() -> Server {
-    let t = setup().await;
+    let t = setup_with(|mut s| {
+        s.sources = vec![source("hr", &hr())];
+        s
+    })
+    .await;
     let id = user_id(&t, "bob").await;
     Server { t, id, used: 0 }
 }
@@ -54,6 +60,12 @@ const TOKENS: [(&str, &str, &str); 5] = [
     ("{roles}", "admin", "openid iams:admin:roles"),
     ("{recovery}", "admin", "openid iams:admin:recovery"),
 ];
+
+/// The token of a system that says who works there.
+fn hr() -> String {
+    static TOKEN: LazyLock<String> = LazyLock::new(|| Kind::ProvisioningToken.generate());
+    TOKEN.clone()
+}
 
 fn parse(text: &str) -> Option<Request<Body>> {
     let (head, body) = text.split_once("\n\n").unwrap_or((text, ""));
@@ -124,7 +136,7 @@ async fn run(server: &mut Server, input: &str) {
         tokens.push((name, access(&sign_in(t, user, scope).await)));
     }
     let knows_something = !tokens.is_empty()
-        || ["{password}", "{secret}", PASSWORD]
+        || ["{password}", "{secret}", "{hr}", PASSWORD]
             .iter()
             .any(|what| input.contains(what));
     let f = start_flow(t, "openid").await;
@@ -137,6 +149,7 @@ async fn run(server: &mut Server, input: &str) {
             .replace("{password}", &form(&[("", PASSWORD)])[1..])
             .replace("{secret}", &t.secret)
             .replace("{basic}", &basic(t))
+            .replace("{hr}", &hr())
             .replace("{id}", &server.id)
             .replace("{code}", &code);
         for (name, token) in &tokens {

@@ -14,7 +14,7 @@ use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
-use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules};
+use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules, Source};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, SHARED, kind_of};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
@@ -70,6 +70,21 @@ pub fn ask(authority: &LocalAuthority) -> &dyn Authority {
 
 pub async fn setup() -> T {
     setup_with(|s| s).await
+}
+
+/// A system that says who works at Acme, with this token.
+pub fn source(name: &str, token: &str) -> Source {
+    Source {
+        name: name.into(),
+        // The right one comes later.
+        tenant: TenantId::generate(),
+        token_hash: hash::fingerprint(token),
+        expires: START + 300 * 24 * 60 * 60,
+        networks: Vec::new(),
+        email_domains: vec!["acme.example".into()],
+        most_disabled: 5,
+        changes_addresses: false,
+    }
 }
 
 /// Setup with a customised application state (rate limits, proxies, ...).
@@ -264,7 +279,12 @@ fn instance(
         alerts: None,
         config,
     };
-    let state = Arc::new(customise(AppState::new(provider)));
+    let mut state = customise(AppState::new(provider));
+    for source in &mut state.sources {
+        source.tenant = tenant;
+        ask(&authority).add_source(source.clone()).unwrap();
+    }
+    let state = Arc::new(state);
     // As in a deployment, where one configuration file is for both.
     let recheck = state.provider.breached.is_some();
     authority.set_rules(Rules::new(&state.provider.config, recheck, None));

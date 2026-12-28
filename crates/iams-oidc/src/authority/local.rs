@@ -38,6 +38,7 @@ use super::newest::{Newest, SIGNED, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
+use super::sources::{self, Shown as ShownToken, Source, Sources};
 use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
@@ -50,7 +51,10 @@ use super::{
 use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
-use crate::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED};
+use crate::defence::{
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED,
+    SOURCE_ELSEWHERE, SOURCE_ENDS,
+};
 use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
 use crate::seen::{Latest, Seen};
@@ -334,6 +338,8 @@ impl About<'_> {
     fn is_done_by(change: &Change, what: &str, roles: &[Role]) -> bool {
         match change {
             Change::Disabled => what == "disable",
+            // An administrator who disables it again means that it stays so.
+            Change::Provisioned => matches!(what, "provisioned-by" | "disable"),
             Change::Enabled => what == "enable",
             Change::ForEmergencies | Change::NotForEmergencies => what == "for-emergencies",
             Change::Email | Change::LinksCut => what == "email",
@@ -468,6 +474,8 @@ struct Memory {
     refused: Tallies<Whom>,
     repeated: Repeated,
     changes: Tallies<UserId>,
+    /// Accounts that each source has switched off.
+    switched_off: Tallies<String>,
     /// The last code of each authenticator app.
     steps: HashMap<UserId, u64>,
     /// Hashes of used recovery codes, with the ticket they were used with. It
@@ -617,6 +625,7 @@ pub struct LocalAuthority {
     refreshed: Latest,
     mark: Mutex<Option<Mark>>,
     configured: Mutex<Configured>,
+    sources: Mutex<Sources>,
     counting: Mutex<Counting>,
     run: Run,
     journal: Mutex<Journal>,
@@ -672,6 +681,7 @@ impl LocalAuthority {
             refreshed: Latest::default(),
             mark: Mutex::default(),
             configured: Mutex::default(),
+            sources: Mutex::default(),
             counting: Mutex::new(counting),
             run,
             journal: Mutex::default(),
@@ -2844,6 +2854,16 @@ impl LocalAuthority {
                 self.check_request(&request, asked_by, user, after, changes)?;
                 Ok(claims.sub.to_string())
             }
+            Proof::Provisioning { token, from, roles } => {
+                let source = self.good_source(token, from.as_deref())?;
+                let key = self.records_key();
+                let is_admin = sources::may_be_admin(key, user, roles, self.now());
+                sources::may_change(&source, user, after, changes, is_admin)?;
+                if changes.contains(&Change::Disabled) {
+                    self.may_switch_off(&source)?;
+                }
+                Ok(source.name)
+            }
         }
     }
 
@@ -2965,6 +2985,7 @@ impl LocalAuthority {
                     c,
                     Change::Email
                         | Change::LinksCut
+                        | Change::Provisioned
                         | Change::Enabled
                         | Change::Disabled
                         | Change::ForEmergencies
@@ -3038,7 +3059,7 @@ impl LocalAuthority {
         let (now, mut after) = (self.now(), after);
         let mut asked_by = None;
         let mut takes_away = false;
-        let mut made_admin = None;
+        let mut about_admin = None;
         let (by, what) = if let Some(shown) = before {
             // Saving it may have failed the last time, and the server makes the
             // same change to an older version again.
@@ -3050,6 +3071,10 @@ impl LocalAuthority {
             after.card = before.card.clone();
             records::set_counts_from(&before, &mut after, 0);
             let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
+            if is_behind && matches!(proof, Proof::Provisioning { .. }) {
+                // It may have been told off, or lost the account, a moment ago.
+                return Err(Refusal::Outdated);
+            }
             if changes.is_empty() {
                 if is_behind && !is_genuine(self.records_key(), &*after) {
                     return self.catch_up(after);
@@ -3060,6 +3085,16 @@ impl LocalAuthority {
             takes_away =
                 changes.iter().any(Change::takes_away) && !changes.contains(&Change::Unused);
             let by = self.may_change(&before, &after, &changes, &proof)?;
+            if changes.contains(&Change::Enabled) && after.has_left() {
+                // Another system has just said so.
+                return Err(Refusal::Expired);
+            }
+            if changes.contains(&Change::Provisioned)
+                && !matches!(proof, Proof::Provisioning { .. })
+                && !sources::may_hand_over(&self.sources.lock(), &before, &after)
+            {
+                return Err(Refusal::forbidden("make up what another system says"));
+            }
             if changes.iter().any(Change::lets_in) {
                 let from = self.new_counts_from(&before, &proof)?;
                 records::set_counts_from(&before, &mut after, from);
@@ -3077,13 +3112,25 @@ impl LocalAuthority {
                 }
                 _ => {}
             }
-            made_admin = self.makes_admin(&after, &changes, &proof);
+            about_admin = match &proof {
+                Proof::Provisioning { roles, .. } => {
+                    self.switches_off_admin(&before, &changes, roles, &by)
+                }
+                proof => self.makes_admin(&after, &changes, proof),
+            };
             let names: Vec<_> = changes.iter().map(ToString::to_string).collect();
             (by, names.join(", "))
         } else if matches!(proof, Proof::Setup) {
             self.check_setup()?;
             after.card = Card::default();
             ("system".into(), "signed as it was found".into())
+        } else if let Proof::Provisioning { token, from, .. } = &proof {
+            let source = self.good_source(token, from.as_deref())?;
+            sources::may_create(&source, &after)?;
+            after.id = UserId::generate();
+            (after.created_at, after.updated_at) = (now, now);
+            after.card = Card::default();
+            (source.name, "created".into())
         } else {
             let (scope, permission) = (SCOPE_ADMIN_USERS, builtin::USERS_WRITE);
             let caller = self.administrator(&proof, &About::New("users"), scope, permission)?;
@@ -3112,7 +3159,7 @@ impl LocalAuthority {
         if !matches!(proof, Proof::Setup) {
             self.log_change_for(by, asked_by, &*after, &what)?;
         }
-        if let Some(event) = made_admin {
+        if let Some(event) = about_admin {
             self.record(event)?;
         }
         if takes_away {
@@ -3171,6 +3218,24 @@ impl LocalAuthority {
 
     /// The store has a version of `user` from before something was taken away,
     /// going by the audit log.
+    /// For whoever has to see to it that somebody else can take over, and to hear of
+    /// it if this isn't true.
+    fn switches_off_admin(
+        &self,
+        user: &User,
+        changes: &BTreeSet<Change>,
+        roles: &[Role],
+        source: &str,
+    ) -> Option<Event> {
+        let is_admin = sources::may_be_admin(self.records_key(), user, roles, self.now());
+        (is_admin && changes.contains(&Change::Disabled)).then(|| {
+            Event::new(source, ADMINISTRATOR_LEFT, Outcome::Success)
+                .tenant(user.tenant_id)
+                .target(user.id)
+                .detail("username", &user.username)
+        })
+    }
+
     fn catch_up(&self, mut user: Box<User>) -> Result<Box<User>, Refusal> {
         self.sign_user(&mut user);
         self.log_change("system".into(), &*user, "taken away before")?;
@@ -3402,6 +3467,61 @@ impl LocalAuthority {
         self.is_starting()?;
         let noted = self.configured.lock().add(entry);
         noted.map_err(|e| Refusal::Failed(e.to_string()))
+    }
+
+    pub(super) fn add_source(&self, source: Source) -> Result<(), Refusal> {
+        self.is_starting()?;
+        self.sources.lock().add(source)
+    }
+
+    pub(super) fn source_of(
+        &self,
+        token: String,
+        from: Option<String>,
+    ) -> Result<Option<Source>, Refusal> {
+        let now = self.now();
+        let shown = self.sources.lock().show(&token, from.as_deref(), now);
+        let event = |action: &str, source: &Source| {
+            Event::new("system", action, Outcome::Denied)
+                .tenant(source.tenant)
+                .target(&source.name)
+        };
+        let (source, is_good) = match shown {
+            ShownToken::Unknown => return Ok(None),
+            ShownToken::Elsewhere(source) => {
+                self.record(event(SOURCE_ELSEWHERE, &source).ip(from))?;
+                return Ok(None);
+            }
+            ShownToken::Over(source) => (source, false),
+            ShownToken::Good(source) => (source, true),
+        };
+        if self.sources.lock().should_tell(&source, now) {
+            let ends = event(SOURCE_ENDS, &source).detail("until", source.expires);
+            self.record(ends.detail("is_over", !is_good))?;
+        }
+        Ok(is_good.then_some(source))
+    }
+
+    /// The one that this token belongs to, for whoever wants to change something. The
+    /// server has asked already whether it is good.
+    fn good_source(&self, token: &str, from: Option<&str>) -> Result<Source, Refusal> {
+        match self.sources.lock().show(token, from, self.now()) {
+            ShownToken::Good(source) => Ok(source),
+            ShownToken::Over(_) => Err(Refusal::Expired),
+            ShownToken::Elsewhere(_) | ShownToken::Unknown => {
+                Err(Refusal::forbidden("speak for a source of accounts"))
+            }
+        }
+    }
+
+    /// Whether this source may switch off one more account now. The server counts,
+    /// too, and has told it to wait long before.
+    fn may_switch_off(&self, source: &Source) -> Result<(), Refusal> {
+        let most = source.most_disabled.saturating_mul(2);
+        let switched_off = &mut self.memory.lock().switched_off;
+        count(switched_off, source.name.clone(), (most, 3600), self.now())
+            .then_some(())
+            .ok_or_else(|| Refusal::forbidden("switch off very many accounts"))
     }
 
     pub(super) fn open_for_business(&self) -> Result<(), Refusal> {

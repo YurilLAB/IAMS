@@ -6,6 +6,7 @@ mod approvals;
 pub mod decoys;
 pub mod invitation;
 pub mod oidc;
+pub mod scim;
 pub mod security;
 
 use std::collections::BTreeMap;
@@ -45,10 +46,26 @@ pub struct UserView {
     pub held_back_at: Option<u64>,
     /// Kept for emergencies: it stays on however long nobody uses it.
     pub for_emergencies: bool,
+    /// Another system says whether this person is still there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provisioned_by: Option<ProvisionedView>,
     /// Unix time, to the day. Nothing if that was before IAMS kept track of it.
     pub last_used_at: Option<u64>,
     /// Unix time.
     pub created_at: u64,
+}
+
+/// What another system has to do with an account.
+#[derive(Debug, Serialize)]
+pub struct ProvisionedView {
+    /// Which one, as in the configuration file.
+    pub source: String,
+    /// What it calls the account.
+    pub external_id: Option<String>,
+    /// It says that this person is not there any more.
+    pub has_left: bool,
+    /// It has deleted the account, as far as it can tell.
+    pub removed: bool,
 }
 
 impl UserView {
@@ -73,6 +90,12 @@ impl UserView {
                 .any(|b| u.is_locked(*b, now)),
             held_back_at: u.held_back,
             for_emergencies: u.for_emergencies,
+            provisioned_by: u.provisioned.as_ref().map(|p| ProvisionedView {
+                source: p.source.clone(),
+                external_id: p.external_id.clone(),
+                has_left: p.has_left,
+                removed: p.removed,
+            }),
             last_used_at: u.last_use.as_ref().map(|l| l.at),
             created_at: u.created_at,
         }

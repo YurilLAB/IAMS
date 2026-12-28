@@ -1,0 +1,8 @@
+POST /scim/v2/Users
+authorization: Bearer {hr}
+
+{"userName":"x9","externalId":"7","emails":[{"value":"x9@acme.example"}],"active":true}
+===
+GET /scim/v2/Users?filter=userName%20eq%20%22x9%22
+authorization: Bearer {hr}
+

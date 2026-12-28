@@ -200,6 +200,17 @@ roles = ["iam-admin"]
 # roles = ["iam-admin"]
 # for_emergencies = true
 
+# A system that says who works there, through SCIM: it creates accounts, and switches
+# off those of people who have left. `iams new-provisioning-token hr` prints this.
+# [[tenants.provisioning]]
+# name = "hr"
+# token_hash = "REPLACE_WITH_OUTPUT_OF_iams_new-provisioning-token"
+# expires = "2027-06-30"
+# email_domains = ["acme.example"]
+# networks = ["203.0.113.0/24"]
+# most_disabled_per_hour = 25
+# change_addresses = false
+
 [[tenants.clients]]
 client_id = "acme-portal"
 name = "Acme Portal"

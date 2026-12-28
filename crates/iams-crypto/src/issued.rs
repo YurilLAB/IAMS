@@ -37,17 +37,24 @@ pub enum Kind {
     ClientSecret,
     /// Keeps somebody signed in to an application.
     RefreshToken,
+    /// Lets another system say who works there.
+    ProvisioningToken,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Self; 2] = [Self::ClientSecret, Self::RefreshToken];
+    pub const ALL: [Self; 3] = [
+        Self::ClientSecret,
+        Self::RefreshToken,
+        Self::ProvisioningToken,
+    ];
 
     /// How such a secret begins.
     pub fn prefix(self) -> &'static str {
         match self {
             Self::ClientSecret => "iams_cs_",
             Self::RefreshToken => "iams_rt_",
+            Self::ProvisioningToken => "iams_pt_",
         }
     }
 
@@ -56,6 +63,7 @@ impl Kind {
         match self {
             Self::ClientSecret => "IAMS client secret",
             Self::RefreshToken => "IAMS refresh token",
+            Self::ProvisioningToken => "IAMS provisioning token",
         }
     }
 

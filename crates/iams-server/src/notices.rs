@@ -16,8 +16,9 @@ use std::time::Duration;
 use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
-    AUDIT_LOG_TOUCHED, MESSAGES_MISSING, is_bait, sign,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
+    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, MESSAGES_MISSING, SOURCE_ELSEWHERE,
+    SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -119,6 +120,9 @@ fn weight(record: &Record) -> usize {
         APPLICATION_ACCESS,
         ADMINISTRATOR_ADDED,
         "attack.started",
+        SOURCE_ENDS,
+        TOO_MANY_LEFT,
+        ADMINISTRATOR_LEFT,
         "authz.escalation_blocked",
         "oauth.code_replay",
         "attack.methods_added",
@@ -129,6 +133,7 @@ fn weight(record: &Record) -> usize {
         AUDIT_LOG_BEGUN,
         "system.record_missing",
         "system.record_refused",
+        SOURCE_ELSEWHERE,
         APPLICATION_ELSEWHERE,
         "decoy.used",
         MESSAGES_MISSING,
@@ -166,6 +171,13 @@ fn subject(worst: &Record) -> String {
             _ => "an application got another secret or key",
         },
         APPLICATION_ELSEWHERE => "somebody else has the secret of an application",
+        SOURCE_ELSEWHERE => "somebody else has the token of the system that knows who works there",
+        SOURCE_ENDS if worst.details.get("is_over").is_some_and(|o| o == "true") => {
+            "nobody says any more who has left"
+        }
+        SOURCE_ENDS => "soon, nobody will say who has left",
+        TOO_MANY_LEFT => "very many people leave at once",
+        ADMINISTRATOR_LEFT => "the account of an administrator was switched off",
         _ => "somebody is trying passwords",
     };
     format!("IAMS: {what}")
@@ -261,6 +273,44 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 ),
             },
             detail("by"),
+        ),
+        SOURCE_ELSEWHERE => format!(
+            "Somebody used the right token of {account:?}, the system that says who works \
+             there{from}, which is not in one of its networks. They were turned away. Unless that \
+             system has moved, the token was stolen: make another one with `iams \
+             new-provisioning-token`, put its hash into the configuration file, and look for how \
+             they got it.",
+        ),
+        SOURCE_ENDS => format!(
+            "The token of {account:?}, the system that says who works there, {} {}. {} Make \
+             another one with `iams new-provisioning-token`, put its hash into the configuration \
+             file, and the token into that system.",
+            match detail("is_over").as_str() {
+                "true" => "has ended:",
+                _ => "is only good until",
+            },
+            date("until"),
+            match detail("is_over").as_str() {
+                "true" =>
+                    "IAMS doesn't hear any more when somebody leaves, and they keep their \
+                           accounts.",
+                _ => "After that, IAMS doesn't hear when somebody leaves.",
+            },
+        ),
+        TOO_MANY_LEFT => format!(
+            "The system that says who works there, {account:?}, wanted to switch off more than {} \
+             accounts within an hour{from}. The others are still on. If so many people have left, \
+             it will go on by itself, or raise most_disabled_per_hour in the configuration file. If \
+             not, something is wrong with that system, or somebody else has its token: take it out \
+             of the configuration file until you know.",
+            detail("most"),
+        ),
+        ADMINISTRATOR_LEFT => format!(
+            "The system that says who works there, {:?}, has switched off the account of \
+             administrator {:?} (account {account}). If they haven't left, somebody may be trying \
+             to keep you out: ask them, and enable the account again. That system can't.",
+            record.actor,
+            detail("username"),
         ),
         "auth.held_back" => format!(
             "Somebody entered the right password of {:?} (account {}) in a new browser{from}, \

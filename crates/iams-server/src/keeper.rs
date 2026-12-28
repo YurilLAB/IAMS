@@ -40,8 +40,8 @@ use iams_oidc::authority::{
     Ask, Authority, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply, Signed,
 };
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED,
-    MESSAGES_MISSING,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
+    AUDIT_LOG_TOUCHED, MESSAGES_MISSING, SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -85,12 +85,15 @@ const ITS_OWN: [&str; 8] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 5] = [
+const NOT_FOR_THE_SERVER: [&str; 8] = [
     "decoy.used",
     "record.signed_elsewhere",
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
     MESSAGES_MISSING,
+    ADMINISTRATOR_LEFT,
+    SOURCE_ELSEWHERE,
+    SOURCE_ENDS,
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1025,6 +1028,9 @@ mod tests {
         }
         for action in [
             "decoy.used",
+            "provisioning.administrator_left",
+            "provisioning.elsewhere",
+            "provisioning.token_ends",
             "record.signed_elsewhere",
             "system.audit_log_cut",
             "system.audit_log_touched",

@@ -677,6 +677,7 @@ pub async fn build(
         again: false,
     };
     bootstrap::apply(target, cfg, now).await?;
+    let sources = bootstrap::sources(store.as_ref(), authority.as_ref(), cfg).await?;
 
     let sec = &cfg.security;
     // Secrets of applications take no more than a part of the machine, whoever
@@ -753,6 +754,7 @@ pub async fn build(
     state.separate_admin = cfg.server.admin_bind.is_some();
     state.bait = sec.bait;
     state.time_zone = time_zone(cfg);
+    state.sources = sources;
     #[cfg(target_os = "linux")]
     state.porter.clone_from(&porter);
     Ok(Running {

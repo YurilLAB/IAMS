@@ -23,6 +23,9 @@ This document lists what IAMS defends against, how, and what it currently does
 - **Mailbox ↔ IAMS**: a mailbox is *not* trusted to prove who somebody is. What
   an alert link can do on its own is limited to signing the account out. The exception is
   an account that nobody has ever used: whoever reads its mail chooses the first password.
+- **System that says who works there ↔ IAMS** (SCIM): trusted to say that somebody has left, and for
+  little else. Its token is long-lived and lies in a system that isn't ours, so it is limited as if it
+  had been stolen already.
 - **IAMS ↔ Have I Been Pwned** (unless a local list is used): sees the first five
   digits of SHA-1 hashes and IAMS's address; its answers are checked for shape
   and never fail open into an error message or a sign-in decision.
@@ -132,6 +135,10 @@ This document lists what IAMS defends against, how, and what it currently does
 | Rogue application collecting IAMS tokens | Applications with `iams:` scopes can only be added in the configuration file; replacing the secret of one takes a permission of its own | yes |
 | Reaching the admin API from the internet | Optional separate listener; on the public one the admin paths don't exist | yes |
 | Accounts of people who have left, or that were never used | Switched off after 45 days without use, by the key keeper's own reckoning: passwords, passkeys, sign-ins that are half done and refresh tokens all stop. Enabling one again takes an administrator, or two | yes |
+| Accounts of people who have left, until somebody thinks of them | The system that knows it says so through SCIM, and the account is off at once, with every token. A request that says so does at least that, in every form that Entra ID is known to use | yes (also with the real program) |
+| Stolen SCIM token: switching everybody off | `most_disabled_per_hour`, counted for all instances together; accounts for emergencies are out of reach; the security contacts are told | yes |
+| Stolen SCIM token: a way in | No roles, passwords or other ways to sign in; only its own accounts; new ones only at `email_domains`; addresses in use stay; administrators aren't switched on. Each rule is the key keeper's | yes (every kind of change) |
+| SCIM token that was copied or forgotten | It ends within a year, can be limited to networks, and trying it elsewhere is reported. IAMS keeps only its fingerprint, and scanners recognise it | yes |
 | Misuse of an account for emergencies | Every sign-in is recorded by the key keeper and mailed to the security contacts at once | yes |
 | Lateral action against superiors | Disabling/enabling (and other actions *on* an account) require the caller to hold every permission the target holds | yes |
 | Stolen or refreshed token used to take over MFA | Enrolling, confirming, disabling TOTP, regenerating recovery codes and every change through the admin API require a sign-in within `step_up_max_age_secs`; refreshed tokens keep the original `auth_time` | yes |
@@ -193,6 +200,7 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Read along when people type their passwords | They are encrypted for the keeper, and what was sent can't be used again. The server learns 20 bits of the SHA-1 hash of a right one, to look it up in the list of leaked passwords, and whether it is on the list that it hands over. That one can't be made up to spell out the hash: it has to look like a real one, and gets one answer for each sign-in. Someone who comes back for many sign-ins could still find out which one of the passwords in a dictionary of theirs it is. To get any other, the intruder has to change the page (see below) | yes |
 | Choose a new password for somebody who signs in | The keeper takes only one that its owner has typed, together with the old one, and makes the hash itself | yes |
 | Copy authenticator-app seeds | The keeper checks codes, by its own clock, but gives out no seeds | yes |
+| Speak for the system that says who works there | The keeper wants the token itself, and applies the same limits. Requests that pass through show it to them, though: see below | yes (against the key keeper) |
 | Make alert-mail links that still work years later | The keeper seals none with a date to come, so they end a week after the break-in | yes |
 | Erase, rewrite or invent entries in the audit log | The keeper only adds to it, with its own time. It records sign-ins, tokens and changes itself, and nobody else can write such entries | yes |
 | Leave without a trace | The end of the server is recorded, and as a failure unless it was orderly | yes |
@@ -242,6 +250,10 @@ most, so one entry can stand for many attempts.
   put back an older version of a record. The
   keeper doesn't go along with those that have since been disabled or changed, but
   other instances and the next start may (see [Known gaps](#known-gaps)).
+- **The token of a system that says who works there**, when it asks for something meanwhile. With it, they
+  can do what that system can, within its limits. The keeper counts for itself, and lets no more than twice
+  `most_disabled_per_hour` be switched off. Where the token is only good in some networks, the keeper goes by
+  the address that the server gives it, so that is no help here. Replace the token after a break-in.
 - **They can turn people away** and sign out whom they like. They can have IAMS's own
   messages sent to the people they are about, and keep such messages from being sent. They can
   also keep attacks from outside to themselves that only the server sees. What
@@ -540,6 +552,9 @@ Tracked in the roadmap:
   later. The owner is e-mailed and is asked about it at each sign-in until then. If they
   do neither in that time, it works, and the thief is in until the owner uses the link, for a
   week, or an administrator resets their sign-in methods.
+- **Somebody with the token of a system that says who works there** can create accounts at its
+  `email_domains`. They can only use one if they can read its mail, and it has no role in IAMS. But an
+  application that lets in everybody who has an account lets in that one as well.
 - **What malware does in the owner's own browser** looks like the owner. A passkey that is
   added there works at once.
 - **Recovery codes can be phished**, unlike passkeys. Each works once, and the

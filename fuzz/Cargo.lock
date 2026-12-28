@@ -1048,6 +1048,7 @@ version = "0.2.0"
 dependencies = [
  "iams-crypto",
  "parking_lot",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

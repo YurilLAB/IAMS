@@ -1,0 +1,4 @@
+PATCH /scim/v2/Users/{id}
+authorization: Bearer {token}
+
+{"Operations":[{"op":"replace","value":{"active":false}}]}

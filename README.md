@@ -23,6 +23,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back. New people are **invited** and choose their own password |
+| **People who come and go** | The system that knows who works there (Entra ID, Okta, an HR system) creates and **switches off accounts through SCIM 2.0**. It gets a token with narrow limits of its own: no roles, no accounts that aren't its own, and not very many switched off at once |
 | **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, quickly or over hours, and reacts within seconds by itself: new browsers then need more than a password and aren't told whether it was right, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
 | **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
@@ -278,6 +279,63 @@ and the same rules apply as for any new password, with the check for leaked ones
 
 Whoever can read the mailbox gets the account. So give people their roles once they have signed in and
 [added a passkey](#passkeys), and administrators in any case.
+
+### Let another system say who works there
+
+The accounts of people who have left are the ones that nobody misses when they are stolen. The system
+that knows who works there can switch them off at once, through SCIM 2.0 (RFC 7643 and 7644). Many
+directories and HR systems speak it, such as Microsoft Entra ID and Okta.
+
+```sh
+iams new-provisioning-token hr      # prints a token for that system, and this for iams.toml:
+```
+
+```toml
+[[tenants.provisioning]]            # below the [[tenants]] that it is for
+name = "hr"                         # accounts keep this name, so leave it when the token changes
+token_hash = "..."
+expires = "2027-06-30"              # at most a year ahead
+email_domains = ["example.com"]     # new accounts have their address here; ["*"] for anywhere
+networks = ["203.0.113.0/24"]       # the only ones that the token is good in; everywhere without this
+most_disabled_per_hour = 25         # the default
+change_addresses = false            # the default: not once somebody uses the account
+```
+
+After a restart, give that system the address `https://id.example.com/scim/v2` and the token.
+
+- **Whoever leaves is out at once**: `"active": false` or a deletion switches the account off and ends every
+  sign-in. [Applications hear of it](#tell-applications-when-somebody-is-signed-out). That much happens
+  even if something else in the request is wrong.
+- **Whoever is new** gets an account without a password and, with `[email]`, [an invitation](#invite-people).
+- **Accounts that are there already** stay as they are until an administrator hands them over:
+  `PUT /admin/v1/users/{id}/provisioned-by` with `{"source": "hr"}`. `DELETE` takes one back. The other
+  system can't take any by itself, and is told so when it wants to create an account of the same name.
+- **As long as it says that somebody has left**, no administrator can switch the account on, unless they
+  take it back first. And whoever was switched off by an administrator, or because
+  [nobody has used the account](#accounts-that-nobody-uses), stays off, whatever the other system says.
+- **Nothing is deleted.** The account of somebody who was deleted is switched off, and its name stays
+  taken, so that nobody else gets what applications have kept under it.
+
+Whoever steals the token could switch off everybody, or make an account for themselves that your
+applications let in. So the key keeper itself sets limits:
+
+| The other system can't | |
+| --- | --- |
+| Give anybody a role, a password or another way to sign in | Administrators give roles, and people choose their own passwords |
+| Touch the accounts of others, or [those for emergencies](#accounts-that-nobody-uses) | It isn't even told that they exist, except for a name that is taken |
+| Switch off very many | More than `most_disabled_per_hour` have to wait, and your `security_contacts` are told. Raise it before a big change |
+| Switch an administrator on again | It can switch one off, and your `security_contacts` hear of it at once. Have an account for emergencies, so that somebody can always get in |
+| Make accounts with addresses elsewhere, or redirect the mail of somebody who uses theirs | `email_domains` and `change_addresses`. Without the latter, an administrator changes addresses |
+| Use the token somewhere else, or for longer | `networks` and `expires`. Your `security_contacts` hear of it when somebody tries it elsewhere, and three weeks before it ends |
+
+IAMS understands users with `userName`, `displayName`, `emails`, `externalId` and `active`, filters such
+as `userName eq "dana"`, and `PUT` and `PATCH` in the form that Entra ID sends. It has no groups, gives out no
+list of everybody, and doesn't change a `userName`: turn off groups in the other system, and map only
+these fields. This is written after the standards and what Microsoft documents. It hasn't been tried with the
+real services yet, so begin with a few people, and please tell us what doesn't work.
+
+What it does is in the audit log as `provisioning.user_created`, `.user_changed`, `.user_disabled`,
+`.user_enabled` and `.user_removed`.
 
 ### When somebody attacks
 
@@ -698,15 +756,16 @@ companies with a key from a history that had been cleaned up. In each repository
 git cat-file --batch-all-objects --batch | iams find-secrets -
 ```
 
-It finds client secrets and refresh tokens of IAMS, tokens that are still valid,
+It finds client secrets, refresh tokens and provisioning tokens of IAMS, tokens that are still valid,
 keys of AWS, GitHub, GitLab, Slack, Google, Stripe and others, private keys, and
 addresses with a password in them. It says where, never what, and fails if there is anything, so that
 it can run every night or before each release. It doesn't look into compressed
 files, or for passwords that look like any other word.
 
-Client secrets start with `iams_cs_` and refresh tokens with `iams_rt_`,
+Client secrets start with `iams_cs_`, refresh tokens with `iams_rt_` and tokens of
+[systems that say who works there](#let-another-system-say-who-works-there) with `iams_pt_`,
 followed by a checksum. Other scanners can find them with
-`iams_(cs|rt)_[0-9A-Za-z]{49}`. Replace a secret that turned up somewhere with
+`iams_(cs|rt|pt)_[0-9A-Za-z]{49}`. Replace a secret that turned up somewhere with
 `POST /clients/{id}/rotate-secret`: deleting the file is not enough.
 
 ### Let a monitoring system watch
@@ -1172,6 +1231,10 @@ off people who were there only yesterday.
     [invited by e-mail](#invite-people) to choose one. The answer has `invited`, which says whether a
     message is on its way. Accounts that have been waiting for a password since before get one with
     `POST /admin/v1/users/{id}/invite`.
+54. [Another system can say who works there](#let-another-system-say-who-works-there). Nothing changes
+    without `[[tenants.provisioning]]`. Update all instances before you add one. Once the other system
+    looks after an account, you can't go back to an earlier version of IAMS without the backup: it
+    doesn't let those people in, and with the file store it also damages their accounts for later.
 
 ### Connect an application
 
@@ -1187,6 +1250,7 @@ from `/.well-known/openid-configuration`.
 | JWKS | `GET /jwks.json` |
 | Revocation | `POST /revoke` |
 | Introspection | `POST /introspect` (confidential clients; same-tenant tokens only) |
+| Accounts from another system | `/scim/v2/Users`, with a token of [its own](#let-another-system-say-who-works-there) |
 | Sign-outs | IAMS calls the application, see [below](#tell-applications-when-somebody-is-signed-out) |
 | Health / readiness | `GET /healthz`, `GET /readyz` |
 
@@ -1316,6 +1380,7 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read` |
 | `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write`; with `"decoy": true`, the new account is a [decoy](#decoys) |
 | `POST /users/{id}/invite` | `iams:admin:users` | `iams:users:write`; sends another [invitation](#invite-people) to somebody who hasn't chosen a password yet |
+| `PUT /users/{id}/provisioned-by` · `DELETE /users/{id}/provisioned-by` | `iams:admin:users` | `iams:users:write`; [another system](#let-another-system-say-who-works-there) looks after the account, or doesn't any more |
 | `PUT /users/{id}/for-emergencies` | `iams:admin:users` | `iams:users:write`; the account [stays on when nobody uses it](#accounts-that-nobody-uses). Also `"for_emergencies": true` in `POST /users` |
 | `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
 | `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |
@@ -1331,6 +1396,8 @@ The `status` of a user is `active`, `disabled` (by an administrator) or `unused`
 (switched off by IAMS). `last_used_at` is exact to the day. `held_back_at` is there if somebody
 has entered the right password [during an attack](#when-somebody-attacks) and could not be told
 from the owner; `/unlock` ends that, along with every pause after wrong passwords and codes.
+`provisioned_by` says which other system looks after the account, and whether that says the person has
+left.
 
 With `admin_require_approval`, resetting MFA, changing an address, giving a role and
 enabling an account answer `202` with `{"approval_required": true, "request": {"id",
@@ -1371,6 +1438,7 @@ iams check-config     -c iams.toml   validate configuration, and point out what 
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
 iams new-client-key   FILE           generate a key for an application, which stays there
+iams new-provisioning-token NAME     generate a token for a system that says who works there
 iams test-email       -c iams.toml --to ADDRESS   check the [email] settings
 iams download-breached-passwords OUT    fetch the Have I Been Pwned list
 iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP text file

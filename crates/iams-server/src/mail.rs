@@ -773,8 +773,9 @@ fn wording(alert: &Alert) -> (String, String, bool) {
         ),
         AlertKind::EmailChanged => (
             about("The e-mail address was changed on"),
-            "An administrator changed the e-mail address of your account. Alerts will go to the \
-             new address from now on; this is the last one sent here."
+            "The e-mail address of your account was changed by an administrator, or by the \
+             system in which your organisation keeps it. Alerts will go to the new address from now \
+             on; this is the last one sent here."
                 .into(),
             false,
         ),
