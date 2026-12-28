@@ -3785,6 +3785,51 @@ async fn an_app_that_counts_is_not_removed_without_a_code() {
     assert_eq!(remove(from + 59), Ok(()));
 }
 
+/// Whoever adds a passkey to somebody's account doesn't get to say that it was there
+/// all along. Its owner sees it, and can throw it out with the link from any alert.
+#[tokio::test]
+async fn nothing_new_looks_as_if_it_had_been_there_for_long() {
+    let s = site().await;
+    // Years ago, so that new ways to sign in count at once.
+    let user = s.with_browser(&s.mallory, None, "laptop");
+    s.clock.advance(30 * 24 * 3600);
+    let known = Shown::Browser("laptop".into());
+    let checked = s.asks().check_password(
+        Some(Box::new(user.clone())),
+        Which::Current,
+        PASSWORD.into(),
+        FLOW.into(),
+        None,
+        known,
+    );
+    let ticket = checked.unwrap().ticket;
+    let added = s.change(&user, shown(ticket), |u| {
+        u.mfa.passkeys.push(Passkey {
+            created_at: START - 90 * 24 * 3600,
+            ..passkey("not hers")
+        });
+    });
+    let added = added.unwrap();
+    let (now, theirs) = (s.clock.now(), &added.mfa.passkeys[0]);
+    assert_eq!(theirs.counts_from, 0, "or it would be suspect anyway");
+    assert_eq!(theirs.created_at, now);
+
+    // The alert came a moment later.
+    s.clock.advance(60);
+    let link = s.asks().alert_link(user.id, "new_sign_in".into()).unwrap();
+    let ticket = s.password(&added, &hash::fingerprint(&link));
+    let proof = Proof::Link {
+        token: link,
+        ticket: Some(ticket),
+    };
+    let now = s.clock.now();
+    let done = s.change(&added, proof, |u| {
+        u.mfa = Default::default();
+        u.revoke_access_tokens(now);
+    });
+    assert!(done.unwrap().mfa.is_empty());
+}
+
 /// Somebody in the server has caught a refresh token on its way, and doesn't
 /// tell the store that it was used.
 #[tokio::test]

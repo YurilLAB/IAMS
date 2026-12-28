@@ -3296,7 +3296,7 @@ impl LocalAuthority {
                 *after = self.without_session(&before, session)?;
             }
             after.card = before.card.clone();
-            records::set_counts_from(&before, &mut after, 0);
+            records::set_times(&before, &mut after, now, 0);
             let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
             if is_behind && matches!(proof, Proof::Provisioning { .. }) {
                 // It may have been told off, or lost the account, a moment ago.
@@ -3336,7 +3336,7 @@ impl LocalAuthority {
             }
             if changes.iter().any(Change::lets_in) {
                 let from = self.new_counts_from(&before, &proof)?;
-                records::set_counts_from(&before, &mut after, from);
+                records::set_times(&before, &mut after, now, from);
             }
             if changes.contains(&Change::BrowsersForgotten) {
                 self.sign_browsers(&before, &mut after, &proof)?;
@@ -3417,8 +3417,9 @@ impl LocalAuthority {
         let is_for_once = matches!(proof, Proof::Ticket { .. } | Proof::Link { .. });
         let mut after = wanted.clone();
         after.card = shown.card.clone();
-        records::set_counts_from(shown, &mut after, 0);
-        let changes = records::changes(shown, &after, self.now());
+        let now = self.now();
+        records::set_times(shown, &mut after, now, 0);
+        let changes = records::changes(shown, &after, now);
         is_for_once && changes.is_ok_and(|c| self.may_change(shown, &after, &c, proof).is_ok())
     }
 

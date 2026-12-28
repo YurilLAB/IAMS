@@ -212,6 +212,7 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Choose a new password for somebody who signs in | The keeper takes only one that its owner has typed, together with the old one, and makes the hash itself | yes |
 | Copy authenticator-app seeds | The keeper checks codes, by its own clock, but gives out no seeds | yes |
 | Speak for the system that says who works there | The keeper wants the token itself, and applies the same limits. Requests that pass through show it to them, though: see below | yes (against the key keeper) |
+| Add a passkey to somebody's account and make it look years old, so that the link from the alert neither shows it nor removes it | The keeper says when it was added, and signs that | yes |
 | Make alert-mail links that still work years later | The keeper seals none with a date to come, so they end a week after the break-in | yes |
 | Erase, rewrite or invent entries in the audit log | The keeper only adds to it, with its own time. It records sign-ins, tokens and changes itself, and nobody else can write such entries | yes |
 | Leave without a trace | The end of the server is recorded, and as a failure unless it was orderly | yes |

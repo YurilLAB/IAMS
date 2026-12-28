@@ -408,21 +408,25 @@ impl fmt::Display for Change {
     }
 }
 
-/// From when on the ways to sign in count that `before` had is not for the server
-/// to say. Those that are new in `after` count from `new` on.
-pub(super) fn set_counts_from(before: &User, after: &mut User, new: u64) {
+/// Since when there are ways to sign in, and from when on they count, is not for the
+/// server to say. Those that are new in `after` have been added `now`, and count from
+/// `new` on. Otherwise somebody could pass theirs off as an old one, which the owner
+/// can't throw out with the link from an alert.
+pub(super) fn set_times(before: &User, after: &mut User, now: u64, new: u64) {
     let (had, has) = (&before.mfa, &mut after.mfa);
     if let Some(app) = &mut has.totp {
         let old = had.totp.as_ref();
         let old = old.filter(|t| t.sealed_secret == app.sealed_secret);
-        app.counts_from = old.map_or(new, |t| t.counts_from);
+        let times = old.map(|t| (t.enrolled_at, t.counts_from));
+        (app.enrolled_at, app.counts_from) = times.unwrap_or((now, new));
     }
     for passkey in &mut has.passkeys {
         let mut old = had.passkeys.iter();
         let same = |p: &&Passkey| {
             (&p.credential_id, &p.public_key) == (&passkey.credential_id, &passkey.public_key)
         };
-        passkey.counts_from = old.find(same).map_or(new, |p| p.counts_from);
+        let times = old.find(same).map(|p| (p.created_at, p.counts_from));
+        (passkey.created_at, passkey.counts_from) = times.unwrap_or((now, new));
     }
     has.codes_count_from = if has.recovery_hashes == had.recovery_hashes {
         had.codes_count_from
@@ -639,6 +643,42 @@ mod tests {
             last_used_at: None,
             counts_from: 0,
         }
+    }
+
+    #[test]
+    fn only_the_authority_says_since_when_there_is_a_way_to_sign_in() {
+        let before = user();
+        let long_ago = NOW - 5000;
+        let pretend = |u: &mut User| {
+            let app = u.mfa.totp.as_mut().unwrap();
+            (app.enrolled_at, app.counts_from) = (long_ago, 1);
+            for p in &mut u.mfa.passkeys {
+                (p.created_at, p.counts_from) = (long_ago, 1);
+            }
+        };
+        let times = |u: &User| {
+            let app = u.mfa.totp.as_ref().unwrap();
+            let app = (app.enrolled_at, app.counts_from);
+            let passkeys = u.mfa.passkeys.iter();
+            let passkeys = passkeys.map(|p| (p.created_at, p.counts_from));
+            (app, passkeys.collect::<Vec<_>>())
+        };
+
+        // What was there stays as it was.
+        let mut after = before.clone();
+        after.mfa.passkeys.push(passkey("two"));
+        pretend(&mut after);
+        set_times(&before, &mut after, NOW, NOW + 9);
+        let (old, new) = ((NOW - 900, 0), (NOW, NOW + 9));
+        assert_eq!(times(&after), (old, vec![old, new]));
+
+        // Another app, and another key by an old name.
+        let mut after = before.clone();
+        after.mfa.totp.as_mut().unwrap().sealed_secret = "other seed".into();
+        after.mfa.passkeys[0].public_key = "other key".into();
+        pretend(&mut after);
+        set_times(&before, &mut after, NOW, NOW + 9);
+        assert_eq!(times(&after), (new, vec![new]));
     }
 
     /// Everything there is to change about an account, and what it counts as.

@@ -362,7 +362,8 @@ disabling the user or revoking their sessions takes effect on an open page.
   is what the authenticator says about itself.
 - **A new way to sign in waits** (`new_sign_in_method_wait_secs`). The keeper sets
   `counts_from` on each new passkey, authenticator app and set of recovery codes, whatever
-  the server has written there, and signs it with the record. It is now if the sign-in
+  the server has written there, and signs it with the record, as it does with the time when
+  it was added. It is now if the sign-in
   behind the change used a passkey, came from a browser whose signed `since` is old enough,
   or if the account is younger than the wait. Tokens for the account API carry the same
   answer (`settled`). Until then, the keeper refuses it, no page asks for it, and it doesn't
