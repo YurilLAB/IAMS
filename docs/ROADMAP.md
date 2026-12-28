@@ -75,21 +75,22 @@ property ships with a test proving it.
   that no administrator has to know it and pass it on.
 - **v0.3, SCIM 2.0**: the system that knows who works there switches off the accounts of people who have
   left, and creates new ones, within limits that the key keeper sets. Users only, no groups.
+- **v0.3, keys in a KMS or HSM**: a command gets the master key from there at each start, and the
+  key for tokens can stay in an HSM for good, so that a copy of the machine or its backup is worth
+  nothing.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **Keys in a KMS or HSM** for signing and sealing, so that a copy of the machine or its backup is
-   worth nothing.
-2. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
+1. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
    `acr_values`, logout from all of them (`sid`), and a session that is bound to the device. The fewer
    passwords people type, the fewer a fake page gets.
-3. **An administrator console** in the browser, for organisations without programmers. It gets no
+2. **An administrator console** in the browser, for organisations without programmers. It gets no
    more rights than the admin API gives it, and comes after the sessions, because it depends on
    them.
-4. **Attribute-based policies** layered on roles: time, network, device posture.
-5. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+3. **Attribute-based policies** layered on roles: time, network, device posture.
+4. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later

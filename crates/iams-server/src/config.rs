@@ -8,6 +8,7 @@ use iams_core::password::{is_strong_enough, is_weak};
 use iams_core::permission::builtin;
 use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
+use iams_crypto::agent::is_fingerprint;
 use iams_crypto::client_key::ClientKey;
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::{LocalhostCodes, PasskeyPolicy, SignInAlerts};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::logout::at_known_port;
+use crate::signing::SigningAgent;
 
 /// Whole configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -175,6 +177,48 @@ pub enum MasterKey {
     Credential,
 }
 
+impl ServerConfig {
+    /// Who signs tokens, if IAMS doesn't have the key for that.
+    pub fn signing_agent(&self) -> Option<SigningAgent> {
+        Some(SigningAgent {
+            socket: self.signing_agent.clone()?,
+            key: self.signing_key.clone()?,
+        })
+    }
+
+    fn keys_problem(&self) -> Option<String> {
+        if let Some(command) = &self.master_key_command {
+            if self.master_key == MasterKey::Credential {
+                return Some(
+                    "server.master_key is \"credential\", and there is a master_key_command: the \
+                     key can only come from one of them"
+                        .into(),
+                );
+            }
+            if !command.first().is_some_and(|c| Path::new(c).is_absolute()) {
+                return Some(
+                    "server.master_key_command must be a list that begins with the whole path of \
+                     a program, such as [\"/usr/bin/aws\", \"kms\", \"decrypt\"]"
+                        .into(),
+                );
+            }
+        }
+        match (&self.signing_agent, &self.signing_key) {
+            (None, None) => None,
+            (Some(socket), Some(key)) => {
+                if !socket.is_absolute() {
+                    return Some("server.signing_agent must be the whole path of a socket".into());
+                }
+                (!is_fingerprint(key)).then(|| {
+                    "server.signing_key must be a fingerprint as `ssh-add -l` shows it: SHA256:..."
+                        .into()
+                })
+            }
+            _ => Some("server.signing_agent and server.signing_key only work together".into()),
+        }
+    }
+}
+
 /// `[server]`
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +240,15 @@ pub struct ServerConfig {
     /// Where the master key comes from.
     #[serde(default)]
     pub master_key: MasterKey,
+    /// A program and its arguments that print it, e.g. after asking a KMS.
+    #[serde(default)]
+    pub master_key_command: Option<Vec<String>>,
+    /// The socket file of an agent (RFC 9987) that signs tokens, e.g. with an HSM.
+    #[serde(default)]
+    pub signing_agent: Option<PathBuf>,
+    /// The fingerprint of its key for that, `SHA256:...`.
+    #[serde(default)]
+    pub signing_key: Option<String>,
     /// Algorithm for newly generated signing keys.
     #[serde(default = "default_alg")]
     pub signing_alg: Algorithm,
@@ -922,6 +975,9 @@ impl Config {
             }
         }
         self.trusted_proxies()?;
+        if let Some(problem) = self.server.keys_problem() {
+            return bad(&problem);
+        }
         if self.server.admin_bind == Some(self.server.bind) {
             return bad("server.admin_bind must differ from server.bind");
         }
@@ -1366,6 +1422,39 @@ mod tests {
         let c = with("master_key = \"credential\"").unwrap();
         assert_eq!(c.server.master_key, MasterKey::Credential);
         assert!(with("master_key = \"credentials\"").is_err());
+    }
+
+    #[test]
+    fn keys_can_come_from_elsewhere() {
+        let with = |lines: &str| Config::parse(&format!("{MIN}\n{lines}"));
+        let agent = "signing_agent = \"/run/agent/agent.sock\"";
+        let print = format!("SHA256:{}", "A".repeat(43));
+        let key = format!("signing_key = \"{print}\"");
+        let c = with(&format!("{agent}\n{key}")).unwrap();
+        let found = c.server.signing_agent().unwrap();
+        assert_eq!(found.socket, Path::new("/run/agent/agent.sock"));
+        assert_eq!(found.key, print);
+        assert_eq!(with("").unwrap().server.signing_agent(), None);
+        let command = "master_key_command = [\"/usr/bin/aws\", \"kms\"]";
+        assert!(with(command).unwrap().server.master_key_command.is_some());
+        for (lines, says) in [
+            (agent.to_string(), "only work together"),
+            (key.clone(), "only work together"),
+            (
+                format!("signing_agent = \"agent.sock\"\n{key}"),
+                "whole path",
+            ),
+            (format!("{agent}\nsigning_key = \"MD5:00\""), "fingerprint"),
+            ("master_key_command = []".into(), "whole path"),
+            ("master_key_command = [\"aws\"]".into(), "whole path"),
+            (
+                format!("{command}\nmaster_key = \"credential\""),
+                "only come from one",
+            ),
+        ] {
+            let e = with(&lines).unwrap_err().to_string();
+            assert!(e.contains(says), "{lines}: {e}");
+        }
     }
 
     #[test]

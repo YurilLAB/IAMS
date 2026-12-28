@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::b64;
-use crate::keys::{KeyRing, SigningKey};
+use crate::keys::{KeyError, KeyRing, SigningKey};
 
 /// Upper bound on accepted token size.
 pub const MAX_TOKEN_LEN: usize = 8 * 1024;
@@ -78,14 +78,26 @@ pub struct Validation<'a> {
     pub leeway: u64,
 }
 
-/// Sign `claims` with `key`, producing a compact JWS.
+/// Sign `claims` with `key`, producing a compact JWS. For keys that are right here:
+/// without one, nobody accepts what comes out.
 pub fn encode<C: Serialize>(key: &SigningKey, typ: &str, claims: &C) -> String {
+    let signing_input = signing_input(key, typ, claims);
+    let sig = b64::encode(key.sign(signing_input.as_bytes()));
+    format!("{signing_input}.{sig}")
+}
+
+/// The same with a key that may be somewhere else, which can fail.
+pub fn issue<C: Serialize>(key: &SigningKey, typ: &str, claims: &C) -> Result<String, KeyError> {
+    let signing_input = signing_input(key, typ, claims);
+    let sig = b64::encode(key.try_sign(signing_input.as_bytes())?);
+    Ok(format!("{signing_input}.{sig}"))
+}
+
+fn signing_input<C: Serialize>(key: &SigningKey, typ: &str, claims: &C) -> String {
     let header = json!({ "alg": key.alg().as_str(), "typ": typ, "kid": key.kid() });
     let header = b64::encode(serde_json::to_vec(&header).expect("header serializes"));
     let payload = b64::encode(serde_json::to_vec(claims).expect("claims serialize"));
-    let signing_input = format!("{header}.{payload}");
-    let sig = b64::encode(key.sign(signing_input.as_bytes()));
-    format!("{signing_input}.{sig}")
+    format!("{header}.{payload}")
 }
 
 /// Verify a compact JWS against `ring` and `validation`, returning its claims.

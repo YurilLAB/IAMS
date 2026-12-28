@@ -695,12 +695,21 @@ master.key  ──HKDF──►  seal key     (XChaCha20-Poly1305: password hash
              └─HKDF──►  audit key    (HMAC-SHA256 audit chain)
 ```
 
-The key keeper holds all of these (see [Processes](#processes)).
+The key keeper holds all of these (see [Processes](#processes)). The master key comes from the
+data folder, from systemd, or from a command that asks a KMS, an HSM or a vault
+(`master_key_command`). The keeper runs that before it confines itself, with nothing but a `PATH` in its
+environment, and gives it 60 seconds.
 
 Signing keys live in `data/signing/*.json`, sealed. The newest is active; older
 ones are published in JWKS and accepted for verification until their files are
 removed. Key IDs are RFC 7638 thumbprints, so a `kid` is derived from the key
 itself.
+
+With `server.signing_agent`, the active key is in an SSH agent (RFC 9987), usually with an HSM behind
+it, and its file has only the public half, sealed as well (`sealed_public`): somebody who can write
+to the folder can't add a key. `iams-crypto::agent` is the client. The keeper connects and has
+something signed for a trial before it confines itself, and can't connect again afterwards. If the connection breaks, it
+writes `system.signing_agent_lost` into the audit log and ends, and IAMS with it.
 
 ## Authorization model
 

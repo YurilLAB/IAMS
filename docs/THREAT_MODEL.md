@@ -38,7 +38,10 @@ This document lists what IAMS defends against, how, and what it currently does
   is. Accounts, roles, applications and the browsers that an account knows are signed,
   and count for nothing if somebody else has written or changed them.
 - **Host / data directory**: trusted. Anyone who can read `data/master.key` can
-  decrypt sealed secrets, and forge accounts and audit records.
+  decrypt sealed secrets, and forge accounts and audit records. With `master_key_command`, that file
+  is not there, and the folder alone is worth nothing.
+- **IAMS ↔ KMS or signing agent**: trusted to give out the right key and to sign for nobody else.
+  IAMS checks each signature, so an agent that signs something else only ends the sign-in.
 
 ## Threats and mitigations
 
@@ -502,9 +505,11 @@ Tracked in the roadmap:
   `iams audit verify` mentions. With several instances, each keeps its own audit chain.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
   accounts and re-MAC the audit log. Whoever loses it loses every password and
-  authenticator app with it. A TPM chip keeps it from being copied with the disk or a backup, but root
-  on the running machine can still read it. KMS/HSM-backed keys and separate
-  audit-signing keys are planned. A break-in through the server doesn't reach it,
+  authenticator app with it. A TPM chip, a KMS or an HSM keeps it from being copied with the disk or a
+  backup, but root on the running machine can still read it. The key for tokens can stay in an HSM:
+  root can then have tokens signed while they are there, but takes no key along. That doesn't
+  protect accounts and the audit log, whose keys come from the master key; separate
+  audit-signing keys are planned. A break-in through the server doesn't reach any of them,
   one through the host does.
 - **What the network check can't tell.** Somebody in the administrator's own
   network, or on their computer, passes it. That takes an application with a key,

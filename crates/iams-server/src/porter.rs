@@ -228,8 +228,12 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let text = |e: io::Error| e.to_string();
     let mut line = line().map_err(text)?;
     let _ = rustix::thread::set_name(c"iams-porter");
-    let Ok(Some(Start(keys))) = keeper::receive(&mut line) else {
-        return Err("`iams serve` starts this by itself; there is no need to".into());
+    let started_by_iams = line.peer_addr().is_ok();
+    let keys = match keeper::receive(&mut line) {
+        Ok(Some(Start(keys))) => keys,
+        // It couldn't start, and has said why.
+        Ok(None) if started_by_iams => return Ok(()),
+        _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
     };
     let mut passed = keeper::take_over(&line).map_err(text)?.into_iter();
     let (Some(to_keeper), Some(output)) = (passed.next(), passed.next()) else {
@@ -519,6 +523,7 @@ mod tests {
     use serde_json::json;
 
     use crate::keeper::beside_a_porter;
+    use crate::keystore::MasterKeyFrom;
     use crate::runtime::{Held, KeySettings};
 
     /// A porter at work, and the keeper that it reports to.
@@ -531,7 +536,7 @@ mod tests {
              from = \"iams@example.com\"\n"
         );
         let cfg = Config::parse(&cfg).unwrap();
-        let settings = KeySettings::new(&cfg, None, NonZeroUsize::MIN);
+        let settings = KeySettings::new(&cfg, MasterKeyFrom::Folder, NonZeroUsize::MIN);
         let (keeper, _, held) = beside_a_porter(settings);
         let keys = PublicKeys::of(&held.records, &held.keys);
         let porter = Porter::prepare(cfg, &keys, keeper).unwrap();

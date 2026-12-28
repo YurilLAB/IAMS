@@ -15,17 +15,25 @@
 //!
 //! The master key can also come from the service manager, as the systemd
 //! credential [`CREDENTIAL`]. On disk it is then encrypted with a key that never
-//! leaves the TPM chip of this machine, so a stolen disk or backup is no use.
+//! leaves the TPM chip of this machine, so a stolen disk or backup is no use. Or a
+//! command gets it from a KMS, an HSM or a vault (see [`crate::fetch`]).
+//!
+//! The key that signs tokens can also stay in an HSM for good (see
+//! [`crate::signing`]). Its file here then has only the public half.
 
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
-use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, random};
+use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, VerifyingKey, b64, random};
 use iams_oidc::authority::{Configured, Counting, Journal, Mark};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+use crate::config::{MasterKey, ServerConfig};
+use crate::fetch;
 
 /// Derived keys for a deployment.
 #[derive(Debug)]
@@ -47,7 +55,67 @@ struct KeyFile {
     alg: Algorithm,
     kid: String,
     created_at: u64,
-    sealed_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_secret: Option<String>,
+    /// Instead of that, if an agent has the key. It is sealed as well, or whoever can
+    /// write here could add a key of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_public: Option<String>,
+}
+
+/// Where the master key comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MasterKeyFrom {
+    /// From `master.key` in the data folder.
+    #[default]
+    Folder,
+    /// From another file, that of [`credential`].
+    File(PathBuf),
+    /// This command prints it.
+    Command(Vec<String>),
+}
+
+impl MasterKeyFrom {
+    /// As configured. Fails if it should come from the service manager and doesn't.
+    pub fn configured(server: &ServerConfig) -> Result<Self, KeystoreError> {
+        if let Some(command) = &server.master_key_command {
+            return Ok(Self::Command(command.clone()));
+        }
+        let file = credential(server.master_key == MasterKey::Credential)?;
+        Ok(file.map_or(Self::Folder, Self::File))
+    }
+
+    /// Get it from there, unless it is in the data folder.
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        match self {
+            Self::Folder => Ok(None),
+            Self::File(path) => read_master_key(path).map(Some),
+            Self::Command(command) => fetch::master_key(command)
+                .map(Some)
+                .map_err(KeystoreError::Invalid),
+        }
+    }
+}
+
+impl fmt::Display for MasterKeyFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Folder => f.write_str("master.key in the data folder"),
+            Self::File(_) => write!(f, "the credential {CREDENTIAL}"),
+            Self::Command(_) => f.write_str("server.master_key_command"),
+        }
+    }
+}
+
+/// Which key signs tokens.
+#[derive(Debug)]
+pub enum Signs {
+    /// The newest one here, or a new one if there is none.
+    Ours,
+    /// This one, which an agent has.
+    Agents(Box<SigningKey>),
+    /// None: a command of an administrator makes no tokens.
+    Nobody,
 }
 
 /// Key store errors.
@@ -74,6 +142,7 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> KeystoreError + '_ {
 }
 
 const SIGNING_CONTEXT: &[u8] = b"iams/signing-key/v1";
+const PUBLIC_CONTEXT: &[u8] = b"iams/signing-key-of-an-agent/v1";
 
 /// Create `dir` (mode 0700 on Unix) if needed.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), KeystoreError> {
@@ -151,7 +220,7 @@ fn depends_on_master_key(data_dir: &Path) -> Option<PathBuf> {
 /// Load the master key, or `make` one if there has never been one.
 fn master_key(
     data_dir: &Path,
-    credential: Option<&Path>,
+    from: &MasterKeyFrom,
     make: bool,
 ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let path = data_dir.join("master.key");
@@ -159,19 +228,19 @@ fn master_key(
         Err(KeystoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => None,
         other => Some(other?),
     };
-    match (credential.map(read_master_key).transpose()?, on_disk) {
+    match (from.get()?, on_disk) {
         (Some(key), None) => Ok(key),
         (Some(key), Some(same)) if key == same => {
             tracing::warn!(
-                "the master key comes from the service manager, but a copy is still in {}; keep \
-                 one somewhere safe that is not this machine, and delete this one",
+                "the master key comes from {from}, but a copy is still in {}; keep one \
+                 somewhere safe that is not this machine, and delete this one",
                 path.display()
             );
             Ok(key)
         }
         (Some(_), Some(_)) => Err(KeystoreError::Invalid(format!(
-            "the credential {CREDENTIAL} and {} are different keys; find out which one the data \
-             in this folder belongs to, and take the other one away",
+            "{from} and {} are different keys; find out which one the data in this folder \
+             belongs to, and take the other one away",
             path.display()
         ))),
         (None, Some(key)) => Ok(key),
@@ -180,7 +249,7 @@ fn master_key(
             if let Some(used) = depends_on_master_key(data_dir) {
                 return Err(KeystoreError::Invalid(format!(
                     "the master key is missing, and {} needs it: restore {}, or pass the key on \
-                     as the credential {CREDENTIAL}",
+                     as the credential {CREDENTIAL} or with server.master_key_command",
                     used.display(),
                     path.display()
                 )));
@@ -205,17 +274,16 @@ fn not_started_yet(data_dir: &Path) -> KeystoreError {
 }
 
 /// Load (or create) the master key and derive the deployment's secrets.
-/// `credential` is what [`credential`] has found.
-pub fn load_secrets(data_dir: &Path, credential: Option<&Path>) -> Result<Secrets, KeystoreError> {
+pub fn load_secrets(data_dir: &Path, from: &MasterKeyFrom) -> Result<Secrets, KeystoreError> {
     ensure_private_dir(data_dir)?;
-    derive(&master_key(data_dir, credential, true)?)
+    derive(&master_key(data_dir, from, true)?)
 }
 
 /// Load the master key of a server that has been started before, and derive its
 /// secrets. Changes nothing.
 pub fn load_existing_secrets(
     data_dir: &Path,
-    credential: Option<&Path>,
+    from: &MasterKeyFrom,
 ) -> Result<Secrets, KeystoreError> {
     if !data_dir.try_exists().map_err(io(data_dir))? {
         return Err(KeystoreError::Invalid(format!(
@@ -224,7 +292,7 @@ pub fn load_existing_secrets(
             data_dir.display()
         )));
     }
-    let master = master_key(data_dir, credential, false)?;
+    let master = master_key(data_dir, from, false)?;
     // It may be passed on to a server that has never used it.
     if !data_dir
         .join("signing")
@@ -308,17 +376,28 @@ pub fn generate_signing_key(
     alg: Algorithm,
     now: u64,
 ) -> Result<String, KeystoreError> {
+    write_key(data_dir, secrets, &SigningKey::generate(alg), now)
+}
+
+fn write_key(
+    data_dir: &Path,
+    secrets: &Secrets,
+    key: &SigningKey,
+    now: u64,
+) -> Result<String, KeystoreError> {
     let dir = data_dir.join("signing");
     ensure_private_dir(&dir)?;
-    let key = SigningKey::generate(alg);
-    let secret = key
-        .secret_bytes()
-        .ok_or_else(|| KeystoreError::Invalid("the new key has no secret".into()))?;
+    let seal = |context, content: &[u8]| Some(secrets.seal.seal(context, content));
+    let (sealed_secret, sealed_public) = match key.secret_bytes() {
+        Some(secret) => (seal(SIGNING_CONTEXT, &secret), None),
+        None => (None, seal(PUBLIC_CONTEXT, &key.verifying_key().to_bytes())),
+    };
     let file = KeyFile {
-        alg,
+        alg: key.alg(),
         kid: key.kid().to_string(),
         created_at: now,
-        sealed_secret: secrets.seal.seal(SIGNING_CONTEXT, &secret),
+        sealed_secret,
+        sealed_public,
     };
     let name = format!("{now:012}-{}.json", &file.kid[..12]);
     let json =
@@ -327,29 +406,50 @@ pub fn generate_signing_key(
     Ok(file.kid)
 }
 
-/// Load every signing key; generate one if there are none.
+/// Load every signing key. Unless an agent has the one that `signs`, the newest one
+/// does, and a new one is made if there is none. All others stay trusted.
 pub fn load_key_ring(
     data_dir: &Path,
     secrets: &Secrets,
     alg: Algorithm,
     now: u64,
+    signs: Signs,
 ) -> Result<KeyRing, KeystoreError> {
     let dir = data_dir.join("signing");
     ensure_private_dir(&dir)?;
     let mut keys = read_keys(&dir, secrets)?;
-    if keys.is_empty() {
-        let kid = generate_signing_key(data_dir, secrets, alg, now)?;
-        tracing::info!(%kid, %alg, "generated initial signing key");
-        keys = read_keys(&dir, secrets)?;
-    }
     keys.sort_by_key(|(created, _)| *created);
-    let (_, active) = keys
-        .pop()
-        .ok_or_else(|| KeystoreError::Invalid("no signing key available".into()))?;
-    if active.alg() != alg {
-        tracing::warn!(active = %active.alg(), configured = %alg,
-            "active signing key differs from server.signing_alg; run `iams keys rotate` to switch");
-    }
+    let is_ours = |key: &SigningKey| key.secret_bytes().is_some();
+    let active = match signs {
+        Signs::Agents(key) => {
+            if !keys.iter().any(|(_, k)| k.kid() == key.kid()) {
+                let kid = write_key(data_dir, secrets, &key, now)?;
+                tracing::info!(%kid, alg = %key.alg(), "tokens are signed with a new key, which is in the signing agent");
+            }
+            *key
+        }
+        Signs::Ours => {
+            if !keys.iter().any(|(_, k)| is_ours(k)) {
+                let kid = generate_signing_key(data_dir, secrets, alg, now)?;
+                tracing::info!(%kid, %alg, "generated initial signing key");
+                keys = read_keys(&dir, secrets)?;
+                keys.sort_by_key(|(created, _)| *created);
+            }
+            let newest = keys.iter().rposition(|(_, k)| is_ours(k));
+            let newest = newest.map(|at| keys.remove(at).1);
+            let active =
+                newest.ok_or_else(|| KeystoreError::Invalid("no signing key available".into()))?;
+            if active.alg() != alg {
+                tracing::warn!(active = %active.alg(), configured = %alg,
+                    "active signing key differs from server.signing_alg; run `iams keys rotate` to switch");
+            }
+            active
+        }
+        Signs::Nobody => {
+            let newest = keys.pop().ok_or_else(|| not_started_yet(data_dir))?;
+            SigningKey::held_elsewhere(newest.1.verifying_key().clone())
+        }
+    };
     let retired = keys
         .iter()
         .map(|(_, k)| k.verifying_key().clone())
@@ -367,12 +467,21 @@ fn read_keys(dir: &Path, secrets: &Secrets) -> Result<Vec<(u64, SigningKey)>, Ke
         let bad = |why: &str| KeystoreError::Invalid(format!("{}: {why}", path.display()));
         let text = fs::read(&path).map_err(io(&path))?;
         let file: KeyFile = serde_json::from_slice(&text).map_err(|_| bad("not a key file"))?;
-        let secret = secrets
-            .seal
-            .open(SIGNING_CONTEXT, &file.sealed_secret)
-            .map_err(|_| bad("cannot decrypt (wrong master key?)"))?;
-        let key =
-            SigningKey::from_secret_bytes(file.alg, &secret).map_err(|_| bad("invalid key"))?;
+        let open = |context, sealed: &str| {
+            let opened = secrets.seal.open(context, sealed);
+            opened.map_err(|_| bad("cannot decrypt (wrong master key?)"))
+        };
+        let key = match (&file.sealed_secret, &file.sealed_public) {
+            (Some(sealed), None) => {
+                SigningKey::from_secret_bytes(file.alg, &open(SIGNING_CONTEXT, sealed)?)
+            }
+            (None, Some(sealed)) => {
+                VerifyingKey::from_bytes(file.alg, &open(PUBLIC_CONTEXT, sealed)?)
+                    .map(SigningKey::held_elsewhere)
+            }
+            _ => return Err(bad("not a key file")),
+        };
+        let key = key.map_err(|_| bad("invalid key"))?;
         if key.kid() != file.kid {
             return Err(bad("kid does not match key material"));
         }
@@ -383,24 +492,25 @@ fn read_keys(dir: &Path, secrets: &Secrets) -> Result<Vec<(u64, SigningKey)>, Ke
 
 #[cfg(test)]
 mod tests {
+    use super::MasterKeyFrom::{Command, File, Folder};
     use super::*;
 
     #[test]
     fn keys_persist_rotate_and_are_private() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let secrets = load_secrets(&data, None).unwrap();
-        let ring1 = load_key_ring(&data, &secrets, Algorithm::EdDSA, 100).unwrap();
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let ring1 = load_key_ring(&data, &secrets, Algorithm::EdDSA, 100, Signs::Ours).unwrap();
         let first = ring1.active().kid().to_string();
 
         // Reload with the same master key: same key.
-        let secrets = load_secrets(&data, None).unwrap();
-        let ring2 = load_key_ring(&data, &secrets, Algorithm::EdDSA, 200).unwrap();
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let ring2 = load_key_ring(&data, &secrets, Algorithm::EdDSA, 200, Signs::Ours).unwrap();
         assert_eq!(ring2.active().kid(), first);
 
         // Rotate to ES256: new key active, old key still trusted.
         let new = generate_signing_key(&data, &secrets, Algorithm::ES256, 300).unwrap();
-        let ring3 = load_key_ring(&data, &secrets, Algorithm::ES256, 400).unwrap();
+        let ring3 = load_key_ring(&data, &secrets, Algorithm::ES256, 400, Signs::Ours).unwrap();
         assert_eq!(ring3.active().kid(), new);
         assert_eq!(ring3.active().alg(), Algorithm::ES256);
         assert!(ring3.find(&first).is_some());
@@ -426,13 +536,153 @@ mod tests {
     fn wrong_master_key_cannot_load_signing_keys() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let secrets = load_secrets(&data, None).unwrap();
-        load_key_ring(&data, &secrets, Algorithm::EdDSA, 1).unwrap();
-        let elsewhere = load_secrets(&dir.path().join("another"), None).unwrap();
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        load_key_ring(&data, &secrets, Algorithm::EdDSA, 1, Signs::Ours).unwrap();
+        let elsewhere = load_secrets(&dir.path().join("another"), &Folder).unwrap();
         assert!(matches!(
-            load_key_ring(&data, &elsewhere, Algorithm::EdDSA, 2),
+            load_key_ring(&data, &elsewhere, Algorithm::EdDSA, 2, Signs::Ours),
             Err(KeystoreError::Invalid(_))
         ));
+    }
+
+    /// Moving to an HSM, to another key in it, and back.
+    #[test]
+    fn a_key_that_an_agent_has_signs_as_long_as_the_settings_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let load = |now, signs| load_key_ring(&data, &secrets, Algorithm::EdDSA, now, signs);
+        let ours = load(100, Signs::Ours).unwrap().active().kid().to_string();
+        let hsm = [Algorithm::ES256, Algorithm::EdDSA].map(SigningKey::generate);
+        let with = |n: usize| {
+            let public = hsm[n].verifying_key().clone();
+            Signs::Agents(Box::new(SigningKey::held_elsewhere(public)))
+        };
+        for (now, n) in [(200, 0), (300, 0), (400, 1), (500, 0)] {
+            let ring = load(now, with(n)).unwrap();
+            assert_eq!(ring.active().kid(), hsm[n].kid());
+            assert!(ring.find(&ours).is_some());
+            assert_eq!(ring.find(hsm[1].kid()).is_some(), now >= 400);
+            assert_eq!(ring.retired().len(), if now >= 400 { 2 } else { 1 });
+        }
+        let files = || fs::read_dir(data.join("signing")).unwrap().count();
+        assert_eq!(files(), 3);
+        // A command shows the same keys and makes none.
+        let ring = load(600, Signs::Nobody).unwrap();
+        assert!(ring.active().try_sign(b"x").is_err());
+        assert_eq!(ring.retired().len(), 2);
+        let ring = load(700, Signs::Ours).unwrap();
+        assert_eq!(ring.active().kid(), ours);
+        assert!(hsm.iter().all(|k| ring.find(k.kid()).is_some()));
+        assert_eq!(files(), 3);
+
+        // Nobody without the master key adds one.
+        let all = fs::read_dir(data.join("signing")).unwrap();
+        let all: Vec<_> = all.map(|f| f.unwrap().path()).collect();
+        let public = all
+            .iter()
+            .find(|p| fs::read_to_string(p).unwrap().contains("sealed_public"));
+        let text = fs::read_to_string(public.unwrap()).unwrap();
+        let theirs = load_secrets(&dir.path().join("theirs"), &Folder).unwrap();
+        let mut file: KeyFile = serde_json::from_str(&text).unwrap();
+        let key = SigningKey::generate(file.alg);
+        let bytes = key.verifying_key().to_bytes();
+        file.kid = key.kid().into();
+        let plain = b64::encode(&bytes);
+        let context = [PUBLIC_CONTEXT, SIGNING_CONTEXT];
+        for sealed in context
+            .map(|c| theirs.seal.seal(c, &bytes))
+            .into_iter()
+            .chain([plain])
+        {
+            file.sealed_public = Some(sealed);
+            let made_up = data.join("signing/made-up.json");
+            fs::write(&made_up, serde_json::to_vec(&file).unwrap()).unwrap();
+            assert!(load(800, Signs::Ours).is_err());
+            fs::remove_file(made_up).unwrap();
+        }
+        // Nor does a file count that says two things at once, or nothing.
+        let mut text = all.iter().map(|p| fs::read_to_string(p).unwrap());
+        let ours = text.find(|t| t.contains("sealed_secret")).unwrap();
+        let mut both: KeyFile = serde_json::from_str(&ours).unwrap();
+        both.sealed_public = Some(secrets.seal.seal(PUBLIC_CONTEXT, &bytes));
+        let nothing = KeyFile {
+            sealed_secret: None,
+            sealed_public: None,
+            ..serde_json::from_str(&ours).unwrap()
+        };
+        let renamed = KeyFile {
+            kid: key.kid().into(),
+            ..serde_json::from_str(&ours).unwrap()
+        };
+        for (file, why) in [
+            (both, "not a key file"),
+            (nothing, "not a key file"),
+            (renamed, "kid does not match"),
+        ] {
+            let odd = data.join("signing/odd.json");
+            fs::write(&odd, serde_json::to_vec(&file).unwrap()).unwrap();
+            let e = load(800, Signs::Ours).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            fs::remove_file(odd).unwrap();
+        }
+        // Without any key of its own, it makes one when it has to sign itself.
+        for path in all {
+            let text = fs::read_to_string(&path).unwrap();
+            if text.contains("sealed_secret") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let ring = load(900, Signs::Ours).unwrap();
+        assert!(ring.active().try_sign(b"x").is_ok());
+        assert_eq!(ring.retired().len(), 2);
+        for file in fs::read_dir(data.join("signing")).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        let nothing = load(1000, Signs::Nobody).unwrap_err().to_string();
+        assert!(nothing.contains("there are no keys"), "{nothing}");
+        assert_eq!(files(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_can_get_the_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let ring = load_key_ring(&data, &secrets, Algorithm::EdDSA, 1, Signs::Ours).unwrap();
+        let file = data.join("master.key");
+        let vault = dir.path().join("vault");
+        fs::copy(&file, &vault).unwrap();
+        let command = |path: &Path| {
+            Command(
+                ["/bin/cat", path.to_str().unwrap()]
+                    .map(String::from)
+                    .to_vec(),
+            )
+        };
+        for file_is_gone in [false, true] {
+            if file_is_gone {
+                fs::remove_file(&file).unwrap();
+            }
+            for load in [load_secrets, load_existing_secrets] {
+                let secrets = load(&data, &command(&vault)).unwrap();
+                let same = load_key_ring(&data, &secrets, Algorithm::EdDSA, 2, Signs::Ours);
+                assert_eq!(same.unwrap().active().kid(), ring.active().kid());
+            }
+            assert_eq!(file.exists(), !file_is_gone);
+        }
+        // When the vault doesn't answer, nobody makes a new one, also not at first.
+        for data in [&data, &dir.path().join("new")] {
+            let refused = why(load_secrets(data, &command(&dir.path().join("nothing"))));
+            assert!(refused.contains("has failed"), "{refused}");
+            assert!(!data.join("master.key").exists());
+        }
+        load_secrets(&dir.path().join("another"), &Folder).unwrap();
+        fs::copy(dir.path().join("another/master.key"), &file).unwrap();
+        let two = why(load_secrets(&data, &command(&vault)));
+        assert!(two.contains("master_key_command and"), "{two}");
+        assert!(two.contains("different keys"), "{two}");
     }
 
     fn why(result: Result<Secrets, KeystoreError>) -> String {
@@ -443,21 +693,21 @@ mod tests {
     fn a_lost_master_key_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let secrets = load_secrets(&data, None).unwrap();
+        let secrets = load_secrets(&data, &Folder).unwrap();
         fs::remove_file(data.join("master.key")).unwrap();
         // Nothing depends on it yet.
-        load_secrets(&data, None).unwrap();
+        load_secrets(&data, &Folder).unwrap();
         fs::remove_file(data.join("master.key")).unwrap();
         for used in ["audit.jsonl", "signing/1.json"] {
             let used = data.join(used);
             ensure_private_dir(used.parent().unwrap()).unwrap();
             fs::write(&used, "{}\n").unwrap();
-            assert!(why(load_secrets(&data, None)).contains("the master key is missing"));
+            assert!(why(load_secrets(&data, &Folder)).contains("the master key is missing"));
             assert!(!data.join("master.key").exists());
             fs::remove_file(used).unwrap();
         }
-        load_key_ring(&data, &secrets, Algorithm::EdDSA, 1).unwrap();
-        assert!(why(load_secrets(&data, None)).contains("the master key is missing"));
+        load_key_ring(&data, &secrets, Algorithm::EdDSA, 1, Signs::Ours).unwrap();
+        assert!(why(load_secrets(&data, &Folder)).contains("the master key is missing"));
     }
 
     #[test]
@@ -482,8 +732,8 @@ mod tests {
         fs::remove_file(&passed_on).unwrap();
 
         // Moving there from a file.
-        let secrets = load_secrets(&data, None).unwrap();
-        let ring = load_key_ring(&data, &secrets, Algorithm::EdDSA, 1).unwrap();
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let ring = load_key_ring(&data, &secrets, Algorithm::EdDSA, 1, Signs::Ours).unwrap();
         let file = data.join("master.key");
         fs::copy(&file, &passed_on).unwrap();
         let found = credential_in(Some(&given), true).unwrap();
@@ -492,21 +742,21 @@ mod tests {
             if file_is_gone {
                 fs::remove_file(&file).unwrap();
             }
-            let secrets = load_secrets(&data, found.as_deref()).unwrap();
-            let same = load_key_ring(&data, &secrets, Algorithm::EdDSA, 2).unwrap();
+            let secrets = load_secrets(&data, &File(passed_on.clone())).unwrap();
+            let same = load_key_ring(&data, &secrets, Algorithm::EdDSA, 2, Signs::Ours).unwrap();
             assert_eq!(same.active().kid(), ring.active().kid());
             assert_eq!(file.exists(), !file_is_gone);
         }
 
         // Two keys, a damaged one, or none any more.
-        load_secrets(&dir.path().join("another"), None).unwrap();
+        load_secrets(&dir.path().join("another"), &Folder).unwrap();
         fs::copy(dir.path().join("another/master.key"), &file).unwrap();
-        assert!(why(load_secrets(&data, Some(&passed_on))).contains("different keys"));
+        assert!(why(load_secrets(&data, &File(passed_on.clone()))).contains("different keys"));
         fs::remove_file(&file).unwrap();
         fs::write(&passed_on, "too short").unwrap();
-        assert!(why(load_secrets(&data, Some(&passed_on))).contains("is corrupt"));
+        assert!(why(load_secrets(&data, &File(passed_on.clone()))).contains("is corrupt"));
         fs::remove_file(&passed_on).unwrap();
-        assert!(load_secrets(&data, Some(&passed_on)).is_err());
+        assert!(load_secrets(&data, &File(passed_on.clone())).is_err());
         assert!(!file.exists());
     }
 }

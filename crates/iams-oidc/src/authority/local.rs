@@ -21,7 +21,7 @@ use iams_crypto::client_key::{self, ClientKey};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
-use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, b64, hash, random};
+use iams_crypto::{KeyError, KeyRing, SealKey, SigningKey, VerifyingKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_webauthn::{Assertion, RelyingParty, StoredCredential};
 use parking_lot::{Mutex, RwLock};
@@ -180,6 +180,11 @@ const APPROVAL_TTL_SECS: u64 = 24 * 60 * 60;
 pub const UNREADABLE: &str = "unreadable";
 /// Sealed text starts with this, which isn't base64url.
 const SEAL_VERSION: &str = "v1.";
+
+/// Whoever has the key for tokens doesn't sign, which can end by itself.
+fn not_signed(e: KeyError) -> Refusal {
+    Refusal::Failed(format!("cannot sign a token: {e}"))
+}
 
 fn password_context(user: UserId) -> Vec<u8> {
     format!("iams/password/{user}").into_bytes()
@@ -1496,7 +1501,7 @@ impl LocalAuthority {
             events: LogoutClaims::events(),
         };
         let key = self.tokens.active();
-        Ok(jwt::encode(key, jwt::TYP_LOGOUT_TOKEN, &claims))
+        jwt::issue(key, jwt::TYP_LOGOUT_TOKEN, &claims).map_err(not_signed)
     }
 
     pub(super) fn name_of_stranger(&self, typed: String) -> Result<String, Refusal> {
@@ -2422,8 +2427,11 @@ impl LocalAuthority {
         });
         let key = self.tokens.active();
         Ok(Tokens {
-            access_token: jwt::encode(key, jwt::TYP_ACCESS_TOKEN, &access),
-            id_token: id.map(|claims| jwt::encode(key, jwt::TYP_ID_TOKEN, &claims)),
+            access_token: jwt::issue(key, jwt::TYP_ACCESS_TOKEN, &access).map_err(not_signed)?,
+            id_token: id
+                .map(|claims| jwt::issue(key, jwt::TYP_ID_TOKEN, &claims))
+                .transpose()
+                .map_err(not_signed)?,
             refresh,
             elsewhere: false,
             has_key: access.cnf.is_some(),

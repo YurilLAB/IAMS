@@ -30,7 +30,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed** |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks, count requests and remember disabled accounts **as one** |
-| **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip for the master key if there is one. Hardened systemd unit and container file included |
+| **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -1024,6 +1024,82 @@ chip, `--with-key=host` in the same place still keeps the key out of the data
 folder and its backups. Somebody who is root on the running machine gets at the
 key either way.
 
+#### Get the master key from a KMS, an HSM or a vault
+
+IAMS can also run a command at each start that prints the master key. The disk then has it only in a form
+that nobody can use without asking the KMS, which can refuse, and has a record of who asked:
+
+```sh
+# Once. Keep a copy of data/master.key offline, then delete it here.
+aws kms encrypt --key-id alias/iams --plaintext fileb://data/master.key \
+  --query CiphertextBlob --output text | base64 -d > /etc/iams/master.key.kms
+```
+
+```toml
+[server]
+master_key_command = ["/usr/local/bin/aws", "kms", "decrypt", "--key-id", "alias/iams",
+  "--ciphertext-blob", "fileb:///etc/iams/master.key.kms", "--query", "Plaintext", "--output", "text"]
+```
+
+- **Any program will do** that prints the key: 32 bytes, as they are or in base64, or what is in
+  `data/master.key`. `gcloud kms decrypt`, `vault write -field=plaintext transit/decrypt/iams` and
+  `pkcs11-tool --decrypt` are others. What it says on its error output is in IAMS's log.
+- **It gets no environment** except a `PATH`: IAMS's own may have passwords in it. Let the machine sign in to
+  the KMS by its own identity, such as an instance role. If the program needs a variable, begin the
+  command with `"/usr/bin/env", "AWS_PROFILE=iams"`. A secret there would be in a file next to the one
+  that it protects.
+- **The key keeper runs it**, before it locks itself in and before anybody can reach IAMS. The other
+  two processes never have the key, and nothing of it is written anywhere.
+- **The limits of the systemd unit** are also there for the command: no home folders, no devices, and no
+  memory that is both writable and executable, which some programs need.
+- **If the KMS doesn't answer**, IAMS doesn't start. Once it is running, it doesn't need the KMS any more.
+- Whoever is root on the running machine gets at the key either way, by asking as IAMS does. But you can
+  see it in the log of the KMS, and end it there.
+
+Tried with OpenSSL, with `pkcs11-tool` and SoftHSM, and with the AWS program against a stand-in for
+the KMS. The others follow their documentation.
+
+#### Keep the key for tokens in an HSM
+
+Whoever has the key that signs tokens is anybody they like, in every application, and nobody notices.
+Attackers go for it: in 2026 they [took such keys from Apereo CAS
+servers](https://www.crowdstrike.com/en-us/blog/crowdstrike-observed-llm-assisted-campaign-against-apereo-cas/).
+In an HSM, it can be used, but not copied. IAMS asks for each signature in the language of SSH agents
+(RFC 9987). OpenSSH's agent speaks it, and passes the question on to any HSM with a PKCS#11 library:
+
+```toml
+[server]
+signing_agent = "/run/iams-agent/agent.sock"   # in a folder of its own
+signing_key = "SHA256:bAQd+15yMk/iAQPHXq1Y..."  # as `ssh-add -l` shows it
+```
+
+Where `$LIB` is the PKCS#11 library of the HSM:
+
+```sh
+pkcs11-tool --module $LIB --login --token-label iams --keypairgen \
+  --key-type EC:prime256v1 --id 01 --label tokens
+ssh-agent -D -a /run/iams-agent/agent.sock &     # as the user of IAMS, or it refuses to talk to IAMS
+SSH_AUTH_SOCK=/run/iams-agent/agent.sock ssh-add -s $LIB     # asks for the PIN
+```
+
+- **The key** is for ECDSA with P-256 or Ed25519. Make a new one for IAMS alone, and have it sign without
+  a touch or a question. All instances with one database need the same one.
+- **Only the key keeper** talks to the agent. The process that faces the internet can't reach it, and
+  neither can the porter, if the socket has a folder of its own. IAMS checks each signature before it
+  gives out a token.
+- **Moving there**: set both lines and restart. Tokens that were signed before stay good. The old key
+  stays trusted until you delete its file in `data/signing`: do that a day later, because whoever has
+  copied it before can go on using it until then. To go back, remove the lines.
+- **Another key**: put it into the HSM, change `signing_key`, and restart.
+- **If the agent ends**, IAMS ends, too, because the key keeper can't open a new connection once it is
+  locked in. The audit log then says `system.signing_agent_lost`. The systemd unit starts IAMS again
+  every five seconds until the agent has the key again.
+- Whoever takes over the key keeper or the whole machine can have tokens signed while they are in
+  there, but not afterwards.
+
+Accounts, roles and the audit log are signed and sealed with keys that come from the master key, not
+from the HSM. Tried with OpenSSH 9.6 and SoftHSM, not with an HSM that you can touch.
+
 #### Back up the master key
 
 Everything that is sealed or signed depends on the master key,
@@ -1235,6 +1311,10 @@ off people who were there only yesterday.
     without `[[tenants.provisioning]]`. Update all instances before you add one. Once the other system
     looks after an account, you can't go back to an earlier version of IAMS without the backup: it
     doesn't let those people in, and with the file store it also damages their accounts for later.
+55. The master key can come [from a KMS, an HSM or a vault](#get-the-master-key-from-a-kms-an-hsm-or-a-vault),
+    and the key for tokens can stay [in an HSM](#keep-the-key-for-tokens-in-an-hsm). Nothing changes without
+    the settings for that. An earlier version doesn't start with a `data/signing` folder that has a key of an
+    HSM in it: to go back to one, delete that file first.
 
 ### Connect an application
 

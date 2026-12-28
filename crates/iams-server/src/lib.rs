@@ -12,6 +12,7 @@ pub mod confine;
 pub mod connections;
 pub mod created;
 pub mod errands;
+pub mod fetch;
 pub mod files;
 pub mod find;
 pub mod harden;
@@ -35,6 +36,7 @@ pub mod records;
 pub mod routes;
 pub mod runtime;
 pub mod scim;
+pub mod signing;
 pub mod sites;
 pub mod when;
 

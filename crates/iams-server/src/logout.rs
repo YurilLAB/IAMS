@@ -402,6 +402,7 @@ mod tests {
     use iams_oidc::authority::Proof;
 
     use crate::config::Config;
+    use crate::keystore::MasterKeyFrom;
     use crate::runtime::{Held, KeySettings, open_keys};
 
     const NOW: u64 = 1_800_000_000;
@@ -491,7 +492,7 @@ mod tests {
         let data = folder.path().join("data");
         let cfg = format!("[server]\nissuer = \"https://id.example.com\"\ndata_dir = {data:?}");
         let cfg = Config::parse(&cfg).unwrap();
-        let settings = KeySettings::new(&cfg, None, std::num::NonZeroUsize::MIN);
+        let settings = KeySettings::new(&cfg, MasterKeyFrom::Folder, std::num::NonZeroUsize::MIN);
         let (held, _) = open_keys(settings).unwrap();
         let store = Arc::new(MemoryStore::new());
         let tenant = tenant("acme");

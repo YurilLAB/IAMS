@@ -24,6 +24,15 @@ data_dir = "./data"
 # on, otherwise from master.key in data_dir, "credential" only from systemd,
 # which can keep it encrypted with a TPM chip. See deploy/iams.service.
 # master_key = "credential"
+
+# Or this command prints it, after asking a KMS, an HSM or a vault. See "Get the
+# master key from a KMS, an HSM or a vault" in the README.
+# master_key_command = ["/usr/local/bin/aws", "kms", "decrypt", "..."]
+
+# An agent (RFC 9987, as for SSH) that signs tokens with a key in an HSM, and the
+# fingerprint of the key. IAMS then doesn't have that key.
+# signing_agent = "/run/iams-agent/agent.sock"
+# signing_key = "SHA256:..."
 # On Linux, the process that faces the internet gives up everything it doesn't
 # need. Another one holds the keys, and a third one makes all connections. "on"
 # (default) warns if this system can't do all of it, "require" refuses to start,

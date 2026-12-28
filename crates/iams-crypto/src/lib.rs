@@ -8,6 +8,7 @@
 //! * JWTs are verified against a key ring where **the key decides the
 //!   algorithm**, so `alg: none` and algorithm-confusion attacks cannot work.
 
+pub mod agent;
 pub mod b64;
 pub mod client_key;
 pub mod credential;
@@ -22,6 +23,6 @@ pub mod seal;
 pub mod secret;
 
 pub use credential::CredentialKey;
-pub use keys::{Algorithm, KeyError, KeyRing, SigningKey, VerifyingKey};
+pub use keys::{Algorithm, KeyError, KeyRing, Signer, SigningKey, VerifyingKey};
 pub use seal::{SealError, SealKey};
 pub use secret::Secret;

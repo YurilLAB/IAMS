@@ -27,9 +27,7 @@ use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::queue::NETWORKS;
 use iams_server::anchor::Anchor;
-use iams_server::config::{
-    Backend, BreachedPasswordsMode, Config, Isolation, MasterKey, SecurityConfig,
-};
+use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation, SecurityConfig};
 use iams_server::confine::attempts::{Attempt, Service};
 use iams_server::confine::{self, Needs, Role};
 use iams_server::connections::{Connections, Limits};
@@ -38,6 +36,7 @@ use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
 use iams_server::instances::{self, Exchange};
 use iams_server::isolation::{self, Outside};
+use iams_server::keystore::MasterKeyFrom;
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
 use iams_server::metrics::{self, Token};
@@ -285,8 +284,7 @@ enum AuditCommand {
 
 /// `iams sign-records`
 async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
-    let master_key = master_key_credential(cfg)?;
-    let settings = KeySettings::of_a_command(cfg, master_key);
+    let settings = KeySettings::of_a_command(cfg, master_key(cfg)?);
     let (held, _) = runtime::open_keys(settings).map_err(|e| e.to_string())?;
     let store = runtime::open_store(cfg, None).await;
     let store = store.map_err(|e| e.to_string())?;
@@ -379,8 +377,7 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
 async fn enable_account(cfg: &Config, tenant: Option<&str>, name: &str) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let username = validate::username(name).map_err(|e| text(&e))?;
-    let master_key = master_key_credential(cfg)?;
-    let settings = KeySettings::of_a_command(cfg, master_key);
+    let settings = KeySettings::of_a_command(cfg, master_key(cfg)?);
     let (held, _) = runtime::open_keys(settings).map_err(|e| text(&e))?;
     if held.signed != Signed::Completely {
         return Err("start the server first: it still has to prepare the store".into());
@@ -590,7 +587,10 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let cfg = Config::load(&config).map_err(|e| e.to_string())?;
             let needs = needs_of(role, &cfg);
             let data_dir = &cfg.server.data_dir;
-            let master_key = master_key_credential(&cfg)?;
+            let master_key = match master_key(&cfg)? {
+                MasterKeyFrom::File(path) => Some(path),
+                MasterKeyFrom::Folder | MasterKeyFrom::Command(_) => None,
+            };
             let target = service.or_else(|| attempt.target(data_dir, master_key));
             if target.as_ref().is_some_and(|t| !t.exists()) {
                 println!("{NOTHING_THERE}");
@@ -657,6 +657,13 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 ),
                 Some(e) => println!("attacks: reported to {}", e.security_contacts.join(", ")),
                 None => {}
+            }
+            if let Some(command) = &cfg.server.master_key_command {
+                println!("master key: printed by {}", command[0]);
+            }
+            if let Some(agent) = cfg.server.signing_agent() {
+                let socket = agent.socket.display();
+                println!("tokens: signed with the key {} in {socket}", agent.key);
             }
             for weakness in cfg.weaknesses() {
                 println!("warning: {weakness}");
@@ -828,6 +835,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             command: KeysCommand::Rotate { config },
         } => {
             let cfg = load_for_data(&config)?;
+            if cfg.server.signing_agent.is_some() {
+                return Err(
+                    "the key for tokens is in the signing agent: put a new one there, its \
+                     fingerprint in server.signing_key, and restart iams. The old one stays \
+                     trusted until you delete its file in the folder signing"
+                        .into(),
+                );
+            }
             let secrets = load_secrets(&cfg)?;
             let kid = keystore::generate_signing_key(
                 &cfg.server.data_dir,
@@ -988,14 +1003,12 @@ fn shutdown_requested() -> impl Future<Output = ()> + Send {
     }
 }
 
-fn master_key_credential(cfg: &Config) -> Result<Option<PathBuf>, String> {
-    let required = cfg.server.master_key == MasterKey::Credential;
-    keystore::credential(required).map_err(|e| e.to_string())
+fn master_key(cfg: &Config) -> Result<MasterKeyFrom, String> {
+    MasterKeyFrom::configured(&cfg.server).map_err(|e| e.to_string())
 }
 
 fn load_secrets(cfg: &Config) -> Result<keystore::Secrets, String> {
-    let master_key = master_key_credential(cfg)?;
-    let secrets = keystore::load_existing_secrets(&cfg.server.data_dir, master_key.as_deref());
+    let secrets = keystore::load_existing_secrets(&cfg.server.data_dir, &master_key(cfg)?);
     secrets.map_err(|e| e.to_string())
 }
 

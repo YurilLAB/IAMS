@@ -25,10 +25,12 @@ use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
 use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::isolation::Outside;
+use crate::keystore::{MasterKeyFrom, Signs};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::records::{self, Unsigned};
-use crate::{bootstrap, keystore, when};
+use crate::signing::SigningAgent;
+use crate::{bootstrap, keystore, signing, when};
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
@@ -205,8 +207,10 @@ impl Hashing {
 pub struct KeySettings {
     /// Where they are.
     pub data_dir: PathBuf,
-    /// The master key, if it comes from [`keystore::credential`].
-    pub master_key: Option<PathBuf>,
+    /// The key that all others are derived from.
+    pub master_key: MasterKeyFrom,
+    /// Who signs tokens, if IAMS doesn't have the key for that.
+    pub signing_agent: Option<SigningAgent>,
     /// Whether this may be the first start, which makes the keys. For a command,
     /// it can only be the wrong folder.
     pub may_make_keys: bool,
@@ -222,10 +226,11 @@ pub struct KeySettings {
 
 impl KeySettings {
     /// As configured.
-    pub fn new(cfg: &Config, master_key: Option<PathBuf>, at_once: NonZeroUsize) -> Self {
+    pub fn new(cfg: &Config, master_key: MasterKeyFrom, at_once: NonZeroUsize) -> Self {
         Self {
             data_dir: cfg.server.data_dir.clone(),
             master_key,
+            signing_agent: cfg.server.signing_agent(),
             may_make_keys: true,
             signing_alg: cfg.server.signing_alg,
             audit_fsync: cfg.server.audit_fsync,
@@ -235,7 +240,7 @@ impl KeySettings {
     }
 
     /// For a command that works with the data of a server.
-    pub fn of_a_command(cfg: &Config, master_key: Option<PathBuf>) -> Self {
+    pub fn of_a_command(cfg: &Config, master_key: MasterKeyFrom) -> Self {
         Self {
             may_make_keys: false,
             ..Self::new(cfg, master_key, NonZeroUsize::MIN)
@@ -255,8 +260,19 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     } else {
         keystore::load_existing_secrets
     };
-    let secrets = load(data, settings.master_key.as_deref())?;
-    let keys = keystore::load_key_ring(data, &secrets, settings.signing_alg, SystemClock.now())?;
+    let secrets = load(data, &settings.master_key)?;
+    let mut agent = None;
+    let signs = match &settings.signing_agent {
+        _ if !settings.may_make_keys => Signs::Nobody,
+        None => Signs::Ours,
+        Some(at) => {
+            let (key, held) = signing::connect(at)?;
+            agent = Some(held);
+            Signs::Agents(Box::new(key))
+        }
+    };
+    let (alg, now) = (settings.signing_alg, SystemClock.now());
+    let keys = keystore::load_key_ring(data, &secrets, alg, now, signs)?;
 
     let path = audit_path(data);
     // First of all make sure that nobody else is writing to it.
@@ -279,6 +295,16 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         .sorted_by(kind_of);
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
+    if let Some(agent) = agent {
+        let audit = audit.clone();
+        // This process has no way to reach another one.
+        agent.when_lost(move |why| {
+            let event = Event::new("system", "system.signing_agent_lost", Outcome::Failure);
+            let _ = audit.record(SystemClock.now(), event.detail("why", why));
+            tracing::error!("{why}; IAMS ends, to be started anew");
+            std::process::exit(1);
+        });
+    }
     let mut mark = keystore::open_mark(data)?;
     // Every earlier version has recorded at least its start.
     if log.is_empty() {
@@ -804,7 +830,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path(), "password_recheck_secs = 7200");
         let one = NonZeroUsize::MIN;
-        let (held, _) = open_keys(KeySettings::new(&cfg, None, one)).unwrap();
+        let (held, _) = open_keys(KeySettings::new(&cfg, MasterKeyFrom::Folder, one)).unwrap();
         let running = build(&cfg, held, Outside::Here(Box::default()), one).await;
         let p = running.unwrap().state.provider;
         assert_eq!(p.config.password_recheck, 7200);

@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, chown, symlink};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -21,11 +21,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use iams_core::password::PasswordHasher;
+use iams_crypto::agent::testing::{fingerprint_of, serve};
 use iams_crypto::b64;
 use iams_crypto::hpke::testing::seal;
+use iams_crypto::{Algorithm, SigningKey, VerifyingKey};
 use iams_mfa::{TotpConfig, totp};
 use iams_oidc::authority::TYPED_PASSWORD;
-use iams_server::keystore;
+use iams_server::keystore::{self, MasterKeyFrom};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 
@@ -2547,7 +2549,7 @@ fn an_unused_account_is_switched_off_and_can_be_enabled_here() {
         user.created_at = then;
         let mut cfg = Config::load(&site.path("iams.toml")).unwrap();
         cfg.server.data_dir = site.data();
-        let settings = KeySettings::new(&cfg, None, std::num::NonZeroUsize::MIN);
+        let settings = KeySettings::new(&cfg, MasterKeyFrom::Folder, std::num::NonZeroUsize::MIN);
         let (held, _) = open_keys(settings).unwrap();
         let signed = held.authority.change_user(None, user.into(), Proof::Setup);
         *alice = json!(signed.unwrap()).as_object().unwrap().clone();
@@ -2689,7 +2691,7 @@ fn the_server_has_neither_keys_nor_passwords() {
         eprintln!("note: skipped, only root can search the memory of the server");
         return;
     }
-    let secrets = keystore::load_secrets(&site.data(), None).unwrap();
+    let secrets = keystore::load_secrets(&site.data(), &MasterKeyFrom::Folder).unwrap();
     let mut files = fs::read_dir(site.data().join("signing")).unwrap();
     let file = fs::read(files.next().unwrap().unwrap().path()).unwrap();
     let file: Value = serde_json::from_slice(&file).unwrap();
@@ -3497,6 +3499,222 @@ fn another_system_says_who_works_there() {
     site.sign_in_to("console", "", "bob", PASSWORD, None)
         .unwrap();
     running.stop();
+}
+
+/// Whether somebody with this public key has signed `token`.
+fn is_signed_by(token: &str, key: &VerifyingKey) -> bool {
+    let (text, signature) = token.rsplit_once('.').unwrap();
+    key.verify(text.as_bytes(), &b64::decode(signature).unwrap())
+}
+
+/// The folder is worth nothing without the agent, and the agent nothing to whoever
+/// takes over the server.
+#[test]
+fn an_agent_signs_tokens() {
+    let mut site = Site::new("", QUICK);
+    let running = site.start();
+    let early = site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+
+    let key = SigningKey::generate(Algorithm::ES256);
+    let public = key.verifying_key().clone();
+    let folder = site.folder("agent");
+    let socket = folder.join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o666)).unwrap();
+    let lines: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+    let open = lines.clone();
+    std::thread::spawn(move || {
+        for line in listener.incoming().map(Result::unwrap) {
+            open.lock().unwrap().push(line.try_clone().unwrap());
+            let _ = serve(std::slice::from_ref(&key), line);
+        }
+    });
+    site.server = format!(
+        "signing_agent = {socket:?}\nsigning_key = \"{}\"",
+        fingerprint_of(&public)
+    );
+    let mut running = site.start();
+    let me = |token: &str| {
+        let headers = format!("authorization: Bearer {token}\r\n");
+        site.send("GET", "/account/v1/me", &headers, "").ok()
+    };
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    assert!(is_signed_by(&token, &public) && !is_signed_by(&early, &public));
+    assert!(me(&token) && me(&early));
+    let keys = site.send("GET", "/jwks.json", "", "").json();
+    assert_eq!(keys["keys"][0]["kid"], public.kid());
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
+    let kept = fs::read_dir(site.data().join("signing")).unwrap();
+    let kept = kept.map(|f| fs::read_to_string(f.unwrap().path()).unwrap());
+    let kept: Vec<_> = kept.filter(|text| text.contains(public.kid())).collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("sealed_public") && !kept[0].contains("sealed_secret"));
+    // The keeper has the only connection.
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    let (ok, said) = site.run(&["keys", "rotate"]);
+    assert!(!ok && said.contains("in the signing agent"), "{said}");
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(ok && said.contains("signed with the key SHA256:"), "{said}");
+
+    // Without its agent, it doesn't go on as if nothing had happened.
+    let line = lines.lock().unwrap().pop().unwrap();
+    line.shutdown(Shutdown::Both).unwrap();
+    assert!(me(&token));
+    let (done, _) = site.type_password("app", "iams:account", "alice", PASSWORD, "");
+    let to = done.header("location").unwrap();
+    let exchange = format!(
+        "grant_type=authorization_code&client_id=app&code={}\
+         &redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb\
+         &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        between(&to, "code=", "&")
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", site.port)).unwrap();
+    let length = exchange.len();
+    let request = format!(
+        "POST /token HTTP/1.1\r\nhost: localhost\r\n{FORM}content-length: {length}\r\n\r\n{exchange}"
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    assert!(!answer.contains("access_token"), "{answer}");
+    assert!(!running.ended().success());
+    assert_eq!(site.count("system.signing_agent_lost", "failure"), 1);
+    let running = site.start();
+    assert!(is_signed_by(
+        &site.sign_in(PASSWORD, None).unwrap(),
+        &public
+    ));
+    running.stop();
+    // A command makes no tokens, so it has no business there.
+    let before = lines.lock().unwrap().len();
+    let (ok, said) = site.run(&["sign-records"]);
+    assert!(ok && lines.lock().unwrap().len() == before, "{said}");
+
+    // And back.
+    site.server = String::new();
+    let running = site.start();
+    let late = site.sign_in(PASSWORD, None).unwrap();
+    assert!(!is_signed_by(&late, &public));
+    for token in [&early, &token, &late] {
+        let headers = format!("authorization: Bearer {token}\r\n");
+        assert!(site.send("GET", "/account/v1/me", &headers, "").ok());
+    }
+    running.stop();
+}
+
+/// The real one, if it is there.
+#[test]
+fn the_agent_of_openssh_signs_tokens() {
+    let mut site = Site::new("", QUICK);
+    let folder = site.folder("agent");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(folder.join("key"))
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("note: skipped, OpenSSH is not installed");
+        return;
+    }
+    let as_user = |command: &mut Command| {
+        // It answers nobody but its own user, and root.
+        if root() {
+            command.uid(ORDINARY_USER).gid(ORDINARY_USER);
+        }
+    };
+    if root() {
+        let user = Some(ORDINARY_USER);
+        chown(folder.join("key"), user, user).unwrap();
+    }
+    let socket = folder.join("agent.sock");
+    let mut agent = Command::new("ssh-agent");
+    agent.arg("-D").arg("-a").arg(&socket).stdout(Stdio::null());
+    as_user(&mut agent);
+    let agent = Mutex::new(agent.spawn().unwrap());
+    let _ends = Afterwards(|| {
+        let mut agent = agent.lock().unwrap();
+        let _ = agent.kill();
+        let _ = agent.wait();
+    });
+    wait_for("the agent", || socket.exists().then_some(()));
+    let mut add = Command::new("ssh-add");
+    add.arg("-q").arg(folder.join("key"));
+    add.env("SSH_AUTH_SOCK", &socket);
+    as_user(&mut add);
+    assert!(add.status().unwrap().success());
+    fs::remove_file(folder.join("key")).unwrap();
+    let mut show = Command::new("ssh-keygen");
+    let shown = show.arg("-lf").arg(folder.join("key.pub")).output();
+    let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+    let print = shown.split_whitespace().nth(1).unwrap();
+    site.server = format!("signing_agent = {socket:?}\nsigning_key = \"{print}\"");
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    let key = &site.send("GET", "/jwks.json", "", "").json()["keys"][0];
+    let key = VerifyingKey::from_jwk(key).unwrap();
+    assert_eq!(fingerprint_of(&key), print);
+    assert!(is_signed_by(&token, &key));
+    running.stop();
+}
+
+/// What is on the disk then is worth nothing without whoever keeps the key.
+#[test]
+fn a_command_gets_the_master_key() {
+    let mut site = Site::new("", QUICK);
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+    let file = site.data().join("master.key");
+    let key = fs::read_to_string(&file).unwrap();
+    let vault = site.file("vault", &key);
+    fs::remove_file(&file).unwrap();
+    // It has no line to anybody: `ls` shows its own three, the folder, and what
+    // whoever runs this test has left open.
+    let shows = "echo has $(ls /proc/self/fd) >&2";
+    let without_iams = Command::new("/bin/sh").args(["-c", shows]).output();
+    let without_iams = String::from_utf8(without_iams.unwrap().stderr).unwrap();
+    assert!(without_iams.starts_with("has 0 1 2 3"), "{without_iams}");
+    let script = format!("{shows}; exec cat {}", vault.display());
+    site.server = format!("master_key_command = [\"/bin/sh\", \"-c\", \"{script}\"]");
+    let running = site.start();
+    let headers = format!("authorization: Bearer {token}\r\n");
+    assert!(site.send("GET", "/account/v1/me", &headers, "").ok());
+    site.sign_in(PASSWORD, None).unwrap();
+    assert!(!file.exists());
+    assert!(running.log().contains(&without_iams), "{}", running.log());
+    if root() {
+        // Everything else has been derived from it by now.
+        let key = key.trim();
+        let needles = [key.as_bytes().to_vec(), b64::decode(key).unwrap()];
+        for pid in running.processes() {
+            assert_eq!(search(pid, &needles)[..2], [0, 0]);
+        }
+    } else {
+        eprintln!("note: only root can search the memory of the processes");
+    }
+    running.stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+    // Whoever keeps it doesn't answer.
+    fs::remove_file(vault).unwrap();
+    let (ok, said) = site.run(&["serve"]);
+    assert!(!ok && said.contains("has failed: exit status"), "{said}");
+    // That is all there is to say.
+    assert!(!said.contains("there is no need to"), "{said}");
+    for by_hand in ["keeper", "porter"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        command.arg(by_hand).stdin(Stdio::null());
+        if by_hand == "porter" {
+            command.arg("--config").arg(site.path("iams.toml"));
+        }
+        let out = command.output().unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && said.contains("there is no need to"),
+            "{said}"
+        );
+    }
+    assert!(!file.exists());
 }
 
 #[test]

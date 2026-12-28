@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,11 +59,22 @@ pub enum KeyError {
     /// The algorithm name is not supported.
     #[error("unsupported signing algorithm")]
     UnsupportedAlgorithm,
+    /// Whoever has the key doesn't sign with it.
+    #[error("no signature: {0}")]
+    NotSigned(String),
+}
+
+/// Somebody else who has a private key, and signs with it when asked.
+pub trait Signer: fmt::Debug + Send + Sync {
+    /// The signature of `message`, as a JWS has it, or what went wrong.
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String>;
 }
 
 enum SecretKey {
     Ed25519(ed25519_dalek::SigningKey),
     P256(p256::ecdsa::SigningKey),
+    /// It never gets here, but can be used.
+    With(Arc<dyn Signer>),
     /// Another process has it.
     Elsewhere,
 }
@@ -109,9 +121,17 @@ impl SigningKey {
         let public = match &secret {
             SecretKey::Ed25519(k) => VerifyingKey::new(PublicKey::Ed25519(k.verifying_key())),
             SecretKey::P256(k) => VerifyingKey::new(PublicKey::P256(*k.verifying_key())),
-            SecretKey::Elsewhere => return Err(KeyError::InvalidKey),
+            SecretKey::With(_) | SecretKey::Elsewhere => return Err(KeyError::InvalidKey),
         };
         Ok(Self { secret, public })
+    }
+
+    /// The key that belongs to `public`, with which `signer` signs.
+    pub fn held_by(signer: Arc<dyn Signer>, public: VerifyingKey) -> Self {
+        Self {
+            secret: SecretKey::With(signer),
+            public,
+        }
     }
 
     /// The key that belongs to `public`, for a process that has to know of it
@@ -129,7 +149,7 @@ impl SigningKey {
         match &self.secret {
             SecretKey::Ed25519(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
             SecretKey::P256(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
-            SecretKey::Elsewhere => None,
+            SecretKey::With(_) | SecretKey::Elsewhere => None,
         }
     }
 
@@ -148,17 +168,32 @@ impl SigningKey {
         &self.public
     }
 
-    /// Produce a JWS signature over `msg`. Empty, which no one accepts, if the
-    /// key is held elsewhere.
+    /// Produce a JWS signature over `msg`, with a key that is right here. Empty,
+    /// which no one accepts, if there is none; see [`SigningKey::try_sign`].
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        match &self.secret {
+        self.try_sign(msg).unwrap_or_default()
+    }
+
+    /// Produce a JWS signature over `msg`, wherever the key is.
+    pub fn try_sign(&self, msg: &[u8]) -> Result<Vec<u8>, KeyError> {
+        Ok(match &self.secret {
             SecretKey::Ed25519(k) => ed25519_dalek::Signer::sign(k, msg).to_bytes().to_vec(),
             SecretKey::P256(k) => {
                 let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(k, msg);
                 sig.to_bytes().to_vec()
             }
-            SecretKey::Elsewhere => Vec::new(),
-        }
+            SecretKey::With(signer) => {
+                let signature = signer.sign(msg).map_err(KeyError::NotSigned)?;
+                // With another key, or for something else: nobody would accept it.
+                if !self.public.verify(msg, &signature) {
+                    return Err(KeyError::NotSigned("the signature is wrong".into()));
+                }
+                signature
+            }
+            SecretKey::Elsewhere => {
+                return Err(KeyError::NotSigned("another process has the key".into()));
+            }
+        })
     }
 }
 
@@ -207,6 +242,29 @@ impl VerifyingKey {
         Self { alg, kid, key, jwk }
     }
 
+    /// Read a public key as such: 32 bytes for Ed25519, a point (SEC 1) for P-256.
+    pub fn from_bytes(alg: Algorithm, bytes: &[u8]) -> Result<Self, KeyError> {
+        let invalid = |_| KeyError::InvalidKey;
+        let key = match alg {
+            Algorithm::EdDSA => {
+                let bytes = bytes.try_into().map_err(|_| KeyError::InvalidKey)?;
+                PublicKey::Ed25519(ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(invalid)?)
+            }
+            Algorithm::ES256 => {
+                PublicKey::P256(p256::ecdsa::VerifyingKey::from_sec1_bytes(bytes).map_err(invalid)?)
+            }
+        };
+        Ok(Self::new(key))
+    }
+
+    /// The key as such, as [`VerifyingKey::from_bytes`] reads it.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match &self.key {
+            PublicKey::Ed25519(k) => k.as_bytes().to_vec(),
+            PublicKey::P256(k) => k.to_sec1_point(false).as_bytes().to_vec(),
+        }
+    }
+
     /// Read a public key from its JWK. Only the key itself is taken from it:
     /// the `kid` and everything else are worked out again.
     pub fn from_jwk(jwk: &Value) -> Result<Self, KeyError> {
@@ -217,22 +275,15 @@ impl VerifyingKey {
                 .and_then(|b| b.try_into().ok())
                 .ok_or(KeyError::InvalidKey)
         };
-        let key = match (field("kty"), field("crv")) {
-            (Some("OKP"), Some("Ed25519")) => PublicKey::Ed25519(
-                ed25519_dalek::VerifyingKey::from_bytes(&point("x")?)
-                    .map_err(|_| KeyError::InvalidKey)?,
-            ),
+        match (field("kty"), field("crv")) {
+            (Some("OKP"), Some("Ed25519")) => Self::from_bytes(Algorithm::EdDSA, &point("x")?),
             (Some("EC"), Some("P-256")) => {
                 // SEC 1: 4 stands for "not compressed".
                 let sec1 = [&[4][..], &point("x")?, &point("y")?].concat();
-                PublicKey::P256(
-                    p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
-                        .map_err(|_| KeyError::InvalidKey)?,
-                )
+                Self::from_bytes(Algorithm::ES256, &sec1)
             }
-            _ => return Err(KeyError::UnsupportedAlgorithm),
-        };
-        Ok(Self::new(key))
+            _ => Err(KeyError::UnsupportedAlgorithm),
+        }
     }
 
     /// Algorithm this key is bound to.
@@ -355,6 +406,43 @@ mod tests {
             assert!(!key.verifying_key().verify(b"messagE", &sig), "{alg}");
             assert!(!key.verifying_key().verify(b"message", &sig[1..]), "{alg}");
         }
+    }
+
+    #[derive(Debug)]
+    struct Hsm(Result<Vec<u8>, &'static str>);
+
+    impl Signer for Hsm {
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>, String> {
+            self.0.clone().map_err(String::from)
+        }
+    }
+
+    #[test]
+    fn a_signature_from_elsewhere_is_only_passed_on_if_it_is_right() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let with = |answer| {
+            let hsm = Arc::new(Hsm(answer));
+            SigningKey::held_by(hsm, key.verifying_key().clone())
+        };
+        let good = with(Ok(key.sign(b"message")));
+        assert_eq!(good.try_sign(b"message"), Ok(key.sign(b"message")));
+        assert!(good.secret_bytes().is_none());
+        let not_signed = |why: &str| Err(KeyError::NotSigned(why.into()));
+        assert_eq!(
+            good.try_sign(b"other"),
+            not_signed("the signature is wrong")
+        );
+        assert_eq!(
+            with(Ok(vec![0; 64])).try_sign(b"message"),
+            not_signed("the signature is wrong")
+        );
+        assert_eq!(
+            with(Err("locked")).try_sign(b"message"),
+            not_signed("locked")
+        );
+        assert!(with(Err("locked")).sign(b"message").is_empty());
+        let gone = SigningKey::held_elsewhere(key.verifying_key().clone());
+        assert!(gone.try_sign(b"message").is_err());
     }
 
     #[test]

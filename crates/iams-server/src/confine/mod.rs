@@ -134,6 +134,15 @@ impl Needs {
         Self::nothing(Role::Keeper)
     }
 
+    /// Whether the socket file at `path` is in a folder that it has to see.
+    pub fn can_connect(&self, path: &Path) -> bool {
+        let whole = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+        // The file may be a link itself, or not be there while its folder is.
+        let places = [whole(path), whole(&folder(path))];
+        let mut services = self.services.iter().map(|service| whole(service));
+        services.any(|service| places.iter().any(|place| place.starts_with(&service)))
+    }
+
     /// The process that answers the internet needs nothing, either, except for
     /// whoever comes in through the listeners it already has.
     pub fn of_server() -> Self {

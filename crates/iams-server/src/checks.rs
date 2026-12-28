@@ -382,6 +382,7 @@ mod tests {
     use serde_json::json;
 
     use crate::config::Config;
+    use crate::keystore::MasterKeyFrom;
     use crate::runtime::{Held, KeySettings, open_keys};
 
     const ISSUER: &str = "https://id.example.com";
@@ -404,7 +405,7 @@ mod tests {
         let data = folder.path().join("data");
         let cfg = format!("[server]\nissuer = {ISSUER:?}\ndata_dir = {data:?}");
         let cfg = Config::parse(&cfg).unwrap();
-        let settings = KeySettings::new(&cfg, None, NonZeroUsize::MIN);
+        let settings = KeySettings::new(&cfg, MasterKeyFrom::Folder, NonZeroUsize::MIN);
         (open_keys(settings).unwrap().0, folder)
     }
 

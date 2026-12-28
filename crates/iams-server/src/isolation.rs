@@ -7,9 +7,9 @@ use std::num::NonZeroUsize;
 
 use iams_core::MemoryStore;
 
-use crate::config::{Config, Isolation, MasterKey};
+use crate::config::{Config, Isolation};
 use crate::confine::{self, Confinement, Needs};
-use crate::keystore;
+use crate::keystore::MasterKeyFrom;
 use crate::runtime::{self, Held, KeySettings, StartupError};
 
 #[cfg(target_os = "linux")]
@@ -64,8 +64,8 @@ pub fn open(
     with_porter: bool,
 ) -> Result<Opened, StartupError> {
     let mut gaps = Vec::new();
-    let credential = keystore::credential(cfg.server.master_key == MasterKey::Credential)?;
-    let settings = KeySettings::new(cfg, credential, passwords_at_once);
+    let master_key = MasterKeyFrom::configured(&cfg.server)?;
+    let settings = KeySettings::new(cfg, master_key, passwords_at_once);
     #[cfg(target_os = "linux")]
     if cfg.server.isolation != Isolation::Off {
         let failed = |e: io::Error| StartupError::Other(format!("cannot start the porter: {e}"));
@@ -137,6 +137,28 @@ fn introduce() -> io::Result<(porter::Introduction, keeper::Porter)> {
     Ok((introduction, for_keeper))
 }
 
+/// What the porter can reach only because it is next to something that it needs.
+fn too_close(cfg: &Config, porter: &Needs) -> Vec<String> {
+    let mut problems = Vec::new();
+    if porter.can_read(&cfg.server.data_dir.join("master.key")) {
+        problems.push(format!(
+            "it has to read a folder that contains data_dir ({}), and with it the keys; keep \
+             data_dir away from /etc and /usr, and breached_passwords_file in a folder of its own",
+            cfg.server.data_dir.display()
+        ));
+    }
+    if let Some(agent) = &cfg.server.signing_agent
+        && porter.can_connect(agent)
+    {
+        problems.push(format!(
+            "it has to reach other services in the folder of the signing agent ({}), and could \
+             have it sign anything; give the agent a folder of its own",
+            agent.display()
+        ));
+    }
+    problems
+}
+
 /// Give up everything the running server has no use for. Call this after
 /// binding addresses, and before starting any thread.
 pub fn enter(cfg: &Config, opened: &mut Opened) -> Result<(), StartupError> {
@@ -157,13 +179,7 @@ pub fn enter(cfg: &Config, opened: &mut Opened) -> Result<(), StartupError> {
         );
     }
     let outside = Needs::of_porter(cfg);
-    if outside.can_read(&cfg.server.data_dir.join("master.key")) {
-        problems.push(format!(
-            "it has to read a folder that contains data_dir ({}), and with it the keys; keep \
-             data_dir away from /etc and /usr, and breached_passwords_file in a folder of its own",
-            cfg.server.data_dir.display()
-        ));
-    }
+    problems.extend(too_close(cfg, &outside));
     let needs = match &opened.outside {
         Outside::Here(_) => {
             #[cfg(target_os = "linux")]
@@ -207,4 +223,48 @@ pub fn enter(cfg: &Config, opened: &mut Opened) -> Result<(), StartupError> {
         tracing::warn!("the server is not completely isolated: {problem}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_have_folders_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for folder in ["data", "agent", "db", "lists"] {
+            std::fs::create_dir(path(folder)).unwrap();
+        }
+        let problems = |agent: &str, reads: &str, connects: &str| {
+            let (data, agent) = (path("data"), path(agent));
+            let key = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+            let cfg = format!(
+                "[server]\nissuer = \"https://id.example.com\"\ndata_dir = {data:?}\n\
+                 signing_agent = {agent:?}\nsigning_key = \"{key}\""
+            );
+            let cfg = Config::parse(&cfg).unwrap();
+            let porter = Needs {
+                read: vec![path(reads)],
+                services: vec![path(connects)],
+                ..Needs::of_porter(&cfg)
+            };
+            too_close(&cfg, &porter)
+        };
+        assert!(problems("agent/agent.sock", "lists", "db").is_empty());
+        let agent = problems("db/agent.sock", "lists", "db");
+        assert!(agent[0].contains("give the agent a folder of its own") && agent.len() == 1);
+        let data = problems("agent/agent.sock", "data", "db");
+        assert!(data[0].contains("keep data_dir away from") && data.len() == 1);
+        // By way of a link.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(path("db"), path("link")).unwrap();
+            assert_eq!(problems("link/agent.sock", "lists", "db").len(), 1);
+            assert_eq!(problems("db/agent.sock", "lists", "link").len(), 1);
+            std::fs::write(path("db/real.sock"), "").unwrap();
+            std::os::unix::fs::symlink(path("db/real.sock"), path("agent/one.sock")).unwrap();
+            assert_eq!(problems("agent/one.sock", "lists", "db").len(), 1);
+        }
+    }
 }

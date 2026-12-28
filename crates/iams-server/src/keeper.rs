@@ -85,9 +85,10 @@ const ITS_OWN: [&str; 8] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 8] = [
+const NOT_FOR_THE_SERVER: [&str; 9] = [
     "decoy.used",
     "record.signed_elsewhere",
+    "system.signing_agent_lost",
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
     MESSAGES_MISSING,
@@ -960,6 +961,7 @@ pub(crate) fn beside_a_porter(settings: KeySettings) -> (Reporter, Arc<LocalAuth
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keystore::MasterKeyFrom;
     use iams_core::UserId;
     use iams_core::model::User;
     use iams_core::password::PasswordHasher;
@@ -980,7 +982,8 @@ mod tests {
     fn settings(dir: &tempfile::TempDir) -> KeySettings {
         KeySettings {
             data_dir: dir.path().join("data"),
-            master_key: None,
+            master_key: MasterKeyFrom::Folder,
+            signing_agent: None,
             may_make_keys: true,
             signing_alg: Algorithm::ES256,
             audit_fsync: false,
@@ -1035,6 +1038,7 @@ mod tests {
             "system.audit_log_cut",
             "system.audit_log_touched",
             "system.messages_missing",
+            "system.signing_agent_lost",
         ] {
             for outcome in [Outcome::Success, Outcome::Denied, Outcome::Failure] {
                 let (k, dir) = keeper();
@@ -1359,7 +1363,7 @@ mod tests {
         client.goodbye();
         // Already on record, while the server is still there.
         let data = dir.path().join("data");
-        let secrets = crate::keystore::load_secrets(&data, None).unwrap();
+        let secrets = crate::keystore::load_secrets(&data, &MasterKeyFrom::Folder).unwrap();
         let path = runtime::audit_path(&data);
         let verified = runtime::verify_audit_log(&path, &secrets.audit_key).unwrap();
         assert_eq!(verified.count, 2);
@@ -1388,7 +1392,7 @@ mod tests {
         let master = dir.path().join("data/master.key");
         let folder = tempfile::tempdir().unwrap();
         let mut second = settings(&folder);
-        second.master_key = Some(master);
+        second.master_key = MasterKeyFrom::File(master);
         let asks = |k: &Keeper| -> Arc<dyn Authority> { k.authority.clone() };
         let early = asks(&one).challenge().unwrap();
         let same = Keeper::open(second).unwrap();
