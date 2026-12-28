@@ -298,6 +298,15 @@ pub fn is_genuine(key: &VerifyingKey, record: &impl Record) -> bool {
             .is_some_and(|sig| key.verify(&record.message(card.serial), &sig))
 }
 
+/// Take as long as [`is_genuine`] does for an account, where there is none. The time
+/// that an answer takes would say so otherwise.
+pub(super) fn check_nobody(key: &VerifyingKey) {
+    let mut nobody = User::new(TenantId::generate(), "nobody".into(), 0);
+    // Wrong, but nobody can see that without doing all the work.
+    nobody.card.signature = b64::encode([1; 64]);
+    std::hint::black_box(is_genuine(key, &nobody));
+}
+
 /// Sign `record`, as newer than the version it was made from and everything
 /// signed before `now`.
 pub(super) fn sign(key: &SigningKey, record: &mut impl Record, now: u64) {

@@ -179,6 +179,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Atomically give a reserved attempt back (credential was right, but
     /// sign-in continues with a second factor).
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError>;
+    /// Change nothing, and take as long as [`Store::reserve_login_attempt`] or
+    /// [`Store::fail_login_attempt`]. For a name that nobody has: otherwise, an answer
+    /// that takes longer than another would say whose accounts there are.
+    async fn count_for_nobody(&self, now: u64) -> Result<(), StoreError>;
     /// Atomically give back an attempt from a new browser in which the password
     /// was right, and keep it from being of any use there (see
     /// [`User::held_back`]). Returns whether that is new.

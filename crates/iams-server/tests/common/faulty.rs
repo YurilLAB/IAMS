@@ -113,6 +113,10 @@ impl Store for Faulty {
         self.reach("release_login_attempt").await?;
         self.inner.release_login_attempt(user, from).await
     }
+    async fn count_for_nobody(&self, now: u64) -> Result<(), StoreError> {
+        self.reach("count_for_nobody").await?;
+        self.inner.count_for_nobody(now).await
+    }
     async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
         self.reach("hold_back").await?;
         self.inner.hold_back(user, now).await

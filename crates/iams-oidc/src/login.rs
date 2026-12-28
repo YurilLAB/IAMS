@@ -733,6 +733,10 @@ impl Provider {
             },
         };
         let counted = hopeless.is_none();
+        if !counted {
+            // It takes as long to look for an account that isn't there as to count.
+            self.store.count_for_nobody(now).await?;
+        }
         // One Argon2 verification either way, so that response timing does not
         // reveal which it was.
         let subject = user.as_ref().filter(|_| counted);
@@ -743,8 +747,9 @@ impl Provider {
 
         if matches!(&checked, Err(why) if why == UNREADABLE) {
             // Nobody has guessed anything.
-            if let Some(user) = subject {
-                self.store.release_login_attempt(user.id, browser).await?;
+            match subject {
+                Some(user) => self.store.release_login_attempt(user.id, browser).await?,
+                None => self.store.count_for_nobody(now).await?,
             }
             self.record(event(named, Outcome::Failure).detail("reason", UNREADABLE))?;
             let page = self.password_form(&pending, client_name, Some(MSG_OLD_PAGE))?;
@@ -770,6 +775,8 @@ impl Provider {
                 if let Some(u) = user.filter(|_| counted) {
                     self.has_failed(&u, browser, Wrong::Password, visitor)
                         .await?;
+                } else {
+                    self.store.count_for_nobody(now).await?;
                 }
                 if browser == Browser::New {
                     self.wrong_password(entered).await?;

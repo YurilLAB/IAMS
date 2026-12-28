@@ -6,6 +6,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use common::*;
@@ -394,6 +395,7 @@ async fn swapped() -> (H, Arc<Swapped>) {
         names: Mutex::default(),
         more: Mutex::default(),
         meanwhile: Mutex::default(),
+        counted: AtomicUsize::default(),
     });
     let h = harness_with_arc(PasswordHasher::insecure_fast_for_tests(), raw.clone()).await;
     (h, raw)
@@ -629,6 +631,46 @@ async fn signing_out_at_two_instances_at_the_same_moment_ends_both_sessions() {
     assert!(now.has_ended(&ends(&here).id) && now.has_ended(&ends(&there).id));
 }
 
+/// A database that is far away takes longer for this than the shortest answer does.
+#[tokio::test]
+async fn a_name_that_nobody_has_takes_as_much_writing_as_any_other() {
+    let (mut h, raw) = swapped().await;
+    h.p.config.lockout.max_failures = 2;
+    h.apply_settings();
+    let writes = async |username: &str, password: &str, sealed: &str| {
+        let page = page(&h).await;
+        let before = raw.counted.load(Ordering::SeqCst);
+        let form = PasswordForm {
+            pending: page.id,
+            username: username.into(),
+            password: password.into(),
+            sealed: sealed.into(),
+        };
+        let done = h.p.submit_password(form, Some(&page.cookie), None);
+        let done = done.await.unwrap();
+        assert!(
+            matches!(done, LoginOutcome::PasswordForm { .. }),
+            "{done:?}"
+        );
+        raw.counted.load(Ordering::SeqCst) - before
+    };
+    // One that the key keeper can't read, as from an old page.
+    let unreadable = "bm9ib2R5";
+    for name in ["alice", "nobody-here"] {
+        assert_eq!(writes(name, "", unreadable).await, 2, "{name}");
+    }
+    assert_eq!(writes("nobody-here", "wrong password", "").await, 2);
+    for _ in 0..2 {
+        assert_eq!(writes("alice", "wrong password", "").await, 2);
+    }
+    // Strangers have locked it now, and nobody finds out.
+    let user = h.p.store.user(h.user.id).await.unwrap().unwrap();
+    assert!(user.is_locked(Browser::New, START));
+    for password in ["wrong password", PASSWORD] {
+        assert_eq!(writes("alice", password, "").await, 2);
+    }
+}
+
 /// A store in which somebody has copied the contents of rows into others.
 #[derive(Debug)]
 struct Swapped {
@@ -641,6 +683,8 @@ struct Swapped {
     more: Mutex<Vec<User>>,
     /// What somebody else does just before an account is saved.
     meanwhile: Mutex<Vec<Meanwhile>>,
+    /// How often a count of attempts was written.
+    counted: AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -657,6 +701,10 @@ impl Swapped {
     fn name(&self, asked: &str) -> String {
         let names = self.names.lock();
         names.get(asked).map_or(asked, |n| n).to_string()
+    }
+
+    fn count(&self) {
+        self.counted.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -718,9 +766,12 @@ impl Store for Swapped {
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError> {
-        self.inner
-            .reserve_login_attempt(user, from, now, policy)
-            .await
+        let inner = &self.inner;
+        let gate = inner.reserve_login_attempt(user, from, now, policy).await?;
+        if gate == LoginGate::Reserved {
+            self.count();
+        }
+        Ok(gate)
     }
     async fn fail_login_attempt(
         &self,
@@ -730,12 +781,18 @@ impl Store for Swapped {
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<Option<User>, StoreError> {
+        self.count();
         let inner = &self.inner;
         let changed = inner.fail_login_attempt(user, from, wrong, now, policy);
         changed.await
     }
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
+        self.count();
         self.inner.release_login_attempt(user, from).await
+    }
+    async fn count_for_nobody(&self, now: u64) -> Result<(), StoreError> {
+        self.count();
+        self.inner.count_for_nobody(now).await
     }
     async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
         self.inner.hold_back(user, now).await

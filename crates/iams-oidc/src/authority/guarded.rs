@@ -18,7 +18,7 @@ use iams_core::{
 use iams_crypto::VerifyingKey;
 use parking_lot::Mutex;
 
-use super::records::{Record, is_genuine};
+use super::records::{Record, check_nobody, is_genuine};
 use crate::logout::{SignOuts, may_be_news, news};
 
 /// Records reported in the audit log since the start, at most. Whoever changes
@@ -183,6 +183,9 @@ impl Store for GuardedStore {
         username: &str,
     ) -> Result<Option<User>, StoreError> {
         let found = self.inner.user_by_username(tenant, username).await?;
+        if found.is_none() {
+            check_nobody(&self.key);
+        }
         self.one(found, |u| (u.tenant_id, &*u.username) == (tenant, username))
     }
     async fn update_user(&self, user: User) -> Result<(), StoreError> {
@@ -207,6 +210,9 @@ impl Store for GuardedStore {
         now: u64,
         policy: &LockoutPolicy,
     ) -> Result<LoginGate, StoreError> {
+        // Each count takes one look at a signature, whoever it is about, and also if
+        // there is nobody.
+        check_nobody(&self.key);
         self.inner
             .reserve_login_attempt(user, from, now, policy)
             .await
@@ -225,7 +231,12 @@ impl Store for GuardedStore {
         self.one(changed, |u| u.id == user)
     }
     async fn release_login_attempt(&self, user: UserId, from: Browser) -> Result<(), StoreError> {
+        check_nobody(&self.key);
         self.inner.release_login_attempt(user, from).await
+    }
+    async fn count_for_nobody(&self, now: u64) -> Result<(), StoreError> {
+        check_nobody(&self.key);
+        self.inner.count_for_nobody(now).await
     }
     async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
         self.inner.hold_back(user, now).await

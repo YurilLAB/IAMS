@@ -519,6 +519,11 @@ impl Store for MemoryStore {
             .map(|_| ())
     }
 
+    async fn count_for_nobody(&self, _now: u64) -> Result<(), StoreError> {
+        // With a file, this writes all of it once more, as any count does.
+        self.mutate(|_| Ok(()))
+    }
+
     async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
         let mut is_new = false;
         self.update_counters(user, |u| is_new = u.hold_back(now))?;
@@ -1383,6 +1388,11 @@ mod tests {
             s.tenant_by_slug("globex").await.unwrap().is_none(),
             "a failed write must not be visible"
         );
+        // This one has nothing to change, and writes all the same.
+        assert!(matches!(
+            s.count_for_nobody(0).await,
+            Err(StoreError::Backend(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

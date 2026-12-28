@@ -58,8 +58,9 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
 - **Lockout holds under parallel attack.** Attempts are reserved atomically
   *before* a credential is checked, so a burst of parallel guesses gets no more
   verdicts than the lockout budget. They count even if whoever sent them hangs up
-  before the answer. Every sign-in submission also takes a minimum time, so latency
-  can't reveal which accounts exist.
+  before the answer. Every sign-in submission also takes a minimum time, and a name
+  that nobody has costs as much work as any other, so latency can't reveal which
+  accounts exist.
 - **Strangers can't lock anybody out.** Browsers that an account has used before
   have tries of their own, and go first when more passwords arrive than the server
   can check. A browser that is new to it needs more than a password.
@@ -1522,6 +1523,10 @@ off people who were there only yesterday.
     That goes for alarms from before the update as well, if they are less than 4 hours old. Those about guessed
     passwords and about copies of a session are left out. For any other one that you have looked into, set
     `alarms_since`. While instances of an earlier version are still running, those hold nothing up.
+63. **How long an answer took could tell strangers which accounts exist**, if the database is far away or
+    the server very busy: with 40 ms to the database and back, a wrong password took 1 second for a name
+    that somebody has, and 0.6 seconds for one that nobody has. Now both take the same. If your database is
+    that far away, it may be worth moving it closer all the same: people wait that long whenever they sign in.
 
 ### Connect an application
 

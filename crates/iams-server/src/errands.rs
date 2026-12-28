@@ -377,6 +377,7 @@ store! {
     ) -> Option<User> =
         [UserId, Browser, Wrong, u64, LockoutPolicy](user, from, wrong, now, &policy);
     release_login_attempt(user: UserId, from: Browser) -> () = [UserId, Browser](user, from);
+    count_for_nobody(now: u64) -> () = [u64](now);
     hold_back(user: UserId, now: u64) -> bool = [UserId, u64](user, now);
     record_login_success(user: UserId, from: Browser, now: u64) -> () =
         [UserId, Browser, u64](user, from, now);

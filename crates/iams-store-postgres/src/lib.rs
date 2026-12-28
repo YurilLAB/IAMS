@@ -771,6 +771,24 @@ impl Store for PostgresStore {
         Ok(())
     }
 
+    async fn count_for_nobody(&self, now: u64) -> Result<(), StoreError> {
+        // As many ways to the database and back as `with_user_locked` takes, and
+        // something to write, which has ended already.
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        query("SELECT data, version FROM users WHERE id = $1 FOR UPDATE")
+            .bind(uuid::Uuid::nil())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        query("INSERT INTO used_once (what, purpose, expires_at) VALUES ($1, '', $2)")
+            .bind(format!("nobody {}", uuid::Uuid::new_v4()))
+            .bind(ts(now))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
     async fn hold_back(&self, user: UserId, now: u64) -> Result<bool, StoreError> {
         let changed = self.with_user_locked(user, |u| (true, u.hold_back(now)));
         Ok(changed.await?.is_some_and(|(_, is_new)| is_new))

@@ -125,7 +125,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | A message about a sign-out, used as a token | It has a type of its own, no `nonce`, one application that it is for, and two minutes. IAMS takes it for nothing | yes |
 | Talking people into reading out a code | The page and the message say that nobody will ever ask for it. Passkeys have nothing to read out | the words are |
 | Parallel guessing (racing the lockout) | Attempts are **reserved atomically before** any credential is checked; failures and in-flight checks share one budget (`failed + in_flight <= max`), so a burst of N parallel requests gets at most `max` verdicts | yes (concurrency + property tests) |
-| User enumeration | Identical messages for unknown/wrong/locked/disabled; dummy Argon2 verification; **minimum response time** on every sign-in submission masks store-latency differences | yes (timing test with a slow store) |
+| User enumeration | Identical messages for unknown/wrong/locked/disabled; a name that nobody has costs as much work as any other: one Argon2 verification, the same number of writes to the store, as many signatures to check. On top of that, a **minimum response time** for every sign-in submission, but whoever keeps the server busy enough gets past it | yes (timing test with a slow store and without the minimum, and the writes are counted) |
 | TOTP brute force | Failures count toward lockout; counters reset only after all factors succeed; ±1 step window | yes |
 | Sign-in flow races | Version-checked flow updates (no rewinding a stage or resurrecting a finished flow); a flow is completed only by the request that atomically takes it, so one request mints one code | yes |
 | TOTP replay | Last used time step stored; equal or older steps refused | yes |
@@ -493,8 +493,8 @@ Tracked in the roadmap:
   told.
 - **The file store is for small installations.** It writes everything whenever something
   changes. From about 40 MB on, which is 45,000 people who are signed in, that takes
-  longer than an answer to a sign-in takes at least, so that a stopwatch tells which
-  accounts exist. PostgreSQL doesn't have that problem.
+  longer than an answer to a sign-in takes at least, and one waits for the other.
+  PostgreSQL doesn't have that problem.
 - **Decoys only catch those who try them.** A careful intruder may not, and those who
   know that there are some try less. Whoever has `master.key` can tell them apart.
 - **After a restart, some old versions count again.** The audit log says who was disabled, signed

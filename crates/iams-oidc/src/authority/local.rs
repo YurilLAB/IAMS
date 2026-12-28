@@ -38,7 +38,7 @@ use super::instances::{self, Exchanged, Instances, Reported};
 use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
-use super::records::{self, Change, Record, is_genuine};
+use super::records::{self, Change, Record, check_nobody, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
 use super::said::Said;
@@ -1419,6 +1419,7 @@ impl LocalAuthority {
     ) -> Result<Checked, Refusal> {
         let Passwords { password, .. } = self.read(typed)?;
         let Some(user) = user else {
+            check_nobody(self.records_key());
             return Err(self.wrong_anyway(&password, "unknown_user"));
         };
         let user = self.current(&user)?;

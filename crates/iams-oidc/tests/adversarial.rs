@@ -6,13 +6,14 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::*;
 use iams_core::MemoryStore;
 use iams_core::model::Browser;
 use iams_core::password::PasswordHasher;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
-use iams_oidc::login::LoginOutcome;
+use iams_oidc::login::{LoginOutcome, PasswordForm};
 
 /// Hasher slow enough that every concurrent request reads account state
 /// before the first verification finishes.
@@ -130,46 +131,56 @@ async fn unsupported_response_modes_are_rejected_not_ignored() {
     }
 }
 
-/// Median wall-clock time of `n` wrong-password submissions for `username`.
-async fn median_login_time(h: &H, username: &str, n: usize) -> std::time::Duration {
+/// How long the answer to a wrong password takes.
+async fn answer_time(h: &H, username: &str) -> Duration {
     let (_, challenge) = pkce();
-    let mut times = Vec::new();
-    for _ in 0..n {
-        let (pending, cookie) = start(h, "web", WEB_REDIRECT, "openid", &challenge).await;
-        let started = std::time::Instant::now();
-        h.p.submit_password(
-            iams_oidc::login::PasswordForm {
-                pending,
-                username: username.into(),
-                password: "wrong password guess".into(),
-                sealed: String::new(),
-            },
-            Some(&cookie),
-            None,
-        )
-        .await
-        .unwrap();
-        times.push(started.elapsed());
-    }
-    times.sort();
-    times[n / 2]
+    let (pending, cookie) = start(h, "web", WEB_REDIRECT, "openid", &challenge).await;
+    let started = Instant::now();
+    h.p.submit_password(
+        PasswordForm {
+            pending,
+            username: username.into(),
+            password: "wrong password guess".into(),
+            sealed: String::new(),
+        },
+        Some(&cookie),
+        None,
+    )
+    .await
+    .unwrap();
+    started.elapsed()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn response_time_does_not_reveal_whether_a_user_exists() {
-    // A store whose writes take 40 ms, like a remote database. Existing users
-    // cost a lockout reservation + failure write; unknown users cost none.
-    let store = MemoryStore::new().with_write_delay(std::time::Duration::from_millis(40));
+    // A store whose writes take 40 ms, like a remote database.
+    let store = MemoryStore::new().with_write_delay(Duration::from_millis(40));
     let mut h = harness_with_store(PasswordHasher::insecure_fast_for_tests(), store).await;
     h.p.config.lockout.max_failures = 1000;
     h.p.config.max_attempts_per_login = 1000;
-    h.p.config.login_min_response = std::time::Duration::from_millis(250);
+    // Whoever keeps the server busy enough gets past the shortest time that an answer
+    // takes, so it must not depend on that.
+    h.p.config.login_min_response = Duration::ZERO;
     h.apply_settings();
-    let known = median_login_time(&h, "alice", 7).await;
-    let unknown = median_login_time(&h, "nobody-here", 7).await;
+    // Whatever else this machine does can only make them slower, so the fastest ones
+    // are the ones to compare. They take turns.
+    let mut fastest = [Duration::MAX; 2];
+    for _ in 0..15 {
+        for (fastest, name) in fastest.iter_mut().zip(["alice", "nobody-here"]) {
+            *fastest = answer_time(&h, name).await.min(*fastest);
+        }
+    }
+    let [known, unknown] = fastest;
     let gap = known.abs_diff(unknown);
     assert!(
-        gap < std::time::Duration::from_millis(30),
+        gap < Duration::from_millis(30),
         "known user took {known:?}, unknown user {unknown:?}: a {gap:?} gap enumerates accounts"
     );
+
+    let shortest = Duration::from_millis(500);
+    h.p.config.login_min_response = shortest;
+    h.apply_settings();
+    for name in ["alice", "nobody-here"] {
+        assert!(answer_time(&h, name).await >= shortest, "{name}");
+    }
 }

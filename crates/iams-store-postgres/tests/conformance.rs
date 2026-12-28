@@ -67,6 +67,21 @@ async fn people_who_are_signing_in_are_not_pushed_out_by_a_flood() {
     iams_core::conformance::too_many_sign_ins(Arc::new(store), 200).await;
 }
 
+/// Something has to be written, and it doesn't stay.
+#[tokio::test]
+async fn a_name_that_nobody_has_leaves_nothing_behind() {
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    let store = fresh(&url).await;
+    for _ in 0..3 {
+        store.count_for_nobody(40).await.unwrap();
+    }
+    assert_eq!(store.purge_expired(41).await.unwrap(), 3);
+    assert_eq!(store.purge_expired(41).await.unwrap(), 0);
+}
+
 /// Somebody who can write to the tables leaves something there that isn't an
 /// account.
 #[tokio::test]
