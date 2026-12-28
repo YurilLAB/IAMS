@@ -119,6 +119,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Intruder elsewhere who collects secrets and tries them, unnoticed | Decoy secrets and accounts raise an alarm when they are used, say where they were left, and look like the real thing to everybody without the key, in answers, in the store and in the audit log. The pause after a decoy account begins some random minutes later | yes |
 | Nobody looking while it happens | `security_contacts` get mail within seconds about attacks, decoys, reused tokens, changes to the store and alarms of the key keeper; the same is in the system's log | yes (also with the real program) |
 | Staying after a break-in, with a second administrator or a key for an application that is already there | The key keeper reports both to the `security_contacts`, whichever account has done it. It writes the record itself, so a server that somebody has taken over can neither leave it out nor make one up | yes |
+| What an intruder in the server has left behind with other people's sign-ins: accounts, roles, passkeys, applications, secrets | `iams take-back` lists what was signed since a moment, and undoes it, for all instances. It goes by what the key keeper has written down, not by what the server says, and that stays so if somebody puts an older version back into the store | yes (also with the real program) |
 | Setting off harmless alarms by the hundred, to hide a real one | Every kind has room and time of its own, and so has every place of a decoy, in the key keeper as well as in the mail. The same thing again is one line with a count, the worst comes first, and neither messages to security contacts nor codes wait behind others | yes (also with the real program) |
 | Sessions of an intruder after a break-in that concerned many | `sign_ins_since` ends all sign-ins, tokens and alert links from before; the key keeper enforces it as well | yes |
 | Stolen cookie of the sign-in for all applications | If the browser has a key (Device Bound Session Credentials), the cookie needs a fresh signature with it every 10 minutes, for a challenge that counts once at each instance. If not, it only works in the network where it was made. Either way it ends with the account's other sessions, after `session_max_secs` and after an hour without use, and it never opens IAMS itself, nor applications with `own_sign_in` | yes (also in a real browser) |
@@ -315,8 +316,8 @@ intruder has caught. The kinds of alarm that can have another reason are left ou
   the front door. The log of a proxy in front of IAMS shows such requests.
 
 After a break-in, update or replace the program. The audit log says which accounts were in use
-(`auth.login`, `oauth.token`) and what changed (`record.signed`): give those people new passwords,
-look at the passkeys and roles they got in that time, and sign them out. New signing keys aren't
+(`auth.login`, `oauth.token`) and what changed (`record.signed`). `iams take-back` goes through it,
+undoes what lets somebody in, and says who needs a new password. New signing keys aren't
 needed because of this alone.
 
 **If it is the porter instead**, for example through a hole in the code that reads the answers of a
@@ -574,6 +575,13 @@ Tracked in the roadmap:
   the administrators at work could do as well is not noticed by the key keeper. What it signs for them is in the
   audit log and goes to the `security_contacts` if it makes somebody an administrator.
   `admin_require_approval` and applications with a key (DPoP) are what helps against that.
+- **Taking back goes by the audit log.** `iams take-back` is no help if the key keeper itself was taken over,
+  or somebody was root there. It can't bring back what was there before, such as an old
+  address or a password, and says nothing about what somebody has only read. An account that
+  was used in that time is signed out but stays on, though its password may be known: the list says
+  whose that is. And it does not notice a record with an old date and an old serial number that somebody has
+  signed with a copy of the master key. What was changed with commands on the machine counts as in
+  order: a server that was taken over can't start any.
 - **The hold can be brought about and kept up by an intruder.** Then no administrator can let
   anybody in until the server is clean, at any instance. Signing in, disabling
   and signing out are not affected. Another instance hears of the alarm within some seconds, by way of the

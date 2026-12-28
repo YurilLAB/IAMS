@@ -92,15 +92,15 @@ fn organisation(slug: &str) -> String {
     format!("organisation {slug}")
 }
 
-fn role(slug: &str, name: &str) -> String {
+pub(crate) fn role(slug: &str, name: &str) -> String {
     format!("role {slug}/{name}")
 }
 
-fn account(slug: &str, name: &str) -> String {
+pub(crate) fn account(slug: &str, name: &str) -> String {
     format!("account {slug}/{name}")
 }
 
-fn application(slug: &str, id: &str) -> String {
+pub(crate) fn application(slug: &str, id: &str) -> String {
     format!("application {slug}/{id}")
 }
 

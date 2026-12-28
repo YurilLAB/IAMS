@@ -2489,6 +2489,8 @@ fn plain_hash(password: &str) -> Value {
 
 const QUICK: &str = "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n\
                      breached_passwords = \"off\"";
+/// For tests in which one person does a lot within a second.
+const OFTEN: &str = "rate_limit_burst = 500";
 const KINDS: [&str; 3] = ["users", "roles", "clients"];
 
 #[test]
@@ -5454,4 +5456,431 @@ fn rules_of_an_organisation_hold() {
     running.stop();
     assert_eq!(site.count("policy.refused", "denied"), 5);
     assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}
+
+/// Helen, or somebody who has her sign-in, asks for something in one area.
+fn as_helen(site: &Site, area: &str, method: &str, path: &str, body: &Value) -> Reply {
+    let scope = format!("iams:admin:{area}");
+    let token = site.sign_in_to("console", &scope, "helen", PASSWORD, None);
+    as_whoever_has(&token.unwrap(), site, method, path, body)
+}
+
+fn as_whoever_has(token: &str, site: &Site, method: &str, path: &str, body: &Value) -> Reply {
+    let headers = format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n");
+    let path = format!("/admin/v1{path}");
+    site.send(method, &path, &headers, &body.to_string())
+}
+
+fn with_helen_for_everything(settings: &str) -> Site {
+    let mut site = with_helen(settings);
+    let all = "\"iams:users:*\", \"iams:roles:*\", \"iams:clients:*\"";
+    site.more = site.more.replace("\"iams:users:*\"", all);
+    site
+}
+
+/// The next second is another time.
+fn from_now_on() -> String {
+    std::thread::sleep(Duration::from_millis(1100));
+    let now = jiff::Timestamp::from_second(now().try_into().unwrap()).unwrap();
+    now.to_string()
+}
+
+/// Somebody was in the server for a while, had the sign-in of an administrator, and has
+/// left a few things behind.
+#[test]
+fn what_an_intruder_has_left_behind_is_taken_back() {
+    let settings =
+        format!("{QUICK}\n{OFTEN}\nadmin_require_mfa = false\nnew_browser_code = \"never\"");
+    let mut site = with_helen_for_everything(&settings);
+    let running = site.start();
+    let id = |reply: &Reply, what: &str| {
+        assert!(reply.head.starts_with("http/1.1 201"), "{}", reply.body);
+        reply.json()[what].as_str().unwrap().to_string()
+    };
+    let bob = id(&create_as_helen(&site, "bob"), "id");
+    let since = from_now_on();
+    let eve = id(&create_as_helen(&site, "eve"), "id");
+    let carl = id(&create_as_helen(&site, "carl"), "id");
+    let staff = json!({ "role": "staff" });
+    let given = as_helen(
+        &site,
+        "roles",
+        "POST",
+        &format!("/users/{bob}/roles"),
+        &staff,
+    );
+    assert!(given.ok(), "{}", given.body);
+    let role = json!({ "name": "quiet", "permissions": ["iams:users:*"] });
+    id(&as_helen(&site, "roles", "POST", "/roles", &role), "id");
+    let app = json!({
+        "name": "Eve's",
+        "redirect_uris": ["https://evil.example/cb"],
+        "scopes": ["openid"]
+    });
+    let app = id(
+        &as_helen(&site, "clients", "POST", "/clients", &app),
+        "client_id",
+    );
+    let caught = site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None);
+    let caught = caught.unwrap();
+
+    let take_back = |more: &[&str]| {
+        let args = [&["take-back", "--intruder-since", since.as_str()], more].concat();
+        site.run(&args)
+    };
+    let (ok, said) = take_back(&[]);
+    assert!(!ok && said.contains("another IAMS is using it"), "{said}");
+    running.stop();
+
+    // It only says what there is.
+    let path = site.path("data/store/store.json");
+    let before = fs::read(&path).unwrap();
+    let (ok, said) = take_back(&[]);
+    assert!(ok && said.contains("Nothing was changed."), "{said}");
+    for line in [
+        "account      \"acme/eve\": created, so it is switched off",
+        "account      \"acme/carl\": created, so it is switched off",
+        "account      \"acme/bob\": given the role staff, which it loses again",
+        "role         \"acme/quiet\": created",
+        &format!("application  \"acme/{app}\" (\"Eve's\"): created"),
+        "in use       \"acme/helen\": ",
+        "the password was typed in that time",
+        "changes by   \"helen\": 5 account(s)",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    for name in ["acme/alice", "acme/console", "acme/staff"] {
+        assert!(!said.contains(&format!("{name}\"")), "{name}: {said}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(site.count("system.taken_back", "success"), 0);
+    let (ok, said) = take_back(&["--accept", "--keep", "cral"]);
+    assert!(!ok && said.contains("nothing of that name"), "{said}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let (ok, said) = site.run(&["take-back", "--intruder-since", "2126-01-01T00:00:00Z"]);
+    assert!(!ok && said.contains("a time to come"), "{said}");
+
+    let (ok, said) = take_back(&["--accept", "--keep", "carl"]);
+    assert!(
+        ok && said.contains("ok: took back 2 account(s), 1 role(s) and 1 app"),
+        "{said}"
+    );
+    assert!(said.contains("sign_ins_since = \""), "{said}");
+    assert_eq!(site.count("system.taken_back", "success"), 4);
+    let is_undone = |site: &Site| {
+        let user = |id: &str| {
+            let path = format!("/users/{id}");
+            let user = as_helen(site, "users", "GET", &path, &Value::Null);
+            assert!(user.ok(), "{}", user.body);
+            user.json()
+        };
+        assert_eq!(user(&eve)["status"], "disabled");
+        assert_eq!(user(&carl)["status"], "active");
+        assert_eq!(user(&bob)["status"], "active");
+        assert_eq!(user(&bob)["roles"], json!([]));
+    };
+    let running = site.start();
+    let old = as_whoever_has(&caught, &site, "GET", "/users", &Value::Null);
+    assert!(old.head.starts_with("http/1.1 401"), "{}", old.head);
+    is_undone(&site);
+    let page = site.send(
+        "GET",
+        &format!(
+            "/authorize?response_type=code&client_id={app}&scope=openid\
+             &redirect_uri=https%3A%2F%2Fevil.example%2Fcb&code_challenge_method=S256\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        ),
+        "",
+        "",
+    );
+    assert!(page.head.starts_with("http/1.1 400"), "{}", page.head);
+    running.stop();
+
+    // Somebody who still has the database puts it all back. Until IAMS has brought it up to
+    // date, which takes some seconds, a sign-in can come to nothing.
+    fs::write(&path, &before).unwrap();
+    let running = site.start();
+    wait_for("sign-in", || {
+        site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None)
+            .ok()
+    });
+    is_undone(&site);
+    running.stop();
+    fs::write(&path, &before).unwrap();
+
+    // The settings that it has asked for are good ones.
+    let settings_of = |said: &str, name: &str| {
+        let line = said.lines().map(str::trim).find(|l| l.starts_with(name));
+        line.unwrap().to_string()
+    };
+    let (ends, alarms) = (
+        settings_of(&said, "sign_ins_since"),
+        settings_of(&said, "alarms_since"),
+    );
+    site.sections = format!("{settings}\n{ends}\n{alarms}");
+    site.start().stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}
+
+/// Two commands for after a break-in, and one rule for what counts.
+#[test]
+fn taking_back_and_restoring_go_by_the_same_rule() {
+    let settings =
+        format!("{QUICK}\n{OFTEN}\nadmin_require_mfa = false\nnew_browser_code = \"never\"");
+    let mut site = with_helen_for_everything(&settings);
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    let key = text(&site.folder("safe").join("key"));
+    // These need no configuration.
+    let without_site = |args: &[&str]| {
+        let mut iams = Command::new(env!("CARGO_BIN_EXE_iams"));
+        let out = iams.args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let said = without_site(&["backup", "new-key", &key]);
+    let section = said.split("[backup]").nth(1).unwrap();
+    site.sections += &format!("\n[backup]{section}");
+    let running = site.start();
+    let helen = |area: &str| {
+        let scope = format!("iams:admin:{area}");
+        let token = site.sign_in_to("console", &scope, "helen", PASSWORD, None);
+        token.unwrap()
+    };
+    let (users, roles, clients) = (helen("users"), helen("roles"), helen("clients"));
+    let change = |method: &str, path: &str, body: Value| {
+        let helen = match path {
+            path if path.ends_with("/roles") => &roles,
+            "/clients" => &clients,
+            _ => &users,
+        };
+        let done = as_whoever_has(helen, &site, method, path, &body);
+        assert!(
+            done.head.starts_with("http/1.1 20"),
+            "{path}: {}",
+            done.body
+        );
+        done.json()["id"].as_str().unwrap_or_default().to_string()
+    };
+    let new = |name: &str| {
+        change(
+            "POST",
+            "/users",
+            json!({ "username": name, "password": NEW }),
+        )
+    };
+    let [bob, carl, dora, _nothing_happens_to] = ["bob", "carl", "dora", "greg"].map(new);
+    let since = from_now_on();
+    let staff = json!({ "role": "staff" });
+    change("POST", &format!("/users/{bob}/roles"), staff);
+    let address = json!({ "email": "carl@evil.example" });
+    change("PUT", &format!("/users/{carl}/email"), address);
+    // That lets nobody in.
+    change("POST", &format!("/users/{dora}/disable"), Value::Null);
+    let alice = site.sign_in(PASSWORD, None).unwrap();
+    let password = json!({ "current_password": PASSWORD, "new_password": NEW });
+    assert!(site.account("/password", &alice, &password).ok());
+    new("eve");
+    let role = json!({ "name": "quiet", "permissions": ["iams:users:*"] });
+    change("POST", "/roles", role);
+    let app = json!({
+        "name": "Eves", "redirect_uris": ["https://evil.example/cb"], "scopes": ["openid"]
+    });
+    change("POST", "/clients", app);
+    running.stop();
+
+    let backup = text(&site.folder("backups").join("one"));
+    let (ok, said) = site.run(&["backup", "create", &backup]);
+    assert!(ok, "{said}");
+    let args = ["--intruder-since", since.as_str()];
+    let restoring = [&["backup", "check", &backup, "--key", &key][..], &args].concat();
+    let restoring = without_site(&restoring);
+    let (ok, taking_back) = site.run(&[&["take-back"][..], &args].concat());
+    assert!(ok, "{taking_back}");
+    let listed = |said: &str, before_each: &str| {
+        let lines = said.lines().filter_map(|l| l.strip_prefix(before_each));
+        let mut found: Vec<_> = lines
+            .filter_map(|line| {
+                let (kind, about) = line.split_once(' ')?;
+                // One of them has the ID first, the other the name.
+                let name = about.split_once("(\"").or_else(|| about.split_once('"'))?;
+                let name = name.1.split('"').next()?.trim_start_matches("acme/");
+                let is_one = ["account", "role", "application"].contains(&kind);
+                is_one.then(|| format!("{kind} {name}"))
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let both = [
+        "account alice",
+        "account bob",
+        "account carl",
+        "account eve",
+        "application Eves",
+        "role quiet",
+    ];
+    let (_, suspicious) = restoring.split_once("suspicious:").unwrap();
+    assert_eq!(listed(suspicious, "  "), both, "{restoring}");
+    assert_eq!(listed(&taking_back, ""), both, "{taking_back}");
+    for line in [
+        "\"acme/alice\": changed (password), so it is switched off",
+        "\"acme/bob\": given the role staff, which it loses again",
+        "\"acme/carl\": changed (e-mail address), so it is switched off",
+        "not undone   \"acme/dora\": it was disabled",
+    ] {
+        assert!(taking_back.contains(line), "{line}: {taking_back}");
+    }
+}
+
+/// An intruder who has seen the new secret of an application, and has asked for something
+/// that another administrator may well say yes to.
+#[test]
+fn secrets_and_requests_are_taken_back() {
+    const OLD: &str = "the first secret of this application";
+    let settings = format!(
+        "{QUICK}\n{OFTEN}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n\
+         admin_require_approval = true"
+    );
+    let mut site = with_helen_for_everything(&settings);
+    site.more += &format!(
+        "[[tenants.clients]]\nclient_id = \"shop\"\nname = \"Shop\"\n\
+         redirect_uris = [\"https://shop.example/cb\"]\nscopes = [\"openid\"]\n\
+         secret_hash = {}\n",
+        plain_hash(OLD)
+    );
+    let running = site.start();
+    let is_good = |secret: &str| {
+        let body = format!("token=x&client_id=shop&client_secret={secret}");
+        let answer = site.send("POST", "/introspect", FORM, &body);
+        let is_refused = answer.head.starts_with("http/1.1 401");
+        assert!(is_refused || answer.ok(), "{}", answer.head);
+        !is_refused
+    };
+    let first = OLD.replace(' ', "+");
+    assert!(is_good(&first));
+    let bob = create_as_helen(&site, "bob").json()["id"].clone();
+    let bob = bob.as_str().unwrap();
+    let since = from_now_on();
+    let path = "/clients/shop/rotate-secret";
+    let new = as_helen(&site, "clients", "POST", path, &Value::Null).json();
+    let new = new["client_secret"].as_str().unwrap();
+    assert!(is_good(new) && !is_good(&first));
+    let address = json!({ "email": "eve@evil.example" });
+    let asked = as_helen(
+        &site,
+        "users",
+        "PUT",
+        &format!("/users/{bob}/email"),
+        &address,
+    );
+    assert!(asked.head.starts_with("http/1.1 202"), "{}", asked.head);
+    let requests = || {
+        let open = as_helen(&site, "users", "GET", "/approvals", &Value::Null);
+        assert!(open.ok(), "{}", open.body);
+        open.body.contains("eve@evil.example")
+    };
+    assert!(requests());
+    running.stop();
+
+    let store = site.path("data/store/store.json");
+    let before = fs::read(&store).unwrap();
+    let waiting = |store: &[u8]| {
+        let store: Value = serde_json::from_slice(store).unwrap();
+        store["requests"].as_object().unwrap().len()
+    };
+    assert_eq!(waiting(&before), 1);
+    let (ok, said) = site.run(&["take-back", "--intruder-since", &since, "--accept"]);
+    assert!(ok, "{said}");
+    assert_eq!(waiting(&fs::read(&store).unwrap()), 0);
+    for line in [
+        "\"acme/shop\" (\"Shop\"): given another secret, so it needs a new secret",
+        &format!("request      for an approval, about acme/{bob}"),
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    let running = site.start();
+    assert!(!is_good(new) && !is_good(&first));
+    assert!(!requests());
+    running.stop();
+    // The secret is no good either if somebody puts it back.
+    fs::write(&store, before).unwrap();
+    let running = site.start();
+    assert!(!is_good(new) && !is_good(&first));
+    running.stop();
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}
+
+/// What was done at another instance is in the audit log there.
+#[test]
+fn taking_back_goes_for_every_instance() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let schema = format!("iso{}", unique());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\n{OFTEN}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n"
+    );
+    let mut one = with_helen_for_everything(&sections);
+    one.env.insert("DB".into(), url.clone());
+    one.start().stop();
+    let mut two = another_one(&one, &sections);
+    two.more.clone_from(&one.more);
+    let running = two.start();
+    let bob = create_as_helen(&two, "bob").json()["id"].clone();
+    let bob = bob.as_str().unwrap();
+    let since = from_now_on();
+    let address = json!({ "email": "eve@evil.example" });
+    let changed = as_helen(
+        &two,
+        "users",
+        "PUT",
+        &format!("/users/{bob}/email"),
+        &address,
+    );
+    assert!(changed.ok(), "{} {}", changed.head, changed.body);
+    // By then, the store knows of this log.
+    std::thread::sleep(Duration::from_secs(1));
+    running.stop();
+
+    let log = two.data().join("audit.jsonl").display().to_string();
+    let (ok, said) = one.run(&["take-back", "--intruder-since", &since]);
+    assert!(ok && said.contains("name it with --log"), "{said}");
+    let unknown =
+        "\"acme/bob\": signed, but no audit log here says for whom, so it is switched off";
+    assert!(said.contains(unknown), "{said}");
+    let args = [
+        "take-back",
+        "--intruder-since",
+        &since,
+        "--log",
+        &log,
+        "--accept",
+    ];
+    let (ok, said) = one.run(&args);
+    assert!(ok && !said.contains("name it with --log"), "{said}");
+    assert!(
+        said.contains("\"acme/bob\": changed (e-mail address), so it is switched off"),
+        "{said}"
+    );
+
+    // The other one hears of it, whatever becomes of the database.
+    let (first, second) = (one.start(), two.start());
+    wait_for("word of it", || {
+        let events = two.events().into_iter();
+        let mut heard = events.filter(|e| e["action"] == "record.signed_elsewhere");
+        let is_it = |e: &Value| {
+            let changes = e["details"]["changes"].as_str().unwrap();
+            e["target"] == bob && changes.contains("disabled")
+        };
+        heard.any(|e| is_it(&e)).then_some(())
+    });
+    first.stop();
+    second.stop();
+    for site in [&one, &two] {
+        assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+    }
 }

@@ -244,28 +244,33 @@ pub struct Version {
 }
 
 impl Version {
-    /// Whether this may be the work of somebody who wants to get in. Closing a door
-    /// is not.
-    fn may_let_in(&self) -> bool {
-        let closes = [
-            Change::PreviousPassword,
-            Change::PreviousPasswordExpired,
-            Change::Disabled,
-            Change::Unused,
-            Change::NotForEmergencies,
-            Change::SignedOut,
-            Change::SessionEnded,
-            Change::LinksCut,
-            Change::BrowsersForgotten,
-        ]
-        .map(|c| c.to_string());
-        let is_harmless = |change: &str| {
-            closes.iter().any(|c| c == change)
-                || change.starts_with(Change::ROLE_TAKEN)
-                || [records::CODE_USED, records::TAKEN_BEFORE].contains(&change)
-        };
-        !self.changes.split(", ").all(is_harmless)
+    pub(super) fn may_let_in(&self) -> bool {
+        may_let_in(&self.changes)
     }
+}
+
+/// Whether these changes may be the work of somebody who wants to get in. Closing a door
+/// is not, and what people read as the name of an account opens none.
+pub(super) fn may_let_in(changes: &str) -> bool {
+    let closes = [
+        Change::PreviousPassword,
+        Change::PreviousPasswordExpired,
+        Change::Name,
+        Change::Disabled,
+        Change::Unused,
+        Change::NotForEmergencies,
+        Change::SignedOut,
+        Change::SessionEnded,
+        Change::LinksCut,
+        Change::BrowsersForgotten,
+    ]
+    .map(|c| c.to_string());
+    let is_harmless = |change: &str| {
+        closes.iter().any(|c| c == change)
+            || change.starts_with(Change::ROLE_TAKEN)
+            || [records::CODE_USED, records::TAKEN_BEFORE].contains(&change)
+    };
+    !changes.split(", ").all(is_harmless)
 }
 
 /// How a record that is there, or should be, differs from what the log says.

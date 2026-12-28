@@ -54,7 +54,7 @@ use iams_server::runtime::{Found, Held, KeySettings, OF_ANOTHER_KEY, StartupErro
 use iams_server::sending::{self, Way};
 use iams_server::{
     admin_router, bootstrap, collector, files, find, keystore, policies, router, runtime, stock,
-    when,
+    takeback, when,
 };
 use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
@@ -262,6 +262,35 @@ enum Command {
         nobody_else: bool,
         /// Whose account.
         username: String,
+    },
+    /// After a break-in: list what was done since then, and undo what may have been the
+    /// intruder's. New roles, passkeys and other ways to sign in are taken away, accounts
+    /// that were made or changed in another way are switched off, new roles and
+    /// applications are of no use any more, and everybody who was there has to sign in
+    /// again. Without --accept, it only lists them. Nothing is deleted. Stop the server
+    /// first, at every instance. If the machine is lost, or somebody was root there, use
+    /// iams backup restore instead.
+    TakeBack {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// Since when somebody else may have been in, such as 2026-12-26T14:30:00+11:00.
+        #[arg(long, value_parser = parse_moment)]
+        intruder_since: u64,
+        /// Do it.
+        #[arg(long)]
+        accept: bool,
+        /// An account, a role or an application that is in order, as it is listed. Can be
+        /// given several times.
+        #[arg(long, value_name = "NAME")]
+        keep: Vec<String>,
+        /// An administrator, or a system that says who works there, whose changes were
+        /// their own. Can be given several times.
+        #[arg(long, value_name = "NAME")]
+        keep_by: Vec<String>,
+        /// A copy of the audit log of another instance. Can be given several times.
+        #[arg(long, value_name = "FILE")]
+        log: Vec<PathBuf>,
     },
     /// Look for secrets where they don't belong: in logs, backups, scripts,
     /// source code. Finds those of IAMS, API keys and tokens of well-known
@@ -862,6 +891,30 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let let_in = block_on(let_in::let_in(&cfg, master_key(&cfg)?, &whom))?;
             println!("ok: {}\n\n{}", let_in.link, let_in.says.trim_end());
             Ok(())
+        }
+        Command::TakeBack {
+            config,
+            intruder_since,
+            accept,
+            keep,
+            keep_by,
+            log,
+        } => {
+            let cfg = load_for_data(&config)?;
+            let wanted = takeback::Wanted {
+                since: intruder_since,
+                accept,
+                keep: keep.into_iter().collect(),
+                keep_by: keep_by.into_iter().collect(),
+                logs: log,
+            };
+            let master_key = master_key(&cfg)?;
+            let mut say = |line: String| println!("{line}");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(takeback::run(&cfg, master_key, &wanted, &mut say))
         }
         Command::FindSecrets { paths } => find_secrets(&paths),
         Command::CheckIsolation { config } => check_isolation(&config),

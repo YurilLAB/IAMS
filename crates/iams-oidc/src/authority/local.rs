@@ -1800,6 +1800,17 @@ impl LocalAuthority {
         Ok(())
     }
 
+    /// Audit logs that the store knows of and that aren't among these: which, how many
+    /// records it had, and when that was.
+    pub fn other_logs(
+        &self,
+        logs: &[Vec<iams_audit::Record>],
+        kept: &[String],
+    ) -> Vec<(String, u64, u64)> {
+        let outlines: Vec<_> = logs.iter().map(|log| Outline::of(log)).collect();
+        ends::missing(&self.seal, &outlines, kept)
+    }
+
     pub(super) fn check_audit_ends(&self, kept: Vec<String>) -> Result<(), Refusal> {
         let Some(outline) = self.outline.lock().take() else {
             return Err(Refusal::forbidden(
@@ -4252,6 +4263,11 @@ impl LocalAuthority {
                         .detail("what", what),
                 )?;
             }
+        } else if let Some(before) = &before {
+            // As in `change_user`.
+            let is_same = before.kind == after.kind && before.networks == after.networks;
+            let what = if is_same { "changed" } else { "secret" };
+            self.log_change("system".into(), &after, what)?;
         } else {
             self.log_change("system".into(), &after, records::FOUND)?;
         }

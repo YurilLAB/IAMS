@@ -79,7 +79,8 @@ pub(super) fn matters_elsewhere(kind: &str, changes: &str) -> bool {
     }
 }
 
-const NEW_SECRET: [&str; 3] = ["secret", "keys", "networks"];
+/// What of an application lets somebody in who has seen it.
+pub(super) const NEW_SECRET: [&str; 3] = ["secret", "keys", "networks"];
 
 /// The server may have read an account just before somebody saved the next version.
 /// It doesn't wait longer than this until it asks.

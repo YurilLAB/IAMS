@@ -38,14 +38,29 @@ pub(super) fn seal(key: &SealKey, end: End, at: u64) -> Option<String> {
     Some(key.seal(CONTEXT, &kept))
 }
 
-/// What there is to say about a log that began or ended as this `outline` has
-/// it, if the store has these ends.
-pub(super) fn compare(key: &SealKey, outline: &Outline, kept: &[String]) -> Vec<Event> {
+/// The latest first.
+fn open(key: &SealKey, kept: &[String]) -> Vec<Kept> {
     let opened = kept.iter().filter_map(|k| key.open(CONTEXT, k).ok());
     let mut kept: Vec<Kept> = opened
         .filter_map(|k| serde_json::from_slice(&k).ok())
         .collect();
     kept.sort_by_key(|k| Reverse(k.at));
+    kept
+}
+
+/// Logs that none of these are, or that go on after the end of the one here: their names,
+/// how many records there were, and when.
+pub(super) fn missing(key: &SealKey, logs: &[Outline], kept: &[String]) -> Vec<(String, u64, u64)> {
+    let mut kept = open(key, kept);
+    kept.retain(|k| !logs.iter().any(|log| log.fits(&k.end) == Fit::Yes));
+    let all = kept.iter();
+    all.map(|k| (k.end.log(), k.end.records(), k.at)).collect()
+}
+
+/// What there is to say about a log that began or ended as this `outline` has
+/// it, if the store has these ends.
+pub(super) fn compare(key: &SealKey, outline: &Outline, kept: &[String]) -> Vec<Event> {
+    let kept = open(key, kept);
     let mut events = Vec::new();
     let mut others = Vec::new();
     for Kept { end, at } in kept {

@@ -46,6 +46,7 @@ pub mod sending;
 pub mod signing;
 pub mod sites;
 pub mod stock;
+pub mod takeback;
 pub mod when;
 
 pub use app::{AppState, Shared, admin_router, router};

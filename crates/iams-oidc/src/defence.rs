@@ -1286,6 +1286,10 @@ pub const RECORD_OUTDATED: &str = "system.record_outdated";
 /// An application has shown its user something else than what arrived here.
 pub const NOT_AS_SHOWN: &str = "request.not_as_shown";
 
+/// After a break-in, somebody has undone what may have been the intruder's. A command
+/// writes this, with the server stopped.
+pub const TAKEN_BACK: &str = "system.taken_back";
+
 /// The server has tried something that it never does by itself.
 pub const ALARM: &str = "system.keeper_alarm";
 /// That of another instance has.

@@ -337,6 +337,14 @@ moment. The folder can, because only the key keeper writes to it:
   that finds a store in use puts everything on the list that the file has.
 - **`iams sign-records --accept`** is for people who know better. It signs what is there and
   creates what is missing.
+- **`iams take-back --intruder-since`** (`authority/aftermath.rs`) asks `History::signed_since`, as
+  `iams backup restore` does, so there is one rule for what counts. For each change in the answer, it
+  either knows how to undo just that, or switches the whole thing off. Who has signed a version comes from
+  the log of that instance alone: others hear of it without a name. New passkeys and apps are told from
+  old ones by the date in the record, which is the authority's own. It makes each change like any other, with the keys and without the server, so
+  `record.signed` has it: at the next start, this keeper and the others know that an older version
+  of the record is no good. `system.taken_back` says that what was signed about something until
+  then has been dealt with; the server can't write that.
 - Everything that is signed, created or missing at a start is recorded:
   `system.records_signed`, `system.browsers_signed`, `system.record_created`,
   `system.record_missing`.

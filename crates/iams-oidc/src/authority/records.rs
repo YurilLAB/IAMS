@@ -403,6 +403,46 @@ impl Change {
         )
     }
 
+    /// All that there are.
+    #[cfg(test)]
+    pub(super) fn one_of_each(role: RoleId) -> Vec<Self> {
+        let next = |change: Option<&Self>| {
+            Some(match change {
+                None => Self::Password,
+                Some(Self::Password) => Self::PreviousPassword,
+                Some(Self::PreviousPassword) => Self::PreviousPasswordExpired,
+                Some(Self::PreviousPasswordExpired) => Self::Name,
+                Some(Self::Name) => Self::Email,
+                Some(Self::Email) => Self::Provisioned,
+                Some(Self::Provisioned) => Self::Disabled,
+                Some(Self::Disabled) => Self::Unused,
+                Some(Self::Unused) => Self::Enabled,
+                Some(Self::Enabled) => Self::ForEmergencies,
+                Some(Self::ForEmergencies) => Self::NotForEmergencies,
+                Some(Self::NotForEmergencies) => Self::RoleGiven(role),
+                Some(Self::RoleGiven(_)) => Self::RoleLent(role, 1),
+                Some(Self::RoleLent(..)) => Self::RoleTaken(role),
+                Some(Self::RoleTaken(_)) => Self::TotpAdded,
+                Some(Self::TotpAdded) => Self::TotpRemoved,
+                Some(Self::TotpRemoved) => Self::PasskeyAdded,
+                Some(Self::PasskeyAdded) => Self::PasskeyRemoved,
+                Some(Self::PasskeyRemoved) => Self::RecoveryCodesReplaced,
+                Some(Self::RecoveryCodesReplaced) => Self::RecoveryCodesCleared,
+                Some(Self::RecoveryCodesCleared) => Self::SignedOut,
+                Some(Self::SignedOut) => Self::SessionEnded,
+                Some(Self::SessionEnded) => Self::LinksCut,
+                Some(Self::LinksCut) => Self::BrowsersForgotten,
+                Some(Self::BrowsersForgotten) => Self::LetIn,
+                Some(Self::LetIn) => return None,
+            })
+        };
+        let mut all = Vec::new();
+        while let Some(change) = next(all.last()) {
+            all.push(change);
+        }
+        all
+    }
+
     /// Whether somebody can sign in with it from now on.
     pub(super) fn lets_in(&self) -> bool {
         matches!(

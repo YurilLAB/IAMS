@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::alert::Visitor;
 use crate::seen::Full;
 
+pub mod aftermath;
 mod alarms;
 mod browsers;
 pub mod compared;

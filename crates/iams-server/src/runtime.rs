@@ -208,7 +208,8 @@ impl Hashing {
         }
     }
 
-    fn hasher(self) -> Result<PasswordHasher, StartupError> {
+    /// To do that.
+    pub fn hasher(self) -> Result<PasswordHasher, StartupError> {
         let (memory, iterations, lanes) = self.cost;
         let hasher = PasswordHasher::new(memory, iterations, lanes);
         let hasher = hasher.map_err(|e| StartupError::Other(e.to_string()))?;

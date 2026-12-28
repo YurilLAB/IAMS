@@ -467,12 +467,13 @@ decoy exactly where a real one used to be, not next to it.
    ```
 
 2. Look for `decoy.used`, `system.keeper_alarm`, `record.signed` and `auth.login`
-   in the audit log to see who it was about. `iams audit verify` shows whether it is
+   in the audit log to see who it was about. [`iams take-back`](#take-back-what-an-intruder-has-left)
+   goes through it for you, and undoes what lets somebody in. `iams audit verify` shows whether it is
    complete. If an AI reads it for you, let it report but not act: nobody without an
    account can write words of their own into this log, but whoever has got into one can
    give a passkey any name, and [such text can mislead an
    AI](https://arxiv.org/abs/2605.24421).
-3. Give those people new passwords, and replace the secrets that were in the same
+3. After that, give those people new passwords, and replace the secrets that were in the same
    place as a decoy that was used.
 4. If `system.keeper_alarm` is there, the server itself may have been taken over: see
    [what they get then](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
@@ -481,6 +482,63 @@ decoy exactly where a real one used to be, not next to it.
 5. If somebody was root on the machine, or you can't rule it out, none of this is enough: they may have a copy
    of the master key. Go on from a backup, somewhere else, [with a new
    one](#a-new-master-key-if-somebody-was-root).
+
+#### Which command after a break-in
+
+| What has happened | What helps |
+|---|---|
+| Somebody was in the server, but not root on the machine, and `iams audit verify` finds the log complete | [`iams take-back --intruder-since`](#take-back-what-an-intruder-has-left), on the same machine |
+| The machine or its data are gone, and nobody else was in | [`iams backup restore`](#go-on-from-a-backup), on another machine |
+| Somebody was root there, or has changed the audit log | `iams backup restore --intruder-since` on another machine, with a backup from before that time if there is one. They may still have the [master key](#after-a-break-in) |
+
+Both go by the same rule. What counts is everything the key keeper has signed since then that may
+let somebody in, and everything that no audit log knows. `take-back` can ask the log what exactly was
+added, and undoes just that where it can. `restore` switches off the whole account and leaves the
+whole role or application out. It doesn't trust what commands have changed either, since somebody who was root
+could start them.
+
+After `take-back`, make a new backup. If you ever restore that one, do it without
+`--intruder-since`, or it switches off again what you have already looked at.
+
+#### Take back what an intruder has left
+
+Somebody in the server can use the sign-ins of the administrators who are at work, and people's own.
+The key keeper has signed whatever they changed that way, and has written it down. So stop
+IAMS at every instance, replace the program, and say since when they may have been there:
+
+```bash
+iams take-back -c iams.toml --intruder-since "2026-12-26T09:00:00+11:00"
+```
+
+That only lists what was done since then. If something was in order, name it with `--keep`, or name an
+administrator or a system that says who works there with `--keep-by`. With `--accept` as well,
+IAMS undoes the rest:
+
+| What | What becomes of it |
+|---|---|
+| Roles that somebody was given | Taken away again |
+| Passkeys, authenticator apps and recovery codes that are new | Removed |
+| Accounts that are new, or were changed in another way: enabled, with another password or address, or without a second factor that they had | Switched off |
+| Roles that are new | Allow nothing any more |
+| Applications with another secret, key or network | Get a secret that nobody knows, until you give them a new one |
+| Applications with other pages or addresses for signing out | Have none any more |
+| Applications that are new | Have no address and no secret any more |
+| Accounts, roles and applications that were signed since then, and no log says for whom | The same as if they were new |
+| Requests for an approval | Withdrawn |
+| Everybody who has used IAMS | Signed out, and a stranger in every browser |
+
+People who have changed their own password since then are in the list, too: nobody can tell them from
+an intruder. Ask them, and name them with `--keep`. So run this before you ask everybody to choose a new
+one. Nothing is deleted, so you can also enable an account
+again later (`iams enable-account`). The list also says who should choose a new password because it was typed
+in that time, which applications need a new secret because the server has seen it, and what this doesn't
+undo because it lets nobody in: an account that was disabled, a role that was taken away, or another display
+name, which may be there to look like somebody else. What you have changed with commands is
+not in it. At the end, it gives you two lines for the configuration file.
+
+- With several instances, give it copies of the audit logs of the others with `--log`. It says so if the
+  store knows of one that is missing.
+- If you run it a second time, it leaves out what it has already undone.
 
 #### After an alarm, nobody new gets in
 
@@ -1554,7 +1612,8 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
 - **`--intruder-since 2026-12-26T14:30:00+11:00`** is for when somebody else may have been in before the backup
   was made. Accounts that were made or changed since then are switched off until you have looked at them
   (`iams enable-account`), and such roles and applications are left out. What counts is when the
-  key keeper has signed something. Better still, take a backup from before that time.
+  key keeper has signed something. Better still, take a backup from before that time. If the machine is
+  still there and nobody was root on it, [`iams take-back`](#which-command-after-a-break-in) loses less.
 - **It names what the audit log can't explain.** Whoever has copied the master key can sign an account of their own,
   with any date they like. IAMS can't tell that it isn't genuine, but the log doesn't have it. With
   `--intruder-since`, those are switched off or left out as well, also if the store had them long before that. If
@@ -1935,6 +1994,8 @@ off people who were there only yesterday.
 69. `iams backup restore` can go on [with a new master key](#a-new-master-key-if-somebody-was-root), and `iams let-in` lets
     the owner of an account in who [can't get in any more](#accounts-that-nobody-uses). IAMS doesn't start any more if
     everything in the store is signed with another master key. Before, it started, and nobody could sign in.
+70. [`iams take-back`](#take-back-what-an-intruder-has-left) undoes what was changed since a break-in. The audit log
+    also has `record.signed` now for what `iams enable-account` does.
 
 ### Connect an application
 
@@ -2266,6 +2327,7 @@ iams backup create    -c iams.toml TO   make a backup: a new file, or in a folde
 iams backup check     FILE --key KEY    open a backup, and say what is in it and what isn't
 iams backup restore   -c iams.toml FILE --key KEY   go on from a backup, on an empty machine
                       --new-master-key          and nothing that comes from the old key counts any more
+iams take-back        -c iams.toml --intruder-since TIME   after a break-in: list what was changed since, and undo it with --accept (IAMS must be stopped)
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files

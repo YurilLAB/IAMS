@@ -49,6 +49,7 @@ use iams_oidc::defence::{
     BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, LET_IN,
     LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED,
     RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
+    TAKEN_BACK,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -99,7 +100,7 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 36] = [
+const NOT_FOR_THE_SERVER: [&str; 37] = [
     ACCOUNT_ENABLED,
     "system.stop",
     FRONT_CONNECTED,
@@ -136,6 +137,7 @@ const NOT_FOR_THE_SERVER: [&str; 36] = [
     ADMINISTRATOR_LEFT,
     SOURCE_ELSEWHERE,
     SOURCE_ENDS,
+    TAKEN_BACK,
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1455,6 +1457,7 @@ mod tests {
             "front.connected",
             "front.gone",
             "front.refused",
+            "system.taken_back",
         ] {
             for outcome in [Outcome::Success, Outcome::Denied, Outcome::Failure] {
                 let (k, dir) = keeper();
