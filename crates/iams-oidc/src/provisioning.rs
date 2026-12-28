@@ -227,9 +227,9 @@ impl Provider {
         let user = *self
             .authority
             .change_user(None, Box::new(user), by.proof(Vec::new()))?;
-        match self.store.create_user(user.clone()).await {
+        match self.create_signed_user(&user).await {
             // Twice at the same moment.
-            Err(StoreError::Conflict(_)) => {
+            Err(ProviderError::Store(StoreError::Conflict(_))) => {
                 let there = self.store.user_by_username(tenant, &username).await?;
                 return Err(there.map_or(Problem::NoSuchUser, |u| Problem::NameTaken(u.id)));
             }

@@ -1252,6 +1252,10 @@ pub const BACKUP_OVERDUE: &str = "system.backup_overdue";
 pub const RECORDS_GONE: &str = "system.records_gone";
 /// The store is older than the audit log.
 pub const STORE_OLDER: &str = "system.store_older";
+/// In the same: when the older versions count, if they don't yet.
+pub const COUNTS: &str = "counts";
+/// See [`COUNTS`].
+pub const AFTER_A_RESTART: &str = "after a restart";
 /// IAMS has started, and the audit log ends long ago.
 pub const LONG_SILENCE: &str = "system.long_silence";
 /// Somebody else has changed the file of the audit log while it was in use.

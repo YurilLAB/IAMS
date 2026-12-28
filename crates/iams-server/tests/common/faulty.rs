@@ -24,6 +24,8 @@ pub struct Faulty {
     pub late: Mutex<Option<User>>,
     /// None of these arrive.
     pub cut: Mutex<BTreeSet<&'static str>>,
+    /// Somebody has taken these out of it.
+    pub gone: Mutex<BTreeSet<String>>,
 }
 
 impl Faulty {
@@ -32,6 +34,7 @@ impl Faulty {
             inner,
             late: Mutex::default(),
             cut: Mutex::default(),
+            gone: Mutex::default(),
         })
     }
 
@@ -161,7 +164,9 @@ impl Store for Faulty {
         most: usize,
     ) -> Result<Vec<Listed>, StoreError> {
         self.reach("list_records").await?;
-        self.inner.list_records(kind, after, most).await
+        let mut listed = self.inner.list_records(kind, after, most).await?;
+        listed.retain(|l| !self.gone.lock().unwrap().contains(&l.id));
+        Ok(listed)
     }
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
         self.reach("create_role").await?;

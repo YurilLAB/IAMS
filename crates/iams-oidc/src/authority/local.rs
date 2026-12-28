@@ -1804,17 +1804,27 @@ impl LocalAuthority {
     }
 
     pub(super) fn list_store(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, Refusal> {
-        let compared = self.losses.lock().list(part, self.now());
+        let now = self.now();
+        let put_back = self.memory.lock().newest.find_put_back(&part.records, now);
+        let compared = self.losses.lock().list(part, put_back, now);
         for event in compared.events {
             self.record(event)?;
         }
+        self.memory.lock().newest.is_known(&compared.put_back);
         Ok(compared.strange)
     }
 
     pub(super) fn look_at(&self, shown: Contents) -> Result<(), Refusal> {
         let genuine = records::genuine_in(self.records_key(), shown);
         let events = self.losses.lock().look_at(&genuine);
-        events.into_iter().try_for_each(|event| self.record(event))
+        events
+            .into_iter()
+            .try_for_each(|event| self.record(event))?;
+        for user in &genuine.users {
+            self.is_outdated(user)?;
+            self.memory.lock().newest.is_told_of(user, self.now());
+        }
+        Ok(())
     }
 
     pub(super) fn tell_keepers(
@@ -3955,6 +3965,7 @@ impl LocalAuthority {
     pub(super) fn saved(&self, user: Box<User>) -> Result<(), Refusal> {
         self.genuine_user(&user)?;
         self.memory.lock().newest.note_saved(&user, self.now());
+        self.losses.lock().is_saved(user.id, self.now());
         Ok(())
     }
 

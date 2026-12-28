@@ -492,10 +492,10 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
             );
             if lost.iter().any(|f| f.what == Difference::Older) {
                 println!(
-                    "With --accept, the older versions count: passwords that were replaced and \
-                     passkeys that were removed since then work again. If somebody has broken \
-                     in, they may know the old ones. What was disabled, signed out or taken away \
-                     stays so."
+                    "The older versions count from the next start on, also without --accept: \
+                     passwords that were replaced and passkeys that were removed since then work \
+                     again. If somebody has broken in, they may know the old ones. What was \
+                     disabled, signed out or taken away stays so."
                 );
             }
             if cfg.storage.backend == Backend::Postgres {
@@ -1691,7 +1691,9 @@ async fn run_server(
                 let (mailer, now) = (mailer.as_ref().and_then(Post::here), p.now());
                 let (end, store) = (p.authority.audit_end(), p.store.as_ref());
                 anchor.pass_on(end, store, mailer, mail_every, now).await;
-                if notices.pass_on(p.authority.notices(), mailer, anchor.end()) {
+                let ask = || p.authority.notices();
+                let new = stock::notices(ask, store, &&*p.authority).await;
+                if notices.pass_on(new, mailer, anchor.end()) {
                     anchor.was_mailed(now);
                 }
                 if p.watch.has_others() {

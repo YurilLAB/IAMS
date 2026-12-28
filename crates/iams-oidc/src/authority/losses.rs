@@ -11,6 +11,10 @@
 //! seen, and one older version is no reason to think that the whole store is older.
 //! It is if the store doesn't have any of the last changes.
 //!
+//! While IAMS is running, it is easier: whoever has saved something has said so. If the
+//! store had newer versions of several accounts, it is older. If it is only one, that
+//! is on record for the account.
+//!
 //! There can also be more than the log knows: a version that this instance hasn't signed.
 //! Another instance has, or somebody else who has the master key, and then the log at
 //! least says when the store had it for the first time. Such a record can claim to be
@@ -31,8 +35,11 @@ use super::compared::{
     ACCOUNT_ENABLED, EVERYTHING, FoundOne, LONGEST_ID, RECORDS_FOUND, STORE_ACCEPTED, Signing, all,
     found, found_everything, found_in, ids_in, in_lists, seen_in,
 };
+use super::newest::PutBack;
 use super::records::{self, Change};
-use crate::defence::{BACKUP_RESTORED, LONG_SILENCE, RECORDS_GONE, STORE_OLDER};
+use crate::defence::{
+    AFTER_A_RESTART, BACKUP_RESTORED, COUNTS, LONG_SILENCE, RECORDS_GONE, STORE_OLDER,
+};
 
 /// If the machine stops, what was signed at the last moment may never get there.
 const LAST_MOMENT_SECS: u64 = 10;
@@ -129,6 +136,8 @@ pub(super) struct Losses {
     has_begun: bool,
     /// How many records this list has, and how many of them are strange.
     in_list: (usize, usize),
+    /// Accounts in this list of which the store has had a newer version.
+    put_back: Vec<PutBack>,
     /// The last line of the log before the start that a server wrote, and whether that
     /// says that it ended.
     last: Option<(u64, bool)>,
@@ -142,6 +151,8 @@ pub(super) struct Compared {
     /// The log doesn't know these versions. Whoever has the store should
     /// [show](Losses::look_at) them.
     pub(super) strange: Vec<(RecordKind, String)>,
+    /// What is in `events` is about these, too.
+    pub(super) put_back: Vec<PutBack>,
 }
 
 /// Which version it is, by its fingerprint.
@@ -232,6 +243,13 @@ impl Losses {
         }
     }
 
+    /// The store has got this account.
+    pub(super) fn is_saved(&mut self, id: UserId, now: u64) {
+        let known = self.known.entry(Id::Account(id)).or_default();
+        known.there_since.get_or_insert(now);
+        known.is_told = false;
+    }
+
     fn signed(&mut self, signing: &Signing<'_>, now: u64) -> Option<&mut Known> {
         let id = Id::new(signing.kind, signing.id)?;
         match signing.fingerprint {
@@ -253,18 +271,21 @@ impl Losses {
         Some(known)
     }
 
-    /// The store has these. What is gone comes out once it was all of it.
-    pub(super) fn list(&mut self, part: StoreList, now: u64) -> Compared {
+    /// The store has these, and has had a newer version of some. What is gone comes out
+    /// once it was all of it.
+    pub(super) fn list(&mut self, part: StoreList, put_back: Vec<PutBack>, now: u64) -> Compared {
         if part.begins {
             self.lists += 1;
             self.list = Some((self.lists, now));
             self.in_list = (0, 0);
+            self.put_back.clear();
         }
         let mut compared = Compared::default();
         let Some((number, began)) = self.list else {
             return compared;
         };
         self.in_list.0 += part.records.len();
+        self.put_back.extend(put_back);
         self.find_new(&part.records, &mut compared);
         for (kind, one) in part.records {
             let Some(id) = Id::new(kind, &one.id) else {
@@ -286,7 +307,21 @@ impl Losses {
         if !std::mem::replace(&mut self.has_begun, true) {
             compared.events.push(found_everything(self.in_list.0));
         }
-        let older = (number == 1).then(|| self.older()).flatten();
+        let mut older = (number == 1).then(|| self.older()).flatten();
+        let put_back = std::mem::take(&mut self.put_back);
+        if put_back.len() >= MISSING_AT_LEAST {
+            older =
+                put_back.iter().map(|p| p.since).min().map(|since| {
+                    store_older(put_back.len(), since).detail(COUNTS, AFTER_A_RESTART)
+                });
+            compared.put_back = put_back;
+        } else {
+            // Whoever sees the account can say whose it is.
+            let one = put_back
+                .iter()
+                .map(|p| (RecordKind::Account, p.id.to_string()));
+            compared.strange.extend(one);
+        }
         let gone = self.gone(number, began);
         compared.events.extend(older.into_iter().chain(gone));
         compared
@@ -370,10 +405,7 @@ impl Losses {
         let since = missing
             .last()
             .filter(|_| missing.len() >= MISSING_AT_LEAST)?;
-        let event = Event::new("system", STORE_OLDER, Outcome::Failure)
-            .detail("changes", missing.len())
-            .detail("since", since);
-        Some(event)
+        Some(store_older(missing.len(), *since))
     }
 
     /// What is gone, and nobody knows yet.
@@ -416,6 +448,12 @@ impl Losses {
                 .detail("ended", has_ended)
         })
     }
+}
+
+fn store_older(changes: usize, since: u64) -> Event {
+    Event::new("system", STORE_OLDER, Outcome::Failure)
+        .detail("changes", changes)
+        .detail("since", since)
 }
 
 /// The last line that a server has written, and not a command that somebody used after
@@ -515,6 +553,7 @@ mod tests {
                     records: self.store.clone(),
                     ends: true,
                 },
+                Vec::new(),
                 now,
             );
             let events = events.events;
@@ -580,6 +619,23 @@ mod tests {
         assert_eq!(site.list(11_000), ["planted"]);
     }
 
+    /// Nobody has to use a new account, and no list has to have it, until it is missed.
+    #[test]
+    fn what_was_saved_since_the_last_list_is_missed() {
+        let mut site = Site::new();
+        let ids = [(); 2].map(|()| UserId::generate());
+        for id in ids {
+            site.sign(100, &id.to_string(), records::CREATED, false);
+        }
+        assert_eq!(site.list(1000), NOTHING);
+        site.losses.is_saved(ids[0], 1000);
+        assert_eq!(site.list(1000), NOTHING, "it may have come after its place");
+        assert_eq!(site.list(1001), [ids[0].to_string()]);
+        assert_eq!(site.list(1002), NOTHING);
+        site.losses.is_saved(ids[0], 1003);
+        assert_eq!(site.list(1004), [ids[0].to_string()]);
+    }
+
     #[test]
     fn a_start_goes_by_the_log() {
         let mut site = Site::new();
@@ -618,7 +674,7 @@ mod tests {
             ends,
         };
         let gone = |losses: &mut Losses, part, now| {
-            let mut events = losses.list(part, now).events;
+            let mut events = losses.list(part, Vec::new(), now).events;
             events.retain(|e| e.action == RECORDS_GONE);
             events.len()
         };
@@ -660,6 +716,66 @@ mod tests {
         assert!(gone.clone().all(|r| r.details["records"] == "250"));
         site.start();
         assert_eq!(site.list(2000), NOTHING);
+    }
+
+    /// Whoever has saved something has said so. That is enough while IAMS is running.
+    #[test]
+    fn older_versions_are_noticed_at_once() {
+        let mut site = Site::new();
+        let ids = [(); 3].map(|()| UserId::generate());
+        for id in ids {
+            site.sign(100, &id.to_string(), "password", true);
+        }
+        assert_eq!(site.list(1000), NOTHING);
+        let put_back = |n: usize| PutBack {
+            id: ids[n],
+            had: 100,
+            since: 300 - n as u64,
+        };
+        let part = |begins, ends| StoreList {
+            begins,
+            records: Vec::new(),
+            ends,
+        };
+        // One of them is a matter of that account.
+        let losses = &mut site.losses;
+        let compared = losses.list(part(true, true), vec![put_back(0)], 2000);
+        assert_eq!(
+            compared.strange,
+            [(RecordKind::Account, ids[0].to_string())]
+        );
+        assert!(compared.put_back.is_empty());
+        let is_older = |e: &&Event| e.action == STORE_OLDER;
+        assert_eq!(compared.events.iter().filter(is_older).count(), 0);
+        // What an incomplete list had doesn't count for the next one.
+        losses.list(part(true, false), vec![put_back(2)], 3000);
+        losses.list(part(true, false), vec![put_back(0)], 4000);
+        losses.list(part(false, false), Vec::new(), 4000);
+        let compared = losses.list(part(false, true), vec![put_back(1)], 4000);
+        assert!(compared.strange.is_empty());
+        assert_eq!(compared.put_back, [put_back(0), put_back(1)]);
+        let older: Vec<_> = compared.events.iter().filter(is_older).cloned().collect();
+        let [older] = &older[..] else {
+            panic!("{older:?}")
+        };
+        assert_eq!(
+            (&*older.details["changes"], &*older.details["since"]),
+            ("2", "299")
+        );
+        assert_eq!(older.details[COUNTS], AFTER_A_RESTART);
+
+        // The next start doesn't say the same again.
+        for (_, one) in &mut site.store {
+            one.serial = 50;
+        }
+        site.use_it(500, "somebody");
+        site.start();
+        assert_eq!(site.list(5000), ["3 older since 100"]);
+        site.records.pop();
+        site.add(4000, older.clone());
+        site.use_it(4001, "somebody");
+        site.start();
+        assert_eq!(site.list(5000), NOTHING);
     }
 
     #[test]
@@ -856,7 +972,7 @@ mod tests {
                 records,
                 ends,
             };
-            let compared = site.losses.list(part, 1000);
+            let compared = site.losses.list(part, Vec::new(), 1000);
             for event in &compared.events {
                 site.add(1000, event.clone());
             }

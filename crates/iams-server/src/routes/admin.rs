@@ -516,7 +516,7 @@ async fn create_user(
         .authority
         .change_user(None, Box::new(user), admin.proof(None, None))
         .map_err(ProviderError::from)?;
-    s.provider.store.create_user((*user).clone()).await?;
+    s.provider.create_signed_user(&user).await?;
     s.provider.record(
         admin
             .event("admin.user_created", Outcome::Success)

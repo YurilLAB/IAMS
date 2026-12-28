@@ -14,6 +14,7 @@ use iams_core::{Clock, Contents, RoleId, SystemClock};
 use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::{SigningKey, b64, hash, jwt, random};
+use iams_oidc::authority::compared::{self, History};
 use iams_oidc::authority::records::{self, is_genuine};
 use iams_oidc::authority::{Caller, Proof, Refusal};
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
@@ -1536,6 +1537,44 @@ async fn an_older_store_is_noticed() {
         let records = machine.records();
         let older = records.iter().find(|r| r.action == "system.store_older");
         assert_eq!(older.unwrap().details["changes"], "2");
+        assert_eq!(machine.start().await, [""; 0]);
+        // From then on, the older versions count: somebody can go on with them.
+        machine
+            .change("bob", |u| u.email = Some("bob@globex.example".into()))
+            .await;
+    }
+}
+
+/// Whoever says that they know gets no mail. Apart from that, it makes no difference: the
+/// older versions count from the next start on.
+#[tokio::test]
+async fn an_older_store_can_be_accepted() {
+    for site in Site::each() {
+        let machine = site.running().await;
+        machine.copy_store(false);
+        for name in ["bob", "carol"] {
+            let email = format!("{name}@acme.example");
+            machine.change(name, |u| u.email = Some(email)).await;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(11));
+        assert_eq!(machine.start().await, [""; 0]);
+        machine.copy_store(true);
+        let mut history = History::default();
+        history.add(&machine.records());
+        let found = history.compare(&machine.contents().await);
+        assert_eq!(found.len(), 2);
+        let held = machine.open();
+        for event in compared::accepted(&found) {
+            held.audit.record(SystemClock.now(), event).unwrap();
+        }
+        drop(held);
+        assert_eq!(machine.start().await, [""; 0]);
+        let there = machine.contents().await;
+        for name in ["bob", "carol"] {
+            assert_eq!(of(&there, name).email, None);
+            let email = format!("{name}@globex.example");
+            machine.change(name, |u| u.email = Some(email)).await;
+        }
         assert_eq!(machine.start().await, [""; 0]);
     }
 }

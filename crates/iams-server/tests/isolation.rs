@@ -3363,6 +3363,73 @@ fn an_older_account_is_no_use_at_any_server() {
     ask(format!("DROP SCHEMA {schema} CASCADE"));
 }
 
+/// Somebody puts an older copy of the database in its place while IAMS is running. As soon
+/// as one account shows it, the porter goes through all of them, and there is one mail.
+#[test]
+fn an_older_database_is_one_mail() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let schema = format!("iso{}", unique());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\nnew_browser_code = \"never\"\n{}security_contacts = [\"it@acme.example\"]\n",
+        email(smtp)
+    );
+    let ask = |statement: String| sql(&url, &statement).unwrap();
+    let mut site = Site::new("", &sections);
+    site.env.insert("DB".into(), url.clone());
+    site.more = format!(
+        "[[tenants.users]]\nusername = \"bob\"\npassword_hash = {}\n",
+        plain_hash(PASSWORD)
+    );
+    let running = site.start();
+    ask(format!(
+        "CREATE TABLE {schema}.kept AS SELECT id, data FROM {schema}.users"
+    ));
+    let enter =
+        |user: &str, password: &str| site.sign_in_to("app", "iams:account", user, password, None);
+    for user in ["alice", "bob"] {
+        let token = enter(user, PASSWORD).unwrap();
+        let change = json!({ "current_password": PASSWORD, "new_password": NEW });
+        assert!(site.account("/password", &token, &change).ok());
+    }
+    // Until then, somebody may have read the account before it was saved.
+    std::thread::sleep(Duration::from_secs(61));
+    ask(format!(
+        "UPDATE {schema}.users u SET data = jsonb_set(k.data, '{{version}}', to_jsonb(u.version)) \
+         FROM {schema}.kept k WHERE k.id = u.id"
+    ));
+    enter("alice", PASSWORD).unwrap_err();
+    let about = || {
+        let inbox = inbox.lock().unwrap();
+        let all = inbox.iter().map(|m| m.replace("=\n", ""));
+        let all = all.filter(|m| m.contains("older"));
+        all.collect::<Vec<_>>()
+    };
+    let mail = wait_for("mail", || about().pop()).replace('\n', " ");
+    for part in [
+        "newer version of the account \"alice\"",
+        "newer versions of 2 accounts",
+    ] {
+        assert!(mail.contains(part), "{part}: {mail}");
+    }
+    enter("bob", PASSWORD).unwrap_err();
+    enter("bob", NEW).unwrap_err();
+    running.stop();
+    // From then on, the older versions count, and everybody knows it.
+    let running = site.start();
+    enter("bob", PASSWORD).unwrap();
+    running.stop();
+    assert_eq!(about().len(), 1);
+    assert_eq!(site.count("system.record_outdated", "denied"), 1);
+    assert_eq!(site.count("system.store_older", "failure"), 1);
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+    ask(format!("DROP SCHEMA {schema} CASCADE"));
+}
+
 /// Somebody does the same harmless thing hundreds of times. What matters is told
 /// all the same, and at once.
 #[test]

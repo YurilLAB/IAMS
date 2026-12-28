@@ -5,11 +5,14 @@
 //! this. The server has no part in it: somebody who has taken it over could say that
 //! nothing is missing.
 
+use std::fmt::Display;
 use std::time::Duration;
 
+use iams_audit::Bundle;
 use iams_core::store::RecordKind;
 use iams_core::{Contents, RoleId, Store};
 use iams_oidc::authority::{Authority, StoreList};
+use iams_oidc::defence::RECORD_OUTDATED;
 
 /// How often.
 pub const EVERY: Duration = Duration::from_secs(60 * 60);
@@ -58,11 +61,36 @@ pub async fn take(store: &dyn Store, keeper: &impl TakesStock) -> Result<(), Str
             }
         }
     }
-    keeper.has(StoreList {
+    let strange = keeper.has(StoreList {
         ends: true,
         ..StoreList::default()
     })?;
+    if !strange.is_empty() {
+        keeper.look_at(load(store, strange).await)?;
+    }
     Ok(())
+}
+
+/// What `ask` has to say, for the security contacts. If the store has an older version of
+/// an account again, that may not be all: then this goes through the store first, so that
+/// one mail says it all, and not one more for each account that somebody uses.
+pub async fn notices<E: Display>(
+    ask: impl Fn() -> Result<Vec<Bundle>, E>,
+    store: &dyn Store,
+    keeper: &impl TakesStock,
+) -> Result<Vec<Bundle>, E> {
+    let mut new = ask()?;
+    if new.iter().any(|b| b.kind == RECORD_OUTDATED) {
+        if let Err(e) = take(store, keeper).await {
+            tracing::error!(error = %e, "cannot say whether the store is complete");
+        }
+        // What was handed out is gone there.
+        match ask() {
+            Ok(more) => new.extend(more),
+            Err(e) => tracing::error!(error = %e, "cannot ask for notices"),
+        }
+    }
+    Ok(new)
 }
 
 /// Without what can't be read: somebody else has written that, or it is strange again next

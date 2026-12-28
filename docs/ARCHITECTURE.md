@@ -862,7 +862,10 @@ signed is in there with its ID and serial number, and nothing in IAMS deletes on
   event has up to 100 IDs, and the next start knows from it that this was said.
 - **Older** (`system.store_older`) is a store that has none of the last changes, two at least. One can be
   missing because it couldn't be saved. The last ten seconds before the end don't count either. This is asked once,
-  with the first list.
+  with the first list. Later lists are compared with what the keeper has heard was saved. If the store has an
+  older version of two accounts or more, that is the same event (`counts: after a restart`), and of a single one, it is
+  `system.record_outdated`. When somebody uses such an account first, the porter doesn't wait for the
+  next hour, so that one mail says everything.
 - **More than the log knows** is worth a look, too. `record.signed` has a fingerprint of each signature, so
   a second one under the same serial number, or one with an old date, isn't in the log. Only somebody with the
   master key can make those. The first list of all goes into the log (`system.records_found`, `first`, and

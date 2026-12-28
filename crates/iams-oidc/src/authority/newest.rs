@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iams_audit::{Outcome, Record};
 use iams_core::model::{Card, Passkey, User, UserStatus};
+use iams_core::store::{Listed, RecordKind};
 use iams_core::{RoleId, UserId};
 
 use super::AsItIs;
@@ -110,6 +111,19 @@ pub(super) struct Newest {
     /// Of which accounts the store has shown an older version, and when that was
     /// recorded.
     outdated: HashMap<UserId, u64>,
+    /// Accounts of which it is on record that the whole store is older, and the last
+    /// version that it had of them.
+    put_back: HashMap<UserId, u64>,
+}
+
+/// The store has an older version of this account again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PutBack {
+    pub(super) id: UserId,
+    /// The one that it had.
+    pub(super) had: u64,
+    /// Since when it had that.
+    pub(super) since: u64,
 }
 
 /// The newest version of an account, as far as this instance knows, which the store
@@ -399,8 +413,8 @@ impl Newest {
     /// Whether that is worth a record: which version the store had before, and that
     /// this isn't only somebody who has read it a moment too early.
     pub(super) fn is_put_back(&mut self, shown: &User, now: u64) -> Option<u64> {
-        let account = self.accounts.get(&shown.id)?;
-        if shown.card.serial >= account.saved || now < account.saved_at + READ_BEFORE_SECS {
+        let had = self.put_back_since(shown.id, shown.card.serial, now)?.had;
+        if self.put_back.get(&shown.id) == Some(&had) {
             return None;
         }
         self.outdated
@@ -409,7 +423,53 @@ impl Newest {
             return None;
         }
         self.outdated.insert(shown.id, now);
-        Some(account.saved)
+        Some(had)
+    }
+
+    fn put_back_since(&self, id: UserId, serial: u64, now: u64) -> Option<PutBack> {
+        let account = self.accounts.get(&id)?;
+        let is_older = serial < account.saved && now >= account.saved_at + READ_BEFORE_SECS;
+        is_older.then_some(PutBack {
+            id,
+            had: account.saved,
+            since: account.saved_at,
+        })
+    }
+
+    /// The store lists these. Those that it has had a newer version of, and nobody
+    /// knows it yet.
+    pub(super) fn find_put_back(
+        &mut self,
+        there: &[(RecordKind, Listed)],
+        now: u64,
+    ) -> Vec<PutBack> {
+        let mut found = Vec::new();
+        for (_, one) in there.iter().filter(|(k, _)| *k == RecordKind::Account) {
+            let Ok(id) = one.id.parse() else { continue };
+            match self.put_back_since(id, one.serial, now) {
+                Some(put_back) if self.put_back.get(&id) == Some(&put_back.had) => {}
+                Some(put_back) => found.push(put_back),
+                // It is there again, or somebody has changed the older one.
+                None => _ = self.put_back.remove(&id),
+            }
+        }
+        found
+    }
+
+    /// The list of what is in the store has shown this account. If it is on record that it
+    /// was put back, the next list doesn't say so again.
+    pub(super) fn is_told_of(&mut self, shown: &User, now: u64) {
+        if let Some(put_back) = self.put_back_since(shown.id, shown.card.serial, now)
+            && self.outdated.contains_key(&shown.id)
+        {
+            self.is_known(&[put_back]);
+        }
+    }
+
+    /// It is on record that the store is older, so nobody has to hear of each of these.
+    pub(super) fn is_known(&mut self, put_back: &[PutBack]) {
+        let known = put_back.iter().map(|p| (p.id, p.had));
+        self.put_back.extend(known);
     }
 
     /// The serial number for the next version of an account: larger than that of
@@ -818,6 +878,53 @@ mod tests {
         let last = version(6, |_| {});
         newest.is_saved_elsewhere(last.id, 6, 100);
         assert_eq!(newest.is_put_back(&last, 99_999), None);
+    }
+
+    /// The list of what is in the store shows them all, whoever uses them.
+    #[test]
+    fn it_finds_those_that_were_put_back() {
+        let mut newest = Newest::default();
+        let (old, new) = (version(5, |_| {}), version(6, |_| {}));
+        let there = |user: &User| {
+            let of = |id: String| Listed {
+                id,
+                serial: user.card.serial,
+                signature: String::new(),
+            };
+            [
+                (RecordKind::Account, of(user.id.to_string())),
+                (RecordKind::Account, of("something else".into())),
+                (RecordKind::Role, of(user.id.to_string())),
+            ]
+        };
+        let put_back = PutBack {
+            id: old.id,
+            had: 6,
+            since: 100,
+        };
+        assert!(newest.find_put_back(&there(&old), 1000).is_empty());
+        newest.note_saved(&new, 100);
+        assert!(newest.find_put_back(&there(&new), 1000).is_empty());
+        assert!(newest.find_put_back(&there(&old), 159).is_empty());
+        for _ in 0..2 {
+            assert_eq!(newest.find_put_back(&there(&old), 160), [put_back]);
+        }
+        // Only what is on record isn't news any more.
+        newest.is_told_of(&old, 160);
+        assert_eq!(newest.find_put_back(&there(&old), 160), [put_back]);
+        assert_eq!(newest.is_put_back(&old, 160), Some(6));
+        newest.is_told_of(&old, 160);
+        assert!(newest.find_put_back(&there(&old), 160).is_empty());
+        let later = 160 + 2 * OUTDATED_EVERY_SECS;
+        assert_eq!(newest.is_put_back(&old, later), None);
+        // Until it was there again.
+        assert!(newest.find_put_back(&there(&new), later).is_empty());
+        assert_eq!(newest.find_put_back(&there(&old), later), [put_back]);
+        newest.is_known(&[put_back]);
+        assert_eq!(newest.is_put_back(&old, later), None);
+        // Or the store had an even newer one.
+        newest.is_saved_elsewhere(old.id, 7, later);
+        assert_eq!(newest.is_put_back(&old, later + READ_BEFORE_SECS), Some(7));
     }
 
     /// Others are told of a version when the store has got it, and once.

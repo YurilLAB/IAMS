@@ -9,11 +9,15 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::faulty::Faulty;
 use common::*;
+use iams_audit::Bundle;
 use iams_core::model::{Provisioned, RefreshToken, User, UserStatus};
+use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Store, UserId};
 use iams_crypto::hash;
 use iams_crypto::issued::Kind;
+use iams_oidc::authority::Proof;
 use iams_server::others::Others;
+use iams_server::stock;
 use serde_json::{Value, json};
 
 /// What an application, a system that says who works there, and an administrator get
@@ -331,6 +335,153 @@ async fn an_older_version_in_the_database_is_on_record() {
     let flow = start_flow(one, "openid").await;
     submit_password(one, &flow, "helen", PASSWORD).await;
     assert_eq!(recorded(one), 2);
+}
+
+/// What the security contacts hear of now, as the program asks for it.
+async fn news(t: &T) -> Vec<Bundle> {
+    let keeper = &*t.state.provider.authority;
+    stock::notices(|| keeper.notices(), &*t.raw, &keeper)
+        .await
+        .unwrap()
+}
+
+fn kinds(news: &[Bundle]) -> Vec<&str> {
+    let mut kinds: Vec<_> = news.iter().map(|b| b.kind.as_str()).collect();
+    kinds.sort_unstable();
+    kinds
+}
+
+async fn takes_stock(t: &T) {
+    let keeper = &*t.state.provider.authority;
+    stock::take(&*t.raw, &keeper).await.unwrap();
+}
+
+/// Somebody puts back an older copy of the database while IAMS is running. One message
+/// says all of it, and not one for each account that somebody uses. After a restart, the
+/// older versions count, and nobody hears of the same thing again.
+#[tokio::test]
+async fn an_older_database_is_one_message() {
+    const NEW: &str = "a quite different passphrase";
+    let one = setup().await;
+    let (names, tenant) = (["helen", "ivan", "admin"], one.tenant);
+    let hasher = PasswordHasher::insecure_fast_for_tests();
+    let user = async |name: &str| {
+        let user = one.raw.user_by_username(tenant, name).await.unwrap();
+        user.unwrap()
+    };
+    let mut old = Vec::new();
+    for name in names {
+        if name == "ivan" {
+            let mut user = User::new(tenant, name.into(), 1);
+            user.password_hash = Some(hasher.hash(PASSWORD).unwrap());
+            let user = ask(&one.setup).change_user(None, Box::new(user), Proof::Setup);
+            one.store.create_user(*user.unwrap()).await.unwrap();
+        }
+        old.push(user(name).await);
+    }
+    takes_stock(&one).await;
+    one.clock.advance(1);
+    for name in names {
+        let tokens = sign_in(&one, name, "openid iams:account").await;
+        let body = json!({ "current_password": PASSWORD, "new_password": NEW });
+        let path = "/account/v1/password";
+        let change = api(Method::POST, path, &access(&tokens), Some(body));
+        let answer = send(&one, change).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    }
+    news(&one).await;
+    one.clock.advance(60);
+    for mut old in old {
+        old.version = user(&old.username).await.version;
+        one.raw.update_user(old).await.unwrap();
+    }
+    assert!(news(&one).await.is_empty(), "nobody has looked");
+
+    let enters = async |t: &T, name: &str, password: &str| {
+        let flow = start_flow(t, "openid").await;
+        let answer = submit_password(t, &flow, name, password).await;
+        answer.status == StatusCode::SEE_OTHER
+    };
+    assert!(!enters(&one, "helen", PASSWORD).await);
+    let told = news(&one).await;
+    assert_eq!(
+        kinds(&told),
+        ["system.record_outdated", "system.store_older"]
+    );
+    let older = told.iter().find(|b| b.kind == "system.store_older");
+    let details = &older.unwrap().things[0].record.details;
+    assert_eq!(details["changes"], "3");
+    assert_eq!(details["counts"], "after a restart");
+    // Neither the others nor time make this news again.
+    for _ in 0..3 {
+        for name in names {
+            for password in [PASSWORD, NEW] {
+                assert!(!enters(&one, name, password).await);
+            }
+        }
+        takes_stock(&one).await;
+        let told = news(&one).await;
+        assert!(
+            !kinds(&told).iter().any(|k| k.starts_with("system.")),
+            "{told:?}"
+        );
+        one.clock.advance(60 * 60);
+    }
+
+    let again = restarted(&one, |s| s);
+    takes_stock(&again).await;
+    assert!(enters(&again, "ivan", PASSWORD).await);
+    assert!(!enters(&again, "ivan", NEW).await);
+    assert_eq!(kinds(&news(&again).await), [""; 0]);
+}
+
+/// One account is no reason to think that the database is older. It is found all the
+/// same, also if nobody uses it, and that is on record once.
+#[tokio::test]
+async fn one_older_version_is_found_by_itself() {
+    let site = Site::new().await;
+    let one = &site.one;
+    site.takes(Method::POST, "/disable").await;
+    site.put_back().await;
+    takes_stock(one).await;
+    assert_eq!(recorded(one), 0, "it may have been read before");
+    for _ in 0..3 {
+        one.clock.advance(60 * 60);
+        takes_stock(one).await;
+        assert_eq!(recorded(one), 1);
+    }
+    let records = one.audit.records();
+    assert!(!records.iter().any(|r| r.action == "system.store_older"));
+}
+
+/// Nobody has used these accounts, and no list has had them yet. They are missed all the
+/// same, whoever has asked for them.
+#[tokio::test]
+async fn new_accounts_are_missed() {
+    let mut site = Site::new().await;
+    let store = Faulty::new(site.one.raw.clone());
+    site.one.raw = store.clone();
+    let one = another(&site.one, |s| site.source(s));
+    takes_stock(&one).await;
+    let new = json!({ "username": "erin", "password": PASSWORD });
+    let new = api(Method::POST, "/admin/v1/users", &site.admin, Some(new));
+    let hired = json!({ "userName": "frank", "active": true });
+    let hired = Request::post("/scim/v2/Users")
+        .header(header::AUTHORIZATION, format!("Bearer {}", site.token))
+        .header(header::CONTENT_TYPE, "application/scim+json")
+        .body(Body::from(hired.to_string()));
+    for new in [new, from_peer(hired.unwrap(), "192.0.2.10")] {
+        let answer = send(&one, new).await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+        let id = answer.json()["id"].as_str().unwrap().to_string();
+        store.gone.lock().unwrap().insert(id.clone());
+        one.clock.advance(1);
+        takes_stock(&one).await;
+        let records = one.audit.records();
+        let last = records.last().unwrap();
+        assert_eq!(last.action, "system.records_gone");
+        assert_eq!(last.details["ids"], id);
+    }
 }
 
 /// Nobody is turned away because somebody else has just changed the account.

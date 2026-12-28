@@ -347,7 +347,8 @@ impl Porter {
         let mail_every = self.cfg.audit_log_mail_secs();
         let passed_on = anchor.pass_on(end, store.as_ref(), mailer, mail_every, now);
         passed_on.await;
-        let new = self.keeper.notices();
+        let ask = || self.keeper.notices();
+        let new = stock::notices(ask, store.as_ref(), &self.keeper).await;
         if self.notices.lock().pass_on(new, mailer, anchor.end()) {
             anchor.was_mailed(now);
         }

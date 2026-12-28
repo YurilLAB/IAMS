@@ -1401,11 +1401,18 @@ anything has been taken out:
 | Event | What it means |
 |---|---|
 | `system.records_gone` | Accounts, roles or applications were there and aren't any more. Nothing in IAMS deletes them |
-| `system.store_older` | The store has none of the last changes that the audit log knows of: somebody has put back an older copy, or it couldn't be written to |
+| `system.store_older` | The store has none of the last changes that the audit log knows of: somebody has put back an older copy, or it couldn't be written to. Or it has older versions of several accounts again while IAMS is running (`counts: after a restart`) |
+| `system.record_outdated` | The same for one account |
 | `system.long_silence` | The last line of the audit log is more than a day old. If the machine was switched off, that is all. If it goes on from an old snapshot, everything since then is undone, and nothing else in it says so |
 
 Each is said once. If you have done it yourself, there is nothing to do; `iams sign-records --accept` before
 the start says so in advance, for example if you had to delete somebody's data from the database.
+
+**While IAMS is running, older versions don't count:** nobody can use an account of which the store has
+had a newer version. After a restart of all instances they do, because then IAMS can't tell a store that you have restored
+from one that somebody else has put back. Passwords that were replaced work again, whether or not you say
+`--accept`. So stop IAMS before you put back an older store. If the mail comes and it wasn't
+you, don't restart IAMS until the newer versions are back.
 
 **What a restored store doesn't bring back:** accounts that were disabled since the
 copy was made, sign-ins that were ended, and roles that were taken away. IAMS finds them in

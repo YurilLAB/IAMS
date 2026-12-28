@@ -16,11 +16,11 @@ use std::time::Duration;
 use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, ALARM_ELSEWHERE, APPLICATION_ACCESS,
-    APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE,
-    BACKUP_RESTORED, BROWSER_SWAPPED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN,
-    RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
-    TOO_MANY_LEFT, is_bait, sign,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM, ALARM_ELSEWHERE,
+    APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED,
+    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COUNTS, LONG_SILENCE, MESSAGES_MISSING,
+    NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
+    STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -515,6 +515,18 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 "" => "nobody knows their names".into(),
                 names => format!("{names:?}"),
             },
+        ),
+        STORE_OLDER if detail(COUNTS) == AFTER_A_RESTART => format!(
+            "The store is older than it was: it had newer versions of {} accounts, since {} or \
+             later. Nobody can use these accounts now. If you have put back an older copy of the \
+             store, restart IAMS, all instances of it. After that, the older versions count: \
+             passwords and passkeys that were replaced are good again. Accounts that were \
+             disabled since then are still disabled, and who was signed out is. The audit log says \
+             for which accounts (record.signed). If nobody of yours has done that, somebody can \
+             write to the store, and may know one of the old passwords: then don't restart IAMS \
+             before the newer versions are back.",
+            detail("changes"),
+            date("since"),
         ),
         STORE_OLDER => format!(
             "The store is older than the audit log: it doesn't have any of the last {} changes, \
@@ -1080,6 +1092,30 @@ mod tests {
         let (subject, text) = in_words(after([elsewhere]));
         assert!(subject.contains("another instance"), "{subject}");
         for words in ["read the keys", "15 January 2027", "disconnect that one"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+    }
+
+    /// What to do depends on whether IAMS goes by the older store already.
+    #[test]
+    fn an_older_store_counts_after_a_restart() {
+        let older = || {
+            let older = event(STORE_OLDER).detail("changes", 7);
+            older.detail("since", 1_800_000_000)
+        };
+        let (subject, text) = in_words(after([older()]));
+        assert!(subject.contains("the store is older"), "{subject}");
+        for words in ["the last 7 changes", "15 January 2027", "are good again"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+        assert!(!text.contains("restart"), "{text}");
+        let (_, text) = in_words(after([older().detail(COUNTS, AFTER_A_RESTART)]));
+        for words in [
+            "7 accounts",
+            "15 January 2027",
+            "Nobody can use",
+            "restart IAMS",
+        ] {
             assert!(text.contains(words), "{words}: {text}");
         }
     }

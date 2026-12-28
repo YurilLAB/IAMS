@@ -694,6 +694,13 @@ impl Provider {
         Ok(request)
     }
 
+    /// Save a new account that has just been signed. The authority hears that it is there,
+    /// or nobody would miss it.
+    pub async fn create_signed_user(&self, user: &User) -> Result<(), ProviderError> {
+        self.store.create_user(user.clone()).await?;
+        Ok(self.authority.saved(Box::new(user.clone()))?)
+    }
+
     /// Save an account that has just been signed.
     pub(crate) async fn save_signed_user(&self, user: User) -> Result<User, ProviderError> {
         self.store.update_user(user.clone()).await?;
