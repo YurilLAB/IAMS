@@ -10,7 +10,7 @@
 //! first, and don't write if nothing changes, because strangers can ask for
 //! that as often as they like; and keep little of what was used.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use crate::contents::{Contents, NOT_EMPTY, Portable};
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
@@ -315,6 +316,78 @@ fn persist(path: &Path, d: &Durable) -> Result<(), StoreError> {
             .map_err(backend)?;
     }
     Ok(())
+}
+
+/// Put them in `into`, unless one of them is there twice.
+fn put_all<K: std::hash::Hash + Eq, T>(
+    all: Vec<T>,
+    into: &mut HashMap<K, T>,
+    key: impl Fn(&T) -> K,
+) -> Result<(), StoreError> {
+    for one in all {
+        if into.insert(key(&one), one).is_some() {
+            return Err(StoreError::Conflict("one of them is there twice".into()));
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl Portable for MemoryStore {
+    async fn contents(&self) -> Result<Contents, StoreError> {
+        let d = self.durable.read();
+        let mut all = Contents {
+            tenants: d.tenants.values().cloned().collect(),
+            users: d.users.values().cloned().collect(),
+            roles: d.roles.values().cloned().collect(),
+            clients: d.clients.values().cloned().collect(),
+            unreadable: 0,
+        };
+        all.tenants.sort_by_key(|t| t.id);
+        all.users.sort_by_key(|u| u.id);
+        all.roles.sort_by_key(|r| r.id);
+        all.clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+        Ok(all)
+    }
+
+    async fn fill(&self, contents: Contents) -> Result<(), StoreError> {
+        // Without a file, a failure would leave half of it.
+        let mut new = Durable::default();
+        put_all(contents.tenants, &mut new.tenants, |t| t.id)?;
+        put_all(contents.users, &mut new.users, |u| u.id)?;
+        put_all(contents.roles, &mut new.roles, |r| r.id)?;
+        put_all(contents.clients, &mut new.clients, |c| c.client_id.clone())?;
+        let mut names = HashSet::new();
+        let users = new
+            .users
+            .values()
+            .map(|u| (u.tenant_id, "user", &u.username));
+        let roles = new.roles.values().map(|r| (r.tenant_id, "role", &r.name));
+        let clients = new.clients.values();
+        let clients = clients.map(|c| (c.tenant_id, "client", &c.client_id));
+        for (tenant, kind, name) in users.chain(roles).chain(clients) {
+            if !new.tenants.contains_key(&tenant) {
+                return Err(StoreError::Invalid("unknown tenant".into()));
+            }
+            if !names.insert((tenant, kind, name)) {
+                return Err(StoreError::Conflict(format!("{kind} {name}")));
+            }
+        }
+        self.mutate(|d| {
+            let before = [
+                d.tenants.len(),
+                d.users.len(),
+                d.roles.len(),
+                d.clients.len(),
+            ];
+            if before != [0; 4] {
+                return Err(StoreError::Conflict(NOT_EMPTY.into()));
+            }
+            (d.tenants, d.users) = (new.tenants, new.users);
+            (d.roles, d.clients) = (new.roles, new.clients);
+            Ok(())
+        })
+    }
 }
 
 #[async_trait]
@@ -1334,6 +1407,23 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn everything_can_be_taken_along() {
+        use std::sync::Arc;
+
+        crate::conformance::is_portable(|| async { Arc::new(MemoryStore::new()) }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let make = || {
+            let n = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = dir.path().join(format!("p{n}.json"));
+            async move { Arc::new(MemoryStore::open(&path).unwrap()) }
+        };
+        crate::conformance::is_portable(make).await;
+        let filled = MemoryStore::open(&dir.path().join("p1.json")).unwrap();
+        assert_eq!(filled.contents().await.unwrap().users.len(), 2);
     }
 
     #[tokio::test]

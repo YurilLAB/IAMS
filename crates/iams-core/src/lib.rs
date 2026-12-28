@@ -11,6 +11,7 @@ pub mod breached;
 pub mod clock;
 #[cfg(any(test, feature = "test-util"))]
 pub mod conformance;
+pub mod contents;
 pub mod ids;
 pub mod memory;
 pub mod model;
@@ -23,6 +24,7 @@ pub mod store;
 pub mod validate;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use contents::{Contents, Portable};
 pub use ids::{RoleId, TenantId, UserId};
 pub use memory::MemoryStore;
 pub use permission::Permission;

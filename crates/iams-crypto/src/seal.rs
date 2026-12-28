@@ -41,6 +41,12 @@ impl SealKey {
 
     /// Encrypt `plaintext` bound to `context`. Output is printable ASCII.
     pub fn seal(&self, context: &[u8], plaintext: &[u8]) -> String {
+        let sealed = self.seal_bytes(context, plaintext);
+        format!("{VERSION_PREFIX}{}", b64::encode(sealed))
+    }
+
+    /// The same, but not printable, which would take a third more.
+    pub(crate) fn seal_bytes(&self, context: &[u8], plaintext: &[u8]) -> Vec<u8> {
         let nonce = random::bytes::<NONCE_LEN>();
         let ct = self
             .0
@@ -55,7 +61,7 @@ impl SealKey {
         let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
         out.extend_from_slice(&*nonce);
         out.extend_from_slice(&ct);
-        format!("{VERSION_PREFIX}{}", b64::encode(out))
+        out
     }
 
     /// Decrypt a value produced by [`SealKey::seal`] with the same context.
@@ -64,6 +70,15 @@ impl SealKey {
             .strip_prefix(VERSION_PREFIX)
             .and_then(b64::decode)
             .ok_or(SealError::Invalid)?;
+        self.open_bytes(context, &raw)
+    }
+
+    /// Decrypt what [`SealKey::seal_bytes`] has made with the same context.
+    pub(crate) fn open_bytes(
+        &self,
+        context: &[u8],
+        raw: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, SealError> {
         if raw.len() < NONCE_LEN + TAG_LEN {
             return Err(SealError::Invalid);
         }

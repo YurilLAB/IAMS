@@ -82,15 +82,20 @@ impl H {
     /// The authority as it is after a restart: with the same keys and files, and
     /// nothing that it remembers.
     pub fn restarted(&self) -> LocalAuthority {
+        let authority = self.starting();
+        ask(&authority).open_for_business().unwrap();
+        authority
+    }
+
+    /// The same before anybody can reach the server.
+    pub fn starting(&self) -> LocalAuthority {
         let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
         let rules = Rules::new(&self.p.config, false, None);
         let (clock, audit) = (self.clock.clone(), self.p.audit.clone());
-        let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
+        LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
             .with_history(&self.audit.records())
             .with_journal(open_journal(&self.journal))
-            .unwrap();
-        ask(&authority).open_for_business().unwrap();
-        authority
+            .unwrap()
     }
 
     /// The authority of another instance, and its audit log.

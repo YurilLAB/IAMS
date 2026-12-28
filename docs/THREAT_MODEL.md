@@ -67,6 +67,12 @@ This document lists what IAMS defends against, how, and what it currently does
 | Putting back a browser or a network that the owner has had forgotten with "This wasn't me" | The signature of a browser and the fingerprint of a network are only good until then. This is part of the signed account, and the audit log has it as well, so neither an older version of the account nor a restart brings them back | yes |
 | Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used. What IAMS only reads goes by this, too: whether a token still counts for its APIs, UserInfo and `/introspect`, which roles open the admin API, and what administrators and SCIM get to see of an account. An older version that is there a minute after a newer one was saved is recorded as `system.record_outdated`, and the `security_contacts` hear of it | yes |
 | The same at another instance than the one that made the change | The key keepers tell each other within five seconds, past the servers. Replaced passwords and removed keys count as soon as the store has the new version, and until a restart, as above | yes (also with two real servers) |
+| A backup, to read what is in it | It is encrypted for recovery keys, whose secret halves don't belong on the machine. Whoever takes that over can't open earlier ones either | yes |
+| Changing a backup, cutting it short, or putting it together from several | It opens as it was made, or not at all | yes |
+| Making a false backup, which anybody can who knows the public key, so that it writes elsewhere or crashes something | Names come from a list, every length has to fit, and the log and the keys in it have to be whole. Nothing is written before that | yes |
+| Making a false backup with a copied master key, where everything fits together | Every backup is in the audit log with its digest. A copy of the log that has left the machine shows that this one isn't, and `iams backup restore` then refuses it | yes |
+| Having an old backup restored, to bring back an account or a role that was taken away | With a later log, all of that is taken away again. The command says how old the backup is, and the `security_contacts` get mail | yes (also with the real program) |
+| Coming back with a backup that was made after they had broken in | With `--intruder-since`, accounts that were signed since are switched off, and roles and applications left out, also those that the log can't explain | yes |
 | Changing an account at one instance in the very moment in which it is disabled at another, so that one of the two changes gets lost | The store takes one of them. The key keeper of the other instance knows which version its own change was made from, and adds that change to the version in the store instead of putting its own version over it | yes (also with two real servers) |
 | Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
@@ -366,6 +372,8 @@ only change the store, not against somebody inside the program.
   three processes do everything they are for, with files and with PostgreSQL,
   while `iams check-isolation` tries what an intruder would. The same attempts
   are made without isolation, where all of them have to succeed.
+- **Backups** (`tests/backup.rs` in `iams-server`): restored with files and with PostgreSQL, altered in every
+  part, cut short, false ones, with logs that fit and logs that don't, and interrupted at every step.
 - **Older systems**: the same static program on kernels 4.15, 4.18, 5.4 and 5.15
   in virtual machines, on processors (emulated) without instructions for AES,
   and as a service on RHEL-compatible systems 8 and 9.
@@ -538,6 +546,14 @@ Tracked in the roadmap:
   protect accounts and the audit log, whose keys come from the master key; separate
   audit-signing keys are planned. A break-in through the server doesn't reach any of them,
   one through the host does.
+- **A backup knows nothing about what came later.** With a later audit log, IAMS knows what was taken away,
+  but not which password or passkey was chosen instead: people have the old one back, also if it was replaced because
+  somebody else knew it. The command lists them. Without a later log, disabled accounts come back as well.
+  Copy the log away more often than the store.
+- **A backup has the same master key** as the machine that it is from. If somebody was root there, restoring
+  doesn't keep them out. Nor does IAMS notice false backups without a copy of the log from elsewhere.
+- **Whoever has a recovery key and a backup has everything**, as with the data folder itself. IAMS doesn't split
+  the key among several people.
 - **What the network check can't tell.** Somebody in the administrator's own
   network, or on their computer, passes it. That takes an application with a key,
   and against malicious software on the computer nothing here helps.

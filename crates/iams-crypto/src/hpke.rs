@@ -1,5 +1,6 @@
 //! Hybrid public key encryption (RFC 9180): what a browser encrypts for the key
-//! keeper, so that nobody in between can read it.
+//! keeper, so that nobody in between can read it, and what a backup is locked with
+//! (see [`crate::locked`]).
 //!
 //! One suite only, of parts that browsers have had for years: DHKEM(P-256,
 //! HKDF-SHA256), HKDF-SHA256 and AES-256-GCM, in base mode, for one message per
@@ -129,31 +130,37 @@ impl PrivateKey {
     }
 }
 
+/// Whether [`seal`] can encrypt something for this key.
+pub fn is_public_key(key: &[u8]) -> bool {
+    key.len() == PUBLIC_LEN && PublicKey::from_sec1_bytes(key).is_ok()
+}
+
+/// Encrypt `text` for the holder of the public key `to`, an uncompressed point.
+/// Nothing if that isn't one. Nobody else can open it, not even whoever has
+/// called this. It doesn't say who that was.
+pub fn seal(to: &[u8], info: &[u8], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    seal_from(&crate::random::bytes::<32>()[..], to, info, aad, text)
+}
+
+/// `seed` is only good for one message.
+fn seal_from(seed: &[u8], to: &[u8], info: &[u8], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if !is_public_key(to) {
+        return None;
+    }
+    let ours = PrivateKey::derive(seed);
+    let shared = agree(&ours.secret, &PublicKey::from_sec1_bytes(to).ok()?);
+    let (key, nonce) = schedule(&*shared, &ours.public, to, info);
+    let mut text = Zeroizing::new(text.to_vec());
+    let tag = key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut text);
+    Some([&ours.public[..], &text, tag.ok()?.as_ref()].concat())
+}
+
 /// What the browser does, for tests.
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing {
-    use super::*;
-
     /// Encrypt `text` for the holder of `to`.
     pub fn seal(to: &[u8], info: &[u8], aad: &[u8], text: &[u8]) -> Vec<u8> {
-        seal_from(&crate::random::bytes::<32>()[..], to, info, aad, text)
-    }
-
-    pub(super) fn seal_from(
-        seed: &[u8],
-        to: &[u8],
-        info: &[u8],
-        aad: &[u8],
-        text: &[u8],
-    ) -> Vec<u8> {
-        let ours = PrivateKey::derive(seed);
-        let theirs = PublicKey::from_sec1_bytes(to).expect("a public key");
-        let shared = agree(&ours.secret, &theirs);
-        let (key, nonce) = schedule(&*shared, &ours.public, to, info);
-        let mut text = text.to_vec();
-        key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut text)
-            .expect("a short message");
-        [&ours.public[..], &text].concat()
+        super::seal(to, info, aad, text).expect("a public key")
     }
 }
 
@@ -191,8 +198,8 @@ mod tests {
         let text = key.open(info, aad, &message).unwrap();
         assert_eq!(*text, b"Beauty is truth, truth beauty");
         let from = hex("a90d3417c3da9cb6c6ae19b4b5dd6cc9529a4cc24efb7ae0ace1f31887a8cd6c");
-        let sealed = testing::seal_from(&from, key.public(), info, aad, &text);
-        assert_eq!(sealed, message);
+        let sealed = seal_from(&from, key.public(), info, aad, &text);
+        assert_eq!(sealed, Some(message));
     }
 
     #[test]
@@ -211,5 +218,12 @@ mod tests {
             assert!(key.open(b"info", b"aad", &message[..i]).is_none(), "{i}");
         }
         assert!(!format!("{key:?}").contains(char::is_numeric));
+        // Neither a point in another form, nor one that isn't on the curve.
+        let mut beside = key.public().to_vec();
+        beside[64] ^= 1;
+        let short = [&[2 + (key.public()[64] & 1)], &key.public()[1..33]].concat();
+        for no_key in [&b""[..], &beside, &short] {
+            assert!(!is_public_key(no_key) && seal(no_key, b"", b"", b"text").is_none());
+        }
     }
 }

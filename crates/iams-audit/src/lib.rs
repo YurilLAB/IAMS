@@ -608,6 +608,19 @@ impl AuditLog {
         }
     }
 
+    /// These are in the log already, and nobody has been told: a command has written
+    /// them while the server was off. Only those that are watched count.
+    pub fn catch_up(&self, records: &[Record]) {
+        if let Log::Here(here) = &self.0 {
+            let mut notable = here.notable.lock();
+            for record in records {
+                if here.watched.contains(&record.action.as_str()) {
+                    notable.add(record.clone());
+                }
+            }
+        }
+    }
+
     /// The same, but only the first record of each.
     pub fn take_notable(&self) -> Vec<Record> {
         let things = self.take_bundles().into_iter().flat_map(|b| b.things);
@@ -696,9 +709,14 @@ pub fn read_jsonl(path: &Path) -> Result<(Vec<Record>, usize), AuditError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(e.into()),
     };
+    Ok(parse_jsonl(BufReader::new(file))?)
+}
+
+/// The same for a log that is somewhere else than in a file.
+pub fn parse_jsonl(log: impl BufRead) -> io::Result<(Vec<Record>, usize)> {
     let (mut records, mut cut_off) = (Vec::new(), 0);
     // Not as text: it may end in the middle of a letter.
-    for line in BufReader::new(file).split(b'\n') {
+    for line in log.split(b'\n') {
         let line = line?;
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;

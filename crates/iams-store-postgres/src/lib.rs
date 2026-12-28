@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use iams_core::contents::NOT_EMPTY;
 use iams_core::model::{
     AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
     Tenant, User, Wrong,
@@ -31,7 +32,8 @@ use iams_core::store::{
     budget_in_ms,
 };
 use iams_core::{
-    FoundUsers, IdleUsers, LoginGate, Redemption, Store, StoreError, TenantId, UserId,
+    Contents, FoundUsers, IdleUsers, LoginGate, Portable, Redemption, Store, StoreError, TenantId,
+    UserId,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -39,7 +41,7 @@ use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
 use sqlx_core::types::Json;
-use sqlx_postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
+use sqlx_postgres::{PgConnectOptions, PgConnection, PgExecutor, PgPool, PgPoolOptions, PgRow};
 
 /// Ordered, append-only schema migrations.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -389,6 +391,58 @@ impl PostgresStore {
         self.pool.close().await;
     }
 
+    async fn insert_tenant(to: impl PgExecutor<'_>, tenant: &Tenant) -> Result<(), StoreError> {
+        query("INSERT INTO tenants (id, slug, data) VALUES ($1, $2, $3)")
+            .bind(tenant.id.0)
+            .bind(&tenant.slug)
+            .bind(json(tenant))
+            .execute(to)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn insert_user(to: impl PgExecutor<'_>, user: &User) -> Result<(), StoreError> {
+        query(
+            "INSERT INTO users (id, tenant_id, username, version, data) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user.id.0)
+        .bind(user.tenant_id.0)
+        .bind(&user.username)
+        .bind(ts(user.version))
+        .bind(json(user))
+        .execute(to)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn insert_role(to: impl PgExecutor<'_>, role: &Role) -> Result<(), StoreError> {
+        query("INSERT INTO roles (id, tenant_id, name, data) VALUES ($1, $2, $3, $4)")
+            .bind(role.id.0)
+            .bind(role.tenant_id.0)
+            .bind(&role.name)
+            .bind(json(role))
+            .execute(to)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn insert_client(
+        to: impl PgExecutor<'_>,
+        client: &OAuthClient,
+    ) -> Result<(), StoreError> {
+        query("INSERT INTO clients (client_id, tenant_id, data) VALUES ($1, $2, $3)")
+            .bind(&client.client_id)
+            .bind(client.tenant_id.0)
+            .bind(json(client))
+            .execute(to)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
     fn user_from(row: &PgRow) -> Result<User, StoreError> {
         let mut u: User = decode(row)?;
         u.version = version(row.try_get("version").map_err(db)?);
@@ -483,18 +537,91 @@ async fn write_user(conn: &mut PgConnection, user: &User) -> Result<(), StoreErr
     Ok(())
 }
 
+/// Every row of a table that is what it says it is, and how many are not. `key` names
+/// the column with the `id` that a record of this kind has. In the same order on every
+/// machine, whichever language the database is set to.
+async fn all_of<T>(
+    conn: &mut PgConnection,
+    (table, key): (&str, &str),
+    read: impl Fn(&PgRow) -> Result<T, StoreError>,
+    id: impl Fn(&T) -> String,
+) -> Result<(Vec<T>, usize), StoreError> {
+    let select = format!(
+        r#"SELECT *, {key}::text AS its_key FROM {table} ORDER BY {key}::text COLLATE "C""#
+    );
+    let rows = query(&select).fetch_all(conn).await.map_err(db)?;
+    let all = rows.iter().filter_map(|row| {
+        let its_key: String = row.try_get("its_key").ok()?;
+        // Somebody may have put a copy of one in the place of another.
+        read(row).ok().filter(|one| id(one) == its_key)
+    });
+    let all: Vec<_> = all.collect();
+    let others = rows.len() - all.len();
+    Ok((all, others))
+}
+
+#[async_trait]
+impl Portable for PostgresStore {
+    async fn contents(&self) -> Result<Contents, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Without it, a role that is created in between could be missing.
+        query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let conn = &mut *tx;
+        let (tenants, a) = all_of(conn, ("tenants", "id"), decode, |t: &Tenant| {
+            t.id.to_string()
+        })
+        .await?;
+        let (roles, b) = all_of(conn, ("roles", "id"), decode, |r: &Role| r.id.to_string()).await?;
+        let of_client = |c: &OAuthClient| c.client_id.clone();
+        let (clients, c) = all_of(conn, ("clients", "client_id"), decode, of_client).await?;
+        let (users, d) =
+            all_of(conn, ("users", "id"), Self::user_from, |u| u.id.to_string()).await?;
+        let all = Contents {
+            tenants,
+            users,
+            roles,
+            clients,
+            unreadable: a + b + c + d,
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(all)
+    }
+
+    async fn fill(&self, contents: Contents) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Not two of them at once, and no instance that starts in between.
+        lock_schema_changes(&mut tx).await?;
+        for table in ["tenants", "users", "roles", "clients"] {
+            let look = format!("SELECT EXISTS (SELECT FROM {table})");
+            let is_used: bool = query_scalar(&look).fetch_one(&mut *tx).await.map_err(db)?;
+            if is_used {
+                return Err(StoreError::Conflict(NOT_EMPTY.into()));
+            }
+        }
+        for tenant in &contents.tenants {
+            Self::insert_tenant(&mut *tx, tenant).await?;
+        }
+        for role in &contents.roles {
+            Self::insert_role(&mut *tx, role).await?;
+        }
+        for client in &contents.clients {
+            Self::insert_client(&mut *tx, client).await?;
+        }
+        for user in &contents.users {
+            Self::insert_user(&mut *tx, user).await?;
+        }
+        tx.commit().await.map_err(db)
+    }
+}
+
 #[async_trait]
 impl Store for PostgresStore {
     // ---- tenants -------------------------------------------------------
     async fn create_tenant(&self, tenant: Tenant) -> Result<(), StoreError> {
-        query("INSERT INTO tenants (id, slug, data) VALUES ($1, $2, $3)")
-            .bind(tenant.id.0)
-            .bind(&tenant.slug)
-            .bind(json(&tenant))
-            .execute(&self.pool)
-            .await
-            .map_err(db)?;
-        Ok(())
+        Self::insert_tenant(&self.pool, &tenant).await
     }
 
     async fn tenant(&self, id: TenantId) -> Result<Option<Tenant>, StoreError> {
@@ -529,18 +656,7 @@ impl Store for PostgresStore {
 
     // ---- users ---------------------------------------------------------
     async fn create_user(&self, user: User) -> Result<(), StoreError> {
-        query(
-            "INSERT INTO users (id, tenant_id, username, version, data) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(user.id.0)
-        .bind(user.tenant_id.0)
-        .bind(&user.username)
-        .bind(ts(user.version))
-        .bind(json(&user))
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(())
+        Self::insert_user(&self.pool, &user).await
     }
 
     async fn user(&self, id: UserId) -> Result<Option<User>, StoreError> {
@@ -764,15 +880,7 @@ impl Store for PostgresStore {
 
     // ---- roles ---------------------------------------------------------
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
-        query("INSERT INTO roles (id, tenant_id, name, data) VALUES ($1, $2, $3, $4)")
-            .bind(role.id.0)
-            .bind(role.tenant_id.0)
-            .bind(&role.name)
-            .bind(json(&role))
-            .execute(&self.pool)
-            .await
-            .map_err(db)?;
-        Ok(())
+        Self::insert_role(&self.pool, &role).await
     }
 
     async fn role_by_name(&self, tenant: TenantId, name: &str) -> Result<Option<Role>, StoreError> {
@@ -823,14 +931,7 @@ impl Store for PostgresStore {
 
     // ---- OAuth clients -------------------------------------------------
     async fn create_client(&self, client: OAuthClient) -> Result<(), StoreError> {
-        query("INSERT INTO clients (client_id, tenant_id, data) VALUES ($1, $2, $3)")
-            .bind(&client.client_id)
-            .bind(client.tenant_id.0)
-            .bind(json(&client))
-            .execute(&self.pool)
-            .await
-            .map_err(db)?;
-        Ok(())
+        Self::insert_client(&self.pool, &client).await
     }
 
     async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {

@@ -17,6 +17,12 @@ use serde::Serialize;
 
 /// Signed along with the record, so that it can't pass for anything else.
 const PURPOSE: &str = "iams/record/v1";
+/// What the audit log calls a record that is new, and nothing else has happened to.
+pub(super) const CREATED: &str = "created";
+/// An older version of an account was brought up to date.
+pub(super) const TAKEN_BEFORE: &str = "taken away before";
+/// One of the recovery codes was used.
+pub(super) const CODE_USED: &str = "recovery code used";
 /// The clock may be set between question and answer.
 pub(super) const LEEWAY: u64 = 60;
 
@@ -38,6 +44,8 @@ pub trait Record: private::Sealed {
     fn tenant(&self) -> TenantId;
     /// For the log.
     fn describe(&self) -> (&'static str, String);
+    /// What people call it.
+    fn called(&self) -> &str;
 }
 
 fn message(kind: &str, serial: u64, facts: &impl Serialize) -> Vec<u8> {
@@ -169,6 +177,10 @@ impl Record for User {
     fn describe(&self) -> (&'static str, String) {
         ("account", self.id.to_string())
     }
+
+    fn called(&self) -> &str {
+        &self.username
+    }
 }
 
 #[derive(Serialize)]
@@ -209,6 +221,10 @@ impl Record for Role {
 
     fn describe(&self) -> (&'static str, String) {
         ("role", self.id.to_string())
+    }
+
+    fn called(&self) -> &str {
+        &self.name
     }
 }
 
@@ -266,6 +282,10 @@ impl Record for OAuthClient {
 
     fn describe(&self) -> (&'static str, String) {
         ("application", self.client_id.clone())
+    }
+
+    fn called(&self) -> &str {
+        &self.name
     }
 }
 

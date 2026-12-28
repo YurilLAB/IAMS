@@ -62,21 +62,51 @@ pub(super) enum News {
 impl News {
     /// Nothing if it doesn't take anything away.
     pub(super) fn of(record: &Record) -> Option<Self> {
+        (record.action == SIGNED).then(|| Self::in_log(record))?
+    }
+
+    /// The same for the log of another instance, which has what that one was told, too.
+    pub(super) fn in_log(record: &Record) -> Option<Self> {
         let detail = |name: &str| record.details.get(name).cloned();
         let (kind, changes) = (detail("kind")?, detail("changes")?);
-        let is_signed = record.action == SIGNED && record.outcome == Outcome::Success;
+        let is_signed = [SIGNED, ELSEWHERE].contains(&&*record.action);
+        let is_signed = is_signed && record.outcome == Outcome::Success;
         (is_signed && matters_elsewhere(&kind, &changes)).then_some(())?;
+        let at = match detail("at") {
+            Some(at) if record.action == ELSEWHERE => at.parse().ok()?,
+            _ => record.ts,
+        };
         Some(Self::Signed {
             kind,
             target: record.target.clone()?,
             changes,
             serial: detail("serial")?.parse().ok()?,
-            at: record.ts,
+            at,
         })
     }
-}
 
-impl News {
+    /// What was signed elsewhere, its serial number, what it changed, and what to put
+    /// on record.
+    pub(super) fn signed_elsewhere(self) -> Option<(String, u64, String, Event)> {
+        let Self::Signed {
+            kind,
+            target,
+            changes,
+            serial,
+            at,
+        } = self
+        else {
+            return None;
+        };
+        let event = Event::new("system", ELSEWHERE, Outcome::Success)
+            .target(&target)
+            .detail("kind", kind)
+            .detail("changes", &changes)
+            .detail("serial", serial)
+            .detail("at", at);
+        Some((target, serial, changes, event))
+    }
+
     fn size(&self) -> usize {
         match self {
             Self::Signed { changes, .. } => changes.len(),
@@ -168,8 +198,7 @@ impl Other {
 /// What came from the others.
 #[derive(Debug, Default)]
 pub(super) struct Heard {
-    /// What was signed elsewhere, its serial number, what it changed, and what to
-    /// put on record.
+    /// See [`News::signed_elsewhere`].
     pub signed: Vec<(String, u64, String, Event)>,
     /// Versions of accounts that the store has got.
     pub saved: Vec<(UserId, u64)>,
@@ -311,21 +340,7 @@ impl Keepers {
             }
             for news in news {
                 match news {
-                    News::Signed {
-                        kind,
-                        target,
-                        changes,
-                        serial,
-                        at,
-                    } => {
-                        let event = Event::new("system", ELSEWHERE, Outcome::Success)
-                            .target(&target)
-                            .detail("kind", kind)
-                            .detail("changes", &changes)
-                            .detail("serial", serial)
-                            .detail("at", at);
-                        heard.signed.push((target, serial, changes, event));
-                    }
+                    News::Signed { .. } => heard.signed.extend(news.signed_elsewhere()),
                     News::Saved { account, serial } if is_since => {
                         heard.saved.push((account, serial));
                     }

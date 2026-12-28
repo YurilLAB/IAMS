@@ -19,6 +19,7 @@ pub mod hpke;
 pub mod issued;
 pub mod jwt;
 pub mod keys;
+pub mod locked;
 pub mod random;
 pub mod seal;
 pub mod secret;

@@ -10,8 +10,12 @@ use std::sync::Arc;
 use common::*;
 use iams_core::model::{User, UserStatus};
 use iams_core::{Clock, StoreError};
+use iams_mfa::recovery;
 use iams_oidc::ProviderError;
-use iams_oidc::authority::{Authority, LocalAuthority, Passwords, Proof, Refusal, Shown, Typed};
+use iams_oidc::authority::records::is_genuine;
+use iams_oidc::authority::{
+    Authority, LocalAuthority, Passwords, Proof, Refusal, Shown, Typed, Which,
+};
 use iams_oidc::login::LoginOutcome;
 
 const NEW: &str = "something new entirely";
@@ -252,6 +256,82 @@ async fn a_restored_backup_locks_nobody_out() {
     let (after, proof) = new_password(&h, &now);
     h.p.save_user(&now, after, proof).await.unwrap();
     assert!(signs_in(&h, NEW).await && !signs_in(&h, PASSWORD).await);
+}
+
+/// IAMS goes on from a backup, and has a later audit log.
+#[tokio::test]
+async fn an_account_from_a_backup_is_without_what_was_taken_since() {
+    let h = harness().await;
+    let codes = recovery::generate(3);
+    let mut user = alice(&h).await;
+    user.mfa.recovery_hashes = codes.hashes.clone();
+    h.put_user(user).await;
+    let backup = alice(&h).await;
+    let use_code = |authority: &LocalAuthority, code: &str| {
+        let user = || Box::new(backup.clone());
+        let (which, flow) = (Which::Current, "flow".to_string());
+        let ticket = ask(authority).check_password(
+            Some(user()),
+            which,
+            PASSWORD.into(),
+            flow.clone(),
+            None,
+            Shown::Nothing,
+        );
+        let ticket = ticket.unwrap().ticket;
+        ask(authority).use_recovery_code(user(), code.into(), ticket, flow, Shown::Nothing)
+    };
+    h.clock.advance(3600);
+    use_code(&h.authority, &codes.plaintext[0]).unwrap();
+    let (other, their_log) = h.elsewhere();
+    use_code(&other, &codes.plaintext[1]).unwrap();
+    let mut cut = backup.clone();
+    cut.forget_places_but(None);
+    ask(&other)
+        .change_user(Some(backup.clone().into()), cut.into(), wasnt_me(&h))
+        .unwrap();
+    h.clock.advance(3600);
+
+    let restored = |authority: &LocalAuthority, switch_off| {
+        let user = authority.restored(backup.clone(), switch_off).unwrap();
+        assert!(is_genuine(authority.records_key(), &user));
+        assert!(user.card.serial > backup.card.serial);
+        assert_eq!(user.password_hash, backup.password_hash);
+        // Every sign-in is over, whoever has a copy of what belongs to it.
+        assert!(user.tokens_valid_after >= h.clock.now());
+        user
+    };
+    let authority = h.starting();
+    let user = restored(&authority, false);
+    assert_eq!(user.mfa.recovery_hashes, codes.hashes[1..]);
+    assert_eq!((user.browsers_since, user.status), (0, backup.status));
+    // The log of the other instance has more.
+    authority.learn_from(&their_log.records()).unwrap();
+    let user = restored(&authority, false);
+    assert_eq!(user.mfa.recovery_hashes, codes.hashes[2..]);
+    assert!(user.browsers_since >= START + 3600);
+    let records = h.audit.records();
+    let heard = records.iter().filter(|r| r.action.ends_with("elsewhere"));
+    assert_eq!(heard.count(), 1);
+    let last = records.last().unwrap();
+    assert_eq!(last.action, "record.signed");
+    assert_eq!(
+        last.details["changes"],
+        "signed out, known browsers forgotten, recovery code used"
+    );
+    // The next start has that on record.
+    let user = restored(&h.starting(), true);
+    assert!(user.browsers_since >= START + 3600);
+    assert_eq!(user.status, UserStatus::Disabled);
+
+    // The server can't have any of that, or give out what it has made up.
+    let mut forged = backup.clone();
+    forged.email = Some("mallory@evil.example".into());
+    authority.restored(forged, false).unwrap_err();
+    for authority in [&h.restarted(), &*h.authority] {
+        authority.restored(backup.clone(), false).unwrap_err();
+        authority.learn_from(&their_log.records()).unwrap_err();
+    }
 }
 
 /// Two instances change the same account at the same moment, going by the same

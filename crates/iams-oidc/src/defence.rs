@@ -1244,6 +1244,8 @@ pub const TOO_MANY_LEFT: &str = "provisioning.too_many";
 pub const AUDIT_LOG_CUT: &str = "system.audit_log_cut";
 /// There is a new audit log, and the store knows of others.
 pub const AUDIT_LOG_BEGUN: &str = "system.audit_log_begun";
+/// A backup was restored.
+pub const BACKUP_RESTORED: &str = "system.backup_restored";
 /// Somebody else has changed the file of the audit log while it was in use.
 pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
 /// Messages of another instance, by which it says whose account was disabled, are
@@ -1261,6 +1263,7 @@ pub const NOTABLE: &[&str] = &[
     AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
+    BACKUP_RESTORED,
     MESSAGES_MISSING,
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,

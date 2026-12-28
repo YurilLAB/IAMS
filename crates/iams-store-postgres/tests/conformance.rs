@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use iams_core::Store;
+use iams_core::{Portable, Store};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 
 fn url() -> Option<String> {
@@ -38,6 +38,19 @@ async fn postgres_passes_the_store_conformance_suite() {
         return;
     };
     iams_core::conformance::run(|| fresh(&url)).await;
+}
+
+async fn portable(url: &str) -> Arc<PostgresStore> {
+    Arc::new(PostgresStore::connect(url, fresh_schema()).await.unwrap())
+}
+
+#[tokio::test]
+async fn everything_can_be_taken_along() {
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    iams_core::conformance::is_portable(|| portable(&url)).await;
 }
 
 #[tokio::test]
@@ -114,6 +127,9 @@ async fn planted_rows_do_not_end_the_search_for_unused_accounts() {
         found.extend(page.users.into_iter().map(|(id, user)| (id, user.id)));
     }
     assert!(pages <= 4);
+    // Nor do they keep anybody from making a backup.
+    let all = store.contents().await.unwrap();
+    assert_eq!((all.users.len(), all.unreadable), (1, 5));
     assert_eq!(found, [(ids[4], ids[5]), (ids[5], ids[5])]);
     let drop = format!("DROP SCHEMA {schema} CASCADE");
     intruder.execute(drop.as_str()).await.unwrap();

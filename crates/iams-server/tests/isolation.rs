@@ -285,8 +285,8 @@ impl Site {
     }
 
     /// No file may be larger than that, which is what a full disk looks like.
-    fn serve_on_a_full_disk(&self, kilobytes: u32) -> Child {
-        let command = self.command(&["serve"]);
+    fn on_a_full_disk(&self, args: &[&str], kilobytes: u32) -> Child {
+        let command = self.command(args);
         let limits = format!("trap '' XFSZ; ulimit -f {kilobytes}; exec \"$0\" \"$@\"");
         let mut limited = Command::new("bash");
         limited
@@ -1465,7 +1465,7 @@ fn the_server_does_not_have_the_system_log() {
 fn a_full_disk_does_not_break_the_audit_log() {
     const LIMIT: u32 = 8;
     let site = Site::new("", &format!("{QUICK}\nrate_limit_per_minute = 0"));
-    let mut child = site.serve_on_a_full_disk(LIMIT);
+    let mut child = site.on_a_full_disk(&["serve"], LIMIT);
     let lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut lines = lines.map_while(Result::ok);
     assert!(lines.any(|l| l.contains("IAMS listening")));
@@ -2586,7 +2586,10 @@ fn a_new_folder_stays_new_when_the_first_start_fails() {
         );
         site.more.push_str(&more);
     }
-    let failed = site.serve_on_a_full_disk(1).wait_with_output().unwrap();
+    let failed = site
+        .on_a_full_disk(&["serve"], 1)
+        .wait_with_output()
+        .unwrap();
     assert!(!failed.status.success());
     let recorded = || fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
     let half = recorded();
@@ -2740,6 +2743,101 @@ fn losing_the_master_key_loses_passwords_but_not_accounts() {
     });
     let (_, said) = site.run(&["sign-records"]);
     assert!(said.contains("every record in the store (3)"), "{said}");
+}
+
+/// Everything is gone but a backup and a later copy of the log. Nobody has to stop
+/// IAMS to make a backup.
+#[test]
+fn a_site_comes_back_from_a_backup() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]\n";
+    let mut site = Site::new("", &format!("{QUICK}\n{}{contacts}", email(smtp)));
+    *site.inbox.lock().unwrap() = inbox.clone();
+    let key = site.folder("safe").join("key");
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    let made = Command::new(env!("CARGO_BIN_EXE_iams"))
+        .args(["backup", "new-key", &text(&key)])
+        .output();
+    let said = String::from_utf8(made.unwrap().stdout).unwrap();
+    let section = said.split("[backup]").nth(1).unwrap();
+    site.sections += &format!("[backup]{section}");
+    Site::give_away(&key);
+
+    let running = site.start();
+    let before = site.sign_in(PASSWORD, None).unwrap();
+    let to = site.folder("backups");
+    // The disk is full, or whoever makes them may not write there.
+    let failed = site.on_a_full_disk(&["backup", "create", &text(&to)], 1);
+    let failed = failed.wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
+    let backups = || {
+        let all = fs::read_dir(&to).unwrap();
+        all.map(|e| text(&e.unwrap().path())).collect::<Vec<_>>()
+    };
+    let (ok, said) = site.run(&["backup", "create", &text(&to)]);
+    assert!(ok && said.contains("ok: "), "{said}");
+    assert_eq!(backups().len(), 1);
+    // The process with the audit log hears of it.
+    wait_for("record", || {
+        (site.count("system.backup_made", "success") == 1).then_some(())
+    });
+    let changed = json!({ "current_password": PASSWORD, "new_password": NEW });
+    assert!(site.account("/password", &before, &changed).ok());
+    running.stop();
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+
+    // Nobody but the holder of the key can do anything with it.
+    let log = site.file(
+        "audit-copy.jsonl",
+        fs::read(site.data().join("audit.jsonl")).unwrap(),
+    );
+    fs::rename(site.data(), site.path("lost")).unwrap();
+    let file = &backups()[0];
+    let args = ["backup", "restore", file, "--log", &text(&log), "--key"];
+    let restore = |key: &Path| site.run(&[&args[..], &[&text(key)]].concat());
+    let wrong = site.file("wrong", &section[section.find("iams_").unwrap()..]);
+    let (ok, said) = restore(&wrong);
+    assert!(!ok && said.contains("not a recovery key"), "{said}");
+    assert!(!site.data().exists());
+
+    // The disk is full again. IAMS doesn't start with half of it.
+    let right = text(&key);
+    let failed = site.on_a_full_disk(&[&args[..], &[&*right]].concat(), 1);
+    let failed = failed.wait_with_output();
+    assert!(!failed.unwrap().status.success());
+    let mut half = site.launch();
+    assert!(!half.ended().success());
+    assert!(half.log().contains("only half restored"), "{}", half.log());
+    let (ok, said) = restore(&key);
+    assert!(ok && said.contains("ok: restored"), "{said}");
+    assert!(
+        said.contains("The log says that this one was made"),
+        "{said}"
+    );
+    assert!(
+        said.contains("\"alice\"") && said.contains(": password"),
+        "{said}"
+    );
+
+    inbox.lock().unwrap().clear();
+    let running = site.start();
+    wait_for("mail", || {
+        let all = inbox.lock().unwrap();
+        let mut all = all.iter().filter(|m| m.contains("To: it@acme.example"));
+        all.any(|m| m.contains("a backup was restored"))
+            .then_some(())
+    });
+    // The log doesn't have the new password. The sign-in is over.
+    site.sign_in(NEW, None).unwrap_err();
+    let after = site.sign_in(PASSWORD, None).unwrap();
+    let revoke = |token: &str| site.account("/sessions/revoke", token, &json!({})).ok();
+    assert!(!revoke(&before) && revoke(&after));
+    running.stop();
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+    let (ok, said) = restore(&key);
+    assert!(!ok && said.contains("isn't empty"), "{said}");
 }
 
 /// Nor does it matter how long IAMS has been counting who uses their account:

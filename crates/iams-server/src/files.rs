@@ -127,6 +127,7 @@ pub fn check(config: &Path, data_dir: &Path) -> Vec<String> {
         "config.created",
         "unused.since",
         "guesses",
+        "backups.made",
         "store.json",
         "store/store.json",
     ]

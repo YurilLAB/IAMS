@@ -37,12 +37,13 @@ use iams_core::model::{OAuthClient, User};
 use iams_core::{Clock, SystemClock, UserId};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
 use iams_oidc::authority::{
-    Ask, Authority, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply, Signed,
+    Ask, Authority, BACKUP_MADE, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply,
+    Signed,
 };
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
-    AUDIT_LOG_TOUCHED, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS,
+    AUDIT_LOG_TOUCHED, BACKUP_RESTORED, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED,
+    SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -87,7 +88,9 @@ const ITS_OWN: [&str; 9] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 13] = [
+const NOT_FOR_THE_SERVER: [&str; 15] = [
+    BACKUP_MADE,
+    BACKUP_RESTORED,
     "decoy.used",
     "record.signed_elsewhere",
     "session.refused",

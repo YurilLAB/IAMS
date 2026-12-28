@@ -5,6 +5,7 @@
 
 pub mod anchor;
 pub mod app;
+pub mod backup;
 pub mod bootstrap;
 pub mod checks;
 pub mod config;

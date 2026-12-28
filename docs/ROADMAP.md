@@ -78,6 +78,8 @@ property ships with a test proving it.
 - **v0.3, keys in a KMS or HSM**: a command gets the master key from there at each start, and the
   key for tokens can stay in an HSM for good, so that a copy of the machine or its backup is worth
   nothing.
+- **v0.3, backups that can be trusted**: one encrypted file that the machine itself can't open, and a way to go
+  on from it that takes away again what was taken away since.
 - **v0.3, one sign-in for all applications**, with a cookie that is bound to the computer or to the
   network, never for IAMS itself, and signing out that reaches the applications.
 - **v0.3, an administrator console** in the browser, from a process and an address of its own. It signs

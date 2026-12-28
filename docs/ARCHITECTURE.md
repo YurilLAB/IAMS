@@ -806,6 +806,39 @@ It says nothing about what is in the log, so anybody may have it.
 - The weekly mail goes by when the audit log says that there was mail for the last time, so that
   restarts neither delay it nor add another one.
 
+## Backups
+
+`iams backup create` reads the store first and then the audit log, so that whatever happens in between is
+in the log. The server goes on. The file is locked by `iams-crypto::locked`:
+
+```text
+IAMS locked 1
+{"purpose":"backup","keys":[{"of":"3f9c...","key":"..."}]}
+<XChaCha20-Poly1305 with a new key; the two lines above are authenticated>
+```
+
+That new key is encrypted for each recovery key with HPKE (RFC 9180), which IAMS also uses for passwords on
+their way. Inside is a line that says which parts there are, and then the parts: `master.key`, `signing/`,
+`store` (as JSON, whichever store it comes from), `audit.jsonl`, `records.signed`, `config.created` and
+`iams.toml`.
+
+- **Reading one is reading something from a stranger.** Anybody who knows the public key can lock
+  something, so the names of the parts come from a list, every length has to fit, the log has to be whole and
+  to end where the first line says, and each key has to open. Only then is anything written.
+- **The key keeper records it.** Only one process writes the audit log. The command adds a sealed line to
+  `data/backups.made`, and the keeper, which has that file open from the start, looks there every five
+  seconds.
+- **`iams backup restore`** writes a mark (`data/restoring`) first and removes it last, and nothing starts while
+  that is there. It writes the files, opens the log like a start does, and passes every account through
+  the authority (`LocalAuthority::restored`), which takes away what the log says was taken
+  away, ends all sign-ins, and signs the account anew. Then the store is filled in one transaction.
+  Everything before that begins again if it is interrupted; after that, only the last record is missing.
+- **Logs of other instances** count as if those had told this one: what matters goes into the log as
+  `record.signed_elsewhere`.
+- **`authority/compared.rs`** compares a store with a log. Each `record.signed` has a serial number, so the log
+  knows which versions there were of every record, by whom, and what was different. The number is never
+  smaller than the time of the authority at that moment, which is what `--intruder-since` goes by.
+
 ## Changes that take two administrators
 
 ```text

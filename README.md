@@ -1153,11 +1153,94 @@ SSH_AUTH_SOCK=/run/iams-agent/agent.sock ssh-add -s $LIB     # asks for the PIN
 Accounts, roles and the audit log are signed and sealed with keys that come from the master key, not
 from the HSM. Tried with OpenSSH 9.6 and SoftHSM, not with an HSM that you can touch.
 
-#### Back up the master key
+### Back up, and go on after losing everything
+
+A backup is one file with everything that IAMS needs to go on somewhere else: accounts, roles,
+applications, the master key, the keys for tokens, the audit log and the configuration file. It is
+encrypted for *recovery keys*. The machine needs only their public halves to make backups. So whoever takes
+it over can't open any of them, neither those of today nor those of last year.
+
+1. Make a recovery key, best on another computer. Make a second one and keep it somewhere else: each of
+   them opens every backup alone, and without any, nobody does. They are short enough to be printed and
+   put into a safe.
+
+   ```sh
+   iams backup new-key recovery-1.key
+   ```
+
+2. It prints the public half, for the configuration file. That one is no secret.
+
+   ```toml
+   [backup]
+   recovery_keys = ["iams_backup_to_...", "iams_backup_to_..."]
+   ```
+
+3. Have this run every night, for example from cron. IAMS can go on in the meantime. The folder has to
+   belong to the user of the service, also if root starts the command. It fails if something is
+   wrong, such as an audit log that somebody has changed.
+
+   ```sh
+   iams backup create -c /etc/iams/iams.toml /var/backups/iams
+   ```
+
+4. **Take the file away from the machine**, to where the machine can't delete it: let another machine fetch
+   it, or use storage that keeps everything for some weeks, whoever says otherwise. Intruders who want to be paid
+   look for backups first. Do the same with `data/audit.jsonl`, more often if you can. A later log says
+   what has changed since the backup.
+
+5. Look into one now and then. This needs neither the server nor its configuration, and changes nothing:
+
+   ```sh
+   iams backup check iams-20261228-020000.backup --key recovery-1.key
+   ```
+
+Not in it: passwords in environment variables (for the database, for the mail server), keys that are
+in an HSM, the list of leaked passwords, and who is signed in.
+
+A master key [from a KMS or a vault](#get-the-master-key-from-a-kms-an-hsm-or-a-vault) is in it as well, so
+that you can go on without that service. It makes the recovery keys worth as much as the key in the KMS.
+
+#### Go on from a backup
+
+This takes a machine with IAMS, an empty data folder that belongs to the user of the service, and an
+empty database if you use PostgreSQL (with a [role with few rights](#a-database-role-with-few-rights), run
+`iams prepare-database` first). It never writes over anything. If you need the configuration file, add
+`--settings-to iams.toml` to the check above.
+
+```sh
+iams backup restore iams-20261228-020000.backup --key recovery-1.key \
+  --log audit-copy.jsonl -c /etc/iams/iams.toml
+```
+
+- **It takes only what is exactly as it was made.** It says how old the backup is, who can administrate, and which
+  accounts, roles and applications IAMS hasn't written: those are left out.
+- **`--log` takes a later copy of the audit log**, if there is one anywhere, and that of each other
+  instance. What was taken away since the backup is taken away again: disabled accounts, roles, sign-ins,
+  used recovery codes, old secrets of applications. The command lists what was made since and has to be made
+  again, and whose password or passkey was changed since: those have the old one back.
+- **`--intruder-since 2026-12-26T14:30:00+11:00`** is for when somebody else may have been in before the backup
+  was made. Accounts that were made or changed since then are switched off until you have looked at them
+  (`iams enable-account`), and such roles and applications are left out. What counts is when the
+  key keeper has signed something. Better still, take a backup from before that time.
+- **Everybody has to sign in again.**
+- **If there are several instances**, stop all of them first, restore at one of them, and start the others again. What
+  is restored is newer to them than anything they remember, so nobody is turned away.
+- **If it is interrupted**, run the same command again. IAMS doesn't start with half of a backup.
+- It is on record as `system.backup_restored`, and the `security_contacts` get mail: whoever has the machine could
+  otherwise go back to a day on which they still knew a password.
+
+**How to know that it is a real one.** Nobody can change a backup. But whoever has taken over the machine can
+make a false one, and say that it is from last week. Each backup is in the audit log
+(`system.backup_made`) with its SHA-256 digest, so a copy of the log that has left the machine in time
+tells them apart. If you give one to `restore` that goes on after the backup and doesn't have it, it refuses.
+
+**If somebody was root on the old machine**, they may have a copy of the master key, and the backup
+has the same one. Restoring alone doesn't keep them out.
+
+#### If you have copies, but no backup
 
 Everything that is sealed or signed depends on the master key,
-`data/master.key`. Keep a copy offline, and not together with copies of the
-store. Without it, nobody can sign in with a password or an authenticator app any
+`data/master.key`. Without it, nobody can sign in with a password or an authenticator app any
 more, and IAMS doesn't start: it never makes up a new key while something needs
 the old one. What remains are the accounts and their passkeys: move
 `data/signing` and `data/audit.jsonl` away, and have IAMS sign the accounts again
@@ -1177,9 +1260,9 @@ every start (`system.record_missing`). If you have started over with an empty da
 the configuration file, too.
 
 **What a restored store doesn't bring back:** accounts that were disabled since the
-backup, sign-ins that were ended, and roles that were taken away. IAMS finds them in
+copy was made, sign-ins that were ended, and roles that were taken away. IAMS finds them in
 `data/audit.jsonl` and brings the store up to date within seconds. Passwords, passkeys and
-authenticator apps are as they were at the time of the backup. If you replaced the secret of
+authenticator apps are as they were at that time. If you replaced the secret of
 an application since then, replace it once more: the old one is refused.
 
 If you restore a store that is more than a few weeks old, also delete
@@ -1401,6 +1484,9 @@ off people who were there only yesterday.
     an address with `%2D` for `-`, making many changes to applications that use IAMS's own APIs, asking for a list with a
     token in its last seconds, and working on in the second in which a role that they have for a while ends. If you find
     such an alarm in an older log, look at what that person was doing before you treat it as a break-in.
+61. `iams backup` makes [backups](#back-up-and-go-on-after-losing-everything) that only a recovery key opens,
+    and goes on from one. Nothing changes without `[backup]`. If you copy the data folder and the
+    database yourself, that still works, but such copies are worth as much to a thief as the machine.
 
 ### Connect an application
 
@@ -1719,6 +1805,10 @@ iams audit verify     -c iams.toml   verify the audit hash chain
 iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm when somebody tries it
 iams decoy accounts   -c iams.toml   which accounts are decoys
 iams enable-account   -c iams.toml USERNAME   enable an account when no administrator can (IAMS must be stopped)
+iams backup new-key   FILE           generate a recovery key, which opens backups
+iams backup create    -c iams.toml TO   make a backup: a new file, or in a folder (IAMS can go on)
+iams backup check     FILE --key KEY    open a backup, and say what is in it and what isn't
+iams backup restore   -c iams.toml FILE --key KEY   go on from a backup, on an empty machine
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files

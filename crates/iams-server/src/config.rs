@@ -10,6 +10,7 @@ use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
 use iams_crypto::agent::is_fingerprint;
 use iams_crypto::client_key::ClientKey;
+use iams_crypto::locked::{MOST_KEYS, PublicHalf};
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::{LocalhostCodes, PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
@@ -39,6 +40,9 @@ pub struct Config {
     /// The administrator console. Without this section there is none.
     #[serde(default)]
     pub console: Option<ConsoleConfig>,
+    /// Backups. Without this section there are none.
+    #[serde(default)]
+    pub backup: Option<BackupConfig>,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
@@ -103,6 +107,27 @@ impl EmailConfig {
             SmtpSecurity::None => 25,
         })
     }
+}
+
+/// `[backup]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    /// The public halves of the recovery keys. Each of them opens every backup alone,
+    /// and nothing on this machine does.
+    #[serde(deserialize_with = "public_halves")]
+    pub recovery_keys: Vec<PublicHalf>,
+}
+
+fn public_halves<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PublicHalf>, D::Error> {
+    let all: Vec<String> = Vec::deserialize(from)?;
+    if all.is_empty() || all.len() > MOST_KEYS {
+        let wrong = format!("recovery_keys takes 1 to {MOST_KEYS} keys");
+        return Err(serde::de::Error::custom(wrong));
+    }
+    let all = all.iter().map(|key| key.parse());
+    all.collect::<Result<_, String>>()
+        .map_err(serde::de::Error::custom)
 }
 
 /// `[metrics]`
@@ -447,12 +472,14 @@ pub struct SecurityConfig {
 
 /// `2026-12-26T14:30:00+11:00` as Unix time.
 fn moment<'de, D: Deserializer<'de>>(text: D) -> Result<u64, D::Error> {
-    let text = String::deserialize(text)?;
+    parse_moment(&String::deserialize(text)?).map_err(serde::de::Error::custom)
+}
+
+/// The same for the command line.
+pub fn parse_moment(text: &str) -> Result<u64, String> {
     let moment = text.parse::<jiff::Timestamp>().ok();
     let unix = moment.and_then(|t| u64::try_from(t.as_second()).ok());
-    unix.ok_or_else(|| {
-        serde::de::Error::custom("not a time with a time zone, like 2026-12-26T14:30:00+11:00")
-    })
+    unix.ok_or_else(|| "not a time with a time zone, like 2026-12-26T14:30:00+11:00".into())
 }
 
 impl Default for SecurityConfig {

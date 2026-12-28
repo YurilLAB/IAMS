@@ -17,8 +17,9 @@ use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
-    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, MESSAGES_MISSING, NOT_AS_SHOWN,
-    RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
+    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED, MESSAGES_MISSING,
+    NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT,
+    is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -133,6 +134,7 @@ fn weight(record: &Record) -> usize {
         "emergency.used",
         "system.records_signed",
         AUDIT_LOG_BEGUN,
+        BACKUP_RESTORED,
         "system.record_missing",
         "system.record_refused",
         SOURCE_ELSEWHERE,
@@ -155,6 +157,7 @@ fn subject(worst: &Record) -> String {
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
         AUDIT_LOG_BEGUN => "there is another audit log",
+        BACKUP_RESTORED => "a backup was restored",
         AUDIT_LOG_CUT => "the audit log has lost records",
         AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
         MESSAGES_MISSING => "somebody has removed messages from the database",
@@ -447,6 +450,15 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             detail("others"),
             detail("records"),
             date("at"),
+        ),
+        BACKUP_RESTORED => format!(
+            "IAMS goes on from a backup ({}). Everybody has to sign in again. {} record(s) of it \
+             were left out, and {} account(s) are switched off until somebody enables them. If \
+             nobody of yours has done that, somebody has got at the machine that IAMS runs on, \
+             and brings back what was changed since: passwords, for example.",
+            date("made_at"),
+            detail("left_out"),
+            detail("switched_off"),
         ),
         AUDIT_LOG_CUT => format!(
             "The audit log has lost records: it had {} ({}), and at the start of IAMS {}. If you \

@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome};
+use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome, Record};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock};
 use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
+use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed};
-use iams_oidc::defence::{NOTABLE, NewBrowserCode, SHARED, Watch, kind_of};
+use iams_oidc::defence::{BACKUP_RESTORED, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of};
 use iams_oidc::logout::SignOuts;
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
@@ -31,6 +32,13 @@ use crate::mail::{Mailer, Post};
 use crate::records::{self, Unsigned};
 use crate::signing::SigningAgent;
 use crate::{bootstrap, keystore, signing, when};
+
+/// In the data folder while a backup is being restored into it.
+pub const RESTORING: &str = "restoring";
+
+/// Records of commands that administrators should hear of. A command tells nobody
+/// itself, so the next start does.
+const BY_COMMANDS: [&str; 2] = [BACKUP_RESTORED, RECORDS_SIGNED];
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
@@ -250,6 +258,21 @@ impl KeySettings {
 
 /// Load the keys, creating them on first run, and check and open the audit log.
 pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
+    let half = settings.data_dir.join(RESTORING);
+    if half.exists() {
+        return Err(StartupError::Other(format!(
+            "a backup is only half restored here: run `iams backup restore` again, with the same \
+             file ({} says so)",
+            half.display()
+        )));
+    }
+    open_restored_keys(settings)
+}
+
+/// The same while a backup is being restored.
+pub fn open_restored_keys(
+    settings: KeySettings,
+) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
     let KeySettings {
         data_dir: data,
         audit_fsync,
@@ -293,6 +316,12 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         .watching(NOTABLE)
         .sharing(SHARED)
         .sorted_by(kind_of);
+    // Whoever has done that may not want anybody to know.
+    let run = |r: &Record| ["system.start", "system.stop"].contains(&&*r.action);
+    let since = log.iter().rposition(run).map_or(0, |at| at + 1);
+    let by_commands = log[since..].iter();
+    let by_commands = by_commands.filter(|r| BY_COMMANDS.contains(&&*r.action));
+    audit.catch_up(&by_commands.cloned().collect::<Vec<_>>());
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
     if let Some(agent) = agent {
@@ -315,6 +344,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     let (awake, now) = (verified.last.map(|r| r.ts), SystemClock.now());
     let counting = keystore::open_counting(data, settings.rules.unused_after(), awake, now)?;
     let journal = keystore::open_journal(data)?;
+    let noted = keystore::open_noted(data)?;
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
     let authority = LocalAuthority::new(
@@ -333,6 +363,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
     .with_mark(mark)
     .with_configured(configured)
     .with_counting(counting)
+    .with_noted(noted)
     .with_history(&log)
     .with_journal(journal);
     let authority = authority.map_err(|e| StartupError::Other(format!("guesses: {e}")))?;
@@ -575,7 +606,7 @@ pub async fn sign_records(
     now: u64,
 ) -> Result<(), StartupError> {
     let failed = |e: &dyn std::fmt::Display| StartupError::Other(e.to_string());
-    let event = Event::new("system", "system.records_signed", Outcome::Success)
+    let event = Event::new("system", RECORDS_SIGNED, Outcome::Success)
         .detail("users", unsigned.users.len())
         .detail("roles", unsigned.roles.len())
         .detail("clients", unsigned.clients.len());

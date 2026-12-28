@@ -29,12 +29,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::compared::NAME;
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
 use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported};
 use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
 use super::newest::{Newest, SIGNED, on_top_of};
+use super::noted::Noted;
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
@@ -700,6 +702,8 @@ pub struct LocalAuthority {
     keepers: Mutex<Keepers>,
     /// What was in the audit log at the start, until it has been compared.
     outline: Mutex<Option<Outline>>,
+    /// Backups that a command makes.
+    noted: Mutex<Noted>,
     /// Whether the security contacts have got mail, and when.
     mailed_at: OnceLock<u64>,
 }
@@ -713,6 +717,13 @@ impl Authority for LocalAuthority {
         }
         answer
     }
+}
+
+/// Recovery codes that were used, going by this log.
+fn used_codes(log: &[iams_audit::Record]) -> impl Iterator<Item = (String, String)> {
+    let own = log.iter().filter(|r| r.action == SIGNED);
+    let used = own.filter_map(|r| r.details.get(USED_CODE));
+    used.map(|code| (code.clone(), String::new()))
 }
 
 impl LocalAuthority {
@@ -755,6 +766,7 @@ impl LocalAuthority {
             instances: Mutex::default(),
             keepers: Mutex::new(Keepers::new(began)),
             outline: Mutex::default(),
+            noted: Mutex::default(),
             mailed_at: OnceLock::new(),
         }
     }
@@ -772,6 +784,7 @@ impl LocalAuthority {
     pub fn with_history(self, log: &[iams_audit::Record]) -> Self {
         *self.outline.lock() = Some(Outline::of(log));
         self.keepers.lock().say_again(log);
+        self.noted.lock().learn_from(log);
         let is_mail = |r: &&iams_audit::Record| {
             r.action == "alert.email"
                 && r.outcome == Outcome::Success
@@ -783,10 +796,7 @@ impl LocalAuthority {
         {
             let memory = &mut self.memory.lock();
             memory.newest = Newest::on_record(log);
-            let own = log.iter().filter(|r| r.action == "record.signed");
-            let used = own.filter_map(|r| r.details.get(USED_CODE));
-            let used = used.map(|code| (code.clone(), String::new()));
-            memory.recovery_codes.extend(used);
+            memory.recovery_codes.extend(used_codes(log));
         }
         self
     }
@@ -865,6 +875,13 @@ impl LocalAuthority {
     #[must_use]
     pub fn with_mark(self, mark: Mark) -> Self {
         *self.mark.lock() = Some(mark);
+        self
+    }
+
+    /// Record what a command leaves there. To be called before [`Self::with_history`].
+    #[must_use]
+    pub fn with_noted(self, noted: Noted) -> Self {
+        *self.noted.lock() = noted;
         self
     }
 
@@ -1493,6 +1510,7 @@ impl LocalAuthority {
             }
             Err(e) => tracing::error!(error = %e, "cannot look at the audit log"),
         }
+        self.record_backups()?;
         let Some(end) = self.audit.end() else {
             return Ok(None);
         };
@@ -1502,6 +1520,20 @@ impl LocalAuthority {
             sealed,
             mailed_at: self.mailed_at.get().copied(),
         }))
+    }
+
+    fn record_backups(&self) -> Result<(), Refusal> {
+        let mut noted = self.noted.lock();
+        match noted.new_ones(&self.seal) {
+            Ok(new) => {
+                for (digest, event) in new {
+                    self.record(event)?;
+                    noted.is_on_record(digest);
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "cannot read which backups were made"),
+        }
+        Ok(())
     }
 
     pub(super) fn check_audit_ends(&self, kept: Vec<String>) -> Result<(), Refusal> {
@@ -1542,18 +1574,8 @@ impl LocalAuthority {
         for event in heard.missing_events() {
             self.record(event)?;
         }
-        for (target, serial, changes, event) in heard.signed {
-            let is_known = {
-                let newest = &self.memory.lock().newest;
-                newest.has_heard(&target, serial, &changes)
-            };
-            if is_known {
-                continue;
-            }
-            // For the next start as well.
-            let recorded = self.audit.record(now, event);
-            let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
-            self.memory.lock().newest.hear(&recorded);
+        for signed in heard.signed {
+            self.hear_signed(signed)?;
         }
         for (account, serial) in heard.saved {
             let newest = &mut self.memory.lock().newest;
@@ -1562,6 +1584,35 @@ impl LocalAuthority {
         Ok(HeardKeepers {
             strange: heard.strange,
         })
+    }
+
+    fn hear_signed(
+        &self,
+        (target, serial, changes, event): (String, u64, String, Event),
+    ) -> Result<(), Refusal> {
+        let is_known = {
+            let newest = &self.memory.lock().newest;
+            newest.has_heard(&target, serial, &changes)
+        };
+        if !is_known {
+            // For the next start as well.
+            let recorded = self.audit.record(self.now(), event);
+            let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
+            self.memory.lock().newest.hear(&recorded);
+        }
+        Ok(())
+    }
+
+    /// Learn from the log of another instance with the same store what was taken away
+    /// there. It must have been verified. Only before anybody can reach the server.
+    pub fn learn_from(&self, log: &[iams_audit::Record]) -> Result<(), Refusal> {
+        self.is_starting()?;
+        let signed = log.iter().filter_map(News::in_log);
+        for signed in signed.filter_map(News::signed_elsewhere) {
+            self.hear_signed(signed)?;
+        }
+        self.memory.lock().recovery_codes.extend(used_codes(log));
+        Ok(())
     }
 
     pub(super) fn count_instances(&self) -> Result<usize, Refusal> {
@@ -2148,7 +2199,7 @@ impl LocalAuthority {
             Ok(used)
         })?;
         self.sign_user(&mut user);
-        let event = Self::signed_event(user.id.to_string(), &*user, "recovery code used");
+        let event = Self::signed_event(user.id.to_string(), &*user, records::CODE_USED);
         // Spent, and hashed. The next start reads it.
         self.record(event.detail(USED_CODE, used))?;
         let ticket = Ticket {
@@ -2618,12 +2669,18 @@ impl LocalAuthority {
 
     fn signed_event(by: String, record: &impl Record, what: &str) -> Event {
         let (kind, id) = record.describe();
-        Event::new(by, SIGNED, Outcome::Success)
+        let event = Event::new(by, SIGNED, Outcome::Success)
             .target(id)
             .detail("kind", kind)
             .detail("changes", what)
             // For the next start, see `Newest`.
-            .detail("serial", record.card().serial)
+            .detail("serial", record.card().serial);
+        if what == records::CREATED {
+            // Should it ever be gone, nothing else says who that was.
+            event.detail(NAME, record.called())
+        } else {
+            event
+        }
     }
 
     /// Nobody has a reason to touch an account that is a decoy, administrators
@@ -3369,7 +3426,7 @@ impl LocalAuthority {
             after.id = UserId::generate();
             (after.created_at, after.updated_at) = (now, now);
             after.card = Card::default();
-            (source.name, "created".into())
+            (source.name, records::CREATED.into())
         } else {
             let (scope, permission) = (SCOPE_ADMIN_USERS, builtin::USERS_WRITE);
             let said = Said::of_new_user(&after, self.decoys.is_account(after.id));
@@ -3386,7 +3443,7 @@ impl LocalAuthority {
             after.id = id.unwrap_or_else(UserId::generate);
             (after.created_at, after.updated_at) = (now, now);
             after.card = Card::default();
-            (caller.user.id.to_string(), "created".into())
+            (caller.user.id.to_string(), records::CREATED.into())
         };
         let context = password_context(after.id);
         let is_setup = matches!(proof, Proof::Setup);
@@ -3493,9 +3550,40 @@ impl LocalAuthority {
 
     fn catch_up(&self, mut user: Box<User>, shown: &User) -> Result<Box<User>, Refusal> {
         self.sign_user(&mut user);
-        self.log_change("system".into(), &*user, "taken away before")?;
+        self.log_change("system".into(), &*user, records::TAKEN_BEFORE)?;
         self.memory.lock().newest.has_taken_away(&user, shown);
         Ok(user)
+    }
+
+    /// An account from a backup, without what was taken from it since then, going by
+    /// the audit log. The owner has more ways in than before if a password, a passkey or
+    /// an app was replaced, and the log doesn't say which. Every sign-in ends, also one
+    /// that somebody has kept a copy of. With `switch_off`, nobody can use the account
+    /// until somebody has had a look at it. Only before anybody can reach the server.
+    pub fn restored(&self, user: User, switch_off: bool) -> Result<User, Refusal> {
+        self.is_starting()?;
+        let mut after = self.current(&user)?;
+        let now = self.now();
+        after.revoke_access_tokens(now);
+        if switch_off {
+            after.status = UserStatus::Disabled;
+        }
+        let mut what: Vec<_> = {
+            let changes = records::changes(&user, &after, now).map_err(Refusal::forbidden)?;
+            changes.iter().map(ToString::to_string).collect()
+        };
+        {
+            let used = &self.memory.lock().recovery_codes;
+            let left = &mut after.mfa.recovery_hashes;
+            let before = left.len();
+            left.retain(|code| !used.contains_key(code));
+            if left.len() < before {
+                what.push(records::CODE_USED.into());
+            }
+        }
+        self.sign_user(&mut after);
+        self.log_change("system".into(), &*after, &what.join(", "))?;
+        Ok(*after)
     }
 
     pub(super) fn unsaved(&self) -> Result<Vec<UserId>, Refusal> {
@@ -3574,7 +3662,7 @@ impl LocalAuthority {
         role.card = Card::default();
         records::sign(&self.records, &mut role, self.now());
         if let Some(by) = by {
-            self.log_change(by, &role, "created")?;
+            self.log_change(by, &role, records::CREATED)?;
         }
         Ok(role)
     }
@@ -3606,7 +3694,7 @@ impl LocalAuthority {
                 }
                 None => {
                     let said = Said::of_new_client(&after);
-                    ("created", About::New("clients"), said)
+                    (records::CREATED, About::New("clients"), said)
                 }
             };
             let about = (&about, &said);
@@ -3674,7 +3762,7 @@ impl LocalAuthority {
         records::sign(&self.records, &mut after, self.now());
         if let Some((by, what)) = by {
             self.log_change(by.id.to_string(), &after, what)?;
-            if ["created", "secret", "keys", "networks"].contains(&what) {
+            if [records::CREATED, "secret", "keys", "networks"].contains(&what) {
                 // For whoever gets in, that is a way to stay.
                 self.record(
                     Event::new(by.id.to_string(), APPLICATION_ACCESS, Outcome::Success)

@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::contents::{Contents, NOT_EMPTY, Portable};
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
     Attempts, AuthCode, Browser, ChangeRequest, ClientKind, LastUse, LoginStage, OAuthClient,
@@ -62,6 +63,105 @@ where
     concurrently_held_back(make().await).await;
     concurrent_updates(make().await).await;
     make().await.ping().await.unwrap();
+}
+
+/// The same for whoever takes everything along.
+pub async fn is_portable<T, F, Fut>(make: F)
+where
+    T: Store + Portable,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Arc<T>>,
+{
+    let (from, to) = (make().await, make().await);
+    assert!(from.contents().await.unwrap().is_empty());
+    let s: S = from.clone();
+    let (acme, globex) = (
+        with_tenant(&s, "acme").await,
+        with_tenant(&s, "globex").await,
+    );
+    let mut user = User::new(acme.id, "alice".into(), 1);
+    user.password_hash = Some("$argon2id$x".into());
+    s.create_user(user.clone()).await.unwrap();
+    // Which version it is comes along.
+    s.update_user(user.clone()).await.unwrap();
+    user.version += 1;
+    let namesake = User::new(globex.id, "alice".into(), 2);
+    s.create_user(namesake.clone()).await.unwrap();
+    let role = Role {
+        id: RoleId::generate(),
+        tenant_id: acme.id,
+        name: "admin".into(),
+        description: None,
+        permissions: BTreeSet::from([Permission::parse("iams:*").unwrap()]),
+        created_at: 1,
+        card: Default::default(),
+    };
+    s.create_role(role.clone()).await.unwrap();
+    let client = OAuthClient {
+        client_id: "app".into(),
+        tenant_id: acme.id,
+        name: "App".into(),
+        kind: ClientKind::Public,
+        redirect_uris: vec!["https://app.example/cb".into()],
+        allowed_scopes: BTreeSet::from(["openid".to_string()]),
+        backchannel_logout_uri: None,
+        networks: Vec::new(),
+        post_logout_redirect_uris: Vec::new(),
+        own_sign_in: false,
+        created_at: 1,
+        card: Default::default(),
+    };
+    s.create_client(client.clone()).await.unwrap();
+    let session = rt("token", "family", user.id, acme.id, u64::MAX / 4);
+    s.put_refresh(session).await.unwrap();
+
+    let all = from.contents().await.unwrap();
+    assert_eq!(all.unreadable, 0);
+    assert_eq!((all.tenants.len(), all.users.len()), (2, 2));
+    assert!(all.users.contains(&user) && all.users.contains(&namesake));
+    assert_eq!(
+        (&all.roles[..], &all.clients[..]),
+        (&[role][..], &[client][..])
+    );
+
+    // All or nothing.
+    let refused = [
+        Contents {
+            users: [&all.users[..], &all.users[..1]].concat(),
+            ..all.clone()
+        },
+        Contents {
+            tenants: vec![acme.clone()],
+            ..all.clone()
+        },
+        Contents {
+            users: vec![
+                user.clone(),
+                User {
+                    id: UserId::generate(),
+                    ..user.clone()
+                },
+            ],
+            ..all.clone()
+        },
+    ];
+    for contents in refused {
+        assert!(to.fill(contents).await.is_err());
+        assert!(to.contents().await.unwrap().is_empty());
+    }
+    to.fill(all.clone()).await.unwrap();
+    assert_eq!(to.contents().await.unwrap(), all);
+    assert_eq!(to.user(user.id).await.unwrap(), Some(user.clone()));
+    to.update_user(user).await.unwrap();
+    // Nobody who is signed in there is signed in here.
+    assert_eq!(to.refresh("token").await.unwrap(), None);
+    // Not over something else, however little that is.
+    let again = to.fill(all.clone()).await;
+    assert_eq!(again, Err(StoreError::Conflict(NOT_EMPTY.into())));
+    let used = make().await;
+    used.create_tenant(tenant("initech")).await.unwrap();
+    assert!(used.fill(all).await.is_err());
+    assert_eq!(used.contents().await.unwrap().tenants.len(), 1);
 }
 
 pub fn tenant(slug: &str) -> Tenant {

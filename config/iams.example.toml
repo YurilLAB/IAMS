@@ -16,7 +16,7 @@ bind = "127.0.0.1:8080"
 # admin_bind = "127.0.0.1:8081"
 # How administrators reach it, for tools that sign their requests (DPoP):
 # admin_url = "https://iams-admin.internal.example"
-# Holds master.key, signing keys, store/store.json and audit.jsonl. Back it up
+# Holds master.key, signing keys, store/store.json and audit.jsonl. Back it up ([backup])
 # and keep it private (IAMS creates it with mode 0700). A relative path belongs to
 # the folder that this file is in.
 data_dir = "./data"
@@ -162,6 +162,11 @@ argon2_parallelism = 1
 
 # (In [email], audit_log_mail_days = 7 is how often security_contacts get mail with the
 # end of the audit log if there is nothing else to tell them. 0 turns that off.)
+
+# Backups that nobody can read on this machine, see the README. `iams backup new-key FILE`
+# prints this. Keep a second key somewhere else.
+# [backup]
+# recovery_keys = ["REPLACE_WITH_OUTPUT_OF_iams_backup_new-key"]
 
 # Numbers for Prometheus at /metrics, on an address of their own. If other machines
 # can reach it, $IAMS_METRICS_TOKEN has to have a token of at least 24 characters.

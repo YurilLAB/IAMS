@@ -22,12 +22,16 @@ use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, Store, SystemClock, validate};
 use iams_crypto::issued::Kind;
 use iams_crypto::{client_key, hash};
+use iams_oidc::authority::compared::ACCOUNT_ENABLED;
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::queue::NETWORKS;
 use iams_server::anchor::Anchor;
-use iams_server::config::{Backend, BreachedPasswordsMode, Config, Isolation, SecurityConfig};
+use iams_server::backup::{self, Backup};
+use iams_server::config::{
+    Backend, BreachedPasswordsMode, Config, Isolation, SecurityConfig, parse_moment,
+};
 use iams_server::confine::attempts::{Attempt, Service};
 use iams_server::confine::{self, Needs, Role};
 use iams_server::connections::{Connections, Limits};
@@ -46,8 +50,10 @@ use iams_server::others::Others;
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
 use iams_server::{admin_router, bootstrap, files, find, keystore, router, runtime, when};
+use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 use zeroizing_alloc::ZeroAlloc;
 
 #[derive(Debug, Parser)]
@@ -155,6 +161,11 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Everything that IAMS needs to go on somewhere else, in one encrypted file.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
     /// Create or update the tables in PostgreSQL, and give the role that
     /// `serve` will use only the rights it needs. Run it once, and again
     /// after each upgrade, with the owner of the tables in the database URL.
@@ -236,6 +247,97 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// Make a recovery key, which opens backups. Best on another machine than the one
+    /// that IAMS runs on: that one needs only the public half, which is printed.
+    NewKey {
+        /// File to create for the key. Keep it away from IAMS and from the backups.
+        output: PathBuf,
+    },
+    /// Make a backup for the keys in `backup.recovery_keys`: accounts, roles,
+    /// applications, keys, the audit log and the settings. The server can go on in the
+    /// meantime. Passwords in environment variables are not in it, and nor are keys that
+    /// a signing agent has.
+    Create {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// A new file, or a folder, where it gets a name with the time.
+        to: PathBuf,
+    },
+    /// Open a backup, check everything in it, and say what is in it and what isn't.
+    /// Changes nothing, and needs neither the server nor its settings.
+    Check {
+        #[command(flatten)]
+        backup: WhichBackup,
+        /// Write the configuration file that is in the backup to this new file.
+        #[arg(long)]
+        settings_to: Option<PathBuf>,
+    },
+    /// Go on from a backup, in an empty data folder and an empty store. Everybody has to
+    /// sign in again. If it is interrupted, run the same command again.
+    Restore {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        #[command(flatten)]
+        backup: WhichBackup,
+        /// Go on although a later log says nothing about this backup.
+        #[arg(long)]
+        not_on_record: bool,
+    },
+}
+
+/// A backup, and what else is known.
+#[derive(Debug, clap::Args)]
+struct WhichBackup {
+    /// The backup.
+    file: PathBuf,
+    /// File with a recovery key, or - to type it in.
+    #[arg(long)]
+    key: PathBuf,
+    /// A later copy of the audit log, or that of another instance. What was taken away
+    /// since the backup is then taken away again: disabled accounts, roles, sign-ins.
+    /// Can be given more than once.
+    #[arg(long)]
+    log: Vec<PathBuf>,
+    /// Since when somebody else may have been in, such as 2026-12-26T14:30:00+11:00.
+    /// Accounts that were made or changed since are switched off, and such roles and
+    /// applications left out.
+    #[arg(long, value_parser = parse_moment)]
+    intruder_since: Option<u64>,
+}
+
+impl WhichBackup {
+    fn open(&self) -> Result<Backup, String> {
+        let failed = |path: &Path| {
+            let path = path.display().to_string();
+            move |e: std::io::Error| format!("{path}: {e}")
+        };
+        let mut key = Zeroizing::new(String::new());
+        if self.key == Path::new("-") {
+            eprintln!("Enter the recovery key and press Enter (input is read from stdin):");
+            let line = std::io::stdin().lock().read_line(&mut key);
+            line.map_err(|e| e.to_string())?;
+        } else {
+            let text = std::fs::read_to_string(&self.key).map_err(failed(&self.key))?;
+            key = Zeroizing::new(text);
+        }
+        let key = backup::read_key(&key)?;
+        let locked = std::fs::read(&self.file).map_err(failed(&self.file))?;
+        let opened = Backup::open(&locked, &key);
+        let mut opened = opened.map_err(|e| format!("{}: {e}", self.file.display()))?;
+        for path in &self.log {
+            let copy = std::fs::read(path).map_err(failed(path))?;
+            let is = opened.add_log(&copy);
+            let is = is.map_err(|e| format!("{}: {e}", path.display()))?;
+            println!("log:          {} {is}", path.display());
+        }
+        Ok(opened)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -421,7 +523,7 @@ async fn enable_account(cfg: &Config, tenant: Option<&str>, name: &str) -> Resul
     Opening::Enable.apply(&mut enabled, now);
     let signed = authority.change_user(Some(Box::new(user)), Box::new(enabled), Proof::Setup);
     let user = signed.map_err(|e| text(&e))?;
-    let event = Event::new("system", "system.account_enabled", Outcome::Success)
+    let event = Event::new("system", ACCOUNT_ENABLED, Outcome::Success)
         .tenant(user.tenant_id)
         .target(user.id)
         .detail("username", &username);
@@ -903,6 +1005,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .block_on(decoy_accounts(&cfg))
         }
+        Command::Backup { command } => run_backup(command),
         Command::Audit {
             command: AuditCommand::Verify { config, end: ends },
         } => {
@@ -948,6 +1051,92 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn run_backup(command: BackupCommand) -> Result<(), String> {
+    let now = SystemClock.now();
+    match command {
+        BackupCommand::NewKey { output } => {
+            let public = backup::new_key(&output)?;
+            println!(
+                "The recovery key {} is in {}. It opens every backup that is made for it: keep it \
+                 away from the machine that IAMS runs on and from the backups, and keep a second \
+                 one somewhere else.\n",
+                public.name(),
+                output.display()
+            );
+            println!("Put this in iams.toml:\n\n[backup]\nrecovery_keys = [\"{public}\"]");
+            Ok(())
+        }
+        BackupCommand::Create { config, to } => {
+            let failed = |e: std::io::Error| format!("{}: {e}", config.display());
+            let settings = std::fs::read_to_string(&config).map_err(failed)?;
+            let cfg = load_for_data(&config)?;
+            let master_key = master_key(&cfg)?;
+            let made = block_on(backup::make(&cfg, &master_key, settings, &to))?;
+            print!("{}", made.says);
+            println!("made for:     {}", made.noted.to.join(", "));
+            println!("digest:       {}", made.noted.digest);
+            println!(
+                "\nok: {} ({} bytes). Now take it to another place, which this machine can't \
+                 delete it from.",
+                made.path.display(),
+                made.noted.bytes
+            );
+            Ok(())
+        }
+        BackupCommand::Check {
+            backup,
+            settings_to,
+        } => {
+            let opened = backup.open()?;
+            print!(
+                "{}",
+                opened.describe(backup.intruder_since, now, &TimeZone::system())
+            );
+            if let Some(path) = settings_to {
+                let written = keystore::write_private(&path, opened.settings());
+                written.map_err(|e| e.to_string())?;
+                println!("settings:     in {}", path.display());
+            }
+            println!("\nok: the backup is whole, and can be restored");
+            Ok(())
+        }
+        BackupCommand::Restore {
+            config,
+            backup,
+            not_on_record,
+        } => {
+            // Only the caller may be able to read these, not whom the data belongs to.
+            let opened = backup.open()?;
+            let cfg = load_for_data(&config)?;
+            let zone = runtime::time_zone(&cfg);
+            println!("{}", opened.describe(backup.intruder_since, now, &zone));
+            if opened.is_unknown() && !not_on_record {
+                return Err(
+                    "nothing was restored: the log goes on after this backup, and says nothing \
+                     about it. Whoever was on the machine could have made a false one. If you \
+                     know where it comes from, run this again with --not-on-record"
+                        .into(),
+                );
+            }
+            let master_key = master_key(&cfg)?;
+            let since = backup.intruder_since;
+            print!(
+                "{}",
+                block_on(backup::restore(&opened, &cfg, master_key, since))?
+            );
+            println!("ok: restored. Nobody is signed in any more.");
+            Ok(())
+        }
+    }
+}
+
+fn block_on<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    runtime.map_err(|e| e.to_string())?.block_on(work)
 }
 
 fn download_list(output: &Path, opts: &DownloadOptions) -> Result<(), String> {

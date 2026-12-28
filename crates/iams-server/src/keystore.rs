@@ -8,6 +8,7 @@
 //!   config.created      (0600) what the configuration file has created
 //!   unused.since        (0600) since when unused days are counted
 //!   guesses             (0600) recent wrong passwords and used codes, for a restart
+//!   backups.made        (0600) backups that the audit log is to have, if it doesn't yet
 //! ```
 //!
 //! The newest signing key is active; older ones stay trusted for verification
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, VerifyingKey, b64, random};
-use iams_oidc::authority::{Configured, Counting, Journal, Mark};
+use iams_oidc::authority::{Configured, Counting, Journal, Mark, Noted};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -86,7 +87,7 @@ impl MasterKeyFrom {
     }
 
     /// Get it from there, unless it is in the data folder.
-    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+    pub(crate) fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
         match self {
             Self::Folder => Ok(None),
             Self::File(path) => read_master_key(path).map(Some),
@@ -201,10 +202,19 @@ fn credential_in(folder: Option<&Path>, required: bool) -> Result<Option<PathBuf
 
 fn read_master_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let text = Zeroizing::new(fs::read_to_string(path).map_err(io(path))?);
-    b64::decode(text.trim())
-        .filter(|k| k.len() == 32)
-        .map(Zeroizing::new)
+    parse_master_key(&text)
         .ok_or_else(|| KeystoreError::Invalid(format!("{} is corrupt", path.display())))
+}
+
+/// The key in the form that `master.key` has it in.
+pub fn parse_master_key(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let key = b64::decode(text.trim()).map(Zeroizing::new);
+    key.filter(|k| k.len() == 32)
+}
+
+/// The other way round.
+pub fn print_master_key(key: &[u8]) -> Zeroizing<String> {
+    Zeroizing::new(format!("{}\n", b64::encode(key)))
 }
 
 /// What the master key has been used for, if anything. Without that key, all of
@@ -258,7 +268,7 @@ fn master_key(
                 return Err(not_started_yet(data_dir));
             }
             let key = random::bytes::<32>();
-            write_private(&path, format!("{}\n", b64::encode(*key)).as_bytes())?;
+            write_private(&path, print_master_key(&*key).as_bytes())?;
             tracing::warn!(path = %path.display(), "generated a new master key - back it up securely");
             Ok(Zeroizing::new(key.to_vec()))
         }
@@ -276,7 +286,7 @@ fn not_started_yet(data_dir: &Path) -> KeystoreError {
 /// Load (or create) the master key and derive the deployment's secrets.
 pub fn load_secrets(data_dir: &Path, from: &MasterKeyFrom) -> Result<Secrets, KeystoreError> {
     ensure_private_dir(data_dir)?;
-    derive(&master_key(data_dir, from, true)?)
+    Secrets::derive(&master_key(data_dir, from, true)?)
 }
 
 /// Load the master key of a server that has been started before, and derive its
@@ -285,6 +295,14 @@ pub fn load_existing_secrets(
     data_dir: &Path,
     from: &MasterKeyFrom,
 ) -> Result<Secrets, KeystoreError> {
+    Secrets::derive(&existing_master_key(data_dir, from)?)
+}
+
+/// The master key itself, of a server that has been started before. Changes nothing.
+pub fn existing_master_key(
+    data_dir: &Path,
+    from: &MasterKeyFrom,
+) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     if !data_dir.try_exists().map_err(io(data_dir))? {
         return Err(KeystoreError::Invalid(format!(
             "there is no data folder at {}; the server makes it when it is started for the first \
@@ -301,19 +319,22 @@ pub fn load_existing_secrets(
     {
         return Err(not_started_yet(data_dir));
     }
-    derive(&master)
+    Ok(master)
 }
 
-fn derive(master: &[u8]) -> Result<Secrets, KeystoreError> {
-    let records = derive_key(master, "iams/records/v1");
-    Ok(Secrets {
-        seal: SealKey::new(&derive_key(master, "iams/seal/v1")),
-        records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
-            .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
-        typing: derive_key(master, "iams/typing/v1"),
-        decoys: derive_key(master, "iams/decoys/v1"),
-        audit_key: *derive_key(master, "iams/audit/v1"),
-    })
+impl Secrets {
+    /// All keys that come from this master key.
+    pub fn derive(master: &[u8]) -> Result<Self, KeystoreError> {
+        let records = derive_key(master, "iams/records/v1");
+        Ok(Self {
+            seal: SealKey::new(&derive_key(master, "iams/seal/v1")),
+            records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
+                .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
+            typing: derive_key(master, "iams/typing/v1"),
+            decoys: derive_key(master, "iams/decoys/v1"),
+            audit_key: *derive_key(master, "iams/audit/v1"),
+        })
+    }
 }
 
 /// Open the file that says whether the records in the store have been signed
@@ -338,6 +359,24 @@ pub fn open_journal(data_dir: &Path) -> Result<Journal, KeystoreError> {
     let mut opts = fs::OpenOptions::new();
     let file = open_private(&path, opts.write(true).truncate(false))?;
     Journal::read(file).map_err(io(&path))
+}
+
+/// Where `iams backup create` leaves a line for each backup.
+pub fn noted_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups.made")
+}
+
+/// Open the file with those lines.
+pub fn open_noted(data_dir: &Path) -> Result<Noted, KeystoreError> {
+    open_own(&noted_path(data_dir)).map(Noted::new)
+}
+
+/// Add one.
+pub fn note_backup(data_dir: &Path, line: &str) -> Result<(), KeystoreError> {
+    let path = noted_path(data_dir);
+    let mut file = open_own(&path)?;
+    file.write_all(line.as_bytes()).map_err(io(&path))?;
+    file.sync_all().map_err(io(&path))
 }
 
 /// Open a file that only grows, or create it.
@@ -464,30 +503,34 @@ fn read_keys(dir: &Path, secrets: &Secrets) -> Result<Vec<(u64, SigningKey)>, Ke
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let bad = |why: &str| KeystoreError::Invalid(format!("{}: {why}", path.display()));
         let text = fs::read(&path).map_err(io(&path))?;
-        let file: KeyFile = serde_json::from_slice(&text).map_err(|_| bad("not a key file"))?;
-        let open = |context, sealed: &str| {
-            let opened = secrets.seal.open(context, sealed);
-            opened.map_err(|_| bad("cannot decrypt (wrong master key?)"))
-        };
-        let key = match (&file.sealed_secret, &file.sealed_public) {
-            (Some(sealed), None) => {
-                SigningKey::from_secret_bytes(file.alg, &open(SIGNING_CONTEXT, sealed)?)
-            }
-            (None, Some(sealed)) => {
-                VerifyingKey::from_bytes(file.alg, &open(PUBLIC_CONTEXT, sealed)?)
-                    .map(SigningKey::held_elsewhere)
-            }
-            _ => return Err(bad("not a key file")),
-        };
-        let key = key.map_err(|_| bad("invalid key"))?;
-        if key.kid() != file.kid {
-            return Err(bad("kid does not match key material"));
-        }
-        out.push((file.created_at, key));
+        let key = read_key(&text, secrets);
+        let key = key.map_err(|e| KeystoreError::Invalid(format!("{}: {e}", path.display())))?;
+        out.push(key);
     }
     Ok(out)
+}
+
+/// One of the files in the folder `signing`: when the key was made, and the key.
+pub fn read_key(file: &[u8], secrets: &Secrets) -> Result<(u64, SigningKey), &'static str> {
+    let file: KeyFile = serde_json::from_slice(file).map_err(|_| "not a key file")?;
+    let open = |context, sealed: &str| {
+        let opened = secrets.seal.open(context, sealed);
+        opened.map_err(|_| "cannot decrypt (wrong master key?)")
+    };
+    let key = match (&file.sealed_secret, &file.sealed_public) {
+        (Some(sealed), None) => {
+            SigningKey::from_secret_bytes(file.alg, &open(SIGNING_CONTEXT, sealed)?)
+        }
+        (None, Some(sealed)) => VerifyingKey::from_bytes(file.alg, &open(PUBLIC_CONTEXT, sealed)?)
+            .map(SigningKey::held_elsewhere),
+        _ => return Err("not a key file"),
+    };
+    let key = key.map_err(|_| "invalid key")?;
+    if key.kid() != file.kid {
+        return Err("kid does not match key material");
+    }
+    Ok((file.created_at, key))
 }
 
 #[cfg(test)]

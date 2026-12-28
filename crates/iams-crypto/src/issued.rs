@@ -39,14 +39,17 @@ pub enum Kind {
     RefreshToken,
     /// Lets another system say who works there.
     ProvisioningToken,
+    /// Opens backups, see [`crate::locked`].
+    RecoveryKey,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::ClientSecret,
         Self::RefreshToken,
         Self::ProvisioningToken,
+        Self::RecoveryKey,
     ];
 
     /// How such a secret begins.
@@ -55,6 +58,7 @@ impl Kind {
             Self::ClientSecret => "iams_cs_",
             Self::RefreshToken => "iams_rt_",
             Self::ProvisioningToken => "iams_pt_",
+            Self::RecoveryKey => "iams_rk_",
         }
     }
 
@@ -64,6 +68,7 @@ impl Kind {
             Self::ClientSecret => "IAMS client secret",
             Self::RefreshToken => "IAMS refresh token",
             Self::ProvisioningToken => "IAMS provisioning token",
+            Self::RecoveryKey => "IAMS recovery key",
         }
     }
 
