@@ -3673,7 +3673,8 @@ fn a_command_gets_the_master_key() {
     let shows = "echo has $(ls /proc/self/fd) >&2";
     let without_iams = Command::new("/bin/sh").args(["-c", shows]).output();
     let without_iams = String::from_utf8(without_iams.unwrap().stderr).unwrap();
-    assert!(without_iams.starts_with("has 0 1 2 3"), "{without_iams}");
+    // `ls` sorts them as text: 142 comes before 2.
+    assert!(without_iams.starts_with("has 0 1 "), "{without_iams}");
     let script = format!("{shows}; exec cat {}", vault.display());
     site.server = format!("master_key_command = [\"/bin/sh\", \"-c\", \"{script}\"]");
     let running = site.start();
