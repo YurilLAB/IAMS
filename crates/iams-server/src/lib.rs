@@ -33,6 +33,7 @@ pub mod metrics;
 pub mod notices;
 pub mod others;
 pub mod output;
+pub mod policies;
 pub mod porter;
 pub mod records;
 pub mod routes;

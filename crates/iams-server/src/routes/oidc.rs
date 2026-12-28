@@ -106,9 +106,11 @@ pub async fn authorize(
             passkey,
             typing,
             known_as,
+            not_allowed,
         }) => {
             let (passkey, known_as) = (passkey.as_ref(), known_as.as_deref());
-            let page = html::login(&client_name, &pending.id, None, passkey, &typing, known_as);
+            let why = not_allowed.as_deref();
+            let page = html::login(&client_name, &pending.id, why, passkey, &typing, known_as);
             let mut res = Html(page).into_response();
             res.headers_mut().insert(
                 header::SET_COOKIE,
@@ -268,6 +270,7 @@ pub(crate) fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
             Html(page).into_response()
         }
         LoginOutcome::Failed(msg) => error_page(StatusCode::BAD_REQUEST, msg),
+        LoginOutcome::NotAllowed(why) => error_page(StatusCode::FORBIDDEN, &why),
     }
 }
 
@@ -470,6 +473,20 @@ fn oauth_error_response(e: TokenError) -> Response {
             }
             res
         }
+        TokenError::Unconfirmed {
+            waiting,
+            expires_in,
+        } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "browser_not_confirmed",
+                "error_description": "the owner of the account has a message by which they can \
+                                      confirm this browser",
+                "waiting": waiting,
+                "expires_in": expires_in,
+            })),
+        )
+            .into_response(),
         TokenError::Internal(e) => {
             tracing::error!(error = %e, "token endpoint internal error");
             (

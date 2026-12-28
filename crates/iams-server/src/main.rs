@@ -49,7 +49,9 @@ use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused}
 use iams_server::others::Others;
 use iams_server::records::Unsigned;
 use iams_server::runtime::{Held, KeySettings, StartupError};
-use iams_server::{admin_router, bootstrap, files, find, keystore, router, runtime, when};
+use iams_server::{
+    admin_router, bootstrap, files, find, keystore, policies, router, runtime, when,
+};
 use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
@@ -405,7 +407,11 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     missing.retain(|(_, is_there)| !is_there);
     if unsigned.is_empty() && missing.is_empty() {
         println!("ok: IAMS has written every record in the store ({genuine})");
-        return Ok(());
+        return if accept {
+            accept_policies(&held, store, cfg).await
+        } else {
+            Ok(())
+        };
     }
     let zone = &runtime::time_zone(cfg);
     for role in &unsigned.roles {
@@ -479,7 +485,16 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
         created.map_err(|e| e.to_string())?;
         println!("ok: created {}", missing.len());
     }
+    accept_policies(&held, store, cfg).await?;
     authority.open_for_business().map_err(|e| e.to_string())
+}
+
+/// The organisations in the store are those that the policies are meant for.
+async fn accept_policies(held: &Held, raw: Arc<dyn Store>, cfg: &Config) -> Result<(), String> {
+    let (records, audit) = (held.records.clone(), held.audit.clone());
+    let store = GuardedStore::new(raw, records, audit, Arc::new(SystemClock));
+    let done = policies::apply(&store, held.authority.as_ref(), cfg, true).await;
+    done.map(drop).map_err(|e| e.to_string())
 }
 
 /// `iams enable-account`
@@ -781,6 +796,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             if let Some(agent) = cfg.server.signing_agent() {
                 let socket = agent.socket.display();
                 println!("tokens: signed with the key {} in {socket}", agent.key);
+            }
+            for policy in cfg.tenants.iter().flat_map(|t| &t.policies) {
+                println!("{}", policy.describe(SystemClock.now()));
             }
             for weakness in cfg.weaknesses() {
                 println!("warning: {weakness}");

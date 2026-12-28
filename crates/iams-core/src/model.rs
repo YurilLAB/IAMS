@@ -5,12 +5,11 @@
 //! codes, tokens and recovery codes are stored as SHA-256 fingerprints.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{RoleId, TenantId, UserId};
-use crate::network::Cidr;
+use crate::network;
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
 
@@ -463,6 +462,11 @@ pub struct User {
     /// Browsers this user has signed in with; any other one raises an alert.
     #[serde(default)]
     pub known_devices: Vec<KnownDevice>,
+    /// Keys of browsers that the owner has confirmed by mail, to administrate with
+    /// them. Each has the authority's signature, as in
+    /// [`known_devices`](Self::known_devices), but for another purpose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_keys: Vec<KnownDevice>,
     /// The networks they were in. Some of the codes that come by e-mail are
     /// kept for them.
     #[serde(default)]
@@ -559,6 +563,7 @@ impl User {
             tokens_valid_after: 0,
             ended_sessions: Vec::new(),
             known_devices: Vec::new(),
+            confirmed_keys: Vec::new(),
             known_networks: Vec::new(),
             previous_password: None,
             alert_links_after: 0,
@@ -712,16 +717,31 @@ impl User {
         note_use(&mut self.known_devices, fingerprint, now)
     }
 
+    /// Keep the key of a browser that the owner has confirmed. If there are too many,
+    /// the oldest goes.
+    pub fn remember_key(&mut self, key: KnownDevice) {
+        let keys = &mut self.confirmed_keys;
+        keys.retain(|k| k.fingerprint != key.fingerprint);
+        if keys.len() >= MAX_KNOWN_DEVICES
+            && let Some(oldest) = (0..keys.len()).min_by_key(|i| keys[*i].since)
+        {
+            keys.remove(oldest);
+        }
+        keys.push(key);
+    }
+
     /// The same for the network it was in.
     pub fn remember_network(&mut self, fingerprint: &str, now: u64) -> (bool, bool) {
         note_use(&mut self.known_networks, fingerprint, now)
     }
 
-    /// Forget every browser but the one with this fingerprint, and all networks.
+    /// Forget every browser but the one with this fingerprint, all networks, and all
+    /// keys that were confirmed.
     pub fn forget_places_but(&mut self, fingerprint: Option<&str>) {
         self.known_devices
             .retain(|d| Some(d.fingerprint.as_str()) == fingerprint);
         self.known_networks.clear();
+        self.confirmed_keys.clear();
         // The authority puts a number here that there has never been.
         self.browsers_since = self.browsers_since.saturating_add(1);
     }
@@ -1044,14 +1064,7 @@ impl OAuthClient {
     /// Whether its secret or key is good in the hands of whoever sends it from
     /// there.
     pub fn may_be_at(&self, address: Option<&str>) -> bool {
-        if self.networks.is_empty() {
-            return true;
-        }
-        let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
-            return false;
-        };
-        let is_there = |n: &String| n.parse::<Cidr>().is_ok_and(|n| n.contains(ip));
-        self.networks.iter().any(is_there)
+        self.networks.is_empty() || network::is_in(&self.networks, address)
     }
 
     /// Whether the client can call IAMS's own APIs (it may request an
@@ -1639,6 +1652,27 @@ mod tests {
         }
         assert_eq!(u.known_networks.len(), MAX_KNOWN_DEVICES);
         assert_eq!(u.known_devices.len(), MAX_KNOWN_DEVICES);
+    }
+
+    #[test]
+    fn keys_of_browsers_are_kept_up_to_a_limit() {
+        let mut u = User::new(TenantId::generate(), "a".into(), 0);
+        let key = |n: u64, since| KnownDevice {
+            fingerprint: format!("key {n}"),
+            last_seen: 1000 - since,
+            since,
+            signature: String::new(),
+        };
+        let last = MAX_KNOWN_DEVICES as u64;
+        for n in (0..=last).rev() {
+            u.remember_key(key(n, 100 - n));
+        }
+        // The one that was confirmed first has gone, not the last one in the list.
+        assert_eq!(u.confirmed_keys.len(), MAX_KNOWN_DEVICES);
+        assert!(!u.confirmed_keys.contains(&key(last, 100 - last)));
+        u.remember_key(key(0, 500));
+        assert_eq!(u.confirmed_keys.len(), MAX_KNOWN_DEVICES);
+        assert_eq!(u.confirmed_keys.last(), Some(&key(0, 500)));
     }
 
     #[test]

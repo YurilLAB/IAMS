@@ -22,6 +22,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **One sign-in** | If you like, one sign-in **opens all applications**, for a working day for example. The browser proves with a key that it is **still on the same computer**, if it can (Device Bound Session Credentials); otherwise it only works in the network where it was made. So a stolen cookie is soon worth little, IAMS's own settings always take a sign-in of their own, and signing out reaches every application that listens |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
+| **Rules around a sign-in** | [Policies](#rules-who-when-from-where-and-how) say **when, from which network, with which computer and by what kind of sign-in** somebody gets into an application or the administration. They come from the configuration file alone, the key keeper decides, and tokens end at closing time |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
 | **Administrator console** | [In the browser](#administrator-console), also on a phone, from a process and at an address of its own. It signs **what the administrator has seen**, and the key keeper compares that with what arrives. Each area takes a sign-in of its own, for ten minutes, and a copied token is worth nothing |
 | **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back. New people are **invited** and choose their own password |
@@ -669,6 +670,9 @@ will happen to an administrator:
 - **The [console](#administrator-console) does all of that**, and also signs which name,
   role and address the administrator has seen. Your own tools can do that, too: see
   [below](#sign-what-somebody-has-seen).
+- **Let administrators confirm their browser.** With the console, a sign-in can be made
+  worthless even to an intruder inside the server: see `device = "confirmed"` in the
+  [rules](#rules-who-when-from-where-and-how).
 
 ### Administrator console
 
@@ -770,6 +774,94 @@ admin_role_max_hours = 24     # 0 (default): also for good
 ```
 
 It can't be changed how long somebody has a role: take it away, and give it anew.
+
+### Rules: who, when, from where and how
+
+A role says what somebody may do. A policy looks at everything around a sign-in: which application it
+is for, the time, the network, the computer, and how they have shown who they are. A stolen password or
+session is worth much less if it only works from the office, by day, and with a passkey.
+
+```toml
+[[tenants.policies]]
+name = "Payroll"
+for.applications = ["payroll"]
+require.roles = ["finance"]
+require.networks = ["203.0.113.0/24", "2001:db8:7::/48"]
+require.hours = ["Mon-Fri 07:00-19:00", "Sat 09:00-13:00"]
+require.time_zone = "Australia/Sydney"
+require.sign_in = "passkey"
+
+[[tenants.policies]]
+name = "Administrators"
+for.administration = true
+for.except = ["glass"]                   # your account for emergencies
+require.device = "confirmed"
+```
+
+`for` says what a policy is about: `applications` (client IDs), `administration` (whatever
+administrates IAMS), both, or everything if neither is there. `roles` limits it to people with one of these
+roles, and `except` leaves out accounts. `require` says what it takes:
+
+| `require.` | It takes |
+| --- | --- |
+| `roles` | one of these roles. If it ends, so does the access |
+| `networks` | an address in one of these networks. Name those with IPv6 as well, if you have it |
+| `hours`, `time_zone` | to come within these hours, such as `Mon-Fri 07:00-19:00` or `Sat,Sun 09:00-12:30`. `Fri 22:00-06:00` ends on Saturday. Summer time is taken care of |
+| `device = "known"` | a browser that the account has known for as long as a [new way to sign in](#passkeys) has to wait (`new_sign_in_method_wait_secs`, a day). In a new one, people sign in once and get in tomorrow |
+| `device = "managed"` | a computer of your organisation, by its certificate; see below |
+| `device = "confirmed"` | the [console](#administrator-console), in a browser that the administrator has confirmed by e-mail; see below. Only with `for.administration` |
+| `sign_in = "second_factor"` | something besides the password, or a passkey |
+| `sign_in = "passkey"` | a passkey |
+
+- **They only ever take something away.** Whatever no policy is about goes on as before. If several are
+  about the same sign-in, all of them have to be met.
+- **Nobody can change them from inside.** They come from the configuration file, so neither an administrator
+  nor somebody with an administrator's sign-in can. The key keeper has them, and decides for each code and
+  each token. `GET /admin/v1/policies` shows them, and `iams check-config` says them in words.
+- **They hold for as long as somebody is in, not only at the door.** At closing time, tokens end, and nobody
+  gets another one. Whoever loses the role or goes somewhere else gets no more either. IAMS can only speak
+  for its own tokens: an application that has a session of its own, which most websites do, has to end that
+  itself. Let it ask IAMS for a new token every few minutes, or end its session when the ID token does (`exp`).
+- **People hear why.** After signing in, they read the name of the policy and what it takes. The
+  audit log says `policy.refused`, with `missing`.
+- **Leave yourself a way in.** If a policy for administrators can't be met one day, only this file
+  helps. `iams check-config` warns if there is no exception.
+
+For a website, the network is the one where its user has signed in. For an app on somebody's own
+computer or phone, which asks for tokens itself, it is the one that it asks from.
+
+**Computers of your organisation.** Give them a certificate, and let the reverse proxy check it. IAMS
+goes by what the proxy says about that. In nginx:
+
+```nginx
+ssl_client_certificate /etc/nginx/acme-computers.pem;   # who signs these certificates
+ssl_verify_client      optional;                         # the others still reach the sign-in page
+proxy_set_header       X-Client-Verify $ssl_client_verify;
+```
+
+```toml
+[server]
+trusted_proxies = ["10.0.0.5/32"]
+managed_device_header = "X-Client-Verify: SUCCESS"
+```
+
+The proxy has to set this header on **every** request, as above, also if there is no certificate: what
+it doesn't set, a stranger can send. IAMS only believes the addresses in `trusted_proxies`.
+
+**Browsers that administrators have confirmed.** The console has a key that stays in the browser, and
+IAMS doesn't let anything be done in an administrator's name without it. But the first time, somebody has to
+say whose key it is. With `device = "confirmed"`, that is the administrator, and not the server: they get an
+e-mail with a link, open it in the browser that they have just signed in with, and are in. That is once for each
+browser. A server that somebody has taken over can still see their sign-in come by, but it can't use it with
+a key of its own: it can't read that e-mail, which the key keeper encrypts for the porter, and what the
+browser makes of the link is only good for the browser's own key. If somebody tries, your
+`security_contacts` hear of it (`account.browser_swapped`). It takes `[console]` and `[email]`, and an address
+for each administrator. Other applications for administrators are locked out by it. When somebody presses
+"This wasn't me" and signs everyone out, their browsers have to be confirmed again.
+
+What this can't do: the key keeper has to believe the server about the address and the certificate. So
+policies about those keep out a thief with a password or a token, but not somebody who has taken over the
+server. Time, roles, the kind of sign-in, and known and confirmed browsers hold against that, too.
 
 ### Accounts that nobody uses
 
@@ -1527,6 +1619,12 @@ off people who were there only yesterday.
     the server very busy: with 40 ms to the database and back, a wrong password took 1 second for a name
     that somebody has, and 0.6 seconds for one that nobody has. Now both take the same. If your database is
     that far away, it may be worth moving it closer all the same: people wait that long whenever they sign in.
+64. [Policies](#rules-who-when-from-where-and-how) can say when, from where, with which computer and how somebody
+    gets into an application. Without `[[tenants.policies]]`, nothing changes. With them, sign-ins from before count
+    only as far as the policies allow, so some people sign in again. Earlier versions don't know these
+    settings and refuse to start with them. If you go back to one, take them out, and remember that nothing of
+    this holds then. If you restore a database in which the organisation has another number, IAMS doesn't
+    start until you say with `iams sign-records --accept` that it is the right one.
 
 ### Connect an application
 
@@ -1753,6 +1851,7 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
+| `GET /policies` | `iams:admin:clients` | `iams:clients:read`; the [rules](#rules-who-when-from-where-and-how), which only the configuration file can change |
 | `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` · `PUT /clients/{id}/post-logout-redirect-uris` · `PUT /clients/{id}/own-sign-in` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 `role_ends` of a user has the Unix time for each role that ends by itself; one that has ended isn't

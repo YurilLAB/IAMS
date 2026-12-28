@@ -354,7 +354,8 @@ impl Porter {
         let days = cfg.security.unused_accounts_days;
         let unused_after = (days > 0).then(|| u64::from(days) * 24 * 60 * 60 - WARNING_SECS);
         let issuer = &cfg.server.issuer;
-        let checks = Checks::new(keys, keeper.mail_key()?, issuer, unused_after)?;
+        let checks = Checks::new(keys, keeper.mail_key()?, issuer, unused_after)?
+            .with_console(cfg.console.as_ref().map(|c| c.url.clone()));
         Ok(Self {
             checks: match cfg.storage.backend {
                 Backend::Postgres => checks.among_others(),

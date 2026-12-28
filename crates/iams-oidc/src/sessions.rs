@@ -114,6 +114,7 @@ impl Provider {
             visitor.here.clone(),
             Box::new(user.clone()),
             visitor.ip.clone(),
+            visitor.managed,
         );
         Ok(match going {
             Ok(Going::SignIn) | Err(Refusal::Expired | Refusal::Outdated) => None,
@@ -137,6 +138,7 @@ impl Provider {
             Box::new(user.clone()),
             hash::fingerprint(&code),
             visitor.ip.clone(),
+            visitor.managed,
         )?;
         self.hand_over(flow, user.id, code, done).await
     }

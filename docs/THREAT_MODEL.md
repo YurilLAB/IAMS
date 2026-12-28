@@ -238,6 +238,8 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Keep the security contacts from hearing about it | The porter gets what they should know from the keeper, and sends it even if the server has ended | yes (also with the real program) |
 | Use a sign-in for all applications as somebody else, for IAMS itself, after it has ended, or without the key or the network | The keeper makes and opens these cookies and decides each time, from the signed account. The server can end a session that it has the cookie of, and change nothing else along with that | yes |
 | Keep applications from hearing that somebody was signed out, or tell them so about somebody who wasn't | The porter tells them when it saves the account, even if the server has ended. The keeper signs a message only for the porter, and only about somebody who was signed out in the last 10 minutes | yes (also with the real program) |
+| Get around a policy about the time, a role, the kind of sign-in or the browser, or change one | The keeper has them from the configuration file and decides, by its own clock and what it has signed. About the address and the certificate of a computer it has to believe the server | yes (also with the real program) |
+| Use the sign-in of an administrator with a key of their own | With `device = "confirmed"`, the keeper wants an answer that takes the link from an e-mail and the key itself. It records a key that was swapped | yes (also in a browser) |
 | Use up the memory with a flood of sign-ins | Only as many passwords are checked at once as there are cores and as fit in a quarter of the memory | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
 
@@ -271,7 +273,9 @@ intruder has caught. The kinds of alarm that can have another reason are left ou
   that sign what they have shown, they can't change what is in the request, either, nor have
   somebody approve something that they describe as something else. What they can still do is to use the
   sign-in of an administrator, when its code comes by, for a key of their own: then the
-  requests are theirs, for as long as that sign-in is good and in that area.
+  requests are theirs, for as long as that sign-in is good and in that area. A policy with
+  `device = "confirmed"` stops that: the owner of the account has to confirm the key by a link in an
+  e-mail, which the intruder can't read and which only works for the key in the owner's browser.
   With `admin_require_approval`, the sign-in of one administrator isn't enough to open
   a door. That of two is, if both sign in for the same area meanwhile.
 - **What they can ask for by name.** They can look up accounts whose names they know, with

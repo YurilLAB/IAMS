@@ -16,10 +16,10 @@ use parking_lot::Mutex;
 /// the first address that is not one of them is the client. Anything a client
 /// writes to the left of that cannot influence the result.
 pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Cidr]) -> IpAddr {
-    let peer = canonical(peer);
-    if !trusted.iter().any(|c| c.contains(peer)) {
-        return peer;
+    if !is_trusted(peer, trusted) {
+        return canonical(peer);
     }
+    let peer = canonical(peer);
     let hops: Vec<&[u8]> = headers
         .get_all("x-forwarded-for")
         .iter()
@@ -37,6 +37,11 @@ pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Cidr]) ->
         }
     }
     peer
+}
+
+/// Whether `peer` is a trusted proxy.
+pub fn is_trusted(peer: IpAddr, trusted: &[Cidr]) -> bool {
+    trusted.iter().any(|c| c.contains(peer))
 }
 
 /// Whether requests from `peer` seem to be other people's, though it is not a

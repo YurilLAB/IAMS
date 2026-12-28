@@ -863,6 +863,9 @@ fn with_newer(mut signed: User, before: &User, stored: User) -> User {
     if signed.known_devices == before.known_devices {
         signed.known_devices = stored.known_devices;
     }
+    if signed.confirmed_keys == before.confirmed_keys {
+        signed.confirmed_keys = stored.confirmed_keys;
+    }
     if signed.known_networks == before.known_networks {
         signed.known_networks = stored.known_networks;
     }
@@ -898,6 +901,36 @@ mod tests {
             vec!["openid", "profile", "email"]
         );
         assert!(parse_scopes("   ").is_empty());
+    }
+
+    /// Somebody else has saved the account in between, with something in all of the
+    /// fields that change without a signature.
+    #[test]
+    fn a_signed_change_leaves_what_others_have_noted() {
+        let used = |n: u64| {
+            let mut user = User::new(iams_core::TenantId(Default::default()), "alice".into(), 1);
+            user.id = UserId(Default::default());
+            user.version = n;
+            user.remember_device(&format!("browser {n}"), n);
+            user.remember_network(&format!("network {n}"), n);
+            user.confirmed_keys.clone_from(&user.known_devices);
+            user.mfa.recovery_hashes = vec![format!("code {n}")];
+            user
+        };
+        let (before, stored) = (used(1), used(2));
+        let mut signed = before.clone();
+        signed.email = Some("new@acme.example".into());
+        let mut expected = stored.clone();
+        expected.email.clone_from(&signed.email);
+        assert_eq!(with_newer(signed, &before, stored.clone()), expected);
+
+        // Unless that was the change.
+        let mut forgotten = before.clone();
+        forgotten.forget_places_but(None);
+        let kept = with_newer(forgotten.clone(), &before, stored);
+        assert_eq!(kept.known_devices, []);
+        assert_eq!(kept.confirmed_keys, []);
+        assert_eq!(kept.known_networks, []);
     }
 
     #[test]

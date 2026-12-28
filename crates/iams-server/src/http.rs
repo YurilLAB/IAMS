@@ -47,6 +47,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
+/// A proxy has checked the certificate of the computer.
+#[derive(Debug, Clone, Copy)]
+struct IsManaged;
+
 /// Everything known about who is making a request.
 #[derive(Debug, Clone)]
 pub struct Who(pub Visitor);
@@ -66,6 +70,7 @@ impl FromRequestParts<Shared> for Who {
             device: cookie(&parts.headers, s.device_cookie_name()),
             session: cookie(&parts.headers, s.session_cookie_name()),
             here: cookie(&parts.headers, s.here_cookie_name()),
+            managed: parts.extensions.get::<IsManaged>().is_some(),
         }))
     }
 }
@@ -143,6 +148,11 @@ pub async fn resolve_ip(State(state): State<Shared>, mut req: Request, next: Nex
                 "requests come through a proxy that is not in server.trusted_proxies, so IAMS \
                  doesn't know who sends them: limits, alerts and the audit log are of little use"
             );
+        }
+        let from_proxy = limits::is_trusted(peer, &state.trusted_proxies);
+        let header = state.managed_header.as_ref();
+        if header.is_some_and(|h| h.is_in(req.headers(), from_proxy)) {
+            req.extensions_mut().insert(IsManaged);
         }
         req.extensions_mut().insert(ResolvedIp(ip));
     }

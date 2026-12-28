@@ -51,6 +51,9 @@ pub struct Visitor {
     pub user_agent: Option<String>,
     /// Value of the device cookie.
     pub device: Option<String>,
+    /// Whether the computer has a certificate of the organisation, as far as the proxy
+    /// says.
+    pub managed: bool,
     /// What this browser has of an earlier sign-in
     /// ([`NewSession::cookie`](crate::authority::NewSession::cookie)).
     pub session: Option<String>,
@@ -83,6 +86,15 @@ pub enum AlertKind {
         /// For the link.
         #[serde(serialize_with = "crate::authority::typed::as_text")]
         token: Secret,
+    },
+    /// Somebody has signed in to administrate IAMS, in a browser that the owner has never
+    /// confirmed.
+    ConfirmBrowser {
+        /// For the link.
+        #[serde(serialize_with = "crate::authority::typed::as_text")]
+        code: Secret,
+        /// The page that it leads to, and that has begun the sign-in.
+        page: String,
     },
     /// Somebody has done that.
     Joined,
@@ -179,6 +191,7 @@ impl AlertKind {
             Self::NewSignIn => "new_sign_in",
             Self::SignInCode { .. } => "sign_in_code",
             Self::Invitation { .. } => "invitation",
+            Self::ConfirmBrowser { .. } => "confirm_browser",
             Self::Joined => "joined",
             Self::RecoveryCodeUsed { .. } => RECOVERY_CODE_USED,
             Self::SecondFactorLockout => "second_factor_lockout",

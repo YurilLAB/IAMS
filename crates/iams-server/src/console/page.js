@@ -146,6 +146,9 @@
     return { sign: pair.privateKey, jwk: { kty, crv, x, y } };
   }
 
+  /** What everybody calls that key (RFC 7638). */
+  const nameOf = ({ crv, kty, x, y }) => sha256(JSON.stringify({ crv, kty, x, y }));
+
   /** The signed note that goes with a request. */
   async function proof(method, url, token, change) {
     const { sign, jwk } = await key();
@@ -211,10 +214,72 @@
     let res = await ask();
     if (!res.ok && correctClock(res)) res = await ask();
     const told = await res.json().catch(() => ({}));
+    if (told.error === "browser_not_confirmed") {
+      // The link in the message opens another tab, so this isn't for one tab alone. It
+      // is worth nothing without the key and that link.
+      const mine = { waiting: told.waiting, area: flow.area, hash: back };
+      mine.until = now() + Number(told.expires_in);
+      mine.key = await nameOf((await key()).jwk);
+      localStorage.setItem(WAITING, JSON.stringify(mine));
+      greeting =
+        "Almost there: this browser is new to the console. Your administrator account has an e-mail " +
+        "with a link. Open it in this browser within 30 minutes. You only do this once.";
+      return;
+    }
     if (!res.ok) {
       greeting = "The sign-in did not work: " + (told.error_description || told.error || res.status);
       return;
     }
+    accept(told, flow.area, flow.nonce);
+  }
+
+  const WAITING = "iams.waiting." + settings.client;
+
+  /** The address is that of the link in the message, see above. */
+  async function confirm() {
+    const code = /^#confirm=([\w-]+)$/.exec(location.hash);
+    if (!code) return;
+    history.replaceState(null, "", location.pathname + "#/people");
+    let mine = null;
+    try {
+      mine = JSON.parse(localStorage.getItem(WAITING));
+    } catch {
+      // Somebody else's.
+    }
+    const own = await nameOf((await key()).jwk);
+    if (!mine || mine.key !== own || mine.until <= now()) {
+      greeting =
+        "The link only works in the browser that has signed in, once and for 30 minutes. Open it there, " +
+        "or sign in again. If you haven't signed in anywhere, somebody else has: use the other link in " +
+        "that message.";
+      return;
+    }
+    // The code itself stays here. What goes out is good for this key alone.
+    const hmac = { name: "HMAC", hash: "SHA-256" };
+    const secret = await crypto.subtle.importKey("raw", utf8(code[1]), hmac, false, ["sign"]);
+    const answer = await crypto.subtle.sign("HMAC", secret, utf8("iams/confirmed-key/v1." + own));
+    const url = settings.issuer + "/token";
+    const body = new URLSearchParams({
+      grant_type: "urn:iams:confirm-browser",
+      client_id: settings.client,
+      waiting: mine.waiting,
+      answer: b64(answer),
+    });
+    const res = await send("POST", url, { DPoP: await proof("POST", url) }, body);
+    const told = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      greeting = "This did not work: " + (told.error_description || told.error || res.status) + ".";
+      return;
+    }
+    localStorage.removeItem(WAITING);
+    if (accept(told, mine.area)) {
+      history.replaceState(null, "", location.pathname + mine.hash);
+      greeting = "This browser is confirmed. You can close the other tab.";
+    }
+  }
+
+  /** Keep what has come for us. `nonce` is what we have asked for it with, in this tab. */
+  function accept(told, area, nonce) {
     const claims = JSON.parse(
       new TextDecoder().decode(
         Uint8Array.from(atob(told.id_token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")), (c) =>
@@ -222,19 +287,21 @@
         ),
       ),
     );
-    if (claims.nonce !== flow.nonce || String(told.token_type).toLowerCase() !== "dpop") {
+    const isOurs = nonce === undefined || claims.nonce === nonce;
+    if (!isOurs || String(told.token_type).toLowerCase() !== "dpop") {
       greeting = "The answer to the sign-in was not for this page. Sign in again.";
-      return;
+      return false;
     }
     const person = claims.preferred_username || claims.sub;
     const tokens = kept.get("tokens");
     // Nobody works with the rights of two people at once.
-    for (const [area, token] of Object.entries(tokens)) {
-      if (token.person !== person) delete tokens[area];
+    for (const [name, token] of Object.entries(tokens)) {
+      if (token.person !== person) delete tokens[name];
     }
     const until = now() + Number(told.expires_in);
-    tokens[flow.area] = { token: told.access_token, until, person };
+    tokens[area] = { token: told.access_token, until, person };
     kept.set("tokens", tokens);
+    return true;
   }
 
   // ---- the API -----------------------------------------------------------
@@ -1245,10 +1312,16 @@
     }
     try {
       await comeBack();
+      await confirm();
     } catch (e) {
       greeting = "The sign-in did not work: " + e.message;
     }
-    addEventListener("hashchange", show);
+    addEventListener("hashchange", async () => {
+      await confirm().catch((e) => {
+        greeting = "This did not work: " + e.message;
+      });
+      await show();
+    });
     await show();
     // The minutes that are left.
     setInterval(() => {

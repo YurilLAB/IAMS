@@ -10,8 +10,8 @@ use iams_core::password::PasswordHasher;
 use iams_core::{ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash, hpke};
 use iams_oidc::authority::{
-    Authority, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules, Source, TYPED_PASSWORD,
-    Typing,
+    Authority, Configured, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules, Source,
+    TYPED_PASSWORD, Typing,
 };
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
@@ -82,7 +82,13 @@ impl H {
     /// The authority as it is after a restart: with the same keys and files, and
     /// nothing that it remembers.
     pub fn restarted(&self) -> LocalAuthority {
+        self.restarted_with(|_| {})
+    }
+
+    /// The same, and `before` anybody can reach it.
+    pub fn restarted_with(&self, before: impl FnOnce(&dyn Authority)) -> LocalAuthority {
         let authority = self.starting();
+        before(ask(&authority));
         ask(&authority).open_for_business().unwrap();
         authority
     }
@@ -96,6 +102,15 @@ impl H {
             .with_history(&self.audit.records())
             .with_journal(open_journal(&self.journal))
             .unwrap()
+    }
+
+    /// Another start, with this list of what the configuration file has created.
+    pub fn starting_with(&self, configured: Configured, before: impl FnOnce(&dyn Authority)) {
+        let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
+        let rules = Rules::new(&self.p.config, false, None);
+        let (clock, audit) = (self.clock.clone(), self.p.audit.clone());
+        let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit);
+        before(ask(&authority.with_configured(configured)));
     }
 
     /// The authority of another instance, and its audit log.
@@ -147,6 +162,21 @@ pub async fn harness_with_sources(
     hasher: PasswordHasher,
     raw: Arc<dyn Store>,
     sources: impl FnOnce(TenantId) -> Vec<Source>,
+) -> H {
+    let add = |authority: &dyn Authority, user: &User| {
+        for source in sources(user.tenant_id) {
+            authority.add_source(source).unwrap();
+        }
+    };
+    harness_before(hasher, raw, add).await
+}
+
+/// Harness with whatever the authority has to hear `before` anybody can reach it, from
+/// somebody who knows Alice.
+pub async fn harness_before(
+    hasher: PasswordHasher,
+    raw: Arc<dyn Store>,
+    before: impl FnOnce(&dyn Authority, &User),
 ) -> H {
     let clock = Arc::new(ManualClock::new(START));
     let audit = Arc::new(MemorySink::default());
@@ -246,9 +276,7 @@ pub async fn harness_with_sources(
         .await
         .unwrap();
 
-    for source in sources(tenant.id) {
-        ask(&authority).add_source(source).unwrap();
-    }
+    before(ask(&authority), &user);
     ask(&authority).open_for_business().unwrap();
     let p = Provider {
         watch: Arc::default(),
@@ -380,7 +408,7 @@ pub fn oauth_error(r: Result<TokenResponse, TokenError>) -> &'static str {
     match r {
         Err(TokenError::OAuth(e)) => e.error,
         Err(TokenError::Internal(e)) => panic!("internal error: {e}"),
-        Ok(_) => panic!("expected an OAuth error"),
+        Ok(_) | Err(TokenError::Unconfirmed { .. }) => panic!("expected an OAuth error"),
     }
 }
 

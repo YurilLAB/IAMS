@@ -240,6 +240,7 @@ impl Site {
             Box::new(user.clone()),
             hash::fingerprint(&code),
             None,
+            false,
             None,
         );
         Code {
@@ -400,7 +401,7 @@ async fn nobody_can_be_signed_in_by_somebody_else() {
         let (request, flow) = (request.into(), FLOW.into());
         let done = s
             .asks()
-            .finish(request, ticket, flow, user, code, None, None);
+            .finish(request, ticket, flow, user, code, None, false, None);
         forbidden(done)
     };
     // Mallory's own password proves nothing about Alice.
@@ -444,8 +445,16 @@ async fn proofs_do_not_keep() {
         let (request, _) = s.request(&["openid"]);
         let user = Box::new(user.clone());
         let code = hash::fingerprint("mine");
-        s.asks()
-            .finish(request, ticket.into(), FLOW.into(), user, code, None, None)
+        s.asks().finish(
+            request,
+            ticket.into(),
+            FLOW.into(),
+            user,
+            code,
+            None,
+            false,
+            None,
+        )
     };
     // Alice signed in a while ago, and the intruder kept the proof.
     let ticket = s.password(alice, FLOW);
@@ -724,8 +733,16 @@ async fn older_versions_of_an_account_do_not_come_back() {
     let finish = |user: &User| {
         let (request, ticket) = (request.clone(), ticket.clone());
         let user = Box::new(user.clone());
-        s.asks()
-            .finish(request, ticket, FLOW.into(), user, code.clone(), None, None)
+        s.asks().finish(
+            request,
+            ticket,
+            FLOW.into(),
+            user,
+            code.clone(),
+            None,
+            false,
+            None,
+        )
     };
     assert_eq!(finish(&old).unwrap_err(), Refusal::Outdated);
     // And the proof from before the change is spent.
@@ -912,8 +929,16 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
     let finish = |ticket: String| {
         let user = Box::new(alice.clone());
         let code = hash::fingerprint("mine");
-        s.asks()
-            .finish(request.clone(), ticket, FLOW.into(), user, code, None, None)
+        s.asks().finish(
+            request.clone(),
+            ticket,
+            FLOW.into(),
+            user,
+            code,
+            None,
+            false,
+            None,
+        )
     };
     let password = s.password(&alice, FLOW);
     assert_eq!(
@@ -3195,7 +3220,7 @@ async fn an_unused_account_cannot_be_kept_alive() {
         let code = hash::fingerprint("mine");
         let user = Box::new(user.clone());
         s.asks()
-            .finish(request, ticket, FLOW.into(), user, code, None, None)
+            .finish(request, ticket, FLOW.into(), user, code, None, false, None)
     };
     let mallory = User {
         last_use: done(&s.mallory).unwrap().last_use,
@@ -3238,7 +3263,7 @@ async fn an_unused_account_cannot_be_kept_alive() {
     let user = Box::new(alice.clone());
     let late = s
         .asks()
-        .finish(request, ticket, FLOW.into(), user, code, None, None);
+        .finish(request, ticket, FLOW.into(), user, code, None, false, None);
     assert_eq!(late.unwrap_err(), Refusal::Expired);
     assert_eq!(s.alarms(), 0, "all of that can happen by itself");
 
@@ -3378,6 +3403,7 @@ fn tokens_for(s: &Site, ticket: &str, user: &User, scope: &str) -> Result<Tokens
         Box::new(user.clone()),
         hash::fingerprint(&code),
         None,
+        false,
         None,
     )?;
     let code = Code {

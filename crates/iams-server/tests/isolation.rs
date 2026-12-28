@@ -4317,3 +4317,102 @@ fn people_are_sent_to_the_console_where_it_is_now() {
     running.stop();
     assert_eq!(site.count("system.console_moved", "success"), 2);
 }
+
+/// The key keeper reads no files, but it knows the clocks of every place, and who may
+/// come in when and with what.
+#[test]
+fn rules_of_an_organisation_hold() {
+    let server = "trusted_proxies = [\"127.0.0.0/8\"]\n\
+        managed_device_header = \"X-Client-Verify: SUCCESS\"";
+    let security = format!("{QUICK}\nadmin_require_mfa = false");
+    let mut site = Site::new(server, &security);
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    let hash = hash.unwrap();
+    let all_day =
+        "require.hours = [\"Mon-Sun 00:00-24:00\"]\nrequire.time_zone = \"Australia/Sydney\"";
+    let app = |id: &str| {
+        format!(
+            "[[tenants.clients]]\nclient_id = \"{id}\"\nname = \"{id}\"\n\
+             redirect_uris = [\"http://localhost:9/cb\"]\n\
+             scopes = [\"openid\", \"profile\", \"iams:admin:clients\"]\n"
+        )
+    };
+    let policy = |name: &str, about: &str, takes: &str| {
+        format!("[[tenants.policies]]\nname = \"{name}\"\n{about}\n{takes}\n")
+    };
+    site.more = [
+        "[[tenants.roles]]\nname = \"apps\"\npermissions = [\"iams:clients:read\"]\n".into(),
+        format!(
+            "[[tenants.users]]\nusername = \"helen\"\npassword_hash = \"{hash}\"\n\
+             roles = [\"apps\"]\n"
+        ),
+        app("payroll"),
+        app("wiki"),
+        policy(
+            "Our computers only",
+            "for.applications = [\"payroll\"]",
+            "require.device = \"managed\"",
+        ),
+        policy("Open all day", "for.applications = [\"wiki\"]", all_day),
+        policy(
+            "Administration",
+            "for.administration = true",
+            "require.roles = [\"apps\"]",
+        ),
+    ]
+    .concat();
+    let (is_fine, says) = site.run(&["check-config"]);
+    assert!(is_fine, "{says}");
+    for line in [
+        "policy \"Our computers only\": payroll: a managed computer",
+        "policy \"Open all day\": wiki: Mon-Sun 00:00-24:00 (Australia/Sydney), open now",
+        "warning: the policy \"Administration\" holds for administrators without exception",
+    ] {
+        assert!(says.contains(line), "{line}: {says}");
+    }
+
+    let running = site.start();
+    assert!(
+        site.sign_in_to("wiki", "profile", "alice", PASSWORD, None)
+            .is_ok()
+    );
+    let with = |header: &str| {
+        let known = format!("a=b\r\n{header}");
+        let (done, _) = site.type_password("payroll", "profile", "alice", PASSWORD, &known);
+        done
+    };
+    assert!(
+        with("x-client-verify: SUCCESS")
+            .header("location")
+            .is_some()
+    );
+    for header in [
+        "x-client-verify: NONE",
+        "x-client-verify: SUCCESS\r\nx-client-verify: SUCCESS",
+        "x-client-verify: NONE\r\nx-client-verify: SUCCESS",
+        "x-other: 1",
+    ] {
+        let refused = with(header);
+        assert!(refused.head.starts_with("http/1.1 403"), "{}", refused.head);
+        assert!(refused.header("location").is_none());
+        for word in ["Our computers only", "looks after"] {
+            assert!(refused.body.contains(word), "{}", refused.body);
+        }
+    }
+    // Helen may look at them. Alice isn't let in, before anybody looks at her rights.
+    let token = site.sign_in_to("wiki", "iams:admin:clients", "helen", PASSWORD, None);
+    let bearer = format!("authorization: Bearer {}\r\n", token.unwrap());
+    let all = site.send("GET", "/admin/v1/policies", &bearer, "").json();
+    let names: Vec<_> = all.as_array().unwrap().iter().map(|p| &p["name"]).collect();
+    assert_eq!(
+        names,
+        ["Our computers only", "Open all day", "Administration"]
+    );
+    assert_eq!(all[0]["for"]["applications"], json!(["payroll"]));
+    assert_eq!(all[0]["require"]["device"], "managed");
+    let alice = site.sign_in_to("wiki", "iams:admin:clients", "alice", PASSWORD, None);
+    assert!(alice.unwrap_err().contains("Administration"));
+    running.stop();
+    assert_eq!(site.count("policy.refused", "denied"), 5);
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}

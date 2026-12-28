@@ -20,11 +20,10 @@
 //! sign-in of one.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::IpAddr;
 
 use iams_core::TenantId;
 use iams_core::model::{Provisioned, Role, User, UserStatus};
-use iams_core::network::Cidr;
+use iams_core::network;
 use iams_core::rbac;
 use iams_crypto::VerifyingKey;
 use iams_crypto::hash;
@@ -82,14 +81,7 @@ impl Source {
     }
 
     fn is_good_at(&self, address: Option<&str>) -> bool {
-        if self.networks.is_empty() {
-            return true;
-        }
-        let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
-            return false;
-        };
-        let is_there = |n: &String| n.parse::<Cidr>().is_ok_and(|n| n.contains(ip));
-        self.networks.iter().any(is_there)
+        self.networks.is_empty() || network::is_in(&self.networks, address)
     }
 }
 

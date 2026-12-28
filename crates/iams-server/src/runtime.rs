@@ -29,6 +29,7 @@ use crate::isolation::Outside;
 use crate::keystore::{MasterKeyFrom, Signs};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
+use crate::policies::{self, ManagedHeader};
 use crate::records::{self, Unsigned};
 use crate::signing::SigningAgent;
 use crate::{bootstrap, keystore, signing, when};
@@ -740,6 +741,7 @@ pub async fn build(
     };
     bootstrap::apply(target, cfg, now).await?;
     let sources = bootstrap::sources(store.as_ref(), authority.as_ref(), cfg).await?;
+    let policies = policies::apply(store.as_ref(), authority.as_ref(), cfg, false).await?;
 
     let sec = &cfg.security;
     // Secrets of applications take no more than a part of the machine, whoever
@@ -818,6 +820,9 @@ pub async fn build(
     state.bait = sec.bait;
     state.time_zone = time_zone(cfg);
     state.sources = sources;
+    state.policies = policies;
+    let header = cfg.server.managed_device_header.as_deref();
+    state.managed_header = header.and_then(ManagedHeader::parse);
     #[cfg(target_os = "linux")]
     state.porter.clone_from(&porter);
     Ok(Running {

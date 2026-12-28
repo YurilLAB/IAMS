@@ -21,7 +21,7 @@ use crate::console;
 /// Bootstrap failure.
 #[derive(Debug, thiserror::Error)]
 #[error("bootstrap: {0}")]
-pub struct BootstrapError(String);
+pub struct BootstrapError(pub(crate) String);
 
 impl From<StoreError> for BootstrapError {
     fn from(e: StoreError) -> Self {

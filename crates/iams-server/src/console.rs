@@ -24,6 +24,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use base64::Engine;
 use iams_crypto::hash::sha256;
+use iams_oidc::authority::CONSOLE;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -39,7 +40,7 @@ const PATIENCE: Duration = Duration::from_secs(3);
 
 /// The application that the console is for the tenant with this slug.
 pub fn client_id(tenant: &str) -> String {
-    format!("iams-console.{tenant}")
+    format!("{CONSOLE}{tenant}")
 }
 
 /// What the page has to know. None of it is a secret.

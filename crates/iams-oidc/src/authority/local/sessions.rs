@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Grant, LocalAuthority, Request, count};
+use crate::authority::policies::{Computer, Visit};
 use crate::authority::{
     BoundSession, Finished, Going, Here, NewSession, Presence, Refusal, SessionOf, network_of,
 };
@@ -73,6 +74,9 @@ struct Session {
     network: Option<String>,
     /// That of the browser, once it has made one.
     key: Option<Value>,
+    /// Whether the account had known the browser for a while.
+    #[serde(default)]
+    known: bool,
 }
 
 /// By what a browser knows a session that it has made a key for. It sends this along
@@ -105,6 +109,7 @@ impl LocalAuthority {
         at: u64,
         amr: &[String],
         ip: Option<&str>,
+        known: bool,
         before: Option<&str>,
     ) -> Option<(String, NewSession)> {
         let max = self.rules.read().session_max;
@@ -129,6 +134,7 @@ impl LocalAuthority {
             uses: (0, now),
             network: ip.and_then(network_of),
             key: None,
+            known,
         };
         let cookie = self.new_session(&session);
         Some((session.id, cookie))
@@ -226,6 +232,30 @@ impl LocalAuthority {
         Ok(Err(no))
     }
 
+    /// What the policies of their organisation have to say about.
+    fn visit<'a>(
+        &self,
+        request: &'a Request,
+        session: &'a Session,
+        user: &'a User,
+        address: Option<&'a str>,
+        managed: bool,
+    ) -> Visit<'a> {
+        Visit {
+            user,
+            client: &request.client,
+            for_admins: false,
+            amr: &session.amr,
+            address,
+            computer: Computer {
+                known: session.known,
+                managed,
+            },
+            confirmed: None,
+            now: self.now(),
+        }
+    }
+
     pub(in crate::authority) fn session_of(
         &self,
         session: String,
@@ -246,13 +276,21 @@ impl LocalAuthority {
         here: Option<String>,
         user: Box<User>,
         ip: Option<String>,
+        managed: bool,
     ) -> Result<Going, Refusal> {
         let user = self.current(&user)?;
         let request = self.opened_request(&request)?;
         let session = self.session(&session)?;
         let (here, from) = (here.as_deref(), ip.as_deref());
         let no = match self.may_go_on(&request, &session, here, &user, from)? {
-            Ok(going) => return Ok(going),
+            Ok(going) => {
+                let visit = self.visit(&request, &session, &user, from, managed);
+                let against = self.policies.lock().check(&visit).err();
+                // Whatever else is against it doesn't change if they sign in again, so
+                // they hear of it as they go on.
+                let sign_in = against.is_some_and(|(_, missing)| missing.is_about_signing_in());
+                return Ok(if sign_in { Going::SignIn } else { going });
+            }
             Err(no) => no,
         };
         if no == OVERUSED {
@@ -271,6 +309,7 @@ impl LocalAuthority {
         Ok(Going::SignIn)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::authority) fn go_on(
         &self,
         request: String,
@@ -279,6 +318,7 @@ impl LocalAuthority {
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
+        managed: bool,
     ) -> Result<Finished, Refusal> {
         let user = self.current(&user)?;
         let request = self.opened_request(&request)?;
@@ -300,6 +340,9 @@ impl LocalAuthority {
             self.note_overuse(&user, &session, &request, ip)?;
             return Err(Refusal::Expired);
         }
+        let visit = self.visit(&request, &session, &user, ip.as_deref(), managed);
+        let computer = visit.computer;
+        self.check_policies(&visit)?;
         if now >= session.uses.1 + HOUR {
             session.uses = (0, now);
         }
@@ -320,6 +363,7 @@ impl LocalAuthority {
             amr: session.amr.clone(),
             settled: false,
             sid: Some(session.id.clone()),
+            computer,
             ..self.grant_for_code(&request, code_hash, ip.as_deref())
         };
         Ok(self.finished(request, &grant, &user, Some(self.new_session(&session))))
@@ -517,7 +561,7 @@ mod tests {
         );
         let alice = User::new(TenantId::generate(), "alice".into(), now);
         let bind = || {
-            let begun = authority.begin_session(&alice, now, &[], None, None);
+            let begun = authority.begin_session(&alice, now, &[], None, false, None);
             let (_, session) = begun.unwrap();
             let proof = Browser::default().register(&session.challenge.unwrap());
             authority

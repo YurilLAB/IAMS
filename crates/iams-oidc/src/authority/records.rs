@@ -832,6 +832,11 @@ mod tests {
                 },
                 None,
             ),
+            (
+                "confirmed_keys",
+                |u| u.confirmed_keys = std::mem::take(&mut u.clone().known_devices),
+                None,
+            ),
             ("held_back", |u| u.held_back = Some(NOW), None),
             ("told_of_password", |u| u.told_of_password = NOW, None),
             ("wrong_codes", |u| u.attempts.wrong_codes = 1, None),

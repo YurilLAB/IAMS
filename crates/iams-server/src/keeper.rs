@@ -42,8 +42,9 @@ use iams_oidc::authority::{
 };
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS, AUDIT_LOG_BEGUN,
-    AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED, MESSAGES_MISSING, NOT_AS_SHOWN,
-    RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
+    AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED,
+    MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED, SESSION_OVERUSED,
+    SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -88,7 +89,7 @@ const ITS_OWN: [&str; 9] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 16] = [
+const NOT_FOR_THE_SERVER: [&str; 19] = [
     ALARM_ELSEWHERE,
     BACKUP_MADE,
     BACKUP_RESTORED,
@@ -99,9 +100,12 @@ const NOT_FOR_THE_SERVER: [&str; 16] = [
     "system.signing_agent_lost",
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
+    BROWSER_CONFIRMED,
+    BROWSER_SWAPPED,
     MESSAGES_MISSING,
     RECORD_OUTDATED,
     NOT_AS_SHOWN,
+    POLICY_REFUSED,
     ADMINISTRATOR_LEFT,
     SOURCE_ELSEWHERE,
     SOURCE_ENDS,
@@ -1058,12 +1062,18 @@ mod tests {
             assert!(matches!(failed, Answer::Recorded(_)), "{action}");
         }
         for action in [
+            "account.browser_confirmed",
+            "account.browser_swapped",
             "decoy.used",
+            "policy.refused",
             "provisioning.administrator_left",
             "provisioning.elsewhere",
             "provisioning.token_ends",
             "record.signed_elsewhere",
+            "request.not_as_shown",
             "session.overused",
+            "system.backup_made",
+            "system.backup_restored",
             "session.refused",
             "system.audit_log_cut",
             "system.audit_log_touched",

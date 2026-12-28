@@ -86,13 +86,15 @@ property ships with a test proving it.
   what the administrator has seen, and the key keeper compares that with what arrives.
 - **v0.3, an alarm has consequences**: people who use IAMS can't set one off by accident any more, and
   after one, no administrator can let anybody in for some hours, at any instance.
+- **v0.3, policies** about time, network, computer and kind of sign-in, from the configuration file
+  alone. With browsers that administrators confirm by e-mail, a server that somebody has taken over can't
+  use their sign-in with a key of its own.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **Attribute-based policies** layered on roles: time, network, device posture.
-2. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+1. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later

@@ -11,6 +11,11 @@
 //!
 //! It also says since when: what somebody adds to the account in a browser that
 //! came along a moment ago has to wait.
+//!
+//! The console for administrators has a key in the browser, and signs with it. The
+//! authority can't see whose browser a key is in, and a server that somebody else has
+//! taken over could show its own. So the owner of the account can be asked to confirm
+//! it, see [`answer_with`]. What is confirmed is signed in the same way.
 
 use iams_core::UserId;
 use iams_core::model::{KnownDevice, User};
@@ -19,14 +24,48 @@ use iams_crypto::{SigningKey, VerifyingKey, b64, hash};
 /// Signed along with the browser, so that it can't pass for anything else.
 const PURPOSE: &str = "iams/known-browser/v1";
 
+/// The same for a key.
+const CONFIRMED: &str = "iams/confirmed-key/v1";
+
 /// What the store has instead of the cookie. It is another one for each account,
 /// so that it doesn't say who shares a browser.
 pub fn fingerprint(user: UserId, cookie: &str) -> String {
     hash::fingerprint(&format!("iams-device:{user}:{cookie}"))
 }
 
-fn message(user: &User, fingerprint: &str, since: u64) -> Vec<u8> {
-    let facts = (PURPOSE, user.id, user.browsers_since, fingerprint);
+/// The same for the key of a browser.
+fn key_fingerprint(user: UserId, key: &str) -> String {
+    hash::fingerprint(&format!("iams-key:{user}:{key}"))
+}
+
+/// `user` has confirmed that this key is in a browser of theirs.
+pub(super) fn confirm(by: &SigningKey, user: &User, key: &str, now: u64) -> KnownDevice {
+    let fingerprint = key_fingerprint(user.id, key);
+    KnownDevice {
+        signature: b64::encode(by.sign(&message(CONFIRMED, user, &fingerprint, now))),
+        fingerprint,
+        last_seen: now,
+        since: now,
+    }
+}
+
+/// Whether they have, and haven't had their browsers forgotten since.
+pub(super) fn is_confirmed(by: &VerifyingKey, user: &User, key: &str) -> bool {
+    let this = key_fingerprint(user.id, key);
+    let mut all = user.confirmed_keys.iter();
+    all.any(|k| k.fingerprint == this && is_signed_for(CONFIRMED, by, user, k))
+}
+
+/// What a browser with this key says to confirm it, after its user has opened the link
+/// with this code in it. The code itself never goes anywhere: whoever passes this on
+/// can't make anything of it, least of all the answer of another key.
+pub(super) fn answer_with(code: &str, key: &str) -> String {
+    let text = format!("{CONFIRMED}.{key}");
+    b64::encode(hash::hmac_sha256(code.as_bytes(), text.as_bytes()))
+}
+
+fn message(purpose: &str, user: &User, fingerprint: &str, since: u64) -> Vec<u8> {
+    let facts = (purpose, user.id, user.browsers_since, fingerprint);
     // The first ones that were signed didn't say since when. Nobody can leave it
     // out of one that does, because then the signature is for something else.
     if since == 0 {
@@ -39,12 +78,16 @@ fn message(user: &User, fingerprint: &str, since: u64) -> Vec<u8> {
 
 /// `user` has known it since then.
 pub(super) fn sign(key: &SigningKey, user: &User, fingerprint: &str, since: u64) -> String {
-    b64::encode(key.sign(&message(user, fingerprint, since)))
+    b64::encode(key.sign(&message(PURPOSE, user, fingerprint, since)))
 }
 
 /// Whether `user` knows the browser, whoever has it.
 pub(super) fn is_signed(key: &VerifyingKey, user: &User, browser: &KnownDevice) -> bool {
-    let message = message(user, &browser.fingerprint, browser.since);
+    is_signed_for(PURPOSE, key, user, browser)
+}
+
+fn is_signed_for(purpose: &str, key: &VerifyingKey, user: &User, browser: &KnownDevice) -> bool {
+    let message = message(purpose, user, &browser.fingerprint, browser.since);
     b64::decode(&browser.signature).is_some_and(|signature| key.verify(&message, &signature))
 }
 

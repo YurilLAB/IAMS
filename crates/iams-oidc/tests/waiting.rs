@@ -723,6 +723,7 @@ async fn an_authenticator_app_waits_as_well() {
             Box::new(user.clone()),
             hash::fingerprint(&code),
             None,
+            false,
             None,
         );
         let tokens = asks(&h).redeem_code(

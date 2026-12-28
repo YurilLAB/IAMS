@@ -23,6 +23,7 @@ use iams_mfa::recovery;
 use serde::Deserialize;
 
 use crate::alert::{AlertKind, NEW_METHOD_WAITS, SignInMethod, Visitor};
+use crate::authority::policies::{Device, Missing, SignIn};
 use crate::authority::{
     DECOY, DECOY_BUT_RIGHT, Leak, MailCode, NewSession, Passwords, Proof, REPEATED, Refusal, Shown,
     Typed, Typing, UNREADABLE, off, reason,
@@ -84,14 +85,44 @@ fn is_over(e: &ProviderError) -> bool {
     )
 }
 
-/// Such a sign-in has to begin again.
+/// Such a sign-in has to begin again, or a policy is against it.
 pub(crate) fn or_expired(
     outcome: Result<LoginOutcome, ProviderError>,
 ) -> Result<LoginOutcome, ProviderError> {
     match outcome {
         Err(e) if is_over(&e) => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
+        Err(ProviderError::Refused(Refusal::Policy { policy, missing })) => {
+            Ok(LoginOutcome::NotAllowed(policy_in_words(&policy, &missing)))
+        }
         other => other,
     }
+}
+
+/// For somebody who has signed in, so they may know.
+fn policy_in_words(policy: &str, missing: &Missing) -> String {
+    let what = match missing {
+        Missing::Role => "It is for people with certain roles, and you have none of those.".into(),
+        Missing::Network => "It takes certain networks, such as that of the office or its VPN, \
+            and you are in another one."
+            .into(),
+        Missing::Hours(open) => format!("It is open {open}."),
+        Missing::Device(Device::Managed) => {
+            "It takes a computer that your organisation looks after.".into()
+        }
+        Missing::Device(Device::Known) => "It takes a browser that you have been using here for a \
+            while, and this one is new to your account."
+            .into(),
+        Missing::Device(Device::Confirmed) => {
+            "It takes a browser that you have confirmed by e-mail.".into()
+        }
+        Missing::SignIn(SignIn::Passkey) => "It takes a passkey. Sign in again with yours. If you \
+            don't have one yet, ask whoever looks after your account."
+            .into(),
+        Missing::SignIn(SignIn::SecondFactor) => {
+            "It takes something besides your password, such as a passkey.".to_string()
+        }
+    };
+    format!("You have signed in, but a rule of your organisation is against it: {policy}. {what}")
 }
 
 /// Why nobody can sign in to this account, for the log.
@@ -291,6 +322,8 @@ pub enum LoginOutcome {
     },
     /// The flow is over; show this message.
     Failed(&'static str),
+    /// They are who they say, but a policy of their organisation doesn't let them go on.
+    NotAllowed(String),
 }
 
 /// What was submitted, which decides the stages it is valid in.
@@ -1569,6 +1602,7 @@ impl Provider {
             Box::new(user),
             hash::fingerprint(&code),
             visitor.ip.clone(),
+            visitor.managed,
             visitor.session.clone(),
         )?;
         self.hand_over(pending, user_id, code, done).await

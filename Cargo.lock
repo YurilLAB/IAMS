@@ -1078,6 +1078,7 @@ version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
+ "jiff",
  "parking_lot",
  "proptest",
  "rand_core 0.6.4",

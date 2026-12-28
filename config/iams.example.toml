@@ -54,6 +54,10 @@ audit_fsync = true
 # IAMS is reached directly; never list networks your users are on. Everybody
 # ("0.0.0.0/0") is refused.
 trusted_proxies = []
+# What a proxy says when it has checked the certificate of a computer that belongs to
+# you, for policies with require.device = "managed". It has to set this header on every
+# request, whether or not there is a certificate.
+# managed_device_header = "X-Client-Verify: SUCCESS"
 
 [storage]
 # "file": in-memory with an atomic JSON snapshot in data_dir (single instance).
@@ -189,6 +193,22 @@ argon2_parallelism = 1
 [[tenants]]
 slug = "acme"
 name = "Acme Pty Ltd"
+
+# Who gets into what, when, from where and how. Policies only take something away, and
+# only this file has them. `iams check-config` says what they mean.
+# [[tenants.policies]]
+# name = "Payroll"
+# for.applications = ["payroll"]
+# require.networks = ["203.0.113.0/24"]
+# require.hours = ["Mon-Fri 07:00-19:00"]
+# require.time_zone = "Australia/Sydney"
+# require.sign_in = "passkey"              # or "second_factor"
+#
+# [[tenants.policies]]
+# name = "Administrators"
+# for.administration = true
+# for.except = ["glass"]                   # an account for emergencies
+# require.device = "confirmed"             # by e-mail, in the console; or "known", "managed"
 
 # One role per job, so that no single account opens everything.
 

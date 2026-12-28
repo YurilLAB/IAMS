@@ -111,6 +111,15 @@ impl Cidr {
     }
 }
 
+/// Whether that is an address in one of these networks. Something that isn't an address
+/// is in none.
+pub fn is_in(networks: &[String], address: Option<&str>) -> bool {
+    let ip = address.and_then(|a| a.parse::<IpAddr>().ok());
+    let is_there =
+        |n: &String| ip.is_some_and(|ip| n.parse::<Cidr>().is_ok_and(|n| n.contains(ip)));
+    networks.iter().any(is_there)
+}
+
 /// Unwrap IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`).
 pub fn canonical(ip: IpAddr) -> IpAddr {
     match ip {

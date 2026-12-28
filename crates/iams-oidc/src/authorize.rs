@@ -67,6 +67,8 @@ pub enum AuthorizeOutcome {
         typing: Typing,
         /// Somebody has signed in before, and can go on by pressing a button.
         known_as: Option<String>,
+        /// Whoever has a session can't go on with that, and this is why.
+        not_allowed: Option<String>,
     },
     /// They have signed in before. As with
     /// [`LoginOutcome::Redirect`](crate::login::LoginOutcome::Redirect).
@@ -249,6 +251,7 @@ impl Provider {
             expires_at: self.now() + self.config.login_ttl,
             version: 0,
         };
+        let mut not_allowed = None;
         if let Some(Known { going, user }) = &known
             && *going == Going::Ahead
         {
@@ -256,6 +259,14 @@ impl Provider {
                 LoginOutcome::Redirect(url, session) => {
                     return Ok(AuthorizeOutcome::GoOn(url, session));
                 }
+                LoginOutcome::NotAllowed(_) if no_page => {
+                    return fail(
+                        "access_denied",
+                        "a policy of the organisation is against it",
+                    );
+                }
+                // Somebody else may have a go.
+                LoginOutcome::NotAllowed(why) => not_allowed = Some(why),
                 // It has ended this very moment.
                 _ if no_page => return fail("login_required", "nobody is signed in"),
                 _ => {}
@@ -275,7 +286,10 @@ impl Provider {
             pending: Box::new(pending),
             flow_secret,
             client_name: client.name,
-            known_as: known.map(|k| k.user.username),
+            known_as: known
+                .map(|k| k.user.username)
+                .filter(|_| not_allowed.is_none()),
+            not_allowed,
         })
     }
 }

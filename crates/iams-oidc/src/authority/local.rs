@@ -38,6 +38,7 @@ use super::instances::{self, Exchanged, Instances, Reported};
 use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
+use super::policies::{Computer, Device, Missing, Policies, Policy, Visit};
 use super::records::{self, Change, Record, check_nobody, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
@@ -46,18 +47,20 @@ use super::sources::{self, Shown as ShownToken, Source, Sources};
 use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
-    AsItIs, Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished,
-    FreshRefreshToken, InvitationClaims, Invited, Leak, LinkClaims, MailCode, NewPassword,
-    NewSession, Once, PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, REPEATED,
-    Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens, TotpAccepted, Which,
-    Wish, browsers, invitation_context, mail_code_context, network_of, off, reason,
+    AsItIs, Ask, Authority, CONFIRM_FOR_SECS, CONSOLE, Caller, Checked, CodeUsed, Confirmed, DECOY,
+    DECOY_BUT_RIGHT, Finished, FreshRefreshToken, InvitationClaims, Invited, Leak, LinkClaims,
+    MailCode, NewPassword, NewSession, Once, PasskeyAccepted, PasskeyProof, Passwords, Possession,
+    Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens,
+    TotpAccepted, Unconfirmed, Which, Wish, browser_code_context, browsers, invitation_context,
+    mail_code_context, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED,
-    NOT_AS_SHOWN, RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
+    BROWSER_CONFIRMED, BROWSER_SWAPPED, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED,
+    SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
@@ -191,6 +194,7 @@ const REFRESH: &[u8] = b"iams/refresh/v1";
 const LINK: &[u8] = b"iams/alert-link/v1";
 const APPROVAL: &[u8] = b"iams/approval/v1";
 const INVITATION: &[u8] = b"iams/invitation/v1";
+const WAITING: &[u8] = b"iams/waits-for-browser/v1";
 /// In the audit log, along with a used recovery code.
 const USED_CODE: &str = "code";
 /// Until then, somebody has to approve a change or it won't be made.
@@ -295,12 +299,21 @@ struct Grant {
     /// The session that it is part of, if there are any.
     #[serde(default)]
     sid: Option<String>,
+    /// Where they were when they signed in, and at which computer.
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    computer: Computer,
 }
 
 impl Grant {
     fn is_for_admins(&self) -> bool {
-        self.scopes.iter().any(|s| ADMIN_SCOPES.contains(&&**s))
+        is_for_admins(&self.scopes)
     }
+}
+
+fn is_for_admins(scopes: &[String]) -> bool {
+    scopes.iter().any(|s| ADMIN_SCOPES.contains(&&**s))
 }
 
 /// What an administrator has asked for, and what everything looked like then.
@@ -355,6 +368,19 @@ impl By {
             is_admin: false,
         }
     }
+}
+
+/// A sign-in that has everything but a browser that is confirmed.
+#[derive(Serialize, Deserialize)]
+struct Waiting {
+    grant: Grant,
+    nonce: Option<String>,
+    /// What only the message to the owner of the account says.
+    code: String,
+    until: u64,
+    /// As in [`CodeGrant`].
+    at: u64,
+    by: String,
 }
 
 /// What a request to an API is for, going by its address.
@@ -724,6 +750,7 @@ pub struct LocalAuthority {
     mark: Mutex<Option<Mark>>,
     configured: Mutex<Configured>,
     sources: Mutex<Sources>,
+    policies: Mutex<Policies>,
     counting: Mutex<Counting>,
     run: Run,
     journal: Mutex<Journal>,
@@ -790,6 +817,7 @@ impl LocalAuthority {
             mark: Mutex::default(),
             configured: Mutex::default(),
             sources: Mutex::default(),
+            policies: Mutex::default(),
             counting: Mutex::new(counting),
             run,
             journal: Mutex::default(),
@@ -1271,9 +1299,167 @@ impl LocalAuthority {
     /// Whether this sign-in is more than a thief could have with a password and
     /// one code that they talked the owner into giving them.
     fn is_settled(&self, ticket: &Ticket) -> bool {
-        let wait = self.rules.read().new_method_wait;
-        let is_old = |since: u64| since.saturating_add(wait) <= self.now();
+        let is_old = |since: u64| self.is_settled_since(since);
         ticket.passkey.is_some() || ticket.known_since.is_some_and(is_old)
+    }
+
+    /// Whether the owner has had the time to notice what came into being then.
+    fn is_settled_since(&self, at: u64) -> bool {
+        at.saturating_add(self.rules.read().new_method_wait) <= self.now()
+    }
+
+    /// Fails if a policy of their organisation is against it. Otherwise, says until when
+    /// that is so.
+    fn check_policies(&self, visit: &Visit<'_>) -> Result<u64, Refusal> {
+        let answer = self.policies.lock().check(visit);
+        let (policy, missing) = match answer {
+            Ok(until) => return Ok(until),
+            Err(against) => against,
+        };
+        self.record(
+            Event::new(visit.user.id.to_string(), POLICY_REFUSED, Outcome::Denied)
+                .tenant(visit.user.tenant_id)
+                .ip(visit.address.map(ToString::to_string))
+                .detail("client_id", visit.client)
+                .detail("policy", &policy)
+                .detail("missing", &missing),
+        )?;
+        Err(Refusal::Policy { policy, missing })
+    }
+
+    /// The same for whoever wants tokens. An application on a server asks from there, so
+    /// what counts is where its user has signed in. All others run where the user is.
+    fn check_policies_again(
+        &self,
+        grant: &Grant,
+        user: &User,
+        client: &OAuthClient,
+        sender: &Sender,
+    ) -> Result<u64, Refusal> {
+        let address = if client.is_public() {
+            &sender.ip
+        } else {
+            &grant.address
+        };
+        self.check_policies(&Visit {
+            user,
+            client: &grant.client,
+            for_admins: grant.is_for_admins(),
+            amr: &grant.amr,
+            address: address.as_deref(),
+            computer: grant.computer,
+            confirmed: Some(self.is_confirmed(grant, user)),
+            now: self.now(),
+        })
+    }
+
+    /// Whether whoever has this is in a browser that the owner has confirmed. That is a
+    /// matter of its key: a server that somebody has taken over sees all else that a
+    /// browser sends, and could send it along with a key of its own.
+    fn is_confirmed(&self, grant: &Grant, user: &User) -> bool {
+        let key = grant.key.as_deref();
+        key.is_some_and(|key| browsers::is_confirmed(self.records_key(), user, key))
+    }
+
+    /// `why`, or what the owner can do about it.
+    fn or_to_confirm(
+        &self,
+        why: Refusal,
+        grant: Grant,
+        nonce: Option<String>,
+        user: &User,
+    ) -> Refusal {
+        let is_all = matches!(
+            why,
+            Refusal::Policy {
+                missing: Missing::Device(Device::Confirmed),
+                ..
+            }
+        );
+        // No other application has a page that the link could lead to.
+        let can_be = grant.client.starts_with(CONSOLE) && grant.key.is_some();
+        if !is_all || !can_be || user.email.is_none() {
+            return why;
+        }
+        let code = random::token();
+        let sealed = match self.codes.get() {
+            Some(key) => key.seal(&browser_code_context(user.id), code.as_bytes()),
+            None => code.clone(),
+        };
+        let now = self.now();
+        let waiting = Waiting {
+            grant,
+            nonce,
+            code,
+            until: now + CONFIRM_FOR_SECS,
+            at: now,
+            by: self.run.id().into(),
+        };
+        Refusal::Unconfirmed(Unconfirmed {
+            waiting: self.seal(WAITING, &waiting),
+            code: sealed.into(),
+            expires_in: CONFIRM_FOR_SECS,
+        })
+    }
+
+    pub(super) fn who_waits(&self, waiting: String) -> Result<UserId, Refusal> {
+        // Whoever has a browser can send anything here.
+        let waiting: Option<Waiting> = self.open(WAITING, &waiting);
+        waiting.map(|w| w.grant.user).ok_or(Refusal::Expired)
+    }
+
+    pub(super) fn confirm_browser(
+        &self,
+        waiting: String,
+        answer: String,
+        user: Box<User>,
+        client: OAuthClient,
+        sender: Sender,
+    ) -> Result<Confirmed, Refusal> {
+        let waiting: Waiting = self.open(WAITING, &waiting).ok_or(Refusal::Expired)?;
+        let grant = waiting.grant;
+        let user = self.check_owner(&grant, &user, &client)?;
+        let now = self.now();
+        if now >= waiting.until || !self.run.counts(&waiting.by, waiting.at) {
+            return Err(Refusal::Expired);
+        }
+        let key = self.key_of(&sender)?;
+        let key = key.ok_or_else(|| Refusal::Wrong(reason::NO_KEY.into()))?;
+        let event = |action, outcome| {
+            Event::new(user.id.to_string(), action, outcome)
+                .tenant(user.tenant_id)
+                .ip(sender.ip.clone())
+                .detail("client_id", &client.client_id)
+        };
+        let expected = browsers::answer_with(&waiting.code, &key);
+        if !hash::ct_eq(answer.as_bytes(), expected.as_bytes()) {
+            let event = event(BROWSER_CONFIRMED, Outcome::Failure);
+            self.record(event.detail("reason", reason::NO_CODE))?;
+            return Err(Refusal::Wrong(reason::NO_CODE.into()));
+        }
+        // It has the message, so it is the owner's. But it isn't the one that has signed
+        // in: something in between has put another key in the place of this one.
+        if grant.key.as_ref() != Some(&key) {
+            self.record(event(BROWSER_SWAPPED, Outcome::Denied))?;
+            return Err(Refusal::Wrong(reason::OTHER_BROWSER.into()));
+        }
+        let (confirmed, mut owner) = (event(BROWSER_CONFIRMED, Outcome::Success), user.clone());
+        let key = browsers::confirm(&self.records, &user, &key, now);
+        owner.remember_key(key.clone());
+        // It may be closed by now, or they may be somewhere else.
+        let until = self.check_policies_again(&grant, &owner, &client, &sender)?;
+        if !self.used.first_time(&waiting.code, waiting.until, now)? {
+            return Err(Refusal::Expired);
+        }
+        self.record(confirmed)?;
+        let scopes = grant.scopes.clone();
+        let (nonce, wanted) = (waiting.nonce, scopes.clone());
+        let tokens = self.issue(grant, wanted, nonce, &owner, sender.ip, until, None)?;
+        Ok(Confirmed {
+            key,
+            tokens,
+            scopes,
+        })
     }
 
     /// From when on the ways to sign in count that somebody has just added to
@@ -2342,6 +2528,7 @@ impl LocalAuthority {
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
+        managed: bool,
         session: Option<String>,
     ) -> Result<Finished, Refusal> {
         let user = self.current(&user)?;
@@ -2370,8 +2557,22 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("use one sign-in twice"));
         }
         let amr = how(&ticket);
+        let known = ticket
+            .known_since
+            .is_some_and(|at| self.is_settled_since(at));
+        let computer = Computer { known, managed };
+        self.check_policies(&Visit {
+            user: &user,
+            client: &request.client,
+            for_admins: is_for_admins(&request.scopes),
+            amr: &amr,
+            address: ip.as_deref(),
+            computer,
+            confirmed: None,
+            now,
+        })?;
         let before = session.as_deref();
-        let session = self.begin_session(&user, ticket.at, &amr, ip.as_deref(), before);
+        let session = self.begin_session(&user, ticket.at, &amr, ip.as_deref(), known, before);
         let (sid, session) = session.unzip();
         let mut event = Event::new(user.id.to_string(), "auth.login", Outcome::Success)
             .tenant(user.tenant_id)
@@ -2388,6 +2589,7 @@ impl LocalAuthority {
             amr,
             settled: self.is_settled(&ticket),
             sid,
+            computer,
             ..self.grant_for_code(&request, code_hash, ip.as_deref())
         };
         self.record(event)?;
@@ -2434,6 +2636,8 @@ impl LocalAuthority {
             idle_until: None,
             settled: false,
             sid: None,
+            address: ip.map(ToString::to_string),
+            computer: Computer::default(),
         }
     }
 
@@ -2465,14 +2669,24 @@ impl LocalAuthority {
         user: &User,
         client: &OAuthClient,
     ) -> Result<Box<User>, Refusal> {
-        let user = self.current(user)?;
-        self.genuine_client(client)?;
         let fingerprint = hash::fingerprint(secret);
         if !hash::ct_eq(fingerprint.as_bytes(), grant.secret.as_bytes()) {
             return Err(Refusal::forbidden(
                 "use a code or refresh token it doesn't have",
             ));
         }
+        self.check_owner(grant, user, client)
+    }
+
+    /// Whether it is for this user and application, and still counts.
+    fn check_owner(
+        &self,
+        grant: &Grant,
+        user: &User,
+        client: &OAuthClient,
+    ) -> Result<Box<User>, Refusal> {
+        let user = self.current(user)?;
+        self.genuine_client(client)?;
         let same = (user.id, user.tenant_id) == (grant.user, grant.tenant)
             && client.client_id == grant.client;
         if !same {
@@ -2539,8 +2753,12 @@ impl LocalAuthority {
                 grant.network = sender.ip.as_deref().and_then(network_of);
             }
         }
+        let until = match self.check_policies_again(&grant, &user, &client, &sender) {
+            Ok(until) => until,
+            Err(why) => return Err(self.or_to_confirm(why, grant, for_code.nonce, &user)),
+        };
         let scopes = grant.scopes.clone();
-        let tokens = self.issue(grant, scopes, for_code.nonce, &user, sender.ip, None);
+        let tokens = self.issue(grant, scopes, for_code.nonce, &user, sender.ip, until, None);
         tokens.map(|t| Tokens { elsewhere, ..t })
     }
 
@@ -2580,7 +2798,8 @@ impl LocalAuthority {
         if !self.refreshed.is_new(&grant.secret) {
             return Err(Refusal::forbidden("use a refresh token twice"));
         }
-        self.issue(grant, scopes, None, &user, sender.ip, Some(&token))
+        let until = self.check_policies_again(&grant, &user, &client, &sender)?;
+        self.issue(grant, scopes, None, &user, sender.ip, until, Some(&token))
     }
 
     /// The key that the sender of a token request has shown to have.
@@ -2614,7 +2833,8 @@ impl LocalAuthority {
     }
 
     /// The only place where tokens are made: for a code, or in the place of the
-    /// refresh token `before`.
+    /// refresh token `before`. None is good any longer than `until`.
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         &self,
         grant: Grant,
@@ -2622,6 +2842,7 @@ impl LocalAuthority {
         nonce: Option<String>,
         user: &User,
         ip: Option<String>,
+        until: u64,
         before: Option<&str>,
     ) -> Result<Tokens, Refusal> {
         let (rules, now) = (self.rules.read().clone(), self.now());
@@ -2634,7 +2855,7 @@ impl LocalAuthority {
             iss: rules.issuer.clone(),
             sub: user.id,
             aud: rules.issuer.clone(),
-            exp: now + rules.access_token_ttl,
+            exp: until.min(now + rules.access_token_ttl),
             iat: now,
             jti: random::token(),
             client_id: grant.client.clone(),
@@ -2651,7 +2872,7 @@ impl LocalAuthority {
             sub: user.id,
             aud: grant.client.clone(),
             azp: grant.client.clone(),
-            exp: now + rules.id_token_ttl,
+            exp: until.min(now + rules.id_token_ttl),
             iat: now,
             auth_time: grant.auth_time,
             nonce,
@@ -2699,6 +2920,7 @@ impl LocalAuthority {
             refresh,
             elsewhere: false,
             has_key: access.cnf.is_some(),
+            expires_in: access.exp.saturating_sub(now),
             last_use: unused::use_now(&self.records, user, now),
         })
     }
@@ -3908,6 +4130,31 @@ impl LocalAuthority {
     pub(super) fn add_source(&self, source: Source) -> Result<(), Refusal> {
         self.is_starting()?;
         self.sources.lock().add(source)
+    }
+
+    pub(super) fn add_policy(
+        &self,
+        policy: Policy,
+        organisation: String,
+        again: bool,
+    ) -> Result<(), Refusal> {
+        self.is_starting()?;
+        // Nobody signs the names of organisations. Whoever can write to the store could
+        // have two of them change places, and their rules with them.
+        let (name, id) = (
+            format!("policies of {organisation}"),
+            policy.tenant.to_string(),
+        );
+        let mut configured = self.configured.lock();
+        if !again && configured.last_of(&name).is_some_and(|before| before != id) {
+            return Err(Refusal::Failed(format!(
+                "{organisation} is another organisation in the store than when its policies \
+                 were read before; if that is right, run `iams sign-records --accept`"
+            )));
+        }
+        let noted = configured.note(&name, &id);
+        noted.map_err(|e| Refusal::Failed(e.to_string()))?;
+        self.policies.lock().add(policy)
     }
 
     pub(super) fn source_of(

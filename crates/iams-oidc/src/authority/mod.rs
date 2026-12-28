@@ -50,6 +50,7 @@ mod keepers;
 mod local;
 mod newest;
 mod noted;
+pub mod policies;
 pub mod records;
 mod repeated;
 mod restart;
@@ -67,6 +68,10 @@ pub(crate) mod reason {
     pub(crate) const NO_KEY: &str = "no key";
     pub(crate) const OTHER_KEY: &str = "another key";
     pub(crate) const OTHER_NETWORK: &str = "another network";
+    /// It has the code to confirm a browser, but another one has begun the sign-in.
+    pub(crate) const OTHER_BROWSER: &str = "another browser";
+    /// It doesn't have that code.
+    pub(crate) const NO_CODE: &str = "wrong code";
     /// The code was for a program on the computer that the browser runs on.
     pub(crate) const NOT_THIS_COMPUTER: &str = "code from another network";
     /// Right, but added so recently that it doesn't count yet.
@@ -93,6 +98,7 @@ pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Report
 pub use keepers::{ForKeepers, HeardKeepers};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use noted::{BACKUP_MADE, BackupMade, Noted};
+pub use policies::Policy;
 pub use restart::Journal;
 pub use sources::Source;
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
@@ -115,6 +121,18 @@ pub enum Refusal {
     /// a server that belongs to somebody else.
     #[error("the request is not what the application has shown")]
     NotAsShown,
+    /// A rule of their organisation is against it.
+    #[error("the policy {policy:?} takes something else: {missing}")]
+    Policy {
+        /// Which.
+        policy: String,
+        /// What it takes.
+        missing: policies::Missing,
+    },
+    /// The same, but it only takes that the owner of the account confirms the key of the
+    /// browser. See [`Authority::confirm_browser`].
+    #[error("the browser is not confirmed")]
+    Unconfirmed(Unconfirmed),
     /// No server that is still itself asks for this.
     #[error("refused: {0}")]
     Forbidden(String),
@@ -136,6 +154,37 @@ impl From<Full> for Refusal {
     fn from(_: Full) -> Self {
         Self::Failed("too much is going on to tell whether this happens only once".into())
     }
+}
+
+/// What the names of the applications begin with that are the administrator console of
+/// an organisation. Nobody can register another one that does.
+pub const CONSOLE: &str = "iams-console.";
+
+/// So long, somebody can confirm their browser. A message may take a while.
+pub(crate) const CONFIRM_FOR_SECS: u64 = 30 * 60;
+
+/// What it takes to go on with a sign-in in a browser that isn't confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unconfirmed {
+    /// The sign-in. For the browser, which keeps it until then.
+    pub waiting: String,
+    /// For the link in a message to the owner of the account, and nobody else. If the
+    /// server isn't to read it, it is sealed for [`browser_code_context`].
+    #[serde(serialize_with = "typed::as_text")]
+    pub code: Secret,
+    /// So many seconds, both are good.
+    pub expires_in: u64,
+}
+
+/// A browser is confirmed, and its sign-in goes on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Confirmed {
+    /// To be kept with the account.
+    pub key: KnownDevice,
+    /// What the application has been waiting for.
+    pub tokens: Tokens,
+    /// With them.
+    pub scopes: Vec<String>,
 }
 
 /// Which of an account's passwords.
@@ -445,6 +494,12 @@ pub fn invitation_context(user: UserId) -> Vec<u8> {
     format!("iams/invitation-mail/v1/{user}").into_bytes()
 }
 
+/// What the code is sealed for by which the owner of `user` confirms a browser, if the
+/// server isn't to read it.
+pub fn browser_code_context(user: UserId) -> Vec<u8> {
+    format!("iams/browser-code/v1/{user}").into_bytes()
+}
+
 /// What a link in an invitation says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invited {
@@ -521,6 +576,8 @@ pub struct Tokens {
     pub refresh: Option<FreshRefreshToken>,
     /// They are no good without the application's key.
     pub has_key: bool,
+    /// So many seconds, the access token is good.
+    pub expires_in: u64,
     /// They went to another network than the browser is in, although the
     /// application is on the same computer.
     pub elsewhere: bool,
@@ -708,6 +765,7 @@ questions! {
         here: Option<String>,
         user: Box<User>,
         ip: Option<String>,
+        managed: bool,
     ) -> Going;
 
     /// It is: make a code, as with [`Ask::Finish`].
@@ -718,6 +776,7 @@ questions! {
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
+        managed: bool,
     ) -> Finished;
 
     /// The browser has made a key for its session, and `proof` is signed with it.
@@ -791,6 +850,11 @@ questions! {
     /// Before anybody can reach the server: this is one of the systems that say who
     /// works there.
     AddSource = add_source(source: Source) -> ();
+
+    /// A rule of the organisation with this short name, from the configuration file.
+    /// Only while nobody can reach the server yet. `again` if it may be another
+    /// organisation than the last one of that name.
+    AddPolicy = add_policy(policy: Policy, organisation: String, again: bool) -> ();
 
     /// Which of them does this token belong to, if it is good at that address?
     SourceOf = source_of(token: String, from: Option<String>) -> Option<Source>;
@@ -924,6 +988,7 @@ questions! {
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
+        managed: bool,
         session: Option<String>,
     ) -> Finished;
 
@@ -937,6 +1002,21 @@ questions! {
         client: OAuthClient,
         sender: Sender,
     ) -> Tokens;
+
+    /// Whose sign-in waits for them to confirm their browser, see
+    /// [`Refusal::Unconfirmed`].
+    WhoWaits = who_waits(waiting: String) -> UserId;
+
+    /// The browser that `waiting` has begun in has the code from the message to the owner
+    /// of the account. The `answer` shows that, and the sender's key that it is this
+    /// browser and no other. Works once.
+    ConfirmBrowser = confirm_browser(
+        waiting: String,
+        answer: String,
+        user: Box<User>,
+        client: OAuthClient,
+        sender: Sender,
+    ) -> Confirmed;
 
     /// Tokens for a refresh token.
     Refresh = refresh(

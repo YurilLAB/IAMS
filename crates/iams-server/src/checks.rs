@@ -20,7 +20,7 @@ use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, jwt};
 use iams_oidc::SCOPE_ADMIN;
 use iams_oidc::alert::{Alert, AlertKind};
 use iams_oidc::authority::records::{Record, is_genuine};
-use iams_oidc::authority::{invitation_context, mail_code_context};
+use iams_oidc::authority::{browser_code_context, invitation_context, mail_code_context};
 use iams_oidc::claims::AccessClaims;
 use iams_oidc::discovery::ALERT_PATH;
 use iams_oidc::unused::{Unused, WARNING_SECS};
@@ -60,6 +60,8 @@ pub struct Checks {
     records: VerifyingKey,
     tokens: KeyRing,
     issuer: String,
+    /// The address of the administrator console, if there is one.
+    console: Option<String>,
     codes: SealKey,
     /// Accounts that were used after this are of no interest to the search for
     /// unused ones.
@@ -114,6 +116,7 @@ impl Checks {
             records: public(&keys.records)?,
             tokens: KeyRing::with_retired(SigningKey::held_elsewhere(active), retired),
             issuer: issuer.to_string(),
+            console: None,
             codes,
             unused_after,
             is_open: AtomicBool::new(false),
@@ -130,6 +133,12 @@ impl Checks {
             others: Some(JUST_NOW_SECS),
             ..self
         }
+    }
+
+    /// The administrator console is at this address.
+    pub fn with_console(self, url: Option<String>) -> Self {
+        let console = url;
+        Self { console, ..self }
     }
 
     /// Belongs to whoever signs accounts and applications.
@@ -308,6 +317,16 @@ impl Checks {
             let opened = opened.and_then(|t| std::str::from_utf8(&t).ok().map(Into::into));
             *token = opened.ok_or("send an invitation that it made up")?;
         }
+        let tenant = store.tenant(user.tenant_id).await.ok().flatten();
+        if let AlertKind::ConfirmBrowser { code, page } = &mut alert.kind {
+            let own = self.console.as_ref().zip(tenant.as_ref());
+            if own.is_none_or(|(url, t)| *page != format!("{url}/{}", t.slug)) {
+                return Err("send a link that leads somewhere else");
+            }
+            let opened = self.codes.open(&browser_code_context(user.id), code).ok();
+            let opened = opened.and_then(|c| std::str::from_utf8(&c).ok().map(Into::into));
+            *code = opened.ok_or("send a code that it made up")?;
+        }
         if let AlertKind::SignInCode { code } = &mut alert.kind {
             let context = mail_code_context(user.id);
             let opened = self.codes.open(&context, code).ok();
@@ -323,7 +342,6 @@ impl Checks {
         if !token.is_some_and(is_token) {
             return Err("send a link that leads somewhere else");
         }
-        let tenant = store.tenant(user.tenant_id).await.ok().flatten();
         Ok(Some(Alert {
             tenant: user.tenant_id,
             username: user.username,
@@ -941,6 +959,51 @@ mod tests {
         assert_eq!(&*in_the_mail, "12345678");
         assert!(code("12345678".into()).await.is_err());
         assert!(code(seal(UserId::generate())).await.is_err());
+    }
+
+    /// The link leads to the console of the organisation, and what it says is from the
+    /// keeper.
+    #[tokio::test]
+    async fn a_browser_is_confirmed_at_the_console_and_nowhere_else() {
+        let mut site = site().await;
+        let console = "https://admin.example.com";
+        let ask = |site: &Site, code: String, page: &str| {
+            site.alert(AlertKind::ConfirmBrowser {
+                code: code.into(),
+                page: page.into(),
+            })
+        };
+        let seal = |site: &Site, user| site.codes.seal(&browser_code_context(user), b"xyz");
+        let good = |site: &Site| {
+            let page = format!("{console}/acme");
+            ask(site, seal(site, site.alice.id), &page)
+        };
+        // There is none.
+        assert!(site.send(good(&site)).await.is_err());
+        site.checks = site.checks.with_console(Some(console.into()));
+        let sent = site.send(good(&site)).await.unwrap().unwrap();
+        let AlertKind::ConfirmBrowser { code, page } = sent.kind else {
+            panic!("another kind");
+        };
+        assert_eq!(
+            (&*code, page.as_str()),
+            ("xyz", "https://admin.example.com/acme")
+        );
+        for page in [
+            "https://admin.example.com/other",
+            "https://admin.example.com/acme/",
+            "https://admin.evil.example/acme",
+            "https://admin.example.com",
+            "",
+        ] {
+            let other = ask(&site, seal(&site, site.alice.id), page);
+            assert!(site.send(other).await.is_err(), "{page}");
+        }
+        let code = site.codes.seal(&mail_code_context(site.alice.id), b"xyz");
+        for made_up in ["xyz".into(), seal(&site, UserId::generate()), code] {
+            let page = format!("{console}/acme");
+            assert!(site.send(ask(&site, made_up, &page)).await.is_err());
+        }
     }
 
     /// Whoever has one gets the account.

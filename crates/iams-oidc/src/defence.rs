@@ -1262,6 +1262,15 @@ pub const ALARM: &str = "system.keeper_alarm";
 /// That of another instance has.
 pub const ALARM_ELSEWHERE: &str = "system.keeper_alarm_elsewhere";
 
+/// Somebody has signed in, and a policy of their organisation doesn't let them go on.
+pub const POLICY_REFUSED: &str = "policy.refused";
+
+/// The owner of an account has confirmed a browser of theirs, or tried to.
+pub const BROWSER_CONFIRMED: &str = "account.browser_confirmed";
+
+/// They have, but somebody has put the key of another one in its place.
+pub const BROWSER_SWAPPED: &str = "account.browser_swapped";
+
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
 pub const NOTABLE: &[&str] = &[
@@ -1279,6 +1288,7 @@ pub const NOTABLE: &[&str] = &[
     TOO_MANY_LEFT,
     SESSION_OVERUSED,
     NOT_AS_SHOWN,
+    BROWSER_SWAPPED,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",

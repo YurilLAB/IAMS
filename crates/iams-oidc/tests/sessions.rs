@@ -1119,6 +1119,7 @@ fn go_on_to(h: &H, request: String, user: &User, visitor: &Visitor) -> Result<Fi
         Box::new(user.clone()),
         hash::fingerprint(&random::token()),
         visitor.ip.clone(),
+        false,
     )
 }
 
@@ -1170,6 +1171,7 @@ async fn a_server_in_other_hands_gets_no_further_than_a_thief() {
         Box::new(h.user.clone()),
         "x".into(),
         visitor.ip.clone(),
+        false,
     );
     assert!(matches!(as_request, Err(Refusal::Forbidden(_))));
     let (bound, _) = bound(&h).await;
@@ -1202,7 +1204,7 @@ async fn copies_of_a_session_are_counted() {
         let session = visitor.session.clone().unwrap();
         let ip = visitor.ip.clone();
         let user = Box::new(h.user.clone());
-        let going = ask(&h.authority).can_go_on(request, session, None, user, ip);
+        let going = ask(&h.authority).can_go_on(request, session, None, user, ip, false);
         assert_eq!(going, Ok(Going::SignIn));
     }
     // Once is enough to say so.
@@ -1357,6 +1359,7 @@ async fn what_has_ended_stays_that_way_after_a_restart_and_elsewhere() {
             user,
             "x".into(),
             ip,
+            false,
         );
         match done {
             Ok(_) => "in",

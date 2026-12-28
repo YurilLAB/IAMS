@@ -8,6 +8,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
+use iams_core::TenantId;
 use iams_core::breached::Screening;
 use iams_core::policy::PasswordProblem;
 use iams_oidc::Provider;
@@ -27,6 +28,7 @@ use crate::created::NewAccounts;
 use crate::http::ApiError;
 use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
+use crate::policies::{ManagedHeader, PolicySeed};
 use crate::routes::{account, admin, decoys, invitation, oidc, scim, security, session};
 use crate::{html, http, sites};
 
@@ -59,6 +61,10 @@ pub struct AppState {
     pub time_zone: TimeZone,
     /// Administrators don't know of these yet.
     pub new_accounts: NewAccounts,
+    /// How a proxy says that a computer is managed.
+    pub managed_header: Option<ManagedHeader>,
+    /// The rules of each organisation, for administrators to look at.
+    pub policies: Vec<(TenantId, PolicySeed)>,
     /// The systems that say who works there. Without any, there is nowhere to say
     /// it.
     pub sources: Vec<Source>,
@@ -87,6 +93,8 @@ impl AppState {
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
             sources: Vec::new(),
+            managed_header: None,
+            policies: Vec::new(),
             metrics: Metrics::default(),
             #[cfg(target_os = "linux")]
             porter: None,

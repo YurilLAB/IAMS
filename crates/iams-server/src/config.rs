@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::logout::at_known_port;
+use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::signing::SigningAgent;
 
 /// Whole configuration file.
@@ -350,6 +351,10 @@ pub struct ServerConfig {
     /// Reverse proxies (CIDR) whose `X-Forwarded-For` is trusted.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// How these proxies say that they have checked the certificate of a computer, such
+    /// as `X-Client-Verify: SUCCESS`.
+    #[serde(default)]
+    pub managed_device_header: Option<String>,
     /// Isolation of the running server.
     #[serde(default)]
     pub isolation: Isolation,
@@ -595,6 +600,9 @@ pub struct TenantSeed {
     /// Systems that say who works there.
     #[serde(default)]
     pub provisioning: Vec<ProvisioningSeed>,
+    /// Rules about who gets into what, and when, from where and how.
+    #[serde(default)]
+    pub policies: Vec<PolicySeed>,
 }
 
 /// `[[tenants.provisioning]]`: a system that says through SCIM who works there.
@@ -1038,6 +1046,7 @@ impl Config {
                     ));
                 }
             }
+            found.extend(t.policies.iter().filter_map(PolicySeed::weakness));
             for source in &t.provisioning {
                 found.extend(source.weaknesses(SystemClock.now()));
             }
@@ -1167,6 +1176,35 @@ impl Config {
                 Ok(_) => continue,
             };
             return bad(&format!("client {}: {problem}", client.client_id));
+        }
+        if let Some(header) = &self.server.managed_device_header {
+            if ManagedHeader::parse(header).is_none() {
+                return bad(
+                    "server.managed_device_header must be like \"X-Client-Verify: SUCCESS\", with \
+                     a name of your own that begins with X-",
+                );
+            }
+            if self.server.trusted_proxies.is_empty() {
+                return bad(
+                    "server.managed_device_header needs server.trusted_proxies, or anybody could \
+                     say that",
+                );
+            }
+        }
+        let setting = policies::Setting {
+            has_passkeys: self.security.passkeys != PasskeyPolicy::Off && self.supports_passkeys(),
+            knows_managed: self.server.managed_device_header.is_some(),
+            can_confirm: self.console.is_some() && self.email.is_some(),
+        };
+        for tenant in &self.tenants {
+            for (n, policy) in tenant.policies.iter().enumerate() {
+                if let Some(problem) = policy.problem(setting) {
+                    return bad(&format!("policy {:?}: {problem}", policy.name));
+                }
+                if tenant.policies[..n].iter().any(|p| p.name == policy.name) {
+                    return bad(&format!("policy {:?}: there are two of them", policy.name));
+                }
+            }
         }
         let sources = || self.tenants.iter().flat_map(|t| &t.provisioning);
         for source in sources() {

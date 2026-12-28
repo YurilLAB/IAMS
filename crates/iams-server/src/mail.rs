@@ -359,7 +359,7 @@ impl Inner {
 
     fn lane(&self, alert: &Alert) -> &Lane {
         match alert.kind {
-            AlertKind::SignInCode { .. } => &self.codes,
+            AlertKind::SignInCode { .. } | AlertKind::ConfirmBrowser { .. } => &self.codes,
             AlertKind::Invitation { .. } => &self.invitations,
             _ => &self.others,
         }
@@ -373,6 +373,7 @@ impl Inner {
             AlertKind::NewSignIn
                 | AlertKind::SignInCode { .. }
                 | AlertKind::Invitation { .. }
+                | AlertKind::ConfirmBrowser { .. }
                 | AlertKind::AdminAction { .. }
                 | AlertKind::TokenElsewhere
                 | AlertKind::CodeElsewhere { .. }
@@ -668,6 +669,14 @@ fn wording(alert: &Alert) -> (String, String, bool) {
             ),
             false,
         ),
+        AlertKind::ConfirmBrowser { .. } => (
+            format!("Confirm the browser that you administrate {org} with"),
+            "Someone has signed in as you to administrate IAMS, in a browser that you have not \
+             confirmed yet. If that was you, just now, open the link in the same browser, and you \
+             are in."
+                .into(),
+            true,
+        ),
         AlertKind::Joined => (
             about("There is a password for"),
             "Somebody has used the link in your invitation and chosen a password for your \
@@ -868,7 +877,10 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
         rows.insert(0, ("Code", code.to_string()));
     }
     if show_origin {
-        rows.push(("Device", device_name(alert.user_agent.as_deref())));
+        // Applications ask for this one, not browsers.
+        if !matches!(alert.kind, AlertKind::ConfirmBrowser { .. }) {
+            rows.push(("Device", device_name(alert.user_agent.as_deref())));
+        }
         if let Some(ip) = &alert.ip {
             rows.push(("IP address", ip.clone()));
         }
@@ -909,6 +921,14 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
             "",
             "Choose a long one that you don't use anywhere else.",
             Some("Choose my password"),
+        )
+    } else if matches!(alert.kind, AlertKind::ConfirmBrowser { .. }) {
+        (
+            "You only do this once for each browser.",
+            "If it wasn't you, somebody else has signed in as you. They don't get any further as \
+             long as nobody opens this link, so don't, and don't pass it on, whoever asks for it. \
+             Sign everyone out of your account now, and change your password.",
+            Some("Confirm this browser"),
         )
     } else if alert.kind == AlertKind::Joined {
         (
@@ -973,9 +993,20 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     };
     let link = match &alert.kind {
         AlertKind::Invitation { token } => format!("{issuer}{INVITATION_PATH}?t={}", &**token),
+        // What comes after # stays in the browser.
+        AlertKind::ConfirmBrowser { code, page } => format!("{page}#confirm={}", &**code),
         _ => alert.link.clone(),
     };
+    let page = match &alert.kind {
+        AlertKind::ConfirmBrowser { page, .. } => Some(page),
+        _ => None,
+    };
     let safety = match button {
+        Some(_) if page.is_some() => format!(
+            "The link to confirm it works once, for 30 minutes, and only in the browser that has \
+             signed in. It only ever opens {}, and the other one {issuer}.",
+            page.map_or("", |p| p),
+        ),
         Some(_) if matches!(alert.kind, AlertKind::Invitation { .. }) => format!(
             "The link works once, and for 72 hours. If you are too late, it offers you another one. \
              It only ever opens {issuer}. Check that address before you type anything, and don't \
@@ -1002,10 +1033,13 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     } else {
         format!("{if_you}\n\n")
     };
-    let for_text = button.map(|b| format!("{b}:\n{link}\n\n"));
+    // Whoever confirms something needs the way out as well.
+    let way_out = page.map(|_| ("This wasn't me", &alert.link));
+    let links = button.map(|b| (b, &link)).into_iter().chain(way_out);
+    let for_text: String = links.map(|(b, link)| format!("{b}:\n{link}\n\n")).collect();
     let text = format!(
         "{what}\n\n{list}\n{first}{if_not}\n\n{}{safety}\n",
-        for_text.unwrap_or_default()
+        for_text
     );
 
     let cells: String = rows
@@ -1030,7 +1064,7 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     };
     // The same colours as on the pages: red is for warnings.
     let colour = match alert.kind {
-        AlertKind::Invitation { .. } => "#2563eb",
+        AlertKind::Invitation { .. } | AlertKind::ConfirmBrowser { .. } => "#2563eb",
         _ => "#b91c1c",
     };
     let button = button.map(|b| {
@@ -1039,6 +1073,13 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
              color:#ffffff;font-weight:600;text-align:center;text-decoration:none\">{}</a>",
             esc(&link),
             esc(b)
+        )
+    });
+    let way_out = way_out.map(|(b, link)| {
+        format!(
+            "<p style=\"margin:16px 0 0;text-align:center\"><a href=\"{}\" \
+             style=\"color:#b91c1c\">{b}</a></p>",
+            esc(link)
         )
     });
     // Inline styles and tables: what mail apps on phones and desktops agree on.
@@ -1056,13 +1097,14 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
          <p style=\"margin:0 0 16px\">{what}</p>\
          <table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:0 0 16px;font-size:15px\">{cells}</table>\
          {first}<p style=\"margin:0 0 20px\">{if_not}</p>\
-         {button}\
+         {button}{way_out}\
          <p style=\"margin:20px 0 0;font-size:13px;color:#475569\">{safety}</p>\
          </td></tr></table></td></tr></table></body></html>",
         subject = esc(&subject),
         what = esc(&what),
         if_not = esc(if_not),
         button = button.unwrap_or_default(),
+        way_out = way_out.unwrap_or_default(),
         safety = esc(&safety),
     );
     Rendered {
@@ -1096,6 +1138,10 @@ mod tests {
     fn all_kinds() -> Vec<AlertKind> {
         let evil = "\"><a href=//evil>x".to_string();
         vec![
+            AlertKind::ConfirmBrowser {
+                code: "xyz".into(),
+                page: "https://admin.example.com/acme".into(),
+            },
             AlertKind::NewSignIn,
             AlertKind::SignInCode {
                 code: "01234567".into(),
@@ -1154,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn every_alert_has_the_facts_and_no_more_than_one_link() {
+    fn every_alert_has_the_facts_and_no_link_that_it_doesnt_need() {
         for kind in all_kinds() {
             let a = alert(kind.clone());
             let m = render(&a, "https://id.example.com", &TimeZone::UTC);
@@ -1168,6 +1214,7 @@ mod tests {
                     | AlertKind::TriedWhileOff
             ));
             assert!(m.subject.contains("Acme"), "{kind:?}");
+            let is_to_confirm = matches!(kind, AlertKind::ConfirmBrowser { .. });
             for part in [&m.text, &m.html] {
                 assert!(part.contains("15 January 2027 at 8:00 am UTC"), "{kind:?}");
                 assert!(part.contains("bob"), "{kind:?}");
@@ -1177,8 +1224,12 @@ mod tests {
                 };
                 assert_eq!(part.matches(link).count(), links, "{kind:?}");
                 assert_eq!(part.matches("t=v1.").count(), links, "{kind:?}");
+                let to_confirm = "https://admin.example.com/acme#confirm=xyz";
+                let n = part.matches(to_confirm).count();
+                assert_eq!(n, usize::from(is_to_confirm), "{kind:?}");
             }
             // Names and headers are other people's input.
+            let links = links + usize::from(is_to_confirm);
             assert_eq!(m.html.matches("<a ").count(), links, "{kind:?}");
             assert_eq!(m.html.matches("href=\"").count(), links, "{kind:?}");
             assert!(!m.html.contains("<b>") && !m.html.contains("<script"));

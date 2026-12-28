@@ -18,8 +18,8 @@ use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, ALARM_ELSEWHERE, APPLICATION_ACCESS,
     APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED,
-    MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE,
-    SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
+    BROWSER_SWAPPED, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED,
+    SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -106,49 +106,51 @@ impl Notices {
     }
 }
 
+/// What matters least, and so on.
+const BY_WEIGHT: [&str; 33] = [
+    "attack.ended",
+    "bait",
+    "auth.held_back",
+    "admin.approval_refused",
+    APPLICATION_ACCESS,
+    ADMINISTRATOR_ADDED,
+    "attack.started",
+    SOURCE_ENDS,
+    TOO_MANY_LEFT,
+    ADMINISTRATOR_LEFT,
+    "authz.escalation_blocked",
+    SESSION_OVERUSED,
+    NOT_AS_SHOWN,
+    BROWSER_SWAPPED,
+    "oauth.code_replay",
+    "attack.methods_added",
+    "logout.failed",
+    "oauth.refresh_reuse",
+    "emergency.used",
+    "system.records_signed",
+    AUDIT_LOG_BEGUN,
+    BACKUP_RESTORED,
+    "system.record_missing",
+    "system.record_refused",
+    SOURCE_ELSEWHERE,
+    APPLICATION_ELSEWHERE,
+    "decoy.used",
+    RECORD_OUTDATED,
+    MESSAGES_MISSING,
+    AUDIT_LOG_TOUCHED,
+    AUDIT_LOG_CUT,
+    ALARM_ELSEWHERE,
+    ALARM,
+];
+
 /// How much one of these matters.
 fn weight(record: &Record) -> usize {
     // Anybody can get it, and as often as they like.
     if is_bait(record) {
         return 1;
     }
-    [
-        "attack.ended",
-        "bait",
-        "auth.held_back",
-        "admin.approval_refused",
-        APPLICATION_ACCESS,
-        ADMINISTRATOR_ADDED,
-        "attack.started",
-        SOURCE_ENDS,
-        TOO_MANY_LEFT,
-        ADMINISTRATOR_LEFT,
-        "authz.escalation_blocked",
-        SESSION_OVERUSED,
-        NOT_AS_SHOWN,
-        "oauth.code_replay",
-        "attack.methods_added",
-        "logout.failed",
-        "oauth.refresh_reuse",
-        "emergency.used",
-        "system.records_signed",
-        AUDIT_LOG_BEGUN,
-        BACKUP_RESTORED,
-        "system.record_missing",
-        "system.record_refused",
-        SOURCE_ELSEWHERE,
-        APPLICATION_ELSEWHERE,
-        "decoy.used",
-        RECORD_OUTDATED,
-        MESSAGES_MISSING,
-        AUDIT_LOG_TOUCHED,
-        AUDIT_LOG_CUT,
-        ALARM_ELSEWHERE,
-        ALARM,
-    ]
-    .iter()
-    .position(|a| *a == record.action)
-    .unwrap_or_default()
+    let place = BY_WEIGHT.iter().position(|a| *a == record.action);
+    place.unwrap_or_default()
 }
 
 fn subject(worst: &Record) -> String {
@@ -171,6 +173,7 @@ fn subject(worst: &Record) -> String {
         SESSION_OVERUSED => "somebody uses one session again and again",
         "authz.escalation_blocked" => "an administrator wanted more than they may have",
         NOT_AS_SHOWN => "somebody may have changed a request on its way",
+        BROWSER_SWAPPED => "somebody may be using the sign-in of an administrator",
         "admin.approval_refused" => "an administrator has refused a change",
         "attack.ended" => "the attack is over",
         "attack.methods_added" => "one address has added keys to several accounts",
@@ -416,6 +419,12 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             record.actor,
             detail("client_id"),
             detail("path"),
+        ),
+        BROWSER_SWAPPED => format!(
+            "Administrator {} has confirmed the browser that they signed in with{from}, but the \
+             sign-in came with the key of another one, so nobody got in. Something between that \
+             browser and the key keeper has put its own key there: a proxy, or the server itself.",
+            record.actor,
         ),
         "system.record_refused" if detail("reason").contains("another") => format!(
             "Record {account} in the store ({}) is in the place of another one and is ignored. \
@@ -1042,6 +1051,9 @@ mod tests {
 
     #[test]
     fn everything_notable_has_words() {
+        // And nobody hears of the rest.
+        let rest = BY_WEIGHT.iter().filter(|a| !NOTABLE.contains(a));
+        assert_eq!(rest.collect::<Vec<_>>(), [&"bait"]);
         let all = NOTABLE.iter().map(|action| event(action));
         let all = after(all.chain([decoy("handed out to 192.0.2.1", 1)]));
         assert_eq!(all.len(), NOTABLE.len() + 1);

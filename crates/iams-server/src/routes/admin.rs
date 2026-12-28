@@ -92,6 +92,7 @@ pub fn router() -> Router<Shared> {
             put(change_ways_back),
         )
         .route("/clients/{id}/own-sign-in", put(change_own_sign_in))
+        .route("/policies", get(list_policies))
         .merge(super::approvals::router())
 }
 
@@ -1201,6 +1202,18 @@ struct ClientView {
     own_sign_in: bool,
     networks: Vec<String>,
     created_at: u64,
+}
+
+async fn list_policies(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require(&s, builtin::CLIENTS_READ)?;
+    let of_theirs = s.policies.iter().filter(|(t, _)| *t == admin.tenant());
+    let policies: Vec<_> = of_theirs.map(|(_, policy)| policy).collect();
+    Ok(Json(policies).into_response())
 }
 
 async fn list_clients(

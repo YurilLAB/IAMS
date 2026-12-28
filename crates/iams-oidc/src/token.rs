@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use iams_audit::{Event, Outcome};
-use iams_core::model::{ClientKind, OAuthClient, RefreshToken, User};
+use iams_core::model::{ClientKind, KnownDevice, OAuthClient, RefreshToken, User};
 use iams_core::{Redemption, StoreError, UserId};
 use iams_crypto::dpop::DpopError;
 use iams_crypto::issued::series_of;
@@ -10,14 +10,23 @@ use iams_crypto::{Secret, client_key, hash};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
-use crate::authority::{DECOY, FreshRefreshToken, Refusal, Sender, Tokens, reason};
+use crate::authority::policies::{Device, Missing};
+use crate::authority::{
+    CONFIRM_FOR_SECS, Confirmed, DECOY, FreshRefreshToken, Proof, Refusal, Sender, Tokens,
+    Unconfirmed, reason,
+};
 use crate::defence::APPLICATION_ELSEWHERE;
+use crate::login::FLOW_RETRIES;
 use crate::{ADMIN_SCOPES, Provider, ProviderError, parse_scopes};
+
+/// The grant type by which a browser goes on with a sign-in that its user has confirmed.
+/// The administrator console has it.
+pub const CONFIRM_BROWSER: &str = "urn:iams:confirm-browser";
 
 /// Form body of a token request.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TokenRequest {
-    /// `authorization_code` or `refresh_token`.
+    /// `authorization_code`, `refresh_token` or [`CONFIRM_BROWSER`].
     pub grant_type: Option<String>,
     /// Authorization code.
     pub code: Option<Secret>,
@@ -27,6 +36,10 @@ pub struct TokenRequest {
     pub code_verifier: Option<Secret>,
     /// Refresh token.
     pub refresh_token: Option<Secret>,
+    /// The sign-in that waits, for [`CONFIRM_BROWSER`].
+    pub waiting: Option<Secret>,
+    /// What the browser has made of the code in the message, for the same.
+    pub answer: Option<String>,
     /// Optional narrower scope on refresh.
     pub scope: Option<String>,
     /// Client ID (public clients, or `client_secret_post`).
@@ -164,6 +177,14 @@ impl OAuthError {
 pub enum TokenError {
     /// Send this OAuth error to the client.
     OAuth(OAuthError),
+    /// There is a message on its way to the owner of the account. With what is in it, the
+    /// browser can go on.
+    Unconfirmed {
+        /// For the browser to keep.
+        waiting: String,
+        /// So many seconds.
+        expires_in: u64,
+    },
     /// Internal failure: respond `500 server_error` and log.
     Internal(ProviderError),
 }
@@ -407,6 +428,7 @@ impl Provider {
         match req.grant_type.as_deref() {
             Some("authorization_code") => self.grant_code(&client, &req, sender).await,
             Some("refresh_token") => self.grant_refresh(&client, &req, sender).await,
+            Some(CONFIRM_BROWSER) => self.grant_confirmed(&client, &req, sender).await,
             Some(_) => Err(OAuthError::new(
                 "unsupported_grant_type",
                 "only authorization_code and refresh_token are supported",
@@ -534,6 +556,122 @@ impl Provider {
             grant: fresh.grant.clone(),
         })
         .await
+    }
+
+    /// The browser has what the message to the owner of the account said.
+    async fn grant_confirmed(
+        &self,
+        client: &OAuthClient,
+        req: &TokenRequest,
+        sender: Sender,
+    ) -> Result<TokenResponse, TokenError> {
+        let ip = sender.ip.clone();
+        let (Some(waiting), Some(answer)) = (req.waiting.as_deref(), req.answer.as_deref()) else {
+            return Err(OAuthError::invalid_request("waiting and answer are required").into());
+        };
+        let over = || OAuthError::invalid_grant("it is too late for this; sign in again");
+        let user = match self.authority.who_waits(waiting.into()) {
+            Ok(id) => self.store.user(id).await?,
+            Err(Refusal::Expired) => None,
+            Err(e) => return Err(ProviderError::Refused(e).into()),
+        };
+        let user = user.filter(|u| u.is_active() && u.tenant_id == client.tenant_id);
+        let user = user.ok_or_else(over)?;
+        let id = user.id;
+        let confirmed = self.authority.confirm_browser(
+            waiting.into(),
+            answer.into(),
+            Box::new(user),
+            client.clone(),
+            sender,
+        );
+        let Confirmed {
+            key,
+            tokens,
+            scopes,
+        } = match confirmed {
+            Ok(confirmed) => confirmed,
+            Err(Refusal::Expired) => return Err(over().into()),
+            Err(Refusal::Wrong(why)) => {
+                return Err(match why.as_str() {
+                    reason::NO_CODE => OAuthError::invalid_grant(
+                        "the link is from another message; open the one that came last",
+                    ),
+                    reason::OTHER_BROWSER => OAuthError::invalid_grant(
+                        "another browser than this one has signed in with your account; your \
+                         administrators have been told",
+                    ),
+                    _ => OAuthError::invalid_grant("the browser has to show its key"),
+                }
+                .into());
+            }
+            Err(e) => {
+                let e = self.or_report(Err(e), client, id, "", false, ip).await;
+                return Err(e.err().unwrap_or_else(|| over().into()));
+            }
+        };
+        // At any other instance, too.
+        let what = format!("browser {}", hash::fingerprint(waiting));
+        let until = self.now() + CONFIRM_FOR_SECS;
+        if !self.is_first(&what, until).await? {
+            return Err(over().into());
+        }
+        self.keep_key(id, key).await?;
+        // The console has no use for another one.
+        let refresh = None;
+        Ok(self
+            .answer(Tokens { refresh, ..tokens }, id, scopes.join(" "))
+            .await)
+    }
+
+    /// Keep the key of a browser with the account of whoever has confirmed it.
+    async fn keep_key(&self, id: UserId, key: KnownDevice) -> Result<(), ProviderError> {
+        for _ in 0..FLOW_RETRIES {
+            let Some(before) = self.store.user(id).await? else {
+                break;
+            };
+            let mut user = before.clone();
+            user.remember_key(key.clone());
+            match self.save_user(&before, user, Proof::Nothing).await {
+                Err(ProviderError::Store(StoreError::Conflict(_))) => {}
+                done => return done.map(drop),
+            }
+        }
+        // They have to confirm it once more the next time.
+        Ok(())
+    }
+
+    /// Send the owner of the account what it takes to confirm their browser.
+    async fn ask_to_confirm(
+        &self,
+        id: UserId,
+        client: &OAuthClient,
+        asked: Unconfirmed,
+        ip: Option<String>,
+    ) -> Result<TokenError, ProviderError> {
+        let Unconfirmed {
+            waiting,
+            code,
+            expires_in,
+        } = asked;
+        let kind = AlertKind::ConfirmBrowser {
+            code,
+            page: client.redirect_uris.first().cloned().unwrap_or_default(),
+        };
+        let is_on_its_way = match self.store.user(id).await? {
+            Some(user) => self.try_alert(&user, kind, &Visitor::from(ip)).await,
+            None => false,
+        };
+        Ok(if is_on_its_way {
+            TokenError::Unconfirmed {
+                waiting,
+                expires_in,
+            }
+        } else {
+            let why = "you have to confirm this browser by e-mail, and there can't be a message \
+                       for you now; try again later";
+            OAuthError::invalid_grant(why).into()
+        })
     }
 
     async fn grant_refresh(
@@ -677,6 +815,22 @@ impl Provider {
                 return Err(ProviderError::Refused(Refusal::Failed(why)).into());
             }
             Err(Refusal::Wrong(why)) => why,
+            Err(Refusal::Policy { missing, .. }) => {
+                // On record already. An application that tries again gets no other answer,
+                // so its user signs in again when they may.
+                self.store.revoke_family(family, self.now()).await?;
+                let why = match missing {
+                    Missing::Device(Device::Confirmed) => {
+                        "a policy of the organisation takes the IAMS console, in a browser that \
+                         you confirm by e-mail; without an address, you can't"
+                    }
+                    _ => "a policy of the organisation doesn't allow this now",
+                };
+                return Err(OAuthError::invalid_grant(why).into());
+            }
+            Err(Refusal::Unconfirmed(asked)) => {
+                return Err(self.ask_to_confirm(user, client, asked, ip).await?);
+            }
             Err(_) => return Err(OAuthError::invalid_grant("sign-in is no longer valid").into()),
         };
         self.store.revoke_family(family, self.now()).await?;
@@ -744,15 +898,19 @@ impl Provider {
                 done => done?,
             }
         }
+        Ok(self.answer(tokens, user, scope).await)
+    }
+
+    async fn answer(&self, tokens: Tokens, user: UserId, scope: String) -> TokenResponse {
         self.note_use(user, tokens.last_use).await;
-        Ok(TokenResponse {
+        TokenResponse {
             access_token: tokens.access_token,
             token_type: if tokens.has_key { "DPoP" } else { "Bearer" }.into(),
-            expires_in: self.config.access_token_ttl,
+            expires_in: tokens.expires_in,
             scope,
             id_token: tokens.id_token,
             refresh_token: tokens.refresh.map(|r| r.token),
-        })
+        }
     }
 
     /// Revocation endpoint (RFC 7009). Revoking a refresh token revokes its

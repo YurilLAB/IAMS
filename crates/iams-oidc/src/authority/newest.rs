@@ -553,6 +553,7 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     } else if newer.browsers_since != before.browsers_since {
         new.browsers_since = newer.browsers_since;
         new.known_devices.clone_from(&newer.known_devices);
+        new.confirmed_keys.clone_from(&newer.confirmed_keys);
         new.known_networks.clone_from(&newer.known_networks);
     }
 
@@ -1149,6 +1150,7 @@ mod tests {
             user.browsers_since = since;
             user.known_devices.clear();
             user.remember_device(browser, 1);
+            user.confirmed_keys.clone_from(&user.known_devices);
             user.known_networks.clear();
             user.remember_network(browser, 1);
             user
@@ -1157,11 +1159,13 @@ mod tests {
         let none = on_top_of(&newer, &before, with(&before, 3, "old"));
         assert_eq!(none.browsers_since, 8);
         assert_eq!(none.known_devices, newer.known_devices);
+        assert_eq!(none.confirmed_keys, newer.confirmed_keys);
         assert_eq!(none.known_networks, newer.known_networks);
         let after = with(&before, 4, "newest");
         let both = on_top_of(&newer, &before, after.clone());
         assert_eq!(both.browsers_since, 9);
         assert_eq!(both.known_devices, after.known_devices);
+        assert_eq!(both.confirmed_keys, after.confirmed_keys);
         assert_eq!(both.known_networks, after.known_networks);
         let mut newer = newer;
         newer.browsers_since = 3;

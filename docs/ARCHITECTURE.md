@@ -166,6 +166,45 @@ has worked out from the records before and after, and not with the words of the 
 difference is no alarm: it takes no break-in, only a mistake in an application or a proxy that
 changes something. It is recorded as `request.not_as_shown`.
 
+**Whose key is it?** The keeper sees a key for the first time when a code is redeemed, in a request that the
+server passes on. If a policy takes `device = "confirmed"`, it goes by the owner of the account instead
+(`or_to_confirm` and `confirm_browser` in `authority/local.rs`):
+
+```text
+page ── code, proof with key K ──► server ──► keeper: K is not confirmed
+page ◄─ W: the sign-in, K and a secret s, all sealed by the keeper for itself
+mail ◄─ porter ◄─ s, sealed for the porter      https://<console>/<slug>#confirm=s
+page ── W, HMAC(s, name of its key), proof with its key ──► keeper: the same key, the right s?
+```
+
+`s` never leaves the browser, so what goes back is good for one key only. If the server has put its own key
+in the place of K, it is that key in W, and the page's answer is for another one: nobody gets tokens, and
+`account.browser_swapped` is recorded. A confirmed key is kept with the account in the store, signed like a
+known browser but for another purpose, and forgotten together with those.
+
+## Policies
+
+`[[tenants.policies]]` say who gets into what, and when, from where and how (`authority/policies.rs`). The keeper
+is told of them before it lets the server open for business (`Ask::AddPolicy`), and never after that. It checks
+them where it makes a code (`finish`, `go_on`), and where it makes tokens (`redeem_code`, `refresh`), so
+that they hold for old sign-ins too. The answer is a time: until when all of them are met, going by the hours.
+No token lasts longer.
+
+What it goes by, and where that is from:
+
+| | |
+| --- | --- |
+| time | its own clock, and the time zones that are part of the program |
+| roles | the account, which it has signed |
+| kind of sign-in | what it has checked itself (`amr`) |
+| known, confirmed browser | its own signature |
+| address, managed computer | the server, which has it from the proxy |
+
+A policy names an organisation by its number, and the server is what says which number belongs to `acme`. So
+the keeper writes down which one it was (`authority/configured.rs`) and refuses another one: whoever can write to
+the store could otherwise put a new organisation in the place of the old one, and leave the policies
+behind with it.
+
 ## Who decides who somebody is
 
 OpenSSH has worked this way since 2002: the process that talks to the network
