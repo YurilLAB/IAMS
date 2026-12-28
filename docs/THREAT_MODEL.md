@@ -234,7 +234,10 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
 
 An alarm is an entry `system.keeper_alarm` in the audit log. Nothing in IAMS
-causes one, so treat it as a break-in. The same kind is recorded once a minute at
+causes one, so treat it as a break-in. Nobody can set one off from outside either,
+by pressing a button twice, doing two things at the same time or sending an old
+copy of their own cookie: tested, with two rare exceptions (see
+[Known gaps](#known-gaps)). The same kind is recorded once a minute at
 most, so one entry can stand for many attempts.
 
 **What they do get**, for as long as they are inside:
@@ -497,6 +500,10 @@ Tracked in the roadmap:
 - **The key keeper forgets which refresh tokens were used** when it restarts, and after 50,000
   to 100,000 others. For everybody but an intruder in the server, the database sees to it
   that each is used once. Making all of them worthless at a restart would sign everybody out.
+- **Two things can still look like a break-in.** The alarm "guess a password or code" also comes if
+  an administrator lifts the lockout of one account four times within 15 minutes while somebody goes on
+  guessing there. The one "pretend that it is another time" also comes if the clock of the machine jumps by more
+  than five minutes in the very moment of a request, for example when a virtual machine wakes up.
 - **What the key keeper has to remember doesn't wait for the disk.** After a power failure, the
   last wrong passwords may be missing. Nobody can cause one through the server.
 - **Many addresses at once can still slow things down.** Somebody with thousands of them who
@@ -550,7 +557,9 @@ Tracked in the roadmap:
   all of its cookies can use them elsewhere for up to 10 minutes. In browsers that can't make a key, a stolen cookie
   works for somebody in the same network, behind the same VPN for example, until the session ends.
   A server that somebody has taken over sees the cookies that come by, and can get codes for
-  applications with them, up to 100 an hour for each session before there is an alarm. Every one is in the audit log.
+  applications with them, up to 100 an hour for each session. After that, that person has to sign in, and the
+  `security_contacts` hear of it (`session.overused`). It is no alarm, because people can do the same with an old
+  copy of their own cookie. Every code is in the audit log.
   The setting is off by default.
 - **Signing out reaches the applications that listen.** The others keep what they have.
 - **Breached-password screening fails open online.** If Have I Been Pwned can't

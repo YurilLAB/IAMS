@@ -12,28 +12,38 @@ const MOST: usize = 100_000;
 #[derive(Debug, Default)]
 pub struct Seen(Mutex<HashMap<String, (String, u64)>>);
 
+/// Nobody can tell whether it is new: there is no room for more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Full;
+
 impl Seen {
     /// Whether this is new. If not, whether it was for the same purpose, which
-    /// may take more than one attempt. What doesn't fit in counts as old.
-    pub fn first_time_for(&self, what: &str, purpose: &str, until: u64, now: u64) -> bool {
+    /// may take more than one attempt.
+    pub fn first_time_for(
+        &self,
+        what: &str,
+        purpose: &str,
+        until: u64,
+        now: u64,
+    ) -> Result<bool, Full> {
         let mut seen = self.0.lock();
         if let Some((before, expires)) = seen.get(what)
             && now <= *expires
         {
-            return before == purpose && !purpose.is_empty();
+            return Ok(before == purpose && !purpose.is_empty());
         }
         if seen.len() >= MOST {
             seen.retain(|_, (_, expires)| now <= *expires);
         }
         if seen.len() >= MOST {
-            return false;
+            return Err(Full);
         }
         seen.insert(what.to_string(), (purpose.to_string(), until));
-        true
+        Ok(true)
     }
 
     /// Whether this is new.
-    pub fn first_time(&self, what: &str, until: u64, now: u64) -> bool {
+    pub fn first_time(&self, what: &str, until: u64, now: u64) -> Result<bool, Full> {
         self.first_time_for(what, "", until, now)
     }
 }
@@ -80,29 +90,29 @@ mod tests {
     #[test]
     fn once_and_then_again_when_it_has_expired() {
         let seen = Seen::default();
-        assert!(seen.first_time("a", 10, 0));
-        assert!(!seen.first_time("a", 10, 10));
-        assert!(seen.first_time("b", 10, 10));
-        assert!(seen.first_time("a", 20, 11));
+        assert_eq!(seen.first_time("a", 10, 0), Ok(true));
+        assert_eq!(seen.first_time("a", 10, 10), Ok(false));
+        assert_eq!(seen.first_time("b", 10, 10), Ok(true));
+        assert_eq!(seen.first_time("a", 20, 11), Ok(true));
     }
 
     #[test]
     fn the_same_purpose_may_try_again() {
         let seen = Seen::default();
-        assert!(seen.first_time_for("a", "alice", 10, 0));
-        assert!(seen.first_time_for("a", "alice", 10, 1));
-        assert!(!seen.first_time_for("a", "bob", 10, 1));
-        assert!(!seen.first_time("a", 10, 1));
+        assert_eq!(seen.first_time_for("a", "alice", 10, 0), Ok(true));
+        assert_eq!(seen.first_time_for("a", "alice", 10, 1), Ok(true));
+        assert_eq!(seen.first_time_for("a", "bob", 10, 1), Ok(false));
+        assert_eq!(seen.first_time("a", 10, 1), Ok(false));
     }
 
     #[test]
     fn when_full_it_says_no() {
         let seen = Seen::default();
         for i in 0..MOST {
-            assert!(seen.first_time(&i.to_string(), 10, 0));
+            assert_eq!(seen.first_time(&i.to_string(), 10, 0), Ok(true));
         }
-        assert!(!seen.first_time("one more", 10, 10));
-        assert!(seen.first_time("one more", 20, 11));
+        assert_eq!(seen.first_time("one more", 10, 10), Err(Full));
+        assert_eq!(seen.first_time("one more", 20, 11), Ok(true));
         assert_eq!(seen.0.lock().len(), 1);
     }
 }

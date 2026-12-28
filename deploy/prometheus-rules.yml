@@ -63,7 +63,7 @@ groups:
           summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."
       - alert: IamsStolenToken
         expr: >-
-          sum by (instance, action) (increase(iams_events_total{action=~"oauth.refresh_reuse|oauth.code_replay|access.application_elsewhere"}[10m])) > 0
+          sum by (instance, action) (increase(iams_events_total{action=~"oauth.refresh_reuse|oauth.code_replay|access.application_elsewhere|session.overused"}[10m])) > 0
         labels: { severity: warning }
         annotations:
           summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."

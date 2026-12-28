@@ -30,6 +30,7 @@ use super::{Grant, LocalAuthority, Request, count};
 use crate::authority::{
     BoundSession, Finished, Going, Here, NewSession, Presence, Refusal, SessionOf, network_of,
 };
+use crate::defence::SESSION_OVERUSED;
 use crate::discovery::{SESSION_BIND_PATH, SESSION_REFRESH_PATH};
 
 const SESSION: &[u8] = b"iams/session/v1";
@@ -52,6 +53,9 @@ const MOST_COPIES_AN_HOUR: u32 = 100;
 /// It was good, but not here.
 const NO_KEY: &str = "no proof that it is the same computer";
 const ELSEWHERE: &str = "another network";
+/// Whoever sends an old copy of their own cookie gets past the count in it. So does
+/// somebody who has stolen it, or who sees what comes by in the server.
+const OVERUSED: &str = "too many copies";
 
 /// What is in the cookie.
 #[derive(Clone, Serialize, Deserialize)]
@@ -211,6 +215,8 @@ impl LocalAuthority {
             "too often"
         } else if let Err(no) = self.is_at_home(session, here, ip) {
             no
+        } else if self.is_overused(&session.id) {
+            OVERUSED
         } else if wish.select || validate::is_on_this_computer(&request.redirect_uri) {
             // Any program could have opened the browser and be waiting there.
             return Ok(Ok(Going::Ask));
@@ -249,7 +255,9 @@ impl LocalAuthority {
             Ok(going) => return Ok(going),
             Err(no) => no,
         };
-        if [NO_KEY, ELSEWHERE].contains(&no) {
+        if no == OVERUSED {
+            self.note_overuse(&user, &session, &request, ip)?;
+        } else if [NO_KEY, ELSEWHERE].contains(&no) {
             // They may have moved, or somebody else has the cookie.
             self.record(
                 Event::new(user.id.to_string(), "session.refused", Outcome::Denied)
@@ -278,6 +286,9 @@ impl LocalAuthority {
         let now = self.now();
         let going = self.may_go_on(&request, &session, here.as_deref(), &user, ip.as_deref())?;
         if request.exp <= now || going.is_err() {
+            if going == Err(OVERUSED) {
+                self.note_overuse(&user, &session, &request, ip)?;
+            }
             return Err(Refusal::Expired);
         }
         let most = (MOST_COPIES_AN_HOUR, HOUR);
@@ -286,7 +297,8 @@ impl LocalAuthority {
             count(continued, session.id.clone(), most, now)
         };
         if !is_usual {
-            return Err(Refusal::forbidden("use one session again and again"));
+            self.note_overuse(&user, &session, &request, ip)?;
+            return Err(Refusal::Expired);
         }
         if now >= session.uses.1 + HOUR {
             session.uses = (0, now);
@@ -313,6 +325,41 @@ impl LocalAuthority {
         Ok(self.finished(request, &grant, &user, Some(self.new_session(&session))))
     }
 
+    /// Whether this session has been used as often as any may be, in this hour.
+    fn is_overused(&self, id: &str) -> bool {
+        let now = self.now();
+        let continued = &self.memory.lock().continued;
+        let tally = continued.get(id);
+        tally.is_some_and(|t| t.count >= MOST_COPIES_AN_HOUR && !t.is_over(HOUR, now))
+    }
+
+    /// Once an hour for each session, however often somebody tries.
+    fn note_overuse(
+        &self,
+        user: &User,
+        session: &Session,
+        request: &Request,
+        ip: Option<String>,
+    ) -> Result<(), Refusal> {
+        let now = self.now();
+        let is_first = {
+            let overused = &mut self.memory.lock().overused;
+            count(overused, session.id.clone(), (1, HOUR), now)
+        };
+        if !is_first {
+            return Ok(());
+        }
+        self.record(
+            Event::new(user.id.to_string(), SESSION_OVERUSED, Outcome::Denied)
+                .tenant(user.tenant_id)
+                .target(user.id)
+                .ip(ip)
+                .detail("username", &user.username)
+                .detail("session", &session.id)
+                .detail("client_id", &request.client),
+        )
+    }
+
     // ---- the key of the browser ----------------------------------------
 
     /// `id` is that of a session without a key, or of the key.
@@ -334,7 +381,7 @@ impl LocalAuthority {
             return Err(wrong());
         }
         let once = hash::fingerprint(challenge);
-        let is_new = self.used.first_time(&once, until, now);
+        let is_new = self.answered.first_time(&once, until, now)?;
         is_new.then_some(()).ok_or_else(wrong)
     }
 
@@ -425,4 +472,69 @@ impl LocalAuthority {
 
 fn is_in(amr: &[String], method: &str) -> bool {
     amr.iter().any(|m| m == method)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use iams_audit::{AuditLog, MemorySink};
+    use iams_core::ManualClock;
+    use iams_core::password::PasswordHasher;
+    use iams_crypto::dbsc::testing::Browser;
+    use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey};
+
+    use super::*;
+    use crate::ProviderConfig;
+    use crate::authority::{Keys, Rules};
+
+    /// Whoever has one session can answer any number of challenges. That uses up nothing
+    /// that others need to sign in, nor the other way round.
+    #[test]
+    fn challenges_are_remembered_apart_from_sign_ins() {
+        let config = ProviderConfig {
+            session_max: 8 * HOUR,
+            ..ProviderConfig::new("http://localhost:8080")
+        };
+        let key = || SigningKey::generate(Algorithm::EdDSA);
+        let now = 1_800_000_000;
+        let authority = LocalAuthority::new(
+            Keys {
+                tokens: Arc::new(KeyRing::new(key())),
+                records: key(),
+                seal: SealKey::new(&[9; 32]),
+                typing: [4; 32].into(),
+                decoys: [3; 32].into(),
+            },
+            PasswordHasher::insecure_fast_for_tests(),
+            Rules::new(&config, false, None),
+            Arc::new(ManualClock::new(now)),
+            Arc::new(AuditLog::new(
+                [7; 32],
+                Box::new(MemorySink::default()),
+                None,
+            )),
+        );
+        let alice = User::new(TenantId::generate(), "alice".into(), now);
+        let bind = || {
+            let begun = authority.begin_session(&alice, now, &[], None, None);
+            let (_, session) = begun.unwrap();
+            let proof = Browser::default().register(&session.challenge.unwrap());
+            authority
+                .bind_session(session.cookie, proof, None)
+                .map(drop)
+        };
+        let fill = |seen: &crate::seen::Seen| {
+            let mut n = 0;
+            while matches!(seen.first_time(&n.to_string(), now + HOUR, now), Ok(true)) {
+                n += 1;
+            }
+        };
+        fill(&authority.used);
+        bind().unwrap();
+        fill(&authority.answered);
+        let full = bind().unwrap_err();
+        assert!(matches!(full, Refusal::Failed(_)), "{full:?}");
+        assert!(authority.asserted.first_time("a", now + 1, now).is_ok());
+    }
 }

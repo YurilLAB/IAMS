@@ -68,6 +68,11 @@ The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
 - It stamps audit records with the time itself. The file is open for appending,
   and the system calls that could change what is already there are not
   available.
+- What no honest server asks for is an alarm (`Refusal::Forbidden`). An honest one is a moment
+  behind, though: it looks at an account, and when the keeper does, a role has ended, an
+  authenticator app begins to count, or somebody else has changed the same thing. The keeper then
+  says that this is over (`Expired`) or out of date (`Outdated`), and the person tries again.
+  `iams-oidc/tests/honest.rs` and `iams-server/tests/honest.rs` go through such moments second by second.
 - When the server says goodbye, the keeper records `system.stop` and answers no
   more questions. If the server disappears without that, the record says so.
 - It records first and writes to the system's log afterwards. For a service, stdout
@@ -85,7 +90,8 @@ sense:
 - It saves accounts, roles and applications only with a signature of the keeper. Nobody can
   delete them.
 - A list of all accounts, roles or applications takes the access token of an administrator who
-  may see it, no older than that token. There is no list of all organisations.
+  may see it, and for no more than a minute after that token has expired. There is no list of all
+  organisations.
 - It goes by its own clock, so nobody can have everything thrown away that expires later.
 - Mail goes to the address in the signed record of the account, or for an hour to the one it
   had before. The words are IAMS's own, the name is the one in the record, the link leads to

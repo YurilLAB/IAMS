@@ -36,6 +36,7 @@ use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
 
 use crate::alert::Visitor;
+use crate::seen::Full;
 
 mod browsers;
 mod configured;
@@ -120,6 +121,12 @@ pub enum Refusal {
 impl Refusal {
     pub(crate) fn forbidden(why: impl Into<String>) -> Self {
         Self::Forbidden(why.into())
+    }
+}
+
+impl From<Full> for Refusal {
+    fn from(_: Full) -> Self {
+        Self::Failed("too much is going on to tell whether this happens only once".into())
     }
 }
 
@@ -383,6 +390,8 @@ pub struct Checked {
     pub ticket: String,
     /// It is not enough: a code has to be sent (see `mail_code`).
     pub needs_code: bool,
+    /// It is not enough: there is a second factor that counts by now.
+    pub needs_factor: bool,
     /// To find out whether attackers have it too, if there is a list.
     pub leak: Option<Leak>,
     /// The hash of the same password with the settings of today, if it was

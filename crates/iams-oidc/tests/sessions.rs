@@ -15,7 +15,7 @@ use iams_crypto::dbsc::testing::Browser;
 use iams_crypto::{b64, hash, random};
 use iams_oidc::alert::Visitor;
 use iams_oidc::authority::{
-    Authority, Finished, GuardedStore, NewSession, Presence, Proof, Refusal, Rules, Wish,
+    Authority, Finished, Going, GuardedStore, NewSession, Presence, Proof, Refusal, Rules, Wish,
 };
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::introspect::IntrospectRequest;
@@ -1180,22 +1180,87 @@ async fn a_server_in_other_hands_gets_no_further_than_a_thief() {
     }
 }
 
-/// It can use what comes by for applications one after the other. Not very often, and
-/// somebody hears of it.
+/// Whoever has taken over the server can use what comes by for applications one after
+/// the other. Not very often, whatever they do with it, and it is on record. It is no
+/// alarm: people can do the same with an old copy of their own cookie.
 #[tokio::test]
 async fn copies_of_a_session_are_counted() {
-    let h = site().await;
+    let mut h = site().await;
+    h.p.config.session_idle = 2 * HOUR;
+    h.apply_settings();
     let visitor = sign_in(&h, &Cookies::default()).await.cookies.at(OFFICE);
     for n in 0..100 {
         assert!(go_on(&h, &h.user, &visitor).is_ok(), "{n}");
     }
     assert!(alarms(&h).is_empty());
-    let refused = go_on(&h, &h.user, &visitor).unwrap_err();
-    assert!(matches!(refused, Refusal::Forbidden(_)));
-    assert_eq!(alarms(&h), ["use one session again and again"]);
+    assert!(events(&h, "session.overused").is_empty());
+    for _ in 0..50 {
+        let refused = go_on(&h, &h.user, &visitor).unwrap_err();
+        assert_eq!(refused, Refusal::Expired);
+        let web = some_app(&h, |_| {}).unwrap();
+        let request = request_for(&h, &web, "openid");
+        let session = visitor.session.clone().unwrap();
+        let ip = visitor.ip.clone();
+        let user = Box::new(h.user.clone());
+        let going = ask(&h.authority).can_go_on(request, session, None, user, ip);
+        assert_eq!(going, Ok(Going::SignIn));
+    }
+    // Once is enough to say so.
+    let told = events(&h, "session.overused");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].target, Some(h.user.id.to_string()));
+    assert_eq!(told[0].details["username"], "alice");
+    assert_eq!(told[0].source_ip.as_deref(), Some(OFFICE));
+    assert_eq!(alarms(&h), [""; 0]);
+    assert_eq!(events(&h, "auth.continued").len(), 100);
     // Others have nothing to do with that.
     let other = sign_in(&h, &Cookies::default()).await.cookies.at(OFFICE);
     assert!(go_on(&h, &h.user, &other).is_ok());
+    // It is over after an hour, and then begins anew.
+    h.clock.advance(HOUR - 1);
+    assert!(go_on(&h, &h.user, &visitor).is_err());
+    h.clock.advance(1);
+    for n in 0..100 {
+        assert!(go_on(&h, &h.user, &visitor).is_ok(), "{n}");
+    }
+    assert!(go_on(&h, &h.user, &visitor).is_err());
+    assert_eq!(events(&h, "session.overused").len(), 2);
+}
+
+/// The count is in the cookie. Whoever sends an old copy of their own again and again
+/// gets past that, and has not taken anything over.
+#[tokio::test]
+async fn an_old_copy_of_ones_own_cookie_is_no_alarm() {
+    let h = site().await;
+    let visitor = sign_in(&h, &Cookies::default()).await.cookies.at(OFFICE);
+    for n in 0..100 {
+        assert_eq!(open(&h, wiki(), &visitor).await, "in", "{n}");
+    }
+    for _ in 0..30 {
+        assert_eq!(open(&h, wiki(), &visitor).await, "sign in");
+        let silent = AuthorizeParams {
+            prompt: Some("none".into()),
+            ..wiki()
+        };
+        assert_eq!(open(&h, silent, &visitor).await, "login_required");
+    }
+    assert_eq!(alarms(&h), [""; 0]);
+    assert_eq!(events(&h, "session.overused").len(), 1);
+    // They get in with a password, as somebody without a cookie does.
+    sign_in(&h, &Cookies::default()).await;
+}
+
+/// From another network, it is a stolen one, and that is what the log says.
+#[tokio::test]
+async fn too_many_copies_do_not_hide_that_they_come_from_elsewhere() {
+    let h = site().await;
+    let cookies = sign_in(&h, &Cookies::default()).await.cookies;
+    for _ in 0..101 {
+        open(&h, wiki(), &cookies.at(OFFICE)).await;
+    }
+    let before = events(&h, "session.refused").len();
+    assert_eq!(open(&h, wiki(), &cookies.at(CAFE)).await, "sign in");
+    assert_eq!(events(&h, "session.refused").len(), before + 1);
 }
 
 #[tokio::test]

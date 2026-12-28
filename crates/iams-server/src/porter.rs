@@ -354,8 +354,12 @@ impl Porter {
         let days = cfg.security.unused_accounts_days;
         let unused_after = (days > 0).then(|| u64::from(days) * 24 * 60 * 60 - WARNING_SECS);
         let issuer = &cfg.server.issuer;
+        let checks = Checks::new(keys, keeper.mail_key()?, issuer, unused_after)?;
         Ok(Self {
-            checks: Checks::new(keys, keeper.mail_key()?, issuer, unused_after)?,
+            checks: match cfg.storage.backend {
+                Backend::Postgres => checks.among_others(),
+                Backend::File => checks,
+            },
             file_store: Mutex::new(runtime::file_store(&cfg).map_err(text)?),
             screen: runtime::password_screen(&cfg).map_err(text)?,
             audit: Arc::new(AuditLog::held_elsewhere(Box::new(keeper.clone()))),
@@ -436,8 +440,7 @@ impl Porter {
                 let Some(token) = arguments::<Secret>(json) else {
                     return Ok(None);
                 };
-                self.checks.show(store, &token).await?;
-                result(&())
+                result(&self.checks.show(store, &token).await?)
             }
             "near" => match arguments(json) {
                 Some(prefix) => self.look_up(move |list| list.near(prefix)).await,

@@ -1226,6 +1226,10 @@ pub const APPLICATION_ACCESS: &str = "access.application";
 /// The right secret or key of an application, but from a network that it isn't in.
 pub const APPLICATION_ELSEWHERE: &str = "access.application_elsewhere";
 
+/// One session was used more often than an honest server would let anybody: with old
+/// copies of its cookie, which has the count. The key keeper writes this.
+pub const SESSION_OVERUSED: &str = "session.overused";
+
 /// The token of a system that says who works there was right, but in a network that
 /// it isn't in. The key keeper writes this and the next two.
 pub const SOURCE_ELSEWHERE: &str = "provisioning.elsewhere";
@@ -1265,6 +1269,7 @@ pub const NOTABLE: &[&str] = &[
     SOURCE_ELSEWHERE,
     SOURCE_ENDS,
     TOO_MANY_LEFT,
+    SESSION_OVERUSED,
     NOT_AS_SHOWN,
     "admin.approval_refused",
     "attack.started",

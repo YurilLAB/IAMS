@@ -36,6 +36,12 @@ use crate::notices::{MOST_LINES, UnusedAccounts};
 const LEEWAY_SECS: u64 = 5 * 60;
 /// After a token of an administrator was shown, or until that expires.
 const LISTS_FOR_SECS: u64 = 5 * 60;
+/// The server takes a token for a few seconds longer, because of applications with
+/// another clock, and then it still has to get to the list.
+const LATE_SECS: u64 = 60;
+/// Another instance may have changed the address of an account that long ago, while
+/// this one was about to write to the old one.
+const JUST_NOW_SECS: u64 = 60;
 /// A month is the longest that anything counts once for, and a day more is
 /// enough.
 const LONGEST_ONCE_SECS: u64 = 32 * 24 * 60 * 60;
@@ -64,6 +70,9 @@ pub struct Checks {
     lists: Mutex<HashMap<TenantId, u64>>,
     /// Addresses that accounts had until recently, and when they got others.
     former: Mutex<HashMap<UserId, Vec<(String, u64)>>>,
+    /// Other instances change accounts as well: after so many seconds, this one has
+    /// certainly seen it.
+    others: Option<u64>,
 }
 
 /// The public keys of the keeper, as the server passes them on at the start.
@@ -110,7 +119,17 @@ impl Checks {
             is_open: AtomicBool::new(false),
             lists: Mutex::default(),
             former: Mutex::default(),
+            others: None,
         })
+    }
+
+    /// Other instances have the same database.
+    #[must_use]
+    pub fn among_others(self) -> Self {
+        Self {
+            others: Some(JUST_NOW_SECS),
+            ..self
+        }
     }
 
     /// Belongs to whoever signs accounts and applications.
@@ -203,8 +222,9 @@ impl Checks {
     }
 
     /// The server shows that an administrator wants something, for which it may
-    /// need a list.
-    pub async fn show(&self, store: &dyn Store, token: &str) -> Result<(), Attempt> {
+    /// need a list. Returns whether it can have one: they may have lost their role
+    /// since it looked.
+    pub async fn show(&self, store: &dyn Store, token: &str) -> Result<bool, Attempt> {
         const ATTEMPT: Attempt = "pretend that an administrator is there";
         let now = SystemClock.now();
         let expected = jwt::Validation {
@@ -230,7 +250,7 @@ impl Checks {
             store.list_roles(claims.tid).await,
         ) else {
             // The store is in trouble, not the server.
-            return Ok(());
+            return Ok(false);
         };
         roles.retain(|role| is_genuine(&self.records, role));
         let is_admin = |permission: &&str| {
@@ -242,13 +262,16 @@ impl Checks {
         if !is_their_own || !is_genuine(&self.records, &user) {
             return Err(ATTEMPT);
         }
-        if builtin::ALL.iter().any(is_admin) {
-            let until = claims.exp.min(now + LISTS_FOR_SECS);
+        let is_admin = builtin::ALL.iter().any(is_admin);
+        if is_admin {
+            let last = claims.exp.saturating_add(LATE_SECS);
             let mut lists = self.lists.lock();
             lists.retain(|_, until| now < *until);
-            lists.insert(claims.tid, until);
+            // Somebody else may be at work there for longer.
+            let until = lists.entry(claims.tid).or_default();
+            *until = last.min(now + LISTS_FOR_SECS).max(*until);
         }
-        Ok(())
+        Ok(is_admin)
     }
 
     /// Make an alert what it says it is: about somebody who exists, and for them
@@ -267,7 +290,18 @@ impl Checks {
         let is_invitation = matches!(alert.kind, AlertKind::Invitation { .. });
         let is_former = !is_invitation && self.is_former(user.id, &alert.to);
         if user.email.as_ref() != Some(&alert.to) && !is_former {
-            return Err("write to an address that nobody has");
+            // The number is the time at which this version was signed, or more.
+            let signed = user.card.serial;
+            let is_new = |secs| SystemClock.now() <= signed.saturating_add(secs);
+            if !self.others.is_some_and(is_new) {
+                return Err("write to an address that nobody has");
+            }
+            // An honest server had the version before that. What it has to say goes
+            // to the address that the account has now.
+            let Some(email) = &user.email else {
+                return Ok(None);
+            };
+            alert.to.clone_from(email);
         }
         if let AlertKind::Invitation { token } = &mut alert.kind {
             let opened = self.codes.open(&invitation_context(user.id), token).ok();
@@ -381,6 +415,7 @@ mod tests {
 
     use iams_core::model::{Card, ClientKind, Tenant, UserStatus};
     use iams_core::{MemoryStore, RoleId};
+    use iams_oidc::ProviderConfig;
     use iams_oidc::authority::Proof;
     use serde::Serialize;
     use serde_json::json;
@@ -460,11 +495,15 @@ mod tests {
         }
 
         fn token(&self, user: &User, scope: &str) -> String {
+            self.token_until(user, scope, self.now + 600)
+        }
+
+        fn token_until(&self, user: &User, scope: &str, exp: u64) -> String {
             let claims = AccessClaims {
                 iss: ISSUER.into(),
                 sub: user.id,
                 aud: ISSUER.into(),
-                exp: self.now + 600,
+                exp,
                 iat: self.now,
                 jti: "1".into(),
                 client_id: "admin-tool".into(),
@@ -642,7 +681,7 @@ mod tests {
         let store = site.store.clone();
         let users = "iams:admin:users";
         let token = site.token(&site.alice, users);
-        assert_eq!(site.checks.show(store.as_ref(), &token).await, Ok(()));
+        assert_eq!(site.checks.show(store.as_ref(), &token).await, Ok(false));
         assert!(!can_list(&site, tenant));
         site.promote(&["docs:read"], None).await;
         site.checks.show(store.as_ref(), &token).await.unwrap();
@@ -663,7 +702,7 @@ mod tests {
         site.keeper = own;
         assert!(!can_list(&site, tenant));
 
-        site.checks.show(store.as_ref(), &token).await.unwrap();
+        assert_eq!(site.checks.show(store.as_ref(), &token).await, Ok(true));
         assert!(can_list(&site, tenant));
         // Another organisation is none of their business.
         assert!(!can_list(&site, TenantId::generate()));
@@ -676,7 +715,7 @@ mod tests {
         // An administrator who has been switched off is none any more.
         site.alice.status = UserStatus::Disabled;
         site.promote(&["iams:users:read"], None).await;
-        site.checks.show(store.as_ref(), &token).await.unwrap();
+        assert_eq!(site.checks.show(store.as_ref(), &token).await, Ok(false));
         assert!(!can_list(&site, tenant));
     }
 
@@ -735,6 +774,64 @@ mod tests {
         changed.email = Some("eve@evil.example".into());
         site.store.update_user(changed).await.unwrap();
         assert!(alert(&|a| a.to = "eve@evil.example".into()).await.is_err());
+    }
+
+    /// Another instance has changed the address, and this one has loaded the account
+    /// just before. That is no reason for an alarm, and no way to write to anybody else.
+    #[tokio::test]
+    async fn an_address_that_another_instance_has_just_changed() {
+        let mut site = site().await;
+        let old = |site: &Site| {
+            let mut alert = site.alert(AlertKind::NewSignIn);
+            alert.to = "alice.before@acme.example".into();
+            alert
+        };
+        assert!(
+            site.send(old(&site)).await.is_err(),
+            "there is no other one"
+        );
+        site.checks = site.checks.among_others();
+        let sent = site.send(old(&site)).await.unwrap().unwrap();
+        assert_eq!(sent.to, "alice@acme.example");
+        // A while later, it can't be that.
+        let others = site.checks.others.replace(0);
+        while SystemClock.now() <= site.alice.card.serial {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(site.send(old(&site)).await.is_err());
+        // There is nobody to write to.
+        site.checks.others = others;
+        site.alice.email = None;
+        site.promote(&["docs:read"], None).await;
+        assert_eq!(site.send(old(&site)).await.unwrap().map(|a| a.to), None);
+    }
+
+    /// The server takes a token for some seconds longer than it says. Whoever comes then
+    /// still gets the list, and shortens nobody else's time.
+    #[tokio::test]
+    async fn a_token_of_an_administrator_in_its_last_seconds() {
+        let mut site = site().await;
+        site.promote(&["iams:users:read"], None).await;
+        site.checks.open();
+        let (store, tenant) = (site.store.clone(), site.tenant.id);
+        let until = |site: &Site| site.checks.lists.lock()[&tenant] - SystemClock.now();
+        let is_leeway = ProviderConfig::new(ISSUER).leeway;
+        for (exp, is_seen) in [
+            (site.now - is_leeway, true),
+            (site.now - 2 * LATE_SECS, false),
+        ] {
+            let late = site.token_until(&site.alice, "iams:admin:users", exp);
+            assert_eq!(site.checks.show(store.as_ref(), &late).await, Ok(true));
+            assert_eq!(site.allows("list_users", &(tenant,)), is_seen, "{exp}");
+            site.checks.lists.lock().clear();
+        }
+        let good = site.token(&site.alice, "iams:admin:users");
+        site.checks.show(store.as_ref(), &good).await.unwrap();
+        let before = until(&site);
+        assert!(before > 4 * 60);
+        let late = site.token_until(&site.alice, "iams:admin:users", site.now);
+        site.checks.show(store.as_ref(), &late).await.unwrap();
+        assert!(until(&site) + 2 >= before, "somebody else is at work, too");
     }
 
     /// Whoever has changed the address of somebody else's account, or created

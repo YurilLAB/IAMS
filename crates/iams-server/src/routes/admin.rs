@@ -42,7 +42,7 @@ use iams_core::model::{
     Card, ClientKind, OAuthClient, Opening, Provisioned, Role, User, UserStatus,
 };
 use iams_core::permission::builtin;
-use iams_core::{Permission, RoleId, UserId, rbac, validate};
+use iams_core::{Permission, RoleId, StoreError, UserId, rbac, validate};
 use iams_crypto::Secret;
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::issued::Kind;
@@ -153,13 +153,30 @@ impl Admin {
         if !auth.signed_in_recently(s.provider.now(), config.admin_session_max_age) {
             return Err(ApiError::login_required());
         }
-        s.show_at_work(&auth.token).await;
+        let is_at_work = s.show_at_work(&auth.token).await;
         let roles = s.provider.store.list_roles(auth.user.tenant_id).await?;
-        Ok(Self {
+        let admin = Self {
             auth,
             roles,
             visitor,
-        })
+        };
+        if !is_at_work && admin.has_any(s.provider.now()) {
+            // They have just lost their role, or the database is in trouble. The
+            // porter would take what comes next for something else.
+            return Err(StoreError::Conflict("administrator".into()).into());
+        }
+        Ok(admin)
+    }
+
+    /// Whether they may do anything here.
+    fn has_any(&self, now: u64) -> bool {
+        let (user, roles) = (&self.auth.user, &self.roles);
+        let is_allowed = |permission: &&str| {
+            let permission = Permission::parse(permission).ok();
+            permission
+                .is_some_and(|p| rbac::authorize(user, roles, self.tenant(), &p, now).is_allowed())
+        };
+        builtin::ALL.iter().any(is_allowed)
     }
 
     /// What they get to see of an account.
@@ -286,6 +303,16 @@ impl Admin {
         opens_a_door: bool,
     ) -> Result<(), ApiError> {
         let (me, now) = (&self.auth.user, s.provider.now());
+        let is_known = |id: &&RoleId| self.roles.iter().any(|r| r.id == **id);
+        if !target.roles.iter().all(|id| is_known(&id)) {
+            // It may be a second old. The key keeper would ask what is being hidden.
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "unknown_role",
+                "this account has a role that IAMS can't find; if it isn't one that somebody has \
+                 just created, see the audit log",
+            ));
+        }
         if let Some(p) = rbac::out_of_reach(me, &self.roles, target, opens_a_door, now) {
             s.provider.record(
                 self.event("authz.target_out_of_reach", Outcome::Denied)

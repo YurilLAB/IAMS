@@ -11,7 +11,7 @@ use common::*;
 use iams_core::model::{User, UserStatus};
 use iams_core::{Clock, StoreError};
 use iams_oidc::ProviderError;
-use iams_oidc::authority::{Authority, LocalAuthority, Passwords, Proof, Shown, Typed};
+use iams_oidc::authority::{Authority, LocalAuthority, Passwords, Proof, Refusal, Shown, Typed};
 use iams_oidc::login::LoginOutcome;
 
 const NEW: &str = "something new entirely";
@@ -107,6 +107,38 @@ async fn the_second_change_waits_for_the_first() {
     let now = alice(&h).await;
     let out = signed_out(&h, &now);
     h.p.save_user(&now, out, wasnt_me(&h)).await.unwrap();
+    assert!(signs_in(&h, NEW).await);
+}
+
+/// Somebody presses the button for a new password twice. Both times, the old one was
+/// right, and the first change is signed and not saved yet when the second one comes.
+/// That is too late, and no reason for an alarm.
+#[tokio::test]
+async fn a_button_pressed_twice_is_no_alarm() {
+    let h = harness().await;
+    let before = alice(&h).await;
+    let [first, second, third] = [(); 3].map(|()| new_password(&h, &before));
+    let sign = |after: User, proof: Proof| {
+        let before = Some(Box::new(before.clone()));
+        h.p.authority.change_user(before, Box::new(after), proof)
+    };
+    let alarms = || {
+        let records = h.audit.records();
+        let alarms = records.iter().filter(|r| r.action == "system.keeper_alarm");
+        alarms.count()
+    };
+    let signed = sign(first.0, first.1).unwrap();
+    assert_eq!(sign(second.0, second.1).unwrap_err(), Refusal::Outdated);
+    assert_eq!(alarms(), 0);
+    // It is one if this was never something to do with an old password.
+    let mut after = third.0;
+    after.email = Some("mallory@example.net".into());
+    let refused = sign(after, third.1).unwrap_err();
+    assert!(matches!(refused, Refusal::Forbidden(_)), "{refused:?}");
+    assert_eq!(alarms(), 1);
+    // And the first one counts.
+    h.p.catch_up().await.unwrap();
+    assert_eq!(alice(&h).await.password_hash, signed.password_hash);
     assert!(signs_in(&h, NEW).await);
 }
 

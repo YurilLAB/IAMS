@@ -341,6 +341,9 @@ enum About<'a> {
 impl About<'_> {
     /// Whether this is what the API does at `path`.
     fn is_at(&self, path: &str) -> bool {
+        let Some(path) = decoded(path) else {
+            return false;
+        };
         match self {
             Self::Own(_) => path.starts_with("/account/v1/"),
             Self::New(kind) => path == format!("/admin/v1/{kind}"),
@@ -390,6 +393,19 @@ impl About<'_> {
             Self::Approval(id) => format!("approval of {id}"),
         }
     }
+}
+
+/// A path as the server reads it: `%2D` is as good as `-` there.
+fn decoded(path: &str) -> Option<String> {
+    let mut parts = path.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let (hex, rest) = part.split_at_checked(2)?;
+        let is_hex = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        bytes.push(u8::from_str_radix(hex, 16).ok().filter(|_| is_hex)?);
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// What has changed about an application, for the audit log and in the address of
@@ -513,6 +529,8 @@ struct Memory {
     changes: Tallies<UserId>,
     /// How often each session was used instead of signing in.
     continued: Tallies<String>,
+    /// Those that were used too often, once it is on record.
+    overused: Tallies<String>,
     /// Accounts that each source has switched off.
     switched_off: Tallies<String>,
     /// The last code of each authenticator app.
@@ -615,6 +633,9 @@ impl Mark {
 /// Attempts of the same kind are recorded this often at most, so that nobody can
 /// fill the disk with them, or hide one behind another.
 const ALARM_EVERY_SECS: u64 = 60;
+/// The server looks at an account, and asks right away. Between the two, a role can
+/// end, or an app begins to count. That is nobody's fault.
+const JUST_NOW_SECS: u64 = 60;
 /// More than there are.
 const MOST_KINDS: usize = 200;
 
@@ -656,6 +677,9 @@ pub struct LocalAuthority {
     seen: Seen,
     /// Sign-ins that are complete, and codes that were redeemed.
     used: Seen,
+    /// Challenges that browsers have answered. Whoever has one session can get any
+    /// number of them, so they are apart from the rest as well.
+    answered: Seen,
     /// What applications have said who they are with. Apart from the rest, so
     /// that a busy one keeps nobody from signing in.
     asserted: Seen,
@@ -716,6 +740,7 @@ impl LocalAuthority {
             audit,
             seen: Seen::default(),
             used: Seen::default(),
+            answered: Seen::default(),
             asserted: Seen::default(),
             refreshed: Latest::default(),
             mark: Mutex::default(),
@@ -1375,8 +1400,11 @@ impl LocalAuthority {
             None
         };
         Ok(Checked {
+            // This comes first. If a second factor begins to count right now, it may
+            // be enough, but the server doesn't take one for enough that isn't.
             ticket: self.password_ticket(&user, which, stored, flow, &shown),
             needs_code: self.needs_code(&user, &shown),
+            needs_factor: user.mfa.enabled(self.now()),
             leak: is_current.then(|| self.offer_lookup(&password)).flatten(),
             upgraded,
         })
@@ -1871,7 +1899,7 @@ impl LocalAuthority {
         if self.run.began_after(signed.made) {
             return no("assertion_from_before_the_start");
         }
-        if !self.asserted.first_time(&signed.id, signed.expires, now) {
+        if !self.asserted.first_time(&signed.id, signed.expires, now)? {
             return no("assertion_used_before");
         }
         Ok(Ok(Once {
@@ -1953,8 +1981,12 @@ impl LocalAuthority {
                 .then_some(())
                 .ok_or_else(|| Refusal::Wrong("bad_code".into()))
         })?;
+        if user.mfa.enabled(self.now()) {
+            // Since the password, they have added one, or it has begun to count.
+            return Err(Refusal::Expired);
+        }
         let ticket = Ticket {
-            complete: !user.mfa.enabled(self.now()),
+            complete: true,
             ..next
         };
         Ok(self.seal(TICKET, &ticket))
@@ -2221,7 +2253,7 @@ impl LocalAuthority {
             return Err(Refusal::Expired);
         }
         // One sign-in is for one application, and for one area of the admin API.
-        if !self.used.first_time(&ticket.id, ticket.exp, now) {
+        if !self.used.first_time(&ticket.id, ticket.exp, now)? {
             return Err(Refusal::forbidden("use one sign-in twice"));
         }
         let amr = how(&ticket);
@@ -2363,7 +2395,7 @@ impl LocalAuthority {
         if self.now() > grant.exp || !self.run.counts(&for_code.by, for_code.at) {
             return Err(Refusal::Expired);
         }
-        if !self.used.first_time(&grant.secret, grant.exp, self.now()) {
+        if !self.used.first_time(&grant.secret, grant.exp, self.now())? {
             return Err(Refusal::forbidden("use a code twice"));
         }
         let network = sender.ip.as_deref().and_then(network_of);
@@ -2695,7 +2727,7 @@ impl LocalAuthority {
             || possession.method == "GET"
             || !self
                 .seen
-                .first_time_for(&proof.id, &about.subject(), proof.expires, self.now())
+                .first_time_for(&proof.id, &about.subject(), proof.expires, self.now())?
         {
             return Err(Refusal::forbidden("make something else of a request"));
         }
@@ -2754,9 +2786,7 @@ impl LocalAuthority {
         if self.now().saturating_sub(claims.auth_time) > session {
             return Err(Refusal::Expired);
         }
-        let permission = Permission::parse(permission).expect("built in");
-        let (user, roles, now) = (&caller.user, &caller.roles, self.now());
-        if !rbac::authorize(user, roles, claims.tid, &permission, now).is_allowed() {
+        if !self.may(caller, permission) {
             return Err(Refusal::forbidden("do what an administrator may not do"));
         }
         if let Some(most) = budget {
@@ -2766,6 +2796,39 @@ impl LocalAuthority {
             }
         }
         Ok(())
+    }
+
+    /// Whether `caller` has this built-in permission.
+    fn may(&self, caller: &Caller, permission: &str) -> bool {
+        let permission = Permission::parse(permission).expect("built in");
+        let (user, roles, now) = (&caller.user, &caller.roles, self.now());
+        rbac::authorize(user, roles, user.tenant_id, &permission, now).is_allowed()
+    }
+
+    /// `answer`, without an alarm if whoever makes the change, as the server shows them,
+    /// has lost a role a moment ago.
+    fn unless_over<T>(&self, proof: &Proof, answer: Result<T, Refusal>) -> Result<T, Refusal> {
+        let (Proof::Token(caller)
+        | Proof::Approval {
+            approved_by: caller,
+            ..
+        }) = proof
+        else {
+            return answer;
+        };
+        if !matches!(answer, Err(Refusal::Forbidden(_))) {
+            return answer;
+        }
+        let (user, now) = (&caller.user, self.now());
+        let just_now = now.saturating_sub(JUST_NOW_SECS);
+        let is_gone = |after: Box<User>| {
+            // The number is the time, or more.
+            !user.roles.is_subset(&after.roles) && after.card.serial > just_now
+        };
+        if user.role_has_ended(just_now, now) || self.current(user).is_ok_and(is_gone) {
+            return Err(Refusal::Expired);
+        }
+        answer
     }
 
     /// The caller must hold every permission that `roles` add up to, and still at
@@ -2797,13 +2860,15 @@ impl LocalAuthority {
         let most = self.rules.read().admin_role_max;
         let latest = self.now().saturating_add(most);
         let is_for_admins = |r: &Role| r.id == id && rbac::is_for_admins(r);
-        if most > 0
-            && until.is_none_or(|end| end > latest)
-            && caller.roles.iter().any(is_for_admins)
-        {
-            return Err(Refusal::forbidden("make an administrator for that long"));
+        let is_too_long = |latest: u64| until.is_none_or(|end| end > latest);
+        if most == 0 || !is_too_long(latest) || !caller.roles.iter().any(is_for_admins) {
+            return Ok(());
         }
-        Ok(())
+        if !is_too_long(latest.saturating_add(JUST_NOW_SECS)) {
+            // The clock was set back a moment ago.
+            return Err(Refusal::Outdated);
+        }
+        Err(Refusal::forbidden("make an administrator for that long"))
     }
 
     /// Whether `ticket` is for a password that `user` still has.
@@ -2975,7 +3040,8 @@ impl LocalAuthority {
                     let said = Said::of_user(after, changes, &caller.roles);
                     let said = said.with_source(user, after);
                     self.check_possession(caller, claims, &about, &said)?;
-                    self.may_administrate(user, changes, caller, claims)?;
+                    let may = self.may_administrate(user, changes, caller, claims);
+                    self.unless_over(proof, may)?;
                     if self.rules.read().admin_requires_approval
                         && changes.iter().any(Change::opens_a_door)
                     {
@@ -2996,7 +3062,8 @@ impl LocalAuthority {
                 let said = Said::of_user(after, changes, &caller.roles);
                 let said = said.in_answer_to(&request.change);
                 self.check_possession(caller, claims, &About::Approval(&request.id), &said)?;
-                self.may_administrate(user, changes, caller, claims)?;
+                let may = self.may_administrate(user, changes, caller, claims);
+                self.unless_over(proof, may)?;
                 if request.by == claims.sub {
                     return Err(Refusal::forbidden("have only one administrator"));
                 }
@@ -3076,7 +3143,10 @@ impl LocalAuthority {
                 Change::RecoveryCodesReplaced => otp || changes.contains(&Change::TotpAdded),
                 // Nobody signs in with one that doesn't count yet, so the owner
                 // has no code to show if somebody else has added it.
-                Change::TotpRemoved => otp || !user.mfa.totp_enabled(self.now()),
+                Change::TotpRemoved => {
+                    let just_now = self.now().saturating_sub(JUST_NOW_SECS);
+                    otp || !user.mfa.totp_enabled(just_now)
+                }
                 _ => false,
             };
             if !ok {
@@ -3172,7 +3242,8 @@ impl LocalAuthority {
         };
         let (caller, claims) = self.check_caller(caller)?;
         self.check_possession(&caller, &claims, about, said)?;
-        self.check_admin(&caller, &claims, scope, permission)?;
+        let may = self.check_admin(&caller, &claims, scope, permission);
+        self.unless_over(proof, may)?;
         Ok(caller)
     }
 
@@ -3217,6 +3288,7 @@ impl LocalAuthority {
             // same change to an older version again.
             let before = self.current(&shown)?;
             let is_behind = before != shown;
+            let wanted = is_behind.then(|| after.clone());
             if is_behind {
                 *after = on_top_of(&before, &shown, *after);
             }
@@ -3239,7 +3311,19 @@ impl LocalAuthority {
             // If nobody has used an account, but then somebody does, it stays on.
             takes_away =
                 changes.iter().any(Change::takes_away) && !changes.contains(&Change::Unused);
-            let by = self.may_change(&before, &after, &changes, &proof)?;
+            let by = self.may_change(&before, &after, &changes, &proof);
+            let by = by.map_err(|no| match (&no, wanted) {
+                (Refusal::Forbidden(_), Some(wanted)) if self.was_fine(&shown, &wanted, &proof) => {
+                    Refusal::Outdated
+                }
+                _ => no,
+            })?;
+            if changes.contains(&Change::Password) && !matches!(proof, Proof::Setup) {
+                // Whoever knew the old one is there. What was tried before says nothing
+                // about them any more, and the server has lifted the lockout.
+                let refused = &mut self.memory.lock().refused;
+                refused.retain(|(id, _), _| *id != after.id);
+            }
             if changes.contains(&Change::Enabled) && after.has_left() {
                 // Another system has just said so.
                 return Err(Refusal::Expired);
@@ -3324,6 +3408,18 @@ impl LocalAuthority {
             newest.has_taken_away(&after, &shown);
         }
         Ok(after)
+    }
+
+    /// Whether the server could make this change to the version that it shows. If it
+    /// can't any more, somebody has pressed a button twice, and the first time has
+    /// used up the proof.
+    fn was_fine(&self, shown: &User, wanted: &User, proof: &Proof) -> bool {
+        let is_for_once = matches!(proof, Proof::Ticket { .. } | Proof::Link { .. });
+        let mut after = wanted.clone();
+        after.card = shown.card.clone();
+        records::set_counts_from(shown, &mut after, 0);
+        let changes = records::changes(shown, &after, self.now());
+        is_for_once && changes.is_ok_and(|c| self.may_change(shown, &after, &c, proof).is_ok())
     }
 
     /// What the security contacts should hear if `user` becomes an administrator.
@@ -3411,18 +3507,19 @@ impl LocalAuthority {
         change: Opening,
         proof: Proof,
     ) -> Result<ChangeRequest, Refusal> {
-        let Proof::Token(caller) = proof else {
+        let Proof::Token(caller) = &proof else {
             return Err(Refusal::forbidden("do without an administrator"));
         };
         let user = self.current(&user)?;
         let (now, mut after) = (self.now(), user.clone());
         change.apply(&mut after, now);
         let changes = records::changes(&user, &after, now).map_err(Refusal::forbidden)?;
-        let (caller, claims) = self.check_caller(&caller)?;
+        let (caller, claims) = self.check_caller(caller)?;
         let about = About::Account(user.id, &changes, &caller.roles);
         let said = Said::of_user(&after, &changes, &caller.roles);
         self.check_possession(&caller, &claims, &about, &said)?;
-        self.may_administrate(&user, &changes, &caller, &claims)?;
+        let may = self.may_administrate(&user, &changes, &caller, &claims);
+        self.unless_over(&proof, may)?;
         self.look_out_for_decoys(&user, &claims.sub.to_string())?;
         let asked = Asked {
             id: b64::encode(*random::bytes::<16>()),
@@ -3466,9 +3563,8 @@ impl LocalAuthority {
             if role.tenant_id != tenant
                 || rbac::first_uncovered(user, roles, tenant, wanted, now).is_some()
             {
-                return Err(Refusal::forbidden(
-                    "reach further than an administrator may",
-                ));
+                let too_far = Refusal::forbidden("reach further than an administrator may");
+                return self.unless_over(&proof, Err(too_far));
             }
             // Nobody has this one yet.
             (role.id, role.created_at) = (RoleId::generate(), self.now());
@@ -3492,6 +3588,13 @@ impl LocalAuthority {
             self.check_setup()?;
             None
         } else {
+            if let Some(before) = &before
+                && *before == after
+            {
+                // Somebody has saved it again as it was.
+                self.genuine_client(before)?;
+                return Ok(after);
+            }
             let (scope, permission) = (SCOPE_ADMIN_CLIENTS, builtin::CLIENTS_WRITE);
             let (what, about, said) = match &before {
                 Some(before) => {
@@ -3514,9 +3617,9 @@ impl LocalAuthority {
                 None => {}
                 Some(before) => {
                     self.genuine_client(before)?;
-                    if after.is_trusted() {
-                        let permission = builtin::TRUSTED_CLIENTS_WRITE;
-                        self.administrator(&proof, about, scope, permission)?;
+                    if after.is_trusted() && !self.may(&caller, builtin::TRUSTED_CLIENTS_WRITE) {
+                        let too_far = Refusal::forbidden("do what an administrator may not do");
+                        return self.unless_over(&proof, Err(too_far));
                     }
                 }
             }

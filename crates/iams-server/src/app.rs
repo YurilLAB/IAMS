@@ -94,14 +94,15 @@ impl AppState {
     }
 
     /// Whoever has the store hears that an administrator is at work, and gets
-    /// their token as proof.
-    pub async fn show_at_work(&self, token: &str) {
+    /// their token as proof. Returns whether they find that, too.
+    pub async fn show_at_work(&self, token: &str) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(porter) = &self.porter {
-            porter.show(token).await;
+            return porter.show(token).await;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = token;
+        true
     }
 
     /// Enable per-client rate limiting.

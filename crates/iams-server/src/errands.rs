@@ -200,12 +200,13 @@ impl Client {
     }
 
     /// An administrator is at work, with this token. Without one, nobody gets
-    /// to read whole lists.
-    pub async fn show(&self, token: &str) {
-        let shown: io::Result<()> = self.run("show", &token).await;
-        if let Err(e) = shown {
+    /// to read whole lists. Returns whether the porter sees one, too.
+    pub async fn show(&self, token: &str) -> bool {
+        let shown = self.run("show", &token).await;
+        shown.unwrap_or_else(|e| {
             tracing::error!(error = %e, "cannot say who is at work");
-        }
+            false
+        })
     }
 
     /// Have the security contacts told about accounts that nobody uses. The

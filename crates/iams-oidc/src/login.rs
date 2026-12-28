@@ -822,7 +822,7 @@ impl Provider {
             };
             self.upgrade_hash(&user, new_hash, proof).await?;
         }
-        let beyond = if user.mfa.enabled(now) {
+        let beyond = if user.mfa.enabled(now) || checked.needs_factor {
             Beyond::SecondFactor
         } else if checked.needs_code {
             // The authority goes no further without one.

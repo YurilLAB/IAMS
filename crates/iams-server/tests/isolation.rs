@@ -2337,6 +2337,58 @@ fn one_sign_in_opens_the_next_application_until_somebody_signs_out() {
     assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
 }
 
+/// Anybody can use an old copy of their own cookie as often as they like. The key keeper
+/// ends that at some point, which is no sign of an intruder.
+#[test]
+fn one_cookie_used_again_and_again_is_no_alarm() {
+    let port = free_port();
+    let limits = "session_max_secs = 3600\nrate_limit_per_minute = 100000";
+    let security = format!("{QUICK}\n{limits}");
+    let mut site = Site::new(&format!("app_ports = [{port}]"), &security);
+    site.more = shop(port);
+    let running = site.start();
+    let cookies = |reply: &Reply| -> Vec<String> {
+        let lines = reply.original_head.lines();
+        let set = lines.filter_map(|l| l.strip_prefix("set-cookie: "));
+        let set = set.filter(|c| !c.contains("Max-Age=0"));
+        set.map(|c| c.split(';').next().unwrap().to_string())
+            .collect()
+    };
+    let session = || {
+        let (done, _) = site.type_password("app", "iams:account", "alice", PASSWORD, "");
+        let session = cookies(&done).into_iter();
+        let mut session = session.filter(|c| c.starts_with("iams_session="));
+        session.next_back().expect("a session")
+    };
+    let go_on = |session: &str| {
+        let query = format!(
+            "/authorize?response_type=code&client_id=shop&scope=openid&code_challenge_method=S256\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcb\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        let page = site.send("GET", &query, &format!("cookie: {session}\r\n"), "");
+        if !page.body.contains("Continue as alice") {
+            assert!(page.body.contains("name=\"username\""), "{}", page.body);
+            return false;
+        }
+        let pending = between(&page.body, "name=\"pending\" value=\"", "\"");
+        let flow = cookies(&page).join("; ");
+        let headers = format!("cookie: {flow}; {session}\r\n{FORM}");
+        let form = format!("pending={pending}");
+        let done = site.send("POST", "/login/continue", &headers, &form);
+        done.header("location")
+            .is_some_and(|to| to.contains("code="))
+    };
+    let first = session();
+    let times = (0..150).filter(|_| go_on(&first)).count();
+    assert!((90..=110).contains(&times), "{times}");
+    assert!(go_on(&session()), "after signing in again");
+    running.stop();
+    assert_eq!(site.count("auth.continued", "success"), times + 1);
+    assert_eq!(site.count("session.overused", "denied"), 1);
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}
+
 /// Whoever has stolen the session of an application keeps it until that hears
 /// of the sign-out. An intruder in the server can't hold the message back.
 #[test]

@@ -1391,6 +1391,16 @@ off people who were there only yesterday.
     There is a new record, `system.record_outdated`, for an older version of an account in the
     database. After restoring a backup of the database, restart all instances, as before: until then,
     accounts that have changed since the backup can't be used, and the `security_contacts` get mail.
+60. **`system.keeper_alarm` now means a break-in**, with
+    [two rare exceptions](docs/THREAT_MODEL.md#known-gaps). Until now, people who had done nothing wrong could
+    cause one, and got an error page. These were the ways: adding an authenticator app
+    while signing in with a code from the mail somewhere else; signing in, or removing an app that somebody else
+    had added, in the second in which the app began to count; pressing the button for a new password twice; taking an
+    account back several times in 15 minutes while strangers were locking it; using an old copy of one's own cookie
+    more than 100 times in an hour; and for administrators, saving a setting of an application again as it was, writing
+    an address with `%2D` for `-`, making many changes to applications that use IAMS's own APIs, asking for a list with a
+    token in its last seconds, and working on in the second in which a role that they have for a while ends. If you find
+    such an alarm in an older log, look at what that person was doing before you treat it as a break-in.
 
 ### Connect an application
 
@@ -1540,6 +1550,9 @@ These always take a sign-in of their own:
 A new password, disabling an account, "This wasn't me" and everything else that signs somebody out ends their
 sessions in all browsers at once, at every instance. The audit log has `auth.continued` for each application that was
 opened this way, and `session.refused` when a cookie came from another computer or network.
+Nobody gets into more than 100 applications in an hour with copies of the same cookie. Whoever tries has to sign in,
+and `session.overused` is recorded once and mailed to the `security_contacts`: ask that person, because
+somebody else may have their cookie, or the server.
 `prompt=none` works with a redirect, and in a hidden frame if the application is under the same domain as
 IAMS, like `portal.example.com` for `id.example.com`. In the frame of any other site, browsers send no
 cookies, and the answer is `login_required`.

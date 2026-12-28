@@ -18,7 +18,7 @@ use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, MESSAGES_MISSING, NOT_AS_SHOWN,
-    RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
+    RECORD_OUTDATED, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -124,6 +124,7 @@ fn weight(record: &Record) -> usize {
         TOO_MANY_LEFT,
         ADMINISTRATOR_LEFT,
         "authz.escalation_blocked",
+        SESSION_OVERUSED,
         NOT_AS_SHOWN,
         "oauth.code_replay",
         "attack.methods_added",
@@ -163,6 +164,7 @@ fn subject(worst: &Record) -> String {
         "emergency.used" => "an account for emergencies was used",
         "logout.failed" => "somebody may still be signed in to an application",
         "oauth.refresh_reuse" | "oauth.code_replay" => "a sign-in may have been stolen",
+        SESSION_OVERUSED => "somebody uses one session again and again",
         "authz.escalation_blocked" => "an administrator wanted more than they may have",
         NOT_AS_SHOWN => "somebody may have changed a request on its way",
         "admin.approval_refused" => "an administrator has refused a change",
@@ -375,6 +377,15 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             "A sign-in of account {account} to application {} was used a second time{from}. Two \
              have it, and one of them has stolen it. It was ended.",
             record.actor,
+        ),
+        SESSION_OVERUSED => format!(
+            "The session of account {account} ({:?}) was used more often in an hour than any \
+             browser does{from}. Whoever that is has to sign in now. Somebody may be trying \
+             things out with their own cookie, so ask them. If it wasn't them, somebody else \
+             has the cookie: have them choose a new password, which ends the session, and look \
+             at the computer they use. If this happens to several people, somebody may have \
+             taken over the server.",
+            detail("username"),
         ),
         "admin.approval_refused" => format!(
             "Administrator {} has refused what administrator {} asked for: {} for account \
@@ -950,6 +961,28 @@ mod tests {
         }
         assert!(n.due(after([used("c_1", "192.0.2.2")]), 1002).is_none());
         assert!(n.due(after([used("c_2", "192.0.2.2")]), 1003).is_some());
+    }
+
+    /// Mostly somebody who is trying things out, so it doesn't look like the worst, and
+    /// the text says whom to ask.
+    #[test]
+    fn a_session_that_is_used_again_and_again() {
+        let used = |name: &str| Event {
+            target: Some(format!("{name}'s ID")),
+            source_ip: Some("192.0.2.1".into()),
+            ..event("session.overused").detail("username", name)
+        };
+        let mut n = Notices::default();
+        let (subject, text) = in_words(n.due(after([used("alice")]), 1000).unwrap());
+        assert!(subject.contains("one session again and again"), "{subject}");
+        for word in ["\"alice\"", "alice's ID", "from 192.0.2.1", "ask them"] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        // Whoever goes on with other accounts sends no flood of mail.
+        assert!(n.due(after([used("bob"), used("carol")]), 1010).is_none());
+        let worse = after([used("dave"), event("system.keeper_alarm")]);
+        let (subject, _) = in_words(n.due(worse, 1020).unwrap());
+        assert!(subject.contains("may have been taken over"), "{subject}");
     }
 
     #[test]

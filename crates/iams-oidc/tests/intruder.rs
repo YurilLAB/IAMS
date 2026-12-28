@@ -554,6 +554,13 @@ async fn applications_get_no_more_than_was_registered() {
         request(&changed, "https://evil.example/cb", &["openid"]),
         "use an application it made up"
     );
+    // Not even if nothing about it is to change, which takes nobody's permission.
+    let same = |client: &OAuthClient| {
+        let (before, after) = (Some(client.clone()), client.clone());
+        s.asks().change_client(before, after, Proof::Nothing)
+    };
+    assert_eq!(forbidden(same(&changed)), "use an application it made up");
+    assert_eq!(same(&s.console).unwrap(), s.console);
 }
 
 #[tokio::test]
@@ -2217,6 +2224,32 @@ async fn an_administrators_token_wears_out() {
     assert_eq!(forbidden(disable(&forged, &s)), "make up an access token");
 }
 
+/// An application that may use the APIs of IAMS is worth as much as an administrator, so
+/// changing one takes a permission of its own.
+#[tokio::test]
+async fn an_application_with_rights_takes_another_permission() {
+    let s = site().await;
+    let mut role = s.admin_role.clone();
+    (role.id, role.name) = (RoleId::generate(), "applications".into());
+    role.permissions = permissions(&["iams:clients:*"]);
+    let role = ask(&s.setup).sign_role(role, Proof::Setup).unwrap();
+    let mut user = User::new(s.user.tenant_id, "carl".into(), START);
+    user.password_hash = Some(s.p.hasher.hash(PASSWORD).unwrap());
+    user.roles.insert(role.id);
+    let user = s.signed(user);
+    let change = |by: &User, role: &Role, client: &OAuthClient| {
+        let by = proof(s.caller(by, "iams:admin:clients", &[role]));
+        let mut after = client.clone();
+        after.own_sign_in = !client.own_sign_in;
+        s.asks().change_client(Some(client.clone()), after, by)
+    };
+    let web = s.p.store.client("web").await.unwrap().unwrap();
+    change(&user, &role, &web).unwrap();
+    let refused = forbidden(change(&user, &role, &s.console));
+    assert_eq!(refused, "do what an administrator may not do");
+    change(&s.admin, &s.admin_role, &s.console).unwrap();
+}
+
 #[tokio::test]
 async fn new_accounts_and_applications_come_without_rights() {
     let s = site().await;
@@ -3292,7 +3325,18 @@ async fn what_was_taken_away_stays_away() {
     });
     let call = s.caller(&taken, "iams:admin:users", &all);
     s.change(&taken, proof(roles), |u| u.roles.clear()).unwrap();
-    let changed = s.change(&s.user, proof(call), |u| u.status = UserStatus::Disabled);
+    let change = || {
+        let proof = proof(call.clone());
+        s.change(&s.user, proof, |u| u.status = UserStatus::Disabled)
+    };
+    // For a minute, the server may not have heard of it.
+    assert_eq!(change().unwrap_err(), Refusal::Expired);
+    s.clock.advance(59);
+    assert_eq!(change().unwrap_err(), Refusal::Expired);
+    assert_eq!(s.alarms(), 0);
+    // Every version has a larger number than the one before, so that may be later.
+    s.clock.advance(2);
+    let changed = change();
     assert_eq!(forbidden(changed), "do what an administrator may not do");
 
     // Somebody's app.
@@ -3673,6 +3717,74 @@ async fn a_restart_does_not_bring_back_codes_and_links() {
     assert_eq!(sign_out(&s), Err(Refusal::Expired));
 }
 
+/// Whoever gives their own account a new password again and again gets no more guesses
+/// at the accounts of others, and can't keep the alarm quiet either.
+#[tokio::test]
+async fn a_new_password_ends_nothing_for_others() {
+    let s = site().await;
+    let guess = || s.check(&s.user, Which::Current, "guess").map(drop);
+    let names = ["something new entirely", "something else entirely"];
+    let new_password = |user: &User, now: &str, next: &str| {
+        let link = s.asks().alert_link(user.id, "x".into()).unwrap();
+        s.clock.advance(1);
+        let typed = Typed::Readable(Passwords {
+            password: now.into(),
+            new_password: Some(next.into()),
+        });
+        let (with, by) = (hash::fingerprint(&link), Shown::Link(link.clone()));
+        let account = Box::new(user.clone());
+        let checked = s.asks().check_new_password(account, true, typed, with, by);
+        let checked = checked.unwrap();
+        let proof = Proof::Link {
+            token: link,
+            ticket: Some(checked.ticket),
+        };
+        let done = s.change(user, proof, |u| {
+            u.password_hash = Some(checked.new.unwrap().hash);
+            u.alert_links_after = s.clock.now();
+        });
+        *done.unwrap()
+    };
+    let (mut mallory, mut now) = (s.mallory.clone(), PASSWORD);
+    for n in 0..20 {
+        assert!(matches!(guess(), Err(Refusal::Wrong(_))), "{n}");
+        if n % 5 == 4 {
+            let next = names[n / 5 % 2];
+            mallory = new_password(&mallory, now, next);
+            now = next;
+        }
+    }
+    assert_eq!(s.alarms(), 0);
+    assert_eq!(forbidden(guess()), "guess a password or code");
+}
+
+/// An authenticator app that has begun to count can be removed without a code for a
+/// moment, in case the server has not noticed yet. No longer than that.
+#[tokio::test]
+async fn an_app_that_counts_is_not_removed_without_a_code() {
+    let s = site().await;
+    let from = START + 120;
+    let mut user = s.mallory.clone();
+    user.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: s.sealed_seed(user.id, &totp::generate_secret()),
+        last_used_step: None,
+        enrolled_at: START,
+        counts_from: from,
+    });
+    let user = s.h.signed(user);
+    let token = s.caller(&user, "iams:account", &[]);
+    let remove = |at: u64| {
+        s.clock.set(at);
+        let proof = Proof::Token(Box::new(token.clone()));
+        s.change(&user, proof, |u| u.mfa.totp = None).map(drop)
+    };
+    for late in [60, 61, 200] {
+        let refused = forbidden(remove(from + late));
+        assert_eq!(refused, "change an account without the owner", "{late}");
+    }
+    assert_eq!(remove(from + 59), Ok(()));
+}
+
 /// Somebody in the server has caught a refresh token on its way, and doesn't
 /// tell the store that it was used.
 #[tokio::test]
@@ -3853,12 +3965,18 @@ async fn a_code_from_the_mail_is_for_one_sign_in() {
     // It is no way around a second factor.
     let (alice, _) = s.with_totp().await;
     let asked = wait(&s.password(&alice, FLOW), &alice, FLOW).unwrap();
+    // Somebody may have added one while the code was on its way, so asking is no alarm.
+    // There is nothing to go on with, though, not even with the right code.
     let user = Box::new(alice.clone());
-    let done = s
-        .asks()
-        .check_mail_code(user, asked.code.to_string(), asked.ticket, FLOW.into());
-    let done = tokens_for(&s, &done.unwrap(), &alice, "iams:account");
-    assert_eq!(forbidden(done), "skip the second factor");
+    let done = s.asks().check_mail_code(
+        user,
+        asked.code.to_string(),
+        asked.ticket.clone(),
+        FLOW.into(),
+    );
+    assert_eq!(done, Err(Refusal::Expired));
+    let done = tokens_for(&s, &asked.ticket, &alice, "iams:account");
+    assert_eq!(forbidden(done), "skip the code from the mail");
 }
 
 /// Whether a browser is new, and what follows from that, is not for the server to
@@ -4160,9 +4278,19 @@ async fn who_is_an_administrator_until_tonight_is_none_tomorrow() {
     };
     let made_up = s.change(&s.mallory, proof(caller(&longer)), own_mail);
     forbidden(made_up);
-    let late = s.caller(&temp, "iams:admin:users", &all);
-    let late = s.change(&s.mallory, proof(late), own_mail);
-    assert_eq!(forbidden(late), "do what an administrator may not do");
+    // An honest server may have looked a second before the end. That is no alarm for a
+    // minute, and it is of no use either.
+    let late = |s: &Site| {
+        let late = s.caller(&temp, "iams:admin:users", &all);
+        s.change(&s.mallory, proof(late), own_mail)
+    };
+    let alarms = s.alarms();
+    assert_eq!(late(&s).unwrap_err(), Refusal::Expired);
+    s.clock.advance(59);
+    assert_eq!(late(&s).unwrap_err(), Refusal::Expired);
+    assert_eq!(s.alarms(), alarms);
+    s.clock.advance(1);
+    assert_eq!(forbidden(late(&s)), "do what an administrator may not do");
 
     // With a limit, nobody becomes an administrator for longer than that.
     s.h.p.config.admin_role_max = 4 * 3600;
@@ -4173,11 +4301,17 @@ async fn who_is_an_administrator_until_tonight_is_none_tomorrow() {
         let id = role.id;
         s.change(&s.user, proof(caller), |u| u.give_role(id, until))
     };
-    for until in [None, Some(now + 4 * 3600 + 1)] {
+    let most = now + 4 * 3600;
+    for until in [None, Some(most + 61)] {
         let refused = by_root(&s, &s.helpdesk_role, until);
         assert_eq!(forbidden(refused), "make an administrator for that long");
     }
-    by_root(&s, &s.helpdesk_role, Some(now + 4 * 3600)).unwrap();
+    // The clock may have been set back since an honest server has looked at it.
+    for late in [1, 60] {
+        let refused = by_root(&s, &s.helpdesk_role, Some(most + late));
+        assert_eq!(refused.unwrap_err(), Refusal::Outdated);
+    }
+    by_root(&s, &s.helpdesk_role, Some(most)).unwrap();
 }
 
 fn hr(tenant: TenantId, token: &str) -> Source {
