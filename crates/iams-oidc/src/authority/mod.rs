@@ -926,6 +926,10 @@ questions! {
     /// How many instances there are, as far as this one knows.
     Instances = count_instances() -> usize;
 
+    /// Whether there was an alarm, here or in another instance, that nobody has looked
+    /// into.
+    OpenAlarm = has_open_alarm() -> bool;
+
     /// Something for this application, by which it knows that the user was
     /// signed out a moment ago (see [`crate::logout`]), if only in one session.
     LogoutToken = logout_token(

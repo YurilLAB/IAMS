@@ -5003,7 +5003,7 @@ fn create_as_helen(site: &Site, name: &str) -> Reply {
 }
 
 /// What the key keeper writes if it has just noticed somebody. IAMS is not running.
-fn an_alarm_was_the_last_thing(site: &Site) {
+fn there_was_an_alarm(site: &Site, at: u64) {
     let path = site.data().join("audit.jsonl");
     let secrets = keystore::load_secrets(&site.data(), &MasterKeyFrom::Folder).unwrap();
     let (_, all) = iams_audit::verify_jsonl(&secrets.audit_key, &path).unwrap();
@@ -5011,7 +5011,66 @@ fn an_alarm_was_the_last_thing(site: &Site) {
     let log = AuditLog::new(secrets.audit_key, Box::new(sink), all.last.as_ref());
     let alarm = Event::new("system", "system.keeper_alarm", Outcome::Denied);
     let alarm = alarm.detail("tried_to", "read the keys");
-    log.record(now(), alarm).unwrap();
+    log.record(at, alarm).unwrap();
+}
+
+/// The first mail has got lost in somebody's holidays.
+#[test]
+fn an_alarm_that_nobody_looks_into_is_told_again() {
+    let (smtp, inbox) = mail_server();
+    let port = free_port();
+    let sections = format!(
+        "{QUICK}\n{}security_contacts = [\"it@acme.example\"]\n\n\
+         [metrics]\nbind = \"127.0.0.1:{port}\"\n",
+        email(smtp)
+    );
+    let mut site = Site::new("", &sections);
+    let is_open = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let ask = "GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n";
+        stream.write_all(ask.as_bytes()).unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).unwrap();
+        let line = page
+            .lines()
+            .find_map(|l| l.strip_prefix("iams_alarm_open "));
+        line.unwrap().to_string()
+    };
+    let running = site.start();
+    assert_eq!(is_open(), "0");
+    running.stop();
+    there_was_an_alarm(&site, now() - 25 * 3600);
+    let reminders = || site.count("system.keeper_alarm_open", "denied");
+    for _ in 0..2 {
+        let running = site.start();
+        assert_eq!(is_open(), "1");
+        wait_for("reminder", || (reminders() == 1).then_some(()));
+        // It asks every five seconds.
+        std::thread::sleep(Duration::from_secs(6));
+        running.stop();
+        assert_eq!(reminders(), 1);
+    }
+    let mails = || {
+        let inbox = inbox.lock().unwrap();
+        let mails = inbox.iter().map(|m| m.replace("=\n", ""));
+        let about = mails.filter(|m| m.contains("Nobody has said since then"));
+        about.collect::<Vec<_>>()
+    };
+    let [mail] = &mails()[..] else {
+        panic!("{:?}", mails());
+    };
+    for words in ["read the keys", "alarms_since", "nobody has looked into"] {
+        assert!(mail.contains(words), "{words}: {mail}");
+    }
+
+    // Somebody has, and another day passes.
+    site.sections = sections.replace(
+        QUICK,
+        &format!("{QUICK}\nalarms_since = \"{}\"", from_now_on()),
+    );
+    let running = site.start();
+    assert_eq!(is_open(), "0");
+    running.stop();
 }
 
 /// Somebody had got into the server, and it was started again. Until some hours have
@@ -5024,7 +5083,7 @@ fn a_restart_does_not_end_what_an_alarm_holds_up() {
     let made = create_as_helen(&site, "one");
     assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
     running.stop();
-    an_alarm_was_the_last_thing(&site);
+    there_was_an_alarm(&site, now());
     for _ in 0..2 {
         let running = site.start();
         let refused = create_as_helen(&site, "two");
@@ -5068,7 +5127,7 @@ fn an_alarm_at_one_server_counts_at_the_other() {
     let made = create_as_helen(&two, "one");
     assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
 
-    an_alarm_was_the_last_thing(&one);
+    there_was_an_alarm(&one, now());
     let first = one.start();
     let heard = || two.count("system.keeper_alarm_elsewhere", "denied");
     wait_for("word of it", || (heard() == 1).then_some(()));

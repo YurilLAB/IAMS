@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use iams_audit::{Event, Outcome, Record};
 use serde::{Deserialize, Serialize};
 
-use crate::defence::{ALARM, ALARM_ELSEWHERE};
+use crate::defence::{ALARM, ALARM_ELSEWHERE, ALARM_OPEN};
 
 /// Alarms of the same kind are recorded this often at most, so that nobody can fill
 /// the disk with them, or hide one behind another. In the same way, others hear of
@@ -37,6 +37,10 @@ const NEWS_SECS: u64 = 60 * 60;
 const MOST_HEARD: usize = 50_000;
 /// Whatever was recorded so shortly before a start may not have been told.
 const LAST_SECS: u64 = 60 * 60;
+/// How often somebody hears again of an alarm that nobody has looked into.
+const REMIND_EVERY_SECS: u64 = 24 * 60 * 60;
+/// Whoever hasn't by then has decided not to.
+const MOST_REMINDERS: usize = 7;
 /// Of what somebody tried, for others.
 const LONGEST_ATTEMPT: usize = 200;
 
@@ -117,7 +121,9 @@ pub(super) struct Alarms {
     /// What was tried, and when that will be recorded again.
     next: HashMap<String, u64>,
     /// The last one that holds something up, here or elsewhere.
-    last: Option<u64>,
+    last: Option<Alarm>,
+    /// When somebody was reminded of that one.
+    reminded: Vec<u64>,
     /// The last one of these from here.
     here: Option<Alarm>,
     /// For the others.
@@ -133,11 +139,14 @@ impl Alarms {
     pub(super) fn on_record(log: &[Record], now: u64) -> Self {
         let mut alarms = Self::default();
         for record in log {
+            if record.action == ALARM_OPEN {
+                alarms.reminded.push(record.ts);
+            }
             let is_ours = Alarm::of(record);
             let Some(alarm) = is_ours.clone().or_else(|| Alarm::elsewhere(record)) else {
                 continue;
             };
-            alarms.holds_from(alarm.at, now);
+            alarms.holds_from(&alarm, now);
             if is_ours.is_some() {
                 alarms.here = is_ours.clone();
             }
@@ -153,16 +162,24 @@ impl Alarms {
     }
 
     /// The clock may have been wrong at the time.
-    fn holds_from(&mut self, at: u64, now: u64) {
-        self.last = self.last.max(Some(at.min(now)));
+    fn holds_from(&mut self, alarm: &Alarm, now: u64) {
+        let at = alarm.at.min(now);
+        if self.last.as_ref().is_none_or(|last| last.at < at) {
+            self.last = Some(Alarm {
+                at,
+                ..alarm.clone()
+            });
+            self.reminded.clear();
+        }
     }
 
     /// Somebody has tried this. Whether it is time to record it, which happens
     /// next.
     pub(super) fn rings(&mut self, tried_to: &str, now: u64) -> bool {
         if holds(tried_to) {
-            self.holds_from(now, now);
-            self.here = Some(Alarm::new(now, tried_to));
+            let alarm = Alarm::new(now, tried_to);
+            self.holds_from(&alarm, now);
+            self.here = Some(alarm);
         }
         self.is_news(tried_to, now)
     }
@@ -214,7 +231,7 @@ impl Alarms {
         {
             return None;
         }
-        self.holds_from(alarm.at, now);
+        self.holds_from(&alarm, now);
         let event = alarm.event();
         self.heard.insert(alarm);
         Some(event)
@@ -225,9 +242,37 @@ impl Alarms {
         self.here.as_ref().filter(|a| a.at >= rules.since)
     }
 
+    /// The last one from anywhere, if nobody has looked into it.
+    pub(super) fn open(&self, rules: HoldRules) -> Option<&Alarm> {
+        self.last.as_ref().filter(|a| a.at >= rules.since)
+    }
+
+    /// Something for the audit log if it is time to say again that nobody has. Once it is
+    /// there, see [`Self::has_reminded`].
+    pub(super) fn reminds(&self, rules: HoldRules, now: u64) -> Option<Event> {
+        let open = self.open(rules)?;
+        let last = self.reminded.last().copied().unwrap_or(open.at);
+        if self.reminded.len() >= MOST_REMINDERS || now < last.saturating_add(REMIND_EVERY_SECS) {
+            return None;
+        }
+        let is_ours = self.here.as_ref().is_some_and(|here| here.at == open.at);
+        let event = Event::new("system", ALARM_OPEN, Outcome::Denied)
+            .detail("tried_to", &open.tried_to)
+            .detail("at", open.at);
+        Some(if is_ours {
+            event
+        } else {
+            event.detail("elsewhere", true)
+        })
+    }
+
+    pub(super) fn has_reminded(&mut self, now: u64) {
+        self.reminded.push(now);
+    }
+
     /// Until when administrators can't open a door, if they can't.
     pub(super) fn held_until(&self, rules: HoldRules, now: u64) -> Option<u64> {
-        let last = self.last.filter(|at| *at >= rules.since)?;
+        let last = self.open(rules)?.at;
         // If the clock was set back, nobody has to wait until it is there again.
         is_near(last, now, rules.secs).then(|| last.saturating_add(rules.secs))
     }
@@ -285,6 +330,11 @@ mod tests {
         // Not even one that is not recorded any more is without effect.
         assert!(!alarms.rings("read the keys", NOW + 59));
         assert_eq!(alarms.held_until(RULES, end), Some(end + 59));
+        // Another instance had one before that, and says so late.
+        let earlier = Alarm::new(NOW + 30, "write to the store");
+        assert!(alarms.hear(earlier, RULES, NOW + 60).is_some());
+        assert_eq!(alarms.held_until(RULES, NOW + 60), Some(end + 59));
+        assert_eq!(alarms.open(RULES).unwrap().tried_to, "read the keys");
     }
 
     #[test]
@@ -313,7 +363,64 @@ mod tests {
         assert_eq!(alarms.held_until(RULES, NOW), None);
     }
 
-    /// If the clock was wrong, nobody waits for years.
+    /// One mail is easily missed.
+    #[test]
+    fn it_says_every_day_that_nobody_has_looked_into_it() {
+        const DAY: u64 = 24 * HOUR;
+        let mut alarms = Alarms::default();
+        assert_eq!(alarms.reminds(RULES, NOW), None);
+        alarms.rings("guess a password or code", NOW);
+        assert_eq!(alarms.reminds(RULES, NOW + DAY), None);
+        alarms.rings("read the keys", NOW);
+        // As in the audit log, where a restart finds it.
+        let ours = Event::new("system", ALARM, Outcome::Denied).detail("tried_to", "read the keys");
+        let mut on_record = vec![(NOW, ours.clone())];
+        for day in 1..=7 {
+            let now = NOW + day * DAY;
+            let restarted = Alarms::on_record(&log(on_record.clone()), now);
+            for alarms in [&alarms, &restarted] {
+                assert_eq!(alarms.reminds(RULES, now - 1), None, "{day}");
+                assert!(alarms.reminds(OFF, now).is_some(), "without a hold as well");
+                let looked = HoldRules {
+                    since: NOW + 1,
+                    ..RULES
+                };
+                assert_eq!(alarms.reminds(looked, now), None);
+            }
+            let event = alarms.reminds(RULES, now).unwrap();
+            assert_eq!(restarted.reminds(RULES, now), Some(event.clone()));
+            assert_eq!(event.details["tried_to"], "read the keys");
+            assert_eq!(event.details["at"], NOW.to_string());
+            assert!(!event.details.contains_key("elsewhere"));
+            alarms.has_reminded(now);
+            on_record.push((now, event));
+        }
+        // That is enough.
+        let much_later = NOW + 99 * DAY;
+        let restarted = Alarms::on_record(&log(on_record.clone()), much_later);
+        assert_eq!(alarms.reminds(RULES, much_later), None);
+        assert_eq!(restarted.reminds(RULES, much_later), None);
+        assert!(restarted.open(RULES).is_some());
+
+        // Until there is another one, from wherever.
+        let last = Alarm::new(much_later, "read them again");
+        alarms.hear(last.clone(), RULES, much_later).unwrap();
+        on_record.push((much_later, last.event()));
+        let now = much_later + DAY;
+        let restarted = Alarms::on_record(&log(on_record), now);
+        for alarms in [&alarms, &restarted] {
+            assert_eq!(alarms.reminds(RULES, now - 1), None);
+            let event = alarms.reminds(RULES, now).unwrap();
+            assert_eq!(event.details["tried_to"], "read them again");
+            assert_eq!(event.details["elsewhere"], "true");
+        }
+        // IAMS was switched off for some days: once, and not for each of them.
+        let mut restarted = Alarms::on_record(&log([(NOW, ours)]), NOW + 5 * DAY);
+        assert!(restarted.reminds(RULES, NOW + 5 * DAY).is_some());
+        restarted.has_reminded(NOW + 5 * DAY);
+        assert_eq!(restarted.reminds(RULES, NOW + 6 * DAY - 1), None);
+    }
+
     /// An instance that ends after an alarm stays that way, for its own alarms only.
     #[test]
     fn it_stays_open_until_somebody_has_looked_into_it() {

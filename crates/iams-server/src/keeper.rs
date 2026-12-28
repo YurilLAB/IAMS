@@ -44,8 +44,8 @@ use iams_oidc::authority::{
     Signed, StoreList,
 };
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS,
-    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
+    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, ALARM_OPEN,
+    APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
     AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED,
     BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, LET_IN,
     LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED,
@@ -102,13 +102,14 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 37] = [
+const NOT_FOR_THE_SERVER: [&str; 38] = [
     ACCOUNT_ENABLED,
     "system.stop",
     FRONT_CONNECTED,
     FRONT_GONE,
     FRONT_REFUSED,
     ALARM_ELSEWHERE,
+    ALARM_OPEN,
     BACKUP_MADE,
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
@@ -1515,6 +1516,7 @@ mod tests {
             "system.let_in",
             "system.long_silence",
             "system.master_key_replaced",
+            "system.keeper_alarm_open",
             "system.messages_missing",
             "system.record_outdated",
             "system.records_found",

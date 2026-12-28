@@ -1294,6 +1294,8 @@ pub const TAKEN_BACK: &str = "system.taken_back";
 pub const ALARM: &str = "system.keeper_alarm";
 /// That of another instance has.
 pub const ALARM_ELSEWHERE: &str = "system.keeper_alarm_elsewhere";
+/// Nobody has looked into one of these for a day.
+pub const ALARM_OPEN: &str = "system.keeper_alarm_open";
 
 /// A machine that answers the internet for this one has connected.
 pub const FRONT_CONNECTED: &str = "front.connected";
@@ -1353,6 +1355,7 @@ pub const NOTABLE: &[&str] = &[
     "oauth.refresh_reuse",
     ALARM,
     ALARM_ELSEWHERE,
+    ALARM_OPEN,
     "system.record_missing",
     RECORD_OUTDATED,
     "system.record_refused",

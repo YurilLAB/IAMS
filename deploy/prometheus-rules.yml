@@ -63,6 +63,12 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."
+      - alert: IamsAlarmOpen
+        expr: iams_alarm_open > 0
+        for: 1h
+        labels: { severity: critical }
+        annotations:
+          summary: "IAMS at {{ $labels.instance }} has had an alarm that nobody has looked into. Set alarms_since once somebody has."
       - alert: IamsNewPower
         # Somebody should know why.
         expr: >-

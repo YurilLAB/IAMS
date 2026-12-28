@@ -17,11 +17,12 @@ use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
-    ALARM_ELSEWHERE, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
-    AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
-    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED,
-    LET_IN, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE,
-    SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
+    ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN,
+    AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN,
+    AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS,
+    FRONT_REFUSED, LET_IN, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED,
+    RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT,
+    is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -109,7 +110,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 44] = [
+const BY_WEIGHT: [&str; 45] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -152,6 +153,7 @@ const BY_WEIGHT: [&str; 44] = [
     AUDIT_LOG_TOUCHED,
     AUDIT_LOG_DIFFERS,
     AUDIT_LOG_CUT,
+    ALARM_OPEN,
     ALARM_ELSEWHERE,
     ALARM,
 ];
@@ -170,6 +172,7 @@ fn subject(worst: &Record) -> String {
     let what = match worst.action.as_str() {
         ALARM => "the server may have been taken over",
         ALARM_ELSEWHERE => "the server of another instance may have been taken over",
+        ALARM_OPEN => "nobody has looked into an alarm yet",
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
         ACCOUNT_ENABLED => "an account was enabled at the machine",
@@ -689,6 +692,19 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             detail("tried_to"),
             date("at"),
         ),
+        ALARM_OPEN => format!(
+            "On {}, the server{} tried to {}, which it never does by itself. Nobody has said since \
+             then that they have looked into it, so somebody may still be in there. Disconnect it \
+             from the network until you know, and see \"After a break-in\" in the README. Then set \
+             alarms_since in the configuration file to a later time, also if it was nothing: that \
+             ends these messages.",
+            date("at"),
+            match detail("elsewhere").as_str() {
+                "true" => " of another instance",
+                _ => "",
+            },
+            detail("tried_to"),
+        ),
         other => other.to_string(),
     }
 }
@@ -1193,6 +1209,15 @@ mod tests {
         for words in ["read the keys", "15 January 2027", "disconnect that one"] {
             assert!(text.contains(words), "{words}: {text}");
         }
+        let open = alarm(ALARM_OPEN).detail("at", 1_800_000_000);
+        let (subject, text) = in_words(after([open.clone()]));
+        assert!(subject.contains("nobody has looked into"), "{subject}");
+        for words in ["read the keys", "15 January 2027", "alarms_since"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+        assert!(!text.contains("another instance"), "{text}");
+        let (_, text) = in_words(after([open.detail("elsewhere", true)]));
+        assert!(text.contains("the server of another instance"), "{text}");
     }
 
     #[test]

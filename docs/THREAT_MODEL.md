@@ -271,6 +271,7 @@ most, so one entry can stand for many attempts.
 For 4 hours after an alarm (`alarm_hold_secs`), the keeper signs nothing that would let somebody in, for
 no administrator and at no instance, however many sign-ins of administrators the
 intruder has caught. The kinds of alarm that can have another reason are left out (see below).
+If nobody says that they have looked into it, the `security_contacts` hear of it again every day for a week.
 With `stop_after_alarm`, the instance ends instead: the keeper hangs up on the server and kills it,
 and doesn't answer the next one either until somebody has looked into it.
 

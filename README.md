@@ -567,7 +567,11 @@ restart IAMS at every instance. Those that come later count:
 alarms_since = "2026-12-28T09:00:00+11:00"   # now
 ```
 
-It doesn't stop somebody who never sets off an alarm, so look at `record.signed`
+Until then, the `security_contacts` get another mail once a day, seven in all (`system.keeper_alarm_open`),
+and `iams_alarm_open` is 1 among the [numbers for a monitoring system](#let-a-monitoring-system-watch). So set it also if
+it was a false alarm. Each instance that knows of the alarm sends its own.
+
+The hold doesn't stop somebody who never sets off an alarm, so look at `record.signed`
 from before it as well.
 
 If you have several instances, or would rather have no IAMS for a while than one that belongs to
@@ -1060,8 +1064,8 @@ send. The numbers would tell attackers whether they have been noticed. On `127.0
 The token is sent as it is, so keep this address inside your own network.
 
 [deploy/prometheus-rules.yml](deploy/prometheus-rules.yml) has alarms for the server or its store not
-answering, an attack, somebody using a decoy or a stolen token, a new administrator, mail that
-doesn't go out, an instance that the others don't hear any more, an audit log that doesn't get to its
+answering, an attack, somebody using a decoy or a stolen token, an alarm that nobody has looked
+into, a new administrator, mail that doesn't go out, an instance that the others don't hear any more, an audit log that doesn't get to its
 collector, and **an audit log with fewer records than before**. To use it, call the job
 `iams`.
 
@@ -1071,6 +1075,7 @@ collector, and **an audit log with fewer records than before**. To use it, call 
 | `iams_audit_log_records` | Records in the audit log. Nothing ever removes one |
 | `iams_audit_log_waiting`, `iams_audit_log_outside_timestamp_seconds` | How many records the [collector](#keep-the-audit-log-where-an-intruder-cant-reach-it) hasn't confirmed, and when it last had all of them. Only there if you have one |
 | `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](#when-somebody-attacks) right now |
+| `iams_alarm_open` | 1 if there was an [alarm of the key keeper](#after-an-alarm-nobody-new-gets-in), here or at another instance, that nobody has looked into |
 | `iams_store_up` | Whether the store answers |
 | `iams_instances` | How many instances with the same database this one hears of, with itself |
 | `iams_connections`, `iams_connections_max` | Open connections, by listener |
@@ -2018,6 +2023,8 @@ off people who were there only yesterday.
     also has `record.signed` now for what `iams enable-account` does.
 71. [`stop_after_alarm`](#after-an-alarm-nobody-new-gets-in) takes an instance with an alarm out of service. If you switch
     it on, IAMS also refuses to start if there was one in the past that you haven't looked into, with `alarms_since`.
+72. **An alarm of the key keeper that nobody has looked into comes back as a mail once a day**, seven times. That goes for
+    an old one from before the update, too. Look into it, and set `alarms_since`.
 
 ### Connect an application
 

@@ -72,6 +72,9 @@ The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
   `alarm_hold_secs` have passed. It checks everything else first, so nobody hears of the hold
   who couldn't make the change anyway. When it starts, it takes the last alarm from the audit log. With several instances,
   alarms go along with the messages between the keepers, one a minute at most.
+- Whoever asks for notices, every five seconds, also has the keeper look whether the last alarm is more
+  than a day old and nobody has set `alarms_since`. Then it records `system.keeper_alarm_open`, which goes out
+  like every notice. How often it has done so since that alarm is in the audit log, so a restart changes nothing.
 - With `stop_after_alarm`, the keeper shuts its lines to the server before it answers the question that
   set off the alarm, records `system.stop`, and kills the server: it opened a handle (pidfd) for that before
   it was confined, and may send nothing but this signal, to nobody else. The porter notices that the server is gone,

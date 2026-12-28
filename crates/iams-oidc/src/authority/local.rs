@@ -1952,7 +1952,24 @@ impl LocalAuthority {
     }
 
     pub(super) fn notices(&self) -> Result<Vec<iams_audit::Bundle>, Refusal> {
+        self.remind();
         Ok(self.audit.take_bundles())
+    }
+
+    /// Whether there was an alarm that nobody has looked into.
+    pub(super) fn has_open_alarm(&self) -> Result<bool, Refusal> {
+        let rules = self.rules.read().hold;
+        Ok(self.memory.lock().alarms.open(rules).is_some())
+    }
+
+    /// Say so again if it is time. There is somebody who asks every few seconds.
+    fn remind(&self) {
+        let (rules, now) = (self.rules.read().hold, self.now());
+        let event = self.memory.lock().alarms.reminds(rules, now);
+        // If it can't be recorded, nobody hears of it, and it is still time.
+        if event.is_some_and(|event| self.record(event).is_ok()) {
+            self.memory.lock().alarms.has_reminded(now);
+        }
     }
 
     /// Only about people who have been signed out, or whoever has taken over the

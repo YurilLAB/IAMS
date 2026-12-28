@@ -21,7 +21,7 @@ use axum::routing::get;
 use iams_audit::{Outcome, Tally};
 use iams_crypto::b64;
 use iams_crypto::hash::{ct_eq, sha256};
-use iams_oidc::authority::OutsideLog;
+use iams_oidc::authority::{OutsideLog, Refusal};
 use iams_oidc::defence::NOTABLE;
 use parking_lot::Mutex;
 
@@ -142,15 +142,18 @@ pub async fn page(s: &Shared) -> String {
 
     // If it doesn't answer, this server is about to end.
     let authority = p.authority.clone();
-    let ask = move || (authority.tally(), authority.count_instances());
-    if let Ok((
-        Ok(Tally {
+    let ask = move || {
+        let (tally, instances) = (authority.tally(), authority.count_instances());
+        Ok::<_, Refusal>((tally?, instances?, authority.has_open_alarm()?))
+    };
+    if let Ok(Ok((tally, instances, is_open))) = tokio::task::spawn_blocking(ask).await {
+        let Tally {
             records,
             since_start,
-        }),
-        Ok(instances),
-    )) = tokio::task::spawn_blocking(ask).await
-    {
+        } = tally;
+        let help = "Whether there was an alarm of the key keeper that nobody has looked into. \
+                    Set security.alarms_since once somebody has.";
+        page.one("iams_alarm_open", "gauge", help, u8::from(is_open));
         let help = "Instances of IAMS that this one hears of, with itself.";
         page.one("iams_instances", "gauge", help, instances);
         let help = "Records in the audit log. If there are ever fewer, somebody has cut it off.";
