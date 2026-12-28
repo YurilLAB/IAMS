@@ -230,28 +230,22 @@ struct Sifted {
 }
 
 fn sift(backup: &Backup, since: Option<u64>) -> Sifted {
+    let mut contents = backup.genuine();
     let suspects = since.map_or_else(Vec::new, |since| {
-        backup.history().signed_since(since, &backup.contents)
+        backup.history().signed_since(since, &contents)
     });
     let of = |kind| -> BTreeSet<String> {
         let all = suspects.iter().filter(|f| f.kind == kind);
         all.map(|f| f.id.clone()).collect()
     };
     let (roles, clients) = (of(Kind::Role), of(Kind::Application));
-    let key = backup.secrets.records.verifying_key();
-    let mut contents = backup.contents.clone();
     let count = |c: &Contents| c.users.len() + c.roles.len() + c.clients.len();
-    let all = count(&contents);
-    contents.users.retain(|u| is_genuine(key, u));
-    let is_right = |id: String, suspects: &BTreeSet<String>| !suspects.contains(&id);
     contents
         .roles
-        .retain(|r| is_genuine(key, r) && is_right(r.id.to_string(), &roles));
-    contents
-        .clients
-        .retain(|c| is_genuine(key, c) && is_right(c.client_id.clone(), &clients));
+        .retain(|r| !roles.contains(&r.id.to_string()));
+    contents.clients.retain(|c| !clients.contains(&c.client_id));
     Sifted {
-        left_out: all - count(&contents),
+        left_out: count(&backup.contents) - count(&contents),
         off: of(Kind::Account),
         contents,
     }

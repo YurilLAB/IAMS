@@ -14,7 +14,7 @@
 //!
 //! Who is signed in is not in there. Whoever restores a backup ends all of that.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ use iams_core::{Clock, Contents, Portable, SystemClock, rbac};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::{b64, hash, random};
 use iams_oidc::authority::compared::{Difference, Finding, History};
-use iams_oidc::authority::records::is_genuine;
+use iams_oidc::authority::records::{genuine_in, is_genuine};
 use iams_oidc::authority::{BACKUP_MADE, BackupMade};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -189,7 +189,7 @@ pub async fn make(
     let mut backup = Backup::read(&unlocked, &locked)?;
     backup.unreadable = contents.unreadable;
     let mut says = backup.describe_contents(&zone);
-    says.push_str(&backup.describe_problems(now, &zone));
+    says.push_str(&backup.describe_problems(None, now, &zone));
 
     let path = if to.is_dir() {
         to.join(file_name(now))
@@ -496,6 +496,11 @@ impl Backup {
         made.any(|r| r.target.as_deref() == Some(&*self.digest))
     }
 
+    /// The contents without what IAMS has not written.
+    fn genuine(&self) -> Contents {
+        genuine_in(self.secrets.records.verifying_key(), self.contents.clone())
+    }
+
     /// Accounts, roles and applications that IAMS has not written. They count for
     /// nothing, there as here.
     fn foreign(&self) -> Vec<String> {
@@ -520,7 +525,7 @@ impl Backup {
     pub fn describe(&self, since: Option<u64>, now: u64, zone: &TimeZone) -> String {
         let mut says = self.describe_origin(now, zone);
         says.push_str(&self.describe_contents(zone));
-        says.push_str(&self.describe_problems(now, zone));
+        says.push_str(&self.describe_problems(since, now, zone));
         says.push_str(&self.describe_changes(since, zone));
         says
     }
@@ -615,7 +620,7 @@ impl Backup {
     }
 
     /// What was wrong before the backup was made, or since.
-    fn describe_problems(&self, now: u64, zone: &TimeZone) -> String {
+    fn describe_problems(&self, since: Option<u64>, now: u64, zone: &TimeZone) -> String {
         let mut says = String::new();
         let foreign = self.foreign();
         if !foreign.is_empty() {
@@ -661,6 +666,51 @@ impl Backup {
                 older.len(),
             );
             self.list(&mut says, &older, zone);
+        }
+        let (genuine, history) = (self.genuine(), self.history());
+        let unexplained = history.unexplained(&genuine, None);
+        if !unexplained.is_empty() {
+            // That is so every day if there are several instances.
+            let (word, who) = match self.others.is_empty() && history.has_company() {
+                true => ("not certain: ", "Another instance has, or"),
+                false => ("warning:     ", "If there is no other instance,"),
+            };
+            let _ = writeln!(
+                says,
+                "{word} {} are signed with the master key, but the log doesn't say that IAMS has \
+                 signed them. {who} somebody else who has the master key, and then it has to be \
+                 replaced. (A machine that loses power can lose the last lines of the log as well.) \
+                 `iams backup check` can tell if it gets the logs of all instances with --log: {}",
+                unexplained.len(),
+                names(unexplained.iter().map(called)),
+            );
+        }
+        if let Some(since) = since {
+            let suspects = history.unexplained(&genuine, Some(since));
+            let suspects: BTreeSet<_> = suspects.iter().map(|f| (f.kind, &*f.id)).collect();
+            let spared = unexplained.iter();
+            let spared = spared.filter(|f| !suspects.contains(&(f.kind, &*f.id)));
+            let spared: Vec<_> = spared.map(called).collect();
+            if !spared.is_empty() {
+                let _ = writeln!(
+                    says,
+                    "              {} of them were there before {}, so they count as the work of \
+                     another instance, and stay as they are. If you aren't sure of that, give an \
+                     earlier time, or the logs of the others: {}",
+                    spared.len(),
+                    when::describe(since, zone),
+                    names(spared),
+                );
+            }
+        }
+        let uncertain = history.uncertain(&genuine, since);
+        if uncertain > 0 {
+            let _ = writeln!(
+                says,
+                "not certain:  {uncertain} were there before IAMS began to write down which \
+                 versions there are, or before a time that you can be sure of: nobody can tell \
+                 whether somebody else has signed them",
+            );
         }
         says
     }
@@ -716,11 +766,12 @@ impl Backup {
             }
         }
         if let Some(since) = since {
-            let recent = self.history().signed_since(since, &self.contents);
+            let recent = self.history().signed_since(since, &self.genuine());
             let _ = writeln!(
                 says,
-                "suspicious:   {} in the backup were made or changed in the time since {}. \
-                 Accounts will be switched off, and the others left out:",
+                "suspicious:   {} in the backup were made or changed in the time since {}, or the \
+                 log knows nothing about them. Accounts will be switched off, and the others left \
+                 out:",
                 recent.len(),
                 when::describe(since, zone),
             );
@@ -735,7 +786,9 @@ impl Backup {
             if finding.name.is_some() {
                 let _ = write!(says, " ({})", finding.id.escape_debug());
             }
-            if finding.versions.is_empty() {
+            if finding.what == Difference::Unexplained {
+                says.push_str(": signed with the master key, but the log doesn't say so");
+            } else if finding.versions.is_empty() {
                 says.push_str(": the log doesn't say by whom, or what was changed");
             }
             for v in &finding.versions {

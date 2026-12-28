@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use common::*;
 use iams_core::model::{User, UserStatus};
-use iams_core::{Clock, StoreError};
+use iams_core::store::{Listed, RecordKind};
+use iams_core::{Clock, Contents, StoreError};
 use iams_mfa::recovery;
 use iams_oidc::ProviderError;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
-    Authority, LocalAuthority, Passwords, Proof, Refusal, Shown, StoreList, Typed, Which,
+    Authority, LocalAuthority, Noted, Passwords, Proof, Refusal, Shown, StoreList, Typed, Which,
 };
 use iams_oidc::login::LoginOutcome;
 
@@ -514,4 +515,87 @@ async fn an_account_that_was_changed_a_moment_ago_is_missed_too() {
         assert_eq!(gone.action, "system.records_gone");
         assert_eq!(gone.details["ids"], alice.id.to_string());
     }
+}
+
+/// Another instance has signed it without telling, or somebody who has copied the master
+/// key.
+#[tokio::test]
+async fn a_version_from_somebody_else_is_on_record_if_it_is_genuine() {
+    let h = harness().await;
+    let alice = Box::new(alice(&h).await);
+    let list = |user: &User| {
+        let listed = Listed {
+            id: user.id.to_string(),
+            serial: user.card.serial,
+            signature: user.card.signature.clone(),
+        };
+        let part = StoreList {
+            begins: true,
+            records: vec![(RecordKind::Account, listed)],
+            ends: true,
+        };
+        ask(&h.authority).list_store(part).unwrap()
+    };
+    let found = || {
+        let records = h.audit.records();
+        let found = records
+            .iter()
+            .filter(|r| r.action == "system.records_found");
+        let found: Vec<_> = found.map(|r| r.details["what"].clone()).collect();
+        found.join(" ")
+    };
+    assert_eq!(list(&alice), []);
+    assert_eq!(found(), "first everything");
+    let (other, _) = h.elsewhere();
+    let (after, proof) = new_password_at(&h, ask(&other), &alice);
+    let signed = ask(&other).change_user(Some(alice.clone()), after.into(), proof);
+    let signed = signed.unwrap();
+    let strange = [(RecordKind::Account, alice.id.to_string())];
+    assert_eq!(list(&signed), strange);
+
+    let show = |user: &User| {
+        let users = vec![user.clone()];
+        let shown = Contents {
+            users,
+            ..Contents::default()
+        };
+        ask(&h.authority).look_at(shown).unwrap();
+        found()
+    };
+    let mut altered = signed.clone();
+    altered.email = Some("mallory@evil.example".into());
+    assert_eq!(show(&altered), "first everything", "it counts nowhere");
+    assert_eq!(list(&signed), strange);
+    for _ in 0..2 {
+        assert_eq!(show(&signed), "first everything later");
+        assert_eq!(list(&signed), []);
+    }
+}
+
+/// Whoever looks after IAMS hears that nobody has written to the log for long, and that
+/// nobody has made a backup.
+#[tokio::test]
+async fn a_long_time_without_anything_is_on_record() {
+    const DAY: u64 = 24 * 60 * 60;
+    let h = harness().await;
+    let alice = Box::new(alice(&h).await);
+    let out = Box::new(signed_out(&h, &alice));
+    let signed = ask(&h.authority).change_user(Some(alice.clone()), out, wasnt_me(&h));
+    signed.unwrap();
+    let last = || h.audit.records().last().unwrap().action.clone();
+    let start = || {
+        let noted = Noted::default().expected_within(DAY);
+        let authority = h.starting().with_noted(noted);
+        ask(&authority).check_audit_ends(vec![]).unwrap();
+        ask(&authority).audit_end().unwrap();
+        authority
+    };
+    start();
+    assert_eq!(last(), "record.signed");
+    h.clock.advance(DAY);
+    let authority = start();
+    assert_eq!(last(), "system.long_silence");
+    h.clock.advance(2 * 60 * 60);
+    ask(&authority).audit_end().unwrap();
+    assert_eq!(last(), "system.backup_overdue");
 }

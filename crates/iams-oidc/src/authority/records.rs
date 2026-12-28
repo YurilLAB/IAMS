@@ -11,14 +11,16 @@ use iams_core::model::{
     Card, ClientKind, EndedSession, MfaState, OAuthClient, PREVIOUS_PASSWORD_SECS, Passkey,
     PreviousPassword, Role, User, UserStatus,
 };
-use iams_core::{Permission, RoleId, TenantId, UserId};
-use iams_crypto::{SigningKey, VerifyingKey, b64};
+use iams_core::{Contents, Permission, RoleId, TenantId, UserId};
+use iams_crypto::{SigningKey, VerifyingKey, b64, hash};
 use serde::Serialize;
 
 /// Signed along with the record, so that it can't pass for anything else.
 const PURPOSE: &str = "iams/record/v1";
 /// What the audit log calls a record that is new, and nothing else has happened to.
 pub(super) const CREATED: &str = "created";
+/// It was in the store or in the settings before anybody could reach the server.
+pub(super) const FOUND: &str = "signed as it was found";
 /// An older version of an account was brought up to date.
 pub(super) const TAKEN_BEFORE: &str = "taken away before";
 /// One of the recovery codes was used.
@@ -307,6 +309,14 @@ pub(super) fn check_nobody(key: &VerifyingKey) {
     std::hint::black_box(is_genuine(key, &nobody));
 }
 
+/// The same without what the authority has not signed.
+pub fn genuine_in(key: &VerifyingKey, mut contents: Contents) -> Contents {
+    contents.users.retain(|u| is_genuine(key, u));
+    contents.roles.retain(|r| is_genuine(key, r));
+    contents.clients.retain(|c| is_genuine(key, c));
+    contents
+}
+
 /// Sign `record`, as newer than the version it was made from and everything
 /// signed before `now`.
 pub(super) fn sign(key: &SigningKey, record: &mut impl Record, now: u64) {
@@ -318,6 +328,12 @@ pub(super) fn sign(key: &SigningKey, record: &mut impl Record, now: u64) {
 pub(super) fn sign_as(key: &SigningKey, record: &mut impl Record, serial: u64) {
     let signature = b64::encode(key.sign(&record.message(serial)));
     *record.card_mut() = Card { serial, signature };
+}
+
+/// Which version of a record this is. The serial number alone doesn't say that: whoever
+/// has the master key can sign something else under the same one.
+pub(super) fn fingerprint(card: &Card) -> String {
+    hash::fingerprint(&card.signature)
 }
 
 /// One thing that is different about an account.

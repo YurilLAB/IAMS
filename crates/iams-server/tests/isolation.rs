@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use iams_audit::{AuditLog, Event, Outcome};
+use iams_core::model::User;
 use iams_core::password::PasswordHasher;
 use iams_crypto::agent::testing::{fingerprint_of, serve};
 use iams_crypto::b64;
@@ -28,6 +29,7 @@ use iams_crypto::hpke::testing::seal;
 use iams_crypto::{Algorithm, SigningKey, VerifyingKey};
 use iams_mfa::{TotpConfig, totp};
 use iams_oidc::authority::TYPED_PASSWORD;
+use iams_oidc::authority::records::Record;
 use iams_server::keystore::{self, MasterKeyFrom};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
@@ -2177,7 +2179,7 @@ fn whoever_looks_after_it_hears_of_what_is_gone() {
 
     // With this, whoever did it can say so.
     let (ok, said) = site.run(&["sign-records"]);
-    let listed = format!("gone         account \"?\" ({id}), last changed");
+    let listed = format!("gone         account \"alice\" ({id}), last changed");
     assert!(ok && said.contains(&listed), "{said}");
     assert!(
         said.contains("The audit log has 1 that the store"),
@@ -2189,6 +2191,51 @@ fn whoever_looks_after_it_hears_of_what_is_gone() {
     assert!(ok && said.contains("has written every record"), "{said}");
     site.start().stop();
     assert_eq!(gone(), 1);
+}
+
+/// A copy of the master key is enough to sign an account, and that can say that it is
+/// older than IAMS itself. The log at least knows since when the store had it.
+#[test]
+fn the_log_says_since_when_there_was_a_version_that_nobody_here_has_signed() {
+    let site = Site::new("", QUICK);
+    let found = || {
+        let mut events = site.events();
+        events.retain(|e| e["action"] == "system.records_found");
+        let what = |e: &Value| e["details"]["what"].as_str().unwrap().to_string();
+        (events.iter().map(what).collect::<Vec<_>>(), events)
+    };
+    site.start().stop();
+    site.start().stop();
+    // What the settings have made was signed here.
+    assert_eq!(found().0, ["everything"]);
+    let stolen = std::fs::read_to_string(site.data().join("master.key")).unwrap();
+    let stolen = keystore::parse_master_key(&stolen).unwrap();
+    let key = keystore::Secrets::derive(&stolen).unwrap().records;
+    let mut id = String::new();
+    tamper(&site, |store| {
+        let users = store["users"].as_object_mut().unwrap();
+        let (own, json) = users.iter_mut().next().unwrap();
+        id.clone_from(own);
+        let mut user: User = serde_json::from_value(json.clone()).unwrap();
+        user.email = Some("mallory@evil.example".into());
+        user.card.serial = 1000;
+        user.card.signature = b64::encode(key.sign(&user.message(1000)));
+        *json = serde_json::to_value(user).unwrap();
+        // This one counts nowhere, so it isn't worth a line.
+        let mut other = json.clone();
+        other["id"] = json!("5b3c1d5e-0000-4000-8000-000000000000");
+        other["username"] = json!("mallory");
+        users.insert("5b3c1d5e-0000-4000-8000-000000000000".into(), other);
+    });
+    site.start().stop();
+    site.start().stop();
+    let (what, events) = found();
+    assert_eq!(what, ["everything", "later"]);
+    let ids = events[1]["details"]["ids"].as_str().unwrap();
+    assert!(
+        ids.starts_with(&format!("{id}=1000=")) && !ids.contains(' '),
+        "{ids}"
+    );
 }
 
 /// Whoever has taken over the server could end it as soon as they are noticed.
@@ -2632,7 +2679,7 @@ fn a_new_folder_stays_new_when_the_first_start_fails() {
         store["clients"].as_object_mut().unwrap().clear();
     });
     forget_the_folder(&site);
-    // With so many missing, it doesn't get far.
+    // With so many missing, it gets no further than to say so.
     for n in 0..5 {
         let more = format!(
             "[[tenants.clients]]\nclient_id = \"app{n}\"\nname = \"App\"\n\
@@ -2641,7 +2688,7 @@ fn a_new_folder_stays_new_when_the_first_start_fails() {
         site.more.push_str(&more);
     }
     let failed = site
-        .on_a_full_disk(&["serve"], 1)
+        .on_a_full_disk(&["serve"], 2)
         .wait_with_output()
         .unwrap();
     assert!(!failed.status.success());

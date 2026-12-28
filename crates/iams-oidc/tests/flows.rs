@@ -61,7 +61,10 @@ async fn authorization_code_flow_issues_valid_tokens() {
         JwtError::WrongType
     );
 
-    let actions: Vec<String> = h.audit.records().iter().map(|r| r.action.clone()).collect();
+    let records = h.audit.records();
+    // What was set up at the start is on record as well.
+    let since = records.iter().skip_while(|r| r.actor == "system");
+    let actions: Vec<_> = since.map(|r| r.action.as_str()).collect();
     assert_eq!(actions, ["auth.password", "auth.login", "oauth.token"]);
     assert!(iams_audit::verify(&[7; 32], &h.audit.records()).is_ok());
 }

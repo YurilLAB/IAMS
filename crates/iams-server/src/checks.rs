@@ -595,6 +595,7 @@ mod tests {
         assert!(tell(now) && !tell(then) && !tell(1));
         // Not even at the start.
         assert!(!site.allows("audit_ends", &()));
+        assert!(!site.allows("list_records", &("Account", Value::Null, 10)));
         assert!(!site.allows("keep_audit_end", &("log", "sealed", now)));
         // These would like to hear of an account that was disabled.
         assert!(!site.allows("told_keepers", &(0, 10)) && !site.allows("keepers", &()));

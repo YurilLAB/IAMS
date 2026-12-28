@@ -16,7 +16,8 @@ use iams_core::model::{
 use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
-use iams_core::{Clock, Permission, RoleId, UserId, rbac, validate};
+use iams_core::store::RecordKind;
+use iams_core::{Clock, Contents, Permission, RoleId, UserId, rbac, validate};
 use iams_crypto::client_key::{self, ClientKey};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::alarms::{Alarm, Alarms, HoldRules, LONGEST_HOLD_SECS};
-use super::compared::NAME;
+use super::compared::{FINGERPRINT, NAME};
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
 use super::ends::{self, KeptEnd};
@@ -1802,12 +1803,18 @@ impl LocalAuthority {
         Ok(())
     }
 
-    pub(super) fn list_store(&self, part: StoreList) -> Result<(), Refusal> {
-        let found = self.losses.lock().list(part, self.now());
-        for event in found {
+    pub(super) fn list_store(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, Refusal> {
+        let compared = self.losses.lock().list(part, self.now());
+        for event in compared.events {
             self.record(event)?;
         }
-        Ok(())
+        Ok(compared.strange)
+    }
+
+    pub(super) fn look_at(&self, shown: Contents) -> Result<(), Refusal> {
+        let genuine = records::genuine_in(self.records_key(), shown);
+        let events = self.losses.lock().look_at(&genuine);
+        events.into_iter().try_for_each(|event| self.record(event))
     }
 
     pub(super) fn tell_keepers(
@@ -2982,8 +2989,10 @@ impl LocalAuthority {
             .detail("kind", kind)
             .detail("changes", what)
             // For the next start, see `Newest`.
-            .detail("serial", record.card().serial);
-        if what == records::CREATED {
+            .detail("serial", record.card().serial)
+            // For whoever compares the store with the log.
+            .detail(FINGERPRINT, records::fingerprint(record.card()));
+        if [records::CREATED, records::FOUND].contains(&what) {
             // Should it ever be gone, nothing else says who that was.
             event.detail(NAME, record.called())
         } else {
@@ -3731,7 +3740,7 @@ impl LocalAuthority {
         } else if matches!(proof, Proof::Setup) {
             self.check_setup()?;
             after.card = Card::default();
-            ("system".into(), "signed as it was found".into())
+            ("system".into(), records::FOUND.into())
         } else if let Proof::Provisioning { token, from, .. } = &proof {
             let source = self.good_source(token, from.as_deref())?;
             sources::may_create(&source, &after)?;
@@ -3767,9 +3776,7 @@ impl LocalAuthority {
             self.seal_hash(&context, &mut previous.hash, is_setup)?;
         }
         self.sign_user(&mut after);
-        if !matches!(proof, Proof::Setup) {
-            self.log_change_for(by, asked_by, &*after, &what)?;
-        }
+        self.log_change_for(by, asked_by, &*after, &what)?;
         if let Some(event) = about_admin {
             self.record(event)?;
         }
@@ -3952,9 +3959,9 @@ impl LocalAuthority {
     }
 
     pub(super) fn sign_role(&self, mut role: Role, proof: Proof) -> Result<Role, Refusal> {
-        let by = if matches!(proof, Proof::Setup) {
+        let (by, what) = if matches!(proof, Proof::Setup) {
             self.check_setup()?;
-            None
+            ("system".into(), records::FOUND)
         } else {
             let (scope, permission) = (SCOPE_ADMIN_ROLES, builtin::ROLES_WRITE);
             let what = (&About::New("roles"), &Said::of_new_role(&role));
@@ -3971,13 +3978,11 @@ impl LocalAuthority {
             self.is_not_held(&caller.user.id.to_string(), &role.name, "created")?;
             // Nobody has this one yet.
             (role.id, role.created_at) = (RoleId::generate(), self.now());
-            Some(caller.user.id.to_string())
+            (caller.user.id.to_string(), records::CREATED)
         };
         role.card = Card::default();
         records::sign(&self.records, &mut role, self.now());
-        if let Some(by) = by {
-            self.log_change(by, &role, records::CREATED)?;
-        }
+        self.log_change(by, &role, what)?;
         Ok(role)
     }
 
@@ -4093,6 +4098,8 @@ impl LocalAuthority {
                         .detail("what", what),
                 )?;
             }
+        } else {
+            self.log_change("system".into(), &after, records::FOUND)?;
         }
         let is_other = |before: OAuthClient| {
             (before.kind, before.networks) != (after.kind.clone(), after.networks.clone())

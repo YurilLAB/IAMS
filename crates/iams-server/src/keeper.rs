@@ -34,9 +34,10 @@ use std::time::{Duration, Instant};
 
 use iams_audit::{AuditError, AuditLog, Bundle, Event, Outcome, Record, Recorder};
 use iams_core::model::{OAuthClient, User};
-use iams_core::{Clock, SystemClock, UserId};
+use iams_core::store::RecordKind;
+use iams_core::{Clock, Contents, SystemClock, UserId};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
-use iams_oidc::authority::compared::STORE_ACCEPTED;
+use iams_oidc::authority::compared::{RECORDS_FOUND, STORE_ACCEPTED};
 use iams_oidc::authority::{
     Ask, Authority, BACKUP_MADE, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply,
     Signed, StoreList,
@@ -91,12 +92,13 @@ const ITS_OWN: [&str; 9] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 24] = [
+const NOT_FOR_THE_SERVER: [&str; 25] = [
     ALARM_ELSEWHERE,
     BACKUP_MADE,
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
     LONG_SILENCE,
+    RECORDS_FOUND,
     RECORDS_GONE,
     STORE_ACCEPTED,
     STORE_OLDER,
@@ -142,6 +144,8 @@ enum Question {
     AuditEnds(Vec<String>),
     /// Only from the porter: what is in the store.
     StoreList(StoreList),
+    /// Only from the porter: records that the keeper wanted to have a look at.
+    LookAt(Box<Contents>),
     /// Only from the porter: what there is for the keepers of other instances. The
     /// store has got this message, and these versions of accounts.
     TellKeepers(Option<u64>, Vec<(UserId, u64)>),
@@ -164,6 +168,7 @@ enum Answer {
     AuditEnd(Option<KeptEnd>),
     ForKeepers(ForKeepers),
     HeardKeepers(HeardKeepers),
+    Strange(Vec<(RecordKind, String)>),
     LogoutToken(Result<String, Refusal>),
     Goodbye,
     /// It did not work.
@@ -543,8 +548,15 @@ impl Reporter {
 }
 
 impl TakesStock for Reporter {
-    fn has(&self, part: StoreList) -> Result<(), String> {
+    fn has(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, String> {
         match self.0.ask(&Question::StoreList(part)) {
+            Answer::Strange(strange) => Ok(strange),
+            other => Err(no_answer(other)),
+        }
+    }
+
+    fn look_at(&self, shown: Contents) -> Result<(), String> {
+        match self.0.ask(&Question::LookAt(shown.into())) {
             Answer::Goodbye => Ok(()),
             other => Err(no_answer(other)),
         }
@@ -870,6 +882,11 @@ impl Keeper {
                 Err(e) => Answer::Failed(e.to_string()),
             },
             Question::StoreList(part) => match self.authority.ask(Ask::ListStore { part }) {
+                Ok(Reply::ListStore(strange)) => Answer::Strange(strange),
+                Ok(_) => Answer::Failed("the authority didn't answer the question".into()),
+                Err(e) => Answer::Failed(e.to_string()),
+            },
+            Question::LookAt(shown) => match self.authority.ask(Ask::LookAt { shown: *shown }) {
                 Ok(_) => Answer::Goodbye,
                 Err(e) => Answer::Failed(e.to_string()),
             },
@@ -960,6 +977,7 @@ impl Keeper {
             | Question::AuditEnd
             | Question::AuditEnds(_)
             | Question::StoreList(_)
+            | Question::LookAt(_)
             | Question::TellKeepers(..)
             | Question::HearKeepers(..)
             | Question::LogoutToken(..) => {
@@ -978,7 +996,7 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
         Ask::AuditEnd { .. } | Ask::CheckAuditEnds { .. } => {
             Some("say where the audit log has ended")
         }
-        Ask::ListStore { .. } => Some("say what is in the store"),
+        Ask::ListStore { .. } | Ask::LookAt { .. } => Some("say what is in the store"),
         Ask::TellKeepers { .. } | Ask::HearKeepers { .. } => Some("come between the key keepers"),
         Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
         _ => None,
@@ -1102,10 +1120,18 @@ mod tests {
             "session.refused",
             "system.audit_log_cut",
             "system.audit_log_touched",
+            "system.backup_made",
+            "system.backup_overdue",
+            "system.backup_restored",
             "system.keeper_alarm_elsewhere",
+            "system.long_silence",
             "system.messages_missing",
             "system.record_outdated",
+            "system.records_found",
+            "system.records_gone",
             "system.signing_agent_lost",
+            "system.store_accepted",
+            "system.store_older",
         ] {
             for outcome in [Outcome::Success, Outcome::Denied, Outcome::Failure] {
                 let (k, dir) = keeper();
@@ -1150,6 +1176,38 @@ mod tests {
         // There is only one start.
         assert!(matches!(k.answer_porter(kept()), Answer::Failed(_)));
         assert_eq!(events(AUDIT_LOG_BEGUN), 1);
+    }
+
+    /// It could say that nothing is missing, or that everything is.
+    #[test]
+    fn what_is_in_the_store_goes_past_the_server() {
+        let (k, dir) = keeper();
+        k.expect_porter();
+        let everything = || StoreList {
+            begins: true,
+            records: vec![],
+            ends: true,
+        };
+        let shown = Contents::default;
+        for ask in [
+            Ask::ListStore { part: everything() },
+            Ask::LookAt { shown: shown() },
+        ] {
+            let answer = k.answer(Question::Ask(Box::new(ask)));
+            assert!(matches!(answer, Answer::Refused));
+        }
+        let (list, show) = (
+            || Question::StoreList(everything()),
+            || Question::LookAt(Box::new(shown())),
+        );
+        for question in [list(), show()] {
+            assert!(matches!(k.answer(question), Answer::Refused));
+        }
+        let tried = ["say what is in the store", "pretend to be the porter"];
+        assert_eq!(alarms(&dir), tried);
+        let answer = k.answer_porter(list());
+        assert!(matches!(answer, Answer::Strange(s) if s.is_empty()));
+        assert!(matches!(k.answer_porter(show()), Answer::Goodbye));
     }
 
     /// Whoever has taken it over would like to be the only one who knows that an
@@ -1439,7 +1497,9 @@ mod tests {
         let secrets = crate::keystore::load_secrets(&data, &MasterKeyFrom::Folder).unwrap();
         let path = runtime::audit_path(&data);
         let verified = runtime::verify_audit_log(&path, &secrets.audit_key).unwrap();
-        assert_eq!(verified.count, 2);
+        // Between those of the server, what was signed for it at the start.
+        assert_eq!(verified.count, 3);
+        assert_eq!(records(&dir)[0].action, "record.signed");
         let last = records(&dir).pop().unwrap();
         assert_eq!(last.action, "system.stop");
         assert_eq!(last.outcome, Outcome::Success);
@@ -1455,7 +1515,7 @@ mod tests {
             t.join().unwrap();
         }
         let after = runtime::verify_audit_log(&path, &secrets.audit_key).unwrap();
-        assert_eq!(after.count, 2);
+        assert_eq!(after.count, verified.count);
     }
 
     /// A page may come from one of several servers, and go back to another.

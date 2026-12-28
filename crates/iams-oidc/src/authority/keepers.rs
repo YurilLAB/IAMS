@@ -21,6 +21,7 @@ use iams_crypto::{SealKey, random};
 use serde::{Deserialize, Serialize};
 
 use super::alarms::{self, Alarm};
+use super::compared::FINGERPRINT;
 use super::newest::{ELSEWHERE, SIGNED, matters_elsewhere};
 use crate::defence::MESSAGES_MISSING;
 
@@ -55,6 +56,9 @@ pub(super) enum News {
         changes: String,
         serial: u64,
         at: u64,
+        /// Earlier versions of IAMS leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
     },
     /// The store has got this version of an account, so nobody needs an older one.
     Saved { account: UserId, serial: u64 },
@@ -83,6 +87,7 @@ impl News {
             changes,
             serial: detail("serial")?.parse().ok()?,
             at,
+            fingerprint: detail(FINGERPRINT),
         })
     }
 
@@ -95,6 +100,7 @@ impl News {
             changes,
             serial,
             at,
+            fingerprint,
         } = self
         else {
             return None;
@@ -105,6 +111,10 @@ impl News {
             .detail("changes", &changes)
             .detail("serial", serial)
             .detail("at", at);
+        let event = match fingerprint {
+            Some(fingerprint) => event.detail(FINGERPRINT, fingerprint),
+            None => event,
+        };
         Some((target, serial, changes, event))
     }
 
@@ -453,6 +463,7 @@ mod tests {
             changes: "disabled".into(),
             serial: n,
             at: NOW,
+            fingerprint: Some(format!("version {n}")),
         }
     }
 
@@ -729,6 +740,7 @@ mod tests {
             changes: "disabled".into(),
             serial: 7,
             at: NOW,
+            fingerprint: None,
         };
         assert_eq!(of(SIGNED, "account", "disabled"), Some(expected));
     }
@@ -759,6 +771,7 @@ mod tests {
                 changes: "x".repeat(LONG * 2 / 3),
                 serial,
                 at,
+                fingerprint: None,
             });
         }
         assert_eq!(all_of(&mut keeper, NOW).0.len(), 3);

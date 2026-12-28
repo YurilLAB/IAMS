@@ -27,10 +27,11 @@
 use std::net::IpAddr;
 
 use iams_audit::{Bundle, Tally};
-use iams_core::UserId;
 use iams_core::breached::Near;
 use iams_core::model::{ChangeRequest, KnownDevice, LastUse, OAuthClient, Opening, Role, User};
 use iams_core::policy::PasswordProblem;
+use iams_core::store::RecordKind;
+use iams_core::{Contents, UserId};
 use iams_crypto::Secret;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
@@ -885,7 +886,11 @@ questions! {
 
     /// The store has these records. Once the list is complete, the authority says in the
     /// audit log what is gone, and after a start also if the store is older than that.
-    ListStore = list_store(part: StoreList) -> ();
+    /// It wants to have a look at these, because the log knows nothing about them.
+    ListStore = list_store(part: StoreList) -> Vec<(RecordKind, String)>;
+
+    /// Here they are. If they are genuine, the log says since when they were there.
+    LookAt = look_at(shown: Contents) -> ();
 
     /// What there is for the key keepers of the other instances, by way of the
     /// store. That has `got` the message with this number, and `saved` these

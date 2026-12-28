@@ -8,19 +8,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iams_audit::Record;
-use iams_core::model::{ClientKind, Role, User, UserStatus};
+use iams_core::model::{Card, ClientKind, Role, User, UserStatus};
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Contents, RoleId, SystemClock};
 use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
-use iams_crypto::{hash, jwt, random};
-use iams_oidc::authority::records::is_genuine;
+use iams_crypto::{SigningKey, b64, hash, jwt, random};
+use iams_oidc::authority::records::{self, is_genuine};
 use iams_oidc::authority::{Caller, Proof};
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use iams_server::backup::{self, Backup, Made, portable_store};
 use iams_server::config::Config;
 use iams_server::isolation::Outside;
-use iams_server::keystore::MasterKeyFrom;
+use iams_server::keystore::{self, MasterKeyFrom, Secrets};
 use iams_server::runtime::{self, Held, KeySettings, RESTORING};
 use iams_server::stock;
 use jiff::tz::TimeZone;
@@ -308,6 +308,28 @@ impl Machine {
         *signed.unwrap()
     }
 
+    /// Whoever can write to the store has other plans with it.
+    async fn put(&self, contents: Contents) {
+        let store = runtime::open_store(&self.cfg, None).await.unwrap();
+        let there = self.contents().await;
+        for role in contents.roles {
+            if !there.roles.contains(&role) {
+                store.create_role(role).await.unwrap();
+            }
+        }
+        for client in contents.clients {
+            if !there.clients.contains(&client) {
+                store.create_client(client).await.unwrap();
+            }
+        }
+        for user in contents.users {
+            match there.users.iter().any(|u| u.id == user.id) {
+                true => store.update_user(user).await.unwrap(),
+                false => store.create_user(user).await.unwrap(),
+            }
+        }
+    }
+
     async fn backup(&self) -> Made {
         self.backup_to(self.folder.path()).await.unwrap()
     }
@@ -353,7 +375,10 @@ async fn everything_comes_back() {
     for site in Site::each() {
         let old = site.running().await;
         let made = old.backup().await;
-        assert!(!made.says.contains("warning"), "{}", made.says);
+        // Also what the settings have made is in the log, version by version.
+        for word in ["warning", "not certain"] {
+            assert!(!made.says.contains(word), "{}", made.says);
+        }
         assert!(made.says.contains("can change it: \"alice\""));
         let before = old.contents().await;
         assert_eq!(names(&before), EVERYBODY);
@@ -526,13 +551,40 @@ async fn the_logs_of_other_instances_count_too() {
     }
     two.cfg.storage.schema.clone_from(&one.cfg.storage.schema);
     two.start().await;
+    two.change("carol", |u| u.email = Some("c@acme.example".into()))
+        .await;
     let made = one.backup().await;
     two.change("bob", |u| u.status = UserStatus::Disabled).await;
 
     let new = site.machine();
     let mut backup = site.open(&made);
+    // Nobody has told the first one.
+    let unknown = "1 are signed with the master key, but the log doesn't say";
+    let says = describe(&backup);
+    assert!(says.contains(unknown), "{says}");
+    {
+        // Once it knows that there is another one, what was there before somebody broke in
+        // may be the work of that.
+        let of_two = two.records();
+        let settings = KeySettings::new(&one.cfg, FOLDER, ONE);
+        let (_, authority) = runtime::open_keys(settings).unwrap();
+        authority.learn_from(&of_two).unwrap();
+        drop(authority);
+        one.start().await;
+        let backup = site.open(&one.backup().await);
+        let since = SystemClock.now() + 1;
+        let says = backup.describe(Some(since), since, &TimeZone::UTC);
+        assert!(says.contains(unknown), "{says}");
+        let spared = says.split("1 of them were there before").nth(1).unwrap();
+        assert!(spared.contains("account \"carol\""), "{says}");
+        assert!(says.contains("suspicious:   0"), "{says}");
+        let new = site.machine();
+        new.restore_since(&backup, since).await.unwrap();
+        assert!(of(&new.contents().await, "carol").is_active());
+    }
     let says = backup.add_log(&two.log()).unwrap();
     assert!(says.contains("the log of another instance"), "{says}");
+    assert!(!describe(&backup).contains(unknown));
     // It has no reason to know of the backup.
     assert!(!backup.is_unknown());
     assert!(describe(&backup).contains("\"bob\""));
@@ -631,6 +683,99 @@ async fn an_intruder_does_not_come_back_with_it() {
         let now = new.contents().await;
         assert!(now.users.iter().all(|u| u.status == UserStatus::Disabled));
         assert_eq!((now.roles.len(), now.clients.len()), (0, 0));
+    }
+}
+
+/// A copy of the master key is enough to sign anything, from any time. The log doesn't
+/// have that.
+#[tokio::test]
+async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
+    for site in Site::each() {
+        let old = site.running().await;
+        let stolen = fs::read_to_string(old.data().join("master.key")).unwrap();
+        let stolen = keystore::parse_master_key(&stolen).unwrap();
+        let key = Secrets::derive(&stolen).unwrap().records;
+        fn sign<R: records::Record>(key: &SigningKey, record: &R, serial: u64) -> Card {
+            Card {
+                serial,
+                signature: b64::encode(key.sign(&record.message(serial))),
+            }
+        }
+        // Long before anybody noticed anything.
+        let then = 1_700_000_000;
+        let there = old.contents().await;
+        let mut role = Role {
+            id: RoleId::generate(),
+            name: "helper".into(),
+            created_at: then,
+            ..there.roles[0].clone()
+        };
+        role.card = sign(&key, &role, then);
+        let mut mallory = User::new(there.tenants[0].id, "mallory".into(), then);
+        mallory.roles.insert(role.id);
+        mallory.card = sign(&key, &mallory, then);
+        let mut client = there.clients[0].clone();
+        (client.client_id, client.created_at) = ("backdoor".into(), then);
+        (client.name, client.kind) = ("backdoor".into(), ClientKind::Public);
+        client.card = sign(&key, &client, then);
+        // The number that it has already.
+        let mut bob = of(&there, "bob").clone();
+        bob.email = Some("bob@evil.example".into());
+        bob.card = sign(&key, &bob, bob.card.serial);
+        let changed = Contents {
+            users: vec![
+                mallory,
+                bob,
+                of(&there, "alice").clone(),
+                of(&there, "carol").clone(),
+            ],
+            roles: [&there.roles[..], &[role]].concat(),
+            clients: [&there.clients[..], &[client]].concat(),
+            ..there
+        };
+        old.put(changed).await;
+        // It is on record since when the store had them. That was before anybody noticed.
+        old.start().await;
+        let records = old.records();
+        let found = records
+            .iter()
+            .filter(|r| r.action == "system.records_found");
+        assert!(found.clone().any(|r| r.details["what"] == "later"));
+        let made = old.backup().await;
+        assert!(
+            made.says
+                .contains("4 are signed with the master key, but the log"),
+            "{}",
+            made.says
+        );
+        let backup = site.open(&made);
+        let since = SystemClock.now() + 1;
+        let says = backup.describe(Some(since), since, &TimeZone::UTC);
+        assert!(!says.contains("stay as they are"), "{says}");
+        let suspicious = says.split("suspicious: ").nth(1).unwrap();
+        for name in EVERYBODY.iter().chain(&["mallory", "helper", "backdoor"]) {
+            let name = if *name == "app" { "App" } else { name };
+            let found = suspicious.contains(&format!(" {name:?} ("));
+            let is_forged = ["mallory", "helper", "backdoor", "bob"].contains(&name);
+            assert_eq!(found, is_forged, "{name} in {says}");
+        }
+
+        let new = site.machine();
+        assert_eq!(new.restore_since(&backup, since).await.unwrap(), "");
+        new.start().await;
+        let now = new.contents().await;
+        assert_eq!(
+            names(&now),
+            ["alice", "app", "bob", "boss", "carol", "mallory", "reader"]
+        );
+        for (name, is_on) in [
+            ("alice", true),
+            ("carol", true),
+            ("bob", false),
+            ("mallory", false),
+        ] {
+            assert_eq!(of(&now, name).is_active(), is_on, "{name}");
+        }
     }
 }
 
@@ -1020,6 +1165,30 @@ async fn it_goes_on_after_an_interruption() {
             new.restore(&backup).await.unwrap();
             assert_eq!(new.start().await, ["system.backup_restored"]);
             assert_eq!(names(&new.contents().await), EVERYBODY);
+        }
+
+        // Something is in the way. It must not become a part of what is restored.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let new = site.machine();
+            let stuck = new.data().join("signing");
+            fs::create_dir_all(&stuck).unwrap();
+            fs::write(stuck.join("old.json"), "{}").unwrap();
+            fs::write(new.data().join(RESTORING), &text).unwrap();
+            let allow = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode));
+            allow(0o500).unwrap();
+            if fs::write(stuck.join("x"), "").is_ok() {
+                eprintln!("note: skipped in part, nothing can be in the way of root");
+            } else {
+                let error = new.restore(&backup).await.unwrap_err();
+                assert!(error.contains("signing"), "{error}");
+                half(&new);
+                assert!(new.contents().await.is_empty());
+                allow(0o700).unwrap();
+                new.restore(&backup).await.unwrap();
+                assert_eq!(new.start().await, ["system.backup_restored"]);
+            }
         }
 
         // Only the end is missing.

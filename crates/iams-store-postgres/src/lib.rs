@@ -1424,15 +1424,18 @@ impl Store for PostgresStore {
         // would end it with an error. The text of an ID is in the same order as the ID.
         let sql = match kind {
             RecordKind::Account => {
-                "SELECT id::text AS id, data->'card'->>'serial' AS serial FROM users
+                "SELECT id::text AS id, data->'card'->>'serial' AS serial,
+                        data->'card'->>'signature' AS signature FROM users
                  WHERE $1::text IS NULL OR id > $1::uuid ORDER BY users.id LIMIT $2"
             }
             RecordKind::Role => {
-                "SELECT id::text AS id, data->'card'->>'serial' AS serial FROM roles
+                "SELECT id::text AS id, data->'card'->>'serial' AS serial,
+                        data->'card'->>'signature' AS signature FROM roles
                  WHERE $1::text IS NULL OR id > $1::uuid ORDER BY roles.id LIMIT $2"
             }
             RecordKind::Application => {
-                r#"SELECT client_id AS id, data->'card'->>'serial' AS serial FROM clients
+                r#"SELECT client_id AS id, data->'card'->>'serial' AS serial,
+                          data->'card'->>'signature' AS signature FROM clients
                  WHERE $1::text IS NULL OR client_id COLLATE "C" > $1
                  ORDER BY client_id COLLATE "C" LIMIT $2"#
             }
@@ -1445,9 +1448,11 @@ impl Store for PostgresStore {
             .map_err(db)?;
         let listed = rows.iter().map(|row| {
             let serial: Option<String> = row.try_get("serial").map_err(db)?;
+            let signature: Option<String> = row.try_get("signature").map_err(db)?;
             Ok(Listed {
                 id: row.try_get("id").map_err(db)?,
                 serial: serial.and_then(|s| s.parse().ok()).unwrap_or_default(),
+                signature: signature.unwrap_or_default(),
             })
         });
         listed.collect()

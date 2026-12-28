@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
-use iams_core::Store;
 use iams_core::store::RecordKind;
+use iams_core::{Contents, RoleId, Store};
 use iams_oidc::authority::{Authority, StoreList};
 
 /// How often.
@@ -18,13 +18,19 @@ const AT_ONCE: usize = 1000;
 
 /// Whoever can ask the key keeper of this instance.
 pub trait TakesStock {
-    /// The store has these.
-    fn has(&self, part: StoreList) -> Result<(), String>;
+    /// The store has these. It wants to have a look at some of them.
+    fn has(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, String>;
+    /// Here they are.
+    fn look_at(&self, shown: Contents) -> Result<(), String>;
 }
 
 impl TakesStock for &dyn Authority {
-    fn has(&self, part: StoreList) -> Result<(), String> {
+    fn has(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, String> {
         self.list_store(part).map_err(|e| e.to_string())
+    }
+
+    fn look_at(&self, shown: Contents) -> Result<(), String> {
+        (**self).look_at(shown).map_err(|e| e.to_string())
     }
 }
 
@@ -43,7 +49,10 @@ pub async fn take(store: &dyn Store, keeper: &impl TakesStock) -> Result<(), Str
             let is_all = some.len() < AT_ONCE;
             after = some.last().map(|l| l.id.clone());
             part.records = some.into_iter().map(|l| (kind, l)).collect();
-            keeper.has(std::mem::take(&mut part))?;
+            let strange = keeper.has(std::mem::take(&mut part))?;
+            if !strange.is_empty() {
+                keeper.look_at(load(store, strange).await)?;
+            }
             if is_all {
                 break;
             }
@@ -52,5 +61,138 @@ pub async fn take(store: &dyn Store, keeper: &impl TakesStock) -> Result<(), Str
     keeper.has(StoreList {
         ends: true,
         ..StoreList::default()
-    })
+    })?;
+    Ok(())
+}
+
+/// Without what can't be read: somebody else has written that, or it is strange again next
+/// time.
+async fn load(store: &dyn Store, ids: Vec<(RecordKind, String)>) -> Contents {
+    let mut found = Contents::default();
+    let mut roles = Vec::new();
+    for (kind, id) in ids {
+        match kind {
+            RecordKind::Account => {
+                if let Ok(id) = id.parse()
+                    && let Ok(user) = store.user(id).await
+                {
+                    found.users.extend(user);
+                }
+            }
+            RecordKind::Role => roles.extend(id.parse::<RoleId>().ok()),
+            RecordKind::Application => {
+                if let Ok(client) = store.client(&id).await {
+                    found.clients.extend(client);
+                }
+            }
+        }
+    }
+    if !roles.is_empty() {
+        for tenant in store.list_tenants().await.unwrap_or_default() {
+            let all = store.list_roles(tenant.id).await.unwrap_or_default();
+            let strange = all.into_iter().filter(|r| roles.contains(&r.id));
+            found.roles.extend(strange);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iams_core::model::{ClientKind, OAuthClient, Role, Tenant, User};
+    use iams_core::{MemoryStore, TenantId};
+    use parking_lot::Mutex;
+
+    /// Wants to see everything.
+    #[derive(Default)]
+    struct Curious {
+        listed: Mutex<Vec<String>>,
+        shown: Mutex<Vec<String>>,
+        /// How often a list was begun, and how often it ended.
+        lists: Mutex<(usize, usize)>,
+    }
+
+    impl TakesStock for Curious {
+        fn has(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, String> {
+            let mut lists = self.lists.lock();
+            lists.0 += usize::from(part.begins);
+            lists.1 += usize::from(part.ends);
+            assert!(part.records.len() <= AT_ONCE);
+            let all = part.records.into_iter().map(|(kind, l)| (kind, l.id));
+            let mut all: Vec<_> = all.collect();
+            self.listed.lock().extend(all.iter().map(|a| a.1.clone()));
+            // Somebody else has written these, or they are gone by now.
+            let role = RoleId::generate().to_string();
+            all.extend(RecordKind::ALL.map(|kind| (kind, "nothing".into())));
+            all.push((RecordKind::Role, role));
+            Ok(all)
+        }
+
+        fn look_at(&self, shown: Contents) -> Result<(), String> {
+            let users = shown.users.iter().map(|u| u.id.to_string());
+            let roles = shown.roles.iter().map(|r| r.id.to_string());
+            let clients = shown.clients.iter().map(|c| c.client_id.clone());
+            self.shown.lock().extend(users.chain(roles).chain(clients));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn everything_is_listed_and_shown() {
+        let store = MemoryStore::new();
+        let mut all = Vec::new();
+        for name in ["acme", "globex"] {
+            let tenant = Tenant {
+                id: TenantId::generate(),
+                slug: name.into(),
+                name: name.into(),
+                created_at: 1,
+            };
+            store.create_tenant(tenant.clone()).await.unwrap();
+            for n in 0..AT_ONCE / 2 + 1 {
+                let user = User::new(tenant.id, format!("user{n}"), 1);
+                all.push(user.id.to_string());
+                store.create_user(user).await.unwrap();
+            }
+            let role = Role {
+                id: RoleId::generate(),
+                tenant_id: tenant.id,
+                name: "boss".into(),
+                description: None,
+                permissions: Default::default(),
+                created_at: 1,
+                card: Default::default(),
+            };
+            all.push(role.id.to_string());
+            store.create_role(role).await.unwrap();
+            let client = OAuthClient {
+                client_id: format!("app of {name}"),
+                tenant_id: tenant.id,
+                name: name.into(),
+                kind: ClientKind::Public,
+                redirect_uris: Vec::new(),
+                allowed_scopes: Default::default(),
+                backchannel_logout_uri: None,
+                networks: Vec::new(),
+                post_logout_redirect_uris: Vec::new(),
+                own_sign_in: false,
+                created_at: 1,
+                card: Default::default(),
+            };
+            all.push(client.client_id.clone());
+            store.create_client(client).await.unwrap();
+        }
+        all.sort_unstable();
+        let keeper = Curious::default();
+        take(&store, &keeper).await.unwrap();
+        let sorted = |ids: Mutex<Vec<String>>| {
+            let mut ids = ids.into_inner();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(keeper.lists.into_inner(), (1, 1));
+        assert_eq!(sorted(keeper.listed), all);
+        assert_eq!(sorted(keeper.shown), all);
+    }
 }

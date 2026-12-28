@@ -1109,6 +1109,7 @@ fn takeovers(s: &Site) -> Vec<(&'static str, Change)> {
 async fn nobody_can_change_the_account_of_somebody_else() {
     let s = site().await;
     let (alice, _) = s.with_totp().await;
+    let before = s.count("record.signed");
     // Everything Mallory can get by signing in, and a link for Alice.
     let link = s.asks().alert_link(alice.id, "x".into()).unwrap();
     let own_link = s.asks().alert_link(s.mallory.id, "x".into()).unwrap();
@@ -1161,7 +1162,8 @@ async fn nobody_can_change_the_account_of_somebody_else() {
             ),
         }
     }
-    assert_eq!(s.count("record.signed"), 2, "signing out, Mallory's app");
+    let signed = s.count("record.signed") - before;
+    assert_eq!(signed, 2, "signing out, Mallory's app");
 }
 
 /// The administrator's application has a key, and signs what it asks for. An

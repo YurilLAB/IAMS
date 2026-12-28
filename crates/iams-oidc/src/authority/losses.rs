@@ -11,17 +11,26 @@
 //! seen, and one older version is no reason to think that the whole store is older.
 //! It is if the store doesn't have any of the last changes.
 //!
+//! There can also be more than the log knows: a version that this instance hasn't signed.
+//! Another instance has, or somebody else who has the master key, and then the log at
+//! least says when the store had it for the first time. Such a record can claim to be
+//! from any time it likes.
+//!
 //! An older copy of the store together with the log fits. That can only show by the time
 //! that has passed since the last line of the log.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iams_audit::{Event, Outcome, Record};
 use iams_core::store::{Listed, RecordKind};
-use iams_core::{RoleId, UserId};
+use iams_core::{Contents, RoleId, UserId};
+use iams_crypto::{b64, hash};
 
-use super::compared::{ACCOUNT_ENABLED, IN_ONE_EVENT, STORE_ACCEPTED, Signing, ids_in, seen_in};
+use super::compared::{
+    ACCOUNT_ENABLED, EVERYTHING, FoundOne, LONGEST_ID, RECORDS_FOUND, STORE_ACCEPTED, Signing, all,
+    found, found_everything, found_in, ids_in, in_lists, seen_in,
+};
 use super::records::{self, Change};
 use crate::defence::{BACKUP_RESTORED, LONG_SILENCE, RECORDS_GONE, STORE_OLDER};
 
@@ -35,6 +44,8 @@ const LONG_SILENCE_SECS: u64 = 24 * 60 * 60;
 const MOST_UNKNOWN: usize = 1_000_000;
 /// Names in the log and in e-mails.
 const MOST_NAMES: usize = 10;
+/// Records in one list that the keeper wants to have a look at. The next one has more.
+const MOST_STRANGE: usize = 1000;
 
 /// There can be a million accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -110,9 +121,40 @@ pub(super) struct Losses {
     /// Which list this is, and when it was begun.
     list: Option<(u32, u64)>,
     lists: u32,
+    /// The versions that the log knows, see [`in_short`].
+    versions: HashSet<[u8; 16]>,
+    /// Those of which it only knows the number, see [`by_number`].
+    numbers: HashSet<[u8; 16]>,
+    /// The log has said what was there when it began to say so.
+    has_begun: bool,
+    /// How many records this list has, and how many of them are strange.
+    in_list: (usize, usize),
     /// The last line of the log before the start that a server wrote, and whether that
     /// says that it ended.
     last: Option<(u64, bool)>,
+}
+
+/// What comes of a part of a list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Compared {
+    /// For the log.
+    pub(super) events: Vec<Event>,
+    /// The log doesn't know these versions. Whoever has the store should
+    /// [show](Losses::look_at) them.
+    pub(super) strange: Vec<(RecordKind, String)>,
+}
+
+/// Which version it is, by its fingerprint.
+fn in_short(fingerprint: &str) -> Option<[u8; 16]> {
+    b64::decode(fingerprint)?.first_chunk().copied()
+}
+
+/// The same for what an earlier version of IAMS has put on record. Whoever has the master
+/// key can sign something else under that number, so these only count until the log says
+/// which ones the store has.
+fn by_number(kind: RecordKind, id: &str, serial: u64) -> [u8; 16] {
+    let hash = hash::sha256(format!("{kind} {id} {serial}"));
+    *hash.first_chunk().expect("32 are more than 16")
 }
 
 impl Losses {
@@ -130,6 +172,8 @@ impl Losses {
     fn learn_from(&mut self, record: &Record) {
         if record.outcome == Outcome::Success && record.action == STORE_ACCEPTED {
             for (kind, id, serial) in ids_in(record) {
+                let version = serial.map(|serial| by_number(kind, &id, serial));
+                self.numbers.extend(version);
                 let known = Id::new(kind, &id).and_then(|id| self.known.get_mut(&id));
                 match (known, serial) {
                     (Some(known), Some(serial)) => known.before.0 = serial,
@@ -143,6 +187,21 @@ impl Losses {
             for (kind, id, _) in ids_in(record) {
                 let known = Id::new(kind, &id).and_then(|id| self.known.get_mut(&id));
                 known.into_iter().for_each(|k| k.is_told = true);
+            }
+            return;
+        }
+        if record.action == RECORDS_FOUND && record.outcome == Outcome::Success {
+            let what = record.details.get("what").map(String::as_str);
+            if what == Some(EVERYTHING) {
+                self.has_begun = true;
+                self.numbers.clear();
+            }
+            for one in found_in(record) {
+                self.versions.extend(in_short(one.fingerprint));
+                if let Some(id) = Id::new(one.kind, one.id) {
+                    let known = self.known.entry(id).or_default();
+                    (known.there_since, known.is_told) = (Some(0), false);
+                }
             }
             return;
         }
@@ -175,11 +234,18 @@ impl Losses {
 
     fn signed(&mut self, signing: &Signing<'_>, now: u64) -> Option<&mut Known> {
         let id = Id::new(signing.kind, signing.id)?;
+        match signing.fingerprint {
+            Some(fingerprint) => self.versions.extend(in_short(fingerprint)),
+            None => {
+                let version = by_number(signing.kind, signing.id, signing.serial);
+                self.numbers.insert(version);
+            }
+        }
         let known = self.known.entry(id).or_default();
         if let Some(name) = signing.name {
             known.name = Some(name.into());
         }
-        if signing.changes != records::CREATED {
+        if signing.changes != records::CREATED && signing.changes != records::FOUND {
             // Whoever changes it has got it from the store.
             known.there_since.get_or_insert(now);
             known.is_told = false;
@@ -187,15 +253,19 @@ impl Losses {
         Some(known)
     }
 
-    /// The store has these. Once it was all of it, the answer is what to put on record.
-    pub(super) fn list(&mut self, part: StoreList, now: u64) -> Vec<Event> {
+    /// The store has these. What is gone comes out once it was all of it.
+    pub(super) fn list(&mut self, part: StoreList, now: u64) -> Compared {
         if part.begins {
             self.lists += 1;
             self.list = Some((self.lists, now));
+            self.in_list = (0, 0);
         }
+        let mut compared = Compared::default();
         let Some((number, began)) = self.list else {
-            return Vec::new();
+            return compared;
         };
+        self.in_list.0 += part.records.len();
+        self.find_new(&part.records, &mut compared);
         for (kind, one) in part.records {
             let Some(id) = Id::new(kind, &one.id) else {
                 continue;
@@ -210,12 +280,76 @@ impl Losses {
             (known.there_since, known.is_told, known.listed) = (Some(0), false, number);
         }
         if !part.ends {
-            return Vec::new();
+            return compared;
         }
         self.list = None;
+        if !std::mem::replace(&mut self.has_begun, true) {
+            compared.events.push(found_everything(self.in_list.0));
+        }
         let older = (number == 1).then(|| self.older()).flatten();
         let gone = self.gone(number, began);
-        older.into_iter().chain(gone).collect()
+        compared.events.extend(older.into_iter().chain(gone));
+        compared
+    }
+
+    /// Versions that the log doesn't know. In the first list ever, that is no surprise.
+    fn find_new(&mut self, there: &[(RecordKind, Listed)], compared: &mut Compared) {
+        let mut new = Vec::new();
+        for (kind, one) in there {
+            let fingerprint = hash::fingerprint(&one.signature);
+            let version = in_short(&fingerprint);
+            // Not signed at all is nothing new.
+            if one.signature.is_empty()
+                || version.is_some_and(|v| self.versions.contains(&v))
+                || (self.has_begun
+                    && self.numbers.contains(&by_number(*kind, &one.id, one.serial)))
+                // Lines of the log are separated by these.
+                || one.id.contains([' ', '='])
+                || one.id.len() > LONGEST_ID
+            {
+                continue;
+            }
+            if self.has_begun {
+                if self.in_list.1 < MOST_STRANGE {
+                    self.in_list.1 += 1;
+                    compared.strange.push((*kind, one.id.clone()));
+                }
+            } else if self.versions.len() < self.on_record + MOST_UNKNOWN {
+                self.versions.extend(version);
+                new.push((*kind, one, fingerprint));
+            }
+        }
+        let new: Vec<_> = new
+            .iter()
+            .map(|(kind, one, fingerprint)| FoundOne {
+                kind: *kind,
+                id: &one.id,
+                serial: one.serial,
+                fingerprint,
+            })
+            .collect();
+        compared.events = found(&new, true);
+    }
+
+    /// These were strange, and they are genuine. Whoever has signed them, the log knows
+    /// them from now on.
+    pub(super) fn look_at(&mut self, genuine: &Contents) -> Vec<Event> {
+        let mut new = all(genuine);
+        new.retain(|one| {
+            let version = in_short(&one.fingerprint);
+            let number = by_number(one.kind, &one.id, one.serial);
+            version.is_some_and(|v| self.versions.insert(v)) && !self.numbers.contains(&number)
+        });
+        let new: Vec<_> = new
+            .iter()
+            .map(|one| FoundOne {
+                kind: one.kind,
+                id: &one.id,
+                serial: one.serial,
+                fingerprint: &one.fingerprint,
+            })
+            .collect();
+        found(&new, false)
     }
 
     /// Whether the store is older than the log.
@@ -260,13 +394,12 @@ impl Losses {
         for of_a_kind in gone.chunk_by(|(a, _), (b, _)| a.kind() == b.kind()) {
             let names = of_a_kind.iter().filter_map(|(_, name)| name.as_deref());
             let names: Vec<_> = names.take(MOST_NAMES).collect();
-            for some in of_a_kind.chunks(IN_ONE_EVENT) {
-                let ids: Vec<_> = some.iter().map(|(id, _)| id.to_string()).collect();
+            for ids in in_lists(of_a_kind.iter().map(|(id, _)| id.to_string())) {
                 let event = Event::new("system", RECORDS_GONE, Outcome::Failure)
-                    .detail("kind", some[0].0.kind())
+                    .detail("kind", of_a_kind[0].0.kind())
                     .detail("records", of_a_kind.len())
                     .detail("names", names.join(", "))
-                    .detail("ids", ids.join(" "));
+                    .detail("ids", ids);
                 events.push(event);
             }
         }
@@ -309,6 +442,14 @@ mod tests {
     use super::*;
     use iams_audit::{AuditLog, MemorySink};
     use iams_core::Contents;
+
+    fn listed(id: &str, serial: u64) -> Listed {
+        Listed {
+            id: id.into(),
+            serial,
+            signature: format!("{id} {serial}"),
+        }
+    }
 
     /// An audit log, and a store.
     struct Site {
@@ -354,8 +495,7 @@ mod tests {
             );
             if is_saved {
                 self.store.retain(|(_, l)| l.id != id);
-                let (id, serial) = (id.to_string(), at);
-                self.store.push((kind, Listed { id, serial }));
+                self.store.push((kind, listed(id, at)));
             }
         }
 
@@ -377,13 +517,15 @@ mod tests {
                 },
                 now,
             );
-            let says = events.iter().map(|e| {
+            let events = events.events;
+            let says = events.iter().filter_map(|e| {
                 let detail = |name| e.details.get(name).map_or("", String::as_str);
-                match &*e.action {
+                Some(match &*e.action {
                     STORE_OLDER => format!("{} older since {}", detail("changes"), detail("since")),
                     RECORDS_GONE => detail("ids").to_string(),
+                    RECORDS_FOUND => return None,
                     other => panic!("{other}"),
-                }
+                })
             });
             let says = says.collect();
             events.into_iter().for_each(|event| self.add(now, event));
@@ -422,16 +564,7 @@ mod tests {
         assert_eq!(site.list(5000), NOTHING, "it is in the log");
 
         // It comes back, and is gone again.
-        let serial = 100;
-        let app = |id: &str| {
-            (
-                RecordKind::Application,
-                Listed {
-                    id: id.into(),
-                    serial,
-                },
-            )
-        };
+        let app = |id: &str| (RecordKind::Application, listed(id, 100));
         site.store.push(app("app"));
         assert_eq!(site.list(6000), NOTHING);
         site.store.clear();
@@ -480,34 +613,32 @@ mod tests {
             begins,
             records: ids
                 .iter()
-                .map(|id| {
-                    let id = id.to_string();
-                    (RecordKind::Application, Listed { id, serial: 100 })
-                })
+                .map(|id| (RecordKind::Application, listed(id, 100)))
                 .collect(),
             ends,
         };
+        let gone = |losses: &mut Losses, part, now| {
+            let mut events = losses.list(part, now).events;
+            events.retain(|e| e.action == RECORDS_GONE);
+            events.len()
+        };
         let losses = &mut site.losses;
-        assert!(losses.list(part(true, &["app"], false), 2000).is_empty());
+        assert_eq!(gone(losses, part(true, &["app"], false), 2000), 0);
         // The store didn't answer any more, and an hour later it does.
-        assert!(losses.list(part(true, &["app"], false), 3000).is_empty());
-        assert!(losses.list(part(false, &["other"], false), 3000).is_empty());
-        assert!(losses.list(part(false, &[], true), 3000).is_empty());
+        assert_eq!(gone(losses, part(true, &["app"], false), 3000), 0);
+        assert_eq!(gone(losses, part(false, &["other"], false), 3000), 0);
+        assert_eq!(gone(losses, part(false, &[], true), 3000), 0);
         // There is no list to go on with.
-        assert!(losses.list(part(false, &[], true), 3000).is_empty());
+        assert_eq!(gone(losses, part(false, &[], true), 3000), 0);
         // What was in the last one doesn't count for this one.
-        assert!(losses.list(part(true, &["app"], false), 4000).is_empty());
-        assert_eq!(losses.list(part(false, &[], true), 4000).len(), 1);
+        assert_eq!(gone(losses, part(true, &["app"], false), 4000), 0);
+        assert_eq!(gone(losses, part(false, &[], true), 4000), 1);
 
         // Something new can come before the place where the list is by then.
-        assert!(
-            losses
-                .list(part(true, &["app", "other"], false), 5000)
-                .is_empty()
-        );
+        assert_eq!(gone(losses, part(true, &["app", "other"], false), 5000), 0);
         site.sign(5000, "a", records::CREATED, true);
         site.sign(5000, "a", "secret", true);
-        assert!(site.losses.list(part(false, &[], true), 5001).is_empty());
+        assert_eq!(gone(&mut site.losses, part(false, &[], true), 5001), 0);
         site.store.retain(|(_, l)| l.id != "a");
         assert_eq!(site.list(6000), ["a"]);
     }
@@ -690,5 +821,150 @@ mod tests {
         let elsewhere = system(ELSEWHERE);
         site.add(6 * DAY, elsewhere);
         assert!(silence(&mut site, 7 * DAY).is_some());
+    }
+
+    /// The first list ever says what there was. Whatever comes later without being signed
+    /// here is worth a look.
+    #[test]
+    fn versions_that_the_log_does_not_know_are_looked_at() {
+        let app = |id: &str, serial| (RecordKind::Application, listed(id, serial));
+        let shown = |all: &[(&str, u64)]| Contents {
+            clients: all
+                .iter()
+                .map(|(id, serial)| {
+                    let mut client = client(id);
+                    client.card.serial = *serial;
+                    client.card.signature = listed(id, *serial).signature;
+                    client
+                })
+                .collect(),
+            ..Contents::default()
+        };
+        let ids = |events: &[Event]| -> Vec<String> {
+            let other = events.iter().find(|e| e.action != RECORDS_FOUND);
+            assert_eq!(other, None);
+            let ids = events.iter().filter_map(|e| e.details.get("ids"));
+            let ids = ids.flat_map(|ids| ids.split(' '));
+            ids.map(|id| id.rsplit_once('=').unwrap().0.into())
+                .collect()
+        };
+        let mut site = Site::new();
+        let list = |site: &mut Site, begins, there: &[(RecordKind, Listed)], ends| {
+            let records = there.to_vec();
+            let part = StoreList {
+                begins,
+                records,
+                ends,
+            };
+            let compared = site.losses.list(part, 1000);
+            for event in &compared.events {
+                site.add(1000, event.clone());
+            }
+            let strange = compared.strange.into_iter().map(|(_, id)| id);
+            (ids(&compared.events), strange.collect::<Vec<_>>())
+        };
+        let nothing = || (Vec::<String>::new(), Vec::<String>::new());
+
+        // The machine stops in the middle of it.
+        let old = [app("a", 1), app("b", 1), app("c", 1)];
+        let first = list(&mut site, true, &old[..1], false);
+        assert_eq!(first, (vec!["a=1".to_string()], vec![]));
+        site.start();
+        site.sign(500, "new", records::CREATED, true);
+        let mut unsigned = app("unsigned", 1);
+        unsigned.1.signature.clear();
+        let long = "x".repeat(LONGEST_ID + 1);
+        let odd = [unsigned.clone(), app("a =", 1), app(&long, 1)];
+        let some = [&old[..], &odd].concat();
+        let first = list(&mut site, true, &some, false);
+        assert_eq!(first, (vec!["b=1".to_string(), "c=1".to_string()], vec![]));
+        // An earlier version of IAMS has only written down the number of this one.
+        let first = list(&mut site, false, &[app("new", 500)], true);
+        assert_eq!(first, (vec!["new=500".to_string()], vec![]));
+        let last = site.records.last().unwrap();
+        assert_eq!(last.details["what"], EVERYTHING);
+        assert_eq!(last.details["records"], "7");
+
+        // From now on, that is news. It is strange until somebody has shown it.
+        let mut all = [&some[..], &[app("new", 500)]].concat();
+        for _ in 0..2 {
+            site.start();
+            assert_eq!(list(&mut site, true, &all, true), nothing());
+        }
+        // So nobody can sign something else under that number.
+        let mut forged = all.clone();
+        forged.last_mut().unwrap().1.signature = listed("forged", 500).signature;
+        let strange = vec!["new".to_string()];
+        for _ in 0..2 {
+            assert_eq!(
+                list(&mut site, true, &forged, true),
+                (vec![], strange.clone())
+            );
+            site.start();
+        }
+        // Another instance may still have an earlier version, and only tell the number.
+        site.sign(600, "elsewhere", "secret", true);
+        all.push(app("elsewhere", 600));
+        for _ in 0..2 {
+            assert_eq!(list(&mut site, true, &all, true), nothing());
+            site.start();
+        }
+        (all[0], all[1]) = (app("a", 2), app("b", 1000));
+        all.push(app("backdoor", 1));
+        let strange = ["a", "b", "backdoor"].map(String::from).to_vec();
+        for _ in 0..2 {
+            let found = list(&mut site, true, &all, true);
+            assert_eq!(found, (vec![], strange.clone()));
+        }
+        let seen = shown(&[("a", 2), ("backdoor", 1), ("c", 1), ("new", 500)]);
+        let events = site.losses.look_at(&seen);
+        assert_eq!(ids(&events), ["a=2", "backdoor=1"]);
+        assert!(events.iter().all(|e| e.details["what"] == "later"));
+        events.into_iter().for_each(|e| site.add(1000, e));
+        assert_eq!(site.losses.look_at(&seen), []);
+        for _ in 0..2 {
+            let found = list(&mut site, true, &all, true);
+            assert_eq!(found, (vec![], vec!["b".to_string()]));
+            site.start();
+        }
+        // Somebody has put back an older one on purpose.
+        let older = Finding {
+            kind: RecordKind::Application,
+            id: "b".into(),
+            name: None,
+            what: Difference::Older,
+            serial: 1000,
+            versions: Vec::new(),
+        };
+        accepted(&[older])
+            .into_iter()
+            .for_each(|e| site.add(1000, e));
+        site.start();
+        assert_eq!(list(&mut site, true, &all, true), nothing());
+
+        // Never more than so many at once.
+        let mut site = Site::new();
+        assert_eq!(list(&mut site, true, &[], true), nothing());
+        let many: Vec<_> = (0..1500).map(|n| app(&format!("app{n}"), 1)).collect();
+        assert!(list(&mut site, true, &many[..600], false).1.len() == 600);
+        assert!(list(&mut site, false, &many[600..], true).1.len() == 400);
+        assert!(list(&mut site, true, &many[..600], false).1.len() == 600);
+    }
+
+    fn client(id: &str) -> iams_core::model::OAuthClient {
+        iams_core::model::OAuthClient {
+            client_id: id.into(),
+            tenant_id: iams_core::TenantId::generate(),
+            name: id.into(),
+            kind: iams_core::model::ClientKind::Public,
+            redirect_uris: Vec::new(),
+            allowed_scopes: Default::default(),
+            backchannel_logout_uri: None,
+            networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
+            created_at: 1,
+            card: Default::default(),
+        }
     }
 }

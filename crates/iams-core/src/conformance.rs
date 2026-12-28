@@ -1112,6 +1112,11 @@ async fn audit_ends(s: S) {
 async fn lists_of_records(s: S) {
     let list = async |kind, after: Option<&str>, most| {
         let listed = s.list_records(kind, after, most).await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .all(|l| l.signature == format!("nobody {}", l.serial))
+        );
         let listed = listed.into_iter().map(|l| (l.id, l.serial));
         listed.collect::<Vec<_>>()
     };
@@ -1124,7 +1129,7 @@ async fn lists_of_records(s: S) {
     );
     let card = |serial| Card {
         serial,
-        signature: "nobody".into(),
+        signature: format!("nobody {serial}"),
     };
     let mut all = [Vec::new(), Vec::new(), Vec::new()];
     let of = [&acme, &globex, &acme, &globex, &acme];

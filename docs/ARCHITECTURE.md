@@ -863,6 +863,12 @@ signed is in there with its ID and serial number, and nothing in IAMS deletes on
 - **Older** (`system.store_older`) is a store that has none of the last changes, two at least. One can be
   missing because it couldn't be saved. The last ten seconds before the end don't count either. This is asked once,
   with the first list.
+- **More than the log knows** is worth a look, too. `record.signed` has a fingerprint of each signature, so
+  a second one under the same serial number, or one with an old date, isn't in the log. Only somebody with the
+  master key can make those. The first list of all goes into the log (`system.records_found`, `first`, and
+  then `everything`), as nobody knows how that came to be. Later, the keeper asks to see such a record. If it is
+  genuine, there is a line that the store has it since then (`later`). This isn't an alarm: other instances only
+  tell each other what was [taken away](#several-instances), so their other changes look the same.
 - **An old copy of everything** fits together. Only the clock shows it: if the last line of the log is more than
   a day old, there is a `system.long_silence`.
 
@@ -899,7 +905,8 @@ their way. Inside is a line that says which parts there are, and then the parts:
   warned of it later.
 - **`authority/compared.rs`** compares a store with a log. Each `record.signed` has a serial number, so the log
   knows which versions there were of every record, by whom, and what was different. The number is never
-  smaller than the time of the authority at that moment, which is what `--intruder-since` goes by.
+  smaller than the time of the authority at that moment, which is what `--intruder-since` goes by. Whoever has
+  the master key can choose the number, but then the log doesn't have the fingerprint.
 
 ## Changes that take two administrators
 

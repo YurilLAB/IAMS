@@ -960,6 +960,7 @@ impl Store for MemoryStore {
         let listed = |id: String, card: &Card| Listed {
             id,
             serial: card.serial,
+            signature: card.signature.clone(),
         };
         let all: Box<dyn Iterator<Item = Listed>> = match kind {
             RecordKind::Account => {

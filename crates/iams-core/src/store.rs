@@ -98,6 +98,8 @@ pub struct Listed {
     /// The how-manyth version it says it is, see
     /// [`Card::serial`](crate::model::Card::serial).
     pub serial: u64,
+    /// The signature that it has, good or not.
+    pub signature: String,
 }
 
 /// Some of the accounts that somebody has looked for.
