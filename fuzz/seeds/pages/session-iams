@@ -1,0 +1,2 @@
+GET /authorize?response_type=code&client_id=wiki&redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&scope=openid%20iams%3Aaccount&state=x9&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+cookie: {session}

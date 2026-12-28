@@ -1,0 +1,12 @@
+GET /authorize?response_type=code&client_id=wiki&redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&scope=openid&state=x9&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+cookie: {copied}; iams_here=x9
+===
+POST /session/refresh
+sec-secure-session-id: "{name}"
+===
+POST /session/refresh
+sec-secure-session-id: "{name}"
+secure-session-response: "eyJ0eXAiOiJkYnNjK2p3dCIsImFsZyI6IkVTMjU2In0.eyJqdGkiOiJ4OSJ9.AA"
+===
+GET /authorize?response_type=code&client_id=wiki&redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&scope=openid&state=x9&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+cookie: {copied}; iams_here={name}

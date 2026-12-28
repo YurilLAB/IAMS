@@ -899,13 +899,61 @@ before they were changed is refused in the same way. The server compares the add
 checked the secret, so that only somebody who has the right one causes `access.application_elsewhere`.
 An intruder in the server can skip that. But they would still need the secret.
 
+## One sign-in for several applications
+
+There is no table of sessions. With `session_max_secs`, whoever has signed in gets a cookie that the
+key keeper has sealed (`iams-oidc/src/authority/local/sessions.rs`): whose it is, when and how they signed
+in, when it ends, when and how often it was used, and the network or the key that it is bound to. The store knows nothing of
+it, so nobody can find one there, and instances have nothing to share but the key.
+
+```text
+browser ── GET /authorize, cookie ──► server ── request, cookie, account ──► keeper
+                                                 is it over? for IAMS itself? asked for more?
+                                                 the right browser or network?
+        ◄── 303 to the application, code ─────── grant with the same auth_time, amr and sid
+            and the cookie anew
+```
+
+- **What ends before its time** is in the signed account (`ended_sessions`), so it is as safe as a
+  disabled account: key keepers tell each other, and an older version of the account doesn't help. After a restart, a keeper
+  that sees an older version knows from its log that something has ended, but not what, and then lets nobody go on
+  who signed in before. An account remembers up to 30. One more ends all sessions from before.
+- **The server only asks for the end of a session.** The keeper makes the new version of the account itself, and
+  whatever else the server has put into it is dropped. So two people who sign out at the same moment don't
+  look like an attack.
+- **The number of a session (`sid`)** stays the same when somebody signs in again in the same browser, because
+  an application has asked for it. Applications know the session by it, and all have to hear when
+  it ends. The key is another one, though, and so is what proves that the browser is still there.
+
+### The key of the browser
+
+Browsers with Device Bound Session Credentials make a key pair that can't be copied, and sign challenges with it
+(`iams-crypto/src/dbsc.rs`, `iams-server/src/routes/session.rs`):
+
+```text
+sign-in        ◄── cookie, Secure-Session-Registration: challenge
+browser        ── POST /session/bind, its new key, the challenge signed ──► the cookie with the key in it,
+                                                 a second cookie for 10 minutes, and a name for the session
+/authorize     the second cookie is missing? The browser waits, and by itself:
+browser        ── POST /session/refresh, name ──► 403, challenge
+browser        ── POST /session/refresh, name, signed ──► the second cookie
+```
+
+- **The name of the session is a sealed note** of whose it is and which key it has. When the page of an application
+  has sent the browser here, it sends no cookies along with these requests, because they come from another site by the rules for
+  `SameSite`. The name is all that there is, and it is good for nothing else.
+- **The second cookie names the key**, not the session.
+- The W3C's text is a draft. The form of the first one, with the key among the claims, is
+  understood as well. Browsers without all this ignore the header.
+
 ## Telling applications about sign-outs
 
 An application that has made a session of its own doesn't notice when somebody is signed out. If it
 has a `backchannel_logout_uri`, it is told (`iams-oidc/src/logout.rs`, `iams-server/src/logout.rs`):
 
 ```text
-server     saves an account ──► porter: is it signed, and is tokens_valid_after new?
+server     saves an account ──► porter: is it signed, and is tokens_valid_after new,
+                                        or a session among ended_sessions?
 porter     ── account + application ──► keeper: both genuine, signed out in the last
                                         10 minutes, same organisation? ► logout token
 porter     ── POST logout_token ──► application

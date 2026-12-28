@@ -185,6 +185,8 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             .collect::<BTreeSet<_>>(),
             backchannel_logout_uri: None,
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: START,
             card: Card::default(),
         },

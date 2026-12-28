@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use iams_core::model::{
-    Card, ClientKind, MfaState, OAuthClient, PREVIOUS_PASSWORD_SECS, Passkey, PreviousPassword,
-    Role, User, UserStatus,
+    Card, ClientKind, EndedSession, MfaState, OAuthClient, PREVIOUS_PASSWORD_SECS, Passkey,
+    PreviousPassword, Role, User, UserStatus,
 };
 use iams_core::{Permission, RoleId, TenantId, UserId};
 use iams_crypto::{SigningKey, VerifyingKey, b64};
@@ -77,6 +77,8 @@ struct UserFacts<'a> {
     role_ends: &'a BTreeMap<RoleId, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provisioned: Option<ProvisionedFacts<'a>>,
+    #[serde(skip_serializing_if = "<[EndedSession]>::is_empty")]
+    ended_sessions: &'a [EndedSession],
 }
 
 #[derive(Serialize)]
@@ -155,6 +157,7 @@ impl Record for User {
                 switched_off: p.switched_off,
                 removed: p.removed,
             }),
+            ended_sessions: &self.ended_sessions,
         };
         message("user", serial, &facts)
     }
@@ -224,6 +227,10 @@ struct ClientFacts<'a> {
     // Likewise.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     networks: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    post_logout_redirect_uris: &'a [String],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_sign_in: bool,
 }
 
 impl private::Sealed for OAuthClient {}
@@ -247,6 +254,8 @@ impl Record for OAuthClient {
             created_at: self.created_at,
             backchannel_logout_uri: self.backchannel_logout_uri.as_deref(),
             networks: &self.networks,
+            post_logout_redirect_uris: &self.post_logout_redirect_uris,
+            own_sign_in: self.own_sign_in,
         };
         message("client", serial, &facts)
     }
@@ -311,6 +320,8 @@ pub(super) enum Change {
     RecoveryCodesCleared,
     /// Access tokens from before don't work any more.
     SignedOut,
+    /// Somebody has signed out in one browser.
+    SessionEnded,
     /// Links in earlier alerts don't work any more.
     LinksCut,
     /// Most of the browsers that the account knew are strangers again.
@@ -336,6 +347,7 @@ impl Change {
                 | Self::PasskeyRemoved
                 | Self::RecoveryCodesCleared
                 | Self::SignedOut
+                | Self::SessionEnded
                 | Self::LinksCut
                 | Self::BrowsersForgotten
         )
@@ -389,6 +401,7 @@ impl fmt::Display for Change {
             Self::RecoveryCodesReplaced => "recovery codes replaced",
             Self::RecoveryCodesCleared => "recovery codes cleared",
             Self::SignedOut => "signed out",
+            Self::SessionEnded => "signed out in one browser",
             Self::LinksCut => "alert links cut",
             Self::BrowsersForgotten => "known browsers forgotten",
         })
@@ -540,6 +553,15 @@ pub(super) fn changes(
         }
         note(is > was, change);
     }
+    // What has ended stays that way for as long as it matters.
+    let is_revived = |s: &EndedSession| {
+        !after.ended_sessions.contains(s) && s.until > now && after.accepts_token_issued_at(s.at)
+    };
+    if before.ended_sessions.iter().any(is_revived) {
+        return Err("bring back a session");
+    }
+    let new = |s: &EndedSession| !before.ended_sessions.contains(s);
+    note(after.ended_sessions.iter().any(new), Change::SessionEnded);
     // No time, and what number exactly is not for the server to say.
     if after.browsers_since < before.browsers_since {
         return Err("bring back a browser");
@@ -565,6 +587,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         browsers_since,
         enabled_at,
         provisioned,
+        ended_sessions,
         ..
     } = user;
     *status == UserStatus::Active
@@ -577,6 +600,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         && *browsers_since == 0
         && *enabled_at == 0
         && provisioned.is_none()
+        && ended_sessions.is_empty()
 }
 
 #[cfg(test)]
@@ -710,6 +734,11 @@ mod tests {
                 "browsers_since",
                 |u| u.forget_places_but(None),
                 Some(Change::BrowsersForgotten),
+            ),
+            (
+                "ended_sessions",
+                |u| u.end_session("one", NOW + 100, NOW),
+                Some(Change::SessionEnded),
             ),
             ("failed_logins", |u| u.attempts.failed_logins = 3, None),
             (
@@ -901,6 +930,23 @@ mod tests {
         let mut later = u.clone();
         later.browsers_since = 7;
         assert!(changes(&later, &u, NOW).is_err());
+        // What has ended, for as long as its cookie would be good.
+        let mut later = u.clone();
+        later.end_session("one", NOW + 100, NOW);
+        let again = Err("bring back a session");
+        assert_eq!(changes(&later, &u, NOW + 99), again);
+        assert_eq!(changes(&later, &u, NOW + 100), Ok(BTreeSet::new()));
+        let mut sooner = later.clone();
+        sooner.ended_sessions[0].until = NOW + 1;
+        assert_eq!(changes(&later, &sooner, NOW), again);
+        let mut other = u.clone();
+        other.end_session("two", NOW + 100, NOW);
+        assert_eq!(changes(&later, &other, NOW), again);
+        // Unless all of them have.
+        let mut everywhere = u.clone();
+        everywhere.tokens_valid_after = NOW + 1;
+        let found = changes(&later, &everywhere, NOW + 1).unwrap();
+        assert_eq!(found, BTreeSet::from([Change::SignedOut]));
         // Why an account is off matters: nobody may cover up the other reason.
         let mut disabled = u.clone();
         disabled.status = UserStatus::Disabled;
@@ -919,6 +965,7 @@ mod tests {
             "enabled_at",
             "browsers_since",
             "provisioned",
+            "ended_sessions",
         ];
         let mut u = user();
         let text = |u: &User| String::from_utf8(u.message(1)).unwrap();
@@ -927,6 +974,7 @@ mod tests {
         u.enabled_at = NOW;
         u.browsers_since = 1;
         u.provisioned = Some(Provisioned::by("hr", None));
+        u.end_session("one", NOW + 100, NOW);
         assert!(words.iter().all(|w| text(&u).contains(w)), "{}", text(&u));
     }
 
@@ -968,12 +1016,14 @@ mod tests {
             allowed_scopes: BTreeSet::from(["openid".into()]),
             backchannel_logout_uri: None,
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: NOW,
             card: Card::default(),
         };
         sign(&key, &mut client, NOW);
         assert!(is_genuine(public, &client));
-        let tries: [fn(&mut OAuthClient); 9] = [
+        let tries: [fn(&mut OAuthClient); 11] = [
             |c| c.client_id = "other".into(),
             |c| c.tenant_id = TenantId::generate(),
             |c| c.name = "Bank".into(),
@@ -989,6 +1039,8 @@ mod tests {
             |c| c.created_at = 0,
             |c| c.backchannel_logout_uri = Some("https://app.example/out".into()),
             |c| c.networks = vec!["203.0.113.0/24".into()],
+            |c| c.post_logout_redirect_uris = vec!["https://evil.example/".into()],
+            |c| c.own_sign_in = true,
         ];
         for attempt in tries {
             let mut other = client.clone();
@@ -999,6 +1051,7 @@ mod tests {
         let facts = String::from_utf8(client.message(client.card.serial)).unwrap();
         assert!(!facts.contains("logout"), "{facts}");
         assert!(!facts.contains("networks"), "{facts}");
+        assert!(!facts.contains("own_sign_in"), "{facts}");
         // Nobody can keep them from hearing of it.
         client.backchannel_logout_uri = Some("https://app.example/out".into());
         sign(&key, &mut client, NOW);
@@ -1013,6 +1066,11 @@ mod tests {
             client.networks = networks;
             assert!(!is_genuine(public, &client));
         }
+        // Nor open it with the sign-in for another one.
+        client.own_sign_in = true;
+        sign(&key, &mut client, NOW);
+        client.own_sign_in = false;
+        assert!(!is_genuine(public, &client));
     }
 
     #[test]

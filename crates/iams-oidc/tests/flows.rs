@@ -270,7 +270,7 @@ async fn account_lockout_survives_new_flows() {
     let (pending, cookie) = start(&h, "web", WEB_REDIRECT, "openid", &challenge).await;
     assert!(matches!(
         password(&h, &pending, &cookie, PASSWORD).await,
-        LoginOutcome::Redirect(_)
+        LoginOutcome::Redirect(_, _)
     ));
 }
 
@@ -723,7 +723,7 @@ async fn recovery_codes_work_once() {
     password(&h, &pending, &cookie, PASSWORD).await;
     assert!(matches!(
         second_factor(&h, &pending, &cookie, &codes[0]).await,
-        LoginOutcome::Redirect(_)
+        LoginOutcome::Redirect(_, _)
     ));
     let (pending, cookie) = start(&h, "web", WEB_REDIRECT, "openid", &challenge).await;
     password(&h, &pending, &cookie, PASSWORD).await;

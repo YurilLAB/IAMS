@@ -1,0 +1,10 @@
+GET /logout?id_token_hint=x9&post_logout_redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&client_id=wiki&state=%3Cx9%3E
+cookie: {session}
+===
+POST /logout/confirm
+cookie: {session}
+
+post_logout_redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&client_id=wiki&state=%22x9%3D
+===
+GET /authorize?response_type=code&client_id=wiki&redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&scope=openid&state=x9&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+cookie: {session}

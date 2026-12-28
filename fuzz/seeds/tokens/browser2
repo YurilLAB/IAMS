@@ -1,0 +1,3 @@
+browser2
+{"typ":"dbsc+jwt","alg":"ES256"}
+{"jti":"a challenge","aud":"https://id.example/session/bind","key":{}}

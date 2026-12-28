@@ -5,8 +5,8 @@ there. Each of them also knows what must never happen, whatever comes in:
 
 | Target | Input | Never |
 | --- | --- | --- |
-| `pages` | One or more whole requests to a server with accounts and an application | An error 500, a token or code for whoever knows no password, text that breaks out of its page, a redirect to elsewhere |
-| `tokens` | Access tokens, DPoP proofs, assertions and keys of applications, signed or not | One that counts without a signature, or for something other than what it says; a key for which every signature is right |
+| `pages` | One or more whole requests to a server with accounts and an application | An error 500, a token or code for whoever knows no password, the same for a copied session cookie, text that breaks out of its page, a redirect to elsewhere |
+| `tokens` | Access tokens, DPoP proofs, proofs of browsers, assertions and keys of applications, signed or not | One that counts without a signature, or for something other than what it says; a key for which every signature is right |
 | `passkeys` | What a browser and an authenticator send | Anybody getting in without the private key, or with a page of another site |
 | `scim` | What another system says about who works there | Somebody who has left and is taken for one who is still there |
 | `fields` | Names, addresses, scopes, codes, credentials | An address that sends codes in the clear or carries out code; a value that is accepted once and refused when it is read again |

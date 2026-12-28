@@ -19,6 +19,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | --- | --- |
 | **OAuth 2.0 / OIDC** | Authorization code flow with **mandatory PKCE (S256)**, ID tokens, JWT access tokens (RFC 9068), UserInfo, discovery, JWKS, token revocation (RFC 7009), `iss` in authorization responses (RFC 9207) |
 | **Tokens** | EdDSA (Ed25519) or ES256 signing, key rotation with retired-key verification, rotating refresh tokens with **reuse detection** that revokes the whole token family, **revocable access tokens** (sign-out everywhere, disable, password change, MFA reset) and RFC 7662 **introspection** for resource servers. Applications that want to **hear at once** when somebody is signed out (OpenID Connect Back-Channel Logout) |
+| **One sign-in** | If you like, one sign-in **opens all applications**, for a working day for example. The browser proves with a key that it is **still on the same computer**, if it can (Device Bound Session Credentials); otherwise it only works in the network where it was made. So a stolen cookie is soon worth little, IAMS's own settings always take a sign-in of their own, and signing out reaches every application that listens |
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
@@ -64,6 +65,10 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
 - **Other sites can't use your visitors.** A page somewhere else can't have the
   browsers of the people who look at it open or send anything here in their name, except
   the way applications do it.
+- **One sign-in for all applications is no master key.** What a browser keeps for it is
+  sealed and stands in no database. If the browser can make a key for it, a copy is worth
+  nothing on another computer, after ten minutes at most; if not, nothing in another
+  network. It never opens an account's settings or the administration.
 - **MFA can't be brute-forced around.** TOTP failures count toward account
   lockout, lockout counters only reset after *all* factors pass, and changing
   MFA needs a recent sign-in (a stolen or refreshed token isn't enough).
@@ -1320,6 +1325,13 @@ off people who were there only yesterday.
     an administrator disabled their account at another one, it could be active again a few seconds later.
     Likewise, a sign-out could get lost, or a new password give way to the old one. Now both changes
     count. A single instance never had this.
+57. [One sign-in can open all applications](#sign-in-once-for-all-applications). It is off until you set
+    `session_max_secs`. Two things are new without it: ID tokens of people who have used a passkey say so
+    (`acr` is `phr`), and there is an address where applications can send people who
+    [sign out](#sign-out-of-all-applications). Update all instances before you switch it on. Once
+    somebody has signed out of one browser, an earlier version doesn't let that person in any more, nor does it
+    know an application that has got `post_logout_redirect_uris` or `own_sign_in`, so going back to one
+    takes the backup of the store.
 
 ### Connect an application
 
@@ -1336,6 +1348,7 @@ from `/.well-known/openid-configuration`.
 | Revocation | `POST /revoke` |
 | Introspection | `POST /introspect` (confidential clients; same-tenant tokens only) |
 | Accounts from another system | `/scim/v2/Users`, with a token of [its own](#let-another-system-say-who-works-there) |
+| Signing out | `GET` / `POST /logout`, see [below](#sign-out-of-all-applications) |
 | Sign-outs | IAMS calls the application, see [below](#tell-applications-when-somebody-is-signed-out) |
 | Health / readiness | `GET /healthz`, `GET /readyz` |
 
@@ -1425,6 +1438,74 @@ Codes for the admin API never work in another network, unless `admin_same_networ
 IAMS doesn't offer sign-ins with a code to type in on another device (device flow), which is used for
 the same trick.
 
+### Sign in once for all applications
+
+Without this, every application sends people to the sign-in page. That is safe, but it teaches them to type
+their password wherever a page asks for it, and that is what fake pages live on. With this, they
+sign in once, and the next application opens without a page:
+
+```toml
+[security]
+session_max_secs = 28800    # 8 hours, then sign in again. 0 (default): every application asks
+session_idle_secs = 3600    # or after an hour without opening an application
+```
+
+The price is a cookie that is worth something. Programs that steal cookies from browsers are an
+industry, and a stolen one needs neither password nor passkey. So
+
+| If | then |
+| --- | --- |
+| the browser can make a key that doesn't leave the computer ([Device Bound Session Credentials](https://www.w3.org/TR/dbsc/), at the end of 2026 mainly Chrome on Windows) | it has to prove every ten minutes that it still has it. That happens by itself, and people can take their laptop anywhere. What somebody copies is worth nothing on another computer, after those ten minutes at most |
+| it can't | the session only works in the network where it was made. With `session_same_network = false` it works everywhere, for a thief as well |
+
+The first one was tried with Chrome 159 on Linux, with a key in software, on a desktop and in the sizes
+of phones, and not yet with a security chip (TPM). Browsers that don't know about it use the second one by
+themselves.
+
+These always take a sign-in of their own:
+
+- **IAMS itself**: everything with an `iams:` scope, so the settings of an account and all of the
+  administration.
+- **Applications where you want that**, for example the payroll: `own_sign_in = true` in the
+  configuration file, or `PUT /admin/v1/clients/{id}/own-sign-in` with `{"required": true}`.
+- **Whatever an application asks for**: `prompt=login`, `max_age` if the sign-in is longer ago, and
+  `acr_values=phr` if it was without a passkey. The ID token says when people signed in
+  (`auth_time`), how (`amr`, and `acr` is `phr` for a passkey), and in which session (`sid`).
+- **[Programs on people's own computers](#programs-on-peoples-own-computers)** show a page with
+  "Continue as", because any program can open a browser and wait for the answer. So does
+  `prompt=select_account`.
+- Accounts for emergencies, everybody whose password has to be
+  [compared with leaked ones](#refuse-leaked-passwords) again, and an application that sends the same
+  browser here more than 30 times in an hour.
+
+A new password, disabling an account, "This wasn't me" and everything else that signs somebody out ends their
+sessions in all browsers at once, at every instance. The audit log has `auth.continued` for each application that was
+opened this way, and `session.refused` when a cookie came from another computer or network.
+`prompt=none` works with a redirect, and in a hidden frame if the application is under the same domain as
+IAMS, like `portal.example.com` for `id.example.com`. In the frame of any other site, browsers send no
+cookies, and the answer is `login_required`.
+
+### Sign out of all applications
+
+An application that has a button "Sign out" ends its own session and sends the browser to `/logout`
+([OpenID Connect RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)):
+
+```
+https://id.example.com/logout?id_token_hint=ID_TOKEN&post_logout_redirect_uri=https://portal.example.com/bye&state=...
+```
+
+- **With an ID token of this session**, it ends at once. Without one, IAMS asks first, because any
+  page can send people there.
+- **Afterwards, the browser goes to** `post_logout_redirect_uri`, if you have registered exactly that
+  address: `post_logout_redirect_uris = ["https://portal.example.com/bye"]` in the configuration file,
+  or `PUT /admin/v1/clients/{id}/post-logout-redirect-uris` with `{"uris": [...]}`. Otherwise
+  IAMS shows a page of its own.
+- **The other applications** hear of it if they have a `backchannel_logout_uri` (next section). The message has a
+  `sid`, and only the session with that number is over: the phone stays signed in. Whatever doesn't
+  listen has to be signed out of by hand, and the page says so.
+- **Refresh tokens** (`offline_access`) go on after that, as OpenID Connect wants it. To end those as well,
+  use "sign out everywhere" (`POST /account/v1/sessions/revoke`).
+
 ### Tell applications when somebody is signed out
 
 Disabling an account ends all of its tokens. But most applications make a session of their
@@ -1449,7 +1530,8 @@ curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/backchannel-logo
   HTTPS. If it has a port other than 443, add that to `server.app_ports` and restart IAMS.
 - **The application** gets a `POST` with a `logout_token`, a token signed by IAMS. It has to check
   the signature, `iss`, `aud`, `exp` and `events` (the library does that), end every session of the
-  person in `sub`, and answer `200`. Messages come for everybody in the organisation, also for people
+  person in `sub`, and answer `200`. If there is a `sid`, it only has to end the session that began
+  with an ID token with the same `sid`. Messages come for everybody in the organisation, also for people
   who have never used the application.
 - **If it doesn't answer**, IAMS tries again four times within about nine minutes, and then
   records `logout.failed` and tells your `security_contacts`: end the session there yourself.
@@ -1473,7 +1555,7 @@ Every call needs the area's scope in the token **and** the permission.
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
 | `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
-| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` · `PUT /clients/{id}/post-logout-redirect-uris` · `PUT /clients/{id}/own-sign-in` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 `role_ends` of a user has the Unix time for each role that ends by itself; one that has ended isn't
 in `roles` any more.

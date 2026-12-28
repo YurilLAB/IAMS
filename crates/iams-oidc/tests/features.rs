@@ -37,6 +37,8 @@ async fn add_resource_server(h: &H, tenant: TenantId, id: &str) -> BasicCredenti
             allowed_scopes: BTreeSet::new(),
             backchannel_logout_uri: None,
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: START,
             card: Default::default(),
         },

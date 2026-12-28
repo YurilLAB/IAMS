@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::app::Shared;
 use crate::html;
 use crate::http::{ApiError, ClientIp, Credentials, SentBy, Who, authorization, cookie};
-use crate::routes::security;
+use crate::routes::{security, session};
 use crate::when;
 
 /// When to come back if there are too many.
@@ -89,7 +89,7 @@ fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
 /// `GET /authorize`
 pub async fn authorize(
     State(s): State<Shared>,
-    headers: HeaderMap,
+    Who(visitor): Who,
     query: Result<Query<AuthorizeParams>, QueryRejection>,
 ) -> Response {
     let Ok(Query(params)) = query else {
@@ -98,22 +98,31 @@ pub async fn authorize(
             "The sign-in request is malformed (duplicate or invalid parameters).",
         );
     };
-    match s.provider.authorize(params).await {
+    match s.provider.authorize_from(params, &visitor).await {
         Ok(AuthorizeOutcome::Login {
             pending,
             flow_secret,
             client_name,
             passkey,
             typing,
+            known_as,
         }) => {
-            let page = html::login(&client_name, &pending.id, None, passkey.as_ref(), &typing);
+            let (passkey, known_as) = (passkey.as_ref(), known_as.as_deref());
+            let page = html::login(&client_name, &pending.id, None, passkey, &typing, known_as);
             let mut res = Html(page).into_response();
             res.headers_mut().insert(
                 header::SET_COOKIE,
                 flow_cookie(&s, &flow_secret, s.provider.config.login_ttl),
             );
-            if let Some(c) = device_cookie(&s, cookie(&headers, s.device_cookie_name())) {
+            if let Some(c) = device_cookie(&s, visitor.device) {
                 res.headers_mut().append(header::SET_COOKIE, c);
+            }
+            res
+        }
+        Ok(AuthorizeOutcome::GoOn(url, session)) => {
+            let mut res = Redirect::to(&url).into_response();
+            if let Some(session) = session {
+                session::begin(&s, &mut res, &session);
             }
             res
         }
@@ -123,12 +132,15 @@ pub async fn authorize(
     }
 }
 
-fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
+pub(crate) fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
     match outcome {
-        LoginOutcome::Redirect(url) => {
+        LoginOutcome::Redirect(url, session) => {
             let mut res = Redirect::to(&url).into_response();
             res.headers_mut()
                 .insert(header::SET_COOKIE, flow_cookie(s, "", 0));
+            if let Some(session) = session {
+                session::begin(s, &mut res, &session);
+            }
             res
         }
         LoginOutcome::PasswordForm {
@@ -144,7 +156,7 @@ fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {
                 None => StatusCode::OK,
             };
             let (passkey, client) = (passkey.as_ref(), &client_name);
-            let page = html::login(client, &pending_id, error, passkey, &typing);
+            let page = html::login(client, &pending_id, error, passkey, &typing, None);
             let mut res = (status, Html(page)).into_response();
             if status == StatusCode::SERVICE_UNAVAILABLE {
                 let wait = HeaderValue::from_static(RETRY_SECS);
@@ -391,7 +403,7 @@ pub async fn register_passkey(
 /// `POST /login/passkey/continue`
 pub async fn continue_after_passkey(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     form: Result<Form<ContinueForm>, FormRejection>,
 ) -> Response {
@@ -402,7 +414,7 @@ pub async fn continue_after_passkey(
     let flow = cookie(&headers, s.flow_cookie_name());
     match s
         .provider
-        .continue_after_setup(form, flow.as_deref(), ip)
+        .continue_after_setup(form, flow.as_deref(), visitor)
         .await
     {
         Ok(outcome) => login_response(&s, outcome),
@@ -413,7 +425,7 @@ pub async fn continue_after_passkey(
 /// `POST /login/notice/continue`
 pub async fn continue_after_notice(
     State(s): State<Shared>,
-    ClientIp(ip): ClientIp,
+    Who(visitor): Who,
     headers: HeaderMap,
     form: Result<Form<ContinueForm>, FormRejection>,
 ) -> Response {
@@ -424,7 +436,7 @@ pub async fn continue_after_notice(
     let flow = cookie(&headers, s.flow_cookie_name());
     let done = s
         .provider
-        .continue_after_notice(form, flow.as_deref(), ip)
+        .continue_after_notice(form, flow.as_deref(), visitor)
         .await;
     match done {
         Ok(outcome) => login_response(&s, outcome),
@@ -487,7 +499,7 @@ fn bad_form(rejection: &FormRejection) -> Response {
         .into_response()
 }
 
-fn bad_page_form(rejection: &FormRejection, message: &str) -> Response {
+pub(crate) fn bad_page_form(rejection: &FormRejection, message: &str) -> Response {
     let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         StatusCode::PAYLOAD_TOO_LARGE
     } else {

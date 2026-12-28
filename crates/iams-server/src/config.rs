@@ -318,6 +318,14 @@ pub struct SecurityConfig {
     /// An administrator whose application asks for no new token for this long
     /// has to sign in again.
     pub admin_idle_max_secs: u64,
+    /// For this long, whoever has signed in to one application doesn't have to do so
+    /// for the next one (0: never, every application asks).
+    pub session_max_secs: u64,
+    /// Less if they haven't opened any application for so long.
+    pub session_idle_secs: u64,
+    /// Only in the network where they signed in, unless their browser can prove
+    /// that it is still on the same computer.
+    pub session_same_network: bool,
     /// Changes one administrator can make per hour (0 disables the limit).
     pub admin_changes_per_hour: u32,
     /// Minimum duration of every sign-in form submission (timing-attack floor).
@@ -400,6 +408,9 @@ impl Default for SecurityConfig {
             admin_same_network: true,
             localhost_codes: LocalhostCodes::Notice,
             admin_idle_max_secs: 15 * 60,
+            session_max_secs: 0,
+            session_idle_secs: 3600,
+            session_same_network: true,
             admin_changes_per_hour: 60,
             login_min_response_ms: 400,
             rate_limit_per_minute: 60,
@@ -648,6 +659,12 @@ pub struct ClientSeed {
     pub scopes: Vec<String>,
     /// Where it wants to hear that somebody was signed out.
     pub backchannel_logout_uri: Option<String>,
+    /// Where a browser may go after signing out.
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+    /// People have to sign in for this one, whatever others they have open.
+    #[serde(default)]
+    pub own_sign_in: bool,
     /// The only networks that its secret or keys are good in, e.g.
     /// `["203.0.113.0/24"]`. Everywhere, if there are none.
     #[serde(default)]
@@ -878,6 +895,20 @@ impl Config {
                     s.admin_idle_max_secs
                 ),
             ),
+            (
+                s.session_max_secs > DAY,
+                format!(
+                    "session_max_secs = {}; whoever sits down at a computer gets into every \
+                     application for that long after somebody has signed in there",
+                    s.session_max_secs
+                ),
+            ),
+            (
+                s.session_max_secs > 0 && !s.session_same_network,
+                "session_same_network = false; in browsers that can't prove which computer they \
+                 are on, a stolen cookie works for whoever has it"
+                    .into(),
+            ),
         ]
         .into_iter()
         .filter_map(|(is_weak, what)| is_weak.then_some(what))
@@ -1008,6 +1039,8 @@ impl Config {
                         ConfigError::Invalid(format!("client {}: {e}", client.client_id))
                     })?;
             }
+            validate::post_logout_redirect_uris(&client.post_logout_redirect_uris)
+                .map_err(|e| ConfigError::Invalid(format!("client {}: {e}", client.client_id)))?;
             let is_public = client.secret_hash.is_none() && client.keys.is_empty();
             let problem = match validate::networks(&client.networks) {
                 Err(e) => e.to_string(),
@@ -1125,6 +1158,12 @@ impl Config {
             return bad(
                 "security.admin_session_max_age_secs must be at least step_up_max_age_secs",
             );
+        }
+        if s.session_max_secs != 0 && !(300..=30 * 24 * 3600).contains(&s.session_max_secs) {
+            return bad("security.session_max_secs must be 0, or between 5 minutes and 30 days");
+        }
+        if s.session_idle_secs < 60 {
+            return bad("security.session_idle_secs must be at least a minute");
         }
         let url = &s.breached_passwords_url;
         if !(url.starts_with("https://")
@@ -1338,6 +1377,8 @@ mod tests {
             "admin_same_network = false",
             "admin_session_max_age_secs = 10000000",
             "admin_idle_max_secs = 10000000",
+            "session_max_secs = 86401",
+            "session_same_network = false\nsession_max_secs = 86400",
         ] {
             let found = found("", setting, "");
             assert!(
@@ -1355,6 +1396,9 @@ mod tests {
         let mail =
             "[email]\nsmtp_host = \"a.example\"\nfrom = \"a@b.example\"\nsign_in_alerts = \"off\"";
         assert!(found("", "", mail)[0].starts_with("sign_in_alerts"));
+        // There are none.
+        let sessions = "session_same_network = false";
+        assert_eq!(found("", sessions, ""), Vec::<String>::new());
         // The token is of no use without the application's key.
         let bound = "admin_same_network = false\nadmin_require_dpop = true";
         assert_eq!(found("", bound, ""), Vec::<String>::new());
@@ -1466,6 +1510,33 @@ mod tests {
         assert_eq!(c.server.isolation_read, [PathBuf::from("/srv/ca")]);
         assert!(with("isolation = \"of\"").is_err());
         assert!(with("isolation = false").is_err());
+    }
+
+    #[test]
+    fn one_sign_in_for_all_applications_has_an_end() {
+        let s = Config::parse(MIN).unwrap().security;
+        assert_eq!((s.session_max_secs, s.session_idle_secs), (0, 3600));
+        assert!(s.session_same_network);
+        let with = |security: &str| Config::parse(&format!("{MIN}\n[security]\n{security}"));
+        for (secs, is_good) in [(0, true), (299, false), (300, true)] {
+            let max = with(&format!("session_max_secs = {secs}"));
+            assert_eq!(max.is_ok(), is_good, "{secs}");
+        }
+        assert!(with("session_max_secs = 2592000").is_ok());
+        assert!(with("session_max_secs = 2592001").is_err());
+        assert!(with("session_idle_secs = 60").is_ok());
+        assert!(with("session_idle_secs = 59").is_err());
+
+        let goes_to = |after: &str| {
+            let client = "client_id = \"a\"\nname = \"A\"\n\
+                          redirect_uris = [\"https://a.example/cb\"]\nscopes = [\"openid\"]";
+            let tenant = "[[tenants]]\nslug = \"acme\"\nname = \"A\"\n[[tenants.clients]]";
+            Config::parse(&format!(
+                "{MIN}\n{tenant}\n{client}\npost_logout_redirect_uris = [\"{after}\"]"
+            ))
+        };
+        assert!(goes_to("https://a.example/bye").is_ok());
+        assert!(goes_to("http://a.example/bye").is_err());
     }
 
     #[test]

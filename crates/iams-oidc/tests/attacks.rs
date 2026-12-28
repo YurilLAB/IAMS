@@ -77,6 +77,7 @@ fn from(ip: &str, device: &str) -> Visitor {
         ip: Some(ip.into()),
         user_agent: None,
         device: (!device.is_empty()).then(|| device.into()),
+        ..Visitor::default()
     }
 }
 
@@ -161,7 +162,7 @@ fn says(outcome: &LoginOutcome) -> &'static str {
 }
 
 fn is_in(outcome: &LoginOutcome) -> bool {
-    matches!(outcome, LoginOutcome::Redirect(_))
+    matches!(outcome, LoginOutcome::Redirect(_, _))
 }
 
 /// The page that everybody gets in a new browser during an attack.

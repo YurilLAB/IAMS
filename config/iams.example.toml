@@ -102,6 +102,12 @@ localhost_codes = "notice"
 # which is new to the account work only after this time, so that thieves can't add
 # their own and stay. 0: at once.
 new_sign_in_method_wait_secs = 86400    # 1 day
+# Whoever has signed in to one application gets into the others without a page, for so
+# long, or until nobody has opened one for session_idle_secs. 0: every application asks.
+# IAMS's own settings always do. See "Sign in once for all applications" in the README.
+session_max_secs = 0                # 28800 is a working day of 8 hours
+session_idle_secs = 3600
+session_same_network = true         # browsers that can't prove which computer they are on have to stay in one network
 # Wrong passwords for this many accounts, within about 15 minutes or over 6 to 12
 # hours, are an attack. New browsers then need more than a password, and aren't
 # told whether it was right. 0: don't look for attacks.
@@ -233,6 +239,10 @@ scopes = ["openid", "profile", "email", "offline_access", "iams:account"]
 # Where it wants to hear at once that somebody was signed out (OpenID Connect
 # Back-Channel Logout), on the same server as one of the redirect_uris.
 # backchannel_logout_uri = "https://portal.example.com/signed-out"
+# Where browsers may go after signing out at /logout.
+# post_logout_redirect_uris = ["https://portal.example.com/bye"]
+# People have to sign in for this one, whatever others they have open.
+# own_sign_in = true
 
 # Applications that use the admin API are added here and only here. Give each
 # one the area it needs: iams:admin:users, iams:admin:recovery,

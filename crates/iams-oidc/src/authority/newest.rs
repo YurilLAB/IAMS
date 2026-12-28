@@ -63,6 +63,7 @@ pub(super) fn matters_elsewhere(kind: &str, changes: &str) -> bool {
                         Change::Disabled,
                         Change::Enabled,
                         Change::SignedOut,
+                        Change::SessionEnded,
                         Change::LinksCut,
                         Change::BrowsersForgotten,
                     ]
@@ -172,6 +173,9 @@ struct Taken {
     /// Whether it was disabled at last, and by which version.
     disabled: (u64, bool),
     signed_out: u64,
+    /// Which version ended one session for the last time, and when. The log doesn't
+    /// say which session.
+    session_ended: (u64, u64),
     links_cut: u64,
     /// Larger than what any browser from before was signed for.
     browsers_since: u64,
@@ -193,6 +197,9 @@ impl Taken {
             }
         }
         left.tokens_valid_after = left.tokens_valid_after.max(self.signed_out);
+        if until < self.session_ended.0 {
+            left.tokens_valid_after = left.tokens_valid_after.max(self.session_ended.1);
+        }
         left.alert_links_after = left.alert_links_after.max(self.links_cut);
         left.browsers_since = left.browsers_since.max(self.browsers_since);
         left
@@ -303,6 +310,8 @@ impl Newest {
             } else if is(change, Change::SignedOut) {
                 // Including tokens of that very second.
                 taken.signed_out = taken.signed_out.max(at.saturating_add(1));
+            } else if is(change, Change::SessionEnded) {
+                taken.session_ended = taken.session_ended.max((serial, at.saturating_add(1)));
             } else if is(change, Change::LinksCut) {
                 taken.links_cut = taken.links_cut.max(at);
             } else if is(change, Change::BrowsersForgotten) {
@@ -465,6 +474,10 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     }
     (new.roles, new.role_ends) = (roles.roles, roles.role_ends);
     new.tokens_valid_after = new.tokens_valid_after.max(newer.tokens_valid_after);
+    // In the order of `newer`: if there is nothing more, its signature is good for this.
+    let more = std::mem::replace(&mut new.ended_sessions, newer.ended_sessions.clone());
+    let more = more.into_iter().filter(|s| !newer.has_ended(&s.id));
+    new.ended_sessions.extend(more);
     new.alert_links_after = new.alert_links_after.max(newer.alert_links_after);
     if new.browsers_since != before.browsers_since {
         // Forgotten once more.
@@ -722,6 +735,7 @@ mod tests {
         let base = by(50, "both", &|_| {});
         let mine = by(100, "here", &|u| {
             u.alert_links_after = 70;
+            u.end_session("mine", 999, 100);
             u.take_role(role);
         });
         let signed_from = |newest: &mut Newest, user: &User, shown: &User| {
@@ -732,6 +746,7 @@ mod tests {
             u.status = UserStatus::Disabled;
             u.password_hash = Some("theirs".into());
             u.tokens_valid_after = 80;
+            u.end_session("theirs", 999, 100);
             u.attempts.failed_logins = 3;
         };
         // Whatever number it has.
@@ -744,6 +759,7 @@ mod tests {
             assert_eq!(both.status, UserStatus::Disabled, "{serial}");
             assert_eq!(both.password_hash.as_deref(), Some("theirs"));
             assert_eq!((both.alert_links_after, both.tokens_valid_after), (70, 80));
+            assert!(both.has_ended("mine") && both.has_ended("theirs"));
             assert!(both.roles.is_empty());
             assert_eq!(both.attempts.failed_logins, 3, "of the store");
             assert_eq!(both.card.serial, serial.max(100));
@@ -765,6 +781,7 @@ mod tests {
             let all = newest.version_of(&more).unwrap();
             assert_eq!(all.display_name.as_deref(), Some("Alice"));
             assert!(all.alert_links_after == 70 && all.roles.is_empty());
+            assert!(all.has_ended("mine"));
             // Once the store has it, that is all.
             newest.note_saved(&signed);
             assert_eq!(newest.version_of(&signed), Some(signed.clone()));

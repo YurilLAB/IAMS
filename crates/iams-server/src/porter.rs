@@ -46,7 +46,7 @@ use iams_core::model::User;
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_crypto::Secret;
 use iams_oidc::alert::AlertSink;
-use iams_oidc::logout::{SignOuts, is_news};
+use iams_oidc::logout::{SignOuts, news};
 use iams_oidc::unused::WARNING_SECS;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -486,10 +486,10 @@ impl Porter {
                 if saved.is_ok() {
                     self.saved.lock().add(&user);
                 }
-                if let (Ok(()), Some(messenger)) = (&saved, messenger)
-                    && is_news(before.as_ref(), &user, SystemClock.now())
-                {
-                    messenger.signed_out(&user);
+                if let (Ok(()), Some(messenger)) = (&saved, messenger) {
+                    for what in news(before.as_ref(), &user, SystemClock.now()) {
+                        messenger.signed_out(&user, what);
+                    }
                 }
                 result(&saved)
             }

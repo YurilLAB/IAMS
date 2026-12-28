@@ -24,7 +24,7 @@ async fn signs_in(h: &H, with: &str) -> bool {
     let (_, challenge) = pkce();
     let (pending, cookie) = start(h, "web", WEB_REDIRECT, "openid", &challenge).await;
     let done = password(h, &pending, &cookie, with).await;
-    matches!(done, LoginOutcome::Redirect(_))
+    matches!(done, LoginOutcome::Redirect(_, _))
 }
 
 /// "This wasn't me", with the link from an alert.

@@ -1,0 +1,3 @@
+browser1
+{"typ":"dbsc+jwt","jwk":{"kty":"EC","crv":"P-256","x":"x9","y":"x9"}}
+{"jti":"a challenge"}

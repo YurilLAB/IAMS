@@ -24,32 +24,53 @@ pub const EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
 /// Hears of it when somebody is signed out.
 pub trait SignOuts: Debug + Send + Sync {
-    /// This account has been saved, and that ended its sessions.
-    fn signed_out(&self, user: &User);
+    /// This account has been saved, and that ended `what`.
+    fn signed_out(&self, user: &User, what: Ended);
 }
 
-/// Whether applications should hear now that `user` was signed out.
-pub fn is_due(user: &User, now: u64) -> bool {
-    let at = user.tokens_valid_after;
+/// What was ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// All sessions of somebody.
+    Everywhere,
+    /// The one with this ID.
+    Session(String),
+}
+
+/// Whether applications should hear now of something that happened then.
+pub fn is_due(at: u64, now: u64) -> bool {
     // Clocks of several servers are never quite the same.
     at > 0 && at <= now.saturating_add(60) && now <= at.saturating_add(TELL_WITHIN)
 }
 
-/// Whether saving `user` is what signs them out. `before` is the genuine record
-/// that was there. Without one, it may have been.
+/// Whether saving `user` can be news.
+pub fn may_be_news(user: &User, now: u64) -> bool {
+    is_due(user.tokens_valid_after, now) || user.ended_sessions.iter().any(|s| is_due(s.at, now))
+}
+
+/// Whom saving `user` signs out, and where. `before` is the genuine record that was
+/// there. Without one, it may have been news.
 ///
 /// Later changes to the account must not send another message: that would end
 /// the session of somebody who has just signed in again.
-pub fn is_news(before: Option<&User>, user: &User, now: u64) -> bool {
-    is_due(user, now) && before.is_none_or(|b| b.tokens_valid_after < user.tokens_valid_after)
+pub fn news(before: Option<&User>, user: &User, now: u64) -> Vec<Ended> {
+    let at = user.tokens_valid_after;
+    if is_due(at, now) && before.is_none_or(|b| b.tokens_valid_after < at) {
+        return vec![Ended::Everywhere];
+    }
+    let ended = user.ended_sessions.iter().filter(|s| is_due(s.at, now));
+    let ended = ended.filter(|s| before.is_none_or(|b| !b.has_ended(&s.id)));
+    ended.map(|s| Ended::Session(s.id.clone())).collect()
 }
 
-/// The message. No `sid`, which means every session of this person, and never a
+/// The message. Without a `sid`, it is about every session of this person. Never a
 /// `nonce`, or somebody could take it for an ID token.
 #[derive(Debug, Serialize)]
 pub(crate) struct LogoutClaims<'a> {
     pub iss: &'a str,
     pub sub: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     pub aud: &'a str,
     pub iat: u64,
     pub exp: u64,
@@ -95,8 +116,38 @@ mod tests {
             (Some(0), u64::MAX, false),
         ] {
             let before = before.map(at);
-            let found = is_news(before.as_ref(), &at(after), now);
-            assert_eq!(found, is_it, "{before:?} {after}");
+            let found = news(before.as_ref(), &at(after), now);
+            let expected: &[_] = if is_it { &[Ended::Everywhere] } else { &[] };
+            assert_eq!(found, expected, "{before:?} {after}");
+            assert!(!is_it || may_be_news(&at(after), now));
         }
+    }
+
+    #[test]
+    fn so_is_each_session_that_was_ended() {
+        let now = 1_800_000_000;
+        let with = |ended: &[(&str, u64)]| {
+            let mut user = User::new(TenantId::generate(), "alice".into(), 1);
+            for (id, at) in ended {
+                user.end_session(id, now + 5000, *at);
+            }
+            user
+        };
+        let of = |ids: &[&str]| -> Vec<Ended> {
+            let ids = ids.iter().map(|id| Ended::Session((*id).into()));
+            ids.collect()
+        };
+        let (one, two) = (with(&[("a", now - 5)]), with(&[("a", now - 5), ("b", now)]));
+        assert_eq!(news(Some(&with(&[])), &one, now), of(&["a"]));
+        assert_eq!(news(Some(&one), &two, now), of(&["b"]));
+        assert_eq!(news(None, &two, now), of(&["a", "b"]));
+        assert!(news(Some(&two), &two, now).is_empty() && may_be_news(&two, now));
+        // Too long ago.
+        let old = with(&[("a", now - TELL_WITHIN - 1)]);
+        assert!(news(None, &old, now).is_empty() && !may_be_news(&old, now));
+        // All of them, which says it for each.
+        let mut all = two.clone();
+        all.tokens_valid_after = now;
+        assert_eq!(news(Some(&with(&[])), &all, now), [Ended::Everywhere]);
     }
 }

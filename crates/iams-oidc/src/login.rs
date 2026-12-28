@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 
 use iams_audit::{Event, Outcome};
 use iams_core::breached::Screening;
-use iams_core::model::{
-    AuthCode, Browser, LoginStage, PendingAuthorization, User, UserStatus, Wrong,
-};
+use iams_core::model::{Browser, LoginStage, PendingAuthorization, User, UserStatus, Wrong};
 use iams_core::{LoginGate, StoreError, UserId, validate};
 use iams_crypto::{Secret, hash, random};
 use iams_mfa::recovery;
@@ -26,13 +24,13 @@ use serde::Deserialize;
 
 use crate::alert::{AlertKind, NEW_METHOD_WAITS, SignInMethod, Visitor};
 use crate::authority::{
-    DECOY, DECOY_BUT_RIGHT, Leak, MailCode, Passwords, Proof, REPEATED, Refusal, Shown, Typed,
-    Typing, UNREADABLE, off, reason,
+    DECOY, DECOY_BUT_RIGHT, Leak, MailCode, NewSession, Passwords, Proof, REPEATED, Refusal, Shown,
+    Typed, Typing, UNREADABLE, off, reason,
 };
 use crate::defence::{Beyond, Certain, Entered};
 use crate::passkey::{ContinueForm, PasskeyCreation, PasskeyRequest};
 use crate::queue::{Busy, Turn};
-use crate::{Provider, ProviderError, redirect_with, wrong_or};
+use crate::{Provider, ProviderError, wrong_or};
 
 /// Shown when a flow is unknown, expired, or bound to another browser.
 pub const MSG_EXPIRED: &str =
@@ -199,8 +197,9 @@ pub(crate) enum Extra {
 /// What the HTTP layer should do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginOutcome {
-    /// Done: redirect the browser to the client with a code.
-    Redirect(String),
+    /// Done: redirect the browser to the client with a code. If there is a session,
+    /// the browser gets that, too.
+    Redirect(String, Option<NewSession>),
     /// Show the password form again.
     PasswordForm {
         /// Flow handle.
@@ -1480,8 +1479,7 @@ impl Provider {
             });
         }
         let with_recovery_code = matches!(extra, Extra::RecoveryCode { .. });
-        let ip = visitor.ip.clone();
-        self.after_sign_in(flow, user, ticket, with_recovery_code, ip)
+        self.after_sign_in(flow, user, ticket, with_recovery_code, visitor)
             .await
     }
 
@@ -1490,7 +1488,7 @@ impl Provider {
         &self,
         form: ContinueForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
         let Some(flow) = self.load_flow(&form.pending, flow_cookie).await? else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
@@ -1507,7 +1505,9 @@ impl Provider {
             self.store.take_pending(&flow.id).await?;
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
-        or_expired(self.after_sign_in(&flow, &user, ticket, false, ip).await)
+        let visitor = visitor.into();
+        let done = self.after_sign_in(&flow, &user, ticket, false, &visitor);
+        or_expired(done.await)
     }
 
     async fn after_sign_in(
@@ -1516,7 +1516,7 @@ impl Provider {
         user: &User,
         ticket: String,
         with_recovery_code: bool,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
         if let Some(required) = self.passkey_offer(user, with_recovery_code) {
             let next = LoginStage::PasskeySetup {
@@ -1535,7 +1535,8 @@ impl Provider {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
         let browser = flow.flow_fingerprint.clone();
-        self.complete(taken, browser, user.id, ticket, ip).await
+        self.complete(taken, browser, user.id, ticket, visitor)
+            .await
     }
 
     /// Issue an authorization code for a flow the caller has taken, and build
@@ -1547,46 +1548,22 @@ impl Provider {
         browser: String,
         user_id: UserId,
         ticket: String,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
         // As it is now, after whatever this sign-in has changed.
         let Some(user) = self.store.user(user_id).await? else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
         let code = random::token();
-        let code_hash = hash::fingerprint(&code);
         let done = self.authority.finish(
-            pending.request,
+            pending.request.clone(),
             ticket,
             browser,
             Box::new(user),
-            code_hash.clone(),
-            ip,
+            hash::fingerprint(&code),
+            visitor.ip.clone(),
+            visitor.session.clone(),
         )?;
-        self.store
-            .put_code(AuthCode {
-                code_hash,
-                client_id: pending.client_id,
-                tenant_id: pending.tenant_id,
-                user_id,
-                redirect_uri: done.redirect_uri.clone(),
-                scopes: pending.scopes,
-                nonce: pending.nonce,
-                code_challenge: pending.code_challenge,
-                auth_time: done.auth_time,
-                amr: done.amr,
-                expires_at: self.now() + self.config.code_ttl,
-                used: false,
-                grant: done.grant,
-            })
-            .await?;
-        self.note_use(user_id, done.last_use).await;
-        let mut params = vec![("code", code.as_str())];
-        if let Some(state) = pending.state.as_deref() {
-            params.push(("state", state));
-        }
-        params.push(("iss", self.config.issuer.as_str()));
-        let url = redirect_with(&done.redirect_uri, &params);
-        Ok(LoginOutcome::Redirect(url))
+        self.hand_over(pending, user_id, code, done).await
     }
 }

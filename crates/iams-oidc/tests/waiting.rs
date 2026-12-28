@@ -15,7 +15,7 @@ use iams_mfa::{recovery, totp};
 use iams_oidc::PasskeyPolicy;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, Secured, Visitor};
 use iams_oidc::authority::{
-    Authority, Caller, PasskeyProof, Passwords, Proof, Refusal, Sender, Shown, Typed, Which,
+    Authority, Caller, PasskeyProof, Passwords, Proof, Refusal, Sender, Shown, Typed, Which, Wish,
 };
 use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::defence::NewBrowserCode;
@@ -64,6 +64,7 @@ fn from(device: &str) -> Visitor {
         ip: Some("203.0.113.9".into()),
         user_agent: Some("Firefox/1".into()),
         device: Some(device.into()),
+        ..Visitor::default()
     }
 }
 
@@ -689,6 +690,7 @@ async fn an_authenticator_app_waits_as_well() {
             None,
             challenge,
             FLOW.into(),
+            Wish::default(),
         );
         let Proof::Ticket { ticket, flow } = ticket(&h, user, shown) else {
             unreachable!()
@@ -700,6 +702,7 @@ async fn an_authenticator_app_waits_as_well() {
             flow,
             Box::new(user.clone()),
             hash::fingerprint(&code),
+            None,
             None,
         );
         let tokens = asks(&h).redeem_code(

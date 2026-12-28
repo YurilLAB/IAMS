@@ -3,7 +3,7 @@
 use iams_crypto::client_key;
 use serde_json::{Value, json};
 
-use crate::Provider;
+use crate::{ACR_PASSKEY, Provider};
 
 /// Authorization endpoint path.
 pub const AUTHORIZE_PATH: &str = "/authorize";
@@ -35,6 +35,16 @@ pub const INVITATION_PATH: &str = "/invitation";
 pub const INVITATION_ACCEPT_PATH: &str = "/invitation/accept";
 /// "Send me another one" form target.
 pub const INVITATION_AGAIN_PATH: &str = "/invitation/again";
+/// "Continue as" on the first page.
+pub const LOGIN_CONTINUE_PATH: &str = "/login/continue";
+/// Where a browser registers the key of its session.
+pub const SESSION_BIND_PATH: &str = "/session/bind";
+/// Where it shows that it has the key.
+pub const SESSION_REFRESH_PATH: &str = "/session/refresh";
+/// Where applications send people who sign out.
+pub const LOGOUT_PATH: &str = "/logout";
+/// "Sign out" form target.
+pub const LOGOUT_CONFIRM_PATH: &str = "/logout/confirm";
 /// Token endpoint path.
 pub const TOKEN_PATH: &str = "/token";
 /// Revocation endpoint path.
@@ -58,6 +68,7 @@ impl Provider {
             "authorization_endpoint": url(AUTHORIZE_PATH),
             "token_endpoint": url(TOKEN_PATH),
             "userinfo_endpoint": url(USERINFO_PATH),
+            "end_session_endpoint": url(LOGOUT_PATH),
             "jwks_uri": url(JWKS_PATH),
             "revocation_endpoint": url(REVOKE_PATH),
             "introspection_endpoint": url(INTROSPECT_PATH),
@@ -75,11 +86,12 @@ impl Provider {
             "revocation_endpoint_auth_methods_supported": ["private_key_jwt", "client_secret_basic", "client_secret_post", "none"],
             "revocation_endpoint_auth_signing_alg_values_supported": client_key::ALGORITHMS,
             "scopes_supported": ["openid", "profile", "email", "offline_access", "iams:account", "iams:admin:users", "iams:admin:recovery", "iams:admin:roles", "iams:admin:clients"],
-            "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "tid", "preferred_username", "name", "email"],
-            "prompt_values_supported": ["login", "none"],
+            "acr_values_supported": [ACR_PASSKEY],
+            "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "acr", "sid", "azp", "tid", "preferred_username", "name", "email"],
+            "prompt_values_supported": ["login", "none", "select_account"],
             "authorization_response_iss_parameter_supported": true,
             "backchannel_logout_supported": !self.config.app_ports.is_empty(),
-            "backchannel_logout_session_supported": false,
+            "backchannel_logout_session_supported": self.config.session_max > 0 && !self.config.app_ports.is_empty(),
             "request_parameter_supported": false,
             "request_uri_parameter_supported": false,
             "claims_parameter_supported": false,

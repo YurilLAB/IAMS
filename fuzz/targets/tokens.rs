@@ -9,14 +9,16 @@
 use std::sync::LazyLock;
 
 use iams_crypto::client_key::{self, ClientKey};
+use iams_crypto::dbsc;
 use iams_crypto::dpop::{self, testing::App};
 use iams_crypto::jwt::{self, Validation};
-use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hpke};
+use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, VerifyingKey, b64, hpke};
 use libfuzzer_sys::fuzz_target;
 use serde_json::{Map, Value};
 
 const ISSUER: &str = "https://id.example";
 const NOW: u64 = 1_800_000_000;
+const BIND: &str = "https://id.example/session/bind";
 
 struct Keys {
     ring: KeyRing,
@@ -57,8 +59,16 @@ fn app_keys() -> Vec<ClientKey> {
     ClientKey::all(&jwks).expect("good keys")
 }
 
+fn key_of(app: &App) -> VerifyingKey {
+    VerifyingKey::from_jwk(&app.jwk()).expect("a key")
+}
+
 /// From somebody without a key that counts.
 fn not_signed(text: &str) {
+    if let Some(proof) = dbsc::Proof::read(text) {
+        assert!(proof.new_key(BIND).is_none(), "{text}");
+        assert!(!KEYS.apps.iter().any(|a| proof.is_from(&key_of(a), BIND)));
+    }
     assert!(jwt::decode::<Value>(&KEYS.ring, text, &validation()).is_err());
     assert!(dpop::verify(text, &request(None)).is_err(), "{text}");
     let _ = client_key::claimed_client(text);
@@ -147,6 +157,30 @@ fuzz_target!(|text: &str| {
                 assert!(is("htm", "POST"), "{claims:?}");
                 assert!(proof.expires >= NOW && proof.expires < NOW + 3600);
             }
+        }
+        // Of a browser, with its key.
+        "browser" => {
+            header.entry("alg").or_insert(app.header()["alg"].clone());
+            let proof = app.sign(&header.into(), &claims.clone().into());
+            let Some(proof) = dbsc::Proof::read(&proof) else {
+                return;
+            };
+            let own = key_of(app);
+            for other in &KEYS.apps {
+                let other = key_of(other);
+                let is_own = other.kid() == own.kid();
+                assert!(is_own || !proof.is_from(&other, BIND), "{claims:?}");
+            }
+            if proof.is_from(&own, BIND) {
+                assert!(!claims.contains_key("aud") || is("aud", BIND));
+                assert_eq!(own.alg(), Algorithm::ES256);
+            }
+            // Nobody can say that somebody else's key is theirs.
+            if let Some(key) = proof.new_key(BIND) {
+                assert_eq!(key.kid(), own.kid(), "{claims:?}");
+            }
+            let challenge = claims.get("jti").and_then(Value::as_str);
+            assert_eq!(proof.challenge(), challenge);
         }
         "assertion" => {
             header.entry("alg").or_insert(app.header()["alg"].clone());

@@ -216,6 +216,8 @@ pub async fn harness_with_sources(
             allowed_scopes: scopes.clone(),
             backchannel_logout_uri: None,
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: START,
             card: Default::default(),
         }))
@@ -231,6 +233,8 @@ pub async fn harness_with_sources(
             allowed_scopes: scopes,
             backchannel_logout_uri: None,
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: START,
             card: Default::default(),
         }))
@@ -340,7 +344,7 @@ pub fn query_param(url: &str, name: &str) -> Option<String> {
 
 pub fn code_from(outcome: LoginOutcome) -> String {
     match outcome {
-        LoginOutcome::Redirect(url) => {
+        LoginOutcome::Redirect(url, _) => {
             assert!(url.starts_with(WEB_REDIRECT) || url.starts_with(SPA_REDIRECT));
             assert_eq!(query_param(&url, "state").as_deref(), Some("st4te"));
             assert_eq!(query_param(&url, "iss").as_deref(), Some(ISSUER));

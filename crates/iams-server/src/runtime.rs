@@ -444,6 +444,9 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.admin_requires_approval = sec.admin_require_approval;
     pc.admin_role_max = u64::from(sec.admin_role_max_hours) * 3600;
     pc.admin_idle_max = sec.admin_idle_max_secs;
+    pc.session_max = sec.session_max_secs;
+    pc.session_idle = sec.session_idle_secs;
+    pc.session_same_network = sec.session_same_network;
     pc.admin_url.clone_from(&cfg.server.admin_url);
     pc.app_ports.clone_from(&cfg.server.app_ports);
     pc.admin_same_network = match (sec.admin_same_network, cfg.server.admin_bind) {

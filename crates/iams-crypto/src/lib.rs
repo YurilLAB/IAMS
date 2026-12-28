@@ -12,6 +12,7 @@ pub mod agent;
 pub mod b64;
 pub mod client_key;
 pub mod credential;
+pub mod dbsc;
 pub mod dpop;
 pub mod hash;
 pub mod hpke;

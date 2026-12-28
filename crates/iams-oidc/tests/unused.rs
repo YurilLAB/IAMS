@@ -68,7 +68,7 @@ async fn try_it(h: &H, password: &str) -> LoginOutcome {
 }
 
 fn is_in(outcome: &LoginOutcome) -> bool {
-    matches!(outcome, LoginOutcome::Redirect(_))
+    matches!(outcome, LoginOutcome::Redirect(_, _))
 }
 
 fn says(outcome: &LoginOutcome) -> &'static str {

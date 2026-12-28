@@ -20,7 +20,7 @@ use iams_core::{Clock, Store, UserId};
 use iams_crypto::VerifyingKey;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{Authority, Refusal};
-use iams_oidc::logout::{SignOuts, TELL_WITHIN};
+use iams_oidc::logout::{Ended, SignOuts, TELL_WITHIN};
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 use ureq::http::Uri;
@@ -62,8 +62,14 @@ pub fn at_known_port(uri: String, ports: &[u16]) -> Result<String, String> {
 
 /// Makes the messages. Only the key keeper can.
 pub trait Signer: Debug + Send + Sync {
-    /// Something by which this application knows that `user` was signed out.
-    fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal>;
+    /// Something by which this application knows that `user` was signed out, and
+    /// of which session if it isn't all of them.
+    fn logout_token(
+        &self,
+        user: &User,
+        client: &OAuthClient,
+        session: Option<&str>,
+    ) -> Result<String, Refusal>;
 }
 
 /// An authority in the same process.
@@ -71,9 +77,15 @@ pub trait Signer: Debug + Send + Sync {
 pub struct Here(pub Arc<dyn Authority>);
 
 impl Signer for Here {
-    fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal> {
+    fn logout_token(
+        &self,
+        user: &User,
+        client: &OAuthClient,
+        session: Option<&str>,
+    ) -> Result<String, Refusal> {
         let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
-        self.0.logout_token(user, client)
+        self.0
+            .logout_token(user, client, session.map(str::to_string))
     }
 }
 
@@ -100,8 +112,9 @@ struct Inner {
     waiting: AtomicUsize,
     /// Whether IAMS is about to stop.
     is_ending: watch::Sender<bool>,
-    /// Up to when somebody was signed out, as far as applications know.
-    told: Mutex<HashMap<UserId, u64>>,
+    /// Up to when somebody was signed out, as far as applications know: everywhere, or
+    /// of one session.
+    told: Mutex<HashMap<(UserId, Option<String>), u64>>,
 }
 
 /// Tells applications, in the background.
@@ -167,22 +180,39 @@ impl Messenger {
 
 impl SignOuts for Messenger {
     /// Call it on the async runtime.
-    fn signed_out(&self, user: &User) {
+    fn signed_out(&self, user: &User, what: Ended) {
+        let session = match what {
+            Ended::Everywhere => None,
+            Ended::Session(id) => Some(id),
+        };
+        let mut ended = user.ended_sessions.iter();
+        let at = match &session {
+            None => Some(user.tokens_valid_after),
+            Some(id) => ended.find(|s| s.id == *id).map(|s| s.at),
+        };
+        let Some(at) = at else {
+            return;
+        };
         {
             // Whoever has taken over the server could save the account as it was,
             // and then as it is, again and again.
-            let (now, at) = (self.0.clock.now(), user.tokens_valid_after);
+            let now = self.0.clock.now();
             let mut told = self.0.told.lock();
             told.retain(|_, at| now <= at.saturating_add(TELL_WITHIN));
-            if told.get(&user.id).is_some_and(|told| *told >= at) {
+            let whom = (user.id, session.clone());
+            if told.get(&whom).is_some_and(|told| *told >= at) {
                 return;
             }
-            told.insert(user.id, at);
+            told.insert(whom, at);
         }
-        let (inner, user) = (self.0.clone(), Arc::new(user.clone()));
+        let inner = self.0.clone();
+        let user = Arc::new(Whom {
+            user: user.clone(),
+            session,
+        });
         inner.waiting.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
-            match inner.store.list_clients(user.tenant_id).await {
+            match inner.store.list_clients(user.user.tenant_id).await {
                 Ok(clients) => {
                     for client in clients {
                         inner.clone().tell(user.clone(), client);
@@ -195,11 +225,18 @@ impl SignOuts for Messenger {
     }
 }
 
+/// Who was signed out, if only of one session.
+#[derive(Debug)]
+struct Whom {
+    user: User,
+    session: Option<String>,
+}
+
 impl Inner {
     /// Tell one application, unless it doesn't want to hear.
-    fn tell(self: Arc<Self>, user: Arc<User>, client: OAuthClient) {
+    fn tell(self: Arc<Self>, user: Arc<Whom>, client: OAuthClient) {
         if client.backchannel_logout_uri.is_none()
-            || client.tenant_id != user.tenant_id
+            || client.tenant_id != user.user.tenant_id
             || !is_genuine(&self.records, &client)
         {
             return;
@@ -239,12 +276,13 @@ impl Inner {
         });
     }
 
-    async fn send(self: Arc<Self>, user: &User, client: &OAuthClient) -> Answer {
+    async fn send(self: Arc<Self>, whom: &Whom, client: &OAuthClient) -> Answer {
         let Ok(_slot) = self.slots.acquire().await else {
             return Answer::NotNow("it is over".into());
         };
         // A new one each time: the last one may have arrived after all.
-        let token = match self.signer.logout_token(user, client) {
+        let session = whom.session.as_deref();
+        let token = match self.signer.logout_token(&whom.user, client, session) {
             Ok(token) => token,
             Err(why) => return Answer::No(format!("the key keeper says: {why}")),
         };
@@ -256,7 +294,7 @@ impl Inner {
             .unwrap_or_else(|e| Answer::NotNow(e.to_string()))
     }
 
-    fn failed(&self, user: &User, client: Option<&OAuthClient>, tries: usize, problem: &str) {
+    fn failed(&self, user: &Whom, client: Option<&OAuthClient>, tries: usize, problem: &str) {
         // The name of a server can be anything.
         let problem: String = problem.chars().filter(|c| !c.is_control()).collect();
         let problem: String = problem.chars().take(200).collect();
@@ -267,15 +305,18 @@ impl Inner {
 
     fn record(
         &self,
-        user: &User,
+        whom: &Whom,
         client: Option<&OAuthClient>,
         action: &str,
         outcome: Outcome,
         more: impl FnOnce(Event) -> Event,
     ) {
         let mut event = Event::new("system", action, outcome)
-            .tenant(user.tenant_id)
-            .target(user.id);
+            .tenant(whom.user.tenant_id)
+            .target(whom.user.id);
+        if let Some(session) = &whom.session {
+            event = event.detail("session", session);
+        }
         if let Some(client) = client {
             event = event
                 .detail("client_id", &client.client_id)
@@ -421,7 +462,12 @@ mod tests {
     struct Numbers(AtomicU64);
 
     impl Signer for Numbers {
-        fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal> {
+        fn logout_token(
+            &self,
+            user: &User,
+            client: &OAuthClient,
+            _: Option<&str>,
+        ) -> Result<String, Refusal> {
             let n = self.0.fetch_add(1, Ordering::SeqCst);
             Ok(format!("{}.{}.{n}", client.client_id, user.id))
         }
@@ -537,6 +583,8 @@ mod tests {
                 allowed_scopes: ["openid".to_string()].into(),
                 backchannel_logout_uri: uri,
                 networks: Vec::new(),
+                post_logout_redirect_uris: Vec::new(),
+                own_sign_in: false,
                 created_at: 1,
                 card: Card::default(),
             };
@@ -580,11 +628,15 @@ mod tests {
         s.store.create_client(planted).await.unwrap();
 
         for _ in 0..3 {
-            s.messenger.signed_out(&s.alice);
+            s.messenger.signed_out(&s.alice, Ended::Everywhere);
         }
         // Even if the store says that it belongs here.
         let inner = s.messenger.0.clone();
-        inner.tell(Arc::new(s.alice.clone()), elsewhere);
+        let whom = Whom {
+            user: s.alice.clone(),
+            session: None,
+        };
+        inner.tell(Arc::new(whom), elsewhere);
         s.done().await;
         for (name, app) in [("shop", &shop), ("wiki", &wiki)] {
             let heard = app.heard.lock();
@@ -608,9 +660,9 @@ mod tests {
         s.clock.0.store(5, Ordering::SeqCst);
         let mut again = s.alice.clone();
         again.tokens_valid_after = NOW + 5;
-        s.messenger.signed_out(&again);
+        s.messenger.signed_out(&again, Ended::Everywhere);
         // The version from before comes late.
-        s.messenger.signed_out(&s.alice);
+        s.messenger.signed_out(&s.alice, Ended::Everywhere);
         s.done().await;
         assert_eq!(shop.heard.lock().len(), 2);
     }
@@ -632,7 +684,7 @@ mod tests {
             let s = site(Duration::from_millis(5)).await;
             let shop = app(answers);
             s.add("shop", &shop).await;
-            s.messenger.signed_out(&s.alice);
+            s.messenger.signed_out(&s.alice, Ended::Everywhere);
             while s.messenger.0.waiting.load(Ordering::SeqCst) > 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -729,7 +781,7 @@ mod tests {
             let s = site(Duration::from_secs(3600)).await;
             let shop = app(answers);
             s.add("shop", &shop).await;
-            s.messenger.signed_out(&s.alice);
+            s.messenger.signed_out(&s.alice, Ended::Everywhere);
             while shop.heard.lock().is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -746,7 +798,7 @@ mod tests {
         let shop = app(&[]);
         s.add("shop", &shop).await;
         s.messenger.0.waiting.store(MOST_WAITING, Ordering::SeqCst);
-        s.messenger.signed_out(&s.alice);
+        s.messenger.signed_out(&s.alice, Ended::Everywhere);
         let failed = async {
             while s.records("logout.failed").is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;

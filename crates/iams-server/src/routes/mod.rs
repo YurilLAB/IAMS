@@ -8,6 +8,7 @@ pub mod invitation;
 pub mod oidc;
 pub mod scim;
 pub mod security;
+pub mod session;
 
 use std::collections::BTreeMap;
 

@@ -66,6 +66,7 @@ fn browser(cookie: &str) -> Visitor {
         ip: Some("203.0.113.9".into()),
         user_agent: Some("Firefox/1".into()),
         device: Some(cookie.into()),
+        ..Visitor::default()
     }
 }
 
@@ -305,7 +306,7 @@ async fn a_stolen_recovery_code_is_reported_and_undone() {
     let f = begin(&h).await;
     enter_password(&h, &f, NEW, browser("thief")).await;
     let r = enter_code(&h, &f, &codes[1], browser("thief")).await;
-    assert!(!matches!(r, LoginOutcome::Redirect(_)), "{r:?}");
+    assert!(!matches!(r, LoginOutcome::Redirect(_, _)), "{r:?}");
 }
 
 #[tokio::test]
@@ -797,7 +798,7 @@ async fn the_owner_can_come_back_after_signing_everybody_out() {
             for _ in 0..5 {
                 let f = begin(&h).await;
                 let r = enter_password(&h, &f, "wrong", browser("thief")).await;
-                assert!(!matches!(r, LoginOutcome::Redirect(_)));
+                assert!(!matches!(r, LoginOutcome::Redirect(_, _)));
             }
             let now = h.p.now();
             assert!(load(&h.p, &h).await.is_locked(Browser::New, now));

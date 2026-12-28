@@ -2271,6 +2271,72 @@ fn applications_stay_in_the_networks_of_the_configuration() {
     running.stop();
 }
 
+/// No process remembers who has signed in, and all of them have to agree on it.
+#[test]
+fn one_sign_in_opens_the_next_application_until_somebody_signs_out() {
+    let (port, heard) = application(&["200 OK"]);
+    let security = format!("{QUICK}\nsession_max_secs = 3600");
+    let mut site = Site::new(&format!("app_ports = [{port}]"), &security);
+    site.more = shop(port);
+    let running = site.start();
+    assert_confined(&running);
+    let cookies = |reply: &Reply| -> Vec<String> {
+        let lines = reply.original_head.lines();
+        let set = lines.filter_map(|l| l.strip_prefix("set-cookie: "));
+        let set = set.filter(|c| !c.contains("Max-Age=0"));
+        set.map(|c| c.split(';').next().unwrap().to_string())
+            .collect()
+    };
+    let (done, _) = site.type_password("app", "iams:account", "alice", PASSWORD, "");
+    let session = cookies(&done).into_iter();
+    let mut session = session.filter(|c| c.starts_with("iams_session="));
+    let session = session.next_back().expect("a session");
+    let open = || {
+        let query = format!(
+            "/authorize?response_type=code&client_id=shop&scope=openid&code_challenge_method=S256\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcb\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        site.send("GET", &query, &format!("cookie: {session}\r\n"), "")
+    };
+    let go_on = || {
+        let page = open();
+        assert!(page.body.contains("Continue as alice"), "{}", page.body);
+        let pending = between(&page.body, "name=\"pending\" value=\"", "\"");
+        let flow = cookies(&page).join("; ");
+        let headers = format!("cookie: {flow}; {session}\r\n{FORM}");
+        let done = site.send(
+            "POST",
+            "/login/continue",
+            &headers,
+            &format!("pending={pending}"),
+        );
+        let to = done.header("location").unwrap_or_default().to_string();
+        assert!(to.contains("code="), "{} {}", done.head, done.body);
+    };
+    go_on();
+    running.stop();
+    let running = site.start();
+    go_on();
+    let headers = format!("cookie: {session}\r\n{FORM}");
+    let out = site.send("POST", "/logout/confirm", &headers, "");
+    assert!(out.body.contains("You are signed out"), "{}", out.body);
+    let told = wait_for("message", || heard.lock().unwrap().first().cloned());
+    let claims = b64::decode(told.split('.').nth(1).unwrap()).unwrap();
+    let claims: Value = serde_json::from_slice(&claims).unwrap();
+    let mut events = site.events().into_iter();
+    let signed_in = events.find(|e| e["action"] == "auth.login").unwrap();
+    assert_eq!(claims["sid"], signed_in["details"]["session"]);
+    assert!(claims["sid"].as_str().is_some_and(|sid| sid.len() > 20));
+    assert!(!open().body.contains("Continue as"));
+    running.stop();
+    let running = site.start();
+    assert!(!open().body.contains("Continue as"));
+    running.stop();
+    assert_eq!(site.count("auth.continued", "success"), 2);
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+}
+
 /// Whoever has stolen the session of an application keeps it until that hears
 /// of the sign-out. An intruder in the server can't hold the message back.
 #[test]

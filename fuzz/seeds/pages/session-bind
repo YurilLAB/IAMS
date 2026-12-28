@@ -1,0 +1,3 @@
+POST /session/bind
+cookie: {session}
+secure-session-response: "eyJ0eXAiOiJkYnNjK2p3dCIsImFsZyI6IkVTMjU2In0.eyJqdGkiOiJ4OSJ9.AA"

@@ -559,7 +559,7 @@ async fn parallel_submissions_yield_one_code() {
         .collect();
     let mut codes = 0;
     for t in tasks {
-        codes += usize::from(matches!(t.await.unwrap(), LoginOutcome::Redirect(_)));
+        codes += usize::from(matches!(t.await.unwrap(), LoginOutcome::Redirect(_, _)));
     }
     assert!(codes <= 1, "{codes} codes from one passkey response");
 }
@@ -850,7 +850,7 @@ async fn an_issuer_that_cannot_have_passkeys_never_offers_them() {
     assert_eq!(f.challenge, None);
     assert!(matches!(
         password(&h, &f.id, &f.cookie, PASSWORD).await,
-        LoginOutcome::Redirect(_)
+        LoginOutcome::Redirect(_, _)
     ));
 }
 
@@ -904,7 +904,7 @@ async fn parallel_registrations_and_continues_yield_one_code() {
         .collect();
     let mut codes = 0;
     for t in tasks {
-        codes += usize::from(matches!(t.await.unwrap(), LoginOutcome::Redirect(_)));
+        codes += usize::from(matches!(t.await.unwrap(), LoginOutcome::Redirect(_, _)));
     }
     assert_eq!(codes, 1);
 }

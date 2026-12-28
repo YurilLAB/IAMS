@@ -119,6 +119,26 @@ pub fn redirect_uri(input: &str) -> Result<String, InvalidInput> {
     Ok(input.to_string())
 }
 
+/// Where a browser may go after signing out. Exactly like a `redirect_uri`, for the
+/// same reasons.
+pub fn post_logout_redirect_uris(input: &[String]) -> Result<Vec<String>, InvalidInput> {
+    let field = "post_logout_redirect_uris";
+    if input.len() > 20 {
+        return Err(invalid(field, "are more than 20"));
+    }
+    let mut uris = Vec::new();
+    for uri in input {
+        let url = address_of_app(field, uri)?;
+        if url.query_pairs().any(|(k, _)| k == "state") {
+            return Err(invalid(field, "must not have a state in their query"));
+        }
+        if !uris.contains(uri) {
+            uris.push(uri.clone());
+        }
+    }
+    Ok(uris)
+}
+
 /// Where an application hears that somebody was signed out. It has to be on the
 /// server of one of the `redirect_uris`, so that nobody can have IAMS send
 /// requests to anything new.
@@ -288,6 +308,31 @@ mod tests {
             assert!(check(bad).is_err(), "{bad}");
         }
         assert!(backchannel_logout_uri("https://app.example/logout", &[]).is_err());
+    }
+
+    #[test]
+    fn browsers_go_to_an_address_of_the_application_after_signing_out() {
+        let check = |uris: &[&str]| {
+            let uris: Vec<_> = uris.iter().map(|u| u.to_string()).collect();
+            post_logout_redirect_uris(&uris)
+        };
+        assert_eq!(check(&[]).unwrap(), Vec::<String>::new());
+        let (one, two) = ("https://app.example/bye", "https://app.example/bye?a=1");
+        assert_eq!(check(&[one, two, one]).unwrap(), [one, two]);
+        for bad in [
+            "",
+            "/bye",
+            "http://app.example/bye",
+            "https://app.example/bye#now",
+            "javascript:alert(1)",
+            // The application couldn't tell which one is its own.
+            "https://app.example/bye?state=1",
+            "https://app.example/bye?a=1&%73tate=1",
+        ] {
+            assert!(check(&[one, bad]).is_err(), "{bad}");
+        }
+        assert!(check(&[one; 20]).is_ok());
+        assert!(check(&[one; 21]).is_err());
     }
 
     #[test]

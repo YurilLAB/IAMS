@@ -517,6 +517,8 @@ async fn clients(s: S) {
         allowed_scopes: BTreeSet::from(["openid".to_string()]),
         backchannel_logout_uri: None,
         networks: Vec::new(),
+        post_logout_redirect_uris: Vec::new(),
+        own_sign_in: false,
         created_at: 1,
         card: Default::default(),
     };

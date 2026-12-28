@@ -610,7 +610,7 @@ impl Provider {
             self.alert(&user, added, &visitor).await;
 
             if codes.is_none() && counts_from.is_none() {
-                return self.complete_setup(&flow, &user, ip).await;
+                return self.complete_setup(&flow, &user, &visitor).await;
             }
             // Say what there is to say once, then let the user continue.
             let done = LoginStage::PasskeySetup {
@@ -637,8 +637,9 @@ impl Provider {
         &self,
         form: ContinueForm,
         flow_cookie: Option<&str>,
-        ip: Option<String>,
+        visitor: impl Into<Visitor>,
     ) -> Result<LoginOutcome, ProviderError> {
+        let visitor = visitor.into();
         let Some(flow) = self.load_flow(&form.pending, flow_cookie).await? else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
         };
@@ -669,7 +670,7 @@ impl Provider {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.complete_setup(&flow, &user, ip).await
+        self.complete_setup(&flow, &user, &visitor).await
     }
 
     /// Take a flow whose passkey page is done and issue the code. Everything
@@ -680,7 +681,7 @@ impl Provider {
         &self,
         flow: &PendingAuthorization,
         user: &User,
-        ip: Option<String>,
+        visitor: &Visitor,
     ) -> Result<LoginOutcome, ProviderError> {
         let Some(taken) = self.store.take_pending(&flow.id).await? else {
             return Ok(LoginOutcome::Failed(MSG_EXPIRED));
@@ -693,7 +694,8 @@ impl Provider {
                 ..
             } if user_id == user.id && (!required || !user.mfa.passkeys.is_empty()) => {
                 let browser = flow.flow_fingerprint.clone();
-                or_expired(self.complete(taken, browser, user_id, ticket, ip).await)
+                let done = self.complete(taken, browser, user_id, ticket, visitor);
+                or_expired(done.await)
             }
             _ => Ok(LoginOutcome::Failed(MSG_EXPIRED)),
         }

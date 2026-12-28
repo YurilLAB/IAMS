@@ -11,8 +11,9 @@ use iams_crypto::hash::sha256;
 use iams_oidc::authority::Typing;
 use iams_oidc::discovery::{
     ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, INVITATION_ACCEPT_PATH, INVITATION_AGAIN_PATH,
-    LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
-    NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
+    LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_CONTINUE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
+    LOGIN_PATH, LOGOUT_CONFIRM_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
+    PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
@@ -155,16 +156,17 @@ pub fn login(
     error: Option<&str>,
     passkey: Option<&PasskeyRequest>,
     typing: &Typing,
+    known_as: Option<&str>,
 ) -> String {
     page(
         "Sign in",
         &format!(
-            "<h1>Sign in</h1><p class=\"sub\">to continue to <strong>{client}</strong></p>{err}\
+            "<h1>Sign in</h1><p class=\"sub\">to continue to <strong>{client}</strong></p>{err}{known}\
              <form method=\"post\" action=\"{LOGIN_PATH}\" data-key=\"{key}\" data-for=\"{challenge}\">\
              <input type=\"hidden\" name=\"pending\" value=\"{pending}\">\
              <input type=\"hidden\" name=\"sealed\">\
              <label for=\"username\">Username</label>\
-             <input id=\"username\" name=\"username\" autocomplete=\"{autocomplete}\" required autofocus \
+             <input id=\"username\" name=\"username\" autocomplete=\"{autocomplete}\" required {autofocus} \
              autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" enterkeyhint=\"next\" maxlength=\"64\">\
              <label for=\"password\">Password</label>\
              <input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" \
@@ -178,6 +180,10 @@ pub fn login(
             } else {
                 "username"
             },
+            known = known_as
+                .map(|name| go_on(pending_id, name))
+                .unwrap_or_default(),
+            autofocus = if known_as.is_some() { "" } else { "autofocus" },
             client = esc(client_name),
             err = error_block(error),
             pending = esc(pending_id),
@@ -185,6 +191,50 @@ pub fn login(
                 .map(|p| passkey_sign_in(pending_id, p, "alt"))
                 .unwrap_or_default(),
         ),
+    )
+}
+
+/// For somebody who has signed in already. The button isn't selected: another page could
+/// have them hold down the Enter key while it sends them here.
+fn go_on(pending_id: &str, username: &str) -> String {
+    format!(
+        "<form method=\"post\" action=\"{LOGIN_CONTINUE_PATH}\">\
+         <input type=\"hidden\" name=\"pending\" value=\"{}\">\
+         <button type=\"submit\">Continue as {}</button></form>\
+         <p class=\"note\">Only if you have just opened that application yourself. Otherwise close \
+         this page.</p><p class=\"note\">Or sign in with another account:</p>",
+        esc(pending_id),
+        esc(username),
+    )
+}
+
+/// An application has sent somebody here to sign out, or another site.
+pub fn sign_out(username: &str, params: &[(&str, &str)]) -> String {
+    let hidden = |(name, value): &(&str, &str)| {
+        format!(
+            "<input type=\"hidden\" name=\"{name}\" value=\"{}\">",
+            esc(value)
+        )
+    };
+    let params: String = params.iter().map(hidden).collect();
+    page(
+        "Sign out",
+        &format!(
+            "<h1>Sign out?</h1><p>You are signed in as <strong>{}</strong>. This ends your \
+             sign-in in this browser, for every application.</p>\
+             <form method=\"post\" action=\"{LOGOUT_CONFIRM_PATH}\">{params}\
+             <button type=\"submit\">Sign out</button></form>",
+            esc(username),
+        ),
+    )
+}
+
+/// Nobody is signed in any more.
+pub fn signed_out() -> String {
+    page(
+        "Signed out",
+        "<h1>You are signed out</h1><p>If an application still shows something of yours, sign out there, too. On a \
+         computer that others use, close the browser.</p>",
     )
 }
 
@@ -758,7 +808,7 @@ mod tests {
     #[test]
     fn pages_escape_client_names() {
         let (name, evil) = ("<img src=x onerror=alert(1)>", typing("\"><b>"));
-        let html = login(name, "p\"id", Some("<b>"), None, &evil);
+        let html = login(name, "p\"id", Some("<b>"), None, &evil, None);
         assert!(!html.contains("<img"));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("value=\"p&quot;id\""));
@@ -769,7 +819,7 @@ mod tests {
     fn csp_hash_matches_inline_style() {
         let expected = base64::engine::general_purpose::STANDARD.encode(sha256(STYLE));
         assert!(csp().contains(&expected));
-        let html = login("a", "b", None, None, &typing("k"));
+        let html = login("a", "b", None, None, &typing("k"), None);
         assert!(html.contains(&format!("<style>{STYLE}</style>")));
         assert!(!csp().contains("unsafe-inline"));
     }
@@ -813,7 +863,7 @@ mod tests {
         assert!(csp().contains(&allowed));
         // The HTML parser would end the script here and the hash would differ.
         assert!(!SCRIPT.contains("</") && !PASSWORD_SCRIPT.contains("</"));
-        let html = login("a", "b", None, None, &typing("k"));
+        let html = login("a", "b", None, None, &typing("k"), None);
         assert_eq!(html.matches("<script").count(), 1);
         assert!(html.contains(&format!("<script>{PASSWORD_SCRIPT}</script>")));
         // Both sides have to mean the same.

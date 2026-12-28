@@ -575,6 +575,8 @@ mod tests {
             allowed_scopes: ["openid".to_string()].into(),
             backchannel_logout_uri: None,
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: 1,
             card: Card::default(),
         };

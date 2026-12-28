@@ -178,6 +178,11 @@ pub enum Proof {
         /// From the link.
         token: String,
     },
+    /// Somebody signs out in one browser, and this is its session.
+    Session {
+        /// [`NewSession::cookie`].
+        session: String,
+    },
     /// A system that knows who works there says so.
     Provisioning {
         /// Its token.
@@ -278,6 +283,82 @@ pub struct Caller {
     pub ticket: Option<String>,
     /// If their application has a key.
     pub possession: Option<Possession>,
+}
+
+/// What an application asks for besides that somebody signs in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wish {
+    /// They have to do so now, even if they have just done it elsewhere.
+    pub fresh: bool,
+    /// They choose the account themselves.
+    pub select: bool,
+    /// They did so within so many seconds.
+    pub max_age: Option<u64>,
+    /// They did so with a passkey.
+    pub passkey: bool,
+}
+
+/// Whether somebody with a session has to sign in once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Going {
+    /// They have.
+    SignIn,
+    /// Not if they press a button.
+    Ask,
+    /// They won't notice.
+    Ahead,
+}
+
+/// Goes into the cookies of somebody who has signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSession {
+    /// The session. Only the authority can read it.
+    pub cookie: String,
+    /// For a key of the browser, as long as it has none.
+    pub challenge: Option<String>,
+}
+
+/// Whose session it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOf {
+    /// As applications know it (`sid`).
+    pub id: String,
+    /// Whose.
+    pub user: UserId,
+    /// When they signed in, as Unix time.
+    pub at: u64,
+    /// Unix time.
+    pub ends: u64,
+}
+
+/// From now on, a session is no good without the key of a browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundSession {
+    /// By this, the browser says which session it means. When a page of another site
+    /// has sent it here, no cookie comes along with that.
+    pub name: String,
+    /// Takes the place of the other one.
+    pub cookie: String,
+    /// See [`Presence::Shown`].
+    pub here: String,
+}
+
+/// Whether a browser has the key of its session, and whose that is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Here {
+    /// Whose it is.
+    pub session: SessionOf,
+    /// Whether it has the key.
+    pub presence: Presence,
+}
+
+/// Whether a browser has the key of its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Presence {
+    /// It has. This says so for a few minutes.
+    Shown(String),
+    /// It has to sign this, which is good once.
+    Challenge(String),
 }
 
 /// A sign-in has begun.
@@ -402,6 +483,8 @@ pub struct Finished {
     pub amr: Vec<String>,
     /// To be saved with the account, if it isn't there yet for today.
     pub last_use: Option<LastUse>,
+    /// For the next application, if there are sessions.
+    pub session: Option<NewSession>,
 }
 
 /// What an application gets for a code or refresh token.
@@ -577,7 +660,42 @@ questions! {
         nonce: Option<String>,
         code_challenge: String,
         flow: String,
+        wish: Wish,
     ) -> Requested;
+
+    /// Whose session is this, if it is one that isn't over? It may have been ended,
+    /// which the account says.
+    SessionOf = session_of(session: String) -> Option<SessionOf>;
+
+    /// Is a session good enough for what was requested? `here` is what the browser
+    /// has shown a few minutes ago.
+    CanGoOn = can_go_on(
+        request: String,
+        session: String,
+        here: Option<String>,
+        user: Box<User>,
+        ip: Option<String>,
+    ) -> Going;
+
+    /// It is: make a code, as with [`Ask::Finish`].
+    GoOn = go_on(
+        request: String,
+        session: String,
+        here: Option<String>,
+        user: Box<User>,
+        code_hash: String,
+        ip: Option<String>,
+    ) -> Finished;
+
+    /// The browser has made a key for its session, and `proof` is signed with it.
+    BindSession = bind_session(
+        session: String,
+        proof: String,
+        ip: Option<String>,
+    ) -> BoundSession;
+
+    /// Does the browser still have the key?
+    ShowHere = show_here(name: String, proof: Option<String>) -> Here;
 
     /// A new challenge for a passkey, good for one answer.
     Challenge = challenge() -> String;
@@ -679,8 +797,12 @@ questions! {
     Instances = count_instances() -> usize;
 
     /// Something for this application, by which it knows that the user was
-    /// signed out a moment ago (see [`crate::logout`]).
-    LogoutToken = logout_token(user: Box<User>, client: Box<OAuthClient>) -> String;
+    /// signed out a moment ago (see [`crate::logout`]), if only in one session.
+    LogoutToken = logout_token(
+        user: Box<User>,
+        client: Box<OAuthClient>,
+        session: Option<String>,
+    ) -> String;
 
     /// What to call somebody in the log who has typed a user name that nobody
     /// has. It may be a password.
@@ -760,7 +882,8 @@ questions! {
 
     /// Every factor has passed, in the browser that has the flow cookie with
     /// this fingerprint: make a code good for what was requested. `code_hash`
-    /// is the fingerprint of that. Works once for each sign-in.
+    /// is the fingerprint of that. Works once for each sign-in. The `session` that
+    /// the browser has from before goes on, if it is theirs.
     Finish = finish(
         request: String,
         ticket: String,
@@ -768,6 +891,7 @@ questions! {
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
+        session: Option<String>,
     ) -> Finished;
 
     /// Tokens for an authorization code. Works once.

@@ -345,6 +345,10 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
                 None => None,
             },
             networks: validate::networks(&c.networks)?,
+            post_logout_redirect_uris: validate::post_logout_redirect_uris(
+                &c.post_logout_redirect_uris,
+            )?,
+            own_sign_in: c.own_sign_in,
             created_at: now,
             card: Card::default(),
         };

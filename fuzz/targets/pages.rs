@@ -9,8 +9,11 @@
 //! ```
 //!
 //! What is in braces is filled in. Whoever doesn't use `{password}`, `{secret}`,
-//! `{token}`, `{hr}` or one of an administrator, such as `{users}`, knows nothing and
-//! must get nothing: no token, no code. And whatever is sent, no answer breaks out of the page it is in or leads anywhere else.
+//! `{session}`, `{token}`, `{hr}` or one of an administrator, such as `{users}`, knows
+//! nothing and must get nothing: no token, no code. Neither does whoever has only
+//! copied the cookie of a session that belongs to a computer (`{copied}`, and its
+//! `{name}`). `{session}` alone never opens IAMS itself. And whatever is sent, no
+//! answer breaks out of the page it is in or leads anywhere else.
 
 #![no_main]
 
@@ -23,12 +26,16 @@ use std::sync::LazyLock;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
 use common::*;
+use iams_core::model::{Card, ClientKind, OAuthClient};
+use iams_crypto::dbsc::testing::Browser;
 use iams_crypto::issued::Kind;
 use libfuzzer_sys::fuzz_target;
 use tokio::runtime::{Builder, Runtime};
 
 /// After so many inputs, everything begins anew, or the memory fills up.
 const FRESH_AFTER: usize = 300;
+/// Of an application that isn't on the computer of whoever uses it.
+const WIKI: &str = "https://wiki.acme.example/cb";
 
 struct Server {
     t: T,
@@ -45,7 +52,23 @@ thread_local! {
 async fn fresh() -> Server {
     let t = setup_with(|mut s| {
         s.sources = vec![source("hr", &hr())];
+        s.provider.config.session_max = 8 * 3600;
         s
+    })
+    .await;
+    t.add_client(OAuthClient {
+        client_id: "wiki".into(),
+        tenant_id: t.tenant,
+        name: "Acme Wiki".into(),
+        kind: ClientKind::Public,
+        redirect_uris: vec![WIKI.into()],
+        allowed_scopes: ["openid".into(), "iams:account".into()].into(),
+        backchannel_logout_uri: None,
+        networks: Vec::new(),
+        post_logout_redirect_uris: vec![WIKI.into()],
+        own_sign_in: false,
+        created_at: START,
+        card: Card::default(),
     })
     .await;
     let id = user_id(&t, "bob").await;
@@ -65,6 +88,41 @@ const TOKENS: [(&str, &str, &str); 5] = [
 fn hr() -> String {
     static TOKEN: LazyLock<String> = LazyLock::new(|| Kind::ProvisioningToken.generate());
     TOKEN.clone()
+}
+
+/// The cookie of a new session of Bob's, and what his browser needs to make a key for it.
+async fn session(t: &T) -> (String, String) {
+    let f = start_flow(t, "openid").await;
+    let r = submit_password(t, &f, "bob", PASSWORD).await;
+    let registration = r.headers.get("secure-session-registration");
+    let registration = registration.and_then(|v| v.to_str().ok());
+    let (_, rest) = registration
+        .and_then(|r| r.split_once("challenge=\""))
+        .expect("a challenge");
+    let challenge = rest.split('"').next().unwrap_or_default();
+    (cookie_of(&r), challenge.to_string())
+}
+
+fn cookie_of(r: &Resp) -> String {
+    let mut set = r.headers.get_all(header::SET_COOKIE).iter();
+    let set = set.find_map(|c| c.to_str().ok().filter(|c| c.starts_with("iams_session=")));
+    let set = set.unwrap_or_else(|| panic!("no session: {} {}", r.status, r.body));
+    set.split(';').next().unwrap_or_default().to_string()
+}
+
+/// What a thief finds who can read everything that a browser keeps, except its key,
+/// after a while: the cookie, and what the browser calls the session.
+async fn copied(t: &T) -> (String, String) {
+    let (cookie, challenge) = session(t).await;
+    let bind = Request::post("/session/bind")
+        .header(header::COOKIE, cookie)
+        .header(
+            "secure-session-response",
+            Browser::default().register(&challenge),
+        );
+    let r = send(t, bind.body(Body::empty()).expect("a request")).await;
+    let name = r.json()["session_identifier"].as_str().map(String::from);
+    (cookie_of(&r), name.expect("a name"))
 }
 
 fn parse(text: &str) -> Option<Request<Body>> {
@@ -107,7 +165,7 @@ fn check(input: &str, asked: &str, r: &Resp, knows_something: bool) {
     }
     let to = r.header(header::LOCATION);
     let is_ours = to.is_empty() || to.starts_with('/') && !to.starts_with("//");
-    let is_theirs = to.split('?').next() == Some(REDIRECT);
+    let is_theirs = [REDIRECT, WIKI].contains(&to.split('?').next().unwrap_or_default());
     assert!(
         is_ours || is_theirs || to.starts_with(&format!("{ISSUER}/")),
         "{}",
@@ -135,10 +193,20 @@ async fn run(server: &mut Server, input: &str) {
     for (name, user, scope) in TOKENS.iter().filter(|t| input.contains(t.0)) {
         tokens.push((name, access(&sign_in(t, user, scope).await)));
     }
-    let knows_something = !tokens.is_empty()
+    let only_session = tokens.is_empty() && input.contains("{session}");
+    let session = match only_session {
+        true => session(t).await.0,
+        false => String::new(),
+    };
+    let copied = match input.contains("{copied}") || input.contains("{name}") {
+        true => copied(t).await,
+        false => Default::default(),
+    };
+    let knows_a_password = !tokens.is_empty()
         || ["{password}", "{secret}", "{hr}", PASSWORD]
             .iter()
             .any(|what| input.contains(what));
+    let knows_something = knows_a_password || only_session;
     let f = start_flow(t, "openid").await;
     let mut code = String::new();
     for one in input.split("\n===\n").take(5) {
@@ -150,6 +218,9 @@ async fn run(server: &mut Server, input: &str) {
             .replace("{secret}", &t.secret)
             .replace("{basic}", &basic(t))
             .replace("{hr}", &hr())
+            .replace("{session}", &session)
+            .replace("{copied}", &copied.0)
+            .replace("{name}", &copied.1)
             .replace("{id}", &server.id)
             .replace("{code}", &code);
         for (name, token) in &tokens {
@@ -170,6 +241,11 @@ async fn run(server: &mut Server, input: &str) {
         }
         let has_key = knows_something || input.contains("{basic}");
         check(input, &asked, &r, has_key);
+        if !knows_a_password {
+            let scope = r.body.split_once("\"scope\":\"").map(|(_, rest)| rest);
+            let scope = scope.and_then(|rest| rest.split('"').next());
+            assert!(!scope.is_some_and(|s| s.contains("iams:")), "{}", r.body);
+        }
     }
 }
 

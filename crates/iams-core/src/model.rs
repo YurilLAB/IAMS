@@ -456,6 +456,10 @@ pub struct User {
     /// everywhere", which makes JWT access tokens revocable in practice.
     #[serde(default)]
     pub tokens_valid_after: u64,
+    /// Sessions that ended before their time, because somebody has signed out in
+    /// one browser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended_sessions: Vec<EndedSession>,
     /// Browsers this user has signed in with; any other one raises an alert.
     #[serde(default)]
     pub known_devices: Vec<KnownDevice>,
@@ -553,6 +557,7 @@ impl User {
             attempts: Attempts::default(),
             known_attempts: Attempts::default(),
             tokens_valid_after: 0,
+            ended_sessions: Vec::new(),
             known_devices: Vec::new(),
             known_networks: Vec::new(),
             previous_password: None,
@@ -620,6 +625,30 @@ impl User {
     pub fn revoke_access_tokens(&mut self, now: u64) {
         self.tokens_valid_after = self.tokens_valid_after.max(now);
         self.updated_at = now;
+    }
+
+    /// End the session with this ID, which would have been good until then. If there
+    /// are too many to remember, all others that have begun before end as well.
+    pub fn end_session(&mut self, id: &str, until: u64, now: u64) {
+        if until <= now || self.has_ended(id) {
+            return;
+        }
+        self.ended_sessions.retain(|s| s.until > now);
+        if self.ended_sessions.len() >= MAX_ENDED_SESSIONS {
+            self.revoke_access_tokens(now);
+            self.ended_sessions.retain(|s| s.at >= now);
+        }
+        self.ended_sessions.push(EndedSession {
+            id: id.into(),
+            at: now,
+            until,
+        });
+        self.updated_at = now;
+    }
+
+    /// Whether that session is one of [`User::ended_sessions`].
+    pub fn has_ended(&self, session: &str) -> bool {
+        self.ended_sessions.iter().any(|s| s.id == session)
     }
 
     /// Set a new password. With `keep_previous`, the old one stays usable for
@@ -955,6 +984,21 @@ pub enum ClientKind {
     Public,
 }
 
+/// Somebody has signed out in one browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedSession {
+    /// Which session.
+    pub id: String,
+    /// When, as Unix time.
+    pub at: u64,
+    /// It would have ended then anyway, as Unix time.
+    pub until: u64,
+}
+
+/// So many sessions of one account can end one by one. Nobody signs out more often in
+/// the time that a session lasts.
+pub const MAX_ENDED_SESSIONS: usize = 30;
+
 /// A registered OAuth 2.0 / OIDC relying party.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthClient {
@@ -978,6 +1022,12 @@ pub struct OAuthClient {
     /// are none.
     #[serde(default)]
     pub networks: Vec<String>,
+    /// Exact-match allow-list of where a browser may go after signing out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_logout_redirect_uris: Vec<String>,
+    /// It isn't enough that somebody has signed in to another application.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_sign_in: bool,
     /// Unix time.
     pub created_at: u64,
     /// Covers everything.

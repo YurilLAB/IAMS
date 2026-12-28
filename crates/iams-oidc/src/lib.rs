@@ -49,6 +49,7 @@ pub mod provisioning;
 pub mod queue;
 pub mod screened;
 pub mod seen;
+pub mod sessions;
 pub mod token;
 pub mod unused;
 
@@ -62,6 +63,9 @@ pub const SCOPE_OPENID: &str = "openid";
 pub const SCOPE_PROFILE: &str = "profile";
 /// E-mail claim.
 pub const SCOPE_EMAIL: &str = "email";
+/// In `acr_values` and `acr`: signed in with a passkey, which can't be given to a
+/// fake page (OpenID Connect Extended Authentication Profile ACR Values).
+pub const ACR_PASSKEY: &str = "phr";
 /// Request a refresh token.
 pub const SCOPE_OFFLINE_ACCESS: &str = "offline_access";
 /// On a client's list of allowed scopes: it may ask for any one of
@@ -233,6 +237,14 @@ pub struct ProviderConfig {
     pub admin_idle_max: u64,
     /// The address of the admin API, if it isn't that of the issuer.
     pub admin_url: Option<String>,
+    /// For so many seconds, whoever has signed in to one application doesn't have to
+    /// do so for the next one. 0 is for never.
+    pub session_max: u64,
+    /// Less if they haven't opened any for so long.
+    pub session_idle: u64,
+    /// Only in the network where they signed in, unless their browser can show that
+    /// it is still on the same computer.
+    pub session_same_network: bool,
 }
 
 impl ProviderConfig {
@@ -272,6 +284,9 @@ impl ProviderConfig {
             localhost_codes: LocalhostCodes::default(),
             admin_idle_max: 15 * 60,
             admin_url: None,
+            session_max: 0,
+            session_idle: 60 * 60,
+            session_same_network: true,
         }
     }
 }
@@ -754,6 +769,10 @@ pub fn parse_scopes(scope: &str) -> Vec<String> {
 
 /// Append query parameters to a (pre-validated) redirect URI.
 pub(crate) fn redirect_with(redirect_uri: &str, params: &[(&str, &str)]) -> String {
+    // Otherwise it would end with a question mark.
+    if params.is_empty() {
+        return redirect_uri.to_string();
+    }
     match url::Url::parse(redirect_uri) {
         Ok(mut url) => {
             {

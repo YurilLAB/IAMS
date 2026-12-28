@@ -63,6 +63,8 @@ impl FromRequestParts<Shared> for Who {
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.chars().take(512).collect()),
             device: cookie(&parts.headers, s.device_cookie_name()),
+            session: cookie(&parts.headers, s.session_cookie_name()),
+            here: cookie(&parts.headers, s.here_cookie_name()),
         }))
     }
 }

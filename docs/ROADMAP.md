@@ -78,19 +78,17 @@ property ships with a test proving it.
 - **v0.3, keys in a KMS or HSM**: a command gets the master key from there at each start, and the
   key for tokens can stay in an HSM for good, so that a copy of the machine or its backup is worth
   nothing.
+- **v0.3, one sign-in for all applications**, with a cookie that is bound to the computer or to the
+  network, never for IAMS itself, and signing out that reaches the applications.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **Full SSO sessions**: one sign-in for all applications, with `prompt`, `max_age` and
-   `acr_values`, logout from all of them (`sid`), and a session that is bound to the device. The fewer
-   passwords people type, the fewer a fake page gets.
-2. **An administrator console** in the browser, for organisations without programmers. It gets no
-   more rights than the admin API gives it, and comes after the sessions, because it depends on
-   them.
-3. **Attribute-based policies** layered on roles: time, network, device posture.
-4. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+1. **An administrator console** in the browser, for organisations without programmers. It gets no
+   more rights than the admin API gives it.
+2. **Attribute-based policies** layered on roles: time, network, device posture.
+3. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later
@@ -102,6 +100,7 @@ What protects the most people for the least risk comes first.
   administrator rights.
 - Published container images for x86-64 and ARM64.
 - Tell applications also when `sign_ins_since` signs everybody out.
+- A list of the browsers that somebody is signed in with, and a button to end one of them from another.
 - Resource indicators (RFC 8707) so access tokens can target other APIs.
 - Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM), and one audit chain for several instances.

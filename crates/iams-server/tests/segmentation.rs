@@ -249,6 +249,8 @@ async fn applications_only_get_the_areas_they_were_registered_for() {
         allowed_scopes: scopes.iter().map(ToString::to_string).collect(),
         backchannel_logout_uri: None,
         networks: Vec::new(),
+        post_logout_redirect_uris: Vec::new(),
+        own_sign_in: false,
         created_at: START,
         card: Default::default(),
     };

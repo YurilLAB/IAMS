@@ -51,6 +51,11 @@ pub struct Visitor {
     pub user_agent: Option<String>,
     /// Value of the device cookie.
     pub device: Option<String>,
+    /// What this browser has of an earlier sign-in
+    /// ([`NewSession::cookie`](crate::authority::NewSession::cookie)).
+    pub session: Option<String>,
+    /// [`Here::Shown`](crate::authority::Here::Shown), a few minutes ago.
+    pub here: Option<String>,
 }
 
 impl From<Option<String>> for Visitor {

@@ -87,6 +87,7 @@ fn from(ip: &str, device: &str) -> Visitor {
         ip: Some(ip.into()),
         user_agent: None,
         device: Some(device.into()),
+        ..Visitor::default()
     }
 }
 
@@ -155,7 +156,7 @@ async fn enter_code(h: &H, f: &Flow, code: &str, who: Visitor) -> LoginOutcome {
 }
 
 fn is_in(outcome: &LoginOutcome) -> bool {
-    matches!(outcome, LoginOutcome::Redirect(_))
+    matches!(outcome, LoginOutcome::Redirect(_, _))
 }
 
 fn asks_for_code(outcome: &LoginOutcome) -> bool {

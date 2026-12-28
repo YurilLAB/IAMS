@@ -107,6 +107,10 @@ This document lists what IAMS defends against, how, and what it currently does
 | Staying after a break-in, with a second administrator or a key for an application that is already there | The key keeper reports both to the `security_contacts`, whichever account has done it. It writes the record itself, so a server that somebody has taken over can neither leave it out nor make one up | yes |
 | Setting off harmless alarms by the hundred, to hide a real one | Every kind has room and time of its own, and so has every place of a decoy, in the key keeper as well as in the mail. The same thing again is one line with a count, the worst comes first, and neither messages to security contacts nor codes wait behind others | yes (also with the real program) |
 | Sessions of an intruder after a break-in that concerned many | `sign_ins_since` ends all sign-ins, tokens and alert links from before; the key keeper enforces it as well | yes |
+| Stolen cookie of the sign-in for all applications | If the browser has a key (Device Bound Session Credentials), the cookie needs a fresh signature with it every 10 minutes, for a challenge that counts once at each instance. If not, it only works in the network where it was made. Either way it ends with the account's other sessions, after `session_max_secs` and after an hour without use, and it never opens IAMS itself, nor applications with `own_sign_in` | yes (also in a real browser) |
+| Somebody else's key on a session, or the key of an earlier session on a later one | A key is added once, in the network of the sign-in, for a challenge of that session, and the proof of presence is for this key only | yes |
+| A page or a program that uses the sign-in for all applications to get a code | Codes only go to registered addresses. Programs on the computer, which anybody can start, get one after somebody has pressed "Continue as"; that button isn't selected, so holding down the Enter key does nothing. Pages of other sites can't press it, and in their frames no cookie comes along | yes (also in a real browser) |
+| Signing people out from another page, or keeping them from it | Without an ID token of that very session, IAMS asks. What has ended is in the signed account: neither an older version nor another instance brings it back, and an account that has ended too many ends all of them | yes |
 | Stolen session of an application, which goes on after the account was disabled or got a new password | Applications with a `backchannel_logout_uri` are told within seconds, and again if they don't answer. If one can't be reached, the security contacts hear of it | yes (also with the real program) |
 | An administrator, or whoever registers an application, who has IAMS send requests to something inside: the machine itself, the keys that a cloud hands out | The address has to be on the server of the application, and the key keeper signs no other. IAMS looks at the IP address when it connects, follows no redirects, and reads out nothing of the answer | yes |
 | A message about a sign-out, used as a token | It has a type of its own, no `nonce`, one application that it is for, and two minutes. IAMS takes it for nothing | yes |
@@ -221,6 +225,7 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Send mail in the name of IAMS to anybody, or with a text or link of their own, for phishing | Only to the address of an account, in IAMS's own words, with links to IAMS | yes |
 | Read a code that IAMS sends by e-mail, without having the mailbox | The keeper encrypts it for the porter. The server hears of it when somebody types it, and where the settings ask for one, the keeper itself insists on it | yes |
 | Keep the security contacts from hearing about it | The porter gets what they should know from the keeper, and sends it even if the server has ended | yes (also with the real program) |
+| Use a sign-in for all applications as somebody else, for IAMS itself, after it has ended, or without the key or the network | The keeper makes and opens these cookies and decides each time, from the signed account. The server can end a session that it has the cookie of, and change nothing else along with that | yes |
 | Keep applications from hearing that somebody was signed out, or tell them so about somebody who wasn't | The porter tells them when it saves the account, even if the server has ended. The keeper signs a message only for the porter, and only about somebody who was signed out in the last 10 minutes | yes (also with the real program) |
 | Use up the memory with a flood of sign-ins | Only as many passwords are checked at once as there are cores and as fit in a quarter of the memory | yes |
 | Take over the database server | Refused or warned about if the role is a superuser. With `iams prepare-database`, the role can't delete accounts or change tables | yes |
@@ -364,8 +369,8 @@ Tracked in the roadmap:
   (10 minutes by default). Use introspection where that matters.
 - **Applications with sessions of their own have to listen.** Without a
   `backchannel_logout_uri`, or if they ignore what comes, a session there goes on after a
-  sign-out here. They aren't told when `sign_ins_since` signs everybody out, nor when only one
-  sign-in has ended, for example because a refresh token was used twice.
+  sign-out here. They aren't told when `sign_ins_since` signs everybody out, nor when only a
+  refresh token has ended, for example because it was used twice.
 - **A copied code for a program on the owner's own computer** still works for somebody in the same
   network, behind the same VPN for example. With `localhost_codes = "notice"`, which is the default,
   it works everywhere, until the owner reads the e-mail: people do use such programs on other
@@ -527,8 +532,14 @@ Tracked in the roadmap:
   container is killed, the kernel ends the keeper with it, before it can record
   that. It still shows: a `system.start` that follows no `system.stop` means
   that the last run didn't end in order.
-- **No SSO session.** Every authorization requests a fresh sign-in
-  (`prompt=none` returns `login_required`).
+- **One sign-in for all applications is as good as the computer that it is on.** Malicious software there
+  can use the browser itself while it is signed in, key or no key. If the browser has a key, whoever copies
+  all of its cookies can use them elsewhere for up to 10 minutes. In browsers that can't make a key, a stolen cookie
+  works for somebody in the same network, behind the same VPN for example, until the session ends.
+  A server that somebody has taken over sees the cookies that come by, and can get codes for
+  applications with them, up to 100 an hour for each session before there is an alarm. Every one is in the audit log.
+  The setting is off by default.
+- **Signing out reaches the applications that listen.** The others keep what they have.
 - **Breached-password screening fails open online.** If Have I Been Pwned can't
   be reached, passwords are accepted without the check (and a warning logged),
   or an outage there would stop every sign-in here. A local list has no such

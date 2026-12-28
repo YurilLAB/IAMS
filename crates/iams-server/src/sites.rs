@@ -83,6 +83,15 @@ pub async fn pages(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Middleware for what browsers send by themselves, along with what another page had
+/// them do. No cookie comes along with what that sends itself.
+pub async fn browsers(mut req: Request, next: Next) -> Response {
+    if is_other_site(req.headers()) {
+        req.extensions_mut().insert(ByAPage);
+    }
+    next.run(req).await
+}
+
 /// Middleware for what applications ask. Those that run in a browser use a
 /// script for it, and never a form or a picture.
 pub async fn applications(mut req: Request, next: Next) -> Response {

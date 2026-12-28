@@ -93,7 +93,7 @@ async fn one_authorization_request_yields_at_most_one_code() {
     let outcomes = burst(&h, vec![flow; 2], PASSWORD).await;
     let codes = outcomes
         .iter()
-        .filter(|o| matches!(o, LoginOutcome::Redirect(_)))
+        .filter(|o| matches!(o, LoginOutcome::Redirect(_, _)))
         .count();
     assert_eq!(
         codes, 1,

@@ -73,10 +73,11 @@ const LOST: i32 = 3;
 /// Events that only a porter knows of.
 const OF_THE_PORTER: [&str; 3] = ["alert.email", "logout.failed", "logout.sent"];
 /// Events that the authority records itself, when they are true.
-const ITS_OWN: [&str; 8] = [
+const ITS_OWN: [&str; 9] = [
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
     AUDIT_LOG_BEGUN,
+    "auth.continued",
     "auth.login",
     "emergency.used",
     "oauth.token",
@@ -85,9 +86,10 @@ const ITS_OWN: [&str; 8] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 9] = [
+const NOT_FOR_THE_SERVER: [&str; 10] = [
     "decoy.used",
     "record.signed_elsewhere",
+    "session.refused",
     "system.signing_agent_lost",
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
@@ -125,8 +127,8 @@ enum Question {
     /// Only from the porter: what those had to say.
     HearKeepers(Vec<String>, Option<Vec<String>>),
     /// Only from the porter: something by which this application knows that this
-    /// person was signed out.
-    LogoutToken(Box<User>, Box<OAuthClient>),
+    /// person was signed out, and of which session if it isn't all of them.
+    LogoutToken(Box<User>, Box<OAuthClient>, Option<String>),
     /// The server is about to end, as it should.
     Goodbye,
 }
@@ -540,9 +542,15 @@ impl AmongKeepers for Reporter {
 }
 
 impl Signer for Reporter {
-    fn logout_token(&self, user: &User, client: &OAuthClient) -> Result<String, Refusal> {
+    fn logout_token(
+        &self,
+        user: &User,
+        client: &OAuthClient,
+        session: Option<&str>,
+    ) -> Result<String, Refusal> {
         let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
-        match self.0.ask(&Question::LogoutToken(user, client)) {
+        let session = session.map(str::to_string);
+        match self.0.ask(&Question::LogoutToken(user, client, session)) {
             Answer::LogoutToken(token) => token,
             other => Err(Refusal::Failed(no_answer(other))),
         }
@@ -844,8 +852,13 @@ impl Keeper {
                     Ok(_) => Answer::Refused,
                 }
             }
-            Question::LogoutToken(user, client) => {
-                match self.authority.ask(Ask::LogoutToken { user, client }) {
+            Question::LogoutToken(user, client, session) => {
+                let ask = Ask::LogoutToken {
+                    user,
+                    client,
+                    session,
+                };
+                match self.authority.ask(ask) {
                     Ok(Reply::LogoutToken(token)) => Answer::LogoutToken(Ok(token)),
                     Err(why) => Answer::LogoutToken(Err(why)),
                     Ok(_) => Answer::Refused,
@@ -1018,7 +1031,14 @@ mod tests {
 
     #[test]
     fn it_does_not_record_what_it_would_know_itself() {
-        let to_stay = ["access.administrator_added", "access.application"];
+        let to_stay = [
+            "access.administrator_added",
+            "access.application",
+            "auth.continued",
+            "auth.login",
+            "emergency.used",
+            "oauth.token",
+        ];
         for action in ITS_OWN.into_iter().chain(to_stay) {
             let (k, dir) = keeper();
             let event = |outcome| Event::new("somebody", action, outcome);
@@ -1035,6 +1055,7 @@ mod tests {
             "provisioning.elsewhere",
             "provisioning.token_ends",
             "record.signed_elsewhere",
+            "session.refused",
             "system.audit_log_cut",
             "system.audit_log_touched",
             "system.messages_missing",
@@ -1211,19 +1232,25 @@ mod tests {
             allowed_scopes: ["openid".to_string()].into(),
             backchannel_logout_uri: Some("https://shop.example/out".into()),
             networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
             created_at: 1,
             card: Default::default(),
         };
         let app = authority.change_client(None, app, Proof::Setup).unwrap();
         let ask = || {
             let (user, client) = (alice.clone(), Box::new(app.clone()));
-            k.answer(Question::Ask(Box::new(Ask::LogoutToken { user, client })))
+            k.answer(Question::Ask(Box::new(Ask::LogoutToken {
+                user,
+                client,
+                session: None,
+            })))
         };
         // Unless there is nobody else.
         assert!(matches!(ask(), Answer::Reply(r) if r.is_ok()));
         k.expect_porter();
         assert!(matches!(ask(), Answer::Refused));
-        let question = || Question::LogoutToken(alice.clone(), Box::new(app.clone()));
+        let question = || Question::LogoutToken(alice.clone(), Box::new(app.clone()), None);
         assert!(matches!(k.answer(question()), Answer::Refused));
         let tried = [
             "speak to an application in the name of IAMS",

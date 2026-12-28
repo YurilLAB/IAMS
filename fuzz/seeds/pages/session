@@ -1,0 +1,6 @@
+GET /authorize?response_type=code&client_id=wiki&redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&scope=openid&state=x9&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+cookie: {session}
+===
+POST /token
+
+grant_type=authorization_code&client_id=wiki&code={code}&redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk

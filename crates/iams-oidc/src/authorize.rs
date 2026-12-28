@@ -4,9 +4,14 @@ use iams_core::model::{LoginStage, OAuthClient, PendingAuthorization};
 use iams_crypto::{hash, random};
 use serde::Deserialize;
 
-use crate::authority::Typing;
+use crate::alert::Visitor;
+use crate::authority::{Going, NewSession, Typing, Wish};
+use crate::login::{LoginOutcome, or_expired};
 use crate::passkey::PasskeyRequest;
-use crate::{ADMIN_SCOPES, Provider, ProviderError, SCOPE_ADMIN, parse_scopes, redirect_with};
+use crate::sessions::Known;
+use crate::{
+    ACR_PASSKEY, ADMIN_SCOPES, Provider, ProviderError, SCOPE_ADMIN, parse_scopes, redirect_with,
+};
 
 /// Query parameters of an authorization request.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -29,8 +34,15 @@ pub struct AuthorizeParams {
     pub code_challenge_method: Option<String>,
     /// Only `query` (the default for `code`) is supported.
     pub response_mode: Option<String>,
-    /// `none` is answered with `login_required` (no SSO sessions yet).
+    /// `login`: sign in, whatever happened before. `select_account`: choose who.
+    /// `none`: no page.
     pub prompt: Option<String>,
+    /// They have to have signed in within so many seconds.
+    pub max_age: Option<String>,
+    /// How they should have signed in. Only [`ACR_PASSKEY`] is known.
+    pub acr_values: Option<String>,
+    /// An ID token of whoever the application expects.
+    pub id_token_hint: Option<String>,
     /// Request objects are not supported.
     pub request: Option<String>,
     /// Request URIs are not supported.
@@ -53,7 +65,12 @@ pub enum AuthorizeOutcome {
         passkey: Option<PasskeyRequest>,
         /// To encrypt the password with.
         typing: Typing,
+        /// Somebody has signed in before, and can go on by pressing a button.
+        known_as: Option<String>,
     },
+    /// They have signed in before. As with
+    /// [`LoginOutcome::Redirect`](crate::login::LoginOutcome::Redirect).
+    GoOn(String, Option<NewSession>),
     /// The client or redirect URI is invalid: show an error page and
     /// **never** redirect (RFC 6749 §4.1.2.1).
     Reject(&'static str),
@@ -87,8 +104,18 @@ pub(crate) fn scopes_allowed(client: &OAuthClient, scopes: &[String]) -> Result<
 }
 
 impl Provider {
-    /// Validate an authorization request.
+    /// Validate an authorization request from somebody who has not been here before.
     pub async fn authorize(&self, p: AuthorizeParams) -> Result<AuthorizeOutcome, ProviderError> {
+        self.authorize_from(p, &Visitor::default()).await
+    }
+
+    /// Validate an authorization request, and go on at once if what this browser has
+    /// from before will do.
+    pub async fn authorize_from(
+        &self,
+        p: AuthorizeParams,
+        visitor: &Visitor,
+    ) -> Result<AuthorizeOutcome, ProviderError> {
         let Some(client_id) = p.client_id.as_deref() else {
             return Ok(AuthorizeOutcome::Reject(
                 "The request is missing client_id.",
@@ -167,12 +194,31 @@ impl Provider {
         if p.nonce.as_ref().is_some_and(|n| n.len() > MAX_NONCE_LEN) {
             return fail("invalid_request", "nonce is too long");
         }
-        if p.prompt
-            .as_deref()
-            .is_some_and(|pr| pr.split(' ').any(|x| x == "none"))
-        {
-            return fail("login_required", "interactive sign-in is required");
+        let prompts: Vec<_> = p.prompt.iter().flat_map(|p| p.split(' ')).collect();
+        let no_page = prompts.contains(&"none");
+        if no_page && prompts.len() > 1 {
+            return fail("invalid_request", "prompt=none goes with nothing else");
         }
+        let max_age = p.max_age.as_deref().map(str::parse::<u64>).transpose();
+        let Ok(max_age) = max_age else {
+            return fail("invalid_request", "max_age must be a number of seconds");
+        };
+        let mut acr_values = p.acr_values.iter().flat_map(|v| v.split(' '));
+        let wish = Wish {
+            fresh: prompts.contains(&"login") || max_age == Some(0),
+            select: prompts.contains(&"select_account"),
+            max_age,
+            passkey: acr_values.any(|v| v == ACR_PASSKEY),
+        };
+        let hint = p.id_token_hint.as_deref();
+        let expected = hint.map(|token| self.read_hint(token).map(|claims| claims.sub));
+        if expected == Some(None) {
+            return fail(
+                "invalid_request",
+                "id_token_hint is not an ID token from here",
+            );
+        }
+        let expected = expected.flatten();
 
         let flow_secret = random::token();
         let flow_fingerprint = hash::fingerprint(&flow_secret);
@@ -183,7 +229,9 @@ impl Provider {
             p.nonce.clone(),
             challenge.to_string(),
             flow_fingerprint.clone(),
+            wish,
         )?;
+        let known = self.known(&requested.request, visitor, expected).await?;
         let pending = PendingAuthorization {
             id: random::token(),
             flow_fingerprint,
@@ -191,7 +239,7 @@ impl Provider {
             tenant_id: client.tenant_id,
             redirect_uri: redirect_uri.to_string(),
             scopes,
-            state: p.state,
+            state: state.map(str::to_string),
             nonce: p.nonce,
             code_challenge: challenge.to_string(),
             stage: LoginStage::Password,
@@ -201,6 +249,25 @@ impl Provider {
             expires_at: self.now() + self.config.login_ttl,
             version: 0,
         };
+        if let Some(Known { going, user }) = &known
+            && *going == Going::Ahead
+        {
+            match or_expired(self.go_on(pending.clone(), user, visitor).await)? {
+                LoginOutcome::Redirect(url, session) => {
+                    return Ok(AuthorizeOutcome::GoOn(url, session));
+                }
+                // It has ended this very moment.
+                _ if no_page => return fail("login_required", "nobody is signed in"),
+                _ => {}
+            }
+        }
+        if no_page {
+            return if known.is_some() {
+                fail("interaction_required", "somebody has to press a button")
+            } else {
+                fail("login_required", "nobody is signed in")
+            };
+        }
         self.store.create_pending(pending.clone()).await?;
         Ok(AuthorizeOutcome::Login {
             passkey: self.passwordless_request(&pending),
@@ -208,6 +275,7 @@ impl Provider {
             pending: Box::new(pending),
             flow_secret,
             client_name: client.name,
+            known_as: known.map(|k| k.user.username),
         })
     }
 }

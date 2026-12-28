@@ -28,8 +28,9 @@ use iams_oidc::authorize::AuthorizeOutcome;
 use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{EmailCodeForm, LoginOutcome, PasswordForm, SecondFactorForm};
-use iams_oidc::logout::SignOuts;
+use iams_oidc::logout::{Ended, SignOuts};
 use iams_oidc::passkey::{ContinueForm, PasskeySetupForm};
+use iams_oidc::sessions::{LogoutOutcome, LogoutParams};
 use iams_webauthn::testing::Authenticator;
 use parking_lot::Mutex;
 
@@ -109,7 +110,10 @@ async fn nobody_registers_a_passkey_with_a_ticket_from_the_store() {
         transports: String::new(),
     };
     let done = h.p.register_passkey(form, Some(&mine.cookie), None).await;
-    assert!(!matches!(done, Ok(LoginOutcome::Redirect(_))), "{done:?}");
+    assert!(
+        !matches!(done, Ok(LoginOutcome::Redirect(_, _))),
+        "{done:?}"
+    );
     let alice = h.p.store.user(h.user.id).await.unwrap().unwrap();
     assert!(alice.mfa.passkeys.is_empty());
     assert_eq!(count(&h, "system.keeper_alarm"), 1);
@@ -216,7 +220,10 @@ async fn the_code_from_the_mail_cannot_be_skipped() {
     };
     let done = h.p.continue_after_setup(form, Some(&mine.cookie), None);
     let done = done.await;
-    assert!(!matches!(done, Ok(LoginOutcome::Redirect(_))), "{done:?}");
+    assert!(
+        !matches!(done, Ok(LoginOutcome::Redirect(_, _))),
+        "{done:?}"
+    );
     assert_eq!(count(&h, "auth.login"), 0);
 }
 
@@ -370,7 +377,7 @@ async fn a_browser_that_was_forgotten_cannot_be_put_back() {
         old.version = now.version;
         h.raw.update_user(old).await.unwrap();
         let done = sign_in(&h, "thief", false).await;
-        assert!(!matches!(done, LoginOutcome::Redirect(_)), "{done:?}");
+        assert!(!matches!(done, LoginOutcome::Redirect(_, _)), "{done:?}");
         let mut now = now;
         now.version = row(&h).await.version;
         now.known_devices.truncate(1);
@@ -423,7 +430,7 @@ async fn guessing_at_the_same_moment_turns_nobody_away() {
     };
     code_from(sign_in(&[]).await);
     code_from(sign_in(&[Meanwhile::Guess]).await);
-    code_from(sign_in(&[Meanwhile::Guess; 3]).await);
+    code_from(sign_in(&[const { Meanwhile::Guess }; 3]).await);
     let alice = h.raw.user(h.user.id).await.unwrap().unwrap();
     assert_eq!(alice.attempts.pending_attempts, 0);
     // The last one comes first.
@@ -583,6 +590,45 @@ async fn planted_accounts_do_not_stop_the_search_for_unused_ones() {
     assert_eq!(off, ["alice"]);
 }
 
+/// They sign out at another instance, too, with another browser. Whoever reads "You
+/// are signed out" has to be, in both.
+#[tokio::test]
+async fn signing_out_at_two_instances_at_the_same_moment_ends_both_sessions() {
+    let (mut h, raw) = swapped().await;
+    h.p.config.session_max = 8 * 3600;
+    h.apply_settings();
+    let session = async || {
+        let page = page(&h).await;
+        let done = password(&h, &page.id, &page.cookie, PASSWORD).await;
+        let LoginOutcome::Redirect(_, Some(session)) = done else {
+            panic!("no session: {done:?}");
+        };
+        Visitor {
+            session: Some(session.cookie),
+            ..Visitor::default()
+        }
+    };
+    let (here, there) = (session().await, session().await);
+    let before = h.p.store.user(h.user.id).await.unwrap().unwrap();
+    let (other, _) = h.elsewhere();
+    let ends = |visitor: &Visitor| {
+        let session = visitor.session.clone().unwrap();
+        ask(&other).session_of(session).unwrap().unwrap()
+    };
+    let mut after = before.clone();
+    after.end_session(&ends(&there).id, ends(&there).ends, h.p.now());
+    let proof = Proof::Session {
+        session: there.session.clone().unwrap(),
+    };
+    let signed = ask(&other).change_user(Some(before.into()), after.into(), proof);
+    *raw.meanwhile.lock() = vec![Meanwhile::Save(signed.unwrap())];
+    let done = h.p.logout(&LogoutParams::default(), &here, true).await;
+    assert!(matches!(done, Ok(LogoutOutcome::Done(None))));
+    assert!(raw.meanwhile.lock().is_empty());
+    let now = h.p.store.user(h.user.id).await.unwrap().unwrap();
+    assert!(now.has_ended(&ends(&here).id) && now.has_ended(&ends(&there).id));
+}
+
 /// A store in which somebody has copied the contents of rows into others.
 #[derive(Debug)]
 struct Swapped {
@@ -597,12 +643,14 @@ struct Swapped {
     meanwhile: Mutex<Vec<Meanwhile>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Meanwhile {
     /// Try a password in a new browser.
     Guess,
     /// Use the same code.
     Code(u64),
+    /// Change the account at another instance.
+    Save(Box<User>),
 }
 
 impl Swapped {
@@ -658,6 +706,7 @@ impl Store for Swapped {
                 row.mfa.totp.as_mut().unwrap().last_used_step = Some(step);
                 self.inner.update_user(row).await?;
             }
+            Some(Meanwhile::Save(user)) => self.inner.update_user(*user).await?,
             None => {}
         }
         self.inner.update_user(user).await
@@ -864,11 +913,11 @@ impl Store for Swapped {
 }
 
 #[derive(Debug, Default)]
-struct Told(Mutex<Vec<User>>);
+struct Told(Mutex<Vec<(User, Ended)>>);
 
 impl SignOuts for Told {
-    fn signed_out(&self, user: &User) {
-        self.0.lock().push(user.clone());
+    fn signed_out(&self, user: &User, what: Ended) {
+        self.0.lock().push((user.clone(), what));
     }
 }
 

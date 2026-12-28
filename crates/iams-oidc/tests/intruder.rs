@@ -29,7 +29,7 @@ use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
     Authority, Caller, FreshRefreshToken, PasskeyProof, Passwords, Possession, Proof, Refusal,
-    Rules, Sender, Shown, Source, TOO_MANY, Tokens, Typed, Which, device_fingerprint, off,
+    Rules, Sender, Shown, Source, TOO_MANY, Tokens, Typed, Which, Wish, device_fingerprint, off,
 };
 use iams_oidc::defence::NOTABLE;
 use iams_oidc::logout;
@@ -125,6 +125,8 @@ async fn site_with(sources: impl FnOnce(TenantId) -> Vec<Source>) -> Site {
         allowed_scopes: ALL_SCOPES.into_iter().map(String::from).collect(),
         backchannel_logout_uri: None,
         networks: Vec::new(),
+        post_logout_redirect_uris: Vec::new(),
+        own_sign_in: false,
         created_at: START,
         card: Default::default(),
     };
@@ -218,6 +220,7 @@ impl Site {
             None,
             challenge,
             FLOW.into(),
+            Wish::default(),
         );
         (requested.unwrap().request, verifier)
     }
@@ -232,6 +235,7 @@ impl Site {
             FLOW.into(),
             Box::new(user.clone()),
             hash::fingerprint(&code),
+            None,
             None,
         );
         Code {
@@ -365,7 +369,9 @@ async fn nobody_can_be_signed_in_by_somebody_else() {
         let user = Box::new(user.clone());
         let code = hash::fingerprint("mine");
         let (request, flow) = (request.into(), FLOW.into());
-        let done = s.asks().finish(request, ticket, flow, user, code, None);
+        let done = s
+            .asks()
+            .finish(request, ticket, flow, user, code, None, None);
         forbidden(done)
     };
     // Mallory's own password proves nothing about Alice.
@@ -410,7 +416,7 @@ async fn proofs_do_not_keep() {
         let user = Box::new(user.clone());
         let code = hash::fingerprint("mine");
         s.asks()
-            .finish(request, ticket.into(), FLOW.into(), user, code, None)
+            .finish(request, ticket.into(), FLOW.into(), user, code, None, None)
     };
     // Alice signed in a while ago, and the intruder kept the proof.
     let ticket = s.password(alice, FLOW);
@@ -520,9 +526,15 @@ async fn applications_get_no_more_than_was_registered() {
     let request = |client: &OAuthClient, to: &str, scopes: &[&str]| {
         let scopes = scopes.iter().map(ToString::to_string).collect();
         let (client, to) = (client.clone(), to.to_string());
-        let requested = s
-            .asks()
-            .request(client, to, scopes, None, "c".into(), FLOW.into());
+        let requested = s.asks().request(
+            client,
+            to,
+            scopes,
+            None,
+            "c".into(),
+            FLOW.into(),
+            Wish::default(),
+        );
         forbidden(requested)
     };
     assert_eq!(
@@ -677,7 +689,7 @@ async fn older_versions_of_an_account_do_not_come_back() {
         let (request, ticket) = (request.clone(), ticket.clone());
         let user = Box::new(user.clone());
         s.asks()
-            .finish(request, ticket, FLOW.into(), user, code.clone(), None)
+            .finish(request, ticket, FLOW.into(), user, code.clone(), None, None)
     };
     assert_eq!(finish(&old).unwrap_err(), Refusal::Outdated);
     // And the proof from before the change is spent.
@@ -865,7 +877,7 @@ async fn a_second_factor_cannot_be_skipped_or_used_twice() {
         let user = Box::new(alice.clone());
         let code = hash::fingerprint("mine");
         s.asks()
-            .finish(request.clone(), ticket, FLOW.into(), user, code, None)
+            .finish(request.clone(), ticket, FLOW.into(), user, code, None, None)
     };
     let password = s.password(&alice, FLOW);
     assert_eq!(
@@ -2312,7 +2324,7 @@ async fn nobody_is_signed_out_of_an_application_who_was_not_of_iams() {
     let app = hears(&s.console, s.user.tenant_id);
     let token = |user: &User, client: &OAuthClient| {
         let (user, client) = (Box::new(user.clone()), Box::new(client.clone()));
-        s.asks().logout_token(user, client)
+        s.asks().logout_token(user, client, None)
     };
     let out_at = |at: u64| {
         let mut user = s.user.clone();
@@ -2347,6 +2359,31 @@ async fn nobody_is_signed_out_of_an_application_who_was_not_of_iams() {
     assert_eq!(s.alarms(), alarms);
 }
 
+/// Applications end one session when they are told which.
+#[tokio::test]
+async fn nor_of_one_session_that_has_not_ended() {
+    let s = site().await;
+    let mut app = s.console.clone();
+    app.backchannel_logout_uri = Some("https://console.acme.example/out".into());
+    let app = s.signed_client(app);
+    let now = s.clock.now();
+    let mut alice = s.user.clone();
+    alice.end_session("over", now + 5000, now);
+    let alice = s.signed(alice);
+    let token = |session: &str| {
+        let (user, client) = (Box::new(alice.clone()), Box::new(app.clone()));
+        s.asks().logout_token(user, client, Some(session.into()))
+    };
+    assert!(matches!(token("another"), Err(Refusal::Expired)));
+    let told = token("over").unwrap();
+    let claims = b64::decode(told.split('.').nth(1).unwrap()).unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+    assert_eq!(claims["sid"], "over");
+    assert_eq!(claims["sub"], alice.id.to_string());
+    s.clock.advance(logout::TELL_WITHIN + 1);
+    assert!(matches!(token("over"), Err(Refusal::Expired)));
+}
+
 /// The message goes to an application, which must not be able to be somebody
 /// with it, here or anywhere else.
 #[tokio::test]
@@ -2361,7 +2398,7 @@ async fn a_message_about_a_sign_out_is_good_for_nothing_else() {
     let alice = s.p.store.user(s.user.id).await.unwrap().unwrap();
     let token = || {
         let (user, client) = (Box::new(alice.clone()), Box::new(app.clone()));
-        s.asks().logout_token(user, client).unwrap()
+        s.asks().logout_token(user, client, None).unwrap()
     };
     let (first, second) = (token(), token());
     let part = |token: &str, n: usize| -> serde_json::Value {
@@ -2593,7 +2630,7 @@ async fn an_unused_account_cannot_be_kept_alive() {
         let code = hash::fingerprint("mine");
         let user = Box::new(user.clone());
         s.asks()
-            .finish(request, ticket, FLOW.into(), user, code, None)
+            .finish(request, ticket, FLOW.into(), user, code, None, None)
     };
     let mallory = User {
         last_use: done(&s.mallory).unwrap().last_use,
@@ -2636,7 +2673,7 @@ async fn an_unused_account_cannot_be_kept_alive() {
     let user = Box::new(alice.clone());
     let late = s
         .asks()
-        .finish(request, ticket, FLOW.into(), user, code, None);
+        .finish(request, ticket, FLOW.into(), user, code, None, None);
     assert_eq!(late.unwrap_err(), Refusal::Expired);
     assert_eq!(s.alarms(), 0, "all of that can happen by itself");
 
@@ -2775,6 +2812,7 @@ fn tokens_for(s: &Site, ticket: &str, user: &User, scope: &str) -> Result<Tokens
         FLOW.into(),
         Box::new(user.clone()),
         hash::fingerprint(&code),
+        None,
         None,
     )?;
     let code = Code {

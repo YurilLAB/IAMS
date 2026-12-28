@@ -43,10 +43,10 @@ use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
     Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
-    InvitationClaims, Invited, Leak, LinkClaims, MailCode, NewPassword, Once, PasskeyAccepted,
-    PasskeyProof, Passwords, Possession, Proof, REPEATED, Refusal, Replacing, Reply, Requested,
-    Sender, Shown, TOO_MANY, Tokens, TotpAccepted, Which, browsers, invitation_context,
-    mail_code_context, network_of, off, reason,
+    InvitationClaims, Invited, Leak, LinkClaims, MailCode, NewPassword, NewSession, Once,
+    PasskeyAccepted, PasskeyProof, Passwords, Possession, Proof, REPEATED, Refusal, Replacing,
+    Reply, Requested, Sender, Shown, TOO_MANY, Tokens, TotpAccepted, Which, Wish, browsers,
+    invitation_context, mail_code_context, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
@@ -63,6 +63,8 @@ use crate::{
     SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL,
     SCOPE_OFFLINE_ACCESS, SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
 };
+
+mod sessions;
 
 /// What the authority goes by. It learns this once, when it starts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +106,10 @@ pub struct Rules {
     admin_changes: Option<u32>,
     /// See [`Rules::with_codes_by_mail`].
     codes_by_mail: bool,
+    /// See [`ProviderConfig::session_max`].
+    session_max: u64,
+    session_idle: u64,
+    session_same_network: bool,
 }
 
 impl Rules {
@@ -146,6 +152,9 @@ impl Rules {
             new_method_wait: config.new_method_wait,
             admin_changes: admin_changes.map(|n| n.saturating_mul(2)),
             codes_by_mail: false,
+            session_max: config.session_max,
+            session_idle: config.session_idle,
+            session_same_network: config.session_same_network,
         }
     }
 
@@ -209,6 +218,11 @@ struct Request {
     code_challenge: String,
     flow: String,
     exp: u64,
+    #[serde(default)]
+    wish: Wish,
+    /// See [`OAuthClient::own_sign_in`].
+    #[serde(default)]
+    own_sign_in: bool,
 }
 
 /// What somebody has shown so far.
@@ -268,6 +282,9 @@ struct Grant {
     /// See [`AccessClaims::settled`].
     #[serde(default)]
     settled: bool,
+    /// The session that it is part of, if there are any.
+    #[serde(default)]
+    sid: Option<String>,
 }
 
 impl Grant {
@@ -388,6 +405,14 @@ fn change_of_client(
         networks: after.networks.clone(),
         ..before.clone()
     };
+    let same_but_way_back = OAuthClient {
+        post_logout_redirect_uris: after.post_logout_redirect_uris.clone(),
+        ..before.clone()
+    };
+    let same_but_sessions = OAuthClient {
+        own_sign_in: after.own_sign_in,
+        ..before.clone()
+    };
     let same_but_secret = OAuthClient {
         kind: after.kind.clone(),
         ..before.clone()
@@ -397,6 +422,12 @@ fn change_of_client(
     }
     if *after == same_but_networks {
         return Some(("networks", "networks"));
+    }
+    if *after == same_but_way_back {
+        return Some(("post_logout_redirect_uris", "post-logout-redirect-uris"));
+    }
+    if *after == same_but_sessions {
+        return Some(("own_sign_in", "own-sign-in"));
     }
     if *after != same_but_secret {
         return None;
@@ -479,6 +510,8 @@ struct Memory {
     refused: Tallies<Whom>,
     repeated: Repeated,
     changes: Tallies<UserId>,
+    /// How often each session was used instead of signing in.
+    continued: Tallies<String>,
     /// Accounts that each source has switched off.
     switched_off: Tallies<String>,
     /// The last code of each authenticator app.
@@ -971,6 +1004,7 @@ impl LocalAuthority {
 
     // ---- signing in ----------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn request(
         &self,
         client: OAuthClient,
@@ -979,6 +1013,7 @@ impl LocalAuthority {
         nonce: Option<String>,
         code_challenge: String,
         flow: String,
+        wish: Wish,
     ) -> Result<Requested, Refusal> {
         self.genuine_client(&client)?;
         if !client.redirect_uris.contains(&redirect_uri) {
@@ -998,6 +1033,8 @@ impl LocalAuthority {
             code_challenge,
             flow,
             exp: self.now() + self.rules.read().login_ttl,
+            wish,
+            own_sign_in: client.own_sign_in,
         };
         Ok(Requested {
             request: self.seal(REQUEST, &request),
@@ -1482,6 +1519,7 @@ impl LocalAuthority {
         &self,
         user: Box<User>,
         client: Box<OAuthClient>,
+        session: Option<String>,
     ) -> Result<String, Refusal> {
         self.genuine_user(&user)?;
         self.genuine_client(&client)?;
@@ -1489,12 +1527,20 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("tell the wrong application"));
         }
         let now = self.now();
-        if !logout::is_due(&user, now) {
+        let is_due = match &session {
+            None => logout::is_due(user.tokens_valid_after, now),
+            Some(id) => {
+                let mut ended = user.ended_sessions.iter();
+                ended.any(|s| s.id == *id && logout::is_due(s.at, now))
+            }
+        };
+        if !is_due {
             return Err(Refusal::Expired);
         }
         let claims = LogoutClaims {
             iss: &self.rules.read().issuer,
             sub: user.id.to_string(),
+            sid: session,
             aud: &client.client_id,
             iat: now,
             exp: now + logout::TOKEN_TTL,
@@ -2107,6 +2153,7 @@ impl LocalAuthority {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &self,
         request: String,
@@ -2115,11 +2162,10 @@ impl LocalAuthority {
         user: Box<User>,
         code_hash: String,
         ip: Option<String>,
+        session: Option<String>,
     ) -> Result<Finished, Refusal> {
         let user = self.current(&user)?;
-        let request: Request = self
-            .open(REQUEST, &request)
-            .ok_or_else(|| Refusal::forbidden("make up a request"))?;
+        let request = self.opened_request(&request)?;
         let ticket = self.ticket(&ticket, user.id, &flow)?;
         if ticket.flow != request.flow {
             return Err(Refusal::forbidden(
@@ -2144,37 +2190,27 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("use one sign-in twice"));
         }
         let amr = how(&ticket);
+        let before = session.as_deref();
+        let session = self.begin_session(&user, ticket.at, &amr, ip.as_deref(), before);
+        let (sid, session) = session.unzip();
+        let mut event = Event::new(user.id.to_string(), "auth.login", Outcome::Success)
+            .tenant(user.tenant_id)
+            .ip(ip.clone())
+            .detail("client_id", &request.client)
+            .detail("amr", amr.join(" "));
+        if let Some(sid) = &sid {
+            event = event.detail("session", sid);
+        }
         let grant = Grant {
             user: user.id,
             tenant: user.tenant_id,
-            client: request.client,
-            scopes: request.scopes,
             auth_time: ticket.at,
-            amr: amr.clone(),
-            exp: now + self.rules.read().code_ttl,
-            secret: code_hash,
-            code: Some(CodeGrant {
-                redirect_uri: request.redirect_uri.clone(),
-                code_challenge: request.code_challenge,
-                nonce: request.nonce,
-                at: now,
-                by: self.run.id().into(),
-                network: validate::is_on_this_computer(&request.redirect_uri)
-                    .then(|| ip.as_deref().and_then(network_of))
-                    .flatten(),
-            }),
-            key: None,
-            network: None,
-            idle_until: None,
+            amr,
             settled: self.is_settled(&ticket),
+            sid,
+            ..self.grant_for_code(&request, code_hash, ip.as_deref())
         };
-        self.record(
-            Event::new(user.id.to_string(), "auth.login", Outcome::Success)
-                .tenant(user.tenant_id)
-                .ip(ip.clone())
-                .detail("client_id", &grant.client)
-                .detail("amr", amr.join(" ")),
-        )?;
+        self.record(event)?;
         if user.for_emergencies {
             self.record(
                 Event::new(user.id.to_string(), "emergency.used", Outcome::Success)
@@ -2184,13 +2220,58 @@ impl LocalAuthority {
                     .detail("username", &user.username),
             )?;
         }
-        Ok(Finished {
-            grant: self.seal(CODE, &grant),
+        Ok(self.finished(request, &grant, &user, session))
+    }
+
+    fn opened_request(&self, request: &str) -> Result<Request, Refusal> {
+        self.open(REQUEST, request)
+            .ok_or_else(|| Refusal::forbidden("make up a request"))
+    }
+
+    /// For a code with this hash, but nobody has it yet.
+    fn grant_for_code(&self, request: &Request, code_hash: String, ip: Option<&str>) -> Grant {
+        let now = self.now();
+        let is_here = validate::is_on_this_computer(&request.redirect_uri);
+        Grant {
+            user: UserId(Default::default()),
+            tenant: request.tenant,
+            client: request.client.clone(),
+            scopes: request.scopes.clone(),
+            auth_time: 0,
+            amr: Vec::new(),
+            exp: now + self.rules.read().code_ttl,
+            secret: code_hash,
+            code: Some(CodeGrant {
+                redirect_uri: request.redirect_uri.clone(),
+                code_challenge: request.code_challenge.clone(),
+                nonce: request.nonce.clone(),
+                at: now,
+                by: self.run.id().into(),
+                network: ip.filter(|_| is_here).and_then(network_of),
+            }),
+            key: None,
+            network: None,
+            idle_until: None,
+            settled: false,
+            sid: None,
+        }
+    }
+
+    fn finished(
+        &self,
+        request: Request,
+        grant: &Grant,
+        user: &User,
+        session: Option<NewSession>,
+    ) -> Finished {
+        Finished {
+            grant: self.seal(CODE, grant),
             redirect_uri: request.redirect_uri,
-            auth_time: ticket.at,
-            amr,
-            last_use: unused::use_now(&self.records, &user, now),
-        })
+            auth_time: grant.auth_time,
+            amr: grant.amr.clone(),
+            last_use: unused::use_now(&self.records, user, self.now()),
+            session,
+        }
     }
 
     // ---- tokens --------------------------------------------------------
@@ -2302,7 +2383,8 @@ impl LocalAuthority {
             ));
         }
         let idle_until = grant.idle_until.unwrap_or(u64::MAX);
-        let until = grant.exp.min(idle_until).min(self.password_due_at(&grant));
+        let due_at = self.password_due_at(&grant.amr, grant.auth_time);
+        let until = grant.exp.min(idle_until).min(due_at);
         if self.now() >= until {
             return Err(Refusal::Expired);
         }
@@ -2344,11 +2426,9 @@ impl LocalAuthority {
     /// When someone who signed in with a password has to do so again. It can
     /// only be compared with newly leaked ones while it is being typed: what
     /// is stored is a hash made to be useless for that.
-    fn password_due_at(&self, grant: &Grant) -> u64 {
+    fn password_due_at(&self, amr: &[String], auth_time: u64) -> u64 {
         match self.rules.read().password_recheck {
-            Some(after) if grant.amr.iter().any(|m| m == "pwd") => {
-                grant.auth_time.saturating_add(after)
-            }
+            Some(after) if amr.iter().any(|m| m == "pwd") => auth_time.saturating_add(after),
             _ => u64::MAX,
         }
     }
@@ -2395,7 +2475,9 @@ impl LocalAuthority {
             iat: now,
             auth_time: grant.auth_time,
             nonce,
+            acr: acr(&grant.amr),
             amr: grant.amr.clone(),
+            sid: grant.sid.clone(),
             tid: user.tenant_id,
             preferred_username: has(SCOPE_PROFILE).then(|| user.username.clone()),
             name: user.display_name.clone().filter(|_| has(SCOPE_PROFILE)),
@@ -2408,6 +2490,7 @@ impl LocalAuthority {
                 .ip(ip)
                 .detail("grant_type", grant_type),
         )?;
+        let due_at = self.password_due_at(&grant.amr, grant.auth_time);
         let refresh = grant.scopes.iter().any(|s| s == SCOPE_OFFLINE_ACCESS);
         let refresh = refresh.then(|| {
             let token = Kind::RefreshToken.next(before);
@@ -2415,7 +2498,7 @@ impl LocalAuthority {
             // time.
             let idle = rules.admin_idle_max.max(rules.access_token_ttl + 60);
             let grant = Grant {
-                exp: grant.exp.min(self.password_due_at(&grant)),
+                exp: grant.exp.min(due_at),
                 secret: hash::fingerprint(&token),
                 idle_until: grant.is_for_admins().then_some(now + idle),
                 ..grant
@@ -2863,6 +2946,8 @@ impl LocalAuthority {
                 self.check_request(&request, asked_by, user, after, changes)?;
                 Ok(claims.sub.to_string())
             }
+            // The authority has made this change itself.
+            Proof::Session { .. } => Ok(user.id.to_string()),
             Proof::Provisioning { token, from, roles } => {
                 let source = self.good_source(token, from.as_deref())?;
                 let key = self.records_key();
@@ -3077,6 +3162,9 @@ impl LocalAuthority {
             let is_behind = before != shown;
             if is_behind {
                 *after = on_top_of(&before, &shown, *after);
+            }
+            if let Proof::Session { session } = &proof {
+                *after = self.without_session(&before, session)?;
             }
             after.card = before.card.clone();
             records::set_counts_from(&before, &mut after, 0);
@@ -3381,6 +3469,11 @@ impl LocalAuthority {
         {
             return Err(Refusal::forbidden("send requests to somebody else"));
         }
+        let is_good = |good: Vec<String>| good == after.post_logout_redirect_uris;
+        if !validate::post_logout_redirect_uris(&after.post_logout_redirect_uris).is_ok_and(is_good)
+        {
+            return Err(Refusal::forbidden("send people somewhere else"));
+        }
         let is_good = |good: Vec<String>| good == after.networks;
         if !validate::networks(&after.networks).is_ok_and(is_good)
             || (after.is_public() && !after.networks.is_empty())
@@ -3540,6 +3633,13 @@ impl LocalAuthority {
         self.memory.lock().open = true;
         Ok(())
     }
+}
+
+/// What that is worth, in the words of the OpenID Connect Extended Authentication
+/// Profile: no other page can have got it out of them.
+fn acr(amr: &[String]) -> Option<String> {
+    let has_passkey = amr.iter().any(|m| ["hwk", "swk"].contains(&&**m));
+    has_passkey.then(|| crate::ACR_PASSKEY.to_string())
 }
 
 /// How somebody signed in, in the words of RFC 8176.

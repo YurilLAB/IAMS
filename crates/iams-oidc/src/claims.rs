@@ -94,6 +94,12 @@ pub struct IdClaims {
     pub nonce: Option<String>,
     /// Authentication methods used (RFC 8176), e.g. `["pwd","otp","mfa"]`.
     pub amr: Vec<String>,
+    /// What that is worth ([`crate::ACR_PASSKEY`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acr: Option<String>,
+    /// The session, by which an application knows later which one was ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     /// Tenant.
     pub tid: TenantId,
     /// Username (with `profile` scope).

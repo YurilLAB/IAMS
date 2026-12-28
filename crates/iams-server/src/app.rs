@@ -15,8 +15,9 @@ use iams_oidc::authority::Source;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
     INTROSPECT_PATH, INVITATION_ACCEPT_PATH, INVITATION_AGAIN_PATH, INVITATION_PATH, JWKS_PATH,
-    LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
-    NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH,
+    LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_CONTINUE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
+    LOGIN_PATH, LOGOUT_CONFIRM_PATH, LOGOUT_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
+    PASSKEY_REGISTER_PATH, REVOKE_PATH, SESSION_BIND_PATH, SESSION_REFRESH_PATH, TOKEN_PATH,
     USERINFO_PATH,
 };
 use jiff::tz::TimeZone;
@@ -26,7 +27,7 @@ use crate::created::NewAccounts;
 use crate::http::ApiError;
 use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
-use crate::routes::{account, admin, decoys, invitation, oidc, scim, security};
+use crate::routes::{account, admin, decoys, invitation, oidc, scim, security, session};
 use crate::{html, http, sites};
 
 /// Everything handlers need.
@@ -157,6 +158,26 @@ impl AppState {
             "iams_device"
         }
     }
+
+    /// Name of the cookie by which somebody who has signed in can go on to other
+    /// applications.
+    pub fn session_cookie_name(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Host-iams_session"
+        } else {
+            "iams_session"
+        }
+    }
+
+    /// Name of the one that says for a few minutes that this is still the computer
+    /// where they signed in. Browsers get a new one by themselves.
+    pub fn here_cookie_name(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Host-iams_here"
+        } else {
+            "iams_here"
+        }
+    }
 }
 
 /// Shared state handle.
@@ -185,6 +206,9 @@ pub fn router(state: Shared) -> Router {
         .route(LOGIN_MFA_PATH, post(oidc::login_second_factor))
         .route(LOGIN_CODE_PATH, post(oidc::login_email_code))
         .route(LOGIN_AGAIN_PATH, post(oidc::login_again))
+        .route(LOGIN_CONTINUE_PATH, post(session::go_on))
+        .route(LOGOUT_PATH, get(session::logout))
+        .route(LOGOUT_CONFIRM_PATH, post(session::confirm_logout))
         .route(LOGIN_PASSKEY_PATH, post(oidc::login_passkey))
         .route(PASSKEY_REGISTER_PATH, post(oidc::register_passkey))
         .route(PASSKEY_CONTINUE_PATH, post(oidc::continue_after_passkey))
@@ -195,6 +219,11 @@ pub fn router(state: Shared) -> Router {
         .route(INVITATION_PATH, get(invitation::open))
         .route(INVITATION_AGAIN_PATH, post(invitation::again))
         .route(INVITATION_ACCEPT_PATH, post(invitation::accept));
+    // Browsers send these by themselves, whoever has sent people to us.
+    let browsers = Router::new()
+        .route(SESSION_BIND_PATH, post(session::bind))
+        .route(SESSION_REFRESH_PATH, post(session::refresh))
+        .route(LOGOUT_PATH, post(session::post_logout));
     let applications = Router::new()
         .route(TOKEN_PATH, post(oidc::token))
         .route(REVOKE_PATH, post(oidc::revoke));
@@ -204,6 +233,7 @@ pub fn router(state: Shared) -> Router {
         .route(JWKS_PATH, get(oidc::jwks))
         .route(USERINFO_PATH, get(oidc::userinfo).post(oidc::userinfo))
         .merge(limited(pages).route_layer(middleware::from_fn(sites::pages)))
+        .merge(limited(browsers).route_layer(middleware::from_fn(sites::browsers)))
         .merge(limited(applications).route_layer(middleware::from_fn(sites::applications)))
         .merge(limited(servers).route_layer(middleware::from_fn(sites::servers)))
         .nest("/account/v1", account::router());

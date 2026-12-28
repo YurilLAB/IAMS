@@ -87,6 +87,11 @@ pub fn router() -> Router<Shared> {
             put(change_logout_uri),
         )
         .route("/clients/{id}/networks", put(change_networks))
+        .route(
+            "/clients/{id}/post-logout-redirect-uris",
+            put(change_ways_back),
+        )
+        .route("/clients/{id}/own-sign-in", put(change_own_sign_in))
         .merge(super::approvals::router())
 }
 
@@ -809,6 +814,12 @@ struct CreateClient {
     scopes: Vec<String>,
     #[serde(default)]
     backchannel_logout_uri: Option<String>,
+    /// Where a browser may go after signing out.
+    #[serde(default)]
+    post_logout_redirect_uris: Vec<String>,
+    /// People have to sign in for this one, whatever others they have open.
+    #[serde(default)]
+    own_sign_in: bool,
     /// The only networks that its secret or keys are good in.
     #[serde(default)]
     networks: Vec<String>,
@@ -896,6 +907,8 @@ async fn create_client(
     let backchannel_logout_uri =
         logout_uri(&s, req.backchannel_logout_uri.as_ref(), &redirect_uris)?;
     let networks = networks(&req.networks, req.public)?;
+    let ways_back = validate::post_logout_redirect_uris(&req.post_logout_redirect_uris);
+    let ways_back = ways_back.map_err(bad)?;
     if allowed_scopes.iter().any(|sc| sc.starts_with("iams:")) {
         // Such an application collects tokens for IAMS itself from whoever
         // can be talked into signing in to it. Creating one takes access to
@@ -934,6 +947,8 @@ async fn create_client(
         allowed_scopes,
         backchannel_logout_uri,
         networks,
+        post_logout_redirect_uris: ways_back,
+        own_sign_in: req.own_sign_in,
         created_at: s.provider.now(),
         card: Card::default(),
     };
@@ -1094,6 +1109,8 @@ struct ClientView {
     redirect_uris: Vec<String>,
     scopes: Vec<String>,
     backchannel_logout_uri: Option<String>,
+    post_logout_redirect_uris: Vec<String>,
+    own_sign_in: bool,
     networks: Vec<String>,
     created_at: u64,
 }
@@ -1130,6 +1147,8 @@ async fn list_clients(
             redirect_uris: c.redirect_uris,
             scopes: c.allowed_scopes.into_iter().collect(),
             backchannel_logout_uri: c.backchannel_logout_uri,
+            post_logout_redirect_uris: c.post_logout_redirect_uris,
+            own_sign_in: c.own_sign_in,
             networks: c.networks,
             created_at: c.created_at,
         })
@@ -1253,6 +1272,97 @@ async fn change_networks(
         )
         .await;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Change one thing about an application, and say `what` it is now.
+async fn change_application(
+    s: &Shared,
+    admin: &Admin,
+    id: &str,
+    change: impl FnOnce(OAuthClient) -> OAuthClient,
+    action: &str,
+    what: String,
+) -> Result<Response, ApiError> {
+    let before = s.provider.store.client(id).await?;
+    let before = before.filter(|c| c.tenant_id == admin.tenant());
+    let before = before.ok_or_else(|| ApiError::not_found("client"))?;
+    if before.is_trusted() {
+        admin.require(s, builtin::TRUSTED_CLIENTS_WRITE)?;
+    }
+    let after = change(before.clone());
+    let client = s
+        .provider
+        .authority
+        .change_client(Some(before), after, admin.proof(None, None))
+        .map_err(ProviderError::from)?;
+    s.provider.store.update_client(client.clone()).await?;
+    s.provider.record(
+        admin
+            .event(action, Outcome::Success)
+            .target(&client.client_id)
+            .detail("now", &what),
+    )?;
+    let said = format!("changed the application {}: {what}", client.name);
+    admin.report(s, said).await;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaysBack {
+    uris: Vec<String>,
+}
+
+/// Where a browser may go from now on, once somebody has signed out there.
+async fn change_ways_back(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<WaysBack>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
+    let uris = validate::post_logout_redirect_uris(&body(json)?.uris);
+    let uris = uris.map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let what = match uris.as_slice() {
+        [] => "after signing out, nobody is sent back".to_string(),
+        some => format!("after signing out, people may go to {}", some.join(", ")),
+    };
+    let change = |c| OAuthClient {
+        post_logout_redirect_uris: uris,
+        ..c
+    };
+    let action = "admin.client_post_logout_redirect_uris_changed";
+    change_application(&s, &admin, &id, change, action, what).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnSignIn {
+    required: bool,
+}
+
+/// Whether people have to sign in for this application, whatever others they have
+/// open.
+async fn change_own_sign_in(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<OwnSignIn>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
+    let own_sign_in = body(json)?.required;
+    let what = if own_sign_in {
+        "it takes a sign-in of its own"
+    } else {
+        "whoever has signed in to another application gets in"
+    };
+    let change = |c| OAuthClient { own_sign_in, ..c };
+    let action = "admin.client_own_sign_in_changed";
+    change_application(&s, &admin, &id, change, action, what.into()).await
 }
 
 /// From then on, only these keys count, and a secret no longer does.
