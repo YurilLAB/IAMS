@@ -64,7 +64,7 @@ use crate::mail::Mailer;
 use crate::metrics::{HASH_ENV, Token};
 use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
 use crate::others::{Others, Saved};
-use crate::{output, runtime};
+use crate::{output, runtime, stock};
 
 /// Tells a server that its porter is waiting at its standard input.
 pub const FLAG: &str = "--with-porter";
@@ -269,6 +269,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         let by_itself = [
             tokio::spawn(remind(porter.clone())),
             tokio::spawn(look_around(porter.clone())),
+            tokio::spawn(take_stock(porter.clone())),
         ];
         let served = errands::serve(line, porter.clone()).await;
         by_itself.iter().for_each(tokio::task::JoinHandle::abort);
@@ -318,6 +319,19 @@ async fn look_around(porter: Arc<Porter>) {
     loop {
         tick.tick().await;
         porter.tell_contacts().await;
+    }
+}
+
+/// See now and then whether something has been taken out of the store. This happens
+/// at the start as well, in [`Porter::open`].
+async fn take_stock(porter: Arc<Porter>) {
+    loop {
+        tokio::time::sleep(stock::EVERY).await;
+        if let Some(Ok(Open { store, .. })) = porter.open.get()
+            && let Err(e) = stock::take(store.as_ref(), &porter.keeper).await
+        {
+            tracing::error!(error = %e, "cannot say whether the store is complete");
+        }
     }
 }
 
@@ -386,6 +400,7 @@ impl Porter {
         // Before any of this says something else.
         let ends = store.audit_ends().await.map_err(|e| e.to_string())?;
         self.keeper.audit_ends(ends)?;
+        stock::take(store.as_ref(), &self.keeper).await?;
         let messenger = (!self.cfg.server.app_ports.is_empty()).then(|| {
             Messenger::new(
                 store.clone(),

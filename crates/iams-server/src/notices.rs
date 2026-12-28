@@ -17,9 +17,10 @@ use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, ALARM_ELSEWHERE, APPLICATION_ACCESS,
-    APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED,
-    BROWSER_SWAPPED, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, SESSION_OVERUSED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS, TOO_MANY_LEFT, is_bait, sign,
+    APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE,
+    BACKUP_RESTORED, BROWSER_SWAPPED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN,
+    RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
+    TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -107,7 +108,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 33] = [
+const BY_WEIGHT: [&str; 37] = [
     "attack.ended",
     "bait",
     "auth.held_back",
@@ -127,11 +128,15 @@ const BY_WEIGHT: [&str; 33] = [
     "logout.failed",
     "oauth.refresh_reuse",
     "emergency.used",
+    BACKUP_OVERDUE,
+    LONG_SILENCE,
     "system.records_signed",
     AUDIT_LOG_BEGUN,
     BACKUP_RESTORED,
     "system.record_missing",
     "system.record_refused",
+    RECORDS_GONE,
+    STORE_OLDER,
     SOURCE_ELSEWHERE,
     APPLICATION_ELSEWHERE,
     "decoy.used",
@@ -160,7 +165,11 @@ fn subject(worst: &Record) -> String {
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
         AUDIT_LOG_BEGUN => "there is another audit log",
+        BACKUP_OVERDUE => "it is time for a backup",
         BACKUP_RESTORED => "a backup was restored",
+        LONG_SILENCE => "IAMS is back after a long time",
+        RECORDS_GONE => "something is missing in the store",
+        STORE_OLDER => "the store is older than the audit log",
         AUDIT_LOG_CUT => "the audit log has lost records",
         AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
         MESSAGES_MISSING => "somebody has removed messages from the database",
@@ -469,6 +478,54 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             date("made_at"),
             detail("left_out"),
             detail("switched_off"),
+        ),
+        BACKUP_OVERDUE => format!(
+            "{} If this machine is lost, or somebody deletes what is on it, IAMS can't go on \
+             without one. Look at whatever runs `iams backup create`, and at where the files \
+             go. How long is too long is in the settings: [backup] remind_after_days.",
+            match record.details.contains_key("last") {
+                true => format!(
+                    "The last backup that IAMS knows of was made {}.",
+                    date("last")
+                ),
+                false => "IAMS knows of no backup.".into(),
+            },
+        ),
+        LONG_SILENCE => format!(
+            "IAMS has started. Before that, the last line of its audit log was written {}{}. If \
+             it was switched off that long, or nobody has used it, that is all. But if the \
+             machine goes on from an old copy (a snapshot, for example), everything since then \
+             is undone, and nothing in the copy says so: whoever was disabled or signed out \
+             since can get in again, old passwords are good, and new accounts are gone. If \
+             there is another copy of the audit log, it says who that is.",
+            date("last"),
+            match detail("ended").as_str() {
+                "true" => ", when it was switched off",
+                _ => "",
+            },
+        ),
+        RECORDS_GONE => format!(
+            "The store doesn't have {} record(s) any more that were there ({}): {}. The audit log \
+             has all their IDs. Nothing in IAMS deletes them. If you haven't taken them out \
+             yourself, or put back an older copy of the store, somebody else can write to it. A \
+             backup still has them.",
+            detail("records"),
+            detail("kind"),
+            match detail("names").as_str() {
+                "" => "nobody knows their names".into(),
+                names => format!("{names:?}"),
+            },
+        ),
+        STORE_OLDER => format!(
+            "The store is older than the audit log: it doesn't have any of the last {} changes, \
+             since {}. Either it couldn't be written to, or somebody has put back an older copy. \
+             Accounts that were disabled since then are still disabled, and who was signed out \
+             is. But passwords and passkeys that were replaced are good again, and what was \
+             added since is gone; the audit log says for which accounts (record.signed). If \
+             nobody of yours has done that, somebody can write to the store, and may know one of \
+             the old passwords.",
+            detail("changes"),
+            date("since"),
         ),
         AUDIT_LOG_CUT => format!(
             "The audit log has lost records: it had {} ({}), and at the start of IAMS {}. If you \

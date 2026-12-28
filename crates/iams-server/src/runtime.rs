@@ -227,6 +227,8 @@ pub struct KeySettings {
     pub signing_alg: Algorithm,
     /// Whether each record waits for the disk.
     pub audit_fsync: bool,
+    /// Seconds in which there should be a backup, or 0.
+    pub backup_within: u64,
     /// What the authority goes by.
     pub rules: Rules,
     /// How it checks passwords.
@@ -243,6 +245,10 @@ impl KeySettings {
             may_make_keys: true,
             signing_alg: cfg.server.signing_alg,
             audit_fsync: cfg.server.audit_fsync,
+            backup_within: cfg
+                .backup
+                .as_ref()
+                .map_or(0, |b| u64::from(b.remind_after_days) * 24 * 60 * 60),
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
         }
@@ -345,7 +351,7 @@ pub fn open_restored_keys(
     let (awake, now) = (verified.last.map(|r| r.ts), SystemClock.now());
     let counting = keystore::open_counting(data, settings.rules.unused_after(), awake, now)?;
     let journal = keystore::open_journal(data)?;
-    let noted = keystore::open_noted(data)?;
+    let noted = keystore::open_noted(data)?.expected_within(settings.backup_within);
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
     let authority = LocalAuthority::new(

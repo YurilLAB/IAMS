@@ -1246,6 +1246,14 @@ pub const AUDIT_LOG_CUT: &str = "system.audit_log_cut";
 pub const AUDIT_LOG_BEGUN: &str = "system.audit_log_begun";
 /// A backup was restored.
 pub const BACKUP_RESTORED: &str = "system.backup_restored";
+/// Nobody has made a backup for longer than the settings say.
+pub const BACKUP_OVERDUE: &str = "system.backup_overdue";
+/// Accounts, roles or applications have been taken out of the store.
+pub const RECORDS_GONE: &str = "system.records_gone";
+/// The store is older than the audit log.
+pub const STORE_OLDER: &str = "system.store_older";
+/// IAMS has started, and the audit log ends long ago.
+pub const LONG_SILENCE: &str = "system.long_silence";
 /// Somebody else has changed the file of the audit log while it was in use.
 pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
 /// Messages of another instance, by which it says whose account was disabled, are
@@ -1277,8 +1285,12 @@ pub const NOTABLE: &[&str] = &[
     AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT,
     AUDIT_LOG_TOUCHED,
+    BACKUP_OVERDUE,
     BACKUP_RESTORED,
+    LONG_SILENCE,
     MESSAGES_MISSING,
+    RECORDS_GONE,
+    STORE_OLDER,
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
     APPLICATION_ELSEWHERE,
@@ -1341,6 +1353,7 @@ pub fn kind_of(record: &Record) -> String {
             and(detail("sent_by"));
         }
         "emergency.used" => and(record.target.as_deref()),
+        RECORDS_GONE => and(detail("kind")),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
         ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT => and(record.target.as_deref()),

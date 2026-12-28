@@ -11,7 +11,7 @@ use std::path::Path;
 use iams_audit::{Event, Outcome};
 use iams_core::{Clock, Contents, Portable, SystemClock};
 use iams_oidc::authority::LocalAuthority;
-use iams_oidc::authority::compared::Kind;
+use iams_oidc::authority::compared::{self, Kind};
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::defence::BACKUP_RESTORED;
 
@@ -71,6 +71,12 @@ pub async fn restore(
         fill(store.as_ref(), contents).await?;
     }
 
+    // Whatever the log has and the backup doesn't: the operator knows that now.
+    let there = store.contents().await.map_err(|e| e.to_string())?;
+    for event in compared::accepted(&backup.history().compare(&there)) {
+        let recorded = held.audit.record(SystemClock.now(), event);
+        recorded.map_err(|e| e.to_string())?;
+    }
     let event = Event::new("system", BACKUP_RESTORED, Outcome::Success)
         .target(&backup.digest)
         .detail("made_at", backup.about.made_at)

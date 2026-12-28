@@ -36,6 +36,7 @@ use super::decoy::{Decoys, Place};
 use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported};
 use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
+use super::losses::{Losses, StoreList};
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
 use super::policies::{Computer, Device, Missing, Policies, Policy, Visit};
@@ -753,6 +754,7 @@ pub struct LocalAuthority {
     policies: Mutex<Policies>,
     counting: Mutex<Counting>,
     run: Run,
+    began: u64,
     journal: Mutex<Journal>,
     memory: Mutex<Memory>,
     /// For the codes in e-mails, if another process sends them.
@@ -762,6 +764,8 @@ pub struct LocalAuthority {
     keepers: Mutex<Keepers>,
     /// What was in the audit log at the start, until it has been compared.
     outline: Mutex<Option<Outline>>,
+    /// Compares what the store has with the audit log.
+    losses: Mutex<Losses>,
     /// Backups that a command makes.
     noted: Mutex<Noted>,
     /// Whether the security contacts have got mail, and when.
@@ -820,6 +824,7 @@ impl LocalAuthority {
             policies: Mutex::default(),
             counting: Mutex::new(counting),
             run,
+            began,
             journal: Mutex::default(),
             memory: Mutex::default(),
             codes: OnceLock::new(),
@@ -827,6 +832,7 @@ impl LocalAuthority {
             instances: Mutex::default(),
             keepers: Mutex::new(Keepers::new(began)),
             outline: Mutex::default(),
+            losses: Mutex::default(),
             noted: Mutex::default(),
             mailed_at: OnceLock::new(),
         }
@@ -846,6 +852,7 @@ impl LocalAuthority {
         *self.outline.lock() = Some(Outline::of(log));
         self.keepers.lock().say_again(log);
         self.noted.lock().learn_from(log);
+        *self.losses.lock() = Losses::on_record(log);
         let is_mail = |r: &&iams_audit::Record| {
             r.action == "alert.email"
                 && r.outcome == Outcome::Success
@@ -1763,15 +1770,20 @@ impl LocalAuthority {
     }
 
     fn record_backups(&self) -> Result<(), Refusal> {
+        let now = self.now();
+        let others = self.keepers.lock().count(now) > 1;
         let mut noted = self.noted.lock();
         match noted.new_ones(&self.seal) {
             Ok(new) => {
                 for (digest, event) in new {
                     self.record(event)?;
-                    noted.is_on_record(digest);
+                    noted.is_on_record(digest, self.now());
                 }
             }
             Err(e) => tracing::error!(error = %e, "cannot read which backups were made"),
+        }
+        if let Some(event) = noted.overdue(self.began, others, now) {
+            self.record(event)?;
         }
         Ok(())
     }
@@ -1782,7 +1794,17 @@ impl LocalAuthority {
                 "ask twice where the audit log has ended",
             ));
         };
-        for event in ends::compare(&self.seal, &outline, &kept) {
+        let silence = self.losses.lock().silence(self.now());
+        let ends = ends::compare(&self.seal, &outline, &kept);
+        for event in silence.into_iter().chain(ends) {
+            self.record(event)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_store(&self, part: StoreList) -> Result<(), Refusal> {
+        let found = self.losses.lock().list(part, self.now());
+        for event in found {
             self.record(event)?;
         }
         Ok(())
@@ -1847,6 +1869,7 @@ impl LocalAuthority {
             let recorded = self.audit.record(self.now(), event);
             let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
             self.memory.lock().newest.hear(&recorded);
+            self.losses.lock().hear(&recorded);
         }
         Ok(())
     }
@@ -2945,6 +2968,7 @@ impl LocalAuthority {
         let recorded = self.audit.record(self.now(), event);
         let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
         self.memory.lock().newest.learn_from(&recorded);
+        self.losses.lock().hear(&recorded);
         if let Some(news) = News::of(&recorded) {
             self.keepers.lock().add(news);
         }

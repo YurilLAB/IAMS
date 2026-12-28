@@ -184,6 +184,7 @@ impl Checks {
             "tell_instances" => arguments(json).map_or(Ok(()), |(_, now): (Value, _)| is_now(now)),
             // The porter does this itself.
             "keep_audit_end" | "audit_ends" => Err("say where the audit log has ended"),
+            "list_records" => Err("say what is in the store"),
             "tell_keepers" | "told_keepers" | "show_keeper" | "keepers" => {
                 Err("come between the key keepers")
             }

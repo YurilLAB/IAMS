@@ -41,6 +41,7 @@ pub mod runtime;
 pub mod scim;
 pub mod signing;
 pub mod sites;
+pub mod stock;
 pub mod when;
 
 pub use app::{AppState, Shared, admin_router, router};

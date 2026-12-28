@@ -849,6 +849,23 @@ It says nothing about what is in the log, so anybody may have it.
 - The weekly mail goes by when the audit log says that there was mail for the last time, so that
   restarts neither delay it nor add another one.
 
+## What the store has lost
+
+An empty place in the store looks like something that never was. The audit log knows better: every record that was
+signed is in there with its ID and serial number, and nothing in IAMS deletes one.
+
+- The porter lists IDs and serial numbers of everything in the store (`stock.rs`), at the start before
+  anybody can change anything, and every hour. The keeper compares (`authority/losses.rs`). The server has no part
+  in it. A list that isn't complete, because the database has stopped answering, counts for nothing.
+- **Gone** (`system.records_gone`) is what is on no list now, if anything shows that it was there: an earlier
+  list, a change, a sign-in. What was signed and never seen doesn't count, because the name may have been taken. The
+  event has up to 100 IDs, and the next start knows from it that this was said.
+- **Older** (`system.store_older`) is a store that has none of the last changes, two at least. One can be
+  missing because it couldn't be saved. The last ten seconds before the end don't count either. This is asked once,
+  with the first list.
+- **An old copy of everything** fits together. Only the clock shows it: if the last line of the log is more than
+  a day old, there is a `system.long_silence`.
+
 ## Backups
 
 `iams backup create` reads the store first and then the audit log, so that whatever happens in between is
@@ -878,6 +895,8 @@ their way. Inside is a line that says which parts there are, and then the parts:
   Everything before that begins again if it is interrupted; after that, only the last record is missing.
 - **Logs of other instances** count as if those had told this one: what matters goes into the log as
   `record.signed_elsewhere`.
+- **What a restored store lacks is on record** as `system.store_accepted`, with the IDs, so nobody is
+  warned of it later.
 - **`authority/compared.rs`** compares a store with a log. Each `record.signed` has a serial number, so the log
   knows which versions there were of every record, by whom, and what was different. The number is never
   smaller than the time of the authority at that moment, which is what `--intruder-since` goes by.

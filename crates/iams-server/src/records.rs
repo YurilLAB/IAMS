@@ -10,7 +10,7 @@
 use std::fmt;
 
 use iams_core::model::{OAuthClient, Role, User};
-use iams_core::{Store, StoreError, UserId};
+use iams_core::{Contents, Store, StoreError, UserId};
 use iams_crypto::VerifyingKey;
 use iams_oidc::authority::records::{Record, is_genuine};
 use iams_oidc::authority::{Authority, Proof, Refusal};
@@ -27,6 +27,20 @@ pub enum SignError {
     /// The authority.
     #[error("cannot sign: {0}")]
     Refused(#[from] Refusal),
+}
+
+/// All that is in the store, one after the other.
+pub async fn everything(raw: &dyn Store) -> Result<Contents, StoreError> {
+    let mut all = Contents {
+        tenants: raw.list_tenants().await?,
+        ..Contents::default()
+    };
+    for tenant in &all.tenants {
+        all.roles.extend(raw.list_roles(tenant.id).await?);
+        all.users.extend(raw.list_users(tenant.id).await?);
+        all.clients.extend(raw.list_clients(tenant.id).await?);
+    }
+    Ok(all)
 }
 
 /// Records without a valid signature.
@@ -62,13 +76,11 @@ impl Unsigned {
             unsigned.append(&mut other);
             genuine.len()
         }
-        let (mut found, mut genuine) = (Self::default(), 0);
-        for tenant in raw.list_tenants().await? {
-            let id = tenant.id;
-            genuine += sift(key, raw.list_roles(id).await?, &mut found.roles);
-            genuine += sift(key, raw.list_users(id).await?, &mut found.users);
-            genuine += sift(key, raw.list_clients(id).await?, &mut found.clients);
-        }
+        let all = everything(raw).await?;
+        let mut found = Self::default();
+        let genuine = sift(key, all.roles, &mut found.roles)
+            + sift(key, all.users, &mut found.users)
+            + sift(key, all.clients, &mut found.clients);
         Ok((found, genuine))
     }
 

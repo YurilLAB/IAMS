@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::contents::{Contents, NOT_EMPTY, Portable};
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    Attempts, AuthCode, Browser, ChangeRequest, ClientKind, LastUse, LoginStage, OAuthClient,
+    Attempts, AuthCode, Browser, Card, ChangeRequest, ClientKind, LastUse, LoginStage, OAuthClient,
     Opening, Passkey, PendingAuthorization, RefreshToken, Role, Tenant, TotpEnrollment, User,
     UserStatus, Wrong,
 };
@@ -22,7 +22,7 @@ use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
 use crate::store::{
     ENDED_FAMILY_SECS, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS, LoginGate, MESSAGES_KEPT_SECS,
-    Redemption, Store, StoreError, USED_TOKENS_KEPT,
+    RecordKind, Redemption, Store, StoreError, USED_TOKENS_KEPT,
 };
 
 type S = Arc<dyn Store>;
@@ -54,6 +54,7 @@ where
     budgets(make().await).await;
     messages(make().await).await;
     audit_ends(make().await).await;
+    lists_of_records(make().await).await;
     keepers(make().await).await;
     purge(make().await).await;
     concurrently_used_and_spent(make().await).await;
@@ -1106,6 +1107,79 @@ async fn audit_ends(s: S) {
     // However long ago.
     s.purge_expired(u64::from(u32::MAX)).await.unwrap();
     assert_eq!(kept().await, ["at 6", "at 7"]);
+}
+
+async fn lists_of_records(s: S) {
+    let list = async |kind, after: Option<&str>, most| {
+        let listed = s.list_records(kind, after, most).await.unwrap();
+        let listed = listed.into_iter().map(|l| (l.id, l.serial));
+        listed.collect::<Vec<_>>()
+    };
+    for kind in RecordKind::ALL {
+        assert_eq!(list(kind, None, 10).await, []);
+    }
+    let (acme, globex) = (
+        with_tenant(&s, "acme").await,
+        with_tenant(&s, "globex").await,
+    );
+    let card = |serial| Card {
+        serial,
+        signature: "nobody".into(),
+    };
+    let mut all = [Vec::new(), Vec::new(), Vec::new()];
+    let of = [&acme, &globex, &acme, &globex, &acme];
+    for (tenant, (n, serial)) in of.into_iter().zip((10..).enumerate()) {
+        let user = User {
+            card: card(serial),
+            ..User::new(tenant.id, format!("user{n}"), 1)
+        };
+        all[0].push((user.id.to_string(), serial));
+        s.create_user(user).await.unwrap();
+        let role = Role {
+            id: RoleId::generate(),
+            tenant_id: tenant.id,
+            name: format!("role{n}"),
+            description: None,
+            permissions: BTreeSet::new(),
+            created_at: 1,
+            card: card(serial),
+        };
+        all[1].push((role.id.to_string(), serial));
+        s.create_role(role).await.unwrap();
+        // A dictionary has them in another order.
+        let id = ["b", "a_1", "a-1", "B", "a1"][n];
+        let client = OAuthClient {
+            client_id: id.into(),
+            tenant_id: tenant.id,
+            name: "App".into(),
+            kind: ClientKind::Public,
+            redirect_uris: Vec::new(),
+            allowed_scopes: BTreeSet::new(),
+            backchannel_logout_uri: None,
+            networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
+            created_at: 1,
+            card: card(serial),
+        };
+        all[2].push((id.to_string(), serial));
+        s.create_client(client).await.unwrap();
+    }
+    for (kind, mut all) in RecordKind::ALL.into_iter().zip(all) {
+        all.sort();
+        assert_eq!(list(kind, None, 10).await, all, "{kind}");
+        assert_eq!(list(kind, None, 5).await, all);
+        assert_eq!(list(kind, None, 2).await, all[..2]);
+        assert_eq!(list(kind, Some(&all[1].0), 2).await, all[2..4]);
+        assert_eq!(list(kind, Some(&all[3].0), 2).await, all[4..]);
+        assert_eq!(list(kind, Some(&all[4].0), 2).await, []);
+    }
+    let mut first = s.user_by_username(acme.id, "user0").await.unwrap().unwrap();
+    first.card = card(99);
+    let id = first.id.to_string();
+    s.update_user(first).await.unwrap();
+    let listed = list(RecordKind::Account, None, 10).await;
+    assert!(listed.contains(&(id, 99)));
 }
 
 async fn keepers(s: S) {

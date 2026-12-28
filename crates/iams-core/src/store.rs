@@ -5,6 +5,8 @@
 //! [`Redemption::Fresh`]. That property is what makes code-replay and
 //! refresh-token-reuse detection work.
 
+use std::fmt;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +57,47 @@ pub enum Redemption<T> {
     Replayed(T),
     /// Unknown.
     Missing,
+}
+
+/// The sorts of records that the authority signs. Nothing in IAMS deletes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RecordKind {
+    /// An account.
+    Account,
+    /// A role.
+    Role,
+    /// An application.
+    Application,
+}
+
+impl RecordKind {
+    /// All of them.
+    pub const ALL: [Self; 3] = [Self::Account, Self::Role, Self::Application];
+
+    /// As it is written.
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.to_string() == word)
+    }
+}
+
+impl fmt::Display for RecordKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Account => "account",
+            Self::Role => "role",
+            Self::Application => "application",
+        })
+    }
+}
+
+/// A record that is in the store, genuine or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    /// Its ID.
+    pub id: String,
+    /// The how-manyth version it says it is, see
+    /// [`Card::serial`](crate::model::Card::serial).
+    pub serial: u64,
 }
 
 /// Some of the accounts that somebody has looked for.
@@ -331,6 +374,15 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Where they ended, those first that were kept last. A store on the same
     /// machine as the log may forget all of them when it ends.
     async fn audit_ends(&self) -> Result<Vec<String>, StoreError>;
+
+    /// Up to `most` records of this kind in all tenants, by ID, starting after
+    /// `after`. All that is there, whoever has written it.
+    async fn list_records(
+        &self,
+        kind: RecordKind,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<Listed>, StoreError>;
 
     /// Leave a message for the key keepers of the other instances.
     async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError>;

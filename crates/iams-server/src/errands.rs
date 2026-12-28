@@ -24,7 +24,8 @@ use iams_core::model::{
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::store::{
-    FoundUsers, IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError,
+    FoundUsers, IdleUsers, InstanceMessage, Listed, LoginGate, RecordKind, Redemption, Store,
+    StoreError,
 };
 use iams_core::{TenantId, UserId};
 use iams_oidc::alert::{Alert, AlertSink};
@@ -420,6 +421,8 @@ store! {
         [i64, u64, u32](after, since, most);
     keep_audit_end(log: &str, body: &str, now: u64) -> () = [String, String, u64](&log, &body, now);
     audit_ends() -> Vec<String> = []();
+    list_records(kind: RecordKind, after: Option<&str>, most: usize) -> Vec<Listed> =
+        [RecordKind, Option<String>, usize](kind, after.as_deref(), most);
     tell_keepers(body: &str, now: u64) -> () = [String, u64](&body, now);
     told_keepers(after: i64, most: u32) -> Vec<InstanceMessage> = [i64, u32](after, most);
     show_keeper(name: &str, body: &str, now: u64) -> () = [String, String, u64](&name, &body, now);

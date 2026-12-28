@@ -119,6 +119,16 @@ pub struct BackupConfig {
     /// and nothing on this machine does.
     #[serde(deserialize_with = "public_halves")]
     pub recovery_keys: Vec<PublicHalf>,
+    /// If there was no backup for this many days, IAMS says so. 0 means never.
+    #[serde(default = "BackupConfig::remind_after_days")]
+    pub remind_after_days: u32,
+}
+
+impl BackupConfig {
+    /// One that is made every week can be a day late.
+    fn remind_after_days() -> u32 {
+        8
+    }
 }
 
 fn public_halves<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PublicHalf>, D::Error> {

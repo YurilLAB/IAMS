@@ -22,14 +22,14 @@ use serde::{Deserialize, Serialize};
 use crate::contents::{Contents, NOT_EMPTY, Portable};
 use crate::ids::{RoleId, TenantId, UserId};
 use crate::model::{
-    AuthCode, Browser, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
+    AuthCode, Browser, Card, ChangeRequest, OAuthClient, PendingAuthorization, RefreshToken, Role,
     Tenant, User, Wrong,
 };
 use crate::policy::LockoutPolicy;
 use crate::store::{
     ENDED_FAMILY_SECS, FoundUsers, IdleUsers, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS,
-    KEEPERS_KEPT_SECS, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING, Redemption,
-    Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
+    KEEPERS_KEPT_SECS, Listed, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING,
+    RecordKind, Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
 };
 
 /// Codes are kept this long past expiry so a late replay is still detected.
@@ -948,6 +948,37 @@ impl Store for MemoryStore {
         ends.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         ends.truncate(MOST_AUDIT_ENDS as usize);
         Ok(ends.into_iter().map(|(_, body)| body).collect())
+    }
+
+    async fn list_records(
+        &self,
+        kind: RecordKind,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<Listed>, StoreError> {
+        let durable = self.durable.read();
+        let listed = |id: String, card: &Card| Listed {
+            id,
+            serial: card.serial,
+        };
+        let all: Box<dyn Iterator<Item = Listed>> = match kind {
+            RecordKind::Account => {
+                let all = durable.users.iter();
+                Box::new(all.map(|(id, u)| listed(id.to_string(), &u.card)))
+            }
+            RecordKind::Role => {
+                let all = durable.roles.iter();
+                Box::new(all.map(|(id, r)| listed(id.to_string(), &r.card)))
+            }
+            RecordKind::Application => {
+                let all = durable.clients.iter();
+                Box::new(all.map(|(id, c)| listed(id.clone(), &c.card)))
+            }
+        };
+        let mut all: Vec<_> = all.filter(|l| Some(&*l.id) > after).collect();
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all.truncate(most);
+        Ok(all)
     }
 
     async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError> {

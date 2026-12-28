@@ -63,6 +63,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | The same, with a genuine record in the place of another: an administrator's account under somebody else's ID or name, an application with laxer addresses | Every record has to be the one that was asked for, one by one and in lists, and a token has to be for the account that comes back | yes |
 | Reading the code from an e-mail in the database, or writing there that a browser is known or that a sign-in needs no code | The key keeper makes the code and keeps it in the sealed ticket, which is worth nothing without it. Each browser that an account knows carries a signature, which takes a complete sign-in with it, or the link from an alert together with the password | yes |
 | Taking an account out of the database, so that the next start creates it again with the password in the configuration file | The key keeper has a list of what the file has created. If something on it is missing, it stays away, a warning says so, and it is recorded as `system.record_missing`. `iams sign-records --accept` creates it again | yes (also with the real program) |
+| Deleting accounts, roles or applications from the database, or putting an older copy of all of it in its place | The key keeper knows from the audit log what there was. It compares at every start, and every hour looks for what is gone. The `security_contacts` get mail with the names; a backup has the accounts | yes (also with the real program) |
 | Waiting until an instance starts with a new data folder, which could take planted records for those of an earlier version | A folder without an audit log signs nothing that it finds, and creates nothing in a store that is in use. Signing it takes `iams sign-records --accept` | yes (also with the real program) |
 | Putting back a browser or a network that the owner has had forgotten with "This wasn't me" | The signature of a browser and the fingerprint of a network are only good until then. This is part of the signed account, and the audit log has it as well, so neither an older version of the account nor a restart brings them back | yes |
 | Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used. What IAMS only reads goes by this, too: whether a token still counts for its APIs, UserInfo and `/introspect`, which roles open the admin API, and what administrators and SCIM get to see of an account. An older version that is there a minute after a newer one was saved is recorded as `system.record_outdated`, and the `security_contacts` hear of it | yes |
@@ -382,7 +383,8 @@ only change the store, not against somebody inside the program.
   while `iams check-isolation` tries what an intruder would. The same attempts
   are made without isolation, where all of them have to succeed.
 - **Backups** (`tests/backup.rs` in `iams-server`): restored with files and with PostgreSQL, altered in every
-  part, cut short, false ones, with logs that fit and logs that don't, and interrupted at every step.
+  part, cut short, false ones, with logs that fit and logs that don't, and interrupted at every step. Accounts
+  are deleted, and older copies of the store put back.
 - **Older systems**: the same static program on kernels 4.15, 4.18, 5.4 and 5.15
   in virtual machines, on processors (emulated) without instructions for AES,
   and as a service on RHEL-compatible systems 8 and 9.
@@ -570,6 +572,11 @@ Tracked in the roadmap:
   Copy the log away more often than the store.
 - **A backup has the same master key** as the machine that it is from. If somebody was root there, restoring
   doesn't keep them out. Nor does IAMS notice false backups without a copy of the log from elsewhere.
+- **One account that goes back to an older version** isn't told apart from a change that couldn't be saved, so
+  there is no mail about it. Accounts that come from the configuration file and that nobody has changed since are in
+  the log by name only: if one is deleted while IAMS isn't running, that is `system.record_missing`.
+- **An old snapshot of the whole machine** has an audit log that fits. IAMS only sees that the last line of it is
+  old, and only if it is more than a day. A later copy of the log from elsewhere knows what is undone.
 - **Whoever has a recovery key and a backup has everything**, as with the data folder itself. IAMS doesn't split
   the key among several people.
 - **What the network check can't tell.** Somebody in the administrator's own

@@ -12,8 +12,8 @@ use iams_core::model::{
 };
 use iams_core::policy::LockoutPolicy;
 use iams_core::{
-    Clock, FoundUsers, IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError,
-    TenantId, UserId,
+    Clock, FoundUsers, IdleUsers, InstanceMessage, Listed, LoginGate, RecordKind, Redemption,
+    Store, StoreError, TenantId, UserId,
 };
 use iams_crypto::VerifyingKey;
 use parking_lot::Mutex;
@@ -400,6 +400,14 @@ impl Store for GuardedStore {
     }
     async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
         self.inner.audit_ends().await
+    }
+    async fn list_records(
+        &self,
+        kind: RecordKind,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<Listed>, StoreError> {
+        self.inner.list_records(kind, after, most).await
     }
     async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError> {
         self.inner.tell_keepers(body, now).await

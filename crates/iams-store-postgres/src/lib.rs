@@ -32,8 +32,8 @@ use iams_core::store::{
     budget_in_ms,
 };
 use iams_core::{
-    Contents, FoundUsers, IdleUsers, LoginGate, Portable, Redemption, Store, StoreError, TenantId,
-    UserId,
+    Contents, FoundUsers, IdleUsers, Listed, LoginGate, Portable, RecordKind, Redemption, Store,
+    StoreError, TenantId, UserId,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1412,6 +1412,45 @@ impl Store for PostgresStore {
             .fetch_all(&self.pool)
             .await
             .map_err(db)
+    }
+
+    async fn list_records(
+        &self,
+        kind: RecordKind,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<Listed>, StoreError> {
+        // As text, or one row in which somebody has written a word instead of a number
+        // would end it with an error. The text of an ID is in the same order as the ID.
+        let sql = match kind {
+            RecordKind::Account => {
+                "SELECT id::text AS id, data->'card'->>'serial' AS serial FROM users
+                 WHERE $1::text IS NULL OR id > $1::uuid ORDER BY users.id LIMIT $2"
+            }
+            RecordKind::Role => {
+                "SELECT id::text AS id, data->'card'->>'serial' AS serial FROM roles
+                 WHERE $1::text IS NULL OR id > $1::uuid ORDER BY roles.id LIMIT $2"
+            }
+            RecordKind::Application => {
+                r#"SELECT client_id AS id, data->'card'->>'serial' AS serial FROM clients
+                 WHERE $1::text IS NULL OR client_id COLLATE "C" > $1
+                 ORDER BY client_id COLLATE "C" LIMIT $2"#
+            }
+        };
+        let rows = query(sql)
+            .bind(after)
+            .bind(i64::try_from(most).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        let listed = rows.iter().map(|row| {
+            let serial: Option<String> = row.try_get("serial").map_err(db)?;
+            Ok(Listed {
+                id: row.try_get("id").map_err(db)?,
+                serial: serial.and_then(|s| s.parse().ok()).unwrap_or_default(),
+            })
+        });
+        listed.collect()
     }
 
     async fn tell_keepers(&self, body: &str, now: u64) -> Result<(), StoreError> {

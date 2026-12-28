@@ -22,6 +22,7 @@ use iams_server::config::Config;
 use iams_server::isolation::Outside;
 use iams_server::keystore::MasterKeyFrom;
 use iams_server::runtime::{self, Held, KeySettings, RESTORING};
+use iams_server::stock;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
@@ -181,12 +182,75 @@ impl Machine {
         let audit = held.audit.clone();
         let outside = Outside::Here(Box::default());
         let running = runtime::build(&self.cfg, held, outside, ONE).await.unwrap();
+        let provider = &running.state.provider;
+        let (authority, store) = (&*provider.authority, provider.store.as_ref());
+        let ends = store.audit_ends().await.unwrap();
+        authority.check_audit_ends(ends).unwrap();
+        stock::take(store, &authority).await.unwrap();
         // It looks for new backups when it is asked for this.
-        let authority = running.state.provider.authority.clone();
         authority.audit_end().unwrap();
         let bundles = audit.take_bundles();
         let things = bundles.into_iter().flat_map(|b| b.things);
         things.map(|t| t.record.action).collect()
+    }
+
+    /// Alice makes an account for somebody who isn't in the configuration file, and
+    /// changes it once more.
+    async fn hire(&self, name: &str) {
+        let tenant = self.contents().await.tenants[0].id;
+        let user = {
+            let held = self.open();
+            let by = self.alice(&held, SCOPE_ADMIN_USERS).await;
+            let user = User::new(tenant, name.into(), SystemClock.now());
+            let user = held.authority.change_user(None, user.into(), by);
+            *user.unwrap()
+        };
+        let store = runtime::open_store(&self.cfg, None).await.unwrap();
+        store.create_user(user).await.unwrap();
+        self.change(name, |u| u.email = Some(format!("{name}@acme.example")))
+            .await;
+    }
+
+    fn sql(&self, statement: &str) {
+        let schema = self.cfg.storage.schema.as_ref().unwrap();
+        let url = std::env::var("IAMS_TEST_DATABASE_URL").unwrap();
+        let statement = format!("SET search_path = {schema}; {statement}");
+        let psql = Command::new("psql")
+            .args(["-Xqc", &statement, &url])
+            .output();
+        assert!(psql.is_ok_and(|p| p.status.success()));
+    }
+
+    fn store_file(&self) -> PathBuf {
+        self.data().join("store/store.json")
+    }
+
+    /// Somebody who can write to the store takes an account out of it.
+    fn take_out(&self, name: &str) {
+        if self.cfg.storage.schema.is_some() {
+            return self.sql(&format!("DELETE FROM users WHERE username = '{name}'"));
+        }
+        let mut store: Value =
+            serde_json::from_slice(&fs::read(self.store_file()).unwrap()).unwrap();
+        let users = store["users"].as_object_mut().unwrap();
+        users.retain(|_, user| user["username"] != name);
+        fs::write(self.store_file(), store.to_string()).unwrap();
+    }
+
+    /// Copy the store, or put the copy in its place.
+    fn copy_store(&self, back: bool) {
+        if self.cfg.storage.schema.is_some() {
+            return self.sql(if back {
+                "DELETE FROM users; INSERT INTO users SELECT * FROM old_users"
+            } else {
+                "CREATE TABLE old_users AS SELECT * FROM users"
+            });
+        }
+        let (mut from, mut to) = (self.store_file(), self.path("old"));
+        if back {
+            std::mem::swap(&mut from, &mut to);
+        }
+        fs::copy(from, to).unwrap();
     }
 
     /// Without anybody who could reach it.
@@ -1132,4 +1196,116 @@ async fn an_old_secret_of_an_application_stays_worthless() {
     for secret in ["first", "second"] {
         assert!(!accepts(&new, secret).await, "{secret}");
     }
+}
+
+/// Nothing in IAMS deletes an account, so somebody else has done it.
+#[tokio::test]
+async fn an_account_that_is_gone_is_missed() {
+    for site in Site::each() {
+        let machine = site.running().await;
+        machine.hire("dora").await;
+        machine.hire("emil").await;
+        assert_eq!(machine.start().await, [""; 0]);
+        let made = machine.backup().await;
+        machine.take_out("dora");
+        assert_eq!(machine.start().await, ["system.records_gone"]);
+        let records = machine.records();
+        let gone = records.iter().find(|r| r.action == "system.records_gone");
+        assert_eq!(gone.unwrap().details["names"], "dora");
+        assert_eq!(machine.start().await, [""; 0], "administrators know");
+
+        // A backup from before still has it.
+        let mut backup = site.open(&made);
+        let after = site.open(&machine.backup_to(&machine.path("after")).await.unwrap());
+        backup.add_log(&machine.log()).unwrap();
+        for (backup, dora) in [(&backup, 1), (&after, 0)] {
+            let new = site.machine();
+            new.restore(backup).await.unwrap();
+            assert_eq!(new.start().await, ["system.backup_restored"]);
+            assert_eq!(new.start().await, [""; 0]);
+            let there = new.contents().await;
+            let doras = there.users.iter().filter(|u| u.username == "dora");
+            assert_eq!(doras.count(), dora);
+            // It goes on being watched.
+            new.take_out("emil");
+            assert_eq!(new.start().await, ["system.records_gone"]);
+        }
+    }
+}
+
+/// What was made or changed after a backup isn't in the store when it is restored. The
+/// operator knows that, and so does whoever looks at the next backup.
+#[tokio::test]
+async fn nobody_is_warned_of_what_a_backup_does_not_have() {
+    for site in Site::each() {
+        let old = site.running().await;
+        old.hire("dora").await;
+        let made = old.backup().await;
+        old.hire("emil").await;
+        for name in ["bob", "dora", "alice"] {
+            old.change(name, |u| {
+                u.email = Some(format!("{}@acme.example", u.username))
+            })
+            .await;
+        }
+        old.start().await;
+        let mut backup = site.open(&made);
+        backup.add_log(&old.log()).unwrap();
+        let new = site.machine();
+        new.restore(&backup).await.unwrap();
+        assert_eq!(new.start().await, ["system.backup_restored"]);
+        assert_eq!(new.start().await, [""; 0]);
+        let next = site.open(&new.backup_to(&new.path("next")).await.unwrap());
+        let says = describe(&next);
+        assert!(
+            !says.contains("were gone") && !says.contains("were older"),
+            "{says}"
+        );
+    }
+}
+
+/// Somebody puts back an older copy of the store.
+#[tokio::test]
+async fn an_older_store_is_noticed() {
+    for site in Site::each() {
+        let machine = site.running().await;
+        machine.hire("dora").await;
+        machine.copy_store(false);
+        // What happened in one second is only missing if all of it is.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        machine
+            .change("dora", |u| u.email = Some("other@acme.example".into()))
+            .await;
+        machine
+            .change("bob", |u| u.email = Some("bob@acme.example".into()))
+            .await;
+        // The last moment before IAMS ends doesn't count: a machine can fail then.
+        std::thread::sleep(std::time::Duration::from_secs(11));
+        assert_eq!(machine.start().await, [""; 0]);
+        machine.copy_store(true);
+        assert_eq!(machine.start().await, ["system.store_older"]);
+        let records = machine.records();
+        let older = records.iter().find(|r| r.action == "system.store_older");
+        assert_eq!(older.unwrap().details["changes"], "2");
+        assert_eq!(machine.start().await, [""; 0]);
+    }
+}
+
+/// Backups that have stopped are the usual reason why there is none on the day that
+/// somebody needs one.
+#[tokio::test]
+async fn somebody_hears_if_there_are_no_backups() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut machine = Site::new().machine();
+    let within = |machine: &Machine| KeySettings::new(&machine.cfg, FOLDER, ONE).backup_within;
+    assert_eq!(within(&machine), 8 * DAY);
+    machine.cfg.backup.as_mut().unwrap().remind_after_days = 0;
+    assert_eq!(within(&machine), 0);
+    machine.cfg.backup = None;
+    assert_eq!(within(&machine), 0);
+    let text = machine
+        .settings
+        .replace("[backup]", "[backup]\nremind_after_days = 3");
+    machine.cfg = Config::parse(&text).unwrap();
+    assert_eq!(within(&machine), 3 * DAY);
 }

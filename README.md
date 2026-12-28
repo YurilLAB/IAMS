@@ -1317,6 +1317,10 @@ it over can't open any of them, neither those of today nor those of last year.
    iams backup check iams-20261228-020000.backup --key recovery-1.key
    ```
 
+If there was no backup for 8 days, the `security_contacts` get mail: one that has stopped weeks ago is usually
+noticed on the day that somebody needs it. Change that with `remind_after_days`, or switch it off with 0. If
+one of several instances makes the backups for all, the others don't complain.
+
 Not in it: passwords in environment variables (for the database, for the mail server), keys that are
 in an HSM, the list of leaked passwords, and who is signed in.
 
@@ -1381,6 +1385,19 @@ store could get an account back that way, with the password from the file. IAMS 
 every start (`system.record_missing`). If you have started over with an empty database,
 `--accept` creates everything again. If you have removed something for good, take it out of
 the configuration file, too.
+
+**If something is missing in the store, or it is an old one,** IAMS says so, in its log and by mail to the
+`security_contacts`. It compares the store with the audit log at every start, and looks every hour whether
+anything has been taken out:
+
+| Event | What it means |
+|---|---|
+| `system.records_gone` | Accounts, roles or applications were there and aren't any more. Nothing in IAMS deletes them |
+| `system.store_older` | The store has none of the last changes that the audit log knows of: somebody has put back an older copy, or it couldn't be written to |
+| `system.long_silence` | The last line of the audit log is more than a day old. If the machine was switched off, that is all. If it goes on from an old snapshot, everything since then is undone, and nothing else in it says so |
+
+Each is said once. If you have done it yourself, there is nothing to do; `iams sign-records --accept` before
+the start says so in advance, for example if you had to delete somebody's data from the database.
 
 **What a restored store doesn't bring back:** accounts that were disabled since the
 copy was made, sign-ins that were ended, and roles that were taken away. IAMS finds them in
@@ -1625,6 +1642,8 @@ off people who were there only yesterday.
     settings and refuse to start with them. If you go back to one, take them out, and remember that nothing of
     this holds then. If you restore a database in which the organisation has another number, IAMS doesn't
     start until you say with `iams sign-records --accept` that it is the right one.
+NN. **IAMS says if accounts have been taken out of the database**, or if it is older than the audit log. If you have
+    deleted some there yourself, there is one mail about it after the update.
 
 ### Connect an application
 

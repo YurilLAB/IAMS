@@ -36,15 +36,16 @@ use iams_audit::{AuditError, AuditLog, Bundle, Event, Outcome, Record, Recorder}
 use iams_core::model::{OAuthClient, User};
 use iams_core::{Clock, SystemClock, UserId};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
+use iams_oidc::authority::compared::STORE_ACCEPTED;
 use iams_oidc::authority::{
     Ask, Authority, BACKUP_MADE, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply,
-    Signed,
+    Signed, StoreList,
 };
 use iams_oidc::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS, AUDIT_LOG_BEGUN,
-    AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED,
-    MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED, SESSION_OVERUSED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS,
+    AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED,
+    BROWSER_SWAPPED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED,
+    RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -60,6 +61,7 @@ use crate::logout::Signer;
 use crate::others::AmongKeepers;
 use crate::output;
 use crate::runtime::{self, Held, KeySettings, StartupError};
+use crate::stock::TakesStock;
 
 /// More than any question or answer needs.
 const MAX_MESSAGE: u32 = 1024 * 1024;
@@ -89,10 +91,15 @@ const ITS_OWN: [&str; 9] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 19] = [
+const NOT_FOR_THE_SERVER: [&str; 24] = [
     ALARM_ELSEWHERE,
     BACKUP_MADE,
+    BACKUP_OVERDUE,
     BACKUP_RESTORED,
+    LONG_SILENCE,
+    RECORDS_GONE,
+    STORE_ACCEPTED,
+    STORE_OLDER,
     "decoy.used",
     "record.signed_elsewhere",
     "session.refused",
@@ -133,6 +140,8 @@ enum Question {
     /// Only from the porter, and only once: where logs have ended, going by the
     /// store.
     AuditEnds(Vec<String>),
+    /// Only from the porter: what is in the store.
+    StoreList(StoreList),
     /// Only from the porter: what there is for the keepers of other instances. The
     /// store has got this message, and these versions of accounts.
     TellKeepers(Option<u64>, Vec<(UserId, u64)>),
@@ -533,6 +542,15 @@ impl Reporter {
     }
 }
 
+impl TakesStock for Reporter {
+    fn has(&self, part: StoreList) -> Result<(), String> {
+        match self.0.ask(&Question::StoreList(part)) {
+            Answer::Goodbye => Ok(()),
+            other => Err(no_answer(other)),
+        }
+    }
+}
+
 impl AmongKeepers for Reporter {
     fn tell(&self, got: Option<u64>, saved: Vec<(UserId, u64)>) -> Result<ForKeepers, String> {
         match self.0.ask(&Question::TellKeepers(got, saved)) {
@@ -851,6 +869,10 @@ impl Keeper {
                 Ok(_) => Answer::Goodbye,
                 Err(e) => Answer::Failed(e.to_string()),
             },
+            Question::StoreList(part) => match self.authority.ask(Ask::ListStore { part }) {
+                Ok(_) => Answer::Goodbye,
+                Err(e) => Answer::Failed(e.to_string()),
+            },
             Question::TellKeepers(got, saved) => {
                 match self.authority.ask(Ask::TellKeepers { got, saved }) {
                     Ok(Reply::TellKeepers(news)) => Answer::ForKeepers(news),
@@ -937,6 +959,7 @@ impl Keeper {
             | Question::Notices
             | Question::AuditEnd
             | Question::AuditEnds(_)
+            | Question::StoreList(_)
             | Question::TellKeepers(..)
             | Question::HearKeepers(..)
             | Question::LogoutToken(..) => {
@@ -955,6 +978,7 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
         Ask::AuditEnd { .. } | Ask::CheckAuditEnds { .. } => {
             Some("say where the audit log has ended")
         }
+        Ask::ListStore { .. } => Some("say what is in the store"),
         Ask::TellKeepers { .. } | Ask::HearKeepers { .. } => Some("come between the key keepers"),
         Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
         _ => None,
@@ -1012,6 +1036,7 @@ mod tests {
             may_make_keys: true,
             signing_alg: Algorithm::ES256,
             audit_fsync: false,
+            backup_within: 0,
             rules: Rules::new(&ProviderConfig::new(ISSUER), false, None),
             hashing: runtime::Hashing {
                 cost: (64, 1, 1),

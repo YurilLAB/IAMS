@@ -9,6 +9,7 @@ use iams_core::model::{
     Tenant, User, Wrong,
 };
 use iams_core::policy::LockoutPolicy;
+use iams_core::store::{Listed, RecordKind};
 use iams_core::{
     FoundUsers, IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError, TenantId,
     UserId,
@@ -152,6 +153,15 @@ impl Store for Faulty {
     ) -> Result<IdleUsers, StoreError> {
         self.reach("idle_users").await?;
         self.inner.idle_users(then, after, most).await
+    }
+    async fn list_records(
+        &self,
+        kind: RecordKind,
+        after: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<Listed>, StoreError> {
+        self.reach("list_records").await?;
+        self.inner.list_records(kind, after, most).await
     }
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
         self.reach("create_role").await?;

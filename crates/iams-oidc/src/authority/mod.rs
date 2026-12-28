@@ -48,6 +48,7 @@ mod guarded;
 mod instances;
 mod keepers;
 mod local;
+mod losses;
 mod newest;
 mod noted;
 pub mod policies;
@@ -97,6 +98,7 @@ pub use guarded::GuardedStore;
 pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Reported, Told};
 pub use keepers::{ForKeepers, HeardKeepers};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
+pub use losses::StoreList;
 pub use noted::{BACKUP_MADE, BackupMade, Noted};
 pub use policies::Policy;
 pub use restart::Journal;
@@ -880,6 +882,10 @@ questions! {
     /// Where this and other logs ended, going by the store. Good for one comparison
     /// with what the log had at the start.
     CheckAuditEnds = check_audit_ends(kept: Vec<String>) -> ();
+
+    /// The store has these records. Once the list is complete, the authority says in the
+    /// audit log what is gone, and after a start also if the store is older than that.
+    ListStore = list_store(part: StoreList) -> ();
 
     /// What there is for the key keepers of the other instances, by way of the
     /// store. That has `got` the message with this number, and `saved` these

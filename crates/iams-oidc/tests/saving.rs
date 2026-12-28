@@ -14,7 +14,7 @@ use iams_mfa::recovery;
 use iams_oidc::ProviderError;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
-    Authority, LocalAuthority, Passwords, Proof, Refusal, Shown, Typed, Which,
+    Authority, LocalAuthority, Passwords, Proof, Refusal, Shown, StoreList, Typed, Which,
 };
 use iams_oidc::login::LoginOutcome;
 
@@ -486,4 +486,32 @@ async fn a_restart_does_not_look_like_another_instance() {
     hear(&other, &own);
     let records = log.records();
     assert_eq!(records.last().unwrap().action, "record.signed_elsewhere");
+}
+
+/// Not only what was there at the last start: also what this instance or another one has
+/// signed since.
+#[tokio::test]
+async fn an_account_that_was_changed_a_moment_ago_is_missed_too() {
+    let h = harness().await;
+    let alice = Box::new(alice(&h).await);
+    let (other, log) = h.elsewhere();
+    let out = Box::new(signed_out(&h, &alice));
+    let signed = ask(&h.authority).change_user(Some(alice.clone()), out, wasnt_me(&h));
+    signed.unwrap();
+    let told = ask(&h.authority).tell_keepers(None, vec![]).unwrap();
+    let news = vec![told.message.unwrap().1];
+    ask(&other).hear_keepers(news, None).unwrap();
+    h.clock.advance(1);
+    let nothing = StoreList {
+        begins: true,
+        records: Vec::new(),
+        ends: true,
+    };
+    for (authority, log) in [(&*h.authority, &h.audit), (&other, &log)] {
+        ask(authority).list_store(nothing.clone()).unwrap();
+        let records = log.records();
+        let gone = records.last().unwrap();
+        assert_eq!(gone.action, "system.records_gone");
+        assert_eq!(gone.details["ids"], alice.id.to_string());
+    }
 }

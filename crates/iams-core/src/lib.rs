@@ -29,4 +29,7 @@ pub use contents::{Contents, Portable};
 pub use ids::{RoleId, TenantId, UserId};
 pub use memory::MemoryStore;
 pub use permission::Permission;
-pub use store::{FoundUsers, IdleUsers, InstanceMessage, LoginGate, Redemption, Store, StoreError};
+pub use store::{
+    FoundUsers, IdleUsers, InstanceMessage, Listed, LoginGate, RecordKind, Redemption, Store,
+    StoreError,
+};

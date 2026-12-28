@@ -22,7 +22,7 @@ use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, Store, SystemClock, validate};
 use iams_crypto::issued::Kind;
 use iams_crypto::{client_key, hash};
-use iams_oidc::authority::compared::ACCOUNT_ENABLED;
+use iams_oidc::authority::compared::{self, ACCOUNT_ENABLED, Difference, Finding, History};
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
 use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::NewBrowserCode;
@@ -47,10 +47,10 @@ use iams_server::mail::Post;
 use iams_server::metrics::{self, Token};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
 use iams_server::others::Others;
-use iams_server::records::Unsigned;
+use iams_server::records::{self, Unsigned};
 use iams_server::runtime::{Held, KeySettings, StartupError};
 use iams_server::{
-    admin_router, bootstrap, files, find, keystore, policies, router, runtime, when,
+    admin_router, bootstrap, files, find, keystore, policies, router, runtime, stock, when,
 };
 use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
@@ -405,7 +405,8 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     let entries = bootstrap::entries(store.as_ref(), cfg).await;
     let mut missing = entries.map_err(|e| e.to_string())?;
     missing.retain(|(_, is_there)| !is_there);
-    if unsigned.is_empty() && missing.is_empty() {
+    let lost = lost(cfg, store.as_ref()).await?;
+    if unsigned.is_empty() && missing.is_empty() && lost.is_empty() {
         println!("ok: IAMS has written every record in the store ({genuine})");
         return if accept {
             accept_policies(&held, store, cfg).await
@@ -447,6 +448,23 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
     for (entry, _) in &missing {
         println!("missing      {entry}");
     }
+    for finding in lost.iter().take(MOST_LOST) {
+        let name = finding.name.as_deref().unwrap_or("?");
+        let last = finding.versions.last();
+        let last = last.map_or_else(|| "?".into(), |v| when::describe(v.at, zone));
+        let what = match finding.what {
+            Difference::Older => "older",
+            _ => "gone",
+        };
+        println!(
+            "{what:<12} {} {name:?} ({}), last changed {last}",
+            finding.kind,
+            finding.id.escape_debug()
+        );
+    }
+    if lost.len() > MOST_LOST {
+        println!("... and {} more", lost.len() - MOST_LOST);
+    }
     if !accept {
         if !unsigned.is_empty() {
             println!(
@@ -461,6 +479,28 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
                 missing.len()
             );
         }
+        if !lost.is_empty() {
+            println!(
+                "\nThe audit log has {} that the store doesn't have, or only an older version. If \
+                 you have taken them out yourself, or put back an older copy of the store, say so \
+                 with --accept. If not, somebody else can write to the store.",
+                lost.len(),
+            );
+            if lost.iter().any(|f| f.what == Difference::Older) {
+                println!(
+                    "With --accept, the older versions count: passwords that were replaced and \
+                     passkeys that were removed since then work again. If somebody has broken \
+                     in, they may know the old ones. What was disabled, signed out or taken away \
+                     stays so."
+                );
+            }
+            if cfg.storage.backend == Backend::Postgres {
+                println!(
+                    "Stop all instances that use this database first, not only the one on this \
+                     machine: the others still remember the later versions."
+                );
+            }
+        }
         return Ok(());
     }
     // If this is interrupted, a start must not go on with it: by then, there may
@@ -473,6 +513,9 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
         signed.map_err(|e| e.to_string())?;
     }
     println!("\nok: signed {count}");
+    for event in compared::accepted(&lost) {
+        held.audit.record(now, event).map_err(|e| e.to_string())?;
+    }
     if !missing.is_empty() {
         let to = bootstrap::Target {
             raw: store.as_ref(),
@@ -495,6 +538,22 @@ async fn accept_policies(held: &Held, raw: Arc<dyn Store>, cfg: &Config) -> Resu
     let store = GuardedStore::new(raw, records, audit, Arc::new(SystemClock));
     let done = policies::apply(&store, held.authority.as_ref(), cfg, true).await;
     done.map(drop).map_err(|e| e.to_string())
+}
+
+/// Names that `iams sign-records` prints.
+const MOST_LOST: usize = 100;
+
+/// What the store should have, going by the audit log. That has been verified a moment
+/// ago, and nobody else can write to it.
+async fn lost(cfg: &Config, store: &dyn Store) -> Result<Vec<Finding>, String> {
+    let path = runtime::audit_path(&cfg.server.data_dir);
+    let (log, _) = iams_audit::read_jsonl(&path).map_err(|e| e.to_string())?;
+    let mut history = History::default();
+    history.add(&log);
+    let contents = records::everything(store).await;
+    let mut lost = history.compare(&contents.map_err(|e| e.to_string())?);
+    lost.retain(|f| f.what != Difference::NeverSeen);
+    Ok(lost)
 }
 
 /// `iams enable-account`
@@ -1555,6 +1614,8 @@ async fn run_server(
         let ends = ends.map_err(|e| e.to_string())?;
         let checked = state.provider.authority.check_audit_ends(ends);
         checked.map_err(|e| e.to_string())?;
+        let p = &state.provider;
+        stock::take(p.store.as_ref(), &&*p.authority).await?;
     }
     let mail_every = cfg.audit_log_mail_secs();
 
@@ -1581,6 +1642,19 @@ async fn run_server(
             }
         }
     });
+
+    if !with_porter {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let p = &state.provider;
+            loop {
+                tokio::time::sleep(stock::EVERY).await;
+                if let Err(e) = stock::take(p.store.as_ref(), &&*p.authority).await {
+                    tracing::error!(error = %e, "cannot say whether the store is complete");
+                }
+            }
+        });
+    }
 
     let (watching, mailer) = (state.clone(), running.mailer.clone());
     tokio::spawn(async move {

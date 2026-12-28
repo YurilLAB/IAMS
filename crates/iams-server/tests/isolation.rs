@@ -2139,6 +2139,58 @@ fn whoever_looks_after_it_hears_what_happens_to_the_store() {
     running.stop();
 }
 
+/// Nothing in IAMS deletes an account. The key keeper hears from the porter what is in
+/// the store, and knows from the audit log what should be.
+#[test]
+fn whoever_looks_after_it_hears_of_what_is_gone() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]\n";
+    let more = format!("{QUICK}\n{}{contacts}", email(smtp));
+    let site = Site::new("", &more);
+    *site.inbox.lock().unwrap() = inbox.clone();
+    let running = site.start();
+    let token = site.sign_in(PASSWORD, None).unwrap();
+    let change = json!({ "current_password": PASSWORD, "new_password": NEW });
+    assert!(site.account("/password", &token, &change).ok());
+    running.stop();
+    let mut id = String::new();
+    tamper(&site, |store| {
+        let users = store["users"].as_object_mut().unwrap();
+        id.clone_from(users.keys().next().unwrap());
+        users.clear();
+    });
+    let gone = || site.count("system.records_gone", "failure");
+    assert_eq!(gone(), 0);
+    let running = site.start();
+    wait_for("mail", || {
+        let all = inbox.lock().unwrap();
+        let mut all = all.iter().map(|m| m.replace("=\n", "").replace('\n', " "));
+        all.find(|m| m.contains("The store doesn't have 1 record(s) any more"))
+    });
+    running.stop();
+    assert_eq!(gone(), 1);
+    let events = site.events();
+    let event = events.iter().find(|e| e["action"] == "system.records_gone");
+    assert_eq!(event.unwrap()["details"]["ids"], id);
+    site.start().stop();
+    assert_eq!(gone(), 1, "once is enough");
+
+    // With this, whoever did it can say so.
+    let (ok, said) = site.run(&["sign-records"]);
+    let listed = format!("gone         account \"?\" ({id}), last changed");
+    assert!(ok && said.contains(&listed), "{said}");
+    assert!(
+        said.contains("The audit log has 1 that the store"),
+        "{said}"
+    );
+    let (ok, said) = site.run(&["sign-records", "--accept"]);
+    assert!(ok && said.contains("ok: created 1"), "{said}");
+    let (ok, said) = site.run(&["sign-records"]);
+    assert!(ok && said.contains("has written every record"), "{said}");
+    site.start().stop();
+    assert_eq!(gone(), 1);
+}
+
 /// Whoever has taken over the server could end it as soon as they are noticed.
 #[test]
 fn contacts_hear_of_an_attack_even_if_that_was_the_end_of_the_server() {

@@ -6,10 +6,10 @@
 //! It doesn't say what the records looked like.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
-use iams_audit::{Outcome, Record};
+use iams_audit::{Event, Outcome, Record};
 use iams_core::Contents;
+pub use iams_core::store::RecordKind as Kind;
 
 use super::newest::{ELSEWHERE, SIGNED};
 use super::records::{self, Change};
@@ -20,34 +20,100 @@ pub(super) const NAME: &str = "name";
 pub const RECORDS_SIGNED: &str = "system.records_signed";
 /// `iams enable-account`.
 pub const ACCOUNT_ENABLED: &str = "system.account_enabled";
+/// Somebody knows that the store lacks what the log says it had: after going on from a
+/// backup, or because they have taken it out themselves. See [`accepted`].
+pub const STORE_ACCEPTED: &str = "system.store_accepted";
+/// So many go into one line of the log.
+pub(super) const IN_ONE_EVENT: usize = 100;
 
-/// What sort of record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Kind {
-    /// An account.
-    Account,
-    /// A role.
-    Role,
-    /// An application.
-    Application,
+/// A line of the log that says that something was signed.
+pub(super) struct Signing<'a> {
+    pub(super) kind: Kind,
+    pub(super) id: &'a str,
+    pub(super) serial: u64,
+    /// By the clock of whoever has signed it.
+    pub(super) at: u64,
+    pub(super) changes: &'a str,
+    pub(super) name: Option<&'a str>,
 }
 
-impl Kind {
-    fn parse(word: &str) -> Option<Self> {
-        [Self::Account, Self::Role, Self::Application]
-            .into_iter()
-            .find(|kind| kind.to_string() == word)
-    }
-}
-
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Account => "account",
-            Self::Role => "role",
-            Self::Application => "application",
+impl<'a> Signing<'a> {
+    pub(super) fn of(record: &'a Record) -> Option<Self> {
+        if !Self::is_one(record) {
+            return None;
+        }
+        let detail = |name: &str| record.details.get(name).map(String::as_str);
+        let at = detail("at").and_then(|at| at.parse().ok());
+        Some(Self {
+            kind: Kind::parse(detail("kind")?)?,
+            id: record.target.as_deref()?,
+            serial: detail("serial")?.parse().ok()?,
+            at: at
+                .filter(|_| record.action == ELSEWHERE)
+                .unwrap_or(record.ts),
+            changes: detail("changes").unwrap_or_default(),
+            name: detail(NAME),
         })
     }
+
+    /// Also if it isn't clear what was signed.
+    fn is_one(record: &Record) -> bool {
+        [SIGNED, ELSEWHERE].contains(&&*record.action) && record.outcome == Outcome::Success
+    }
+}
+
+/// Of which records this shows that the store has had them: somebody has used or changed
+/// them. Nothing if it is about signing.
+pub(super) fn seen_in(record: &Record) -> impl Iterator<Item = &String> {
+    let is_other = !Signing::is_one(record) && record.action != crate::defence::APPLICATION_ACCESS;
+    let all = record.target.iter().chain([&record.actor]);
+    all.filter(move |_| is_other)
+}
+
+/// Lines for the log that say that somebody knows of this. What is `found` later is news
+/// again.
+pub fn accepted(found: &[Finding]) -> Vec<Event> {
+    let mut events = Vec::new();
+    for kind in Kind::ALL {
+        let of = |is_there: bool| {
+            let found = found.iter().filter(move |f| f.kind == kind);
+            let found = found.filter(move |f| (f.what == Difference::Older) == is_there);
+            found.collect::<Vec<_>>()
+        };
+        for some in of(false).chunks(IN_ONE_EVENT) {
+            let ids: Vec<_> = some.iter().map(|f| f.id.as_str()).collect();
+            let event = Event::new("system", STORE_ACCEPTED, Outcome::Success);
+            let event = event.detail("kind", kind).detail("what", "gone");
+            events.push(event.detail("ids", ids.join(" ")));
+        }
+        for some in of(true).chunks(IN_ONE_EVENT) {
+            // An ID can't have a space in it.
+            let ids = some.iter().map(|f| format!("{}={}", f.id, f.serial));
+            let event = Event::new("system", STORE_ACCEPTED, Outcome::Success);
+            let event = event.detail("kind", kind).detail("what", "older");
+            events.push(event.detail("ids", ids.collect::<Vec<_>>().join(" ")));
+        }
+    }
+    events
+}
+
+/// What such a line is about: IDs, and the version that counts from then on, if there is
+/// one.
+pub(super) fn ids_in(record: &Record) -> Vec<(Kind, String, Option<u64>)> {
+    let detail = |name: &str| record.details.get(name).map(String::as_str);
+    let Some(kind) = detail("kind").and_then(Kind::parse) else {
+        return Vec::new();
+    };
+    let is_older = detail("what") == Some("older");
+    let ids = detail("ids").unwrap_or_default().split_ascii_whitespace();
+    let ids = ids.filter_map(|id| match is_older {
+        true => {
+            let (id, serial) = id.rsplit_once('=')?;
+            Some((kind, id.to_string(), Some(serial.parse().ok()?)))
+        }
+        false => Some((kind, id.to_string(), None)),
+    });
+    ids.collect()
 }
 
 /// Something was signed.
@@ -112,6 +178,8 @@ pub struct Finding {
     pub name: Option<String>,
     /// What is the matter.
     pub what: Difference,
+    /// The version that is there, or 0.
+    pub serial: u64,
     /// The versions that this is about, the earliest first.
     pub versions: Vec<Version>,
 }
@@ -123,6 +191,8 @@ struct Past {
     /// By serial number. Two instances can have used the same.
     versions: BTreeMap<u64, Vec<Version>>,
     was_there: bool,
+    /// Somebody knows that it is gone.
+    is_given_up: bool,
 }
 
 /// Everything that audit logs say about it.
@@ -177,16 +247,19 @@ impl History {
     }
 
     fn learn_from(&mut self, record: &Record) {
-        let detail = |name: &str| record.details.get(name).map(String::as_str);
-        let is_one =
-            [SIGNED, ELSEWHERE].contains(&&*record.action) && record.outcome == Outcome::Success;
-        let signed = is_one.then(|| {
-            let kind = Kind::parse(detail("kind")?)?;
-            let serial = detail("serial")?.parse().ok()?;
-            Some((kind, record.target.clone()?, serial))
-        });
         if record.action == RECORDS_SIGNED {
             self.signed_all.push(record.ts);
+            return;
+        }
+        if record.action == STORE_ACCEPTED && record.outcome == Outcome::Success {
+            for (kind, id, serial) in ids_in(record) {
+                let past = self.records.entry((kind, id)).or_default();
+                match serial {
+                    // Nobody misses the later ones any more.
+                    Some(serial) => drop(past.versions.split_off(&serial.saturating_add(1))),
+                    None => past.is_given_up = true,
+                }
+            }
             return;
         }
         if let (ACCOUNT_ENABLED, Some(id)) = (&*record.action, &record.target) {
@@ -201,35 +274,38 @@ impl History {
             });
             return;
         }
-        let Some((kind, id, serial)) = signed.flatten() else {
-            // Whatever else has happened to it or was done by it: it was there.
-            if is_one || record.action == crate::defence::APPLICATION_ACCESS {
-                return;
-            }
-            for id in record.target.iter().chain([&record.actor]) {
-                for kind in [Kind::Account, Kind::Role, Kind::Application] {
-                    if let Some(past) = self.records.get_mut(&(kind, id.clone())) {
-                        past.was_there = true;
-                    }
+        for id in seen_in(record) {
+            for kind in Kind::ALL {
+                if let Some(past) = self.records.get_mut(&(kind, id.clone())) {
+                    past.was_there = true;
                 }
             }
+        }
+        let Some(Signing {
+            kind,
+            id,
+            serial,
+            at,
+            changes,
+            name,
+        }) = Signing::of(record)
+        else {
             return;
         };
-        let past = self.records.entry((kind, id)).or_default();
-        let changes = detail("changes").unwrap_or_default().to_string();
-        if let Some(name) = detail(NAME) {
+        let past = self.records.entry((kind, id.to_string())).or_default();
+        if let Some(name) = name {
             past.name = Some(name.into());
         }
-        // Whoever changes it has got it from the store.
-        past.was_there |= changes != records::CREATED;
-        let at = detail("at").and_then(|at| at.parse().ok());
+        if changes != records::CREATED {
+            // Whoever changes it has got it from the store.
+            past.was_there = true;
+            past.is_given_up = false;
+        }
         let version = Version {
             serial,
-            at: at
-                .filter(|_| record.action == ELSEWHERE)
-                .unwrap_or(record.ts),
+            at,
             by: record.actor.clone(),
-            changes,
+            changes: changes.into(),
         };
         let same = past.versions.entry(serial).or_default();
         if !same.iter().any(|v| v.changes == version.changes) {
@@ -249,10 +325,11 @@ impl History {
             let since = there.map_or(0, |p| p.serial.saturating_add(1));
             let versions: Vec<_> = past.versions.range(since..).collect();
             let versions: Vec<_> = versions.into_iter().flat_map(|(_, v)| v.clone()).collect();
-            if versions.is_empty() {
+            if versions.is_empty() || (there.is_none() && past.is_given_up) {
                 continue;
             }
             found.push(Finding {
+                serial: there.map_or(0, |p| p.serial),
                 kind: key.0,
                 id: key.1.clone(),
                 name: there.map(|p| p.name.clone()).or_else(|| past.name.clone()),
@@ -290,6 +367,7 @@ impl History {
                 continue;
             }
             found.push(Finding {
+                serial: one.serial,
                 kind: one.kind,
                 id: one.id,
                 name: Some(one.name),
@@ -304,7 +382,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iams_audit::{AuditLog, Event, MemorySink};
+    use iams_audit::{AuditLog, MemorySink};
     use iams_core::model::{Card, OAuthClient, Role, User};
     use iams_core::{RoleId, TenantId, UserId};
 

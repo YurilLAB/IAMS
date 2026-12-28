@@ -178,6 +178,8 @@ argon2_parallelism = 1
 # prints this. Keep a second key somewhere else.
 # [backup]
 # recovery_keys = ["REPLACE_WITH_OUTPUT_OF_iams_backup_new-key"]
+# Say so if there was none for this many days. 0 means never.
+# remind_after_days = 8
 
 # Numbers for Prometheus at /metrics, on an address of their own. If other machines
 # can reach it, $IAMS_METRICS_TOKEN has to have a token of at least 24 characters.
