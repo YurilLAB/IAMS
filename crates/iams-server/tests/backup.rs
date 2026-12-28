@@ -792,11 +792,14 @@ async fn logs_have_to_fit() {
     // another way from before the backup.
     machine.start().await;
     let later = machine.log();
-    for (from, log) in [(&at_backup, &later), (&early, &at_backup)] {
+    for (from, log, email) in [
+        (&at_backup, &later, "bob@acme.example"),
+        (&early, &at_backup, "b@acme.example"),
+    ] {
         fs::write(machine.data().join("audit.jsonl"), from).unwrap();
         // Starts in the same second look alike.
         machine
-            .change("bob", |u| u.email = Some("bob@acme.example".into()))
+            .change("bob", |u| u.email = Some(email.into()))
             .await;
         for _ in 0..2 {
             machine.start().await;
