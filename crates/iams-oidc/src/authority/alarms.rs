@@ -118,6 +118,8 @@ pub(super) struct Alarms {
     next: HashMap<String, u64>,
     /// The last one that holds something up, here or elsewhere.
     last: Option<u64>,
+    /// The last one of these from here.
+    here: Option<Alarm>,
     /// For the others.
     untold: VecDeque<Alarm>,
     told_at: Option<u64>,
@@ -136,6 +138,9 @@ impl Alarms {
                 continue;
             };
             alarms.holds_from(alarm.at, now);
+            if is_ours.is_some() {
+                alarms.here = is_ours.clone();
+            }
             // Nobody knows whether others have heard of the last ones.
             if is_ours.is_some() && is_near(alarm.at, now, LAST_SECS) {
                 alarms.tell(alarm.clone());
@@ -157,6 +162,7 @@ impl Alarms {
     pub(super) fn rings(&mut self, tried_to: &str, now: u64) -> bool {
         if holds(tried_to) {
             self.holds_from(now, now);
+            self.here = Some(Alarm::new(now, tried_to));
         }
         self.is_news(tried_to, now)
     }
@@ -212,6 +218,11 @@ impl Alarms {
         let event = alarm.event();
         self.heard.insert(alarm);
         Some(event)
+    }
+
+    /// The last one from here, if nobody has looked into it. However long ago it was.
+    pub(super) fn open_here(&self, rules: HoldRules) -> Option<&Alarm> {
+        self.here.as_ref().filter(|a| a.at >= rules.since)
     }
 
     /// Until when administrators can't open a door, if they can't.
@@ -303,6 +314,27 @@ mod tests {
     }
 
     /// If the clock was wrong, nobody waits for years.
+    /// An instance that ends after an alarm stays that way, for its own alarms only.
+    #[test]
+    fn it_stays_open_until_somebody_has_looked_into_it() {
+        let since = |since| HoldRules { secs: 0, since };
+        let is_open = |alarms: &Alarms, from| alarms.open_here(since(from)).cloned();
+        let mut alarms = Alarms::default();
+        assert_eq!(is_open(&alarms, 0), None);
+        alarms.rings("guess a password or code", NOW);
+        assert_eq!(is_open(&alarms, 0), None);
+        alarms.rings("read the keys", NOW);
+        assert_eq!(is_open(&alarms, NOW), Some(alarm(NOW)));
+        assert_eq!(is_open(&alarms, NOW + 1), None);
+
+        let old = Event::new("system", ALARM, Outcome::Denied).detail("tried_to", "read the keys");
+        let year = 365 * 24 * HOUR;
+        let after = Alarms::on_record(&log([(NOW - year, old)]), NOW);
+        assert_eq!(is_open(&after, 0), Some(alarm(NOW - year)));
+        let after = Alarms::on_record(&log([(NOW, alarm(NOW).event())]), NOW);
+        assert_eq!(is_open(&after, 0), None, "that was at another instance");
+    }
+
     #[test]
     fn a_clock_that_was_set_back() {
         let mut alarms = Alarms::default();

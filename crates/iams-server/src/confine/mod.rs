@@ -485,10 +485,15 @@ fn limit_files_and_ports(needs: &Needs) -> Result<Landlock, landlock::RulesetErr
         | AccessFs::MakeReg
         | AccessFs::RemoveFile;
     let ports = needs.connect.iter();
+    let mut scopes = Scope::from_all(abi);
+    if needs.role == Role::Keeper {
+        // See `syscalls`.
+        scopes.remove(Scope::Signal);
+    }
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))?
         .handle_access(AccessNet::from_all(abi))?
-        .scope(Scope::from_all(abi))?
+        .scope(scopes)?
         .create()?
         // Folders that don't exist here are left out.
         .add_rules(path_beneath_rules(&needs.read, read))?

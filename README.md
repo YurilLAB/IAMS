@@ -487,11 +487,12 @@ decoy exactly where a real one used to be, not next to it.
 
 | What has happened | What helps |
 |---|---|
-| Somebody was in the server, but not root on the machine, and `iams audit verify` finds the log complete | [`iams take-back --intruder-since`](#take-back-what-an-intruder-has-left), on the same machine |
+| Somebody was in the server, or had [the machine in front](#give-the-internet-a-machine-of-its-own), but wasn't root on the one with the keys, and `iams audit verify` finds the log complete | [`iams take-back --intruder-since`](#take-back-what-an-intruder-has-left), on the same machine |
 | The machine or its data are gone, and nobody else was in | [`iams backup restore`](#go-on-from-a-backup), on another machine |
-| Somebody was root there, or has changed the audit log | `iams backup restore --intruder-since` on another machine, with a backup from before that time if there is one. They may still have the [master key](#after-a-break-in) |
+| Somebody was root there, or has changed the audit log | [`iams backup restore --new-master-key --intruder-since`](#a-new-master-key-if-somebody-was-root) on another machine, with a backup from before that time if there is one. They have the old key |
+| Everything is clean, but the owner of an account or the last administrator can't get in | [`iams let-in`](#accounts-that-nobody-uses) |
 
-Both go by the same rule. What counts is everything the key keeper has signed since then that may
+`take-back` and `restore` go by the same rule. What counts is everything the key keeper has signed since then that may
 let somebody in, and everything that no audit log knows. `take-back` can ask the log what exactly was
 added, and undoes just that where it can. `restore` switches off the whole account and leaves the
 whole role or application out. It doesn't trust what commands have changed either, since somebody who was root
@@ -568,6 +569,24 @@ alarms_since = "2026-12-28T09:00:00+11:00"   # now
 
 It doesn't stop somebody who never sets off an alarm, so look at `record.signed`
 from before it as well.
+
+If you have several instances, or would rather have no IAMS for a while than one that belongs to
+somebody else, let an instance end after an alarm:
+
+```toml
+[security]
+stop_after_alarm = true
+```
+
+Then the key keeper records the alarm, gives the server no more answers and ends it, so
+the intruder has nobody to ask. The security contacts still get their mail, and other instances
+still hear of it and carry on, with the hold above. This instance doesn't start again, whatever the service
+manager does, until you have set `alarms_since`. Commands work. In a container, start IAMS with
+`--init` for this: the system lets nobody kill the first process there. If the server has [a machine of its
+own](#give-the-internet-a-machine-of-its-own), nobody can end it from here. It ends by itself, but whoever has taken that
+machine over can still show people a page that looks like yours, so take it off the network. Leave this setting off if there is only one
+instance and nobody is there at night: without it, nobody can sign in anywhere until somebody has
+come.
 
 ### Refuse leaked passwords
 
@@ -695,6 +714,7 @@ These limits apply to everybody, including full administrators:
 | `admin_require_passkey` | `false` | The admin API only accepts sign-ins with a passkey |
 | `admin_require_dpop` | `false` | Admin tokens only go to applications with a key of their own |
 | `admin_require_approval` | `false` | What opens a door takes [two administrators](#two-administrators-for-what-opens-doors) |
+| `stop_after_alarm` | `false` | After an [alarm of the key keeper](#after-an-alarm-nobody-new-gets-in), this instance ends, and doesn't start again until you have set `alarms_since`. Needs isolation |
 | `alarm_hold_secs` | 4 hours | For so long after an [alarm of the key keeper](#after-an-alarm-nobody-new-gets-in), no administrator can let anybody in or create anything. 0 for not waiting, at most 7 days |
 | `admin_role_max_hours` | 0 (no limit) | For how long the admin API can make somebody [an administrator](#administrators-for-some-hours) |
 
@@ -1996,6 +2016,8 @@ off people who were there only yesterday.
     everything in the store is signed with another master key. Before, it started, and nobody could sign in.
 70. [`iams take-back`](#take-back-what-an-intruder-has-left) undoes what was changed since a break-in. The audit log
     also has `record.signed` now for what `iams enable-account` does.
+71. [`stop_after_alarm`](#after-an-alarm-nobody-new-gets-in) takes an instance with an alarm out of service. If you switch
+    it on, IAMS also refuses to start if there was one in the past that you haven't looked into, with `alarms_since`.
 
 ### Connect an application
 

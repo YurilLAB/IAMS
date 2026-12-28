@@ -303,6 +303,39 @@ fn each_process_has_only_the_calls_it_uses() {
     });
 }
 
+/// After an alarm, the key keeper ends the server. It can do that to a process that it has a
+/// handle for, and nothing else.
+#[test]
+fn only_the_keeper_can_end_another_process() {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    for needs in all() {
+        let is_keeper = needs.role == Role::Keeper;
+        let mut other = std::process::Command::new("sleep");
+        let mut other = other.arg("60").spawn().unwrap();
+        let Ok(handle) = pidfd_open(Pid::from_child(&other), PidfdFlags::empty()) else {
+            // This kernel has no such handles.
+            other.kill().unwrap();
+            other.wait().unwrap();
+            return;
+        };
+        confined(needs, move || {
+            let send = |signal| Ok(pidfd_send_signal(&handle, signal)?);
+            no_such_call(send(Signal::STOP));
+            no_such_call(send(Signal::TERM));
+            if is_keeper {
+                send(Signal::KILL).unwrap();
+            } else {
+                no_such_call(send(Signal::KILL));
+            }
+        });
+        if !is_keeper {
+            assert!(other.try_wait().unwrap().is_none());
+            other.kill().unwrap();
+        }
+        other.wait().unwrap();
+    }
+}
+
 /// Databases, message queues, the service manager. Landlock doesn't know them.
 #[test]
 fn local_services_are_out_of_reach() {

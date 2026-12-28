@@ -23,6 +23,7 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut, PipeReader, Read, Write};
 use std::mem::MaybeUninit;
+use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -56,6 +57,7 @@ use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
+use rustix::process::{PidfdFlags, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -842,6 +844,32 @@ struct Keeper {
     has_porter: AtomicBool,
     /// For the porter, until that has it.
     mail_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    /// Everything that the server can ask through.
+    lines: Mutex<Vec<UnixStream>>,
+}
+
+/// The process that has started this one.
+struct Server(Option<OwnedFd>);
+
+impl Server {
+    /// Whoever has made this line, if it is still there. If not, this process belongs to
+    /// the service manager by now, which must not be ended. Older systems can't say.
+    fn at_the_other_end_of(line: &UnixStream) -> Self {
+        let server = rustix::net::sockopt::socket_peercred(line).ok();
+        let server = server.map(|s| s.pid);
+        let open = |id| rustix::process::pidfd_open(id, PidfdFlags::empty()).ok();
+        let handle = server.and_then(open);
+        // Asked now, because then nobody else can have had its number when it was opened.
+        Self(handle.filter(|_| rustix::process::getppid() == server))
+    }
+
+    /// Whoever has taken it over would go on answering people in its place. In a
+    /// container where it is the first process, the system doesn't let anybody do this.
+    fn end(&self) {
+        if let Some(server) = &self.0 {
+            let _ = rustix::process::pidfd_send_signal(server, Signal::KILL);
+        }
+    }
 }
 
 /// Whether the server is on another machine, and has been let in.
@@ -865,6 +893,7 @@ pub fn run() -> Result<(), String> {
     let line = |fd: io::Result<OwnedFd>| fd.map(UnixStream::from).map_err(text);
     let mut keys = line(io::stdin().as_fd().try_clone_to_owned())?;
     let mut log = line(io::stdout().as_fd().try_clone_to_owned())?;
+    let server = Server::at_the_other_end_of(&keys);
     let (settings, around) = match receive(&mut keys) {
         Ok(Some(Question::Start(settings, around))) => (settings, around),
         _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
@@ -915,6 +944,10 @@ pub fn run() -> Result<(), String> {
             drop((done, finished));
         })
         .map_err(text)?;
+    for line in [&keys, &log] {
+        let line = line.try_clone().map_err(text)?;
+        keeper.lines.lock().push(line);
+    }
     let for_log = keeper.clone();
     let log = std::thread::Builder::new()
         .name("keeper-log".into())
@@ -927,12 +960,14 @@ pub fn run() -> Result<(), String> {
         None => None,
     };
     if let Some(mut line) = of_the_back.map(UnixStream::from) {
+        keeper.lines.lock().push(line.try_clone().map_err(text)?);
         let keeper = keeper.clone();
         std::thread::Builder::new()
             .name("keeper-back".into())
             .spawn(move || {
                 while let Ok(Some(question)) = receive(&mut line) {
-                    if send(&mut line, &keeper.answer_back(question)).is_err() {
+                    let answer = keeper.answer_back(question);
+                    if keeper.hangs_up() || send(&mut line, &answer).is_err() {
                         break;
                     }
                 }
@@ -940,6 +975,7 @@ pub fn run() -> Result<(), String> {
             .map_err(text)?;
     }
     for mut line in passed.map(UnixStream::from) {
+        keeper.lines.lock().push(line.try_clone().map_err(text)?);
         let keeper = keeper.clone();
         std::thread::Builder::new()
             .name("keeper-password".into())
@@ -950,12 +986,26 @@ pub fn run() -> Result<(), String> {
     let _ = log.join();
     // Nobody else is left to tell. This is what a crash looks like, and also
     // what is left of an intruder who ran into the limits of the server.
-    let crashed = !keeper.closed.load(Ordering::SeqCst);
-    let recorded = if crashed {
-        keeper.record_stop(Outcome::Failure, "crashed or was killed", SystemClock.now())
+    let stopped = keeper.hangs_up();
+    let crashed = !stopped && !keeper.closed.load(Ordering::SeqCst);
+    let how = if stopped {
+        "stopped after an alarm"
+    } else {
+        "crashed or was killed"
+    };
+    let recorded = if stopped || crashed {
+        keeper.record_stop(Outcome::Failure, how, SystemClock.now())
     } else {
         Ok(())
     };
+    if stopped {
+        tracing::error!(
+            "IAMS ends because of this alarm, and doesn't start again until somebody has looked \
+             into it and set security.alarms_since"
+        );
+        // The real one would end by itself.
+        server.end();
+    }
     // It may have mail to send, and says what becomes of it.
     if let Some(porter) = porter_ended {
         let _ = porter.recv_timeout(PORTER_ENDS_WITHIN);
@@ -1009,7 +1059,10 @@ fn listen_to_porter(
         .name("keeper-porter".into())
         .spawn(move || {
             while let Ok(Some(question)) = receive(&mut line) {
-                if send(&mut line, &keeper.answer_porter(question)).is_err() {
+                let answer = keeper.answer_porter(question);
+                // It goes on: it still has mail to send, and others to tell.
+                keeper.hangs_up();
+                if send(&mut line, &answer).is_err() {
                     break;
                 }
             }
@@ -1029,7 +1082,20 @@ impl Keeper {
             front: Front::default(),
             has_porter: AtomicBool::new(false),
             mail_key: Mutex::default(),
+            lines: Mutex::default(),
         })
+    }
+
+    /// After an alarm, the server gets no more answers, if the settings say so.
+    /// Whether that is so.
+    fn hangs_up(&self) -> bool {
+        if self.authority.must_stop().is_none() {
+            return false;
+        }
+        for line in self.lines.lock().drain(..) {
+            let _ = line.shutdown(Shutdown::Both);
+        }
+        true
     }
 
     /// Only the porter gets to read the codes in e-mails, and what the security
@@ -1062,6 +1128,9 @@ impl Keeper {
                 // Anything unreadable ends the conversation, and with it the server.
                 _ => break,
             };
+            if self.hangs_up() {
+                break;
+            }
             if self.has_porter.load(Ordering::SeqCst) {
                 // Whoever has caused an alarm shouldn't get any further before it is gone.
                 self.authority.let_alarms_go_first();
@@ -1530,6 +1599,61 @@ mod tests {
             assert!(matches!(k.answer_back(question), Answer::Refused));
         }
         assert_eq!(alarms(&dir), ["do more than pass on questions"]);
+    }
+
+    /// This process has made the line, and has not started itself.
+    #[test]
+    fn it_ends_nobody_but_the_server() {
+        let (line, _other) = UnixStream::pair().unwrap();
+        assert!(Server::at_the_other_end_of(&line).0.is_none());
+    }
+
+    /// If the settings say so, the server gets no answer after an alarm, whoever has raised
+    /// it. The porter does: it has mail to send, and other instances to tell.
+    #[test]
+    fn after_an_alarm_only_the_porter_gets_answers() {
+        for stops in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = ProviderConfig::new(ISSUER);
+            config.stop_after_alarm = stops;
+            let settings = KeySettings {
+                rules: Rules::new(&config, false, None),
+                ..settings(&dir)
+            };
+            let keeper = Arc::new(Keeper::open(settings).unwrap());
+            keeper.expect_porter();
+            let (mut server, line) = UnixStream::pair().unwrap();
+            keeper.lines.lock().push(line.try_clone().unwrap());
+            let for_server = keeper.clone();
+            let served = std::thread::spawn(move || for_server.serve(&mut { line }));
+            let (mut porter, line) = UnixStream::pair().unwrap();
+            let (output, _open) = io::pipe().unwrap();
+            let log = tempfile::tempfile().unwrap();
+            let _ended = listen_to_porter(&keeper, output, line, log).unwrap();
+
+            let ask = |line: &mut UnixStream, question: Question| {
+                send(line, &question).ok()?;
+                receive::<Answer>(line).ok()?
+            };
+            let note = || Question::Record(Event::new("system", "a.note", Outcome::Failure));
+            assert!(ask(&mut server, note()).is_some());
+            let (mut idle, line) = UnixStream::pair().unwrap();
+            keeper.lines.lock().push(line.try_clone().unwrap());
+            idle.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let alarm = Question::Alarm("do something else".into());
+            assert!(matches!(ask(&mut porter, alarm), Some(Answer::Goodbye)));
+            assert_eq!(alarms(&dir), ["do something else"]);
+            // Whoever waits in there without a question hears of it as well.
+            assert_eq!(idle.read(&mut [0]).is_ok_and(|n| n == 0), stops);
+            assert_eq!(ask(&mut server, note()).is_none(), stops);
+            for _ in 0..2 {
+                let notices = ask(&mut porter, Question::Notices);
+                assert!(matches!(notices, Some(Answer::Notices(_))));
+            }
+            drop(server);
+            served.join().unwrap();
+        }
     }
 
     /// It could say something else, or use up the only comparison there is.

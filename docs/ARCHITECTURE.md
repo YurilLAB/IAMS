@@ -72,6 +72,12 @@ The keeper (`iams-server/src/keeper.rs`) doesn't trust the server:
   `alarm_hold_secs` have passed. It checks everything else first, so nobody hears of the hold
   who couldn't make the change anyway. When it starts, it takes the last alarm from the audit log. With several instances,
   alarms go along with the messages between the keepers, one a minute at most.
+- With `stop_after_alarm`, the keeper shuts its lines to the server before it answers the question that
+  set off the alarm, records `system.stop`, and kills the server: it opened a handle (pidfd) for that before
+  it was confined, and may send nothing but this signal, to nobody else. The porter notices that the server is gone,
+  and has some seconds for the last mail and the message to other instances. With `[back]`, the "server" here is the
+  process at the end of the line to the other machine, whose server ends when it hears nothing more (exit code 3). At the next start, `open_keys` finds the
+  alarm in the audit log and refuses, except for commands.
 - What no honest server asks for is an alarm (`Refusal::Forbidden`). An honest one is a moment
   behind, though: it looks at an account, and when the keeper does, a role has ended, an
   authenticator app begins to count, or somebody else has changed the same thing. The keeper then

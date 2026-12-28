@@ -93,7 +93,8 @@ property ships with a test proving it.
   the server can change it, encrypted, in a Merkle tree with signed states, and notices silence.
 - **v0.3, a machine for the internet**: the server can run where there is no key and no password at all,
   connected to the rest by one key at each end.
-- **v0.3, after a break-in**: a command lists what was changed since then, and undoes it.
+- **v0.3, after a break-in**: a command lists what was changed since then, and undoes it. An
+  instance that has had an alarm can take itself out of service.
 
 ## Next, in this order
 

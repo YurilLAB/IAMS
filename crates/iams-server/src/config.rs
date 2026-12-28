@@ -529,6 +529,10 @@ pub struct SecurityConfig {
     /// has looked into them.
     #[serde(deserialize_with = "moment")]
     pub alarms_since: u64,
+    /// After an alarm of the key keeper, this instance ends, and doesn't start again
+    /// until `alarms_since` is later. For those with several instances, or who would
+    /// rather have none than one that belongs to somebody else.
+    pub stop_after_alarm: bool,
     /// Accounts that nobody has used for this many days are switched off (0:
     /// never), except for those kept for emergencies.
     pub unused_accounts_days: u32,
@@ -600,6 +604,7 @@ impl Default for SecurityConfig {
             sign_ins_since: 0,
             alarm_hold_secs: 4 * 3600,
             alarms_since: 0,
+            stop_after_alarm: false,
             unused_accounts_days: 45,
             passkeys: PasskeyPolicy::Offer,
             password_min_length: 12,
@@ -1371,6 +1376,10 @@ impl Config {
         if s.alarm_hold_secs > LONGEST_HOLD_SECS {
             return bad("security.alarm_hold_secs must be at most 7 days");
         }
+        if s.stop_after_alarm && self.server.isolation == Isolation::Off {
+            // The keeper would have to stop itself.
+            return bad("security.stop_after_alarm doesn't work with server.isolation = \"off\"");
+        }
         if s.unused_accounts_days != 0 && !(14..=3650).contains(&s.unused_accounts_days) {
             // People are warned a week before.
             return bad(
@@ -2010,6 +2019,14 @@ mod tests {
         let e = with("alarms_since = \"2999-01-01T00:00:00Z\"").unwrap_err();
         assert!(e.to_string().contains("future"), "{e}");
         assert!(with("alarms_since = \"now\"").is_err());
+        let s = with("stop_after_alarm = true").unwrap().security;
+        assert!(s.stop_after_alarm && !SecurityConfig::default().stop_after_alarm);
+        // Nobody else would be there to end it.
+        let alone = MIN.replacen("[server]", "[server]\nisolation = \"off\"", 1);
+        for (line, ok) in [("", true), ("stop_after_alarm = true", false)] {
+            let parsed = Config::parse(&format!("{alone}\n[security]\n{line}"));
+            assert_eq!(parsed.is_ok(), ok, "{line}");
+        }
     }
 
     #[test]

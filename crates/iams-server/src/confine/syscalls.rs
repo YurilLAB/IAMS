@@ -275,6 +275,10 @@ fn conditional(rules: &mut Rules, needs: &Needs) -> Result<(), BackendError> {
     when(rules, libc::SYS_prlimit64, [c.is_null()])?;
 
     if needs.role == Role::Keeper {
+        // It can end the server after an alarm, and nobody else: the server is the only
+        // process that it has a handle for.
+        let end = i64::from(libc::SIGKILL);
+        when(rules, libc::SYS_pidfd_send_signal, [b.is(end)])?;
         return Ok(());
     }
 

@@ -674,6 +674,12 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                     date("hold_until"),
                 );
             }
+            if record.details.contains_key("then") {
+                text += " This instance has stopped, and doesn't start again until you have set \
+                         alarms_since. Other instances go on. If its server has a machine of its \
+                         own, take that off the network: whoever is in there can still show \
+                         people a page that looks like yours.";
+            }
             text
         }
         ALARM_ELSEWHERE => format!(
@@ -1173,6 +1179,11 @@ mod tests {
         let (_, text) = in_words(after([alarm(ALARM)]));
         assert!(
             !text.contains("Until") && !text.contains("alarms_since"),
+            "{text}"
+        );
+        let (_, text) = in_words(after([alarm(ALARM).detail("then", "stopped")]));
+        assert!(
+            text.contains("has stopped") && text.contains("alarms_since"),
             "{text}"
         );
         // This one is all right.

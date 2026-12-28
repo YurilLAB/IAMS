@@ -271,6 +271,8 @@ most, so one entry can stand for many attempts.
 For 4 hours after an alarm (`alarm_hold_secs`), the keeper signs nothing that would let somebody in, for
 no administrator and at no instance, however many sign-ins of administrators the
 intruder has caught. The kinds of alarm that can have another reason are left out (see below).
+With `stop_after_alarm`, the instance ends instead: the keeper hangs up on the server and kills it,
+and doesn't answer the next one either until somebody has looked into it.
 
 **What they do get**, for as long as they are inside:
 
@@ -582,6 +584,13 @@ Tracked in the roadmap:
   whose that is. And it does not notice a record with an old date and an old serial number that somebody has
   signed with a copy of the master key. What was changed with commands on the machine counts as in
   order: a server that was taken over can't start any.
+- **`stop_after_alarm` lets an intruder in the server end that instance.** They can keep it from answering
+  anybody anyway, but this lasts until somebody comes. If all instances have the same hole, they
+  can end one after the other. Whoever can write to the database can bring that about as well, at
+  each instance that comes across what they have changed. In a container where the server is the first process, the
+  system doesn't let the keeper kill it. The real one ends by itself; an intruder could stay and answer
+  people, but has neither the keeper nor the porter any more, so nobody can sign in there. The same goes for a
+  server on a machine of its own, which the keeper can't reach.
 - **The hold can be brought about and kept up by an intruder.** Then no administrator can let
   anybody in until the server is clean, at any instance. Signing in, disabling
   and signing out are not affected. Another instance hears of the alarm within some seconds, by way of the

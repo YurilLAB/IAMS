@@ -5884,3 +5884,217 @@ fn taking_back_goes_for_every_instance() {
         assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
     }
 }
+
+/// Whoever has taken over the server and doesn't leave when it should. This is not a test:
+/// [`whoever_has_taken_over_the_server_is_thrown_out`] runs it in a process of its own.
+#[test]
+fn in_the_place_of_the_server() {
+    use rustix::net::{
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg as send_with_files,
+    };
+    let Ok(settings) = std::env::var("IN_THE_PLACE_OF_THE_SERVER") else {
+        return;
+    };
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    let (mut keys, stdin) = UnixStream::pair().unwrap();
+    let (mut log, stdout) = UnixStream::pair().unwrap();
+    let mut keeper = Command::new(std::env::var("IAMS").unwrap());
+    let ends = [stdin, stdout].map(OwnedFd::from);
+    let [stdin, stdout] = ends;
+    let keeper = keeper.arg("keeper").stdin(stdin).stdout(stdout);
+    let mut keeper = keeper.spawn().unwrap();
+    let say = |to: &mut UnixStream, what: Value| {
+        let json = what.to_string();
+        let len = u32::try_from(json.len()).unwrap().to_le_bytes();
+        to.write_all(&[&len, json.as_bytes()].concat()).unwrap();
+    };
+    // Nothing if it has hung up.
+    let hear = |from: &mut UnixStream| {
+        let mut len = [0; 4];
+        from.read_exact(&mut len).ok()?;
+        let mut json = vec![0; u32::from_le_bytes(len) as usize];
+        from.read_exact(&mut json).ok()?;
+        Some(String::from_utf8(json).unwrap())
+    };
+    for line in [&keys, &log] {
+        // If it says nothing at all, this is not for somebody else to find.
+        line.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+    }
+    let around = json!({ "porter": false, "front": false });
+    say(&mut keys, json!({ "Start": [settings, around] }));
+    let (output, _ours) = std::io::pipe().unwrap();
+    let (done, _until_then) = UnixStream::pair().unwrap();
+    let (mut password, theirs) = UnixStream::pair().unwrap();
+    let files = [output.into(), done.into(), theirs.into()].map(|f: OwnedFd| f);
+    let files = files.each_ref().map(std::os::fd::AsFd::as_fd);
+    let message = SendAncillaryMessage::ScmRights(&files);
+    let mut space = vec![std::mem::MaybeUninit::uninit(); message.size()];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(message));
+    let byte = [std::io::IoSlice::new(&[0])];
+    send_with_files(&keys, &byte, &mut control, SendFlags::empty()).unwrap();
+    assert!(hear(&mut keys).unwrap().contains("Started"));
+
+    let event = |action: &str, outcome| json!({ "Record": Event::new("system", action, outcome) });
+    say(&mut log, event("system.start", Outcome::Success));
+    assert!(hear(&mut log).unwrap().contains("Recorded"));
+    let told = std::env::var("WHAT_BECAME_OF_IT").unwrap();
+    say(&mut log, event("decoy.used", Outcome::Denied));
+    let answers = [&mut log, &mut keys, &mut password].map(|line| hear(line).is_some());
+    fs::write(told, format!("{answers:?}")).unwrap();
+    // It goes on answering people.
+    std::thread::sleep(Duration::from_secs(60));
+    let _ = keeper.wait();
+}
+
+#[test]
+fn whoever_has_taken_over_the_server_is_thrown_out() {
+    use iams_server::config::Config;
+    use iams_server::runtime::KeySettings;
+    use std::os::unix::process::ExitStatusExt;
+    let mut site = Site::new("", &format!("{QUICK}\nstop_after_alarm = true"));
+    site.start().stop();
+    let mut cfg = Config::load(&site.path("iams.toml")).unwrap();
+    cfg.server.data_dir = site.data();
+    let settings = KeySettings::new(&cfg, MasterKeyFrom::Folder, std::num::NonZeroUsize::MIN);
+    let told = site.path("told");
+    // The test itself may be somewhere that only root can go.
+    let program = site.path("intruder");
+    let this = std::env::current_exe().unwrap();
+    fs::hard_link(&this, &program)
+        .or_else(|_| fs::copy(&this, &program).map(drop))
+        .unwrap();
+    let mut intruder = Command::new(&program);
+    intruder
+        .args(["--exact", "in_the_place_of_the_server", "--nocapture"])
+        .env("IN_THE_PLACE_OF_THE_SERVER", json!(settings).to_string())
+        .env("WHAT_BECAME_OF_IT", &told)
+        .env("IAMS", env!("CARGO_BIN_EXE_iams"));
+    if root() {
+        intruder.env("IAMS", site.path("iams"));
+        intruder.uid(ORDINARY_USER).gid(ORDINARY_USER);
+    }
+    let mut intruder = intruder.spawn().unwrap();
+    let ended = wait_for("the end of the intruder", || intruder.try_wait().unwrap());
+    assert_eq!(ended.signal(), Some(9), "{ended:?}");
+    // It may have been too late to write that down.
+    let told = fs::read_to_string(told).unwrap_or_default();
+    assert!(told.is_empty() || told == "[false, false, false]", "{told}");
+    let last = wait_for("record", || {
+        site.events().pop().filter(|e| e["action"] == "system.stop")
+    });
+    assert_eq!(last["details"]["how"], "stopped after an alarm");
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 1);
+
+    // Until somebody has looked into it, it stays that way.
+    for _ in 0..2 {
+        let mut running = site.launch();
+        assert!(!running.ended().success());
+        let log = running.log();
+        assert!(log.contains("tried to record what did not happen"), "{log}");
+        assert!(log.contains("alarms_since"), "{log}");
+    }
+    let (ok, said) = site.run(&["take-back", "--intruder-since", "2026-01-01T00:00:00Z"]);
+    assert!(
+        ok && said.contains("tried to record what did not"),
+        "{said}"
+    );
+    let since = from_now_on();
+    site.sections = format!("{QUICK}\nstop_after_alarm = true\nalarms_since = \"{since}\"");
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    running.stop();
+}
+
+/// Somebody can write to the database, and an instance has come across it.
+#[test]
+fn an_instance_with_an_alarm_ends_and_the_other_goes_on() {
+    one_ends_after_an_alarm(|_| ());
+}
+
+/// There is nobody to kill on that machine, but it can't ask for anything any more.
+#[test]
+fn an_alarm_ends_the_instance_of_a_front_too() {
+    one_ends_after_an_alarm(Site::split);
+}
+
+fn one_ends_after_an_alarm(change: impl FnOnce(&mut Site)) {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (smtp, inbox) = mail_server();
+    let schema = format!("iso{}", unique());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n\
+         admin_require_approval = true\nstop_after_alarm = true\n\
+         {}security_contacts = [\"it@acme.example\"]\n",
+        email(smtp)
+    );
+    let mut one = with_helen(&sections);
+    one.more += &format!(
+        "[[tenants.users]]\nusername = \"greg\"\nemail = \"greg@acme.example\"\n\
+         password_hash = {}\nroles = [\"staff\"]\n",
+        plain_hash(PASSWORD)
+    );
+    one.env.insert("DB".into(), url.clone());
+    change(&mut one);
+    let mut first = one.start();
+    let mut two = another_one(&one, &sections);
+    two.more.clone_from(&one.more);
+    let second = two.start();
+    let bob = create_as_helen(&one, "bob").json()["id"].clone();
+    let path = format!("/users/{}/email", bob.as_str().unwrap());
+    let address = json!({ "email": "bob@example.com" });
+    let asked = as_helen(&one, "users", "PUT", &path, &address);
+    assert!(asked.head.starts_with("http/1.1 202"), "{}", asked.head);
+    let request = asked.json()["request"]["id"].clone();
+    let changed = format!(
+        "UPDATE {schema}.change_requests SET data = jsonb_set(data, '{{sealed}}', '\"made up\"')"
+    );
+    if let Err(e) = sql(&url, &changed) {
+        eprintln!("note: skipped, {e}");
+        return;
+    }
+    let greg = one.sign_in_to("console", "iams:admin:users", "greg", PASSWORD, None);
+    let headers = format!("authorization: Bearer {}\r\n", greg.unwrap());
+    let path = format!("/admin/v1/approvals/{}/approve", request.as_str().unwrap());
+    let mut stream = TcpStream::connect(("127.0.0.1", one.port)).unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nhost: localhost\r\n{headers}content-length: 0\r\n\r\n"
+    )
+    .unwrap();
+    assert!(!first.ended().success());
+    if let Some(mut front) = first.front.take() {
+        assert_eq!(front.ended().code(), Some(3), "{}", front.log());
+    }
+    let last = wait_for("record", || {
+        one.events().pop().filter(|e| e["action"] == "system.stop")
+    });
+    assert_eq!(last["details"]["how"], "stopped after an alarm");
+
+    // The other one hears of it and lets nobody new in, but works.
+    wait_for("word of it", || {
+        (two.count("system.keeper_alarm_elsewhere", "denied") == 1).then_some(())
+    });
+    two.sign_in(PASSWORD, None).unwrap();
+    let refused = create_as_helen(&two, "eve");
+    assert_eq!(refused.json()["error"], "on_hold", "{}", refused.body);
+    wait_for("mail", || {
+        let inbox = inbox.lock().unwrap();
+        let mail = inbox.iter().map(|m| m.replace("=\n", ""));
+        let mut about = mail.filter(|m| m.contains("This instance has stopped"));
+        about.next()
+    });
+    let mut again = one.launch();
+    assert!(!again.ended().success());
+    assert!(
+        again.log().contains("there was an alarm on"),
+        "{}",
+        again.log()
+    );
+    second.stop();
+}

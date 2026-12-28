@@ -122,6 +122,8 @@ pub struct Rules {
     session_same_network: bool,
     /// See [`ProviderConfig::alarm_hold`] and [`ProviderConfig::alarms_since`].
     hold: HoldRules,
+    /// See [`ProviderConfig::stop_after_alarm`].
+    stop_after_alarm: bool,
 }
 
 impl Rules {
@@ -171,6 +173,7 @@ impl Rules {
                 secs: config.alarm_hold.min(LONGEST_HOLD_SECS),
                 since: config.alarms_since,
             },
+            stop_after_alarm: config.stop_after_alarm,
         }
     }
 
@@ -1006,6 +1009,9 @@ impl LocalAuthority {
         if let Some(until) = self.held_until() {
             event = event.detail("hold_until", until);
         }
+        if self.must_stop().is_some() {
+            event = event.detail("then", "stopped");
+        }
         let recorded = self.audit.record(self.now(), event);
         let alarm = match &recorded {
             Ok(record) => {
@@ -1031,6 +1037,18 @@ impl LocalAuthority {
     /// Whether it is time to record this, which happens next.
     fn is_news(&self, what: &str) -> bool {
         self.memory.lock().alarms.is_news(what, self.now())
+    }
+
+    /// Whether there was an alarm here that nobody has looked into, and the settings say
+    /// that IAMS ends then: when that was, and what somebody has tried.
+    pub fn must_stop(&self) -> Option<(u64, String)> {
+        let (hold, stops) = {
+            let rules = self.rules.read();
+            (rules.hold, rules.stop_after_alarm)
+        };
+        let memory = self.memory.lock();
+        let alarm = memory.alarms.open_here(hold).filter(|_| stops);
+        alarm.map(|a| (a.at, a.tried_to.clone()))
     }
 
     /// Until when there are things that no administrator can do, because of an

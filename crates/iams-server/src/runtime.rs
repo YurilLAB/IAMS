@@ -395,6 +395,17 @@ pub fn open_restored_keys(
         authority = authority.with_collector(sender, needed);
     }
     let authority = Arc::new(authority);
+    // Commands have to work: that is how somebody looks into it.
+    if settings.may_make_keys
+        && let Some((at, tried_to)) = authority.must_stop()
+    {
+        return Err(StartupError::Other(format!(
+            "there was an alarm on {}: the server tried to {tried_to}. IAMS doesn't start until you \
+             have looked into it and set security.alarms_since to a later time (see \"After a \
+             break-in\" in the README)",
+            when::describe(at, &TimeZone::UTC)
+        )));
+    }
     let held = Held {
         keys,
         records,
@@ -521,6 +532,7 @@ fn provider_config(cfg: &Config) -> ProviderConfig {
     pc.new_method_wait = sec.new_sign_in_method_wait_secs;
     pc.alarm_hold = sec.alarm_hold_secs;
     pc.alarms_since = sec.alarms_since;
+    pc.stop_after_alarm = sec.stop_after_alarm;
     pc.attack_accounts = sec.attack_accounts;
     pc.network_tries_per_minute = network_tries(sec.rate_limit_per_minute);
     pc.sign_ins_since = sec.sign_ins_since;

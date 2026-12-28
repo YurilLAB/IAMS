@@ -94,7 +94,11 @@ const KEPT: &[(&str, &[&str])] = &[
     ),
     (
         "security",
-        &["breached_passwords_url", "breached_passwords_file"],
+        &[
+            "breached_passwords_url",
+            "breached_passwords_file",
+            "stop_after_alarm",
+        ],
     ),
     (
         "storage",

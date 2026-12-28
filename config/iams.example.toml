@@ -130,6 +130,9 @@ bait = false
 # always. 0: don't wait. See "After an alarm, nobody new gets in" in the
 # README.
 alarm_hold_secs = 14400
+# End this instance after such an alarm, until you have looked into it. For those with several
+# instances: the others carry on.
+stop_after_alarm = false
 # Alarms from before this moment have been looked into and hold nothing up any more.
 # alarms_since = "2026-12-28T09:00:00+11:00"
 # Passkeys can't be phished. "offer": suggest one after sign-in (default);

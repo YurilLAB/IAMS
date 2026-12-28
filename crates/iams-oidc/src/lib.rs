@@ -216,6 +216,9 @@ pub struct ProviderConfig {
     pub alarm_hold: u64,
     /// Alarms from before this Unix time have been looked into and hold nothing up.
     pub alarms_since: u64,
+    /// After an alarm of the authority in this instance, it ends, and doesn't start
+    /// again until somebody has looked into it.
+    pub stop_after_alarm: bool,
     /// TOTP parameters.
     pub totp: TotpConfig,
     /// Passkey enrolment.
@@ -283,6 +286,7 @@ impl ProviderConfig {
             new_method_wait: 24 * 60 * 60,
             alarm_hold: 0,
             alarms_since: 0,
+            stop_after_alarm: false,
             totp: TotpConfig::default(),
             passkeys: PasskeyPolicy::default(),
             sign_in_alerts: SignInAlerts::default(),
