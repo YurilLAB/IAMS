@@ -138,7 +138,7 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       # Long enough to see that the targets still work, and find what is easy.
       - run: |
-          for target in fields tokens passkeys pages; do
+          for target in fields scim tokens passkeys pages; do
             words=fuzz/seeds/$target.words
             mkdir -p fuzz/corpus/$target
             cargo fuzz run --sanitizer none $target fuzz/corpus/$target fuzz/seeds/$target -- \
