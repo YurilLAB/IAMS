@@ -113,11 +113,13 @@ mod tests {
         assert_eq!(said(&mine, &[]), nothing);
         assert_eq!(said(&mine, &[kept(end, 50), kept(other, 60)]), nothing);
         assert_eq!(said(&[], &[]), nothing, "the first start of all");
+        // Another instance has begun its log in the same second, and is further.
+        let (_, twin) = log("mine", 20);
+        assert_eq!(said(&mine, &[kept(end, 50), kept(twin, 60)]), nothing);
 
         let cut = ["system.audit_log_cut shorter 10 9"];
         assert_eq!(said(&mine[..9], &[kept(end, 50)]), cut);
-        let (mut again, _) = log("mine", 5);
-        again.truncate(5);
+        let mut again = mine[..5].to_vec();
         again.extend(log("something else", 10).0.split_off(5));
         let rewritten = ["system.audit_log_cut rewritten 10 10"];
         assert_eq!(said(&again, &[kept(other, 60), kept(end, 50)]), rewritten);

@@ -1668,6 +1668,11 @@ off people who were there only yesterday.
     about that, look at the accounts and roles before the update (`GET /admin/v1/users` and
     `GET /admin/v1/roles`): is there anybody you don't know, or an administrator who shouldn't be one?
     The `security_contacts` hear of `iams enable-account` from now on.
+66. A new audit log has a random `log_id` in its first record. Until now, two instances that were started for the first
+    time in the same second could have logs that begin alike. Then one of them reported that its log had been cut off
+    (`system.audit_log_cut`) although nobody had touched it, and it wasn't noticed if the other one's really was. Logs
+    that there are already stay as they are. If two of yours have the same first line, stop one of the two instances,
+    move its log away and start it again.
 
 ### Connect an application
 

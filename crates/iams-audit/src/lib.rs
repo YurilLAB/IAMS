@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iams_crypto::hash::{ct_eq, hmac_sha256};
+use iams_crypto::random;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -34,6 +35,8 @@ pub use notable::{Bundle, Happened, MOST_ADDRESSES, MOST_DIFFERENT};
 
 /// MAC value that the first record links to.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// A detail of the first record, so that no two logs begin alike.
+const LOG_ID: &str = "log_id";
 const DOMAIN: &[u8] = b"iams-audit-v1\n";
 
 /// Result of the audited action.
@@ -435,6 +438,11 @@ impl Here {
             prev: state.last_mac.clone(),
             mac: String::new(),
         };
+        if record.seq == 0 {
+            // Another instance may begin its log in the same second, with the same key.
+            let id = || hex(&*random::bytes::<8>());
+            record.details.entry(LOG_ID.into()).or_insert_with(id);
+        }
         record.mac = record.compute_mac(&*self.key);
         state.sink.write(&record)?;
         state.next_seq += 1;
@@ -759,6 +767,18 @@ mod tests {
         }
     }
 
+    /// Two instances with the same `master.key` may start in the same second.
+    #[test]
+    fn logs_that_begin_alike_are_not_the_same() {
+        let begin = || {
+            let log = AuditLog::new([1; 32], Box::new(Arc::new(MemorySink::default())), None);
+            log.record(1, Event::new("system", "system.start", Outcome::Success))
+                .unwrap();
+            log.end().unwrap().log()
+        };
+        assert_ne!(begin(), begin());
+    }
+
     #[test]
     fn records_for_other_instances_are_kept_until_somebody_asks() {
         let log = AuditLog::new(KEY, Box::new(MemorySink::default()), None).sharing(&["fire"]);
@@ -1045,13 +1065,14 @@ mod tests {
     fn a_log_goes_on_when_there_is_space_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
+        let first = sample_log(1).remove(0);
         let second = |actor: &str| {
             let sink = Arc::new(MemorySink::default());
-            let log = AuditLog::new(KEY, Box::new(sink), sample_log(1).last());
+            let log = AuditLog::new(KEY, Box::new(sink), Some(&first));
             log.record(9, Event::new(actor, "x", Outcome::Success))
                 .unwrap()
         };
-        let (first, failed, next) = (sample_log(1).remove(0), second("a"), second("b"));
+        let (failed, next) = (second("a"), second("b"));
         let mut line = serde_json::to_vec(&failed).unwrap();
         line.push(b'\n');
         for end in 1..=line.len() {

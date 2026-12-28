@@ -833,7 +833,8 @@ writes `system.signing_agent_lost` into the audit log and ends, and IAMS with it
 ## Where the audit log ends
 
 A chain without its last records is still a chain. `iams_audit::End` is what others need to notice
-that: which log it is (the start of the first MAC), how many records it has, and 128 bits of the last MAC.
+that: which log it is (the start of the first MAC; the first record has a random `log_id`, or two instances that
+start in the same second would have the same), how many records it has, and 128 bits of the last MAC.
 It says nothing about what is in the log, so anybody may have it.
 
 - The key keeper hands it out, to the porter only: the server could say something else. For the store it
