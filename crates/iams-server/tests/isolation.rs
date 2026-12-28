@@ -1060,7 +1060,8 @@ impl Collector {
 /// End it as service managers do.
 fn end(mut running: Running) {
     running.signal("-TERM");
-    assert!(running.ended().success(), "{}", running.log());
+    let (ended, log) = (running.ended(), running.log());
+    assert!(ended.success() && !log.contains("ERROR"), "{log}");
 }
 
 #[test]

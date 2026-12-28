@@ -84,6 +84,8 @@ const SERVER: &[i64] = &[
 /// Making connections, and opening files, which Landlock or `own_root` limits
 /// further.
 const PORTER: &[i64] = &[
+    // For the collector, which lets go of its files at the end. Closing them does the same.
+    libc::SYS_flock,
     libc::SYS_connect,
     libc::SYS_faccessat,
     libc::SYS_faccessat2,
