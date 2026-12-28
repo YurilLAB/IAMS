@@ -518,7 +518,7 @@ impl Store for PostgresStore {
     }
 
     async fn list_tenants(&self) -> Result<Vec<Tenant>, StoreError> {
-        query("SELECT data FROM tenants ORDER BY slug")
+        query(r#"SELECT data FROM tenants ORDER BY slug COLLATE "C""#)
             .fetch_all(&self.pool)
             .await
             .map_err(db)?
@@ -675,14 +675,16 @@ impl Store for PostgresStore {
     }
 
     async fn list_users(&self, tenant: TenantId) -> Result<Vec<User>, StoreError> {
-        query("SELECT data, version FROM users WHERE tenant_id = $1 ORDER BY username")
-            .bind(tenant.0)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db)?
-            .iter()
-            .map(Self::user_from)
-            .collect()
+        query(
+            r#"SELECT data, version FROM users WHERE tenant_id = $1 ORDER BY username COLLATE "C""#,
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(Self::user_from)
+        .collect()
     }
 
     async fn find_users(
@@ -809,7 +811,7 @@ impl Store for PostgresStore {
     }
 
     async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {
-        query("SELECT data FROM roles WHERE tenant_id = $1 ORDER BY name")
+        query(r#"SELECT data FROM roles WHERE tenant_id = $1 ORDER BY name COLLATE "C""#)
             .bind(tenant.0)
             .fetch_all(&self.pool)
             .await
@@ -864,7 +866,7 @@ impl Store for PostgresStore {
     }
 
     async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError> {
-        query("SELECT data FROM clients WHERE tenant_id = $1 ORDER BY client_id")
+        query(r#"SELECT data FROM clients WHERE tenant_id = $1 ORDER BY client_id COLLATE "C""#)
             .bind(tenant.0)
             .fetch_all(&self.pool)
             .await
