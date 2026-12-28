@@ -18,7 +18,8 @@ use iams_core::UserId;
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
     ALARM_ELSEWHERE, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
-    AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COUNTS, LONG_SILENCE,
+    AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
+    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS, LONG_SILENCE,
     MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
     SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
 };
@@ -108,9 +109,10 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 38] = [
+const BY_WEIGHT: [&str; 42] = [
     "attack.ended",
     "bait",
+    AUDIT_LOG_OUTSIDE_AGAIN,
     "auth.held_back",
     "admin.approval_refused",
     APPLICATION_ACCESS,
@@ -131,6 +133,7 @@ const BY_WEIGHT: [&str; 38] = [
     BACKUP_OVERDUE,
     LONG_SILENCE,
     ACCOUNT_ENABLED,
+    AUDIT_LOG_NOT_OUTSIDE,
     "system.records_signed",
     AUDIT_LOG_BEGUN,
     BACKUP_RESTORED,
@@ -143,7 +146,9 @@ const BY_WEIGHT: [&str; 38] = [
     "decoy.used",
     RECORD_OUTDATED,
     MESSAGES_MISSING,
+    COLLECTOR_CHANGED,
     AUDIT_LOG_TOUCHED,
+    AUDIT_LOG_DIFFERS,
     AUDIT_LOG_CUT,
     ALARM_ELSEWHERE,
     ALARM,
@@ -173,7 +178,11 @@ fn subject(worst: &Record) -> String {
         RECORDS_GONE => "something is missing in the store",
         STORE_OLDER => "the store is older than the audit log",
         AUDIT_LOG_CUT => "the audit log has lost records",
+        AUDIT_LOG_DIFFERS => "the audit log is not the one that its collector has",
+        AUDIT_LOG_NOT_OUTSIDE => "the audit log does not get to its collector",
+        AUDIT_LOG_OUTSIDE_AGAIN => "the audit log gets to its collector again",
         AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
+        COLLECTOR_CHANGED => "the collector of the audit log can't be trusted",
         MESSAGES_MISSING => "somebody has removed messages from the database",
         RECORD_OUTDATED => "the database has an older version of an account",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
@@ -565,6 +574,41 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              they have got at the machine that it runs on."
                 .into()
         }
+        AUDIT_LOG_NOT_OUTSIDE => format!(
+            "The audit log hasn't got to its collector since {}: {}. {} records are waiting, and \
+             will be sent when it can be reached. Until then, somebody who takes over this \
+             machine could remove them. If the collector is up and the network is fine, somebody \
+             may be in between who doesn't want it to hear of what they do.",
+            date("since"),
+            detail("why"),
+            detail("waiting"),
+        ),
+        AUDIT_LOG_OUTSIDE_AGAIN => format!(
+            "The audit log gets to its collector again. It didn't since {}.",
+            date("since"),
+        ),
+        AUDIT_LOG_DIFFERS if detail("outside") == detail("here") => format!(
+            "Among the {} records that the collector has of this audit log, there are others than \
+             in the audit log here. If you have restored a backup, that is why. If not, somebody \
+             has got at the machine that IAMS runs on, and hides what they did. The collector has \
+             the true ones: read them there.",
+            detail("outside"),
+        ),
+        AUDIT_LOG_DIFFERS => format!(
+            "The collector has {} records of this audit log, and there are only {} here. If you \
+             have restored a backup, that is why. If not, somebody has got at the machine that \
+             IAMS runs on, and hides what they did. The collector has the missing ones: read them \
+             there.",
+            detail("outside"),
+            detail("here"),
+        ),
+        COLLECTOR_CHANGED => format!(
+            "Something is wrong with the collector of the audit log: {}. If its files were \
+             restored from a backup or its key was replaced, that is why. If not, somebody has got \
+             at that machine, or answers in its place. What it had before can be compared with \
+             what it has now: `iams collector verify` says how.",
+            detail("why"),
+        ),
         MESSAGES_MISSING => format!(
             "The instances of IAMS tell each other by way of the database whose account was \
              disabled or signed out. {} of these messages are gone. If you have restored a \

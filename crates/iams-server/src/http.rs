@@ -400,6 +400,12 @@ impl From<ProviderError> for ApiError {
                     when::describe(until, &TimeZone::UTC)
                 ),
             ),
+            ProviderError::Refused(Refusal::NotOnRecord) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_on_record",
+                "the audit log does not get to its collector at the moment, and until it does, \
+                 nobody can get new powers; tell whoever looks after IAMS",
+            ),
             ProviderError::Busy => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "busy",

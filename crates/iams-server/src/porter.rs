@@ -64,6 +64,7 @@ use crate::mail::Mailer;
 use crate::metrics::{HASH_ENV, Token};
 use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
 use crate::others::{Others, Saved};
+use crate::sending::{self, Way};
 use crate::{output, runtime, stock};
 
 /// Tells a server that its porter is waiting at its standard input.
@@ -82,6 +83,8 @@ pub(crate) const HARMLESS: &[&str] = &[
 
 /// After the end of the server, mail that is on its way may take this long.
 const LAST_MAIL_WITHIN: Duration = Duration::from_secs(5);
+/// And after that, the end of the audit log.
+const LAST_PARCEL_WITHIN: Duration = Duration::from_millis(1500);
 
 /// What the server says first, before anybody can have taken it over.
 #[derive(Debug, Serialize, Deserialize)]
@@ -221,6 +224,8 @@ struct Porter {
     others: tokio::sync::Mutex<Others>,
     /// What the keepers of other instances should know.
     saved: Mutex<Saved>,
+    /// To the collector of the audit log.
+    way: Option<Arc<Way>>,
 }
 
 /// The life of a porter process: `iams porter`, which only `iams serve` starts.
@@ -266,11 +271,14 @@ pub fn run(cfg: Config) -> Result<(), String> {
         line.set_nonblocking(true).map_err(text)?;
         let line = tokio::net::UnixStream::from_std(line).map_err(text)?;
         let porter = Arc::new(porter);
-        let by_itself = [
+        let mut by_itself = vec![
             tokio::spawn(remind(porter.clone())),
             tokio::spawn(look_around(porter.clone())),
             tokio::spawn(take_stock(porter.clone())),
         ];
+        if let Some(way) = porter.way.clone() {
+            by_itself.push(tokio::spawn(sending::carry(way, porter.keeper.clone())));
+        }
         let served = errands::serve(line, porter.clone()).await;
         by_itself.iter().for_each(tokio::task::JoinHandle::abort);
         if let Err(e) = served {
@@ -279,6 +287,11 @@ pub fn run(cfg: Config) -> Result<(), String> {
         }
         // Somebody may have ended the server because of what it has noticed.
         porter.tell_contacts().await;
+        let rest = async |within| {
+            if let Some(way) = porter.way.clone() {
+                sending::carry_rest(way, porter.keeper.clone(), within).await;
+            }
+        };
         if let Some(Ok(Open {
             mailer, messenger, ..
         })) = porter.open.get()
@@ -293,8 +306,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
                     messenger.drain(LAST_MAIL_WITHIN).await;
                 }
             };
-            tokio::join!(mails, sign_outs);
+            tokio::join!(mails, sign_outs, rest(LAST_MAIL_WITHIN));
         }
+        // Also what became of the mail.
+        rest(LAST_PARCEL_WITHIN).await;
         Ok(())
     })
 }
@@ -371,6 +386,7 @@ impl Porter {
         let issuer = &cfg.server.issuer;
         let checks = Checks::new(keys, keeper.mail_key()?, issuer, unused_after)?
             .with_console(cfg.console.as_ref().map(|c| c.url.clone()));
+        let way = cfg.audit_collector.as_ref().map(Way::new);
         Ok(Self {
             checks: match cfg.storage.backend {
                 Backend::Postgres => checks.among_others(),
@@ -386,6 +402,7 @@ impl Porter {
             anchor: tokio::sync::Mutex::default(),
             others: tokio::sync::Mutex::default(),
             saved: Mutex::default(),
+            way: way.transpose()?.map(Arc::new),
             cfg,
         })
     }

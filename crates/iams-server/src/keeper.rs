@@ -44,8 +44,9 @@ use iams_oidc::authority::{
 };
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, APPLICATION_ACCESS,
-    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED,
-    BROWSER_CONFIRMED, BROWSER_SWAPPED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN,
+    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
+    AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED,
+    BROWSER_SWAPPED, COLLECTOR_CHANGED, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN,
     POLICY_REFUSED, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS,
     STORE_OLDER,
 };
@@ -63,6 +64,7 @@ use crate::logout::Signer;
 use crate::others::AmongKeepers;
 use crate::output;
 use crate::runtime::{self, Held, KeySettings, StartupError};
+use crate::sending::Parcels;
 use crate::stock::TakesStock;
 
 /// More than any question or answer needs.
@@ -93,7 +95,7 @@ const ITS_OWN: [&str; 9] = [
 ];
 
 /// Events that only the authority can know of, whatever became of them.
-const NOT_FOR_THE_SERVER: [&str; 26] = [
+const NOT_FOR_THE_SERVER: [&str; 30] = [
     ACCOUNT_ENABLED,
     ALARM_ELSEWHERE,
     BACKUP_MADE,
@@ -110,9 +112,13 @@ const NOT_FOR_THE_SERVER: [&str; 26] = [
     SESSION_OVERUSED,
     "system.signing_agent_lost",
     AUDIT_LOG_CUT,
+    AUDIT_LOG_DIFFERS,
+    AUDIT_LOG_NOT_OUTSIDE,
+    AUDIT_LOG_OUTSIDE_AGAIN,
     AUDIT_LOG_TOUCHED,
     BROWSER_CONFIRMED,
     BROWSER_SWAPPED,
+    COLLECTOR_CHANGED,
     MESSAGES_MISSING,
     RECORD_OUTDATED,
     NOT_AS_SHOWN,
@@ -148,6 +154,14 @@ enum Question {
     StoreList(StoreList),
     /// Only from the porter: records that the keeper wanted to have a look at.
     LookAt(Box<Contents>),
+    /// Only from the porter: what the collector of the audit log should get next.
+    Parcel,
+    /// Only from the porter: what that has answered, or why it hasn't.
+    ParcelAnswered(Result<String, String>),
+    /// Only from the porter: whether the server has ended, and that is on record.
+    IsOver,
+    /// Only from the porter: whether there is a record that the collector should have at once.
+    IsUrgent,
     /// Only from the porter: what there is for the keepers of other instances. The
     /// store has got this message, and these versions of accounts.
     TellKeepers(Option<u64>, Vec<(UserId, u64)>),
@@ -168,6 +182,11 @@ enum Answer {
     MailKey([u8; 32]),
     Notices(Vec<Bundle>),
     AuditEnd(Option<KeptEnd>),
+    Parcel(Option<String>),
+    /// Whether there are more.
+    ParcelAnswered(bool),
+    IsOver(bool),
+    IsUrgent(bool),
     ForKeepers(ForKeepers),
     HeardKeepers(HeardKeepers),
     Strange(Vec<(RecordKind, String)>),
@@ -565,6 +584,30 @@ impl TakesStock for Reporter {
     }
 }
 
+impl Parcels for Reporter {
+    fn next(&self) -> Result<Option<String>, String> {
+        match self.0.ask(&Question::Parcel) {
+            Answer::Parcel(parcel) => Ok(parcel),
+            other => Err(no_answer(other)),
+        }
+    }
+
+    fn answered(&self, answer: Result<String, String>) -> Result<bool, String> {
+        match self.0.ask(&Question::ParcelAnswered(answer)) {
+            Answer::ParcelAnswered(has_more) => Ok(has_more),
+            other => Err(no_answer(other)),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        matches!(self.0.ask(&Question::IsOver), Answer::IsOver(true))
+    }
+
+    fn is_urgent(&self) -> bool {
+        matches!(self.0.ask(&Question::IsUrgent), Answer::IsUrgent(true))
+    }
+}
+
 impl AmongKeepers for Reporter {
     fn tell(&self, got: Option<u64>, saved: Vec<(UserId, u64)>) -> Result<ForKeepers, String> {
         match self.0.ask(&Question::TellKeepers(got, saved)) {
@@ -652,6 +695,8 @@ struct Keeper {
     in_use: AtomicBool,
     /// It has said goodbye. Whoever still asks for something is not the server.
     closed: AtomicBool,
+    /// It has ended, and that is on record.
+    over: AtomicBool,
     /// There is one.
     has_porter: AtomicBool,
     /// For the porter, until that has it.
@@ -811,6 +856,7 @@ impl Keeper {
             authority,
             in_use: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            over: AtomicBool::new(false),
             has_porter: AtomicBool::new(false),
             mail_key: Mutex::default(),
         })
@@ -841,7 +887,15 @@ impl Keeper {
     fn serve(&self, stream: &mut UnixStream) {
         // Anything unreadable ends the conversation, and with it the server.
         while let Ok(Some(question)) = receive(stream) {
-            if self.closed.load(Ordering::SeqCst) || send(stream, &self.answer(question)).is_err() {
+            if self.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            let answer = self.answer(question);
+            if self.has_porter.load(Ordering::SeqCst) {
+                // Whoever has caused an alarm shouldn't get any further before it is gone.
+                self.authority.let_alarms_go_first();
+            }
+            if send(stream, &answer).is_err() {
                 break;
             }
         }
@@ -853,6 +907,7 @@ impl Keeper {
             let event = Event::new("system", "system.stop", outcome).detail("how", how);
             self.held.audit.record(now, event)?;
         }
+        self.over.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -892,6 +947,19 @@ impl Keeper {
                 Ok(_) => Answer::Goodbye,
                 Err(e) => Answer::Failed(e.to_string()),
             },
+            Question::Parcel => match self.authority.ask(Ask::Parcel {}) {
+                Ok(Reply::Parcel(parcel)) => Answer::Parcel(parcel),
+                _ => Answer::Failed("there is nothing for a collector".into()),
+            },
+            Question::ParcelAnswered(answer) => {
+                match self.authority.ask(Ask::ParcelAnswered { answer }) {
+                    Ok(Reply::ParcelAnswered(has_more)) => Answer::ParcelAnswered(has_more),
+                    Err(e) => Answer::Failed(e.to_string()),
+                    Ok(_) => Answer::Refused,
+                }
+            }
+            Question::IsOver => Answer::IsOver(self.over.load(Ordering::SeqCst)),
+            Question::IsUrgent => Answer::IsUrgent(self.authority.has_urgent_records()),
             Question::TellKeepers(got, saved) => {
                 match self.authority.ask(Ask::TellKeepers { got, saved }) {
                     Ok(Reply::TellKeepers(news)) => Answer::ForKeepers(news),
@@ -962,6 +1030,7 @@ impl Keeper {
             }
             Question::Goodbye => {
                 self.closed.store(true, Ordering::SeqCst);
+                let _ = self.authority.ask(Ask::SayGoodbye {});
                 // Before answering: in a container, the end of the server is
                 // the end of every other process.
                 match self.record_stop(Outcome::Success, "as asked", now) {
@@ -980,6 +1049,10 @@ impl Keeper {
             | Question::AuditEnds(_)
             | Question::StoreList(_)
             | Question::LookAt(_)
+            | Question::Parcel
+            | Question::ParcelAnswered(_)
+            | Question::IsOver
+            | Question::IsUrgent
             | Question::TellKeepers(..)
             | Question::HearKeepers(..)
             | Question::LogoutToken(..) => {
@@ -999,6 +1072,9 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
             Some("say where the audit log has ended")
         }
         Ask::ListStore { .. } | Ask::LookAt { .. } => Some("say what is in the store"),
+        Ask::Parcel { .. } | Ask::ParcelAnswered { .. } | Ask::SayGoodbye { .. } => {
+            Some("come between the audit log and its collector")
+        }
         Ask::TellKeepers { .. } | Ask::HearKeepers { .. } => Some("come between the key keepers"),
         Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
         _ => None,
@@ -1062,6 +1138,7 @@ mod tests {
                 cost: (64, 1, 1),
                 at_once: NonZeroUsize::MIN,
             },
+            collector: None,
         }
     }
 
@@ -1122,10 +1199,14 @@ mod tests {
             "system.backup_restored",
             "session.refused",
             "system.audit_log_cut",
+            "system.audit_log_differs",
+            "system.audit_log_not_outside",
+            "system.audit_log_outside_again",
             "system.audit_log_touched",
             "system.backup_made",
             "system.backup_overdue",
             "system.backup_restored",
+            "system.collector_changed",
             "system.keeper_alarm_elsewhere",
             "system.long_silence",
             "system.messages_missing",
@@ -1245,6 +1326,176 @@ mod tests {
         // How many there are is no secret.
         let count = k.answer(Question::Ask(Box::new(Ask::Instances {})));
         assert!(matches!(count, Answer::Reply(r) if matches!(*r, Ok(Reply::Instances(1)))));
+    }
+
+    fn keeper_with_collector() -> (Keeper, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = iams_crypto::SigningKey::generate(Algorithm::EdDSA);
+        let collector = iams_audit::outside::CollectorKey::of("log.example.org", &theirs);
+        let reader = iams_crypto::hpke::PrivateKey::derive(&[1; 32]);
+        let to = crate::sending::Destination {
+            key: collector.to_string(),
+            reader_key: iams_crypto::b64::encode(reader.public()),
+            instance: None,
+            alarm_after_secs: 60,
+            needed_for_new_powers: false,
+        };
+        let settings = KeySettings {
+            collector: Some(to),
+            ..settings(&dir)
+        };
+        (Keeper::open(settings).unwrap(), dir)
+    }
+
+    /// Whoever has taken it over would like to know when nobody is looking, or to say that
+    /// everything has got there.
+    #[test]
+    fn what_goes_to_a_collector_goes_past_the_server() {
+        let (k, dir) = keeper_with_collector();
+        // Without a porter, the server carries them itself.
+        let ask = |ask: Ask| k.answer(Question::Ask(Box::new(ask)));
+        assert!(matches!(ask(Ask::Parcel {}), Answer::Reply(r) if r.is_ok()));
+        k.expect_porter();
+        let lie = || Err("nobody is there".into());
+        for asked in [
+            Ask::Parcel {},
+            Ask::ParcelAnswered { answer: lie() },
+            Ask::SayGoodbye {},
+        ] {
+            assert!(matches!(ask(asked), Answer::Refused));
+        }
+        for question in [
+            Question::Parcel,
+            Question::ParcelAnswered(lie()),
+            Question::IsOver,
+            Question::IsUrgent,
+        ] {
+            assert!(matches!(k.answer(question), Answer::Refused));
+        }
+        let tried = [
+            "come between the audit log and its collector",
+            "pretend to be the porter",
+        ];
+        assert_eq!(alarms(&dir), tried);
+        // How much is waiting is no secret.
+        let state = ask(Ask::OutsideLog {});
+        let state = matches!(state, Answer::Reply(r)
+            if matches!(*r, Ok(Reply::OutsideLog(Some(o))) if o.waiting == 2));
+        assert!(state);
+
+        let parcel = |k: &Keeper| match k.answer_porter(Question::Parcel) {
+            Answer::Parcel(parcel) => parcel,
+            other => panic!("{other:?}"),
+        };
+        // Two records, and all that anybody can see of them is that there are two.
+        let sent = parcel(&k).unwrap();
+        assert!(!sent.contains("goodbye") && !sent.contains("keeper_alarm"));
+        let answered = k.answer_porter(Question::ParcelAnswered(lie()));
+        assert!(matches!(answered, Answer::ParcelAnswered(false)));
+        // The porter knows when it has carried the last one.
+        let is_over =
+            |k: &Keeper| matches!(k.answer_porter(Question::IsOver), Answer::IsOver(true));
+        assert!(!is_over(&k));
+        assert!(matches!(k.answer(Question::Goodbye), Answer::Goodbye));
+        assert!(is_over(&k));
+        assert!(parcel(&k).unwrap().contains("\"goodbye\":true"));
+    }
+
+    /// Whoever has taken over the server gets no answer before the alarm is on its way. But
+    /// nobody waits for a collector that isn't there.
+    #[test]
+    fn an_alarm_is_gone_before_there_is_an_answer() {
+        let (k, _dir) = keeper_with_collector();
+        k.expect_porter();
+        let k = Arc::new(k);
+        let is_urgent = || matches!(k.answer_porter(Question::IsUrgent), Answer::IsUrgent(true));
+        let fetched = || match k.answer_porter(Question::Parcel) {
+            Answer::Parcel(parcel) => parcel.is_some_and(|p| p.contains("\"alarm\":true")),
+            other => panic!("{other:?}"),
+        };
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let serving = k.clone();
+        let serving = std::thread::spawn(move || serving.serve(&mut theirs));
+        let mut ask = |question| {
+            let started = Instant::now();
+            send(&mut ours, &question).unwrap();
+            assert!(receive::<Answer>(&mut ours).unwrap().is_some());
+            started.elapsed()
+        };
+        let most = Duration::from_millis(300);
+        // Something else goes on as always.
+        assert!(!is_urgent());
+        assert!(ask(Question::Ask(Box::new(Ask::OutsideLog {}))) < most);
+        ask(Question::Record(Event::new(
+            "system",
+            "test",
+            Outcome::Success,
+        )));
+        assert!(!is_urgent());
+
+        // The porter comes for it.
+        let time = std::thread::scope(|s| {
+            let porter = s.spawn(|| {
+                while !is_urgent() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(most / 3);
+                assert!(fetched() && !is_urgent());
+            });
+            let time = ask(Question::Notices);
+            porter.join().unwrap();
+            time
+        });
+        assert!(time >= most / 3, "{time:?}");
+
+        // It has to wait for the collector, and doesn't come.
+        let ask_parcel = |ask: Ask| Question::Ask(Box::new(ask));
+        let in_time = most..8 * most;
+        let time = ask(ask_parcel(Ask::SayGoodbye {}));
+        assert!(in_time.contains(&time), "{time:?}");
+        assert!(is_urgent());
+        // An intruder would like to stop the keeper with one alarm after the other.
+        let started = Instant::now();
+        for question in [
+            ask_parcel(Ask::Notices {}),
+            ask_parcel(Ask::AuditEnd {}),
+            Question::Record(Event::new("system", "decoy.used", Outcome::Denied)),
+        ] {
+            ask(question);
+        }
+        assert!(started.elapsed() < most, "{:?}", started.elapsed());
+        // It couldn't reach the collector, and that is no reason to wait again.
+        let answered = |answer: Result<&str, &str>| {
+            let answer = answer.map(Into::into).map_err(Into::into);
+            k.answer_porter(Question::ParcelAnswered(answer));
+        };
+        answered(Err("nobody is there"));
+        assert!(ask(ask_parcel(Ask::Notices {})) < most);
+        // Now it has.
+        answered(Ok("{}"));
+        let time = ask(ask_parcel(Ask::Notices {}));
+        assert!(in_time.contains(&time), "{time:?}");
+        drop(ours);
+        serving.join().unwrap();
+    }
+
+    /// Then the server carries the parcels itself, and it would wait for itself.
+    #[test]
+    fn without_a_porter_no_alarm_goes_first() {
+        let (k, _dir) = keeper_with_collector();
+        let k = Arc::new(k);
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let serving = k.clone();
+        let serving = std::thread::spawn(move || serving.serve(&mut theirs));
+        k.authority.alarm("test");
+        assert!(k.authority.has_urgent_records());
+        let started = Instant::now();
+        send(&mut ours, &Question::Ask(Box::new(Ask::AuditEnd {}))).unwrap();
+        assert!(receive::<Answer>(&mut ours).unwrap().is_some());
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_millis(300), "{waited:?}");
+        drop(ours);
+        serving.join().unwrap();
     }
 
     /// It was disabled, and then somebody pulled the plug.

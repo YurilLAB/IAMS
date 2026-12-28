@@ -49,8 +49,10 @@ use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused}
 use iams_server::others::Others;
 use iams_server::records::{self, Unsigned};
 use iams_server::runtime::{Held, KeySettings, StartupError};
+use iams_server::sending::{self, Way};
 use iams_server::{
-    admin_router, bootstrap, files, find, keystore, policies, router, runtime, stock, when,
+    admin_router, bootstrap, collector, files, find, keystore, policies, router, runtime, stock,
+    when,
 };
 use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
@@ -167,6 +169,13 @@ enum Command {
     Backup {
         #[command(subcommand)]
         command: BackupCommand,
+    },
+    /// Keep the audit log on another machine as well, where nobody can change it who takes
+    /// over this one: run a collector there, connect IAMS to it, read and check what it
+    /// has.
+    Collector {
+        #[command(subcommand)]
+        command: collector::Command,
     },
     /// Create or update the tables in PostgreSQL, and give the role that
     /// `serve` will use only the rights it needs. Run it once, and again
@@ -711,6 +720,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             serve(cfg, token, protection, with_porter)
         }
+        Command::Collector {
+            command: collector::Command::Instance { config },
+        } => {
+            let entry = collector::instance_entry(&load_for_data(&config)?)?;
+            print!("{entry}");
+            Ok(())
+        }
+        Command::Collector { command } => collector::run(command, shutdown_requested),
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
         #[cfg(target_os = "linux")]
@@ -1585,6 +1602,9 @@ fn serve(
     };
     let limits = Limits::new(harden::open_more_files(), database, machine.memory, proxies);
     let mut opened = isolation::open(&cfg, at_once, with_porter).map_err(|e| e.to_string())?;
+    // Reads a certificate, which is out of reach later.
+    let way = cfg.audit_collector.as_ref().filter(|_| !with_porter);
+    let way = way.map(Way::new).transpose()?.map(Arc::new);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         // The runtime would work this out from files it can't read any more.
@@ -1592,7 +1612,8 @@ fn serve(
     }
     isolation::enter(&cfg, &mut opened).map_err(|e| e.to_string())?;
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
-    let server = run_server(cfg, opened.held, opened.outside, listeners, limits, at_once);
+    let outside = opened.outside;
+    let server = run_server(cfg, opened.held, outside, way, listeners, limits, at_once);
     let result = runtime.block_on(server);
     // In this order: whatever is still going on may have to be recorded.
     drop(runtime);
@@ -1610,6 +1631,7 @@ async fn run_server(
     cfg: Config,
     held: Held,
     outside: Outside,
+    way: Option<Arc<Way>>,
     listeners: Listeners,
     mut limits: Limits,
     passwords_at_once: NonZeroUsize,
@@ -1704,6 +1726,11 @@ async fn run_server(
             watching.new_accounts.tell(&watching.provider, false).await;
         }
     });
+
+    if let Some(way) = way.clone() {
+        let authority = state.provider.authority.clone();
+        tokio::spawn(sending::carry(way, authority));
+    }
 
     if state.provider.watch.has_others() {
         let (state, mailer) = (state.clone(), running.mailer.clone());
@@ -1831,6 +1858,13 @@ async fn run_server(
             messenger.drain(Duration::from_secs(10)).await;
         }
     };
-    tokio::join!(mails, sign_outs);
+    let rest = async {
+        if let Some(way) = way {
+            let authority = state.provider.authority.clone();
+            let _ = authority.say_goodbye();
+            sending::carry_rest(way, authority, Duration::from_secs(5)).await;
+        }
+    };
+    tokio::join!(mails, sign_outs, rest);
     served.map_err(|e| e.to_string())
 }

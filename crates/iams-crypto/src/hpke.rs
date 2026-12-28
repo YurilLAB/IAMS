@@ -1,6 +1,7 @@
 //! Hybrid public key encryption (RFC 9180): what a browser encrypts for the key
-//! keeper, so that nobody in between can read it, and what a backup is locked with
-//! (see [`crate::locked`]).
+//! keeper, and the key keeper for whoever reads the audit log elsewhere, so that
+//! nobody in between can read it, and what a backup is locked with (see
+//! [`crate::locked`]).
 //!
 //! One suite only, of parts that browsers have had for years: DHKEM(P-256,
 //! HKDF-SHA256), HKDF-SHA256 and AES-256-GCM, in base mode, for one message per

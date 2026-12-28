@@ -21,6 +21,7 @@ use axum::routing::get;
 use iams_audit::{Outcome, Tally};
 use iams_crypto::b64;
 use iams_crypto::hash::{ct_eq, sha256};
+use iams_oidc::authority::OutsideLog;
 use iams_oidc::defence::NOTABLE;
 use parking_lot::Mutex;
 
@@ -175,6 +176,20 @@ pub async fn page(s: &Shared) -> String {
             };
             page.sample(name, &[("action", &action), ("outcome", &outcome)], times);
         }
+    }
+
+    let authority = p.authority.clone();
+    let outside = tokio::task::spawn_blocking(move || authority.outside_log());
+    if let Ok(Ok(Some(OutsideLog {
+        waiting,
+        all_there_at,
+    }))) = outside.await
+    {
+        let help = "Records of the audit log that its collector has not confirmed.";
+        page.one("iams_audit_log_waiting", "gauge", help, waiting);
+        let help = "When the collector last had the whole audit log, in Unix time.";
+        let name = "iams_audit_log_outside_timestamp_seconds";
+        page.one(name, "gauge", help, all_there_at);
     }
 
     let help = "Whether somebody is trying many passwords.";

@@ -70,6 +70,8 @@ pub struct Limits {
     pub request_within: Duration,
     /// See [`IDLE_FOR`].
     pub idle_for: Duration,
+    /// See [`LONGEST`].
+    pub longest: u64,
 }
 
 impl Limits {
@@ -92,6 +94,7 @@ impl Limits {
             trusted_proxies,
             request_within: REQUEST_WITHIN,
             idle_for: IDLE_FOR,
+            longest: LONGEST,
         }
     }
 
@@ -105,6 +108,18 @@ impl Limits {
         Self {
             from_one: 256,
             ..Self::of(256, Vec::new())
+        }
+    }
+
+    /// For the instances that send something to a collector, up to so many bytes at a time.
+    /// Many of them may come through one address, and none waits longer than `within` for an
+    /// answer.
+    pub fn for_parcels(longest: usize, within: Duration) -> Self {
+        Self {
+            // With headers, and what TLS adds.
+            longest: longest as u64 * 9 / 8 + SHORT,
+            request_within: within * 2,
+            ..Self::of(1024, Vec::new())
         }
     }
 
@@ -370,7 +385,7 @@ impl Connection {
             let one = self.place.room.long_requests.clone().try_acquire_owned();
             self.long_request = Some(one.map_err(|_| io::ErrorKind::QuotaExceeded)?);
         }
-        match LONGEST.saturating_sub(self.received) {
+        match self.place.room.limits.longest.saturating_sub(self.received) {
             0 => Err(io::ErrorKind::QuotaExceeded.into()),
             more => Ok(more),
         }

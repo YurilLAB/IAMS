@@ -1,0 +1,43 @@
+# A collector keeps the audit logs of IAMS on another machine, where nobody can change
+# them who takes over the one with IAMS. See "Keep the audit log where an intruder can't
+# reach it" in the README.
+#
+#   iams collector serve -c collector.toml
+#
+# It needs nothing of IAMS: no database, no master key, and not the key to read what it has.
+# Put it on a machine that other people look after, with other passwords and another backup,
+# and let only the machines with IAMS connect to its port.
+
+# What it is called. This is part of its key and of everything it signs, so it can't be
+# changed later.
+name = "audit.example.net"
+bind = "0.0.0.0:8447"
+# Its key, and in log/ what it has. On most file systems, `chattr +a` on the files *.jsonl
+# in there has the kernel refuse to change them, even if root asks by mistake.
+data_dir = "/var/lib/iams-collector/data"
+
+# PEM files. One that you have made yourself will do: then name it in audit_collector.certificate
+# of each IAMS. After it was replaced, restart the collector.
+certificate = "/etc/iams-collector/cert.pem"
+certificate_key = "/etc/iams-collector/key.pem"
+
+# Somebody hears of it if nothing comes from an instance for so long. Every instance says
+# something every ten seconds.
+silent_after_secs = 60
+# An instance can't send more than this in a day, or whoever takes it over could fill the disk.
+most_mib_per_day = 1024
+
+# As in iams.toml. It should be another mail account than that of IAMS.
+[email]
+smtp_host = "smtp.example.net"
+username = "audit"
+password_env = "COLLECTOR_SMTP_PASSWORD"
+from = "Audit <audit@example.net>"
+security_contacts = ["security@example.net"]
+time_zone = "Australia/Sydney"
+
+# One for each instance of IAMS. `iams collector instance -c iams.toml` shows it there. After
+# a break-in, remove it, and give the new machine another name.
+# [[instances]]
+# name = "iams-1f0c22d0"
+# key = "..."

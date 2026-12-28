@@ -4,10 +4,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use iams_audit::{AuditLog, MemorySink};
+use iams_audit::{AuditLog, MemorySink, outside};
 use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
 use iams_core::password::PasswordHasher;
-use iams_core::{ManualClock, MemoryStore, Store, TenantId};
+use iams_core::{Clock, ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash, hpke};
 use iams_oidc::authority::{
     Authority, Configured, GuardedStore, Journal, Keys, LocalAuthority, Proof, Rules, Source,
@@ -125,10 +125,93 @@ impl H {
         (authority, sink)
     }
 
+    /// The authority of another instance that sends its audit log to a collector, which is
+    /// `needed` for giving somebody powers or not.
+    pub fn with_collector(&self, needed: bool) -> Sending {
+        let file = || tempfile::tempfile().unwrap();
+        let key = |n| SigningKey::from_secret_bytes(Algorithm::EdDSA, &[n; 32]).unwrap();
+        let reader = hpke::PrivateKey::derive(&[42; 32]).public().to_vec();
+        let files = outside::Files {
+            // What is new is in memory as well.
+            log: file(),
+            tags: file(),
+            key: file(),
+        };
+        let queue = Arc::new(outside::Queue::open(files, &reader, 0).unwrap());
+        let sink = Arc::new(MemorySink::default());
+        let both = outside::also(Box::new(sink.clone()), queue.clone());
+        let settings = outside::SenderSettings {
+            collector: outside::CollectorKey::of("log.example.org", &key(1)),
+            name: "one".into(),
+            key: key(2),
+            reader,
+            alarm_after: 60,
+            alarms: iams_oidc::authority::URGENT,
+        };
+        let now = self.clock.now();
+        let sender = outside::Sender::open(settings, queue, file(), None, now).unwrap();
+        let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
+        let rules = Rules::new(&self.p.config, false, None);
+        let log = Arc::new(AuditLog::new([7; 32], both, None));
+        let clock = self.clock.clone();
+        let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, log);
+        let authority = authority.with_collector(sender, needed);
+        ask(&authority).open_for_business().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let settings = outside::CollectorSettings {
+            name: "log.example.org".into(),
+            instances: [("one".into(), key(2).verifying_key().clone())].into(),
+            silent_after: 60,
+            most_per_day: u64::MAX,
+            fsync: false,
+        };
+        let collector = outside::Collector::open(folder.path(), settings, key(1), now);
+        Sending {
+            authority,
+            audit: sink,
+            collector: collector.unwrap(),
+            _folder: folder,
+        }
+    }
+
     /// The seed of an authenticator app, as it is stored.
     pub fn sealed_seed(&self, user: iams_core::UserId, seed: &[u8]) -> String {
         let seed = b64::encode(seed);
         self.p.authority.seal_totp(user, seed).unwrap()
+    }
+}
+
+/// An authority and the collector that gets its audit log.
+pub struct Sending {
+    pub authority: LocalAuthority,
+    pub audit: Arc<MemorySink>,
+    pub collector: outside::Collector,
+    _folder: tempfile::TempDir,
+}
+
+impl Sending {
+    /// Carry the next parcel there, and the answer back. Says whether there was one.
+    pub fn carry(&mut self, now: u64) -> bool {
+        let Some(parcel) = ask(&self.authority).parcel().unwrap() else {
+            return false;
+        };
+        let answer = self.collector.take(&parcel, now, &mut Vec::new()).unwrap();
+        let answer = serde_json::to_string(&answer).unwrap();
+        ask(&self.authority).parcel_answered(Ok(answer)).unwrap();
+        true
+    }
+
+    /// Nobody gets through.
+    pub fn fail(&self, why: &str) {
+        ask(&self.authority).parcel().unwrap();
+        ask(&self.authority)
+            .parcel_answered(Err(why.into()))
+            .unwrap();
+    }
+
+    pub fn count(&self, action: &str) -> usize {
+        let records = self.audit.records();
+        records.iter().filter(|r| r.action == action).count()
     }
 }
 

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use rustix::thread::CapabilitySet;
 
-use crate::config::{Backend, BreachedPasswordsMode, Config};
+use crate::config::{Backend, BreachedPasswordsMode, Config, EmailConfig};
 
 pub mod attempts;
 #[cfg(target_os = "linux")]
@@ -184,6 +184,11 @@ impl Needs {
             names.extend(host(url.as_ref()));
             connect.extend(url.and_then(|u| u.port_or_known_default()));
         }
+        if let Some(collector) = &cfg.audit_collector {
+            let url = url::Url::parse(&collector.url).ok();
+            names.extend(host(url.as_ref()));
+            connect.extend(url.and_then(|u| u.port_or_known_default()));
+        }
         connect.extend(&cfg.server.app_ports);
         let uses_web = connect.len() > 1;
         if uses_web && let Some(proxy) = ureq::Proxy::try_from_env() {
@@ -219,6 +224,26 @@ impl Needs {
             connect,
             services,
         }
+    }
+
+    /// A collector of audit logs. It has its files open, to add to them, and replaces only
+    /// what is in `signed`. It is like a porter: it sends mail.
+    pub fn of_collector(signed: &Path, email: Option<&EmailConfig>) -> Self {
+        let mut needs = Self {
+            write: vec![signed.into()],
+            ..Self::nothing(Role::Porter)
+        };
+        if let Some(email) = email {
+            needs.read = SYSTEM.iter().map(PathBuf::from).collect();
+            let links = LINKS.iter().filter_map(|l| linked_folder(Path::new(l)));
+            needs.read.extend(links);
+            for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+                let set = std::env::var_os(var);
+                needs.read.extend(set.iter().flat_map(|v| paths(v)));
+            }
+            needs.connect = vec![DNS, email.port()];
+        }
+        needs
     }
 
     /// Whether one of the folders it can read also holds `path`.

@@ -4724,3 +4724,160 @@ async fn an_administrator_cannot_speak_for_another_system() {
     });
     assert!(taken_back.unwrap().is_active());
 }
+
+/// Whoever takes over the sign-in of an administrator would like to leave nothing behind
+/// that says so. If the settings ask for it, they get nobody any powers as long as that
+/// isn't on record somewhere else.
+#[tokio::test]
+async fn without_a_record_outside_nobody_gets_powers() {
+    let s = site().await;
+    let all = [&s.admin_role, &s.helpdesk_role];
+    let by_admin = |area: &str| {
+        let scope = format!("iams:admin:{area}");
+        proof(s.caller(&s.admin, &scope, &all))
+    };
+    let secret = |client: &OAuthClient| OAuthClient {
+        kind: ClientKind::Confidential {
+            secret_hash: s.p.hasher.hash("another").unwrap(),
+        },
+        ..client.clone()
+    };
+    let shop = s.signed_client(secret(&OAuthClient {
+        client_id: "shop".into(),
+        ..s.console.clone()
+    }));
+    let change = |to: &Sending, user: &User, area: &str, change: &dyn Fn(&mut User)| {
+        let mut after = user.clone();
+        change(&mut after);
+        let before = Some(Box::new(user.clone()));
+        ask(&to.authority).change_user(before, Box::new(after), by_admin(area))
+    };
+    let make_admin = |to: &Sending| {
+        change(to, &s.mallory, "roles", &|u| {
+            u.give_role(s.helpdesk_role.id, None);
+        })
+    };
+    let new_secret = |to: &Sending| {
+        let after = secret(&shop);
+        ask(&to.authority).change_client(Some(shop.clone()), after, by_admin("clients"))
+    };
+    let new_client = |to: &Sending| {
+        let new = OAuthClient {
+            client_id: "new".into(),
+            allowed_scopes: ["openid".to_string()].into(),
+            ..s.console.clone()
+        };
+        ask(&to.authority).change_client(None, new, by_admin("clients"))
+    };
+    // As good as making one: another administrator's account.
+    let open_admin = |to: &Sending| {
+        change(to, &s.helpdesk, "users", &|u| {
+            u.email = Some("mallory@evil.example".into());
+        })
+    };
+    let refused = |to: &Sending| {
+        assert_eq!(open_admin(to).unwrap_err(), Refusal::NotOnRecord);
+        assert_eq!(make_admin(to).unwrap_err(), Refusal::NotOnRecord);
+        assert_eq!(new_secret(to).unwrap_err(), Refusal::NotOnRecord);
+        assert_eq!(new_client(to).unwrap_err(), Refusal::NotOnRecord);
+    };
+    let mut to = s.with_collector(true);
+    to.fail("nobody there");
+    // It was there a moment ago.
+    make_admin(&to).unwrap();
+    s.clock.advance(31);
+    to.fail("nobody there");
+    refused(&to);
+    let before = to.audit.records().len();
+    // Taking something away never waits, nor does anything else that people do.
+    let off = |u: &mut User| u.status = UserStatus::Disabled;
+    change(&to, &s.helpdesk, "users", &off).unwrap();
+    let back = |u: &mut User| u.email = Some("m@acme.example".into());
+    change(&to, &s.mallory, "users", &back).unwrap();
+    let elsewhere = OAuthClient {
+        backchannel_logout_uri: Some("https://console.acme.example/out".into()),
+        ..shop.clone()
+    };
+    let changed = ask(&to.authority);
+    let changed = changed.change_client(Some(shop.clone()), elsewhere, by_admin("clients"));
+    changed.unwrap();
+    let records = to.audit.records();
+    let changes = records[before..].iter().map(|r| &*r.details["changes"]);
+    let changes: Vec<_> = changes.collect();
+    assert_eq!(
+        changes,
+        ["disabled", "e-mail address", "backchannel_logout_uri"]
+    );
+    assert_eq!(to.count("system.keeper_alarm"), 0);
+
+    // As soon as it is there, everything goes on.
+    let now = s.clock.now();
+    while to.carry(now) {}
+    make_admin(&to).unwrap();
+    open_admin(&to).unwrap();
+    new_secret(&to).unwrap();
+    new_client(&to).unwrap();
+    // A flood of records that don't get there is as good as nobody there.
+    s.clock.advance(31);
+    refused(&to);
+
+    // Without that setting, it only gets on record that nothing gets there.
+    let to = s.with_collector(false);
+    s.clock.advance(1_000);
+    to.fail("nobody there");
+    make_admin(&to).unwrap();
+    new_secret(&to).unwrap();
+    new_client(&to).unwrap();
+    assert_eq!(to.count("system.audit_log_not_outside"), 1);
+    // None of that is so urgent that whoever asks has to wait. An alarm is.
+    assert!(!to.authority.has_urgent_records());
+    to.authority.alarm("test");
+    assert!(to.authority.has_urgent_records());
+}
+
+/// The process that carries the parcels may be somebody else's by now.
+#[tokio::test]
+async fn whoever_carries_the_audit_log_cannot_say_that_it_is_there() {
+    let s = site().await;
+    let mut to = s.with_collector(true);
+    let now = s.clock.now();
+    to.authority.alarm("test");
+    while to.carry(now) {}
+    let log = || ask(&to.authority).outside_log().unwrap().unwrap();
+    assert_eq!(log().waiting, 0);
+
+    // It keeps them, and says nothing. Any question will do for that to be noticed.
+    s.clock.advance(61);
+    ask(&to.authority).count_instances().unwrap();
+    assert_eq!(to.count("system.audit_log_not_outside"), 1);
+    assert_eq!(log().waiting, 1);
+    // An answer from before, or one of its own.
+    let parcel = ask(&to.authority).parcel().unwrap().unwrap();
+    let old = to.collector.take(&parcel, now, &mut Vec::new()).unwrap();
+    let old = serde_json::to_string(&old).unwrap();
+    ask(&to.authority).parcel_answered(Ok(old.clone())).unwrap();
+    assert_eq!(to.count("system.audit_log_outside_again"), 1);
+    // That record comes after it.
+    assert_eq!(log().waiting, 1);
+    to.authority.alarm("another test");
+    assert_eq!(log().waiting, 2);
+    for made_up in [old.as_str(), "{}", "", "\"too_much\""] {
+        ask(&to.authority).parcel().unwrap();
+        ask(&to.authority)
+            .parcel_answered(Ok(made_up.into()))
+            .unwrap();
+        // One more for saying so, once.
+        assert_eq!(log().waiting, 3, "{made_up}");
+        assert_eq!(to.count("system.collector_changed"), 1);
+    }
+    // Nothing that it says gets into the log as it is.
+    to.fail(&format!("\u{1b}[31m\n{}", "x".repeat(10_000)));
+    s.clock.advance(61);
+    ask(&to.authority).count_instances().unwrap();
+    let records = to.audit.records();
+    let last = records
+        .iter()
+        .rfind(|r| r.action == "system.audit_log_not_outside");
+    let why = &last.unwrap().details["why"];
+    assert!(why.starts_with("[31mxxx") && why.len() == 200, "{why}");
+}

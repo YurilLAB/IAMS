@@ -1262,6 +1262,15 @@ pub const AFTER_A_RESTART: &str = "after a restart";
 pub const LONG_SILENCE: &str = "system.long_silence";
 /// Somebody else has changed the file of the audit log while it was in use.
 pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
+/// Nothing gets to the collector of the audit log. The key keeper writes this and the
+/// next three.
+pub const AUDIT_LOG_NOT_OUTSIDE: &str = "system.audit_log_not_outside";
+/// It does again.
+pub const AUDIT_LOG_OUTSIDE_AGAIN: &str = "system.audit_log_outside_again";
+/// The collector doesn't have everything any more that it had, or is another one.
+pub const COLLECTOR_CHANGED: &str = "system.collector_changed";
+/// The collector has other records of this audit log than there are here, or more.
+pub const AUDIT_LOG_DIFFERS: &str = "system.audit_log_differs";
 /// Messages of another instance, by which it says whose account was disabled, are
 /// not in the store.
 pub const MESSAGES_MISSING: &str = "system.messages_missing";
@@ -1291,10 +1300,14 @@ pub const NOTABLE: &[&str] = &[
     ACCOUNT_ENABLED,
     AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT,
+    AUDIT_LOG_DIFFERS,
+    AUDIT_LOG_NOT_OUTSIDE,
+    AUDIT_LOG_OUTSIDE_AGAIN,
     AUDIT_LOG_TOUCHED,
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
     LONG_SILENCE,
+    COLLECTOR_CHANGED,
     MESSAGES_MISSING,
     RECORDS_GONE,
     STORE_OLDER,

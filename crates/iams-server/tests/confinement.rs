@@ -396,6 +396,53 @@ fn what_can_be_written_cannot_be_read() {
     });
 }
 
+/// Whoever takes over the collector may write that something else happens from now on, but
+/// can't take back what it has.
+#[test]
+fn what_a_collector_has_can_only_grow() {
+    if !have_landlock(1) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_path_buf();
+    let (log, signed) = (data.join("log"), data.join("log/signed"));
+    fs::create_dir_all(&signed).unwrap();
+    fs::write(data.join("key"), "secret").unwrap();
+    fs::write(signed.join("checkpoint"), "1").unwrap();
+    let path = log.join("entries.jsonl");
+    fs::write(&path, "one\n").unwrap();
+    let mut entries = OpenOptions::new().append(true).open(&path).unwrap();
+    let copy = OpenOptions::new().append(true).open(&path).unwrap();
+    let needs = Needs::of_collector(&signed, None);
+    let denied = |r: std::io::Result<()>| {
+        let kind = r.unwrap_err().kind();
+        let refused = [
+            ErrorKind::PermissionDenied,
+            ErrorKind::CrossesDevices,
+            ErrorKind::Unsupported,
+        ];
+        assert!(refused.contains(&kind), "{kind:?}");
+    };
+    let all = path.clone();
+    confined(needs, move || {
+        entries.write_all(b"two\n").unwrap();
+        entries.sync_data().unwrap();
+        no_such_call(copy.set_len(0));
+        no_such_call(copy.write_at(b"x", 0).map(drop));
+        denied(fs::write(&all, "x"));
+        denied(OpenOptions::new().append(true).open(&all).map(drop));
+        denied(fs::remove_file(&all));
+        denied(fs::rename(&all, signed.join("old")));
+        fs::write(signed.join("new"), "2").unwrap();
+        denied(fs::rename(signed.join("new"), &all));
+        fs::rename(signed.join("new"), signed.join("checkpoint")).unwrap();
+        // The key is in memory already, and mail is the only thing that goes out.
+        denied(fs::read(data.join("key")).map(drop));
+        denied(fs::write(data.join("key"), "x"));
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+}
+
 #[test]
 fn threads_started_later_are_confined_too() {
     let attempt = || TcpListener::bind("127.0.0.1:0").map(drop);

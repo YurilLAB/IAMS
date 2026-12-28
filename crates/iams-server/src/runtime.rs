@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome, Record};
+use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome, Record, Sink};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
@@ -33,6 +33,7 @@ use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::policies::{self, ManagedHeader};
 use crate::records::{self, Unsigned};
+use crate::sending::Destination;
 use crate::signing::SigningAgent;
 use crate::{bootstrap, keystore, signing, when};
 
@@ -235,6 +236,8 @@ pub struct KeySettings {
     pub rules: Rules,
     /// How it checks passwords.
     pub hashing: Hashing,
+    /// Who gets the audit log as well.
+    pub collector: Option<Destination>,
 }
 
 impl KeySettings {
@@ -253,6 +256,7 @@ impl KeySettings {
                 .map_or(0, |b| u64::from(b.remind_after_days) * 24 * 60 * 60),
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
+            collector: cfg.audit_collector.as_ref().map(Destination::of),
         }
     }
 
@@ -320,7 +324,14 @@ pub fn open_restored_keys(
     if let Some(note) = unfinished_records(&verified) {
         tracing::warn!("audit log: {note}");
     }
-    let audit = AuditLog::new(secrets.audit_key, Box::new(sink), verified.last.as_ref())
+    let mut sink: Box<dyn Sink> = Box::new(sink);
+    let mut to_collector = None;
+    if let Some(collector) = &settings.collector {
+        let next = verified.last.as_ref().map_or(0, |r| r.seq + 1);
+        let (both, ready) = collector.open(data, &secrets, sink, next)?;
+        (sink, to_collector) = (both, Some((ready, collector.needed_for_new_powers)));
+    }
+    let audit = AuditLog::new(secrets.audit_key, sink, verified.last.as_ref())
         .begun_with(log.first())
         .watching(NOTABLE)
         .sharing(SHARED)
@@ -375,7 +386,11 @@ pub fn open_restored_keys(
     .with_noted(noted)
     .with_history(&log)
     .with_journal(journal);
-    let authority = authority.map_err(|e| StartupError::Other(format!("guesses: {e}")))?;
+    let mut authority = authority.map_err(|e| StartupError::Other(format!("guesses: {e}")))?;
+    if let Some((ready, needed)) = to_collector {
+        let sender = ready.begin(audit.end(), SystemClock.now())?;
+        authority = authority.with_collector(sender, needed);
+    }
     let authority = Arc::new(authority);
     let held = Held {
         keys,

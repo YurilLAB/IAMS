@@ -181,6 +181,17 @@ argon2_parallelism = 1
 # Say so if there was none for this many days. 0 means never.
 # remind_after_days = 8
 
+# Sends every record of the audit log to another machine, where nobody can change it who
+# takes over this one. See "Keep the audit log where an intruder can't reach it" in the README.
+# [audit_collector]
+# url = "https://audit.example.net:8447"
+# key = "..."                       # `iams collector key` shows it there
+# reader_key = "..."                # from `iams collector new-reader-key`
+# certificate = "/etc/iams/collector.pem" # only if nobody well known has issued it
+# instance = "berlin-1"             # what this one is called there
+# alarm_after_secs = 60             # nothing got there for so long: security_contacts get mail
+# needed_for_new_powers = false     # true: no new administrators while nothing gets there
+
 # Numbers for Prometheus at /metrics, on an address of their own. If other machines
 # can reach it, $IAMS_METRICS_TOKEN has to have a token of at least 24 characters.
 # [metrics]

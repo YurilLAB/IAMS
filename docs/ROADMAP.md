@@ -89,6 +89,8 @@ property ships with a test proving it.
 - **v0.3, policies** about time, network, computer and kind of sign-in, from the configuration file
   alone. With browsers that administrators confirm by e-mail, a server that somebody has taken over can't
   use their sign-in with a key of its own.
+- **v0.3, an audit log outside**: a collector on another machine keeps every record where not even root on
+  the server can change it, encrypted, in a Merkle tree with signed states, and notices silence.
 
 ## Next, in this order
 
@@ -109,7 +111,10 @@ What protects the most people for the least risk comes first.
 - A list of the browsers that somebody is signed in with, and a button to end one of them from another.
 - Resource indicators (RFC 8707) so access tokens can target other APIs.
 - Access reviews.
-- Audit log streaming (syslog / OTLP / SIEM), and one audit chain for several instances.
+- Audit log streaming (syslog / OTLP / SIEM) for whoever wants to search it. The collector is for proving
+  what was there.
+- Several collectors at once, and one that sends its state to witnesses by itself (C2SP `tlog-cosignature`).
+- Post-quantum encryption for what goes to the collector.
 - The admin API as a process of its own. The process that faces the internet can
   no longer make somebody an administrator, but it still sees the tokens of
   administrators at work.

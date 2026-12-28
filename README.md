@@ -31,7 +31,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
 | **Authentication** | Argon2id passwords (OWASP parameters, upgraded automatically on sign-in), NIST 800-63B password rules, **breached-password screening** against Have I Been Pwned out of the box (only five digits of a hash leave the server, or nothing at all with a local copy), passwords that the **browser encrypts** for the process that checks them, race-proof account lockout, **TOTP MFA** with replay protection, single-use recovery codes, step-up (recent sign-in) for MFA changes |
-| **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed** |
+| **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed**. A **collector on another machine** keeps every record where not even root on the server can change it, encrypted, with receipts that anybody can check |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks, count requests and remember disabled accounts **as one** |
 | **Isolation** | On Linux, IAMS is **three processes**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. The administrator console, if there is one, comes from a fourth. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
@@ -964,14 +964,15 @@ The token is sent as it is, so keep this address inside your own network.
 
 [deploy/prometheus-rules.yml](deploy/prometheus-rules.yml) has alarms for the server or its store not
 answering, an attack, somebody using a decoy or a stolen token, a new administrator, mail that
-doesn't go out, an instance that the others don't hear any more, and **an audit log with fewer
-records than before**. To use it, call the job
+doesn't go out, an instance that the others don't hear any more, an audit log that doesn't get to its
+collector, and **an audit log with fewer records than before**. To use it, call the job
 `iams`.
 
 | Number | What it says |
 | --- | --- |
 | `iams_events_total{action,outcome}` | What went into the audit log since the start: `auth.login`, `attack.started`, `decoy.used` and so on |
 | `iams_audit_log_records` | Records in the audit log. Nothing ever removes one |
+| `iams_audit_log_waiting`, `iams_audit_log_outside_timestamp_seconds` | How many records the [collector](#keep-the-audit-log-where-an-intruder-cant-reach-it) hasn't confirmed, and when it last had all of them. Only there if you have one |
 | `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](#when-somebody-attacks) right now |
 | `iams_store_up` | Whether the store answers |
 | `iams_instances` | How many instances with the same database this one hears of, with itself |
@@ -1005,7 +1006,8 @@ iams audit verify -c iams.toml --end 1f0c22d0a1b2c3d4:10532:3f2a9c0d11e2f3a43f2a
 ```
 
 It says how many records are missing, or that they have been replaced, which is what it looks like if
-somebody has the master key as well.
+somebody has the master key as well. What the removed records said, only a copy elsewhere can
+tell: see [the next section](#keep-the-audit-log-where-an-intruder-cant-reach-it).
 
 ```toml
 [email]
@@ -1015,6 +1017,112 @@ audit_log_mail_days = 7     # 0: only with other messages
 IAMS can't tell why records are missing. Restoring a backup of the data folder looks the same, and so does
 a power failure with `audit_fsync = false`. If you move the log aside to begin a new one, the
 `security_contacts` hear of that, too.
+
+### Keep the audit log where an intruder can't reach it
+
+Whoever takes over the whole machine, with root and every key on it, can write another audit log, in
+which they never were. So have IAMS send every record to a **collector** at once: the same program,
+on a machine that other people look after, with other passwords and another backup.
+
+- **What it has, nobody on the machine with IAMS can change or remove.** An instance can add records,
+  and that is all. If it sends others than before, both are kept, and the
+  `security_contacts` of the collector hear of it. So do those of IAMS, at its next start.
+- **An alarm goes first.** When the key keeper raises one (`system.keeper_alarm`), it is on its way before
+  whoever has caused it gets an answer, and the collector sends mail as well. So somebody hears of it even if
+  nothing gets out of the machine with IAMS after that.
+- **Silence is noticed.** Every instance says something every ten seconds. If nothing comes for a
+  minute, the collector sends mail. If nothing gets there, IAMS sends mail as well.
+- **Nobody has to trust the collector.** It keeps a Merkle tree, as Certificate Transparency does (RFC 9162),
+  and signs its state. IAMS checks every receipt, and anybody can check with the published key that nothing was
+  changed or removed.
+- **It can't read the records.** They are encrypted for a key that is on neither machine (HPKE, RFC 9180).
+  It sees which instance sends how many records, how long they are and when, and their SHA-256 hashes.
+
+```sh
+# At your desk, or wherever audit logs are read. Keep a copy of reader.key.
+iams collector new-reader-key reader.key       # prints reader_key
+
+# On the other machine: fill in config/collector.example.toml, then
+iams collector key   -c collector.toml         # prints key
+iams collector serve -c collector.toml         # or deploy/iams-collector.service
+
+# On each machine with IAMS: prints what goes into collector.toml
+iams collector instance -c iams.toml
+```
+
+```toml
+# iams.toml
+[audit_collector]
+url = "https://audit.example.net:8447"
+key = "audit.example.net+1b2c3d4e+..."      # from `iams collector key`
+reader_key = "..."                          # from `iams collector new-reader-key`
+certificate = "/etc/iams/collector.pem"     # only if nobody well known has issued it
+# instance = "berlin-1"                     # what it is called there
+# alarm_after_secs = 60
+# needed_for_new_powers = false
+```
+
+Restart both. IAMS sends what is in its audit log already, and from then on everything within about a
+second, an alarm in a tenth of one.
+
+**While the collector can't be reached, IAMS goes on.** What is waiting stays in the audit log and is
+sent later, however long that takes. Somebody who takes over the machine in that time can remove what hasn't been
+sent, but not without a trace: each record has a second MAC, with a key that is replaced after it and that the
+collector had before (forward integrity). With `needed_for_new_powers = true`, nobody becomes an administrator
+as long as the collector hasn't had everything for 30 seconds, nobody gets at another
+administrator's account, and no application gets access. People can still sign in, and accounts, roles
+and sessions can be taken away. It is off by default, because it lets whoever can cut that connection keep
+you from making changes, too.
+
+To read the log, or to find out what is true after a break-in, copy the folder `log` from the collector to
+where `reader.key` is:
+
+```sh
+iams collector read --files log --key "$KEY" --reader-key reader.key --instance berlin-1 > audit.jsonl
+```
+
+It prints the records as they were sent, and says what somebody has changed, removed or invented later: also
+a record that came more than an hour after its own time, though nothing was in its way, and what could not be
+checked because something is missing. If there is any of that, it ends with an error. Records from before
+there was a collector are no error, but it says how many those are: nobody can tell whether they were
+changed until then. The rest is for whoever wants to be
+sure of the collector itself:
+
+```sh
+iams collector verify --files log --key "$KEY" > state          # is this what was signed?
+iams collector verify --files log --key "$KEY" --since state    # is everything from then still there?
+iams collector witness --url https://audit.example.net:8447 --key "$KEY" state
+iams collector prove --files log --key "$KEY" --instance berlin-1 4711 > proof.json
+iams collector check-proof --key "$KEY" proof.json record.json
+```
+
+Run `witness` every hour or so on a third machine: it fails if the collector has removed or changed
+anything since the last time, or doesn't answer. `prove` is for showing one record to somebody, an auditor or a
+court, without showing them the others.
+
+Good to know:
+
+- **The two machines must have nothing in common** that an intruder could use: not the administrators'
+  passwords, not the backup, not the automation that installs both. Let only the machines with IAMS connect to
+  the port of the collector: strangers can't add anything, but they could keep it busy.
+- **It keeps what was, and can't tell whether a machine is still itself.** Whoever has root on a machine with IAMS
+  has the key that it signs with, and can go on in its name: with signs of life, and with records that say nothing
+  about them. What it has from before stays as it is.
+- **After a break-in**, remove the `[[instances]]` entry of that machine, and restart the collector. Whoever
+  has been there could have copied its key. The new one gets another name and key.
+- **It never deletes anything.** While IAMS has nothing to record, nothing is added. If it records
+  something every second, that takes about 130 MB a day, and some 100 bytes of memory for each entry. If it
+  gets too much, begin with another collector: a new name, folder and key. The old folder can still be read
+  and checked, and can go to storage that nobody can change (object lock, WORM) as it is.
+- **Update the collector first**, then the instances. A collector that is older than an instance says that it has
+  to be updated, and until then the records wait. Nothing is lost.
+- **If you [restore a backup](#back-up-and-go-on-after-losing-everything)**, IAMS has another key for the
+  collector, which isn't in any backup. So the collector takes nothing from it, and both send mail, until somebody
+  replaces the `[[instances]]` entry with what `iams collector instance` prints now, and restarts the collector.
+  Best give it another `instance` name: then its log begins again there, and the one from before stays as it is.
+  With the old name, the collector says that the log was changed if records are missing in it. The same goes for a copy of
+  the data folder, except that it still has the old key.
+- Every instance sends its own audit log, and a collector takes those of several installations.
 
 ### Limit what a break-in gets
 
@@ -1673,6 +1781,10 @@ off people who were there only yesterday.
     (`system.audit_log_cut`) although nobody had touched it, and it wasn't noticed if the other one's really was. Logs
     that there are already stay as they are. If two of yours have the same first line, stop one of the two instances,
     move its log away and start it again.
+67. [A collector on another machine](#keep-the-audit-log-where-an-intruder-cant-reach-it) can keep the
+    audit log where nobody can change it who has taken over the one with IAMS. Nothing changes until there is
+    an `[audit_collector]` section. An earlier version doesn't know that section, so take it out before you
+    go back to one.
 
 ### Connect an application
 
@@ -1990,6 +2102,9 @@ iams download-breached-passwords OUT    fetch the Have I Been Pwned list
 iams import-breached-passwords IN OUT   make a fast list from a plain or HIBP text file
 iams keys rotate      -c iams.toml   new active signing key (old keys still verify)
 iams audit verify     -c iams.toml   verify the audit hash chain
+iams collector serve  -c collector.toml   keep the audit logs of other machines
+iams collector key | new-reader-key | instance   what to fill in, on each side
+iams collector read | verify | prove | check-proof | witness   read and check what it has
 iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm when somebody tries it
 iams decoy accounts   -c iams.toml   which accounts are decoys
 iams enable-account   -c iams.toml USERNAME   enable an account when no administrator can (IAMS must be stopped)
@@ -2017,8 +2132,8 @@ crates/
   iams-server   HTTP server (axum), sign-in pages, admin/account APIs, rate limits, `iams` CLI
   iams-store-postgres  PostgreSQL storage backend with migrations
 docs/           architecture, threat model, roadmap
-config/         example configuration
-deploy/         systemd unit with tests for several distributions, container file
+config/         example configuration, also for a collector of audit logs
+deploy/         systemd units with tests for several distributions, container file
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how they fit together.

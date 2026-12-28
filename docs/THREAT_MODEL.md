@@ -173,6 +173,18 @@ This document lists what IAMS defends against, how, and what it currently does
 | Reading secrets in the log of the program, or in one that was sent to somebody who should look for a problem | Passwords, codes, tokens and cookies are never logged, neither by IAMS nor by the libraries it uses, also not at the most detailed level (`RUST_LOG=trace`) | yes (the log of a whole day at work is searched for everything that was sent) |
 | Watching the numbers for the monitoring system to see whether an attack has been noticed | They are off by default, have an address of their own, and need a token if other machines can reach it. They have no names or addresses | yes |
 | Taking over the machine and removing the last records of the audit log, or all of it | IAMS has told the database, the security contacts and the system's log where it ended, and says so at the next start, or within five seconds if it is running | yes (with the real programs) |
+| Taking over the machine with all its keys, and writing another audit log | With a [collector](ARCHITECTURE.md#the-audit-log-on-another-machine): it has the records within about a second, only ever adds, and keeps what contradicts them next to them. Both sides send mail | yes (with the real programs, and an attacker who has every key) |
+| The same, while the collector can't be reached | Each record has a second MAC, with a key that no longer exists. Changing, removing or replacing what is waiting shows when it is read | yes |
+| Using the keys of a machine to write a record today that is supposed to be older | The collector notes when each record comes, by its own clock, and `iams collector read` says which came later than they could have | yes |
+| Leaving out what a check needs, so that nobody can check | `iams collector read` has a line for everything that it can't check, and ends with an error | yes (each part left out, one after the other) |
+| Setting off an alarm in the server, and being faster than whoever hears of it | The alarm is on its way to the collector before the server gets an answer, and the collector sends mail as well, even if that instance has sent too much already. Nobody waits for longer than 0.3 seconds, so alarms can't be used to stop the keeper | yes |
+| Copying the whole machine with all its keys, and running both | As soon as both have recorded something, one contradicts the other: `forked` at the collector, and `system.audit_log_differs` at the one that comes later | yes (with every key) |
+| Going on as an instance with its backup | The key for the collector isn't in a backup. Somebody has to enter the new one first, and what was there before stays | yes (with the real programs) |
+| Cutting IAMS off from its collector, or stopping it without a word | Both sides send mail after a minute. If the settings say so, nobody gets new powers until then | yes (also with the real programs) |
+| Taking over the collector to remove or change something, or having it lie to an instance | Its state is signed, and has to go on from every state before. The instances check that each time, and so does `iams collector witness` from a third machine. The process itself can only add | yes (a collector that rewrites, forgets, invents, or answers with something old) |
+| Reading the audit log on the collector, or in its backup | It is encrypted for a key that is on neither machine | yes |
+| Filling the disk of the collector from an instance that was taken over | So many MiB a day (`most_mib_per_day`), and so many contradictions, then nothing more, and mail. Others aren't affected | yes |
+| Strangers who send something to the collector, or keep it busy | They need the key of an instance. Connections have limits, and those that keep it waiting go first | yes |
 | Memory reaching the disk or other programs | On Linux: no crash dumps, no access for other processes of the same user, and no swapping where locking memory is allowed (otherwise a warning) | yes, except swapping |
 | Passwords seen by a proxy that ends TLS, in its log or in leaked memory, or by the server | The browser encrypts them for the key keeper, at sign-in and where they are changed (HPKE, RFC 9180), filled up so that the length says nothing. Browsers without JavaScript send them as they are, which the audit log shows | yes (real browsers through a proxy that records everything; the server's memory while it works on a sign-in or a change) |
 | Recorded sign-in sent again | What the browser encrypts is tied to the challenge of one page, which counts once and is bound to one browser | yes |
@@ -553,12 +565,28 @@ Tracked in the roadmap:
   have said before that.
 - **Organisations aren't signed.** Somebody who can write to the database can rename one, or
   add one, which has no accounts then.
-- **Cutting off the audit log is noticed, not prevented.** Somebody who has the machine *and* can
+- **Without a collector, cutting off the audit log is noticed, not prevented.** Somebody who has the machine *and* can
   write to the database can put an older end there. Then it takes the mail, the collected logs or
   the monitoring system to notice, by hand (`iams audit verify --end`). What happened in the
   last five seconds before somebody ends IAMS by force isn't known anywhere else. With the file
   store, there is no comparison at the start at all. Damage to the last line looks like a record that was cut off, which
   `iams audit verify` mentions. With several instances, each keeps its own audit chain.
+- **With a collector, some things remain.** What happens in the last second before somebody takes over the
+  machine or cuts the connection is on it alone. They can't change that unnoticed, but they can remove it, and then it is
+  only known that something is missing, from the next record on. From then on, they can write whatever they
+  like in the name of that instance: what is outside is as true as the machine was at that moment. With its keys,
+  they can also say every ten seconds that all is well, whether or not IAMS still runs, or stop the machine and go on
+  with a copy of it. The collector notices a copy only if both have something to record. The
+  collector sees how many records come when, which says how busy people are. Recorded traffic could be read by somebody
+  with a large quantum computer one day: HPKE uses X25519. Keys that have been replaced may be found on an SSD that keeps old blocks.
+  After a power failure, the last records may have no second MAC, which looks the same as if somebody had
+  removed it. A record longer than 64 KiB is sent only in part. Somebody who has taken over *both*
+  machines can remove everything that no witness and nobody's copy knows of.
+- **What was in the audit log before there was a collector** is as true as the machine was until then. `iams collector
+  read` says how many records that is.
+- **The collector is one machine.** If it is down, IAMS goes on and says so. It has no second one that takes
+  over; the records wait. Whoever can reach its port can keep long parcels out with some hundred
+  connections, which also shows after a minute.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
   accounts and re-MAC the audit log. Whoever loses it loses every password and
   authenticator app with it. A TPM chip, a KMS or an HSM keeps it from being copied with the disk or a

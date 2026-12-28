@@ -144,6 +144,7 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> KeystoreError + '_ {
 
 const SIGNING_CONTEXT: &[u8] = b"iams/signing-key/v1";
 const PUBLIC_CONTEXT: &[u8] = b"iams/signing-key-of-an-agent/v1";
+const SENDER_CONTEXT: &[u8] = b"iams/key-of-a-sender/v1";
 
 /// Create `dir` (mode 0700 on Unix) if needed.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), KeystoreError> {
@@ -443,6 +444,58 @@ fn write_key(
         serde_json::to_vec_pretty(&file).map_err(|e| KeystoreError::Invalid(e.to_string()))?;
     write_private(&dir.join(name), &json)?;
     Ok(file.kid)
+}
+
+/// What belongs to sending the audit log to a collector.
+#[derive(Debug)]
+pub struct SenderFiles {
+    /// What this instance signs with there. No other has the same.
+    pub key: SigningKey,
+    /// What is waiting.
+    pub queue: iams_audit::outside::Files,
+    /// What the collector has confirmed.
+    pub confirmed: fs::File,
+}
+
+/// Open the files for that, or make them.
+pub fn open_sender(data_dir: &Path, secrets: &Secrets) -> Result<SenderFiles, KeystoreError> {
+    let key = sender_key(data_dir, secrets)?;
+    let own = |name| {
+        let mut opts = fs::OpenOptions::new();
+        let path = data_dir.join("outside").join(name);
+        open_private(&path, opts.write(true).truncate(false))
+    };
+    let log = data_dir.join("audit.jsonl");
+    Ok(SenderFiles {
+        key,
+        queue: iams_audit::outside::Files {
+            log: fs::File::open(&log).map_err(io(&log))?,
+            tags: own("tags")?,
+            key: own("next")?,
+        },
+        confirmed: own("confirmed")?,
+    })
+}
+
+/// The key of this instance for its collector. It is made when somebody asks for it first.
+pub fn sender_key(data_dir: &Path, secrets: &Secrets) -> Result<SigningKey, KeystoreError> {
+    let dir = data_dir.join("outside");
+    ensure_private_dir(&dir)?;
+    let path = dir.join("key");
+    if !path.exists() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let secret = key.secret_bytes().expect("it was made here");
+        let sealed = secrets.seal.seal(SENDER_CONTEXT, &secret);
+        // Whole, or not at all.
+        let new = dir.join(format!("key.{}", std::process::id()));
+        write_private(&new, sealed.as_bytes())?;
+        fs::rename(&new, &path).map_err(io(&path))?;
+    }
+    let sealed = fs::read_to_string(&path).map_err(io(&path))?;
+    let bad = || KeystoreError::Invalid(format!("{}: wrong master key?", path.display()));
+    let secret = secrets.seal.open(SENDER_CONTEXT, sealed.trim());
+    let secret = secret.map_err(|_| bad())?;
+    SigningKey::from_secret_bytes(Algorithm::EdDSA, &secret).map_err(|_| bad())
 }
 
 /// Load every signing key. Unless an agent has the one that `signs`, the newest one

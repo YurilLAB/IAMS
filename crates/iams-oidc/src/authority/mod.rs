@@ -52,6 +52,7 @@ mod local;
 mod losses;
 mod newest;
 mod noted;
+mod outside;
 pub mod policies;
 pub mod records;
 mod repeated;
@@ -101,6 +102,7 @@ pub use keepers::{ForKeepers, HeardKeepers};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use losses::StoreList;
 pub use noted::{BACKUP_MADE, BackupMade, Noted};
+pub use outside::{OutsideLog, URGENT};
 pub use policies::Policy;
 pub use restart::Journal;
 pub use sources::Source;
@@ -136,6 +138,10 @@ pub enum Refusal {
     /// browser. See [`Authority::confirm_browser`].
     #[error("the browser is not confirmed")]
     Unconfirmed(Unconfirmed),
+    /// Nothing gets to the collector of the audit log, and the settings say that nobody
+    /// gets new powers then.
+    #[error("the audit log does not get to its collector at the moment")]
+    NotOnRecord,
     /// No server that is still itself asks for this.
     #[error("refused: {0}")]
     Forbidden(String),
@@ -891,6 +897,18 @@ questions! {
 
     /// Here they are. If they are genuine, the log says since when they were there.
     LookAt = look_at(shown: Contents) -> ();
+    /// The next parcel for the collector of the audit log, if there is something to send.
+    Parcel = parcel() -> Option<String>;
+
+    /// What the collector has answered to that, or why there is no answer. Says whether
+    /// more is waiting that can be sent at once.
+    ParcelAnswered = parcel_answered(answer: Result<String, String>) -> bool;
+
+    /// This instance is about to stop. The next parcel says so.
+    SayGoodbye = say_goodbye() -> ();
+
+    /// How much of the audit log is outside, if there is a collector.
+    OutsideLog = outside_log() -> Option<OutsideLog>;
 
     /// What there is for the key keepers of the other instances, by way of the
     /// store. That has `got` the message with this number, and `saved` these

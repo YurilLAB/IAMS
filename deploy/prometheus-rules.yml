@@ -32,6 +32,15 @@ groups:
           description: >-
             Nothing in IAMS removes any. Unless you have restored a backup or begun a new log,
             somebody hides what they did. Prometheus knows how many there were, and when.
+      - alert: IamsAuditLogNotOutside
+        # Only with a collector. IAMS itself sends mail after a minute.
+        expr: time() - iams_audit_log_outside_timestamp_seconds > 300
+        labels: { severity: critical }
+        annotations:
+          summary: The audit log of IAMS at {{ $labels.instance }} doesn't get to its collector.
+          description: >-
+            Whoever takes over that machine now could remove what hasn't been sent. If the
+            collector is up and the network is fine, somebody may be in between.
       - alert: IamsInstanceUnheard
         # An hour after you have taken one away on purpose, this is over.
         expr: iams_instances < max_over_time(iams_instances[1h])
@@ -50,7 +59,7 @@ groups:
       - alert: IamsIntruder
         # None of this happens by accident.
         expr: >-
-          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.keeper_alarm_elsewhere|system.record_refused|system.record_missing|system.record_outdated|system.audit_log_cut|system.audit_log_touched|system.messages_missing|authz.escalation_blocked"}[10m])) > 0
+          sum by (instance, action) (increase(iams_events_total{action=~"decoy.used|system.keeper_alarm|system.keeper_alarm_elsewhere|system.record_refused|system.record_missing|system.record_outdated|system.audit_log_cut|system.audit_log_touched|system.messages_missing|authz.escalation_blocked|system.audit_log_differs|system.collector_changed"}[10m])) > 0
         labels: { severity: critical }
         annotations:
           summary: "IAMS at {{ $labels.instance }} has recorded {{ $labels.action }}: see its audit log."

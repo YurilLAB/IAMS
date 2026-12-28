@@ -40,6 +40,7 @@ use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
 use super::losses::{Losses, StoreList};
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
+use super::outside::ToCollector;
 use super::policies::{Computer, Device, Missing, Policies, Policy, Visit};
 use super::records::{self, Change, Record, check_nobody, is_genuine};
 use super::repeated::Repeated;
@@ -735,7 +736,7 @@ pub struct LocalAuthority {
     hasher: PasswordHasher,
     rules: RwLock<Rules>,
     clock: Arc<dyn Clock>,
-    audit: Arc<AuditLog>,
+    pub(super) audit: Arc<AuditLog>,
     /// Proofs of possession that have been used for a change.
     seen: Seen,
     /// Sign-ins that are complete, and codes that were redeemed.
@@ -771,11 +772,14 @@ pub struct LocalAuthority {
     noted: Mutex<Noted>,
     /// Whether the security contacts have got mail, and when.
     mailed_at: OnceLock<u64>,
+    /// Keeps the audit log somewhere else.
+    pub(super) collector: Option<ToCollector>,
 }
 
 impl Authority for LocalAuthority {
     fn ask(&self, question: Ask) -> Result<Reply, Refusal> {
         self.counting.lock().wake(self.now());
+        self.look_at_collector();
         let answer = self.answer(question);
         if let Err(Refusal::Forbidden(attempt)) = &answer {
             self.alarm(attempt);
@@ -836,6 +840,7 @@ impl LocalAuthority {
             losses: Mutex::default(),
             noted: Mutex::default(),
             mailed_at: OnceLock::new(),
+            collector: None,
         }
     }
 
@@ -979,13 +984,14 @@ impl LocalAuthority {
         *self.rules.write() = rules;
     }
 
-    fn now(&self) -> u64 {
+    pub(super) fn now(&self) -> u64 {
         self.clock.now()
     }
 
-    fn record(&self, event: Event) -> Result<(), Refusal> {
+    pub(super) fn record(&self, event: Event) -> Result<(), Refusal> {
         let recorded = self.audit.record(self.now(), event);
-        recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
+        let record = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
+        self.hurry(&record);
         Ok(())
     }
 
@@ -1002,7 +1008,10 @@ impl LocalAuthority {
         }
         let recorded = self.audit.record(self.now(), event);
         let alarm = match &recorded {
-            Ok(record) => Alarm::of(record),
+            Ok(record) => {
+                self.hurry(record);
+                Alarm::of(record)
+            }
             Err(_) => Alarm::unrecorded(self.now(), attempt),
         };
         tracing::error!(
@@ -3744,7 +3753,13 @@ impl LocalAuthority {
                 Proof::Provisioning { roles, .. } => {
                     self.switches_off_admin(&before, &changes, roles, &by)
                 }
-                proof => self.makes_admin(&after, &changes, proof),
+                proof => {
+                    let made = self.makes_admin(&after, &changes, proof);
+                    if made.is_some() || self.opens_admin(&before, &changes, proof) {
+                        self.may_give_powers()?;
+                    }
+                    made
+                }
             };
             (by, names)
         } else if matches!(proof, Proof::Setup) {
@@ -3856,6 +3871,22 @@ impl LocalAuthority {
             Proof::Approval { asked_by, .. } => event.detail("asked_by", &asked_by.username),
             _ => event,
         })
+    }
+
+    /// Whether somebody opens the account of another administrator. That is as good as a
+    /// new one.
+    fn opens_admin(&self, user: &User, changes: &BTreeSet<Change>, proof: &Proof) -> bool {
+        let (Proof::Token(caller)
+        | Proof::Approval {
+            approved_by: caller,
+            ..
+        }) = proof
+        else {
+            return false;
+        };
+        caller.user.id != user.id
+            && changes.iter().any(Change::opens_a_door)
+            && sources::may_be_admin(self.records_key(), user, &caller.roles, self.now())
     }
 
     /// The store has a version of `user` from before something was taken away,
@@ -4074,6 +4105,11 @@ impl LocalAuthority {
         {
             return Err(Refusal::forbidden("register something that is no network"));
         }
+        let gives_access =
+            |what: &str| [records::CREATED, "secret", "keys", "networks"].contains(&what);
+        if by.as_ref().is_some_and(|(_, what)| gives_access(what)) {
+            self.may_give_powers()?;
+        }
         let context = client_context(&after.client_id);
         match &mut after.kind {
             ClientKind::Confidential { secret_hash } => {
@@ -4098,7 +4134,7 @@ impl LocalAuthority {
         records::sign(&self.records, &mut after, self.now());
         if let Some((by, what)) = by {
             self.log_change(by.id.to_string(), &after, what)?;
-            if [records::CREATED, "secret", "keys", "networks"].contains(&what) {
+            if gives_access(what) {
                 // For whoever gets in, that is a way to stay.
                 self.record(
                     Event::new(by.id.to_string(), APPLICATION_ACCESS, Outcome::Success)

@@ -48,17 +48,25 @@ struct Health {
 #[allow(
     deprecated,
     reason = "deprecated for lacking post-quantum key exchange, which protects traffic that is \
-              worth recording for decades; five digits of a hash are not"
+              worth recording for decades; five digits of a hash are not, and what goes to a \
+              collector is encrypted before that"
 )]
-fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// How IAMS makes connections with TLS to anybody.
 pub(crate) fn https() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    https_with(RootCerts::PlatformVerifier)
+}
+
+/// The same with somebody whose certificate comes from one of these.
+pub(crate) fn https_with(
+    roots: RootCerts,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     let tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(tls_provider())
-        .root_certs(RootCerts::PlatformVerifier)
+        .root_certs(roots)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)

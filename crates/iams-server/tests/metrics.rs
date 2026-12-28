@@ -171,6 +171,8 @@ async fn they_say_so_if_the_store_is_gone() {
     assert_eq!(numbers(&t).await["iams_store_up"], 0.0);
 }
 
+const OUTSIDE: &str = "iams_audit_log_outside_timestamp_seconds";
+
 /// Whoever renames something here would switch off somebody's alarm.
 #[tokio::test]
 async fn the_alert_rules_ask_for_what_there_is() {
@@ -180,8 +182,8 @@ async fn the_alert_rules_ask_for_what_there_is() {
     let known = |name: &str| {
         let with_labels = format!("{name}{{");
         numbers.keys().any(|n| n == name || n.starts_with(&with_labels))
-            // There are none in this test.
-            || ["iams_connections", "iams_connections_max"].contains(&name)
+            // There are none in this test. `tests/isolation.rs` has a collector.
+            || ["iams_connections", "iams_connections_max", OUTSIDE].contains(&name)
     };
     let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
     let names: BTreeSet<_> = rules

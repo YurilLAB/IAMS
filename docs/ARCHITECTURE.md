@@ -912,6 +912,87 @@ their way. Inside is a line that says which parts there are, and then the parts:
   smaller than the time of the authority at that moment, which is what `--intruder-since` goes by. Whoever has
   the master key can choose the number, but then the log doesn't have the fingerprint.
 
+## The audit log on another machine
+
+`[audit_collector]` sends every record to a collector (`iams collector serve`), a program without anything
+of IAMS: no store, no master key, not even the key to read what it has. The formats and rules are in
+`iams_audit::outside`, so that both sides and every test use the same.
+
+```text
+key keeper                          porter                      collector
+record ─► audit.jsonl               POST /v1/parcels            signature? number? fits?
+       └► second MAC, next key                                    │
+parcel (signed, contents sealed) ─► over TLS ─────────────────► entries.jsonl, sealed.jsonl
+receipt: right key? goes on? ours? ◄─────────────────────────── tree, signed checkpoint
+```
+
+**Who does what.** The keeper makes the parcels and checks the receipts, the porter only carries them. A
+porter that somebody has taken over can lose parcels, which shows after `alarm_after_secs`, and nothing
+else. The server isn't asked and doesn't hear of it: if it asks for a parcel, that is an alarm.
+
+**A parcel** has up to 500 records or 192 KiB, one at a time, about once a second, and every ten
+seconds one without records. In the clear, it says which instance, which log (the start of its first MAC),
+the number of the first record, and the SHA-256 of each line and of the one before. The lines themselves are sealed for
+the reader's key with HPKE (X25519, RFC 9180), tied to instance, log and number. All of it is signed
+with an Ed25519 key that is only for this. Each parcel has a larger number than the one before, so nobody
+can use old ones to have an instance look alive.
+
+**The audit log is the queue.** Nothing is kept twice, and nothing gets lost however long the collector is away.
+`data_dir/outside/` has the rest: the key, what was confirmed last, and the second MACs.
+
+**Alarms** (`authority::URGENT`) don't wait for their turn. The porter asks ten times a second whether there
+is one, and then fetches the next parcel at once. Until it has, the keeper answers none of the server's questions, for
+0.3 seconds at most. If that wasn't enough, because the porter is waiting for a slow collector, it doesn't
+try again before something has got there: nobody can use alarms to hold up the keeper. The parcel says in the
+clear that there is an alarm in it, but not which. The collector writes down `alarm` and sends mail, even if that instance
+has sent too much already.
+
+**Second MACs.** Whoever takes over the machine has the key of the audit log. So each record also gets a MAC with
+a key that is replaced by its own HMAC afterwards, as described by Bellare and Yee. The first key goes to the collector,
+sealed for the reader, in the first parcel. If the log is older than that, the key says with which record the
+second MACs begin, so the reader knows from the beginning which ones can't have any. Later, nobody can say that any
+more. Another collector, another reader or another name of the instance needs a new first key. Whoever comes later can't make the MACs of the records that are still waiting,
+nor go on with the old key after removing some.
+
+**The collector only adds.** `entries.jsonl` has one line for each parcel with records, and for
+everything that it has noticed: another log, records that contradict those that are here (`forked`),
+missing ones, silence, and that it wasn't there itself. It accepts records that contradict others, as a new branch: they may be all
+that there is of what happens now. Each line is a leaf of a Merkle tree (RFC 9162, section 2.1), and the root
+is signed as a checkpoint (C2SP `tlog-checkpoint`, a signed note). Both files are open for appending
+only, and none of the processes has a system call that shortens a file or opens these again: Landlock
+leaves it the folder `signed/` to write to, seccomp has no `ftruncate`. A line that couldn't be
+written completely gets an ending that makes it no entry.
+
+**A receipt** is the signed checkpoint, the last entry with records of this log, and two proofs: that this entry is in
+the tree, and that the tree goes on from the last checkpoint that this instance has seen. The keeper compares the
+hashes in it with its own records. So the collector can't confirm something else, and can't forget
+something without two signed states that contradict each other.
+
+**Whoever reads it** (`Books`) checks the state and the tree, and then every record: its hash, whether it goes on
+from the one before, the second MAC, and its time. If something is missing that a check needs, that is a line of its own,
+or leaving it out would be the way around the check. Only the first MAC isn't checked, whose key the reader doesn't
+have. All times of the collector are by its own clock. Whoever has the keys of an instance can write today what is supposed to
+have happened last week, but can't send it last week: a record that comes more than an hour late, not counting the
+time in which the instance was silent, had sent too much or found no collector, or that is more than five minutes
+ahead, is a line as well.
+
+**Versions.** Both sides refuse fields and kinds of entries that they don't know, because whatever is overlooked
+isn't checked. So the collector is updated first, and has to understand the instances of the version before. It
+tells an instance that is ahead of it what to do. Others may sign a checkpoint as well (witnesses): signatures by keys that
+nobody knows are skipped, as the format wants it, and a wrong one by the collector's own key makes it worthless.
+
+**At the start**, the keeper compares the last confirmed record with the log as it finds it
+(`system.audit_log_differs`), and the collector compares everything with what it had signed. It doesn't go on with
+files that were changed.
+
+**At the end**, the porter goes on until the keeper says that the end is on record and that this has got there, for
+one and a half seconds at most. An orderly end says goodbye, so that the collector's mail can say which of the two
+it was.
+
+`Refusal::NotOnRecord` is the answer to new administrators, changes that open another administrator's account,
+and access for applications, with `needed_for_new_powers` and if not everything was outside in the last 30
+seconds. The keeper decides that, not the server.
+
 ## Changes that take two administrators
 
 ```text

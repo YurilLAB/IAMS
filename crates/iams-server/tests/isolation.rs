@@ -34,6 +34,8 @@ use iams_server::keystore::{self, MasterKeyFrom};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 
+#[path = "common/certificate.rs"]
+mod certificate;
 #[path = "common/old_kernel.rs"]
 mod old_kernel;
 #[path = "common/ports.rs"]
@@ -824,6 +826,602 @@ fn nobody_cuts_off_the_audit_log_unnoticed() {
     assert!(mail.contains("The store knows of 1 other"), "{mail}");
     assert_eq!(site.count("system.audit_log_begun", "success"), 1);
     running.stop();
+}
+
+/// A machine that keeps the audit logs of others.
+struct Collector {
+    site: Site,
+    /// What its configuration file says.
+    config: String,
+    inbox: Inbox,
+}
+
+/// The mail that came with this in its subject, and nothing that came before it.
+fn next_mail(inbox: &Inbox, subject: &str) -> String {
+    let started = Instant::now();
+    loop {
+        {
+            let mut inbox = inbox.lock().unwrap();
+            let is_it = |m: &String| m.replace("\n ", " ").contains(subject);
+            if let Some(n) = inbox.iter().position(is_it) {
+                let mail = inbox.drain(..=n).next_back().unwrap();
+                return mail.replace("=\n", "").replace("=3D", "=");
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            let inbox = inbox.lock().unwrap();
+            let subjects = inbox.iter().flat_map(|m| m.lines());
+            let subjects = subjects.filter(|l| l.starts_with("Subject: "));
+            let subjects: Vec<_> = subjects.collect();
+            panic!("no mail about {subject}, only {subjects:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Collector {
+    fn new() -> Self {
+        let site = Site::new("", "");
+        let (certificate, key) = certificate::for_localhost();
+        let certificate = site.file("cert.pem", certificate);
+        let key = site.file("key.pem", key);
+        let (smtp, inbox) = mail_server();
+        let config = format!(
+            "name = \"log.example.org\"\nbind = \"127.0.0.1:{}\"\ndata_dir = {:?}\n\
+             certificate = {certificate:?}\ncertificate_key = {key:?}\nsilent_after_secs = 20\n\
+             {}security_contacts = [\"audit@other.example\"]\n",
+            site.port,
+            site.data(),
+            email(smtp),
+        );
+        let mut new = Self {
+            site,
+            config,
+            inbox,
+        };
+        let (ok, public) = new.run(&["new-reader-key", "reader.key"]);
+        assert!(ok, "{public}");
+        new.site.env.insert("READER".into(), public.trim().into());
+        new
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        self.site.file("collector.toml", &self.config);
+        // The same way of starting it, with other arguments.
+        let any = self.site.command(&[]);
+        let mut command = Command::new(any.get_program());
+        if root() {
+            command.uid(ORDINARY_USER).gid(ORDINARY_USER);
+        }
+        command.arg("collector").args(args);
+        command.current_dir(self.site.dir.path());
+        command
+    }
+
+    /// Whether it succeeded, and what it printed. What it said besides goes to `said`.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let out = self.command(args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        *self.site.said.lock().unwrap() = text(out.stderr);
+        (out.status.success(), text(out.stdout))
+    }
+
+    fn key(&self) -> String {
+        let (ok, key) = self.run(&["key"]);
+        assert!(ok);
+        key.trim().into()
+    }
+
+    /// What somebody has to write into the settings here, so that `site` may send something.
+    fn entry_of(site: &Site) -> String {
+        let out = site.command(&["collector", "instance"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Have `site` send its audit log here.
+    fn takes(&mut self, site: &mut Site, name: &str) {
+        let certificate = self.site.path("cert.pem");
+        site.sections = format!(
+            "[audit_collector]\nurl = \"https://localhost:{}\"\nkey = \"{}\"\n\
+             reader_key = \"{}\"\ninstance = \"{name}\"\ncertificate = {certificate:?}\n\
+             alarm_after_secs = 20\n{}",
+            self.site.port,
+            self.key(),
+            self.site.env["READER"],
+            site.sections,
+        );
+        self.config += &Self::entry_of(site);
+    }
+
+    fn start(&self) -> Running {
+        let log = self.site.path("log");
+        let to = File::options().create(true).append(true).open(&log);
+        let mut command = self.command(&["serve"]);
+        let child = command.stdout(Stdio::null()).stderr(to.unwrap()).spawn();
+        let mut child = child.unwrap();
+        wait_for("collector", || {
+            let says = || fs::read_to_string(&log).unwrap();
+            assert_eq!(child.try_wait().unwrap(), None, "{}", says());
+            TcpStream::connect(("127.0.0.1", self.site.port)).ok()
+        });
+        Running { child, log }
+    }
+
+    /// The audit log of an instance, as it is here, and whether nothing is wrong with it.
+    fn read(&self, name: &str) -> (bool, String) {
+        let key = self.key();
+        self.run(&[
+            "read",
+            "--files",
+            "data/log",
+            "--key",
+            &key,
+            "--reader-key",
+            "reader.key",
+            "--instance",
+            name,
+        ])
+    }
+
+    /// Wait until it has as much as there is on the other machine.
+    fn has_all(&self, name: &str, there: &Site) -> String {
+        wait_for("everything", || {
+            let log = fs::read_to_string(there.data().join("audit.jsonl")).unwrap();
+            let (_, here) = self.read(name);
+            here.ends_with(&log).then_some(here)
+        })
+    }
+}
+
+/// End it as service managers do.
+fn end(mut running: Running) {
+    running.signal("-TERM");
+    assert!(running.ended().success(), "{}", running.log());
+}
+
+#[test]
+fn the_audit_log_is_on_another_machine_as_well() {
+    let mut collector = Collector::new();
+    let mut site = Site::new("", QUICK);
+    collector.takes(&mut site, "one");
+    let port = free_port();
+    site.sections += &format!("\n[metrics]\nbind = \"127.0.0.1:{port}\"\n");
+    let numbers = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let headers = "host: monitoring\r\nconnection: close\r\n";
+        write!(stream, "GET /metrics HTTP/1.1\r\n{headers}\r\n").unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let number = |name: &str| between(&text, &format!("\n{name} "), "\n").parse::<u64>();
+        (
+            number("iams_audit_log_waiting").unwrap(),
+            number("iams_audit_log_outside_timestamp_seconds").unwrap(),
+        )
+    };
+    let there = collector.start();
+    let status = fs::read_to_string(format!("/proc/{}/status", there.child.id())).unwrap();
+    for line in ["NoNewPrivs:\t1", "Seccomp:\t2", "CapEff:\t0000000000000000"] {
+        assert!(status.contains(line), "{status}");
+    }
+    let running = site.start();
+    assert_confined(&running);
+    site.guess(1);
+    collector.has_all("one", &site);
+    let (waiting, since) = wait_for("a receipt", || {
+        let (waiting, since) = numbers();
+        (waiting == 0).then_some((waiting, since))
+    });
+    assert!(waiting == 0 && now() - since < 20, "{since}");
+    // It isn't there for a while, and nobody has to wait for it.
+    end(there);
+    site.sign_in(PASSWORD, None).unwrap();
+    assert!(numbers().0 > 0);
+    running.stop();
+    let running = site.start();
+    site.guess(2);
+    let there = collector.start();
+    collector.has_all("one", &site);
+    // The end is there before it is the end.
+    running.stop();
+    let (ok, all) = collector.read("one");
+    assert!(ok, "{}", collector.site.said.lock().unwrap());
+    let log = fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
+    assert_eq!(all, log);
+    assert_eq!(site.count("system.stop", "success"), 2);
+    assert!(
+        all.trim_end()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("system.stop")
+    );
+    // Whoever takes the files of the collector finds nothing in them.
+    for name in [
+        "entries.jsonl",
+        "sealed.jsonl",
+        "signed/checkpoint",
+        "signed/numbers",
+    ] {
+        let file = fs::read_to_string(collector.site.data().join("log").join(name)).unwrap();
+        for word in ["alice", "auth.", "system.", "127.0.0.1"] {
+            assert!(!file.contains(word), "{name}: {word}");
+        }
+    }
+
+    // Anybody else can check it with the key: a state and a proof.
+    let key = collector.key();
+    let copy = ["--files", "data/log", "--key", &key];
+    let (ok, state) = collector.run(&[&["verify"], &copy[..]].concat());
+    assert!(ok);
+    collector.site.file("state", &state);
+    let (ok, _) = collector.run(&[&["verify", "--since", "state"], &copy[..]].concat());
+    assert!(ok);
+    let (ok, proof) = collector.run(&[&["prove"], &copy[..], &["--instance", "one", "2"]].concat());
+    assert!(ok);
+    collector.site.file("proof", proof);
+    let lines: Vec<_> = log.lines().collect();
+    for (n, expected) in [(2, true), (3, false)] {
+        collector.site.file("record", lines[n]);
+        let check = ["check-proof", "--key", &key, "proof", "record"];
+        let first = collector.run(&check);
+        // Two that came together are in the same entry.
+        assert!(first.0 == expected || n == 3, "{first:?}");
+    }
+    collector.site.file("record", lines[2].replace("1", "2"));
+    let (ok, _) = collector.run(&["check-proof", "--key", &key, "proof", "record"]);
+    assert!(!ok);
+
+    // Somebody on a third machine looks at it now and then.
+    let url = format!("https://localhost:{}", collector.site.port);
+    let ask = [
+        "witness",
+        "--url",
+        &url,
+        "--key",
+        &key,
+        "--certificate",
+        "cert.pem",
+        "seen",
+    ];
+    assert!(collector.run(&ask).0);
+    let (ok, said) = collector.run(&ask);
+    assert!(ok && said.contains("everything from before"), "{said}");
+    end(there);
+    // The collector begins again, and has lost everything.
+    fs::remove_dir_all(collector.site.data().join("log")).unwrap();
+    let there = collector.start();
+    assert!(!collector.run(&ask).0);
+    let said = collector.site.said.lock().unwrap().clone();
+    assert!(said.contains("something was removed or changed"), "{said}");
+    end(there);
+}
+
+/// Somebody has the machine with IAMS, and with it every key that is there. They write
+/// another audit log, in which they never were.
+#[test]
+fn nobody_on_the_machine_can_change_what_is_outside() {
+    let mut collector = Collector::new();
+    let (smtp, inbox) = mail_server();
+    let contacts = format!("{}security_contacts = [\"it@acme.example\"]\n", email(smtp));
+    let mut site = Site::new("", &format!("{QUICK}\n{contacts}"));
+    collector.takes(&mut site, "one");
+    *site.inbox.lock().unwrap() = inbox.clone();
+    let there = collector.start();
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    collector.has_all("one", &site);
+    running.stop();
+    let path = site.data().join("audit.jsonl");
+    let as_it_was = fs::read_to_string(&path).unwrap();
+    let secrets = keystore::load_existing_secrets(&site.data(), &MasterKeyFrom::Folder);
+    let audit_key = secrets.unwrap().audit_key;
+    let forge = |keep: &dyn Fn(&iams_audit::Record) -> bool| {
+        let (records, _) = iams_audit::read_jsonl(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let sink = iams_audit::JsonlFileSink::open(&path, false).unwrap();
+        let log = iams_audit::AuditLog::new(audit_key, Box::new(sink), None);
+        for record in records.into_iter().filter(|r| keep(r)) {
+            let mut event = iams_audit::Event::new(&record.actor, &record.action, record.outcome);
+            (event.tenant, event.source_ip) = (record.tenant, record.source_ip);
+            (event.target, event.details) = (record.target, record.details);
+            log.record(record.ts, event).unwrap();
+        }
+        Site::give_away(&path);
+        let (ok, said) = site.run(&["audit", "verify"]);
+        assert!(ok, "{said}");
+    };
+
+    // IAMS itself notices it at the next start, by what the collector has confirmed.
+    forge(&|r| r.action != "auth.login");
+    assert_ne!(fs::read_to_string(&path).unwrap(), as_it_was);
+    let running = site.start();
+    let mail = next_mail(
+        &inbox,
+        "the audit log is not the one that its collector has",
+    );
+    assert!(mail.contains("has the true ones") || mail.contains("has the missing ones"));
+    // So does the collector, whatever the machine says.
+    let mail = next_mail(&collector.inbox, "one has changed its audit log");
+    assert!(mail.contains("Both are here"), "{mail}");
+    running.stop();
+    let (ok, all) = collector.read("one");
+    let said = collector.site.said.lock().unwrap().clone();
+    assert!(!ok && said.contains("CHANGED THERE"), "{said}");
+    assert!(all.starts_with(&as_it_was), "{all}");
+
+    // They have removed everything that IAMS knows about the collector, too.
+    for name in ["confirmed", "tags", "next"] {
+        fs::remove_file(site.data().join("outside").join(name)).unwrap();
+    }
+    forge(&|r| r.action != "auth.failed" && r.seq > 1);
+    let running = site.start();
+    wait_for("another entry", || {
+        let (_, now) = collector.read("one");
+        (now.len() > all.len()).then_some(())
+    });
+    running.stop();
+    let (ok, now) = collector.read("one");
+    assert!(!ok && now.starts_with(&all));
+    end(there);
+}
+
+/// Either of the two may fall silent, and somebody may answer in the place of the
+/// collector.
+#[test]
+fn whoever_falls_silent_is_missed() {
+    let mut collector = Collector::new();
+    let (smtp, inbox) = mail_server();
+    let contacts = format!("{}security_contacts = [\"it@acme.example\"]\n", email(smtp));
+    let mut site = Site::new("", &format!("{QUICK}\n{contacts}"));
+    collector.takes(&mut site, "one");
+    let there = collector.start();
+    let running = site.start();
+    collector.has_all("one", &site);
+    end(there);
+    let mail = next_mail(&inbox, "the audit log does not get to its collector");
+    assert!(mail.contains("Connection refused"), "{mail}");
+    assert_eq!(site.count("system.audit_log_not_outside", "failure"), 1);
+
+    // Another one with the same name and certificate, but not the key.
+    let data = collector.site.data();
+    let kept = collector.site.path("kept");
+    fs::rename(&data, &kept).unwrap();
+    let false_one = collector.start();
+    let mail = next_mail(&inbox, "the collector of the audit log can't be trusted");
+    assert!(mail.contains("its key has not signed the answer"), "{mail}");
+    end(false_one);
+    fs::remove_dir_all(&data).unwrap();
+    fs::rename(&kept, &data).unwrap();
+    let there = collector.start();
+    next_mail(&inbox, "the audit log gets to its collector again");
+    collector.has_all("one", &site);
+
+    // Everything on the machine stops at once, without a word.
+    collector.inbox.lock().unwrap().clear();
+    for pid in running.processes() {
+        let stopped = Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status();
+        assert!(stopped.unwrap().success());
+    }
+    let mail = next_mail(&collector.inbox, "nothing comes from one any more");
+    assert!(mail.contains("hadn't said that it would stop"), "{mail}");
+    for pid in running.processes() {
+        let go_on = Command::new("kill")
+            .args(["-CONT", &pid.to_string()])
+            .status();
+        assert!(go_on.unwrap().success());
+    }
+    next_mail(&collector.inbox, "one is there again");
+    running.stop();
+    end(there);
+    assert!(collector.read("one").0);
+    // If something is missing, whoever reads it hears of that, and so does a script.
+    let sealed = collector.site.path("data/log/sealed.jsonl");
+    let text = fs::read_to_string(&sealed).unwrap();
+    fs::write(&sealed, text.split_once('\n').unwrap().1).unwrap();
+    let (ok, _) = collector.read("one");
+    let said = collector.site.said.lock().unwrap().clone();
+    for word in [
+        "records themselves are gone",
+        "nobody can check what was before",
+    ] {
+        assert!(!ok && said.contains(word), "{said}");
+    }
+}
+
+/// Whoever has a backup and its key could go on as somebody else. So a person has to say
+/// that this is so, and what was there before stays.
+#[test]
+fn a_restored_instance_does_not_go_on_without_a_word() {
+    let mut collector = Collector::new();
+    let mut site = Site::new("", QUICK);
+    let safe = recovery_key(&mut site);
+    collector.takes(&mut site, "one");
+    let nobody = collector.config.find("[[instances]]").unwrap();
+    let there = collector.start();
+    let running = site.start();
+    site.sign_in(PASSWORD, None).unwrap();
+    let to = site.folder("backups").join("one");
+    let to = to.to_str().unwrap();
+    let (ok, said) = site.run(&["backup", "create", to]);
+    assert!(ok, "{said}");
+    site.guess(1);
+    running.stop();
+    let log = |site: &Site| fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
+    let before = log(&site);
+    let copy = site.file("audit-copy.jsonl", &before);
+    fs::rename(site.data(), site.path("lost")).unwrap();
+    let copy = copy.to_str().unwrap();
+    let args = ["backup", "restore", to, "--key", &safe];
+    let (ok, said) = site.run(&[&args[..], &["--log", copy]].concat());
+    assert!(ok, "{said}");
+
+    // It has another key, and nothing that it sends gets into the log.
+    let running = site.start();
+    wait_for("record", || {
+        (site.count("system.audit_log_not_outside", "failure") == 1).then_some(())
+    });
+    assert!(log(&site).contains("the signature is wrong"));
+    assert!(collector.read("one") == (true, before.clone()));
+
+    // Somebody says that this is the same one. It has everything from before, so it just
+    // goes on.
+    collector.config.truncate(nobody);
+    collector.config += &Collector::entry_of(&site);
+    end(there);
+    let there = collector.start();
+    let all = collector.has_all("one", &site);
+    assert!(all.starts_with(&before) && all.contains("system.backup_restored"));
+    running.stop();
+
+    // Without a later log, it doesn't know the last records. Then both are there, and it is
+    // said that they aren't the same.
+    end(there);
+    let before = collector.read("one").1;
+    fs::rename(site.data(), site.path("lost too")).unwrap();
+    let (ok, said) = site.run(&args);
+    assert!(ok, "{said}");
+    collector.config.truncate(nobody);
+    collector.config += &Collector::entry_of(&site);
+    collector.inbox.lock().unwrap().clear();
+    let there = collector.start();
+    let running = site.start();
+    let mail = next_mail(&collector.inbox, "one has changed its audit log");
+    assert!(mail.contains("If a backup was restored"), "{mail}");
+    wait_for("the new records", || {
+        let (ok, all) = collector.read("one");
+        let new = all.strip_prefix(&before).unwrap();
+        let is_there = new.contains("system.backup_restored");
+        assert!(!(ok && is_there));
+        is_there.then_some(())
+    });
+
+    // Or somebody says that it is another one from now on. Then nothing is wrong with it.
+    running.stop();
+    let is = "instance = \"one\"";
+    assert!(site.sections.contains(is));
+    site.sections = site.sections.replace(is, "instance = \"two\"");
+    collector.config.truncate(nobody);
+    collector.config += &Collector::entry_of(&site);
+    end(there);
+    let there = collector.start();
+    let running = site.start();
+    collector.has_all("two", &site);
+    running.stop();
+    end(there);
+    let (ok, all) = collector.read("two");
+    assert!(all == log(&site));
+    assert!(ok, "{}", collector.site.said.lock().unwrap());
+}
+
+/// What happens last is what everybody will want to know.
+#[test]
+fn the_end_is_on_another_machine_as_well() {
+    let mut collector = Collector::new();
+    let mut site = Site::new("", QUICK);
+    collector.takes(&mut site, "one");
+    let there = collector.start();
+    let last = |site: &Site, outcome: &str| {
+        let (ok, all) = collector.read("one");
+        let log = fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
+        let end = all.trim_end().lines().last().unwrap();
+        let is_it = end.contains("system.stop") && end.contains(outcome);
+        assert!(ok && all == log && is_it, "{end}");
+    };
+    // Somebody ends the process that they have taken over, or it falls over.
+    for _ in 0..3 {
+        let mut running = site.start();
+        let [_, others @ ..] = running.processes();
+        site.guess(1);
+        running.child.kill().unwrap();
+        running.ended();
+        others.into_iter().for_each(gone);
+        last(&site, "failure");
+    }
+    for _ in 0..3 {
+        let running = site.start();
+        site.guess(1);
+        running.stop();
+        last(&site, "success");
+    }
+    // Without isolation, one process does all of it.
+    site.server = "isolation = \"off\"".into();
+    let running = site.start();
+    site.guess(1);
+    collector.has_all("one", &site);
+    end(running);
+    let log = fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
+    assert!(collector.read("one") == (true, log));
+    // Nobody is there. That takes no longer than it may.
+    end(there);
+    site.server = String::new();
+    let running = site.start();
+    site.guess(1);
+    let stopping = Instant::now();
+    running.stop();
+    assert!(stopping.elapsed() < Duration::from_secs(7));
+    assert_eq!(site.count("system.stop", "success"), 4);
+}
+
+/// Somebody has the sign-in of an administrator, and sees to it that nobody outside hears
+/// what they do with it.
+#[test]
+fn new_powers_can_wait_until_that_is_on_record_outside() {
+    let mut collector = Collector::new();
+    let settings = "admin_require_mfa = false\nnew_browser_code = \"never\"";
+    let mut site = Site::new("", &format!("{QUICK}\n{settings}\n"));
+    collector.takes(&mut site, "one");
+    let section = "[audit_collector]\n";
+    let strict = format!("{section}needed_for_new_powers = true\n");
+    site.sections = site.sections.replace(section, &strict);
+    let hash = plain_hash(PASSWORD);
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"staff\"\npermissions = [\"iams:*\"]\n\
+         [[tenants.users]]\nusername = \"helen\"\nemail = \"helen@acme.example\"\n\
+         password_hash = {hash}\nroles = [\"staff\"]\n\
+         [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+         redirect_uris = [\"http://localhost:9/cb\"]\n\
+         scopes = [\"openid\", \"iams:admin\"]\n"
+    );
+    let running = site.start();
+    let token = |area: &str| {
+        let scope = format!("iams:admin:{area}");
+        let token = site.sign_in_to("console", &scope, "helen", PASSWORD, None);
+        let token = token.unwrap();
+        format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n")
+    };
+    let (clients, users) = (token("clients"), token("users"));
+    let new = json!({
+        "name": "Mine",
+        "redirect_uris": ["https://mine.example/cb"],
+        "scopes": ["openid"],
+    });
+    let register = || site.send("POST", "/admin/v1/clients", &clients, &new.to_string());
+    // It has been there a moment ago, for all that IAMS knows.
+    let is_made = |answer: &Reply| answer.head.starts_with("http/1.1 201");
+    let made = register();
+    assert!(is_made(&made), "{}", made.body);
+    std::thread::sleep(Duration::from_secs(31));
+    let refused = register();
+    assert!(refused.head.starts_with("http/1.1 503"), "{}", refused.body);
+    assert!(refused.body.contains("not_on_record"), "{}", refused.body);
+    // Whoever only wants to sign in, or to put a stop to it, doesn't hear of that.
+    site.sign_in(PASSWORD, None).unwrap();
+    let account = json!({ "username": "new" }).to_string();
+    let made = site.send("POST", "/admin/v1/users", &users, &account);
+    assert!(is_made(&made), "{}", made.body);
+    let id = made.json()["id"].as_str().unwrap().to_string();
+    let off = format!("/admin/v1/users/{id}/disable");
+    let off = site.send("POST", &off, &users, "");
+    assert!(off.head.starts_with("http/1.1 20"), "{}", off.body);
+
+    let there = collector.start();
+    wait_for("the collector", || is_made(&register()).then_some(()));
+    assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+    running.stop();
+    end(there);
 }
 
 /// The key keeper counts, the server answers, at an address of its own.
@@ -2848,6 +3446,20 @@ fn losing_the_master_key_loses_passwords_but_not_accounts() {
     assert!(said.contains("every record in the store (3)"), "{said}");
 }
 
+/// Have `site` make backups. Where the key is that opens them.
+fn recovery_key(site: &mut Site) -> String {
+    let key = site.folder("safe").join("key");
+    let path = key.to_str().unwrap().to_string();
+    let made = Command::new(env!("CARGO_BIN_EXE_iams"))
+        .args(["backup", "new-key", &path])
+        .output();
+    let said = String::from_utf8(made.unwrap().stdout).unwrap();
+    let section = said.split("[backup]").nth(1).unwrap();
+    site.sections += &format!("\n[backup]{section}");
+    Site::give_away(&key);
+    path
+}
+
 /// Everything is gone but a backup and a later copy of the log. Nobody has to stop
 /// IAMS to make a backup.
 #[test]
@@ -2856,15 +3468,9 @@ fn a_site_comes_back_from_a_backup() {
     let contacts = "security_contacts = [\"it@acme.example\"]\n";
     let mut site = Site::new("", &format!("{QUICK}\n{}{contacts}", email(smtp)));
     *site.inbox.lock().unwrap() = inbox.clone();
-    let key = site.folder("safe").join("key");
+    let key = PathBuf::from(recovery_key(&mut site));
+    let section = site.sections.split("[backup]").nth(1).unwrap().to_string();
     let text = |path: &Path| path.to_str().unwrap().to_string();
-    let made = Command::new(env!("CARGO_BIN_EXE_iams"))
-        .args(["backup", "new-key", &text(&key)])
-        .output();
-    let said = String::from_utf8(made.unwrap().stdout).unwrap();
-    let section = said.split("[backup]").nth(1).unwrap();
-    site.sections += &format!("[backup]{section}");
-    Site::give_away(&key);
 
     let running = site.start();
     let before = site.sign_in(PASSWORD, None).unwrap();

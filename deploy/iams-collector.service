@@ -1,0 +1,78 @@
+# A collector of audit logs as a systemd service, on a machine without IAMS.
+#
+#   sudo useradd --system --home-dir /var/lib/iams-collector --shell /usr/sbin/nologin iams-collector
+#   sudo install -m 755 target/release/iams /usr/local/bin/
+#   sudo install -d /etc/iams-collector
+#   sudo install -m 640 -g iams-collector collector.toml cert.pem key.pem /etc/iams-collector/
+#   sudo install -m 600 /dev/null /etc/iams-collector/collector.env   # COLLECTOR_SMTP_PASSWORD=...
+#   sudo install -m 644 deploy/iams-collector.service /etc/systemd/system/
+#   sudo systemctl enable --now iams-collector
+#
+# In collector.toml, set data_dir = "/var/lib/iams-collector/data".
+
+[Unit]
+Description=Collector of IAMS audit logs
+Documentation=https://github.com/YurilLAB/IAMS
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/iams collector serve -c /etc/iams-collector/collector.toml
+EnvironmentFile=-/etc/iams-collector/collector.env
+# Also after its disk has failed: opening the files again may help.
+Restart=on-failure
+RestartSec=5
+
+User=iams-collector
+Group=iams-collector
+UMask=0077
+StateDirectory=iams-collector
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/iams-collector
+
+LimitCORE=0
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RemoveIPC=yes
+KeyringMode=private
+
+# As in iams.service, where it says why.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=capset seccomp
+SystemCallFilter=landlock_create_ruleset
+SystemCallFilter=landlock_add_rule
+SystemCallFilter=landlock_restrict_self
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallFilter=@mount
+RestrictNamespaces=user mnt
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# Only the machines with IAMS, and the mail server:
+#IPAddressDeny=any
+#IPAddressAllow=10.0.0.5 10.0.0.6 192.0.2.25
+
+[Install]
+WantedBy=multi-user.target

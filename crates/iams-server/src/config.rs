@@ -45,6 +45,10 @@ pub struct Config {
     /// Backups. Without this section there are none.
     #[serde(default)]
     pub backup: Option<BackupConfig>,
+    /// Somebody who keeps a copy of the audit log on another machine. Without this section
+    /// there is only the one here.
+    #[serde(default)]
+    pub audit_collector: Option<AuditCollectorConfig>,
     /// Tenants (and their roles, users, clients) created on first start.
     #[serde(default)]
     pub tenants: Vec<TenantSeed>,
@@ -163,6 +167,32 @@ pub struct ConsoleConfig {
     /// How administrators reach that, e.g. `https://console.example.com`. An
     /// address that nothing else has.
     pub url: String,
+}
+
+/// `[audit_collector]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditCollectorConfig {
+    /// Where it is, e.g. `https://audit.example.net:8447`.
+    pub url: String,
+    /// What it signs with, as `iams collector key` shows it.
+    pub key: String,
+    /// The public key of whoever reads the records there, as `iams collector
+    /// new-reader-key` shows it.
+    pub reader_key: String,
+    /// What this instance is called there. By default, it is named after its key.
+    pub instance: Option<String>,
+    /// A file with the certificate of the collector, or of whoever has issued it. Without
+    /// one, it has to be one that this machine knows.
+    pub certificate: Option<PathBuf>,
+    /// It is on record, and the security contacts hear of it, if nothing got there for so
+    /// many seconds.
+    #[serde(default = "default_collector_alarm_after")]
+    pub alarm_after_secs: u64,
+    /// Nobody becomes an administrator, and no application gets access, while the audit log
+    /// doesn't get there.
+    #[serde(default)]
+    pub needed_for_new_powers: bool,
 }
 
 impl ConsoleConfig {
@@ -802,6 +832,9 @@ fn default_metrics_token_env() -> String {
     "IAMS_METRICS_TOKEN".into()
 }
 
+fn default_collector_alarm_after() -> u64 {
+    60
+}
 fn default_most_disabled() -> u32 {
     25
 }
@@ -1149,6 +1182,10 @@ impl Config {
             return bad("metrics.bind must differ from server.bind and server.admin_bind");
         }
         if let Some(problem) = self.console.as_ref().and_then(|c| c.problem(self)) {
+            return bad(&problem);
+        }
+        let collector = self.audit_collector.as_ref();
+        if let Some(problem) = collector.and_then(crate::sending::problem) {
             return bad(&problem);
         }
         if let Some(url) = &self.server.admin_url {

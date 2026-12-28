@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 
 mod end;
 mod notable;
+pub mod outside;
 
 pub use end::{End, Fit, NotAnEnd, Outline};
 use notable::Notable;
