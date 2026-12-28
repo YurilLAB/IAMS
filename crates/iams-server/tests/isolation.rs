@@ -3685,10 +3685,17 @@ fn losing_the_master_key_loses_passwords_but_not_accounts() {
     for name in ["data/signing", "data/audit.jsonl"] {
         fs::rename(site.path(name), site.path(&name.replace("data/", "old-"))).unwrap();
     }
-    // Not even the application is known.
-    let running = site.start();
-    assert_eq!(running.log().matches("was not written by IAMS").count(), 3);
-    running.stop();
+    // There is a new one, which nothing in the store is signed with. Nobody could sign in,
+    // and it says what to do.
+    let mut running = site.launch();
+    assert!(!running.ended().success());
+    let log = running.log();
+    assert!(
+        log.contains("nothing in the store is signed with the master key"),
+        "{log}"
+    );
+    assert!(log.contains("signs it with --accept"), "{log}");
+    assert!(site.path("data/master.key").exists());
     let (ok, said) = site.run(&["sign-records", "--accept"]);
     assert!(
         ok && said.contains("the password of this account is lost"),

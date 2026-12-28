@@ -88,14 +88,17 @@ impl Provider {
     /// What somebody can do who has this link. Nothing if it isn't one, or if the
     /// account isn't waiting for anybody.
     pub async fn open_invitation(&self, token: &str) -> Result<Option<Invitation>, ProviderError> {
-        let Invited { user, is_over, .. } = match self.authority.open_invitation(token.into()) {
+        let Invited { user, at, is_over } = match self.authority.open_invitation(token.into()) {
             Ok(invited) => invited,
             Err(Refusal::Wrong(_) | Refusal::Expired) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let user = self.store.user(user).await?;
         let user = user.filter(User::is_waiting_for_owner);
-        Ok(user.map(|user| Invitation { user, is_over }))
+        Ok(user.map(|user| Invitation {
+            is_over: is_over || at < user.alert_links_after,
+            user,
+        }))
     }
 
     /// Send another link to whoever has an old one: to the address that the account

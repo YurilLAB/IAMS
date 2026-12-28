@@ -1,4 +1,5 @@
-//! Backups: what comes back, what must not, and what somebody could try with them.
+//! Backups: what comes back, what must not, and what somebody could try with them. And how
+//! somebody gets back into an account when no administrator can help.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::collections::BTreeMap;
@@ -8,20 +9,27 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iams_audit::{Event, Outcome, Record};
-use iams_core::model::{Card, ClientKind, Role, Tenant, User, UserStatus};
-use iams_core::password::PasswordHasher;
+use iams_core::model::{
+    Card, ClientKind, KnownDevice, LastUse, Passkey, PreviousPassword, Role, Tenant,
+    TotpEnrollment, User, UserStatus,
+};
+use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::{Clock, Contents, RoleId, SystemClock, TenantId};
 use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::{SigningKey, b64, hash, jwt, random};
+use iams_oidc::alert::Visitor;
 use iams_oidc::authority::compared::{self, History};
+use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::{self, is_genuine};
-use iams_oidc::authority::{Caller, Proof, Refusal};
+use iams_oidc::authority::{Caller, Passwords, Proof, Refusal, Shown, Typed, Which};
+use iams_oidc::invite::Accepted;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
-use iams_server::backup::{self, Backup, Made, portable_store};
+use iams_server::backup::{self, Backup, How, Made, NewKey, portable_store};
 use iams_server::config::Config;
 use iams_server::isolation::Outside;
 use iams_server::keystore::{self, MasterKeyFrom, Secrets};
+use iams_server::let_in::{self, LINK_TTL_SECS, LetIn, SETTLES_WITHIN_SECS, Whom};
 use iams_server::runtime::{self, Held, KeySettings, RESTORING};
 use iams_server::stock;
 use jiff::tz::TimeZone;
@@ -118,6 +126,7 @@ name = "reader"
 permissions = ["docs:read"]
 [[tenants.users]]
 username = "alice"
+password_hash = {secret:?}
 roles = ["boss"]
 [[tenants.users]]
 username = "bob"
@@ -174,6 +183,23 @@ impl Machine {
 
     fn path(&self, name: &str) -> PathBuf {
         self.folder.path().join(name)
+    }
+
+    /// What one of the commands says.
+    fn command(&self, args: &[&str]) -> String {
+        let settings = self.path("iams.toml");
+        fs::write(&settings, &self.settings).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        let done = command.args(args).arg("-c").arg(settings).output().unwrap();
+        String::from_utf8([done.stdout, done.stderr].concat()).unwrap()
+    }
+
+    /// Why the server doesn't start.
+    async fn try_start(&self) -> Result<(), String> {
+        let (held, _) = runtime::open_keys(KeySettings::new(&self.cfg, FOLDER, ONE)).unwrap();
+        let outside = Outside::Here(Box::default());
+        let running = runtime::build(&self.cfg, held, outside, None, ONE).await;
+        running.map(drop).map_err(|e| e.to_string())
     }
 
     /// Start the server and end it again. What administrators hear of.
@@ -342,11 +368,80 @@ impl Machine {
     }
 
     async fn restore(&self, backup: &Backup) -> Result<String, String> {
-        backup::restore(backup, &self.cfg, FOLDER, None).await
+        backup::restore(backup, &self.cfg, FOLDER, &How::default()).await
     }
 
     async fn restore_since(&self, backup: &Backup, since: u64) -> Result<String, String> {
-        backup::restore(backup, &self.cfg, FOLDER, Some(since)).await
+        let how = How {
+            intruder_since: Some(since),
+            ..How::default()
+        };
+        backup::restore(backup, &self.cfg, FOLDER, &how).await
+    }
+
+    async fn restore_anew(&self, backup: &Backup, how: How) -> Result<String, String> {
+        let how = How {
+            new_master_key: Some(how.new_master_key.unwrap_or(NewKey::InDataFolder)),
+            ..how
+        };
+        backup::restore(backup, &self.cfg, FOLDER, &how).await
+    }
+
+    async fn let_in(&self, name: &str, whom: Whom) -> Result<LetIn, String> {
+        let username = name.into();
+        let_in::let_in(&self.cfg, FOLDER, &Whom { username, ..whom }).await
+    }
+
+    /// Whoever has the link chooses this password. Whether it was good for that.
+    async fn choose(&self, link: &str, password: &str) -> bool {
+        let settings = KeySettings::new(&self.cfg, FOLDER, ONE);
+        let (held, _) = runtime::open_keys(settings).unwrap();
+        let outside = Outside::Here(Box::default());
+        let running = runtime::build(&self.cfg, held, outside, None, ONE)
+            .await
+            .unwrap();
+        let typed = Typed::Readable(Passwords {
+            password: "".into(),
+            new_password: Some(password.into()),
+        });
+        let provider = &running.state.provider;
+        let token = link.split("?t=").nth(1).unwrap();
+        let visitor = Visitor::default();
+        let accepted = provider.accept_invitation(token, typed, &visitor);
+        match accepted.await.unwrap() {
+            Accepted::Done => true,
+            Accepted::Expired => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Whether this is the password of that account.
+    async fn accepts(&self, name: &str, password: &str) -> bool {
+        let there = self.contents().await;
+        let typed = Typed::Readable(Passwords {
+            password: password.into(),
+            new_password: None,
+        });
+        let user = Some(of(&there, name).clone().into());
+        let (flow, shown) = ("flow".to_string(), Shown::Nothing);
+        let authority = self.open().authority;
+        match authority.check_password(user, Which::Current, typed, flow, None, shown) {
+            Ok(_) => true,
+            Err(Refusal::Wrong(_)) => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Whether the application gets in with this secret.
+    async fn accepts_app(&self, secret: &str) -> bool {
+        let client = self.contents().await.clients[0].clone();
+        let ClientKind::Confidential { secret_hash } = &client.kind else {
+            panic!("{client:?}");
+        };
+        let derived = hasher().derive(secret, secret_hash).unwrap();
+        let authority = self.open().authority;
+        let answer = authority.check_client_secret(client, b64::encode(&*derived));
+        answer.unwrap()
     }
 
     /// The master key and what comes from it.
@@ -712,7 +807,10 @@ async fn an_intruder_does_not_come_back_with_it() {
         // From the first day on, that is everybody.
         let new = site.machine();
         let says = new.restore_since(&backup, 1).await.unwrap();
-        assert!(says.contains("no administrator who can sign in"), "{says}");
+        assert!(
+            says.contains("no administrator who can sign in. Once"),
+            "{says}"
+        );
         let now = new.contents().await;
         assert!(now.users.iter().all(|u| u.status == UserStatus::Disabled));
         assert_eq!((now.roles.len(), now.clients.len()), (0, 0));
@@ -843,6 +941,9 @@ async fn what_nobody_can_explain_only_comes_back_on_request() {
     let since = "2100-01-01T00:00:00Z";
     let (is_done, says) = restore(&forged, &["--intruder-since", since]);
     assert!(is_done, "{says}");
+    // A new master key doesn't make it any better.
+    let (is_done, says) = restore(&forged, &["--new-master-key"]);
+    assert!(!is_done && says.contains("--keep-unexplained"), "{says}");
 
     // The same with a backup that a later log doesn't have.
     old.start().await;
@@ -860,6 +961,46 @@ async fn what_nobody_can_explain_only_comes_back_on_request() {
     assert!(!is_done && says.contains("says nothing about it"), "{says}");
     let (is_done, says) = restore(&other, &[&log[..], &["--not-on-record"]].concat());
     assert!(is_done, "{says}");
+}
+
+/// The command does what its options say.
+#[tokio::test]
+async fn the_command_makes_a_new_master_key() {
+    let site = Site::new();
+    let old = site.running().await;
+    let made = old.backup().await;
+    let (key, new_key) = (old.path("key"), old.path("new.key"));
+    fs::write(&key, &*site.keys[0].to_text()).unwrap();
+    let new_key = new_key.to_str().unwrap();
+    let restore = |args: &[&str]| {
+        let new = site.machine();
+        let settings = new.path("iams.toml");
+        fs::write(&settings, &new.settings).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        command.args(["backup", "restore", "-c"]).arg(settings);
+        command.arg(&made.path).arg("--key").arg(&key).args(args);
+        let done = command.output().unwrap();
+        let says = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
+        (done.status.success(), says, new)
+    };
+    for alone in [&["--forget-passwords"][..], &["--new-key-to", new_key]] {
+        let (is_done, says, new) = restore(alone);
+        assert!(!is_done && says.contains("--new-master-key"), "{says}");
+        assert!(!new.data().exists());
+    }
+    let (is_done, says, new) = restore(&["--new-master-key"]);
+    assert!(is_done && says.contains("Passwords are the same"), "{says}");
+    assert_ne!(new.secrets().0, old.secrets().0);
+    let alice = of(&new.contents().await, "alice").clone();
+    assert!(alice.password_hash.is_some());
+
+    let to = ["--new-master-key", "--new-key-to", new_key];
+    let (is_done, says, new) = restore(&[&to[..], &["--forget-passwords"]].concat());
+    assert!(is_done && says.contains(new_key), "{says}");
+    assert!(!says.contains(fs::read_to_string(new_key).unwrap().trim()));
+    assert!(!new.data().join("master.key").exists());
+    let alice = of(&new.contents().await, "alice").clone();
+    assert!(alice.password_hash.is_none());
 }
 
 /// Rows that somebody else has written count for nothing, and aren't taken along.
@@ -892,6 +1033,11 @@ async fn what_iams_has_not_written_is_left_out() {
     let new = site.machine();
     new.restore(&site.open(&made)).await.unwrap();
     assert_eq!(names(&new.contents().await), EVERYBODY);
+    // Nor does it get a signature with a new key.
+    let anew = site.machine();
+    let restored = anew.restore_anew(&site.open(&made), How::default()).await;
+    restored.unwrap();
+    assert_eq!(names(&anew.contents().await), EVERYBODY);
 }
 
 /// Nobody can change anything in it, whatever they do.
@@ -1174,13 +1320,13 @@ async fn the_master_key_stays_where_it_is() {
     let wrong = new.path("wrong.key");
     fs::write(&wrong, &*iams_server::keystore::print_master_key(&[7; 32])).unwrap();
     let from = MasterKeyFrom::File(wrong);
-    let error = backup::restore(&backup, &new.cfg, from, None).await;
+    let error = backup::restore(&backup, &new.cfg, from, &How::default()).await;
     assert!(error.unwrap_err().contains("another one than that"));
     assert!(!new.data().exists());
     let right = new.path("right.key");
     fs::copy(old.data().join("master.key"), &right).unwrap();
     let from = MasterKeyFrom::File(right);
-    let done = backup::restore(&backup, &new.cfg, from.clone(), None).await;
+    let done = backup::restore(&backup, &new.cfg, from.clone(), &How::default()).await;
     assert_eq!(done.unwrap(), "");
     assert!(!new.data().join("master.key").exists());
     let settings = KeySettings::of_a_command(&new.cfg, from);
@@ -1473,21 +1619,11 @@ async fn an_old_secret_of_an_application_stays_worthless() {
         let store = runtime::open_store(&old.cfg, None).await.unwrap();
         store.update_client(signed.unwrap()).await.unwrap();
     }
-    let accepts = async |machine: &Machine, secret: &str| {
-        let client = machine.contents().await.clients[0].clone();
-        let ClientKind::Confidential { secret_hash } = &client.kind else {
-            panic!("{client:?}");
-        };
-        let derived = hasher().derive(secret, secret_hash).unwrap();
-        let derived = iams_crypto::b64::encode(&*derived);
-        let authority = machine.open().authority;
-        authority.check_client_secret(client, derived).unwrap()
-    };
     let mut backup = site.open(&made);
     let new = site.machine();
     new.restore(&backup).await.unwrap();
-    assert!(accepts(&new, "first").await, "without the log");
-    assert!(!accepts(&new, "second").await);
+    assert!(new.accepts_app("first").await, "without the log");
+    assert!(!new.accepts_app("second").await);
 
     backup.add_log(&old.log()).unwrap();
     let says = describe(&backup);
@@ -1496,7 +1632,7 @@ async fn an_old_secret_of_an_application_stays_worthless() {
     let new = site.machine();
     new.restore(&backup).await.unwrap();
     for secret in ["first", "second"] {
-        assert!(!accepts(&new, secret).await, "{secret}");
+        assert!(!new.accepts_app(secret).await, "{secret}");
     }
 }
 
@@ -1664,6 +1800,12 @@ async fn an_alarm_from_before_still_counts() {
     other.cfg.security.alarms_since = new.cfg.security.alarms_since;
     assert_eq!(other.restore(&backup).await.unwrap(), "");
     assert!(hire(&other).await.is_ok());
+
+    // Nor whoever has a new master key: nobody from before has anything there.
+    let anew = site.machine();
+    let says = anew.restore_anew(&backup, How::default()).await.unwrap();
+    assert!(!says.contains("alarm"), "{says}");
+    assert!(hire(&anew).await.is_ok());
 }
 
 /// Backups that have stopped are the usual reason why there is none on the day that
@@ -1683,4 +1825,801 @@ async fn somebody_hears_if_there_are_no_backups() {
         .replace("[backup]", "[backup]\nremind_after_days = 3");
     machine.cfg = Config::parse(&text).unwrap();
     assert_eq!(within(&machine), 3 * DAY);
+}
+
+/// Everything that the old master key was good for is over, and everybody can go on.
+#[tokio::test]
+async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
+    for site in Site::each() {
+        let old = site.running().await;
+        let bait = old.open().authority.decoy_account().unwrap();
+        let tenant = old.contents().await.tenants[0].id;
+        {
+            let mut decoy = User::new(tenant, "root".into(), 5);
+            decoy.id = bait;
+            decoy.password_hash = Some(hasher().hash("left there").unwrap());
+            let held = old.open();
+            let decoy = held
+                .authority
+                .change_user(None, decoy.into(), Proof::Setup)
+                .unwrap();
+            let store = runtime::open_store(&old.cfg, None).await.unwrap();
+            store.create_user(*decoy).await.unwrap();
+        }
+        let seed = iams_mfa::totp::generate_secret();
+        let sealed = |user: &User, secrets: &Secrets, password: &str| {
+            let context = format!("iams/password/{}", user.id);
+            let phc = hasher().hash(password).unwrap();
+            Sealed::from_phc(&phc, |hash| secrets.seal.seal(context.as_bytes(), hash))
+        };
+        old.forge("alice", |u, s| u.password_hash = sealed(u, s, "alice's"))
+            .await;
+        let place = KnownDevice {
+            fingerprint: "a browser".into(),
+            last_seen: 5,
+            since: 5,
+            signature: String::new(),
+        };
+        let key = Passkey {
+            credential_id: "x".into(),
+            public_key: "y".into(),
+            name: "phone".into(),
+            sign_count: 0,
+            synced: true,
+            transports: Vec::new(),
+            created_at: 5,
+            last_used_at: None,
+            counts_from: 0,
+        };
+        old.forge("bob", |u, s| {
+            u.password_hash = sealed(u, s, "bob's");
+            let context = format!("iams/totp/{}", u.id);
+            u.mfa.totp = Some(TotpEnrollment {
+                sealed_secret: s.seal.seal(context.as_bytes(), &seed),
+                last_used_step: None,
+                enrolled_at: 5,
+                counts_from: 0,
+            });
+            u.mfa.passkeys = vec![key.clone()];
+            u.known_devices = vec![place.clone()];
+            u.known_networks = vec![place];
+        })
+        .await;
+        let made = old.backup().await;
+        let before = old.contents().await;
+        let (stolen, theirs) = old.secrets();
+        let backup = site.open(&made);
+
+        let new = site.machine();
+        let says = new.restore_anew(&backup, How::default()).await.unwrap();
+        for word in [
+            "\"bob\"",
+            "\"App\"",
+            "--intruder-since",
+            "--forget-passwords",
+        ] {
+            assert!(says.contains(word), "{word} in {says}");
+        }
+        assert!(!says.contains("warning"), "{says}");
+        let (key, ours) = new.secrets();
+        assert_ne!(key, stolen);
+        let after = new.contents().await;
+        assert_eq!(names(&after).len(), EVERYBODY.len() + 1);
+        let is_new = |record: &dyn Fn(&iams_crypto::VerifyingKey) -> bool| {
+            record(ours.records.verifying_key()) && !record(theirs.records.verifying_key())
+        };
+        assert!(after.roles.iter().all(|r| is_new(&|k| is_genuine(k, r))));
+        assert!(after.clients.iter().all(|c| is_new(&|k| is_genuine(k, c))));
+        for user in &after.users {
+            assert!(is_new(&|k| is_genuine(k, user)));
+            let was = of(&before, &user.username);
+            assert_eq!((user.status, &user.roles), (was.status, &was.roles));
+            assert!(user.known_devices.is_empty() && user.known_networks.is_empty());
+            assert!(user.browsers_since > was.browsers_since);
+            assert!(user.tokens_valid_after >= made.noted.at);
+            assert!(user.alert_links_after >= made.noted.at);
+            assert_eq!(user.mfa.passkeys, was.mfa.passkeys);
+            assert_eq!(user.id == was.id, user.username != "root");
+        }
+
+        // What was sealed can only be opened here.
+        let bob = of(&after, "bob");
+        let context = format!("iams/totp/{}", bob.id);
+        let app = bob.mfa.totp.as_ref().unwrap();
+        assert_eq!((app.enrolled_at, app.counts_from), (5, 0));
+        let app = &app.sealed_secret;
+        assert!(theirs.seal.open(context.as_bytes(), app).is_err());
+        let found = ours.seal.open(context.as_bytes(), app).unwrap();
+        assert_eq!(*found, *seed);
+        let hash = bob.password_hash.as_ref().unwrap();
+        let context = format!("iams/password/{}", bob.id);
+        let hash = Sealed::parse(hash).unwrap().sealed;
+        assert!(theirs.seal.open(context.as_bytes(), hash).is_err());
+
+        // The same people and applications get in as before.
+        assert!(new.accepts("alice", "alice's").await);
+        assert!(!new.accepts("alice", "bob's").await);
+        assert!(new.accepts("bob", "bob's").await);
+        assert!(new.accepts_app("first").await);
+        assert!(!new.accepts("root", "left there").await);
+        assert_eq!(new.count("decoy.used"), 1, "it is still a decoy");
+
+        // Tokens of the old keys are good for nothing.
+        let kids = |m: &Machine| -> Vec<String> {
+            let keys = m.open().keys;
+            let keys = keys.jwks()["keys"].as_array().unwrap().clone();
+            keys.iter().map(|k| k["kid"].to_string()).collect()
+        };
+        assert!(kids(&new).iter().all(|kid| !kids(&old).contains(kid)));
+
+        // The old log is there, and the new one says so.
+        let files = fs::read_dir(new.data()).unwrap();
+        let files: Vec<_> = files.map(|f| f.unwrap().path()).collect();
+        let name = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().to_string();
+        let kept = files.iter().find(|f| name(f).starts_with("audit-until-"));
+        let kept = fs::read(kept.unwrap()).unwrap();
+        // Making the backup was recorded after it.
+        assert!(old.log().starts_with(&kept) && !kept.is_empty());
+        let first = &new.records()[0];
+        assert_eq!(first.action, "system.master_key_replaced");
+        let digest: String = hash::sha256(&kept)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(first.details["sha256"], digest);
+        assert!(iams_audit::verify(&ours.audit_key, &new.records()).is_ok());
+        assert!(iams_audit::verify(&theirs.audit_key, &new.records()).is_err());
+        for file in files.iter().filter(|f| f.is_file()) {
+            let content = String::from_utf8(fs::read(file).unwrap()).unwrap();
+            let old = keystore::print_master_key(&stolen);
+            assert!(!content.contains(old.trim()), "{}", file.display());
+        }
+        assert!(!new.data().join("before").exists() && !new.data().join(RESTORING).exists());
+
+        // Nothing is created again from the settings, and nobody is worried.
+        assert_eq!(new.start().await, ["system.backup_restored"]);
+        assert_eq!(new.start().await, [""; 0]);
+        assert_eq!(names(&new.contents().await), names(&after));
+
+        // Whoever has the old key and gets at the new store signs an account of theirs.
+        let mut mallory = of(&after, "alice").clone();
+        mallory.password_hash = sealed(&mallory, &theirs, "mallory's");
+        mallory.card = sign(&theirs.records, &mallory, mallory.card.serial + 5);
+        let there = Contents {
+            users: vec![mallory],
+            ..Contents::default()
+        };
+        new.put(there).await;
+        let authority = new.open().authority;
+        let there = new.contents().await;
+        let typed = Typed::Readable(Passwords {
+            password: "mallory's".into(),
+            new_password: None,
+        });
+        let user = Some(of(&there, "alice").clone().into());
+        let refused = authority.check_password(
+            user,
+            Which::Current,
+            typed,
+            "flow".into(),
+            None,
+            Shown::Nothing,
+        );
+        assert!(refused.is_err());
+    }
+}
+
+/// Another instance that nobody has told. It would find nobody it believes in, and write
+/// into the store all the same.
+#[tokio::test]
+async fn an_instance_with_the_old_master_key_does_not_start() {
+    for site in Site::each() {
+        let old = site.running().await;
+        let made = old.backup().await;
+        let new = site.machine();
+        let backup = site.open(&made);
+        new.restore_anew(&backup, How::default()).await.unwrap();
+        new.start().await;
+        let right = new.path("right");
+        copy(new.data(), &right);
+        // Everything of the old one, but the store.
+        let theirs = new.path("theirs");
+        copy(old.data(), &theirs);
+        if theirs.join("store").exists() {
+            fs::remove_dir_all(theirs.join("store")).unwrap();
+            copy(&new.data().join("store"), &theirs.join("store"));
+        }
+        fs::remove_dir_all(new.data()).unwrap();
+        copy(&theirs, new.data());
+        let before = new.contents().await;
+        let error = new.try_start().await.unwrap_err();
+        assert!(error.contains("set this instance up anew"), "{error}");
+        assert_eq!(new.contents().await, before);
+        // The command that would sign everything says so, too.
+        let shown = new.command(&["sign-records"]);
+        assert!(shown.contains("set this instance up anew"), "{shown}");
+
+        // One record is enough, whatever somebody else has done to the others.
+        fs::remove_dir_all(new.data()).unwrap();
+        copy(&right, new.data());
+        let there = new.contents().await;
+        {
+            let store = runtime::open_store(&new.cfg, None).await.unwrap();
+            for mut user in there.users {
+                user.card.signature = "AAAA".into();
+                store.update_user(user).await.unwrap();
+            }
+            for mut client in there.clients {
+                client.card.signature = "AAAA".into();
+                store.update_client(client).await.unwrap();
+            }
+            let mut role = there.roles[0].clone();
+            role.card.signature = "AAAA".into();
+            store.update_role(role).await.unwrap();
+        }
+        new.try_start().await.unwrap();
+        assert!(!new.command(&["sign-records"]).contains("set this instance"));
+    }
+}
+
+/// Nobody knows their browsers any more, and some policies ask for that.
+#[tokio::test]
+async fn policies_that_keep_people_out_for_a_day_are_named() {
+    let site = Site::new();
+    let mut old = site.running().await;
+    let made = old.backup().await;
+    let policy = |name: &str, except: &[&str], device: &str| {
+        let policy = format!(
+            "name = {name:?}\nfor.administration = true\nfor.except = {except:?}\n\
+             require.device = {device:?}"
+        );
+        toml::from_str(&policy).unwrap()
+    };
+    let policies = vec![
+        policy("Payroll", &[], "known"),
+        policy("Console", &["alice"], "confirmed"),
+        policy("Laptops", &[], "managed"),
+    ];
+    let mut new = site.machine();
+    new.cfg.tenants[0].policies.clone_from(&policies);
+    let backup = site.open(&made);
+    let says = new.restore_anew(&backup, How::default()).await.unwrap();
+    assert!(
+        says.contains(": \"Console\", \"Payroll\". A new one is known 24 hour(s)"),
+        "{says}"
+    );
+    // There is no machine in front of this one.
+    assert!(!says.contains("front.toml"), "{says}");
+    let mut with_front = site.machine();
+    let front = format!("iams-link:{}", b64::encode([7; 32]));
+    let back = format!("listen = \"127.0.0.1:9\"\nfront = {front:?}");
+    with_front.cfg.back = Some(toml::from_str(&back).unwrap());
+    let done = with_front.restore_anew(&backup, How::default()).await;
+    assert!(done.unwrap().contains("front.toml"));
+
+    let says = old.let_in("alice", Whom::default()).await.unwrap().says;
+    assert!(!says.contains("policies"), "{says}");
+    old.cfg.tenants[0].policies = policies;
+    let says = old.let_in("alice", Whom::default()).await.unwrap().says;
+    assert!(says.contains(": \"Payroll\". A new one"), "{says}");
+}
+
+/// The new site is a site like any other.
+#[tokio::test]
+async fn what_was_sealed_anew_can_be_backed_up_and_changed() {
+    for site in Site::each() {
+        let old = site.running().await;
+        old.hire("dave").await;
+        let backup = site.open(&old.backup().await);
+        let new = site.machine();
+        new.restore_anew(&backup, How::default()).await.unwrap();
+        new.start().await;
+        new.change("bob", |u| u.status = UserStatus::Disabled).await;
+        let made = new.backup().await;
+        for word in ["warning", "not certain"] {
+            assert!(!made.says.contains(word), "{}", made.says);
+        }
+        let third = site.machine();
+        let mut backup = site.open(&made);
+        // The log of the old machine has nothing to do with this any more.
+        assert!(backup.add_log(&old.log()).is_err());
+        backup.add_log(&new.log()).unwrap();
+        assert_eq!(third.restore(&backup).await.unwrap(), "");
+        third.start().await;
+        let there = third.contents().await;
+        assert!(!of(&there, "bob").is_active());
+        assert!(of(&there, "dave").is_active());
+    }
+}
+
+/// Somebody who was on the machine may know the passwords that were typed there. Their
+/// owners are invited to choose others, and everybody else goes on as before.
+#[tokio::test]
+async fn passwords_that_somebody_may_know_do_not_count() {
+    let site = Site::new();
+    let mut old = site.machine();
+    let hash = hasher().hash("a password").unwrap();
+    let bob = "username = \"bob\"\n";
+    let text = old
+        .settings
+        .replace(bob, &format!("{bob}password_hash = {hash:?}\n"));
+    let sec = old.cfg.security.clone();
+    old.cfg = Config::parse(&text).unwrap();
+    old.cfg.security = sec;
+    old.start().await;
+    old.forge("carol", |user, secrets| {
+        let context = format!("iams/password/{}", user.id);
+        let seal = |hash: &[u8]| secrets.seal.seal(context.as_bytes(), hash);
+        user.password_hash = Sealed::from_phc(&hash, seal);
+        user.mfa.recovery_hashes = vec!["x".into()];
+        user.held_back = Some(5);
+    })
+    .await;
+    let since = {
+        let held = old.open();
+        let now = SystemClock.now();
+        let there = old.contents().await;
+        let typed = |name: &str, outcome| {
+            let id = of(&there, name).id.to_string();
+            iams_audit::Event::new(id, "auth.password", outcome)
+        };
+        let log = |at, event| held.audit.record(at, event).unwrap();
+        log(now, typed("alice", iams_audit::Outcome::Success));
+        log(now + 5, typed("bob", iams_audit::Outcome::Success));
+        log(now + 5, typed("alice", iams_audit::Outcome::Failure));
+        now + 5
+    };
+    let backup = site.open(&old.backup().await);
+    let restored = async |how: How| {
+        let new = site.machine();
+        let says = new.restore_anew(&backup, how).await.unwrap();
+        let there = new.contents().await;
+        let is_waiting = |name: &str| {
+            let user = of(&there, name);
+            assert!(user.held_back.is_none());
+            let is_waiting = user.is_waiting_for_owner();
+            assert_eq!(user.password_hash.is_none() && user.is_active(), is_waiting);
+            assert!(user.mfa.recovery_hashes.is_empty());
+            is_waiting
+        };
+        let names = ["alice", "bob", "carol"];
+        let waiting: Vec<_> = names.into_iter().filter(|name| is_waiting(name)).collect();
+        let invite = says.lines().find(|l| l.contains("Invite their owners"));
+        let invite = invite.unwrap();
+        for name in names {
+            let is_named = invite.contains(&format!("{name:?}"));
+            assert_eq!(is_named, waiting.contains(&name), "{name} in {says}");
+        }
+        (waiting, says)
+    };
+    // An attacker had that of carol already. If it matters since when, she can't come back
+    // before somebody has looked at her account: whoever has signed it had a copy of the key.
+    let (waiting, _) = restored(How::default()).await;
+    assert_eq!(waiting, ["carol"]);
+    let (waiting, _) = restored(How {
+        intruder_since: Some(since),
+        ..How::default()
+    })
+    .await;
+    assert_eq!(waiting, ["bob"]);
+    let (waiting, says) = restored(How {
+        forget_passwords: true,
+        ..How::default()
+    })
+    .await;
+    assert_eq!(waiting, ["alice", "bob", "carol"]);
+    let nobody = says
+        .lines()
+        .find(|l| l.contains("no administrator who can sign in"));
+    assert!(
+        nobody
+            .unwrap()
+            .contains("that counts: \"alice\". `iams let-in NAME`"),
+        "{says}"
+    );
+}
+
+/// A new key can go to a file, from where the operator puts it into the KMS. It is
+/// never written over anything, and never into the data folder.
+#[tokio::test]
+async fn a_new_master_key_goes_where_the_operator_says() {
+    let site = Site::new();
+    let old = site.running().await;
+    let backup = site.open(&old.backup().await);
+    let new = site.machine();
+    let elsewhere = MasterKeyFrom::File(new.path("credential"));
+    let in_folder = How {
+        new_master_key: Some(NewKey::InDataFolder),
+        ..How::default()
+    };
+    let error = backup::restore(&backup, &new.cfg, elsewhere.clone(), &in_folder).await;
+    let error = error.unwrap_err();
+    assert!(error.contains("--new-key-to"), "{error}");
+    let to = new.path("new.key");
+    fs::write(&to, "something else").unwrap();
+    let how = How {
+        new_master_key: Some(NewKey::To(to.clone())),
+        ..How::default()
+    };
+    let error = backup::restore(&backup, &new.cfg, elsewhere.clone(), &how).await;
+    assert!(error.unwrap_err().contains("is there already"));
+    assert_eq!(fs::read(&to).unwrap(), b"something else");
+    assert!(!new.data().exists());
+
+    fs::remove_file(&to).unwrap();
+    let says = backup::restore(&backup, &new.cfg, elsewhere, &how).await;
+    let says = says.unwrap();
+    assert!(says.contains(&to.display().to_string()), "{says}");
+    assert!(!new.data().join("master.key").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&to).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let there = new.contents().await;
+    let key = keystore::load_existing_secrets(new.data(), &MasterKeyFrom::File(to)).unwrap();
+    let key = key.records.verifying_key();
+    assert!(there.users.iter().all(|u| is_genuine(key, u)));
+}
+
+/// Wherever it stops, the same command goes on, and there is never a store that is half
+/// in the one key and half in the other.
+#[tokio::test]
+async fn a_new_master_key_survives_an_interruption() {
+    for site in Site::each() {
+        let old = site.running().await;
+        let made = old.backup().await;
+        let backup = site.open(&made);
+        let done = site.machine();
+        let to = done.path("new.key");
+        // It has to be the same command, so the file has to be the same, too.
+        let how = || How {
+            new_master_key: Some(NewKey::To(to.clone())),
+            ..How::default()
+        };
+        let text = {
+            fs::create_dir_all(done.data()).unwrap();
+            // The store doesn't take what is in this one.
+            let mut forged = Forged::from(&made, &site.keys[0]);
+            let mut store: Value = serde_json::from_slice(forged.part("store")).unwrap();
+            store["tenants"] = json!([]);
+            *forged.part("store") = store.to_string().into_bytes();
+            let forged = forged.lock(&site.keys[0].public());
+            let forged = Backup::open(&forged, &site.keys[0]).unwrap();
+            let error = done.restore_anew(&forged, how()).await.unwrap_err();
+            assert!(error.contains("cannot fill the store"), "{error}");
+            assert!(done.contents().await.is_empty());
+            let error = runtime::open_keys(KeySettings::new(&done.cfg, FOLDER, ONE));
+            assert!(
+                error
+                    .unwrap_err()
+                    .to_string()
+                    .contains("only half restored")
+            );
+            let mark = done.data().join(RESTORING);
+            let text = fs::read_to_string(&mark).unwrap();
+            let text = text.replace(forged.digest(), backup.digest());
+            fs::write(&mark, &text).unwrap();
+            text
+        };
+        // Everything was there but the store.
+        let key = fs::read(&to).unwrap();
+        done.restore_anew(&backup, how()).await.unwrap();
+        assert_eq!(
+            fs::read(&to).unwrap(),
+            key,
+            "the operator may have it already"
+        );
+        let secrets = || {
+            let from = MasterKeyFrom::File(to.clone());
+            keystore::load_existing_secrets(done.data(), &from).unwrap()
+        };
+        let is_whole = |there: &Contents| {
+            let key = secrets().records.verifying_key().clone();
+            assert_eq!(names(there), EVERYBODY);
+            assert!(there.users.iter().all(|u| is_genuine(&key, u)));
+            assert!(!done.data().join("before").exists());
+            assert!(!done.data().join(RESTORING).exists());
+        };
+        let there = done.contents().await;
+        is_whole(&there);
+
+        // Only the end was missing, with or without the old folder.
+        for with_old in [false, true] {
+            fs::write(done.data().join(RESTORING), &text).unwrap();
+            if with_old {
+                let before = done.data().join("before");
+                fs::create_dir(&before).unwrap();
+                fs::write(before.join("audit.jsonl"), "half").unwrap();
+                fs::write(before.join("master.key"), "half").unwrap();
+            }
+            done.restore_anew(&backup, how()).await.unwrap();
+            assert_eq!(done.contents().await, there);
+            is_whole(&there);
+            let files = fs::read_dir(done.data()).unwrap().map(|f| f.unwrap());
+            let mut files = files.filter(|f| {
+                let name = f.file_name().to_string_lossy().to_string();
+                name.starts_with("audit-until-")
+            });
+            let kept = fs::read(files.next().unwrap().path()).unwrap();
+            assert!(old.log().starts_with(&kept) && !kept.is_empty());
+        }
+
+        // The key was lost before the store was finished with: nothing is written over.
+        fs::write(done.data().join(RESTORING), &text).unwrap();
+        fs::rename(&to, done.path("lost.key")).unwrap();
+        let error = done.restore_anew(&backup, how()).await.unwrap_err();
+        assert!(error.contains("in the store already"), "{error}");
+        assert_eq!(done.contents().await, there);
+        fs::rename(done.path("lost.key"), &to).unwrap();
+        // It has to be the same command, too.
+        let error = done.restore(&backup).await.unwrap_err();
+        assert!(error.contains("run that command again"), "{error}");
+        let mut other = how();
+        other.forget_passwords = true;
+        let error = done.restore_anew(&backup, other).await.unwrap_err();
+        assert!(error.contains("run that command again"), "{error}");
+        done.restore_anew(&backup, how()).await.unwrap();
+        is_whole(&done.contents().await);
+    }
+}
+
+/// Give an account whatever somebody could sign in with, and turn it off.
+fn lock_up(user: &mut User, now: u64) {
+    user.mfa.passkeys = vec![Passkey {
+        credential_id: "key".into(),
+        public_key: "none".into(),
+        name: "key".into(),
+        sign_count: 0,
+        synced: false,
+        transports: Vec::new(),
+        created_at: 1,
+        last_used_at: None,
+        counts_from: 0,
+    }];
+    user.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: "seed".into(),
+        last_used_step: None,
+        enrolled_at: 1,
+        counts_from: 0,
+    });
+    user.mfa.recovery_hashes = vec!["code".into()];
+    user.remember_device("laptop", 1);
+    user.previous_password = Some(PreviousPassword {
+        hash: user.password_hash.clone().unwrap(),
+        until: now + 1000,
+    });
+    user.last_use = Some(LastUse {
+        at: 1,
+        signature: String::new(),
+    });
+    user.status = UserStatus::Disabled;
+}
+
+/// Alice is the only administrator, and whoever was in her account has locked it up.
+#[tokio::test]
+async fn the_last_administrator_gets_back_in() {
+    for site in Site::each() {
+        let there = site.running().await;
+        let began = SystemClock.now();
+        there.forge("alice", |u, _| lock_up(u, began)).await;
+        let was = of(&there.contents().await, "alice").clone();
+        assert!(!there.accepts("alice", "first").await);
+
+        let let_in = there.let_in("Alice", Whom::default()).await.unwrap();
+        let base = "http://localhost:1/invitation?t=";
+        assert!(let_in.link.starts_with(base), "{}", let_in.link);
+        assert!(!let_in.says.contains("no administrator"), "{}", let_in.says);
+        assert!(!let_in.says.contains("alarm"), "{}", let_in.says);
+        let user = of(&there.contents().await, "alice").clone();
+        assert!(user.is_waiting_for_owner(), "{user:?}");
+        assert_eq!((&user.roles, user.id), (&was.roles, was.id));
+        assert!(!user.roles.is_empty());
+        assert!(user.tokens_valid_after >= began && user.alert_links_after >= began);
+        assert!(user.browsers_since > was.browsers_since);
+        let settles = user.let_in_until - user.alert_links_after;
+        assert_eq!(settles, SETTLES_WITHIN_SECS);
+        // Nobody else has lost anything.
+        assert!(there.accepts_app("first").await);
+
+        // The security contacts hear of it once, and nobody hears of the link.
+        assert_eq!(there.start().await, ["system.let_in"]);
+        assert!(there.start().await.is_empty());
+        let token = let_in.link.strip_prefix(base).unwrap();
+        let log = String::from_utf8(there.log()).unwrap();
+        assert!(log.contains("system.let_in") && !log.contains(token));
+        let all = there.records();
+        let one = all.iter().find(|r| r.action == "system.let_in").unwrap();
+        assert_eq!(one.target, Some(user.id.to_string()));
+        let details = ["username", "administrator", "others"].map(|d| one.details[d].as_str());
+        assert_eq!(details, ["alice", "true", "0"]);
+
+        assert!(there.choose(&let_in.link, "a phrase about four owls").await);
+        assert!(!there.choose(&let_in.link, "a phrase about five owls").await);
+        assert!(there.accepts("alice", "a phrase about four owls").await);
+        assert!(!there.accepts("alice", "first").await);
+        assert_eq!(there.count("system.keeper_alarm"), 0);
+    }
+}
+
+/// The operator has lost the first link, or was interrupted.
+#[tokio::test]
+async fn only_the_last_link_counts() {
+    let there = Site::new().running().await;
+    let first = there.let_in("bob", Whom::default()).await.unwrap().link;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let second = there.let_in("bob", Whom::default()).await.unwrap();
+    assert!(second.says.contains("\"bob\" is no administrator"));
+    assert!(!there.choose(&first, "a phrase about four owls").await);
+    assert!(there.choose(&second.link, "a phrase about four owls").await);
+    // And once the owner is there, it takes the command again.
+    let user = of(&there.contents().await, "bob").clone();
+    let settings = KeySettings::new(&there.cfg, FOLDER, ONE);
+    let (held, keeper) = runtime::open_keys(settings).unwrap();
+    let refused = keeper.local_invitation(&user, LINK_TTL_SECS);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))));
+    drop(held);
+}
+
+#[tokio::test]
+async fn nothing_changes_before_the_operator_has_said_enough() {
+    let there = Site::new().running().await;
+    there.hire("dana").await;
+    let (before, log) = (there.contents().await, there.count("system.let_in"));
+    let email = |to: &str| Whom {
+        email: Some(Some(to.into())),
+        ..Whom::default()
+    };
+    let role = |name: &str| Whom {
+        role: Some(name.into()),
+        ..Whom::default()
+    };
+    let nobody_else = || Whom {
+        nobody_else: true,
+        ..Whom::default()
+    };
+    let elsewhere = Whom {
+        tenant: Some("other".into()),
+        ..Whom::default()
+    };
+    for (name, whom, why) in [
+        ("nobody", Whom::default(), "there is no account"),
+        ("alice", elsewhere, "there is no account"),
+        ("a b", Whom::default(), "username"),
+        // It could be the address of whoever was in.
+        ("dana", Whom::default(), "goes to \"dana@acme.example\""),
+        ("dana", email("nonsense"), "mail"),
+        (
+            "bob",
+            role("king"),
+            "no role \"king\". With these, somebody",
+        ),
+        ("bob", role("king"), ": \"boss\""),
+        ("bob", nobody_else(), "there would be none at all"),
+    ] {
+        let refused = there.let_in(name, whom).await.unwrap_err();
+        assert!(refused.contains(why), "{name}: {refused}");
+        assert_eq!(there.contents().await, before, "{name}");
+    }
+    assert_eq!(there.count("system.let_in"), log);
+
+    let there_now = async |name: &str| of(&there.contents().await, name).email.clone();
+    let to = "dana@home.example";
+    there.let_in("dana", email(to)).await.unwrap();
+    assert_eq!(there_now("dana").await.as_deref(), Some(to));
+    let nowhere = Whom {
+        email: Some(None),
+        ..Whom::default()
+    };
+    there.let_in("dana", nowhere).await.unwrap();
+    assert_eq!(there_now("dana").await, None);
+}
+
+/// None of the administrators can be trusted, and Bob goes on.
+#[tokio::test]
+async fn one_can_be_the_only_administrator() {
+    for site in Site::each() {
+        let there = site.running().await;
+        let began = SystemClock.now();
+        let boss = there.contents().await.roles;
+        let id = |name: &str| boss.iter().find(|r| r.name == name).unwrap().id;
+        let (boss, reader) = (id("boss"), id("reader"));
+        // One for whom it ends by itself, and one who is off.
+        there.hire("dana").await;
+        there
+            .change("dana", |u| {
+                u.give_role(boss, Some(began + 3600));
+                u.give_role(reader, None);
+            })
+            .await;
+        there.change("carol", |u| u.give_role(boss, None)).await;
+        there
+            .change("carol", |u| u.status = UserStatus::Disabled)
+            .await;
+
+        let whom = Whom {
+            role: Some("boss".into()),
+            nobody_else: true,
+            ..Whom::default()
+        };
+        let let_in = there.let_in("bob", whom.clone()).await.unwrap();
+        for name in ["\"alice\"", "\"carol\"", "\"dana\"", "3 can't administrate"] {
+            assert!(let_in.says.contains(name), "{}", let_in.says);
+        }
+        let now = there.contents().await;
+        let has = |name: &str| of(&now, name).roles.iter().copied().collect::<Vec<_>>();
+        assert!(has("alice").is_empty() && has("carol").is_empty());
+        assert_eq!(has("dana"), [reader]);
+        assert_eq!(of(&now, "bob").roles.len(), 2);
+        for name in ["alice", "carol", "dana"] {
+            let user = of(&now, name);
+            assert!(user.tokens_valid_after >= began && user.role_ends.is_empty());
+        }
+        // They are still who they were.
+        assert!(of(&now, "alice").is_active() && !of(&now, "carol").is_active());
+        assert!(there.accepts("alice", "first").await);
+        assert_eq!(there.start().await, ["system.let_in"]);
+        let all = there.records();
+        let one = all.iter().find(|r| r.action == "system.let_in").unwrap();
+        assert_eq!(one.details["others"], "3");
+
+        // Once more, if the first time was interrupted.
+        let again = there.let_in("bob", whom).await.unwrap();
+        assert!(again.says.contains("Nobody else was"), "{}", again.says);
+        assert_eq!(there.contents().await.users.len(), now.users.len());
+    }
+}
+
+/// IAMS lets nobody new in for some hours after an alarm. The operator has to know.
+#[tokio::test]
+async fn an_alarm_holds_up_whoever_is_let_in() {
+    let mut there = Site::new().running().await;
+    let now = SystemClock.now();
+    {
+        let held = there.open();
+        let alarm = Event::new("system", "system.keeper_alarm", Outcome::Denied);
+        let alarm = alarm.detail("tried_to", "read the keys");
+        held.audit.record(now, alarm).unwrap();
+    }
+    let says = there.let_in("alice", Whom::default()).await.unwrap().says;
+    assert!(says.contains("alarm shortly before") && says.contains("alarms_since"));
+    assert!(!says.contains("counts at once"), "{says}");
+    there.cfg.security.alarms_since = now + 1;
+    let says = there.let_in("alice", Whom::default()).await.unwrap().says;
+    assert!(!says.contains("alarm shortly before") && says.contains("counts at once"));
+}
+
+/// A decoy is there for thieves, and nobody can be let in to it.
+#[tokio::test]
+async fn nobody_is_let_in_to_a_decoy() {
+    let there = Site::new().running().await;
+    let tenant = there.contents().await.tenants[0].id;
+    let decoys = Decoys::new(there.secrets().1.decoys);
+    let mut user = User::new(tenant, "root".into(), 1);
+    user.id = decoys.account();
+    let user = {
+        let held = there.open();
+        let signed = held.authority.change_user(None, user.into(), Proof::Setup);
+        *signed.unwrap()
+    };
+    let store = runtime::open_store(&there.cfg, None).await.unwrap();
+    store.create_user(user.clone()).await.unwrap();
+    let refused = there.let_in("root", Whom::default()).await.unwrap_err();
+    assert!(refused.contains("is a decoy"), "{refused}");
+    // Nor does taking roles away touch one: that would raise the alarm.
+    let whom = Whom {
+        nobody_else: true,
+        ..Whom::default()
+    };
+    there.let_in("alice", whom).await.unwrap();
+    assert_eq!(
+        there
+            .contents()
+            .await
+            .users
+            .iter()
+            .find(|u| u.id == user.id),
+        Some(&user)
+    );
 }

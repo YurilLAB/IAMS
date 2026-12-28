@@ -89,6 +89,8 @@ struct UserFacts<'a> {
     provisioned: Option<ProvisionedFacts<'a>>,
     #[serde(skip_serializing_if = "<[EndedSession]>::is_empty")]
     ended_sessions: &'a [EndedSession],
+    #[serde(skip_serializing_if = "is_zero")]
+    let_in_until: u64,
 }
 
 #[derive(Serialize)]
@@ -168,6 +170,7 @@ impl Record for User {
                 removed: p.removed,
             }),
             ended_sessions: &self.ended_sessions,
+            let_in_until: self.let_in_until,
         };
         message("user", serial, &facts)
     }
@@ -371,6 +374,8 @@ pub(super) enum Change {
     LinksCut,
     /// Most of the browsers that the account knew are strangers again.
     BrowsersForgotten,
+    /// Somebody at the machine has let the owner in again.
+    LetIn,
 }
 
 impl Change {
@@ -449,6 +454,7 @@ impl fmt::Display for Change {
             Self::SessionEnded => "signed out in one browser",
             Self::LinksCut => "alert links cut",
             Self::BrowsersForgotten => "known browsers forgotten",
+            Self::LetIn => "let in again",
         })
     }
 }
@@ -619,6 +625,7 @@ pub(super) fn changes(
         after.browsers_since > before.browsers_since,
         Change::BrowsersForgotten,
     );
+    note(before.let_in_until != after.let_in_until, Change::LetIn);
     Ok(found)
 }
 
@@ -637,6 +644,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         enabled_at,
         provisioned,
         ended_sessions,
+        let_in_until,
         ..
     } = user;
     *status == UserStatus::Active
@@ -650,6 +658,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         && *enabled_at == 0
         && provisioned.is_none()
         && ended_sessions.is_empty()
+        && *let_in_until == 0
 }
 
 #[cfg(test)]
@@ -768,6 +777,7 @@ mod tests {
                 Some(Change::Unused),
             ),
             ("enabled_at", |u| u.enabled_at = NOW, Some(Change::Enabled)),
+            ("let_in_until", |u| u.let_in_until = 1, Some(Change::LetIn)),
             (
                 "for_emergencies",
                 |u| u.for_emergencies = true,
@@ -1056,6 +1066,7 @@ mod tests {
             "browsers_since",
             "provisioned",
             "ended_sessions",
+            "let_in_until",
         ];
         let mut u = user();
         let text = |u: &User| String::from_utf8(u.message(1)).unwrap();
@@ -1065,6 +1076,7 @@ mod tests {
         u.browsers_since = 1;
         u.provisioned = Some(Provisioned::by("hr", None));
         u.end_session("one", NOW + 100, NOW);
+        u.let_in_until = NOW;
         assert!(words.iter().all(|w| text(&u).contains(w)), "{}", text(&u));
     }
 

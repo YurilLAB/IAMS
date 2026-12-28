@@ -161,6 +161,11 @@ impl<'a> Sealed<'a> {
         })
     }
 
+    /// The same hash with the result sealed for somebody else.
+    pub fn sealed_again(&self, sealed: &str) -> String {
+        format!("{SEALED}{}{}${sealed}", self.len, self.recipe)
+    }
+
     /// Seal the result in an ordinary PHC string. `None` if that is not an
     /// Argon2id hash.
     pub fn from_phc(phc: &str, seal: impl FnOnce(&[u8]) -> String) -> Option<String> {

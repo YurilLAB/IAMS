@@ -104,6 +104,21 @@ impl H {
             .unwrap()
     }
 
+    /// The one that goes on after somebody has got at all the keys: it has none of them.
+    pub fn with_other_keys(&self) -> LocalAuthority {
+        let keys = Keys {
+            tokens: self.p.keys.clone(),
+            records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &[18; 32]).unwrap(),
+            seal: SealKey::new(&[19; 32]),
+            typing: [14; 32].into(),
+            decoys: DECOYS.into(),
+        };
+        let rules = Rules::new(&self.p.config, false, None);
+        let sink = Box::new(MemorySink::default());
+        let log = Arc::new(AuditLog::new([17; 32], sink, None));
+        LocalAuthority::new(keys, self.p.hasher.clone(), rules, self.clock.clone(), log)
+    }
+
     /// Another start, with this list of what the configuration file has created.
     pub fn starting_with(&self, configured: Configured, before: impl FnOnce(&dyn Authority)) {
         let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());

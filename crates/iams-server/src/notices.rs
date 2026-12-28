@@ -20,8 +20,8 @@ use iams_oidc::defence::{
     ALARM_ELSEWHERE, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
     AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
     BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED,
-    LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
+    LET_IN, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED, RECORDS_GONE,
+    SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -109,7 +109,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 43] = [
+const BY_WEIGHT: [&str; 44] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -138,6 +138,7 @@ const BY_WEIGHT: [&str; 43] = [
     "system.records_signed",
     AUDIT_LOG_BEGUN,
     BACKUP_RESTORED,
+    LET_IN,
     "system.record_missing",
     "system.record_refused",
     RECORDS_GONE,
@@ -175,6 +176,7 @@ fn subject(worst: &Record) -> String {
         AUDIT_LOG_BEGUN => "there is another audit log",
         BACKUP_OVERDUE => "it is time for a backup",
         BACKUP_RESTORED => "a backup was restored",
+        LET_IN => "somebody was let in without a password",
         LONG_SILENCE => "IAMS is back after a long time",
         RECORDS_GONE => "something is missing in the store",
         STORE_OLDER => "the store is older than the audit log",
@@ -493,10 +495,34 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             "IAMS goes on from a backup ({}). Everybody has to sign in again. {} record(s) of it \
              were left out, and {} account(s) are switched off until somebody enables them. If \
              nobody of yours has done that, somebody has got at the machine that IAMS runs on, \
-             and brings back what was changed since: passwords, for example.",
+             and brings back what was changed since: passwords, for example.{}",
             date("made_at"),
             detail("left_out"),
             detail("switched_off"),
+            match record.details.contains_key("master_key") {
+                true => {
+                    " It has a new master key, so nobody can do anything with a copy of the old one."
+                }
+                false => "",
+            },
+        ),
+        LET_IN => format!(
+            "Somebody has used `iams let-in` at the machine that IAMS runs on, for the account {:?} \
+             ({account}){}. It has lost its password, passkeys and apps, and whoever got the link \
+             has chosen a new password, or can do so for an hour.{} If nobody of yours has done \
+             that, somebody is at the machine: treat it as a break-in.",
+            detail("username"),
+            match detail("administrator").as_str() {
+                "true" => ", which can administrate IAMS",
+                _ => "",
+            },
+            match detail("others").as_str() {
+                "0" | "" => String::new(),
+                others => format!(
+                    " {others} other(s) can't administrate IAMS any more, because the command was told \
+                     so."
+                ),
+            },
         ),
         BACKUP_OVERDUE => format!(
             "{} If this machine is lost, or somebody deletes what is on it, IAMS can't go on \
@@ -1156,6 +1182,18 @@ mod tests {
         for words in ["read the keys", "15 January 2027", "disconnect that one"] {
             assert!(text.contains(words), "{words}: {text}");
         }
+    }
+
+    #[test]
+    fn a_new_master_key_is_worth_saying() {
+        let restored = || event(BACKUP_RESTORED).detail("made_at", 1_800_000_000);
+        let says = |event| {
+            let (_, text) = in_words(after([event]));
+            assert!(text.contains("goes on from a backup (15 January"), "{text}");
+            text.contains("It has a new master key")
+        };
+        assert!(!says(restored()));
+        assert!(says(restored().detail("master_key", "new")));
     }
 
     /// What to do depends on whether IAMS goes by the older store already.

@@ -8,9 +8,10 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use iams_core::model::{User, UserStatus};
+use iams_core::model::{KnownDevice, LastUse, TotpEnrollment, User, UserStatus};
 use iams_core::store::{Listed, RecordKind};
-use iams_core::{Clock, Contents, StoreError};
+use iams_core::{Clock, Contents, StoreError, UserId};
+use iams_crypto::SealKey;
 use iams_mfa::recovery;
 use iams_oidc::ProviderError;
 use iams_oidc::authority::records::is_genuine;
@@ -333,6 +334,120 @@ async fn an_account_from_a_backup_is_without_what_was_taken_since() {
         authority.restored(backup.clone(), false).unwrap_err();
         authority.learn_from(&their_log.records()).unwrap_err();
     }
+}
+
+/// Somebody else may know every key. Whatever is genuine goes on with others, and nothing
+/// that is not.
+#[tokio::test]
+async fn only_what_is_genuine_gets_another_key() {
+    let h = harness().await;
+    let first = alice(&h).await;
+    let (after, proof) = new_password(&h, &first);
+    h.p.save_user(&first, after, proof).await.unwrap();
+    let mut user = alice(&h).await;
+    assert!(user.previous_password.is_some());
+    user.mfa.pending_totp = Some("sealed".into());
+    let user = h.signed(user);
+    let client = h.p.store.client("web").await.unwrap().unwrap();
+    let to = h.with_other_keys();
+
+    let old = h.starting();
+    let mut changed = user.clone();
+    changed.display_name = Some("Mallory".into());
+    let mut theirs = client.clone();
+    theirs.redirect_uris = ["https://evil.example/cb".to_string()]
+        .into_iter()
+        .collect();
+    let refused = old.hand_over(changed, &to, false);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+    let refused = old.hand_over_client(theirs, &to);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+
+    let now = old.hand_over(user.clone(), &to, false).unwrap();
+    let app = old.hand_over_client(client.clone(), &to).unwrap();
+    for (key, is_theirs) in [(to.records_key(), true), (old.records_key(), false)] {
+        assert_eq!(is_genuine(key, &now), is_theirs);
+        assert_eq!(is_genuine(key, &app), is_theirs);
+    }
+    assert_eq!((now.id, &now.username), (user.id, &user.username));
+    // The password is the same, but sealed with something else.
+    assert!(now.password_hash.is_some() && now.password_hash != user.password_hash);
+    assert!(now.previous_password.is_none() && now.mfa.pending_totp.is_none());
+
+    // The server can ask for neither, whoever is in there.
+    let running = &h.authority;
+    let refused = running.hand_over(user, &to, false);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+    let refused = running.hand_over_client(client, &to);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+}
+
+/// What somebody else could have made or used who knew the old keys is gone, and what only
+/// its owner has stays.
+#[tokio::test]
+async fn an_account_with_other_keys_is_without_what_others_may_have() {
+    let h = harness().await;
+    h.clock.advance(1000);
+    let (seal, other) = (SealKey::new(&[9; 32]), SealKey::new(&[19; 32]));
+    let context = |id: UserId| format!("iams/totp/{id}").into_bytes();
+    let with_everything = |mut user: User| {
+        user.mfa.totp = Some(TotpEnrollment {
+            sealed_secret: seal.seal(&context(user.id), b"the seed"),
+            last_used_step: Some(5),
+            enrolled_at: START,
+            counts_from: 0,
+        });
+        user.mfa.recovery_hashes = recovery::generate(3).hashes;
+        user.end_session("one", h.clock.now() + 500, h.clock.now());
+        user.known_devices = vec![KnownDevice {
+            fingerprint: "a browser".into(),
+            last_seen: START,
+            since: START,
+            signature: String::new(),
+        }];
+        let mut user = h.signed(user);
+        user.last_use = Some(LastUse {
+            at: START,
+            signature: "by the old key".into(),
+        });
+        user.warned_of = START;
+        user
+    };
+    let to = h.with_other_keys();
+    let old = h.starting();
+    let user = with_everything(alice(&h).await);
+    let after = |user: &User, is_known| old.hand_over(user.clone(), &to, is_known).unwrap();
+
+    let now = after(&user, false);
+    assert_eq!(now.id, user.id);
+    assert_eq!(now.mfa.recovery_hashes, user.mfa.recovery_hashes);
+    let app = now.mfa.totp.unwrap();
+    let seed = other.open(&context(now.id), &app.sealed_secret).unwrap();
+    assert_eq!((&seed[..], app.last_used_step), (&b"the seed"[..], Some(5)));
+    assert!(now.known_devices.is_empty() && now.ended_sessions.is_empty());
+    let at = h.clock.now();
+    assert_eq!((now.alert_links_after, now.enabled_at), (at, at));
+    assert!(now.tokens_valid_after >= at);
+    assert!(now.last_use.is_none() && now.warned_of == 0);
+
+    // Somebody knows the password, or had it during an attack.
+    let mut held_back = user.clone();
+    held_back.held_back = Some(START);
+    let held_back = h.signed(held_back);
+    for now in [after(&user, true), after(&held_back, false)] {
+        assert!(now.password_hash.is_none() && now.held_back.is_none());
+        assert!(now.mfa.totp.is_none() && now.mfa.recovery_hashes.is_empty());
+    }
+
+    // A decoy has to look like all the others, and only the keys tell that it is one.
+    let mut decoy = User::new(user.tenant_id, "backup-admin".into(), START);
+    decoy.id = ask(&h.authority).decoy_account().unwrap();
+    decoy.password_hash = Some(h.p.hasher.hash("nobody knows it").unwrap());
+    decoy.status = UserStatus::Active;
+    let decoy = with_everything(decoy);
+    let now = after(&decoy, true);
+    assert_ne!(now.id, decoy.id);
+    assert!(now.password_hash.is_some() && now.mfa.totp.is_some());
 }
 
 /// Two instances change the same account at the same moment, going by the same

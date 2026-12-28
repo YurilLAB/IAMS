@@ -478,12 +478,9 @@ decoy exactly where a real one used to be, not next to it.
    [what they get then](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
    Don't rely on its e-mails from then on. The key keeper writes the alarm to the
    system's log by itself, so send that log to another machine beforehand.
-5. **If somebody had full control of the machine**, as root, all of this isn't enough. They may
-   have a copy of the master key, and that stays good whatever you change here: with it,
-   they can make accounts that IAMS believes in, wherever they can write to the store. Set
-   IAMS up anew on another machine with a new data folder, and give everybody a new
-   password. A [KMS or HSM](#get-the-master-key-from-a-kms-an-hsm-or-a-vault) keeps the key from
-   being copied with a disk or a backup, but not from root on the running machine.
+5. If somebody was root on the machine, or you can't rule it out, none of this is enough: they may have a copy
+   of the master key. Go on from a backup, somewhere else, [with a new
+   one](#a-new-master-key-if-somebody-was-root).
 
 #### After an alarm, nobody new gets in
 
@@ -905,6 +902,28 @@ systemctl start iams
 
 The `security_contacts` hear of that as soon as IAMS runs again, in case it was somebody else.
 
+**If the owner can't get in at all any more**, because the password or the only passkey is lost, or because somebody
+else may have both, this takes everything from the account that anybody could sign in with, whoever has put it there,
+and prints a link for one new password:
+
+```sh
+systemctl stop iams
+iams let-in -c iams.toml alice --email alice@example.com    # or --no-email
+systemctl start iams
+```
+
+- **Whoever has the link first gets the account.** It is good once, for an hour. Hand it over in person or by phone.
+- The account keeps its name and roles, is enabled if it was off, and all its sign-ins end. Mail about it goes to the
+  address that you give from then on. If it has one already, you have to say which it should be: the one that is there
+  may be the intruder's.
+- An app or a passkey that the owner adds within two hours counts at once and not only after a day, because
+  administrators need one. After [an alarm](#after-an-alarm-nobody-new-gets-in), that isn't so, and the command says until when.
+- `--role admin` makes them an administrator as well. **`--nobody-else`** takes every role from all others in that
+  organisation with which they could change something in IAMS. Together they are for the day on which you can't tell any more which of the
+  administrators are yours.
+- It is in the audit log (`system.let_in`), and the `security_contacts` get mail. It takes access to the master key, and
+  whoever has that could do more. So this gives nobody anything that they don't have.
+
 Good to know:
 
 - **This is a net, not a procedure.** Disable the account of somebody who leaves on the
@@ -1281,10 +1300,9 @@ itself, because everything it asks can lie. So prepare for it elsewhere:
    can't delete them.
 
 When it has happened, stop *all* instances, not only that one. Read the audit log at the collector to find out
-since when. Then go on from a backup from before that, on machines that were installed anew, with new
-passwords for the database and the mail server. **A restored backup has the old master key.** There is no command yet that
-replaces it, so after such a loss, begin with an empty data folder and an empty database, and take over people and
-applications from the configuration file or by [invitation](#invite-people).
+since when. Then go on from a backup, on machines that were installed anew, with new passwords for the database and the
+mail server and [with a new master key](#a-new-master-key-if-somebody-was-root): whatever was made with the old one
+counts for nothing then. An instance that still has the old one doesn't start with the new store.
 
 #### As a service or in a container
 
@@ -1557,8 +1575,54 @@ make a false one, and say that it is from last week. Each backup is in the audit
 (`system.backup_made`) with its SHA-256 digest, so a copy of the log that has left the machine in time
 tells them apart. If you give one to `restore` that goes on after the backup and doesn't have it, it refuses.
 
-**If somebody was root on the old machine**, they may have a copy of the master key, and the backup
-has the same one. Restoring alone doesn't keep them out.
+#### A new master key, if somebody was root
+
+Whoever was root on the old machine may have a copy of the master key, and the backup has the same one. With
+that they can sign an account of their own and open what is sealed, wherever IAMS runs by now. So go on
+from the backup with a new one:
+
+```sh
+iams backup restore iams-20261228-020000.backup --key recovery-1.key --log audit-copy.jsonl \
+  --intruder-since 2026-12-26T14:30:00+11:00 --new-master-key -c /etc/iams/iams.toml
+```
+
+Everything above applies here, too. The old keys only say what is genuine and what was taken away.
+Then IAMS seals and signs everything with the new key, and what comes from the old one counts for nothing any
+more: accounts, tokens, sign-ins, known browsers, links in e-mails, decoys. People keep their accounts, roles
+and passkeys. What else happens:
+
+- **Passwords that were typed since `--intruder-since`** don't count any more, nor do the authenticator apps and
+  recovery codes of those accounts: whoever was on the machine may have read along. Invite their owners. This goes by
+  the audit log, and root can take lines out of that, so a copy that has left the machine in time is worth more.
+- **`--forget-passwords`** does that with all of them. Whoever has a copy of the store and the old key can try out
+  guesses at home, as fast as their computers can. Good passwords last, others don't. With this, only passkeys
+  are left, so make sure that at least one administrator has one: `iams backup check` says who they are.
+- **Authenticator apps** of all others still work, but their seeds were sealed with the old key. The command
+  lists who has one. Ask them to set it up again, or better, a passkey. It lists applications with a secret as well:
+  give them new ones.
+- **There is a new audit log.** It begins with `system.master_key_replaced`, with the digest of the old one, which is
+  next to it (`data/audit-until-20261228.jsonl`). `iams backup check` with that old backup and
+  `--log` tells whether it is whole. Keep them together.
+- **If the master key comes from a TPM, a KMS or an HSM**, add `--new-key-to new.key`. The new one
+  goes into that file and not into the data folder. Put it where the settings get it from, and delete the file.
+- **Everything else that comes from the master key is new, too.** Whoever has written down a certificate or a public
+  key of IAMS needs the new one. Applications that use OpenID Connect fetch it by themselves.
+- **If there are several instances**, set the others up anew with the new `master.key` and the folder `signing`. One that
+  still has the old key doesn't start with this store, and says why.
+- **No browser is known any more**, so [policies](#rules-who-when-from-where-and-how) with `device = "known"` keep people
+  out for a day, and those with `device = "confirmed"` until the browser is confirmed again. The command names them.
+  Make an exception for whoever has to get in before that.
+- **If the server has [a machine of its own](#give-the-internet-a-machine-of-its-own)**, the connection to it has a new key as
+  well, because that isn't in the backup. `iams link-key data/link.key` shows it; it goes into `front.toml`. Install the front
+  machine anew as well if you can't rule it out there.
+- **Do it on another machine**, or on one that was installed anew. The old one stays as it is, and somebody can look
+  into it. Change what else it knew: the passwords of the database and the mail server, the key of its
+  certificate, tokens of systems that say who works there. A key for tokens in an HSM stays the same;
+  make a new one there if somebody could use it.
+- **Make a new backup afterwards.** The old ones have the old key in them.
+
+There is no command that replaces the key in a running IAMS. If somebody was root, nothing on that machine can be
+relied on, including the program that would do it.
 
 #### If you have copies, but no backup
 
@@ -1566,13 +1630,14 @@ Everything that is sealed or signed depends on the master key,
 `data/master.key`. Without it, nobody can sign in with a password or an authenticator app any
 more, and IAMS doesn't start: it never makes up a new key while something needs
 the old one. What remains are the accounts and their passkeys: move
-`data/signing` and `data/audit.jsonl` away, and have IAMS sign the accounts again
-with `iams sign-records --accept`. How long nobody has [used them](#accounts-that-nobody-uses)
+`data/signing` and `data/audit.jsonl` away, and start IAMS once. It makes a new key, says that
+the store belongs to another one, and ends. Then have it sign the accounts again with
+`iams sign-records --accept`. How long nobody has [used them](#accounts-that-nobody-uses)
 is counted from that moment.
 
-After restoring a store from before version 0.3, or one that belongs to another
-master key, IAMS ignores what is in it. `iams sign-records` lists those accounts,
-roles and applications; with `--accept` it signs them. Stop IAMS first: only one
+IAMS doesn't start with a store that belongs to another master key, and says so. In one
+from before version 0.3, it ignores what is there. In both cases `iams sign-records` lists the
+accounts, roles and applications; with `--accept` it signs them. Stop IAMS first: only one
 process at a time writes to the audit log.
 
 It also lists what IAMS has created from the configuration file and can't find any more
@@ -1852,7 +1917,8 @@ off people who were there only yesterday.
     takes 250 MB more memory for a million, and 3 MB for 10,000. **What the store has at that moment counts as
     known**, also if somebody had copied your master key before and made an account of their own. If you aren't sure
     about that, look at the accounts and roles before the update (`GET /admin/v1/users` and
-    `GET /admin/v1/roles`): is there anybody you don't know, or an administrator who shouldn't be one?
+    `GET /admin/v1/roles`): is there anybody you don't know, or an administrator who shouldn't be one? If you know
+    that somebody had it, go on [with a new one](#a-new-master-key-if-somebody-was-root).
     The `security_contacts` hear of `iams enable-account` from now on.
 66. A new audit log has a random `log_id` in its first record. Until now, two instances that were started for the first
     time in the same second could have logs that begin alike. Then one of them reported that its log had been cut off
@@ -1866,6 +1932,9 @@ off people who were there only yesterday.
 68. [The server can have a machine of its own](#give-the-internet-a-machine-of-its-own), without any keys. Nothing changes
     until there is a `[back]` section, which earlier versions don't know. Unlike before, a server can't write
     `system.stop` into the audit log itself: only the key keeper does, which knows when that is true.
+69. `iams backup restore` can go on [with a new master key](#a-new-master-key-if-somebody-was-root), and `iams let-in` lets
+    the owner of an account in who [can't get in any more](#accounts-that-nobody-uses). IAMS doesn't start any more if
+    everything in the store is signed with another master key. Before, it started, and nobody could sign in.
 
 ### Connect an application
 
@@ -2191,10 +2260,12 @@ iams collector read | verify | prove | check-proof | witness   read and check wh
 iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm when somebody tries it
 iams decoy accounts   -c iams.toml   which accounts are decoys
 iams enable-account   -c iams.toml USERNAME   enable an account when no administrator can (IAMS must be stopped)
+iams let-in           -c iams.toml USERNAME   a link for a new password, when the owner can't get in (IAMS must be stopped)
 iams backup new-key   FILE           generate a recovery key, which opens backups
 iams backup create    -c iams.toml TO   make a backup: a new file, or in a folder (IAMS can go on)
 iams backup check     FILE --key KEY    open a backup, and say what is in it and what isn't
 iams backup restore   -c iams.toml FILE --key KEY   go on from a backup, on an empty machine
+                      --new-master-key          and nothing that comes from the old key counts any more
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files

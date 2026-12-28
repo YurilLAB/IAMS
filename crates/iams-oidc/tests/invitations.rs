@@ -19,6 +19,7 @@ use iams_oidc::invite::{Accepted, INVITATION_TTL_SECS};
 use iams_oidc::login::LoginOutcome;
 use serde_json::json;
 
+const HOUR: u64 = 60 * 60;
 const CHOSEN: &str = "a phrase about four grey owls";
 
 #[derive(Debug, Default)]
@@ -386,4 +387,81 @@ async fn an_intruder_gets_no_link_and_nothing_more_by_one() {
     after.password_hash = Some(other);
     let again = authority.change_user(Some(done.into()), after.into(), proof());
     assert!(matches!(again, Err(Refusal::Expired)), "{again:?}");
+}
+
+/// Somebody had got into the mail of Dana, and the link for the first password is still
+/// there. Then whoever is at the machine takes the account back, for whoever has theirs.
+#[tokio::test]
+async fn an_older_link_does_not_open_an_account_that_was_taken_back() {
+    let (h, inbox, mut dana) = setup().await;
+    let old = invite(&h, &inbox, &dana).await;
+    h.clock.advance(HOUR);
+    dana = load(&h, dana.id).await;
+    dana.alert_links_after = h.clock.now();
+    h.put_user(dana.clone()).await;
+    let dana = load(&h, dana.id).await;
+    assert!(dana.is_waiting_for_owner());
+    assert!(h.p.open_invitation(&old).await.unwrap().unwrap().is_over);
+    assert_eq!(accept(&h, &old, CHOSEN).await, Accepted::Expired);
+    // Nor for a server that doesn't look.
+    let authority = &h.p.authority;
+    let ask = |token: &str| {
+        let token = token.to_string();
+        authority.choose_first_password(dana.clone().into(), token, plain(CHOSEN))
+    };
+    assert!(matches!(ask(&old), Err(Refusal::Expired)));
+
+    // This one goes from hand to hand. The server can't make any: it isn't there yet.
+    let refused = h.authority.local_invitation(&dana, HOUR);
+    assert!(matches!(refused, Err(Refusal::Forbidden(_))));
+    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    let open = async |token: &str| {
+        let open = h.p.open_invitation(token).await.unwrap().unwrap();
+        (open.user.id, open.is_over)
+    };
+    let hash = ask(&own).unwrap().unwrap().hash;
+    h.clock.advance(HOUR - 1);
+    assert_eq!(open(&own).await, (dana.id, false));
+    h.clock.advance(1);
+    assert_eq!(open(&own).await, (dana.id, true));
+    assert_eq!(accept(&h, &own, CHOSEN).await, Accepted::Expired);
+    let mut after = dana.clone();
+    after.password_hash = Some(hash);
+    let proof = Proof::Invitation { token: own };
+    let late = authority.change_user(Some(dana.clone().into()), after.into(), proof);
+    assert!(matches!(late, Err(Refusal::Expired)), "{late:?}");
+
+    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    assert_eq!(accept(&h, &own, CHOSEN).await, Accepted::Done);
+    assert!(sign_in(&h, "dana", CHOSEN).await);
+    let dana = load(&h, dana.id).await;
+    let refused = h.starting().local_invitation(&dana, HOUR);
+    assert!(
+        matches!(refused, Err(Refusal::Forbidden(_))),
+        "somebody is there"
+    );
+}
+
+/// Without an address, the link is good all the same: nobody has got it by mail.
+#[tokio::test]
+async fn whoever_has_no_address_can_be_let_in_as_well() {
+    let (h, _, mut dana) = setup().await;
+    dana.email = None;
+    h.put_user(dana.clone()).await;
+    let dana = load(&h, dana.id).await;
+    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    // Once it is over there is nowhere to send another one to.
+    let nobody = Visitor::default();
+    h.clock.advance(HOUR);
+    assert!(!h.p.invite_again(&own, &nobody).await.unwrap());
+    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    // It isn't for whatever address the account gets.
+    let mut other = dana.clone();
+    other.email = Some("eve@evil.example".into());
+    let other = h.signed(other);
+    let theirs =
+        h.p.authority
+            .choose_first_password(other.into(), own.clone(), plain(CHOSEN));
+    assert!(theirs.is_err());
+    assert_eq!(accept(&h, &own, CHOSEN).await, Accepted::Done);
 }

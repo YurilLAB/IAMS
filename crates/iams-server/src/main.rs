@@ -28,7 +28,7 @@ use iams_oidc::authority::{GuardedStore, Proof, Signed};
 use iams_oidc::defence::{ACCOUNT_ENABLED, NewBrowserCode};
 use iams_oidc::queue::NETWORKS;
 use iams_server::anchor::Anchor;
-use iams_server::backup::{self, Backup};
+use iams_server::backup::{self, Backup, How, NewKey};
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, SecurityConfig, parse_moment,
 };
@@ -42,6 +42,7 @@ use iams_server::hibp::{self, DownloadOptions};
 use iams_server::instances::{self, Exchange};
 use iams_server::isolation::{self, Outside};
 use iams_server::keystore::MasterKeyFrom;
+use iams_server::let_in::{self, Whom, find_account};
 use iams_server::link::LinkKey;
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
@@ -49,7 +50,7 @@ use iams_server::metrics::{self, Token};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
 use iams_server::others::Others;
 use iams_server::records::{self, Unsigned};
-use iams_server::runtime::{Found, Held, KeySettings, StartupError};
+use iams_server::runtime::{Found, Held, KeySettings, OF_ANOTHER_KEY, StartupError};
 use iams_server::sending::{self, Way};
 use iams_server::{
     admin_router, bootstrap, collector, files, find, keystore, policies, router, runtime, stock,
@@ -236,6 +237,32 @@ enum Command {
         /// Whose account.
         username: String,
     },
+    /// Let somebody into their account who can't get in any more, for example the last
+    /// administrator. Takes every password, passkey, app and recovery code from the account,
+    /// ends its sign-ins, enables it if it is off, and prints a link with which they choose a
+    /// new password. The security contacts hear of it. Stop IAMS first.
+    LetIn {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// The organisation (its `slug`), if there is more than one.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Where e-mail about this account goes from now on.
+        #[arg(long, conflicts_with = "no_email")]
+        email: Option<String>,
+        /// It doesn't go anywhere.
+        #[arg(long)]
+        no_email: bool,
+        /// Give them this role as well.
+        #[arg(long)]
+        role: Option<String>,
+        /// Take every role from all others with which they could change something in IAMS.
+        #[arg(long)]
+        nobody_else: bool,
+        /// Whose account.
+        username: String,
+    },
     /// Look for secrets where they don't belong: in logs, backups, scripts,
     /// source code. Finds those of IAMS, API keys and tokens of well-known
     /// services, private keys, and addresses with a password in them. Never
@@ -323,6 +350,18 @@ enum BackupCommand {
         /// has done that. Only if you know where all of it comes from.
         #[arg(long)]
         keep_unexplained: bool,
+        /// Seal and sign everything with a new master key. If somebody was root on the old
+        /// machine, they may have the old one.
+        #[arg(long)]
+        new_master_key: bool,
+        /// Write the new master key to this file, and not into the data folder: for one that
+        /// comes from a TPM, a KMS or an HSM. You put it there.
+        #[arg(long, requires = "new_master_key")]
+        new_key_to: Option<PathBuf>,
+        /// No password counts any more, no authenticator app and no recovery code. Passkeys
+        /// do; everybody else is to be invited.
+        #[arg(long, requires = "new_master_key")]
+        forget_passwords: bool,
     },
 }
 
@@ -446,6 +485,10 @@ async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
         } else {
             Ok(())
         };
+    }
+    let other_key = records::is_of_another_key(store.as_ref(), &held.records).await;
+    if other_key.map_err(|e| e.to_string())? {
+        eprintln!("note: {OF_ANOTHER_KEY}\n");
     }
     let zone = &runtime::time_zone(cfg);
     for role in &unsigned.roles {
@@ -601,25 +644,7 @@ async fn enable_account(cfg: &Config, tenant: Option<&str>, name: &str) -> Resul
     let raw = runtime::open_store(cfg, None).await;
     let (raw, clock) = (raw.map_err(|e| text(&e))?, Arc::new(SystemClock));
     let store = GuardedStore::new(raw, held.records.clone(), held.audit.clone(), clock);
-    let mut found = Vec::new();
-    for t in store.list_tenants().await.map_err(|e| text(&e))? {
-        if tenant.is_some_and(|slug| slug != t.slug) {
-            continue;
-        }
-        let user = store.user_by_username(t.id, &username).await;
-        found.extend(user.map_err(|e| text(&e))?.map(|u| (t.slug, u)));
-    }
-    let (slug, user) = match found.len() {
-        0 => return Err(format!("there is no account {username:?}")),
-        1 => found.remove(0),
-        _ => {
-            let slugs: Vec<_> = found.iter().map(|(slug, _)| slug.as_str()).collect();
-            return Err(format!(
-                "more than one organisation has an account {username:?}; say which with --tenant: {}",
-                slugs.join(", ")
-            ));
-        }
-    };
+    let (slug, user) = find_account(&store, tenant, &username).await?;
     let (now, authority) = (SystemClock.now(), &held.authority);
     let off_at = authority.switched_off_at(Box::new(user.clone()));
     if user.is_active() && off_at.map_err(|e| text(&e))?.is_none_or(|at| now < at) {
@@ -816,6 +841,27 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(enable_account(&cfg, tenant.as_deref(), &username))
+        }
+        Command::LetIn {
+            config,
+            tenant,
+            email,
+            no_email,
+            role,
+            nobody_else,
+            username,
+        } => {
+            let cfg = load_for_data(&config)?;
+            let whom = Whom {
+                tenant,
+                username,
+                email: no_email.then_some(None).or(email.map(Some)),
+                role,
+                nobody_else,
+            };
+            let let_in = block_on(let_in::let_in(&cfg, master_key(&cfg)?, &whom))?;
+            println!("ok: {}\n\n{}", let_in.link, let_in.says.trim_end());
+            Ok(())
         }
         Command::FindSecrets { paths } => find_secrets(&paths),
         Command::CheckIsolation { config } => check_isolation(&config),
@@ -1240,6 +1286,9 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
             backup,
             not_on_record,
             keep_unexplained,
+            new_master_key,
+            new_key_to,
+            forget_passwords,
         } => {
             // Only the caller may be able to read these, not whom the data belongs to.
             let opened = backup.open()?;
@@ -1266,12 +1315,20 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
                     kept.len()
                 ));
             }
-            let master_key = master_key(&cfg)?;
-            print!(
-                "{}",
-                block_on(backup::restore(&opened, &cfg, master_key, since))?
-            );
+            let (from, new) = match (new_key_to, new_master_key) {
+                // The settings may lead to the old one, or to nothing yet.
+                (Some(path), _) => (MasterKeyFrom::Folder, Some(NewKey::To(path))),
+                (None, true) => (master_key(&cfg)?, Some(NewKey::InDataFolder)),
+                (None, false) => (master_key(&cfg)?, None),
+            };
+            let how = How {
+                intruder_since: since,
+                new_master_key: new,
+                forget_passwords,
+            };
+            let said = block_on(backup::restore(&opened, &cfg, from, &how))?;
             println!("ok: restored. Nobody is signed in any more.");
+            print!("{said}");
             Ok(())
         }
     }

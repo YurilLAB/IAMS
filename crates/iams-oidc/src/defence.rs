@@ -1248,6 +1248,12 @@ pub const AUDIT_LOG_BEGUN: &str = "system.audit_log_begun";
 pub const ACCOUNT_ENABLED: &str = "system.account_enabled";
 /// A backup was restored.
 pub const BACKUP_RESTORED: &str = "system.backup_restored";
+/// That was with a new master key, and everything was sealed and signed anew. The first
+/// line of a new audit log.
+pub const MASTER_KEY_REPLACED: &str = "system.master_key_replaced";
+/// Somebody at the machine has let the owner of an account in who couldn't get in any more,
+/// with `iams let-in`.
+pub const LET_IN: &str = "system.let_in";
 /// Nobody has made a backup for longer than the settings say.
 pub const BACKUP_OVERDUE: &str = "system.backup_overdue";
 /// Accounts, roles or applications have been taken out of the store.
@@ -1313,6 +1319,7 @@ pub const NOTABLE: &[&str] = &[
     AUDIT_LOG_TOUCHED,
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
+    LET_IN,
     LONG_SILENCE,
     COLLECTOR_CHANGED,
     MESSAGES_MISSING,
@@ -1384,7 +1391,7 @@ pub fn kind_of(record: &Record) -> String {
         RECORDS_GONE => and(detail("kind")),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
-        ACCOUNT_ENABLED | ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT => {
+        ACCOUNT_ENABLED | ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT | LET_IN => {
             and(record.target.as_deref());
         }
         SOURCE_ELSEWHERE | TOO_MANY_LEFT => and(record.target.as_deref()),
@@ -2357,5 +2364,63 @@ mod tests {
         assert!(office.failed.len().max(office.fine.len()) <= MOST_PER_SOURCE);
         let attack = state.attack.as_ref().unwrap();
         assert!(attack.fresh.len().max(attack.fine.len()) <= MOST_NAMES);
+    }
+
+    /// Of what comes under one kind, only the first is told at once. So nobody can hide
+    /// what they do to one account behind what they have just done to another.
+    #[test]
+    fn whatever_is_about_something_else_is_told_at_once() {
+        use iams_audit::{AuditLog, MemorySink};
+
+        let log = AuditLog::new([1; 32], Box::new(MemorySink::default()), None);
+        let kind = |action: &str, target: Option<&str>, details: &[(&str, &str)]| {
+            let mut event = Event::new("somebody", action, Outcome::Success);
+            event.target = target.map(String::from);
+            for (name, value) in details {
+                event = event.detail(*name, value);
+            }
+            kind_of(&log.record(1, event).unwrap())
+        };
+        for action in [
+            ACCOUNT_ENABLED,
+            ADMINISTRATOR_ADDED,
+            ADMINISTRATOR_LEFT,
+            APPLICATION_ACCESS,
+            APPLICATION_ELSEWHERE,
+            LET_IN,
+            SOURCE_ELSEWHERE,
+            SOURCE_ENDS,
+            TOO_MANY_LEFT,
+            "decoy.used",
+            "emergency.used",
+        ] {
+            let [one, again, two] = ["one", "one", "two"].map(|t| kind(action, Some(t), &[]));
+            assert_eq!(one, again);
+            assert_ne!(one, two, "{action}");
+        }
+        for (action, name) in [
+            ("decoy.used", "left_at"),
+            ("decoy.used", "password"),
+            ("decoy.used", "sent_by"),
+            ("logout.failed", "client_id"),
+            (RECORDS_GONE, "kind"),
+            (SOURCE_ENDS, "is_over"),
+        ] {
+            let [one, two] = ["one", "two"].map(|value| kind(action, Some("x"), &[(name, value)]));
+            assert_ne!(one, two, "{action} {name}");
+        }
+        // These would be told again and again.
+        for action in [STORE_OLDER, ALARM, "attack.started"] {
+            let [one, two] = ["one", "two"].map(|t| kind(action, Some(t), &[]));
+            assert_eq!(one, two, "{action}");
+        }
+        let new = |target| kind(APPLICATION_ACCESS, Some(target), &[("what", "created")]);
+        assert_eq!(new("one"), new("two"));
+        // Anybody can get what is handed out, and as often as they like.
+        let bait = |name: &str| {
+            let place = format!("{HANDED_OUT}{name}");
+            kind("decoy.used", None, &[("left_at", &place)])
+        };
+        assert_eq!(bait("one"), bait("two"));
     }
 }

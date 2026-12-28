@@ -77,6 +77,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Having an old backup restored, to bring back an account or a role that was taken away | With a later log, all of that is taken away again. The command says how old the backup is, and the `security_contacts` get mail | yes (also with the real program) |
 | Signing an account, a role or an application with a copied master key, with a date from long ago | The log has a fingerprint of everything that was signed. `iams backup check` names what isn't in there, `restore` only brings it back if it is told to, and `--intruder-since` switches it off or leaves it out. The log also says when the store had it for the first time | yes (with a copied key) |
 | Coming back with a backup that was made after they had broken in | With `--intruder-since`, accounts that were signed since are switched off, and roles and applications left out, also those that the log can't explain | yes |
+| Keeping a copy of the master key for later, when the machine is long replaced | `iams backup restore --new-master-key` seals and signs everything anew. Accounts, tokens, cookies, links and decoys that are made with the old key count for nothing. Passwords that were typed while they were there go as well | yes (with a copied key, also with the real program) |
 | Changing an account at one instance in the very moment in which it is disabled at another, so that one of the two changes gets lost | The store takes one of them. The key keeper of the other instance knows which version its own change was made from, and adds that change to the version in the store instead of putting its own version over it | yes (also with two real servers) |
 | Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
@@ -354,7 +355,7 @@ Which one it is makes all the difference:
 | Machine | What somebody with root there has | Tested |
 | --- | --- | --- |
 | Front machine (`iams front`) | What an intruder in the server has, see above, and the key for the connection to the back machine. No master key, no key for anything that is signed or sealed, no password for database or mail, no hash of anybody's password, no path on the other machine, in memory or in files | yes (memory and files searched, with the real programs) |
-| Back machine, or the only one | **Everything**, and because all instances have the same master key, that of every other instance as well. Not: the key for tokens if an HSM has it, what the collector already has, and what only the recovery key opens | - |
+| Back machine, or the only one | **Everything**, and because all instances have the same master key, that of every other instance as well. Afterwards, only [a new master key](../README.md#a-new-master-key-if-somebody-was-root) keeps them out. Not: the key for tokens if an HSM has it, what the collector already has, and what only the recovery key opens | - |
 | Collector | Hashes and sizes of records, and when they came. It can't read them, and can't change them unnoticed | yes |
 | Database | What is encrypted and signed. Old versions can be put back, which is [noticed](#known-gaps) in most cases | yes |
 
@@ -604,9 +605,10 @@ Tracked in the roadmap:
   store, there is no comparison at the start at all. Damage to the last line looks like a record that was cut off, which
   `iams audit verify` mentions. With several instances, each keeps its own audit chain.
 - **The machine with the key keeper is worth everything.** Root there has the master key, which every instance has.
-  There is no command yet to replace it and go on, no trap that shows that somebody uses a copy of it, and no way for one
-  instance to tell the others to stop trusting it. Its memory is kept out of swap and crash dumps, but root can read
-  it. Two machines move the internet away from it. They don't help against somebody who comes from the inside.
+  `iams backup restore --new-master-key` makes it worthless, but somebody has to notice first and do that. There is no trap
+  yet that shows that somebody uses a copy of it, and no way for one instance to tell the others to stop trusting
+  it. Its memory is kept out of swap and crash dumps, but root can read it. Two machines move the internet away
+  from it. They don't help against somebody who comes from the inside.
 - **Two machines share a line.** Whoever has the front machine can keep the key keeper busy with questions, up to the limits
   that a server has, and can cut the connection. Then nobody can sign in, which was so before.
   TLS between the two isn't safe against somebody who records it for a quantum computer; typed passwords in it
@@ -628,7 +630,8 @@ Tracked in the roadmap:
   over; the records wait. Whoever can reach its port can keep long parcels out with some hundred
   connections, which also shows after a minute.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
-  accounts and re-MAC the audit log. Whoever loses it loses every password and
+  accounts and re-MAC the audit log, until somebody [replaces
+  it](../README.md#a-new-master-key-if-somebody-was-root). Whoever loses it loses every password and
   authenticator app with it. A TPM chip, a KMS or an HSM keeps it from being copied with the disk or a
   backup, but root on the running machine can still read it. The key for tokens can stay in an HSM:
   root can then have tokens signed while they are there, but takes no key along. That doesn't
@@ -639,8 +642,14 @@ Tracked in the roadmap:
   but not which password or passkey was chosen instead: people have the old one back, also if it was replaced because
   somebody else knew it. The command lists them. Without a later log, disabled accounts come back as well.
   Copy the log away more often than the store.
-- **A backup has the same master key** as the machine that it is from. If somebody was root there, restoring
-  doesn't keep them out. Nor does IAMS notice false backups without a copy of the log from elsewhere.
+- **A backup has the same master key** as the machine that it is from, so if somebody was root there, it takes
+  `--new-master-key`. IAMS can't know that. Nor does it notice false backups without a copy of the log from
+  elsewhere.
+- **A new master key doesn't make anybody forget.** Whoever had the old one and the store can still guess
+  passwords, as fast as their computers can, and knows the seeds of authenticator apps. `--forget-passwords` helps
+  against that, and costs everybody without a passkey an invitation. Which passwords were typed in front of an
+  intruder is in the audit log, where root can take it out. It also takes a backup and an interruption:
+  a running IAMS can't change its master key.
 - **One account that goes back to an older version** while IAMS isn't running isn't told apart from a change that
   couldn't be saved, so there is no mail about it. If it happens to several while it is running, there is one, and
   the next start doesn't say it again, not even if the newer versions were back in the meantime. Nothing in the log shows that the store ever had an account from the

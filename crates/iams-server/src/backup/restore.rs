@@ -9,12 +9,15 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use iams_audit::{Event, Outcome};
+use iams_core::model::User;
 use iams_core::{Clock, Contents, Portable, SystemClock};
+use iams_crypto::VerifyingKey;
 use iams_oidc::authority::compared::{self, Kind};
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{LocalAuthority, held_until};
 use iams_oidc::defence::BACKUP_RESTORED;
 
+use super::rekey::{self, NewKey};
 use super::{AUDIT_LOG, Backup, MASTER_KEY, SIGNING, hex, portable_store, sync_folder};
 use crate::config::{Backend, Config};
 use crate::confine::store_dir;
@@ -25,25 +28,54 @@ use crate::when;
 /// A new disk has this folder, and nothing in it.
 const LOST_AND_FOUND: &str = "lost+found";
 
-/// Go on from this backup. What was made or changed at `since` or later may be the work
-/// of somebody else: those accounts are switched off, and everything else is left out.
-/// Says what else the operator should know.
+/// How to go on from a backup.
+#[derive(Debug, Clone, Default)]
+pub struct How {
+    /// What was made or changed at this time or later may be the work of somebody else:
+    /// those accounts are switched off, and everything else is left out.
+    pub intruder_since: Option<u64>,
+    /// Somebody else may have the old master key.
+    pub new_master_key: Option<NewKey>,
+    /// Then they may know every password, too. Nobody can go on with theirs.
+    pub forget_passwords: bool,
+}
+
+/// Go on from this backup. The settings have the master key in `configured`. Says what
+/// else the operator should know.
 pub async fn restore(
     backup: &Backup,
     cfg: &Config,
-    master_key: MasterKeyFrom,
-    since: Option<u64>,
+    configured: MasterKeyFrom,
+    how: &How,
 ) -> Result<String, String> {
-    let data = &cfg.server.data_dir;
-    let has_key_elsewhere = is_the_same_key(backup, &master_key)?;
-    let begun = Begun::here(backup, data, since)?;
+    let (data, since) = (&cfg.server.data_dir, how.intruder_since);
+    let (master_key, has_key_elsewhere) = match &how.new_master_key {
+        Some(new) => (new.from(&configured)?, true),
+        None => {
+            let is_same = is_the_same_key(backup, &configured)?;
+            (configured, is_same)
+        }
+    };
+    let begun = Begun::here(backup, data, how)?;
+    if let Some(new) = &how.new_master_key {
+        new.check(begun.is_there)?;
+    }
     if !begun.is_there && cfg.storage.backend == Backend::File {
         // To open this store is to make a folder for it.
         begun.write()?;
     }
     let store = portable_store(cfg).await?;
     let there = store.contents().await.map_err(|e| e.to_string())?;
-    let is_filled = begun.is_there && !there.is_empty() && is_ours(&there, backup);
+    let key = match how.new_master_key {
+        None => Some(backup.secrets.records.verifying_key().clone()),
+        // An earlier attempt has made it, or nothing is signed with it.
+        Some(_) => {
+            let secrets = keystore::load_existing_secrets(data, &master_key).ok();
+            secrets.map(|s| s.records.verifying_key().clone())
+        }
+    };
+    let is_filled =
+        begun.is_there && !there.is_empty() && key.is_some_and(|key| is_ours(&there, backup, &key));
     if !is_filled && !there.is_empty() {
         return Err(
             "there is something in the store already. This never writes over anything: restore \
@@ -54,48 +86,77 @@ pub async fn restore(
     let sifted = sift(backup, since);
     if !is_filled {
         begun.write()?;
-        write_files(backup, data, !has_key_elsewhere)?;
     }
-    let mut settings = KeySettings::of_a_command(cfg, master_key);
-    // One for each account would take long, and only the end matters here.
-    settings.audit_fsync = false;
-    let (held, authority) = runtime::open_restored_keys(settings).map_err(|e| e.to_string())?;
     let sync_log = || {
         let path = data.join(AUDIT_LOG);
         let synced = fs::File::open(&path).and_then(|log| log.sync_all());
         synced.map_err(failed(&path))
     };
-    if !is_filled {
-        let contents = without_what_was_taken(backup, &authority, &sifted)?;
+    let (contents, held) = match &how.new_master_key {
+        Some(new) if !is_filled => {
+            clear(data)?;
+            new.make()?;
+            let (contents, held) = rekey::sign_anew(backup, cfg, &master_key, &sifted, how)?;
+            (Some(contents), held)
+        }
+        Some(_) => (None, rekey::open(cfg, &master_key)?.0),
+        None => {
+            if !is_filled {
+                clear(data)?;
+                write_files(backup, data, !has_key_elsewhere)?;
+            }
+            let mut settings = KeySettings::of_a_command(cfg, master_key);
+            // One for each account would take long, and only the end matters here.
+            settings.audit_fsync = false;
+            let opened = runtime::open_restored_keys(settings);
+            let (held, authority) = opened.map_err(|e| e.to_string())?;
+            let contents = match is_filled {
+                true => None,
+                false => Some(without_what_was_taken(backup, &authority, &sifted)?),
+            };
+            (contents, held)
+        }
+    };
+    if let Some(contents) = contents {
         // What the store has must be in the log, or it would be older than the store.
         sync_log()?;
         fill(store.as_ref(), contents).await?;
     }
 
-    // Whatever the log has and the backup doesn't: the operator knows that now.
     let there = store.contents().await.map_err(|e| e.to_string())?;
-    for event in compared::accepted(&backup.history().compare(&there)) {
-        let recorded = held.audit.record(SystemClock.now(), event);
-        recorded.map_err(|e| e.to_string())?;
+    let is_anew = how.new_master_key.is_some();
+    if !is_anew {
+        // Whatever the log has and the backup doesn't: the operator knows that now.
+        for event in compared::accepted(&backup.history().compare(&there)) {
+            let recorded = held.audit.record(SystemClock.now(), event);
+            recorded.map_err(|e| e.to_string())?;
+        }
     }
-    let event = Event::new("system", BACKUP_RESTORED, Outcome::Success)
+    let mut event = Event::new("system", BACKUP_RESTORED, Outcome::Success)
         .target(&backup.digest)
         .detail("made_at", backup.about.made_at)
         .detail("switched_off", sifted.off.len())
         .detail("left_out", sifted.left_out);
-    let event = match since {
-        Some(since) => event.detail("intruder_since", since),
-        None => event,
-    };
+    if let Some(since) = since {
+        event = event.detail("intruder_since", since);
+    }
+    if is_anew {
+        event = event.detail("master_key", "new");
+    }
     let recorded = held.audit.record(SystemClock.now(), event);
     recorded.map_err(|e| e.to_string())?;
     sync_log()?;
+    let mut says = says(backup, cfg, &sifted, &there, how);
+    if let Some(new) = &how.new_master_key {
+        rekey::tidy_up(backup, data)?;
+        says.push_str(&rekey::says(backup, cfg, new, &there, how));
+    }
     fs::remove_file(&begun.mark).map_err(failed(&begun.mark))?;
     sync_folder(data)?;
-    Ok(says(backup, cfg, &sifted))
+    Ok(says)
 }
 
-fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + use<> {
+pub(super) fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + use<> {
     let path = path.display().to_string();
     move |e| format!("{path}: {e}")
 }
@@ -125,12 +186,12 @@ struct Begun {
 
 impl Begun {
     /// Look for one. Fails if there is anything else.
-    fn here(backup: &Backup, data: &Path, since: Option<u64>) -> Result<Self, String> {
+    fn here(backup: &Backup, data: &Path, how: &How) -> Result<Self, String> {
         let is_something = |name: &std::ffi::OsStr| name != LOST_AND_FOUND;
         let logs = backup.others.iter().chain([&backup.longer]);
         let logs = logs.filter_map(|log| log.last().map(|r| r.mac.as_str()));
         let logs: Vec<_> = logs.collect();
-        let how = format!("{since:?} {logs:?}");
+        let how = format!("{how:?} {logs:?}");
         let how = hex(&iams_crypto::hash::sha256(how.as_bytes()));
         let begun = Self {
             mark: data.join(RESTORING),
@@ -180,8 +241,7 @@ impl Begun {
 }
 
 /// Whether an earlier attempt has filled the store with this backup.
-fn is_ours(there: &Contents, backup: &Backup) -> bool {
-    let key = backup.secrets.records.verifying_key();
+fn is_ours(there: &Contents, backup: &Backup, key: &VerifyingKey) -> bool {
     let tenants = |all: &Contents| all.tenants.iter().map(|t| t.id).collect::<BTreeSet<_>>();
     there.unreadable == 0
         && tenants(there) == tenants(&backup.contents)
@@ -190,8 +250,8 @@ fn is_ours(there: &Contents, backup: &Backup) -> bool {
         && there.clients.iter().all(|c| is_genuine(key, c))
 }
 
-/// Everything but the store. What an earlier attempt has left goes first.
-fn write_files(backup: &Backup, data: &Path, with_master_key: bool) -> Result<(), String> {
+/// Take away what an earlier attempt has left.
+fn clear(data: &Path) -> Result<(), String> {
     for entry in fs::read_dir(data).map_err(failed(data))? {
         let entry = entry.map_err(failed(data))?;
         let (path, kind) = (entry.path(), entry.file_type());
@@ -205,6 +265,15 @@ fn write_files(backup: &Backup, data: &Path, with_master_key: bool) -> Result<()
         };
         removed.map_err(failed(&path))?;
     }
+    Ok(())
+}
+
+/// Everything but the store.
+pub(super) fn write_files(
+    backup: &Backup,
+    data: &Path,
+    with_master_key: bool,
+) -> Result<(), String> {
     let signing = data.join(SIGNING.trim_end_matches('/'));
     keystore::ensure_private_dir(&signing).map_err(|e| e.to_string())?;
     // Whoever has read the backup has seen to it that no name leads anywhere else.
@@ -222,7 +291,7 @@ fn write_files(backup: &Backup, data: &Path, with_master_key: bool) -> Result<()
 }
 
 /// What becomes of the backup when it is restored.
-struct Sifted {
+pub(super) struct Sifted {
     /// What goes into the store.
     contents: Contents,
     /// IDs of accounts that nobody can use until somebody enables them.
@@ -252,7 +321,7 @@ fn sift(backup: &Backup, since: Option<u64>) -> Sifted {
     }
 }
 
-fn without_what_was_taken(
+pub(super) fn without_what_was_taken(
     backup: &Backup,
     authority: &LocalAuthority,
     sifted: &Sifted,
@@ -274,7 +343,7 @@ async fn fill(store: &dyn Portable, contents: Contents) -> Result<(), String> {
     filled.map_err(|e| format!("cannot fill the store: {e}"))
 }
 
-fn says(backup: &Backup, cfg: &Config, sifted: &Sifted) -> String {
+fn says(backup: &Backup, cfg: &Config, sifted: &Sifted, there: &Contents, how: &How) -> String {
     let mut says = String::new();
     if backup.about.issuer != cfg.server.issuer {
         says.push_str(&format!(
@@ -285,15 +354,35 @@ fn says(backup: &Backup, cfg: &Config, sifted: &Sifted) -> String {
     }
     let users = sifted.contents.users.iter();
     let users = users.filter(|u| !sifted.off.contains(&u.id.to_string()));
-    let users: Vec<_> = users.cloned().collect();
-    if super::administrators(&users, &sifted.contents.roles, SystemClock.now()).is_empty() {
+    let admins =
+        |users: &[User]| super::administrators(users, &sifted.contents.roles, SystemClock.now());
+    let on: Vec<_> = users.cloned().collect();
+    // Only a new master key can have taken that away.
+    let has_way_in = |u: &User| {
+        let there = there.users.iter().find(|t| t.username == u.username);
+        there.is_some_and(|t| t.password_hash.is_some() || !t.mfa.passkeys.is_empty())
+    };
+    let can: Vec<_> = on.iter().filter(|u| has_way_in(u)).cloned().collect();
+    if admins(&on).is_empty() {
         says.push_str(
             "warning: there is no administrator who can sign in. Once you are sure of one of \
-             them, run `iams enable-account NAME`.\n",
+             them, run `iams enable-account NAME`, or `iams let-in NAME` if they need a new \
+             password as well.\n",
         );
+    } else if admins(&can).is_empty() {
+        says.push_str(&format!(
+            "warning: there is no administrator who can sign in, because none of them has a \
+             password or a passkey that counts: {}. `iams let-in NAME` makes a link with which one of \
+             them chooses a password.\n",
+            super::names(admins(&on)),
+        ));
     }
     let (log, rules, now) = (backup.newest_log(), &cfg.security, SystemClock.now());
-    if let Some(until) = held_until(log, rules.alarm_hold_secs, rules.alarms_since, now) {
+    // With a new master key, there is a new log, which knows of no alarm. Whoever set it off
+    // is in neither of them.
+    if how.new_master_key.is_none()
+        && let Some(until) = held_until(log, rules.alarm_hold_secs, rules.alarms_since, now)
+    {
         says.push_str(&format!(
             "warning: there was an alarm shortly before, so until {} no administrator can create \
              an account, give a role or change an application. Once you know what it was, end \

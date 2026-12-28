@@ -14,6 +14,7 @@ use iams_core::Contents;
 pub use iams_core::store::RecordKind as Kind;
 
 use super::newest::{ELSEWHERE, SIGNED};
+use super::off;
 use super::records::{self, Change};
 use crate::defence::ACCOUNT_ENABLED;
 
@@ -131,6 +132,26 @@ pub fn accepted(found: &[Finding]) -> Vec<Event> {
         }
     }
     events
+}
+
+/// Accounts whose password somebody has typed at `since` or later, going by this log.
+/// Whoever was on the machine then may know it.
+pub fn passwords_typed_since(log: &[Record], since: u64) -> BTreeSet<String> {
+    let was_right = |r: &Record| {
+        let reason = r.details.get("reason").map(String::as_str);
+        let but_right = [off::DISABLED_BUT_RIGHT, off::UNUSED_BUT_RIGHT];
+        r.outcome == Outcome::Success || reason.is_some_and(|r| but_right.contains(&r))
+    };
+    let is_one = |r: &&Record| match &*r.action {
+        "auth.password" => was_right(r),
+        // Also if it was the new one that wasn't good enough.
+        "auth.held_back" | "account.accepted" | "account.password_change" | "account.secured" => {
+            true
+        }
+        _ => false,
+    };
+    let since = log.iter().filter(|r| r.ts >= since);
+    since.filter(is_one).map(|r| r.actor.clone()).collect()
 }
 
 /// One version in the store, see [`found`].
@@ -789,6 +810,35 @@ mod tests {
         assert_eq!(lists(&vec!["x".repeat(LONGEST_ID); 100]), 4);
         // This takes six times as much there.
         assert_eq!(lists(&vec!["\u{1}".repeat(LONGEST_ID); 10]), 2);
+    }
+
+    #[test]
+    fn passwords_that_were_typed_are_known() {
+        let mut log = Log::new();
+        let mut typed = |at, who: &str, action: &str, outcome, reason: &str| {
+            log.add(
+                at,
+                Event::new(who, action, outcome).detail("reason", reason),
+            );
+        };
+        let (yes, no) = (Outcome::Success, Outcome::Failure);
+        typed(9, "before", "auth.password", yes, "");
+        typed(10, "a", "auth.password", yes, "");
+        typed(10, "wrong", "auth.password", no, "wrong password");
+        typed(11, "b", "auth.password", no, off::DISABLED_BUT_RIGHT);
+        typed(11, "c", "auth.password", no, off::UNUSED_BUT_RIGHT);
+        typed(11, "wrong", "auth.password", no, off::DISABLED);
+        typed(11, "wrong", "auth.password", no, off::UNUSED);
+        typed(12, "d", "auth.held_back", Outcome::Denied, "");
+        typed(12, "e", "account.accepted", yes, "");
+        typed(12, "f", "account.password_change", no, "too short");
+        typed(12, "g", "account.secured", yes, "");
+        typed(12, "passkey", "auth.passkey", yes, "");
+        let known = passwords_typed_since(&log.1, 10);
+        assert_eq!(
+            known,
+            ["a", "b", "c", "d", "e", "f", "g"].map(String::from).into()
+        );
     }
 
     #[test]

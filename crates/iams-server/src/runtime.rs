@@ -16,7 +16,7 @@ use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
 };
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, BACKUP_RESTORED, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of,
+    ACCOUNT_ENABLED, BACKUP_RESTORED, LET_IN, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of,
 };
 use iams_oidc::logout::SignOuts;
 use iams_oidc::queue::Queues;
@@ -44,7 +44,7 @@ pub const RESTORING: &str = "restoring";
 
 /// Records of commands that administrators should hear of. A command tells nobody
 /// itself, so the next start does.
-const BY_COMMANDS: [&str; 3] = [ACCOUNT_ENABLED, BACKUP_RESTORED, RECORDS_SIGNED];
+const BY_COMMANDS: [&str; 4] = [ACCOUNT_ENABLED, BACKUP_RESTORED, LET_IN, RECORDS_SIGNED];
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
@@ -567,6 +567,12 @@ async fn enter_new_folder(
     authority.nothing_to_sign().map_err(failed)
 }
 
+/// What to do about that.
+pub const OF_ANOTHER_KEY: &str = "nothing in the store is signed with the master key that this instance has. If the key was \
+     replaced (iams backup restore --new-master-key), set this instance up anew with the new one: a \
+     new data folder with master.key and the folder signing. If the key was lost, and this is a new \
+     one, `iams sign-records` shows what is there, and signs it with --accept";
+
 /// Sign what an older version has left in the store, unless that has been done.
 /// Whether that is the way to go, or what isn't signed is somebody else's.
 async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<bool, StartupError> {
@@ -733,6 +739,9 @@ async fn set_up(
     let authority = held.authority.as_ref();
     if held.signed == Signed::NewFolder {
         enter_new_folder(raw, authority, cfg).await?;
+    } else if records::is_of_another_key(raw, &held.records).await? {
+        // It could only confuse those who have the right one.
+        return Err(StartupError::Other(OF_ANOTHER_KEY.into()));
     }
     if sign_existing(raw, held, now).await? {
         sign_browsers(raw, held, now).await?;

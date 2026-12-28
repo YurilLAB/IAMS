@@ -625,6 +625,9 @@ struct InvitationClaims {
     e: String,
     /// When.
     t: u64,
+    /// Good until then, if that isn't [`INVITATION_TTL_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
 }
 
 /// What shows that it isn't just anybody who tries a password or code. Strangers

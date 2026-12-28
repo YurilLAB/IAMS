@@ -421,6 +421,7 @@ async fn user_round_trip(s: S) {
     u.held_back = Some(19);
     u.told_of_password = 20;
     u.browsers_since = 21;
+    u.let_in_until = 22;
     s.create_user(u.clone()).await.unwrap();
     assert_eq!(s.user(u.id).await.unwrap().unwrap(), u);
 }

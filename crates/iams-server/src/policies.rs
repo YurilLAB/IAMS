@@ -64,6 +64,34 @@ pub struct Requirements {
     pub sign_in: Option<SignIn>,
 }
 
+/// What the operator should know about policies if no browser is known any more: of `who`, or
+/// of anybody.
+pub fn for_new_browsers<'a>(
+    policies: impl Iterator<Item = &'a PolicySeed>,
+    who: Option<&str>,
+    wait_secs: u64,
+) -> Option<String> {
+    let is_about = |p: &&PolicySeed| who.is_none_or(|who| !p.about.except.iter().any(|e| e == who));
+    let kinds = [Device::Known, Device::Confirmed];
+    let mut names: Vec<_> = policies
+        .filter(is_about)
+        .filter(|p| p.takes.device.is_some_and(|d| kinds.contains(&d)))
+        .map(|p| format!("{:?}", p.name))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    names.dedup();
+    Some(format!(
+        "These policies take a browser that is known or confirmed, and no browser is any more: {}. A \
+         new one is known {} hour(s) after the first sign-in, and confirming one takes an e-mail \
+         address. Whoever has to get in before that needs an exception (for.except) until then.",
+        names.join(", "),
+        wait_secs.div_ceil(60 * 60),
+    ))
+}
+
 impl Requirements {
     fn hours(&self) -> Result<Option<Hours>, String> {
         match (&self.hours[..], &self.time_zone) {

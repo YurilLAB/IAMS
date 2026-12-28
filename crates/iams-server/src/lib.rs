@@ -27,6 +27,7 @@ pub mod instances;
 pub mod isolation;
 pub mod keeper;
 pub mod keystore;
+pub mod let_in;
 pub mod limits;
 pub mod link;
 pub mod logout;

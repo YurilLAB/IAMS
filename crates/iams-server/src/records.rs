@@ -43,6 +43,30 @@ pub async fn everything(raw: &dyn Store) -> Result<Contents, StoreError> {
     Ok(all)
 }
 
+/// Whether the store belongs to somebody with another master key: there are signatures, and
+/// none that is good for this one. Usually, the first record says that it isn't so.
+pub async fn is_of_another_key(raw: &dyn Store, key: &VerifyingKey) -> Result<bool, StoreError> {
+    fn look<R: Record>(key: &VerifyingKey, all: &[R], is_signed: &mut bool) -> bool {
+        *is_signed |= all.iter().any(|r| !r.card().signature.is_empty());
+        all.iter().any(|r| is_genuine(key, r))
+    }
+    let mut is_signed = false;
+    let tenants = raw.list_tenants().await?;
+    for tenant in &tenants {
+        if look(key, &raw.list_roles(tenant.id).await?, &mut is_signed) {
+            return Ok(false);
+        }
+    }
+    for tenant in &tenants {
+        if look(key, &raw.list_clients(tenant.id).await?, &mut is_signed)
+            || look(key, &raw.list_users(tenant.id).await?, &mut is_signed)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(is_signed)
+}
+
 /// Records without a valid signature.
 #[derive(Debug, Default)]
 pub struct Unsigned {

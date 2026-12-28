@@ -1491,8 +1491,10 @@ impl LocalAuthority {
         let (now, wait) = (self.now(), self.rules.read().new_method_wait);
         // Nobody has much to lose in an account that has only just been made.
         let is_new = user.created_at.saturating_add(wait) > now;
+        // They have the link from whoever is at the machine, and nothing else to sign in with.
+        let is_let_in = user.let_in_until > now;
         // Somebody else may be sitting in the server that passes this sign-in on.
-        let is_settled = is_settled && self.held_until().is_none();
+        let is_settled = (is_settled || is_let_in) && self.held_until().is_none();
         let at_once = wait == 0 || is_settled || is_new;
         Ok(if at_once { 0 } else { now + wait })
     }
@@ -2024,6 +2026,7 @@ impl LocalAuthority {
             u: user.id,
             e: hash::fingerprint(email),
             t: self.now(),
+            until: None,
         };
         let token = self.seal(INVITATION, &claims);
         Ok(match self.codes.get() {
@@ -2032,9 +2035,34 @@ impl LocalAuthority {
         })
     }
 
+    /// Whether nobody can sign in to this account, because it is there to catch thieves.
+    pub fn is_decoy(&self, id: UserId) -> bool {
+        self.decoys.is_account(id)
+    }
+
+    /// The same for whoever is at the machine, and good for `secs`: they give the link to
+    /// the owner of `user`, who doesn't need to have an address. Only before anybody can
+    /// reach the server.
+    pub fn local_invitation(&self, user: &User, secs: u64) -> Result<String, Refusal> {
+        self.is_starting()?;
+        let user = self.current(user)?;
+        if !user.is_waiting_for_owner() {
+            return Err(Refusal::forbidden("invite somebody who is there already"));
+        }
+        let now = self.now();
+        let claims = InvitationClaims {
+            u: user.id,
+            e: hash::fingerprint(user.email.as_deref().unwrap_or_default()),
+            t: now,
+            until: Some(now.saturating_add(secs)),
+        };
+        Ok(self.seal(INVITATION, &claims))
+    }
+
     pub(super) fn open_invitation(&self, token: String) -> Result<Invited, Refusal> {
         let claims = self.invitation_claims(&token)?;
         let is_over = self.now().saturating_sub(claims.t) >= INVITATION_TTL_SECS
+            || claims.until.is_some_and(|until| self.now() >= until)
             || claims.t < self.rules.read().sign_ins_since;
         Ok(Invited {
             user: claims.u,
@@ -2055,8 +2083,11 @@ impl LocalAuthority {
             return Err(Refusal::forbidden("use the invitation of somebody else"));
         }
         // The address may have been a mistake, and somebody else's.
-        let is_theirs = user.email.as_deref().map(hash::fingerprint) == Some(claims.e);
-        let is_over = self.open_invitation(token.to_string())?.is_over;
+        let address = user.email.as_deref().unwrap_or_default();
+        let is_theirs = hash::fingerprint(address) == claims.e;
+        // If the account was taken back from somebody, theirs is worth nothing.
+        let is_over =
+            self.open_invitation(token.to_string())?.is_over || claims.t < user.alert_links_after;
         (is_theirs && !is_over && user.is_waiting_for_owner())
             .then_some(())
             .ok_or(Refusal::Expired)
@@ -3945,6 +3976,82 @@ impl LocalAuthority {
         self.sign_user(&mut after);
         self.log_change("system".into(), &*after, &what.join(", "))?;
         Ok(*after)
+    }
+
+    /// An account for the authority of a new master key, `to`: the same person with the
+    /// same roles, passkeys and password, but without anything that somebody else could
+    /// have made or used who knew the old key: known browsers, links, the last password.
+    /// If somebody else knows the password, that goes, and so do the app and the recovery
+    /// codes, which were in the same hands. Only before anybody can reach the server.
+    pub fn hand_over(&self, mut user: User, to: &Self, is_known: bool) -> Result<User, Refusal> {
+        self.is_starting()?;
+        self.genuine_user(&user)?;
+        let (before, now) = (user.id, to.now());
+        let is_decoy = self.decoys.is_account(before);
+        if is_decoy {
+            // Only the old key could tell that it is one.
+            user.id = to.decoys.account();
+        }
+        user.previous_password = None;
+        user.mfa.pending_totp = None;
+        // After an attack, only its owner in a browser that is known here could have made
+        // that password good again.
+        let was_held_back = user.held_back.take().is_some();
+        if (is_known || was_held_back) && !is_decoy {
+            user.password_hash = None;
+            user.mfa.totp = None;
+            user.mfa.recovery_hashes.clear();
+        }
+        if let Some(stored) = &mut user.password_hash {
+            let (from, context) = (password_context(before), password_context(user.id));
+            *stored = self.sealed_for(to, &from, &context, stored)?;
+        }
+        if let Some(app) = &mut user.mfa.totp {
+            let seed = self.seal.open(&totp_context(before), &app.sealed_secret);
+            let broken = |_| Refusal::Failed("the seed of an app could not be opened".into());
+            let seed = seed.map_err(broken)?;
+            app.sealed_secret = to.seal.seal(&totp_context(user.id), &seed);
+        }
+        user.forget_places_but(None);
+        user.ended_sessions.clear();
+        user.alert_links_after = user.alert_links_after.max(now);
+        user.revoke_access_tokens(now);
+        // The old key has signed that. Nobody is to be switched off for not being there.
+        (user.last_use, user.warned_of) = (None, 0);
+        if user.is_active() {
+            user.enabled_at = now;
+        }
+        let signed = to.change_user(None, Box::new(user), Proof::Setup);
+        signed.map(|user| *user)
+    }
+
+    /// The same for an application. Its secret stays, as only the application can have
+    /// another one.
+    pub fn hand_over_client(
+        &self,
+        mut client: OAuthClient,
+        to: &Self,
+    ) -> Result<OAuthClient, Refusal> {
+        self.is_starting()?;
+        self.genuine_client(&client)?;
+        if let ClientKind::Confidential { secret_hash } = &mut client.kind {
+            let context = client_context(&client.client_id);
+            *secret_hash = self.sealed_for(to, &context, &context, secret_hash)?;
+        }
+        to.change_client(None, client, Proof::Setup)
+    }
+
+    fn sealed_for(
+        &self,
+        to: &Self,
+        context: &[u8],
+        new_context: &[u8],
+        stored: &str,
+    ) -> Result<String, Refusal> {
+        let result = Zeroizing::new(self.open_hash(context, stored)?);
+        let hash = Sealed::parse(stored);
+        let hash = hash.ok_or_else(|| Refusal::Failed("a password hash is broken".into()))?;
+        Ok(hash.sealed_again(&to.seal.seal(new_context, &result)))
     }
 
     pub(super) fn unsaved(&self) -> Result<Vec<UserId>, Refusal> {

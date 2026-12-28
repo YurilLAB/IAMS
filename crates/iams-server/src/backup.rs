@@ -36,9 +36,11 @@ use crate::config::{Backend, Config};
 use crate::keystore::{self, MasterKeyFrom, Secrets};
 use crate::{runtime, when};
 
+mod rekey;
 mod restore;
 
-pub use restore::restore;
+pub use rekey::NewKey;
+pub use restore::{How, restore};
 
 const PURPOSE: &str = "backup";
 const VERSION: u32 = 1;
@@ -692,7 +694,7 @@ impl Backup {
                 says,
                 "{word} {} are signed with the master key, but the log doesn't say that IAMS has \
                  signed them. {who} somebody else who has the master key, and then it has to be \
-                 replaced. (A machine that loses power can lose the last lines of the log as well.) \
+                 replaced: `iams backup restore --new-master-key`. (A machine that loses power can lose the last lines of the log as well.) \
                  `iams backup check` can tell if it gets the logs of all instances with --log: {}",
                 unexplained.len(),
                 names(unexplained.iter().map(called)),
@@ -842,7 +844,7 @@ fn called(finding: &Finding) -> String {
 }
 
 /// Some of them. Names are other people's input.
-fn names(all: impl IntoIterator<Item = String>) -> String {
+pub(crate) fn names(all: impl IntoIterator<Item = String>) -> String {
     let mut all: Vec<_> = all.into_iter().collect();
     let more = all.len().saturating_sub(MOST_NAMES);
     all.truncate(MOST_NAMES);

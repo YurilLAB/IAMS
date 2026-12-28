@@ -216,7 +216,8 @@ async fn ask_for_a_passkey(h: &H) {
 async fn sign_in_and_add(h: &H, device: &str, key: &Authenticator) -> (Vec<String>, Option<u64>) {
     ask_for_a_passkey(h).await;
     let f = begin(h).await;
-    assert!(is_offer(&password_in(h, &f, device).await));
+    let page = password_in(h, &f, device).await;
+    assert!(is_offer(&page), "{page:?}");
     let said = added(add_passkey(h, &f, key, device).await);
     // The sign-in itself is not held up.
     code_from(go_on(h, &f).await);
@@ -461,6 +462,39 @@ async fn a_browser_has_to_be_known_for_as_long_as_the_wait() {
     assert_eq!(when, [from_when.unwrap(), 0]);
 }
 
+/// Whoever is at the machine has let Alice in, and there she is with the password that she
+/// has just chosen.
+#[tokio::test]
+async fn whoever_was_let_in_does_not_wait() {
+    // For as long as whoever is at the machine has said, and not after an alarm: then
+    // somebody may be sitting in between.
+    for (after, alarm, waits) in [
+        (HOUR - 1, false, false),
+        (HOUR, false, true),
+        (0, true, true),
+    ] {
+        let (mut h, _) = setup().await;
+        h.p.config.alarm_hold = 4 * HOUR;
+        h.apply_settings();
+        let mut user = alice(&h).await;
+        user.let_in_until = h.p.now() + HOUR;
+        h.put_user(user).await;
+        if alarm {
+            h.authority.alarm("read the keys");
+        }
+        h.clock.advance(after);
+        let key = Authenticator::new(ISSUER);
+        let (_, from_when) = sign_in_and_add(&h, "new", &key).await;
+        assert_eq!(from_when, waits.then(|| h.p.now() + DAY), "{after} {alarm}");
+        let f = begin(&h).await;
+        let page = use_passkey(&h, &f, &key, "newer").await;
+        match waits {
+            true => assert_eq!(error(&page), MSG_TOO_NEW),
+            false => drop(code_from(page)),
+        }
+    }
+}
+
 #[tokio::test]
 async fn new_accounts_and_those_who_want_no_wait_have_none() {
     let mut h = harness().await;
@@ -591,6 +625,14 @@ async fn the_server_has_no_say_in_when_something_counts() {
         assert_eq!(same, new);
         assert_eq!(use_of_a_changed_one(&h, &new, sooner), made_up());
     }
+
+    // Only whoever is at the machine says who doesn't have to wait.
+    let let_in = |u: &mut User| u.let_in_until = u64::MAX;
+    for proof in [Proof::Nothing, ticket(&h, &new, Shown::Nothing)] {
+        let refused = change(&h, &new, proof, let_in);
+        assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+    }
+    assert_eq!(use_of_a_changed_one(&h, &new, let_in), made_up());
 
     // Once more, or under another name, it is no older either.
     h.clock.advance(HOUR);

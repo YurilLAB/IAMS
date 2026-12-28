@@ -495,6 +495,10 @@ pub struct User {
     /// When it was last enabled again. Being unused counts from then on.
     #[serde(default)]
     pub enabled_at: u64,
+    /// Somebody at the machine has let the owner in again. What they add until this
+    /// Unix time to sign in with counts at once.
+    #[serde(default)]
+    pub let_in_until: u64,
     /// Not covered by [`User::card`]: it has a signature of its own.
     #[serde(default)]
     pub last_use: Option<LastUse>,
@@ -572,6 +576,7 @@ impl User {
             for_emergencies: false,
             provisioned: None,
             enabled_at: 0,
+            let_in_until: 0,
             last_use: None,
             warned_of: 0,
             held_back: None,

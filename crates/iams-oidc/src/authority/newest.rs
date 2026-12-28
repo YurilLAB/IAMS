@@ -580,6 +580,9 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     if new.for_emergencies == before.for_emergencies {
         new.for_emergencies = newer.for_emergencies;
     }
+    if new.let_in_until == before.let_in_until {
+        new.let_in_until = newer.let_in_until;
+    }
     if new.display_name == before.display_name {
         new.display_name.clone_from(&newer.display_name);
     }

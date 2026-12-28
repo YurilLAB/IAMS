@@ -79,7 +79,7 @@ property ships with a test proving it.
   key for tokens can stay in an HSM for good, so that a copy of the machine or its backup is worth
   nothing.
 - **v0.3, backups that can be trusted**: one encrypted file that the machine itself can't open, and a way to go
-  on from it that takes away again what was taken away since.
+  on from it that takes away again what was taken away since, with a new master key if somebody was root.
 - **v0.3, one sign-in for all applications**, with a cookie that is bound to the computer or to the
   network, never for IAMS itself, and signing out that reaches the applications.
 - **v0.3, an administrator console** in the browser, from a process and an address of its own. It signs
@@ -115,8 +115,8 @@ What protects the most people for the least risk comes first.
 - Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM) for whoever wants to search it. The collector is for proving
   what was there.
-- After the loss of a whole machine: a new master key without starting from nothing, and one command that makes all
-  instances stop trusting the old one. Until then also: keys that nobody uses, so that whoever does gives themselves away.
+- Notice a stolen master key: keys that nobody uses, so that whoever does gives themselves away, and one step that makes all
+  instances stop trusting the old one.
 - Several front machines for one back machine, so that a load balancer doesn't need several copies of the master key.
 - Several collectors at once, and one that sends its state to witnesses by itself (C2SP `tlog-cosignature`).
 - Post-quantum encryption for what goes to the collector.

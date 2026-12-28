@@ -21,6 +21,13 @@ pub fn describe(unix: u64, zone: &TimeZone) -> String {
         .unwrap_or_else(|| "an unknown time".into())
 }
 
+/// "20261225", for the name of a file.
+pub fn day(unix: u64) -> String {
+    let at = i64::try_from(unix).ok();
+    let at = at.and_then(|s| Timestamp::from_second(s).ok());
+    at.map_or_else(|| "unknown".into(), |t| t.strftime("%Y%m%d").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +46,7 @@ mod tests {
         );
         assert!(time_zone("Australia/Woop-Woop").is_none());
         describe(u64::MAX, &TimeZone::UTC);
+        assert_eq!(day(1_800_000_000), "20270115");
+        assert_eq!(day(u64::MAX), "unknown");
     }
 }

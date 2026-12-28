@@ -930,6 +930,14 @@ their way. Inside is a line that says which parts there are, and then the parts:
   the authority (`LocalAuthority::restored`), which takes away what the log says was taken
   away, ends all sign-ins, and signs the account anew. Then the store is filled in one transaction.
   Everything before that begins again if it is interrupted; after that, only the last record is missing.
+- **With `--new-master-key`** (`backup/rekey.rs`), there are two authorities. The files of the backup go into
+  a folder of their own (`data/before`), and the old authority does there what it does otherwise. Then each account and
+  application is passed on to the new one (`LocalAuthority::hand_over`): the old one checks the signature and opens what
+  is sealed, and the new one seals and signs that as if it had been there at its first start. An Argon2 result is only sealed
+  again, so nobody needs to know the password. Decoy accounts get another ID, by which the new key
+  knows them. The new audit log is on the disk before the store is filled, and that happens in one
+  transaction. An attempt that was interrupted before begins again, with a new key; a store that is already filled
+  is recognised by the new key. In the end the old log is put next to the new one, and the folder goes.
 - **Logs of other instances** count as if those had told this one: what matters goes into the log as
   `record.signed_elsewhere`.
 - **What a restored store lacks is on record** as `system.store_accepted`, with the IDs, so nobody is

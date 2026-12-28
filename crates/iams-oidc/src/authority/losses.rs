@@ -38,7 +38,7 @@ use super::compared::{
 use super::newest::PutBack;
 use super::records::{self, Change};
 use crate::defence::{
-    ACCOUNT_ENABLED, AFTER_A_RESTART, BACKUP_RESTORED, COUNTS, LONG_SILENCE, RECORDS_GONE,
+    ACCOUNT_ENABLED, AFTER_A_RESTART, BACKUP_RESTORED, COUNTS, LET_IN, LONG_SILENCE, RECORDS_GONE,
     STORE_OLDER,
 };
 
@@ -464,6 +464,7 @@ fn last_of_a_server(log: &[Record]) -> Option<(u64, bool)> {
     let is_of_a_command = |r: &Record| {
         [
             ACCOUNT_ENABLED,
+            LET_IN,
             super::compared::RECORDS_SIGNED,
             STORE_ACCEPTED,
         ]
