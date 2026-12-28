@@ -13,11 +13,15 @@ use iams_core::store::RecordKind;
 use iams_core::{Contents, RoleId, Store};
 use iams_oidc::authority::{Authority, StoreList};
 use iams_oidc::defence::RECORD_OUTDATED;
+use serde::Serialize;
 
 /// How often.
 pub const EVERY: Duration = Duration::from_secs(60 * 60);
 /// Records at once. A question to the keeper can't be endless.
 const AT_ONCE: usize = 1000;
+
+/// Bytes of records at once, for the same reason.
+const MOST_SHOWN: usize = 512 * 1024;
 
 /// Whoever can ask the key keeper of this instance.
 pub trait TakesStock {
@@ -53,9 +57,7 @@ pub async fn take(store: &dyn Store, keeper: &impl TakesStock) -> Result<(), Str
             after = some.last().map(|l| l.id.clone());
             part.records = some.into_iter().map(|l| (kind, l)).collect();
             let strange = keeper.has(std::mem::take(&mut part))?;
-            if !strange.is_empty() {
-                keeper.look_at(load(store, strange).await)?;
-            }
+            show(store, keeper, strange).await?;
             if is_all {
                 break;
             }
@@ -65,10 +67,71 @@ pub async fn take(store: &dyn Store, keeper: &impl TakesStock) -> Result<(), Str
         ends: true,
         ..StoreList::default()
     })?;
-    if !strange.is_empty() {
-        keeper.look_at(load(store, strange).await)?;
+    show(store, keeper, strange).await
+}
+
+/// Let the keeper have a look at these. For an instance that is new here, that is
+/// everything there is, which is more than fits into one question.
+async fn show(
+    store: &dyn Store,
+    keeper: &impl TakesStock,
+    strange: Vec<(RecordKind, String)>,
+) -> Result<(), String> {
+    if strange.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut found = load(store, strange).await;
+    let mut some = Pile::default();
+    for user in found.users.drain(..) {
+        if some.is_full_with(&user) {
+            keeper.look_at(some.take())?;
+        }
+        some.add(user, |shown| &mut shown.users);
+    }
+    for role in found.roles.drain(..) {
+        if some.is_full_with(&role) {
+            keeper.look_at(some.take())?;
+        }
+        some.add(role, |shown| &mut shown.roles);
+    }
+    for client in found.clients.drain(..) {
+        if some.is_full_with(&client) {
+            keeper.look_at(some.take())?;
+        }
+        some.add(client, |shown| &mut shown.clients);
+    }
+    keeper.look_at(some.take())
+}
+
+/// As much as fits into one question.
+#[derive(Default)]
+struct Pile {
+    shown: Contents,
+    size: usize,
+}
+
+fn size(record: &impl Serialize) -> usize {
+    serde_json::to_vec(record).map_or(usize::MAX, |json| json.len())
+}
+
+impl Pile {
+    /// Whether there is something in it already, and no room for this.
+    fn is_full_with(&self, record: &impl Serialize) -> bool {
+        self.size > 0 && self.size.saturating_add(size(record)) > MOST_SHOWN
+    }
+
+    fn add<T: Serialize>(&mut self, record: T, to: fn(&mut Contents) -> &mut Vec<T>) {
+        let size = size(&record);
+        // The keeper has signed nothing of that length, so it would not count anyway.
+        if size <= MOST_SHOWN {
+            self.size += size;
+            to(&mut self.shown).push(record);
+        }
+    }
+
+    fn take(&mut self) -> Contents {
+        std::mem::take(self).shown
+    }
 }
 
 /// What `ask` has to say, for the security contacts. If the store has an older version of
@@ -158,6 +221,8 @@ mod tests {
         }
 
         fn look_at(&self, shown: Contents) -> Result<(), String> {
+            // The real one gets no more than 1 MiB.
+            assert!(size(&shown.users) + size(&shown.roles) + size(&shown.clients) < 600 * 1024);
             let users = shown.users.iter().map(|u| u.id.to_string());
             let roles = shown.roles.iter().map(|r| r.id.to_string());
             let clients = shown.clients.iter().map(|c| c.client_id.clone());
@@ -169,7 +234,7 @@ mod tests {
     #[tokio::test]
     async fn everything_is_listed_and_shown() {
         let store = MemoryStore::new();
-        let mut all = Vec::new();
+        let (mut all, mut monsters) = (Vec::new(), Vec::new());
         for name in ["acme", "globex"] {
             let tenant = Tenant {
                 id: TenantId::generate(),
@@ -179,7 +244,13 @@ mod tests {
             };
             store.create_tenant(tenant.clone()).await.unwrap();
             for n in 0..AT_ONCE / 2 + 1 {
-                let user = User::new(tenant.id, format!("user{n}"), 1);
+                let mut user = User::new(tenant.id, format!("user{n}"), 1);
+                user.display_name = Some("x".repeat(2000));
+                if n == 7 {
+                    // Somebody else has written that.
+                    user.display_name = Some("x".repeat(2 * MOST_SHOWN));
+                    monsters.push(user.id.to_string());
+                }
                 all.push(user.id.to_string());
                 store.create_user(user).await.unwrap();
             }
@@ -221,6 +292,7 @@ mod tests {
         };
         assert_eq!(keeper.lists.into_inner(), (1, 1));
         assert_eq!(sorted(keeper.listed), all);
+        all.retain(|id| !monsters.contains(id));
         assert_eq!(sorted(keeper.shown), all);
     }
 }
