@@ -258,6 +258,8 @@ authority   uses up the challenge, opens, runs Argon2id, compares
 - **What can't be read is not a wrong password.** The page is shown again and asks
   for the password once more, and it doesn't count towards the lockout. That happens
   to a page that has been open for too long.
+- **A first password** arrives alone, `{"new_password": "..."}`, with the link from the
+  [invitation](#the-first-password).
 - **New passwords** (the page behind an alert e-mail, the account API) arrive in the
   same message as the one that proves who is asking:
   `{"password": "...", "new_password": "..."}`. So the rules for passwords are
@@ -359,6 +361,28 @@ owner opens link ─► question ─POST► everyone signed out ─POST + passwo
   `Watch` remembers the sign-in until its page has expired; if nobody has gone on by then,
   the owner is told, once a day at most, and it counts like a wrong password. That is in
   memory, so a restart forgets it.
+
+## The first password
+
+```text
+administrator   POST /admin/v1/users, with an address and no password
+authority       link {account, fingerprint of the address, time}, sealed; sealed again for the porter
+server          passes that on and can't read it
+porter          opens it, checks that this is the address of the account, sends the mail
+owner           opens the page ─POST─► password, encrypted for the authority, with the link
+authority       is it genuine, recent, for this address, and is the account still waiting? ─► hash
+```
+
+- **An account is waiting** if it is on, has no password and no other way to sign in, and nobody has
+  ever used it (`User::is_waiting_for_owner`). Only then does the authority make a link or accept one.
+  So a link ends by itself when it has been used, and nothing about it has to be stored.
+- **It proves as little as possible.** `Proof::Invitation` allows one change, the password, and only with a
+  hash that the authority has made. An address that changes ends all links to the old one, and
+  `sign_ins_since` ends those from before.
+- **An old link** is good for asking for another one. That one goes to the address that the account has now,
+  whoever has asked.
+- **Of two who come at the same moment**, one gets the account: the authority signs one first password.
+- Invitations have a queue of their own in the porter, so that hundreds of them hold up no warning.
 
 ## Attacks on many accounts at once
 

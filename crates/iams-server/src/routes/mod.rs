@@ -4,6 +4,7 @@ pub mod account;
 pub mod admin;
 mod approvals;
 pub mod decoys;
+pub mod invitation;
 pub mod oidc;
 pub mod security;
 

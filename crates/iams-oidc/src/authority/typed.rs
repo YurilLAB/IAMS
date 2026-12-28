@@ -16,6 +16,7 @@ use iams_core::model::User;
 use iams_crypto::hpke::PrivateKey;
 use iams_crypto::{Secret, b64, hash};
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use zeroize::Zeroizing;
 
@@ -27,12 +28,19 @@ const DAY_SECS: u64 = 24 * 60 * 60;
 /// What is in the password fields of a page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Passwords {
-    /// The one that the account has.
+    /// The one that the account has. If it is missing, that is not the same as an
+    /// empty one.
     #[serde(serialize_with = "as_text")]
     pub password: Secret,
     /// The one that is to replace it.
     #[serde(default, serialize_with = "maybe_as_text")]
     pub new_password: Option<Secret>,
+}
+
+/// What is on the page for the first password of an account.
+#[derive(Debug, Deserialize)]
+pub(super) struct FirstPassword {
+    pub(super) new_password: Secret,
 }
 
 /// Passwords, as they arrived.
@@ -171,7 +179,12 @@ impl TypingKeys {
     }
 
     /// Read what was typed into the page with this challenge.
-    pub(super) fn open(&self, challenge: &str, end: u64, message: &str) -> Option<Passwords> {
+    pub(super) fn open<T: DeserializeOwned>(
+        &self,
+        challenge: &str,
+        end: u64,
+        message: &str,
+    ) -> Option<T> {
         let message = b64::decode(message)?;
         let key = self.until(end);
         let text = key.open(TYPED_PASSWORD, challenge.as_bytes(), &message)?;

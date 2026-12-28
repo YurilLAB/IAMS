@@ -41,6 +41,7 @@ pub mod claims;
 pub mod defence;
 pub mod discovery;
 pub mod introspect;
+pub mod invite;
 pub mod login;
 pub mod logout;
 pub mod passkey;
@@ -429,26 +430,7 @@ impl Provider {
             // What follows is a question to somebody else.
             drop(turn);
             let checked = checked?;
-            let hash = match (checked.new, list) {
-                (Err(problem), _) => Err(problem),
-                (
-                    Ok(NewPassword {
-                        hash,
-                        leak: Some(leak),
-                    }),
-                    Some(list),
-                ) => {
-                    let answer = look_up(&*list, &*authority, leak);
-                    let failed = |e| Refusal::Failed(format!("breached-password list: {e}"));
-                    match answer.map_err(failed)? {
-                        Screening::Breached => Err(PasswordProblem::Breached),
-                        // An outage elsewhere must not stop anyone replacing a
-                        // password that may be in the wrong hands.
-                        Screening::NotFound | Screening::Unavailable => Ok(hash),
-                    }
-                }
-                (Ok(new), _) => Ok(new.hash),
-            };
+            let hash = unless_leaked(checked.new, list.as_deref(), &*authority)?;
             let ticket = checked.ticket;
             Ok(Replacement { ticket, hash })
         });
@@ -457,6 +439,26 @@ impl Provider {
                 .await
                 .map_err(|e| ProviderError::Internal(e.to_string()))?,
         )
+    }
+
+    /// Have the first password of somebody checked who has an invitation. Returns
+    /// its hash, or why it won't do.
+    async fn check_first_password(
+        &self,
+        user: &User,
+        token: &str,
+        typed: Typed,
+    ) -> Result<Result<Result<String, PasswordProblem>, String>, ProviderError> {
+        let turn = self.password_turn(Some(user.id), None).await?;
+        let (authority, list) = (self.authority.clone(), self.breached.clone());
+        let (user, token) = (Box::new(user.clone()), token.to_string());
+        let answer = tokio::task::spawn_blocking(move || {
+            let new = authority.choose_first_password(user, token, typed);
+            drop(turn);
+            unless_leaked(new?, list.as_deref(), &*authority)
+        });
+        let answer = answer.await;
+        wrong_or(answer.map_err(|e| ProviderError::Internal(e.to_string()))?)
     }
 
     /// What a page or an application needs to encrypt passwords with, if there
@@ -697,6 +699,29 @@ pub struct Replacement {
     pub ticket: String,
     /// For the account, or why it won't do.
     pub hash: Result<String, PasswordProblem>,
+}
+
+/// The hash of a password that somebody has chosen, unless attackers have it.
+fn unless_leaked(
+    new: Result<NewPassword, PasswordProblem>,
+    list: Option<&dyn PasswordScreen>,
+    authority: &dyn Authority,
+) -> Result<Result<String, PasswordProblem>, Refusal> {
+    let NewPassword { hash, leak } = match new {
+        Ok(new) => new,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (Some(leak), Some(list)) = (leak, list) else {
+        return Ok(Ok(hash));
+    };
+    let answer = look_up(list, authority, leak);
+    let failed = |e| Refusal::Failed(format!("breached-password list: {e}"));
+    Ok(match answer.map_err(failed)? {
+        Screening::Breached => Err(PasswordProblem::Breached),
+        // An outage elsewhere must not stop anyone replacing a password that may
+        // be in the wrong hands.
+        Screening::NotFound | Screening::Unavailable => Ok(hash),
+    })
 }
 
 /// Look up a password that only the authority knows.

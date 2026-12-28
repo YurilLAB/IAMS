@@ -21,7 +21,8 @@ This document lists what IAMS defends against, how, and what it currently does
   applications), and each is a boundary of its own: a token for one is worthless
   in the others.
 - **Mailbox ↔ IAMS**: a mailbox is *not* trusted to prove who somebody is. What
-  an alert link can do on its own is limited to signing the account out.
+  an alert link can do on its own is limited to signing the account out. The exception is
+  an account that nobody has ever used: whoever reads its mail chooses the first password.
 - **IAMS ↔ Have I Been Pwned** (unless a local list is used): sees the first five
   digits of SHA-1 hashes and IAMS's address; its answers are checked for shape
   and never fail open into an error message or a sign-in decision.
@@ -46,6 +47,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | Cloned authenticator | Signature counters must increase when the authenticator keeps one | yes |
 | Skipping a mandatory passkey, or registering one before all factors have passed | Registration and "continue" are valid only in the stage reached after a complete sign-in, and are re-checked on the flow record actually taken | yes |
 | Leaked passwords (credential stuffing with a correct password) | Have I Been Pwned lookup, online or in a local copy: refused for new passwords; at sign-in audited and reported to the owner. An unreadable, damaged or wrongly sorted local list is an error, never a pass. Answers are reused for a day at most, and only for the same password hash and the same list | yes |
+| A first password that others get to know: from a chat, a note, or an administrator who is told on the phone that somebody is new | Nobody but its owner chooses it, on a page that a link in an e-mail leads to. The link counts once, for 72 hours, for this address and for an account that has never been used. The server doesn't get to read it before it is opened, and the owner is told when somebody has used it | yes (also with the real program and real browsers) |
 | Password that leaks after it was chosen, while its owner stays signed in | Signing in with a password lasts `password_recheck_secs` (14 days) at most, whatever the refresh token lifetime, and then it has to be typed and looked up again. A local list older than 90 days is reported | yes |
 | Stolen database or backup, to guess passwords offline | The result of Argon2id is encrypted with a key that is not in the store, so there is nothing to compare a guess with. The same goes for the secrets of applications | yes |
 | Someone writing to the database: another password hash, a role, a passkey, a redirect address, a new administrator | Records carry a signature. Changed or planted ones are ignored and audited as `system.record_refused` | yes, field by field |
@@ -405,8 +407,12 @@ Tracked in the roadmap:
   16.4). In those, pages of other sites can still use up the limits of the network that their
   visitors are in. Programs can say what they like, so a scanner that calls itself the page of
   another site isn't paused for what it looks for. Using a decoy raises the alarm in any case.
-- **The code from an e-mail is no hurdle for an intruder in the server**, who can read mail
-  before it is sent.
+- **The code from an e-mail is no hurdle for an intruder in the server**, who sees it when it is typed
+  in. On other systems than Linux, they can also read mail before it is sent.
+- **Whoever reads the mail of somebody new gets their account**, if they are faster. The owner notices,
+  because their link doesn't work, and gets a message. That is why people should get their roles later. An
+  intruder in the server can do the same at the moment when somebody opens the link: they see it, and can
+  choose a password of their own.
 - **An account counts as used by whoever uses it.** Somebody who has left and signs in once a
   month keeps their account, and so does a thief. Disabling accounts when people leave is
   still up to the organisation. Administrators can see `last_used_at`.

@@ -1011,3 +1011,261 @@ async fn slow_messages_do_not_hold_up_the_security_contacts() {
     assert_eq!(received.len(), 1, "it is still waiting");
     assert!(received[0].contains("something is going on"));
 }
+
+// ---------------------------------------------------------------------------
+// Invitations
+// ---------------------------------------------------------------------------
+
+const DANAS: &str = "a phrase about four grey owls";
+
+fn invitation_in(mail: &str) -> String {
+    let start = mail.find("http://localhost:8080/invitation?t=").unwrap();
+    let url: String = mail[start..].split_whitespace().next().unwrap().into();
+    url.strip_prefix(ISSUER).unwrap().to_string()
+}
+
+async fn create_account(t: &T, token: &str, account: serde_json::Value) -> serde_json::Value {
+    let request = api(Method::POST, "/admin/v1/users", token, Some(account));
+    let created = send(t, request).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    created.json()
+}
+
+/// What has come for `name`, in the order in which it came.
+async fn mail_for(mail: &MailServer, mailer: &Mailer, name: &str) -> Vec<String> {
+    mailer.drain(Duration::from_secs(5)).await;
+    let all = mail.received.lock().clone();
+    let to = format!("To: {name}@acme.example\r\n");
+    let all = all.iter().filter(|m| m.contains(&to));
+    all.map(|m| decode(m)).collect()
+}
+
+#[tokio::test]
+async fn from_a_new_account_to_the_first_sign_in() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let helen = access(&sign_in(&t, "helen", "iams:admin:users").await);
+    let dana = json!({ "username": "dana", "email": "dana@acme.example" });
+    let created = create_account(&t, &helen, dana).await;
+    assert_eq!(created["invited"], true);
+    let received = mail_for(&mail, &mailer, "dana").await;
+    let [invitation] = &received[..] else {
+        panic!("{received:?}")
+    };
+    assert!(invitation.contains("Subject: Your new Acme account"));
+    let link = invitation_in(invitation);
+
+    // Programs that look for bad links open all of them.
+    for _ in 0..3 {
+        let r = page(&t, &link).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(
+            r.body
+                .contains("<strong>dana</strong> at <strong>Acme</strong>")
+        );
+        assert!(r.body.contains("autocomplete=\"new-password\""));
+        assert_eq!(r.header(header::REFERRER_POLICY), "no-referrer");
+        assert_eq!(r.header(header::CACHE_CONTROL), "no-store");
+    }
+    let token = link.split_once("?t=").unwrap().1.to_string();
+    let accept = |password: &str| {
+        let body = form(&[("t", &token), ("new_password", password)]);
+        post_form("/invitation/accept", body, &[])
+    };
+    for (password, says) in [
+        ("", "Password must be at least 12"),
+        ("danas own passphrase", "must not contain the username"),
+        ("password1234", "common"),
+    ] {
+        let r = send(&t, accept(password)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert!(r.body.contains(says), "{says}: {}", r.body);
+        assert!(r.body.contains("action=\"/invitation/accept\""), "again");
+    }
+    let r = send(&t, accept(DANAS)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Your account is ready"));
+    // It doesn't sign anybody in.
+    assert!(!r.headers.contains_key(header::SET_COOKIE));
+    let flow = start_flow(&t, "openid").await;
+    let r = submit_password(&t, &flow, "dana", DANAS).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let received = mail_for(&mail, &mailer, "dana").await;
+    assert!(received[1].contains("Subject: There is a password for your Acme account"));
+    assert!(received[1].contains("This wasn't me"));
+
+    // Whoever finds the mail later gets nothing by it.
+    let r = page(&t, &link).await;
+    assert_eq!(r.status, StatusCode::GONE);
+    assert!(r.body.contains("already used"));
+    let r = send(&t, accept("somebody else's passphrase")).await;
+    assert_eq!(r.status, StatusCode::GONE);
+    let again = post_form("/invitation/again", form(&[("t", &token)]), &[]);
+    assert!(send(&t, again).await.body.contains("That didn't work"));
+    let path = format!("/admin/v1/users/{}/invite", created["id"].as_str().unwrap());
+    let r = send(&t, api(Method::POST, &path, &helen, None)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let log = serde_json::to_string(&t.audit.records()).unwrap();
+    assert!(!log.contains(&token) && !log.contains(DANAS));
+}
+
+#[tokio::test]
+async fn an_old_invitation_is_good_for_a_few_new_ones() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let helen = access(&sign_in(&t, "helen", "iams:admin:users").await);
+    let dana = json!({ "username": "dana", "email": "dana@acme.example" });
+    create_account(&t, &helen, dana).await;
+    let old = invitation_in(&mail_for(&mail, &mailer, "dana").await[0]);
+    t.clock.advance(72 * 3600);
+    let r = page(&t, &old).await;
+    assert_eq!(r.status, StatusCode::GONE);
+    assert!(r.body.contains("Send me another one"));
+    let token = old.split_once("?t=").unwrap().1.to_string();
+    let accept = form(&[("t", &token), ("new_password", DANAS)]);
+    let r = send(&t, post_form("/invitation/accept", accept, &[])).await;
+    assert_eq!(r.status, StatusCode::GONE);
+    assert!(r.body.contains("Send me another one"));
+    let again = || post_form("/invitation/again", form(&[("t", &token)]), &[]);
+    let mut sent = 0;
+    for _ in 0..10 {
+        let r = send(&t, again()).await;
+        sent += usize::from(r.body.contains("Another link is on its way"));
+    }
+    assert_eq!(sent, 3, "nobody's mailbox can be filled with that");
+    let received = mail_for(&mail, &mailer, "dana").await;
+    assert_eq!(received.len(), 1 + 3);
+    let new = invitation_in(received.last().unwrap());
+    assert_eq!(page(&t, &new).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_those_get_an_invitation_who_need_one() {
+    let mail = mail_server(None).await;
+    let (t, mailer) = setup_mail(&mail).await;
+    let helen = access(&sign_in(&t, "helen", "iams:admin:users").await);
+    let mail_to = |name: &str| format!("{name}@acme.example");
+    for account in [
+        json!({ "username": "erin", "email": mail_to("erin"), "password": DANAS }),
+        json!({ "username": "finn" }),
+        json!({ "username": "backup-admin", "email": mail_to("x"), "decoy": true }),
+    ] {
+        let name = account["username"].as_str().unwrap().to_string();
+        let created = create_account(&t, &helen, account).await;
+        assert_eq!(created["invited"], false, "{name}");
+        let path = format!("/admin/v1/users/{}/invite", created["id"].as_str().unwrap());
+        let r = send(&t, api(Method::POST, &path, &helen, None)).await;
+        // Nobody but whoever created it gets to know which one is a decoy.
+        let expected = match &*name {
+            "backup-admin" => StatusCode::NO_CONTENT,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        assert_eq!(r.status, expected, "{name}: {}", r.body);
+    }
+    assert!(mail_for(&mail, &mailer, "erin").await.is_empty());
+
+    // A second one, because the first was lost. Not by just anybody.
+    let dana = json!({ "username": "dana", "email": mail_to("dana") });
+    let created = create_account(&t, &helen, dana).await;
+    let path = format!("/admin/v1/users/{}/invite", created["id"].as_str().unwrap());
+    let invite = |token: &str| api(Method::POST, &path, token, None);
+    let roles = access(&sign_in(&t, "helen", "iams:admin:roles").await);
+    let own = access(&sign_in(&t, "bob", "iams:account").await);
+    for token in [&roles, &own] {
+        assert_eq!(send(&t, invite(token)).await.status, StatusCode::FORBIDDEN);
+    }
+    let answers = [
+        send(&t, invite(&helen)).await.status,
+        send(&t, invite(&helen)).await.status,
+        send(&t, invite(&helen)).await.status,
+    ];
+    let enough = StatusCode::TOO_MANY_REQUESTS;
+    // Somebody who already has more rights than whoever asks.
+    let gina = json!({ "username": "gina", "email": mail_to("gina") });
+    let id = create_account(&t, &helen, gina).await["id"].clone();
+    let id: UserId = id.as_str().unwrap().parse().unwrap();
+    let mut gina = t.raw.user(id).await.unwrap().unwrap();
+    let admin: UserId = user_id(&t, "admin").await.parse().unwrap();
+    gina.roles = t.raw.user(admin).await.unwrap().unwrap().roles;
+    t.put_user(gina).await;
+    let path = format!("/admin/v1/users/{id}/invite");
+    let r = send(&t, api(Method::POST, &path, &helen, None)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(
+        answers,
+        [StatusCode::NO_CONTENT, StatusCode::NO_CONTENT, enough]
+    );
+    // Each works until one of them has been used.
+    let received = mail_for(&mail, &mailer, "dana").await;
+    assert_eq!(received.len(), 3);
+    for link in received.iter().map(|m| invitation_in(m)) {
+        assert_eq!(page(&t, &link).await.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn invitation_pages_refuse_rubbish_and_are_rate_limited() {
+    let t = setup_with(|s| s.with_rate_limit(60, 100)).await;
+    for uri in [
+        "/invitation",
+        "/invitation?t=",
+        "/invitation?t=v1.x",
+        "/invitation?x=y",
+    ] {
+        assert_eq!(page(&t, uri).await.status, StatusCode::GONE, "{uri}");
+    }
+    let long = "x".repeat(50_000);
+    for path in ["/invitation/again", "/invitation/accept"] {
+        for body in ["", "t=", "t=v1.x", &format!("t={long}&new_password={long}")] {
+            let r = send(&t, post_form(path, body.into(), &[])).await;
+            let is_refused = r.status == StatusCode::GONE || r.body.contains("That didn't work");
+            assert!(is_refused, "{path}: {}", r.status);
+        }
+        // Another site can't press the button.
+        let from = header::HeaderName::from_static("sec-fetch-site");
+        let from = [(from, "cross-site".to_string())];
+        let r = send(&t, post_form(path, "t=v1.x".into(), &from)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    for (method, path) in [
+        (Method::GET, "/invitation"),
+        (Method::POST, "/invitation/again"),
+        (Method::POST, "/invitation/accept"),
+    ] {
+        let t = setup_with(|s| s.with_rate_limit(60, 3)).await;
+        let mut last = StatusCode::OK;
+        for _ in 0..4 {
+            let req = Request::builder().method(method.clone()).uri(path);
+            let req = from_peer(req.body(Body::empty()).unwrap(), "203.0.113.5");
+            last = send(&t, req).await.status;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "{path}");
+    }
+}
+
+/// A thousand new accounts don't hold up a warning.
+#[tokio::test]
+async fn invitations_do_not_hold_up_warnings() {
+    let mail = mail_server(None).await;
+    let (mailer, ..) = lone_mailer(&email_config(mail.port));
+    let taken = (0..1100).filter(|_| {
+        mailer.take(Alert {
+            to: "slow@acme.example".into(),
+            ..some_alert(
+                UserId::generate(),
+                AlertKind::Invitation {
+                    token: "v1.x".to_string().into(),
+                },
+            )
+        })
+    });
+    assert_eq!(taken.count(), 1000);
+    assert!(mailer.take(some_alert(UserId::generate(), AlertKind::PasswordChanged)));
+    for _ in 0..100 {
+        if !mail.received.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(decode(&mail.received.lock().concat()).contains("password was changed"));
+}

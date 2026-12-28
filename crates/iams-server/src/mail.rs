@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::{Clock, UserId};
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, SECURITY_NOTICE};
+use iams_oidc::discovery::INVITATION_PATH;
 use jiff::tz::TimeZone;
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -48,6 +49,9 @@ const MAX_REPEATS: u32 = 20;
 /// Of the codes, so many are only for networks that the owner has signed in
 /// from. Whoever has a stolen password can ask for the others all day.
 const KEPT_CODES: u32 = 5;
+/// Invitations for one account in an hour. Whoever finds an old one can ask for
+/// more of them.
+const MOST_INVITATIONS: u32 = 3;
 
 /// Mail set-up problem.
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +136,9 @@ struct Inner {
     /// Whoever makes IAMS send a thousand messages must not hold up the ones
     /// that say so.
     for_contacts: Lane,
+    /// Hundreds of new accounts at once are nothing unusual, and must not hold
+    /// up warnings.
+    invitations: Lane,
     others: Lane,
     /// Repeatable alerts sent to each account in the current hour.
     repeats: Mutex<Repeats>,
@@ -199,6 +206,7 @@ impl Mailer {
             clock,
             codes: Lane::new(CONNECTIONS),
             for_contacts: Lane::new(1),
+            invitations: Lane::new(1),
             others: Lane::new(CONNECTIONS),
             repeats: Mutex::default(),
         })))
@@ -339,7 +347,12 @@ impl Inner {
 
     /// Messages that have not been sent yet.
     fn waiting(&self) -> usize {
-        let lanes = [&self.codes, &self.for_contacts, &self.others];
+        let lanes = [
+            &self.codes,
+            &self.for_contacts,
+            &self.invitations,
+            &self.others,
+        ];
         let waiting = lanes.map(|lane| lane.waiting.load(Ordering::SeqCst));
         waiting.iter().sum()
     }
@@ -347,6 +360,7 @@ impl Inner {
     fn lane(&self, alert: &Alert) -> &Lane {
         match alert.kind {
             AlertKind::SignInCode { .. } => &self.codes,
+            AlertKind::Invitation { .. } => &self.invitations,
             _ => &self.others,
         }
     }
@@ -358,6 +372,7 @@ impl Inner {
             alert.kind,
             AlertKind::NewSignIn
                 | AlertKind::SignInCode { .. }
+                | AlertKind::Invitation { .. }
                 | AlertKind::AdminAction { .. }
                 | AlertKind::TokenElsewhere
                 | AlertKind::CodeElsewhere { .. }
@@ -375,10 +390,10 @@ impl Inner {
         // intruder does next.
         let which = (alert.user, alert.kind.code().to_string());
         let n = repeats.sent.entry(which.clone()).or_default();
-        let is_code = matches!(alert.kind, AlertKind::SignInCode { .. });
-        let most = match is_code && !alert.from_known_network {
-            true => MAX_REPEATS - KEPT_CODES,
-            false => MAX_REPEATS,
+        let most = match alert.kind {
+            AlertKind::SignInCode { .. } if !alert.from_known_network => MAX_REPEATS - KEPT_CODES,
+            AlertKind::Invitation { .. } => MOST_INVITATIONS,
+            _ => MAX_REPEATS,
         };
         // Only what is sent counts, or asking in vain would use up the rest.
         let is_too_many = *n >= most;
@@ -645,6 +660,21 @@ fn wording(alert: &Alert) -> (String, String, bool) {
                 .into(),
             true,
         ),
+        AlertKind::Invitation { .. } => (
+            format!("Your new {org} account"),
+            format!(
+                "There is an account for you at {org}. Nobody has a password for it yet, not even \
+                 whoever created it. Choose one, and it is yours."
+            ),
+            false,
+        ),
+        AlertKind::Joined => (
+            about("There is a password for"),
+            "Somebody has used the link in your invitation and chosen a password for your \
+             account."
+                .into(),
+            true,
+        ),
         AlertKind::RecoveryCodeUsed { remaining } => (
             about("A recovery code was used on"),
             format!(
@@ -873,6 +903,19 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
             "Change it now. Everyone signed in to your account, including you, will be signed out.",
             Some("Change my password"),
         )
+    } else if matches!(alert.kind, AlertKind::Invitation { .. }) {
+        (
+            "",
+            "Choose a long one that you don't use anywhere else.",
+            Some("Choose my password"),
+        )
+    } else if alert.kind == AlertKind::Joined {
+        (
+            "If this was you, there is nothing to do.",
+            "If it wasn't you, somebody else has used your invitation, and may be able to read your \
+             mail. Sign them out now, and ask an administrator to disable the account.",
+            Some("This wasn't me"),
+        )
     } else if matches!(alert.kind, AlertKind::ApprovalWanted { .. }) {
         (
             "Before you approve it, ask the person whose account it is, face to face or on a \
@@ -927,7 +970,18 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
             Some("This wasn't me"),
         )
     };
+    let link = match &alert.kind {
+        AlertKind::Invitation { token } => format!("{issuer}{INVITATION_PATH}?t={}", &**token),
+        _ => alert.link.clone(),
+    };
     let safety = match button {
+        Some(_) if matches!(alert.kind, AlertKind::Invitation { .. }) => format!(
+            "The link works once, and for 72 hours. If you are too late, it offers you another one. \
+             It only ever opens {issuer}. Check that address before you type anything, and don't \
+             pass this message on: whoever has the link gets the account. Don't you know {}? Then \
+             somebody has mistyped an address, and you can forget about this message.",
+            alert.organisation,
+        ),
         Some(_) => format!(
             "The link works for 7 days and only ever opens {issuer}. Check that address before \
              you type your password. Nobody from support will ask for your password or a recovery \
@@ -947,10 +1001,10 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     } else {
         format!("{if_you}\n\n")
     };
-    let link = button.map(|b| format!("{b}:\n{}\n\n", alert.link));
+    let for_text = button.map(|b| format!("{b}:\n{link}\n\n"));
     let text = format!(
         "{what}\n\n{list}\n{first}{if_not}\n\n{}{safety}\n",
-        link.unwrap_or_default()
+        for_text.unwrap_or_default()
     );
 
     let cells: String = rows
@@ -973,11 +1027,16 @@ fn render(alert: &Alert, issuer: &str, zone: &TimeZone) -> Rendered {
     } else {
         format!("<p style=\"margin:0 0 8px\">{if_you}</p>")
     };
+    // The same colours as on the pages: red is for warnings.
+    let colour = match alert.kind {
+        AlertKind::Invitation { .. } => "#2563eb",
+        _ => "#b91c1c",
+    };
     let button = button.map(|b| {
         format!(
-            "<a href=\"{}\" style=\"display:block;padding:14px 16px;border-radius:8px;background:#b91c1c;\
+            "<a href=\"{}\" style=\"display:block;padding:14px 16px;border-radius:8px;background:{colour};\
              color:#ffffff;font-weight:600;text-align:center;text-decoration:none\">{}</a>",
-            esc(&alert.link),
+            esc(&link),
             esc(b)
         )
     });
@@ -1040,6 +1099,10 @@ mod tests {
             AlertKind::SignInCode {
                 code: "01234567".into(),
             },
+            AlertKind::Invitation {
+                token: "v1.xyz".into(),
+            },
+            AlertKind::Joined,
             AlertKind::RecoveryCodeUsed { remaining: 9 },
             AlertKind::SecondFactorLockout,
             AlertKind::StoppedAfterPassword,
@@ -1107,7 +1170,12 @@ mod tests {
             for part in [&m.text, &m.html] {
                 assert!(part.contains("15 January 2027 at 8:00 am UTC"), "{kind:?}");
                 assert!(part.contains("bob"), "{kind:?}");
-                assert_eq!(part.matches(&a.link).count(), links, "{kind:?}");
+                let link = match kind {
+                    AlertKind::Invitation { .. } => "https://id.example.com/invitation?t=v1.xyz",
+                    _ => &a.link,
+                };
+                assert_eq!(part.matches(link).count(), links, "{kind:?}");
+                assert_eq!(part.matches("t=v1.").count(), links, "{kind:?}");
             }
             // Names and headers are other people's input.
             assert_eq!(m.html.matches("<a ").count(), links, "{kind:?}");
@@ -1149,6 +1217,33 @@ mod tests {
             let when = "16 January 2027 at 8:00 am UTC";
             assert!(!waits || m.text.contains(when), "{}", m.text);
         }
+    }
+
+    #[test]
+    fn an_invitation_says_what_to_do_and_nothing_about_who_sent_it() {
+        let kind = AlertKind::Invitation {
+            token: "v1.xyz".into(),
+        };
+        let m = render(
+            &alert(kind.clone()),
+            "https://id.example.com",
+            &TimeZone::UTC,
+        );
+        assert_eq!(m.subject, "Your new Acme <b> account");
+        assert!(
+            m.text
+                .contains("Choose my password:\nhttps://id.example.com/invitation?t=v1.xyz\n")
+        );
+        assert!(m.text.contains("72 hours") && m.text.contains("don't pass this message on"));
+        assert!(!m.text.contains("7 days") && !m.text.contains("203.0.113.7"));
+        assert!(!format!("{kind:?}").contains("xyz"));
+        // Whoever was too late doesn't know the password that somebody has chosen.
+        let m = render(&alert(AlertKind::Joined), "i", &TimeZone::UTC);
+        assert!(
+            m.text
+                .contains("ask an administrator to disable the account")
+        );
+        assert!(!m.text.contains("change your password"));
     }
 
     #[test]

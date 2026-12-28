@@ -10,9 +10,9 @@ use base64::Engine;
 use iams_crypto::hash::sha256;
 use iams_oidc::authority::Typing;
 use iams_oidc::discovery::{
-    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH,
-    LOGIN_PASSKEY_PATH, LOGIN_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
-    PASSKEY_REGISTER_PATH,
+    ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, INVITATION_ACCEPT_PATH, INVITATION_AGAIN_PATH,
+    LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
+    NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
 use serde::Serialize;
@@ -637,6 +637,90 @@ pub fn alert_done(
              <p class=\"note\">Did you use the old password anywhere else? Change it there too. \
              You can close this page and sign in as usual.</p>",
             esc(username)
+        ),
+    )
+}
+
+/// Somebody has opened the link in an invitation, and may choose a password.
+pub fn invitation(
+    token: &str,
+    username: &str,
+    organisation: &str,
+    error: Option<&str>,
+    typing: &Typing,
+) -> String {
+    page(
+        "Choose your password",
+        &format!(
+            "<h1>Choose your password</h1>\
+             <p class=\"sub\">For your account <strong>{user}</strong> at <strong>{org}</strong></p>\
+             <p>Nobody else will know it: not {org}, and not whoever created the account.</p>{err}\
+             <form method=\"post\" action=\"{INVITATION_ACCEPT_PATH}\" data-key=\"{key}\" data-for=\"{challenge}\">\
+             <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <input type=\"hidden\" name=\"challenge\" value=\"{challenge}\">\
+             <input type=\"hidden\" name=\"sealed\">\
+             <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\
+             <label for=\"new_password\">New password</label>\
+             <input id=\"new_password\" name=\"new_password\" type=\"password\" autocomplete=\"new-password\" \
+             enterkeyhint=\"go\" required maxlength=\"1024\">\
+             <p class=\"note\">A few words that don't belong together are easy to remember and hard \
+             to guess. Don't use one that you have somewhere else.</p>\
+             <button type=\"submit\">This is my password</button></form>\
+             <script>{PASSWORD_SCRIPT}</script>",
+            err = error_block(error),
+            key = esc(&typing.key),
+            challenge = esc(&typing.challenge),
+            token = esc(token),
+            user = esc(username),
+            org = esc(organisation),
+        ),
+    )
+}
+
+/// The link is too old, but whoever has it can have another one.
+pub fn invitation_over(token: &str) -> String {
+    page(
+        "This link is too old",
+        &format!(
+            "<h1>This link is too old</h1>\
+             <p>Your account is still waiting for you. You can get another link, to the same e-mail \
+             address.</p>\
+             <form method=\"post\" action=\"{INVITATION_AGAIN_PATH}\">\
+             <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <button type=\"submit\">Send me another one</button></form>",
+            token = esc(token),
+        ),
+    )
+}
+
+/// They have asked for one.
+pub fn invitation_sent(is_on_its_way: bool) -> String {
+    let (title, text) = if is_on_its_way {
+        (
+            "Look into your mailbox",
+            "Another link is on its way. It works for 72 hours.",
+        )
+    } else {
+        (
+            "That didn't work",
+            "There is no mail on its way. You may have asked for too many: try again in an hour, or \
+             ask your administrator.",
+        )
+    };
+    page(title, &format!("<h1>{title}</h1><p>{text}</p>"))
+}
+
+/// They have a password.
+pub fn invitation_done(username: &str) -> String {
+    page(
+        "Your account is ready",
+        &format!(
+            "<h1>Your account is ready</h1><p class=\"sub\">Account <strong>{user}</strong></p>\
+             <p>You can close this page, open the application that you want to use, and sign in \
+             there as <strong>{user}</strong> with your new password.</p>\
+             <p class=\"note\">When you do, add a passkey if you are asked to. Then nobody can get \
+             in who only knows your password.</p>",
+            user = esc(username)
         ),
     )
 }

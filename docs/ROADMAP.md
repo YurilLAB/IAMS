@@ -71,6 +71,8 @@ property ships with a test proving it.
   without somebody noticing.
 - **v0.3, key keepers tell each other** who was disabled, signed out or relieved of a role, so that an older
   version of an account is refused at every instance.
+- **v0.3, invitations**: new people choose their own first password, by a link that they get by e-mail, so
+  that no administrator has to know it and pass it on.
 
 ## Next, in this order
 

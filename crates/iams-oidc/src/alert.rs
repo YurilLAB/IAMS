@@ -73,6 +73,14 @@ pub enum AlertKind {
         #[serde(serialize_with = "crate::authority::typed::as_text")]
         code: Secret,
     },
+    /// There is a new account, and its owner has to choose a password.
+    Invitation {
+        /// For the link.
+        #[serde(serialize_with = "crate::authority::typed::as_text")]
+        token: Secret,
+    },
+    /// Somebody has done that.
+    Joined,
     /// A complete sign-in with a recovery code.
     RecoveryCodeUsed {
         /// Codes left.
@@ -165,6 +173,8 @@ impl AlertKind {
         match self {
             Self::NewSignIn => "new_sign_in",
             Self::SignInCode { .. } => "sign_in_code",
+            Self::Invitation { .. } => "invitation",
+            Self::Joined => "joined",
             Self::RecoveryCodeUsed { .. } => RECOVERY_CODE_USED,
             Self::SecondFactorLockout => "second_factor_lockout",
             Self::StoppedAfterPassword => "stopped_after_password",

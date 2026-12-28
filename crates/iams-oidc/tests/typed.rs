@@ -235,9 +235,10 @@ async fn rubbish_is_never_a_password() {
     let mut user = alice(&h).await;
     user.password_hash = Some(h.p.hasher.hash("").unwrap());
     h.put_user(user).await;
-    let texts: [&[u8]; 7] = [
+    let texts: [&[u8]; 8] = [
         b"",
         b"{}",
+        b"{\"new_password\":\"\"}",
         b"\"\"",
         b"{\"password\":null}",
         b"{\"password\":\"\"} {}",

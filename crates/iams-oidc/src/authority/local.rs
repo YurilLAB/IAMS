@@ -38,18 +38,20 @@ use super::newest::{Newest, SIGNED, on_top_of};
 use super::records::{self, Change, Record, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
-use super::typed::{Typed, TypingKeys};
+use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
     Ask, Authority, Caller, Checked, CodeUsed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken,
-    Leak, LinkClaims, MailCode, NewPassword, Once, PasskeyAccepted, PasskeyProof, Passwords,
-    Possession, Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY,
-    Tokens, TotpAccepted, Which, browsers, mail_code_context, network_of, off, reason,
+    InvitationClaims, Invited, Leak, LinkClaims, MailCode, NewPassword, Once, PasskeyAccepted,
+    PasskeyProof, Passwords, Possession, Proof, REPEATED, Refusal, Replacing, Reply, Requested,
+    Sender, Shown, TOO_MANY, Tokens, TotpAccepted, Which, browsers, invitation_context,
+    mail_code_context, network_of, off, reason,
 };
 use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{ADMINISTRATOR_ADDED, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED};
+use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
 use crate::seen::{Latest, Seen};
 use crate::{
@@ -165,6 +167,7 @@ const CODE: &[u8] = b"iams/code/v1";
 const REFRESH: &[u8] = b"iams/refresh/v1";
 const LINK: &[u8] = b"iams/alert-link/v1";
 const APPROVAL: &[u8] = b"iams/approval/v1";
+const INVITATION: &[u8] = b"iams/invitation/v1";
 /// In the audit log, along with a used recovery code.
 const USED_CODE: &str = "code";
 /// Until then, somebody has to approve a change or it won't be made.
@@ -1036,15 +1039,18 @@ impl LocalAuthority {
     }
 
     fn read(&self, typed: Typed) -> Result<Passwords, Refusal> {
-        let (challenge, message) = match typed {
-            Typed::Readable(passwords) => return Ok(passwords),
-            Typed::Encrypted { challenge, message } => (challenge, message),
-        };
+        match typed {
+            Typed::Readable(passwords) => Ok(passwords),
+            Typed::Encrypted { challenge, message } => self.decrypt(&challenge, &message),
+        }
+    }
+
+    fn decrypt<T: DeserializeOwned>(&self, challenge: &str, message: &str) -> Result<T, Refusal> {
         // An old page, or a copy of something that was sent before.
         let unreadable = || Refusal::Wrong(UNREADABLE.into());
-        let end = self.use_challenge(&challenge).map_err(|_| unreadable())?;
-        let passwords = self.typing.open(&challenge, end, &message);
-        passwords.ok_or_else(unreadable)
+        let end = self.use_challenge(challenge).map_err(|_| unreadable())?;
+        let typed = self.typing.open(challenge, end, message);
+        typed.ok_or_else(unreadable)
     }
 
     /// Whether something from then still counts for `user`.
@@ -1530,6 +1536,82 @@ impl LocalAuthority {
             ticket: self.password_ticket(&user, which, stored, flow, &shown),
             new,
         })
+    }
+
+    pub(super) fn invitation(&self, user: Box<User>) -> Result<String, Refusal> {
+        if !user.is_waiting_for_owner() {
+            return Err(Refusal::forbidden("invite somebody who is there already"));
+        }
+        let user = self.current(&user)?;
+        // They may have come, or somebody has disabled the account, a moment ago.
+        let is_waiting = user.is_waiting_for_owner();
+        let email = user.email.as_deref().filter(|_| is_waiting);
+        let email = email.ok_or(Refusal::Expired)?;
+        let claims = InvitationClaims {
+            u: user.id,
+            e: hash::fingerprint(email),
+            t: self.now(),
+        };
+        let token = self.seal(INVITATION, &claims);
+        Ok(match self.codes.get() {
+            Some(key) => key.seal(&invitation_context(user.id), token.as_bytes()),
+            None => token,
+        })
+    }
+
+    pub(super) fn open_invitation(&self, token: String) -> Result<Invited, Refusal> {
+        let claims = self.invitation_claims(&token)?;
+        let is_over = self.now().saturating_sub(claims.t) >= INVITATION_TTL_SECS
+            || claims.t < self.rules.read().sign_ins_since;
+        Ok(Invited {
+            user: claims.u,
+            at: claims.t,
+            is_over,
+        })
+    }
+
+    fn invitation_claims(&self, token: &str) -> Result<InvitationClaims, Refusal> {
+        self.open(INVITATION, token)
+            .ok_or_else(|| Refusal::Wrong("not a link from here".into()))
+    }
+
+    /// Whether whoever has this link may choose the first password.
+    fn is_invited(&self, user: &User, token: &str) -> Result<(), Refusal> {
+        let claims = self.invitation_claims(token)?;
+        if claims.u != user.id {
+            return Err(Refusal::forbidden("use the invitation of somebody else"));
+        }
+        // The address may have been a mistake, and somebody else's.
+        let is_theirs = user.email.as_deref().map(hash::fingerprint) == Some(claims.e);
+        let is_over = self.open_invitation(token.to_string())?.is_over;
+        (is_theirs && !is_over && user.is_waiting_for_owner())
+            .then_some(())
+            .ok_or(Refusal::Expired)
+    }
+
+    pub(super) fn choose_first_password(
+        &self,
+        user: Box<User>,
+        token: String,
+        typed: Typed,
+    ) -> Result<Result<NewPassword, PasswordProblem>, Refusal> {
+        let user = self.current(&user)?;
+        // Before anything that takes time.
+        self.is_invited(&user, &token)?;
+        let new = match typed {
+            Typed::Readable(passwords) => passwords.new_password.unwrap_or_else(|| "".into()),
+            Typed::Encrypted { challenge, message } => {
+                let typed: FirstPassword = self.decrypt(&challenge, &message)?;
+                typed.new_password
+            }
+        };
+        if let Err(problem) = self.rules.read().passwords.check(&new, &user.username) {
+            return Ok(Err(problem));
+        }
+        Ok(Ok(NewPassword {
+            hash: self.hash_password(user.id, &new)?,
+            leak: self.offer_lookup(&new),
+        }))
     }
 
     /// Which of these the password is, and the stored hash of it. Counts as one
@@ -2717,6 +2799,13 @@ impl LocalAuthority {
                     c => tidying(c),
                 };
                 if !changes.iter().all(ok) || !Self::removes_only_suspects(user, after, link.t) {
+                    return too_far();
+                }
+                Ok(user.id.to_string())
+            }
+            Proof::Invitation { token } => {
+                self.is_invited(user, token)?;
+                if !changes.iter().all(|c| *c == Change::Password && chosen) {
                     return too_far();
                 }
                 Ok(user.id.to_string())

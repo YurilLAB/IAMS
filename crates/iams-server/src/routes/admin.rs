@@ -68,6 +68,7 @@ pub fn router() -> Router<Shared> {
         .route("/users/{id}/for-emergencies", put(keep_for_emergencies))
         .route("/users/{id}/unlock", post(unlock_user))
         .route("/users/{id}/email", put(set_email))
+        .route("/users/{id}/invite", post(invite_user))
         .route("/users/{id}/mfa/reset", post(reset_mfa))
         .route("/users/{id}/roles", post(assign_role))
         .route("/users/{id}/roles/{role}", delete(remove_role))
@@ -394,7 +395,58 @@ async fn create_user(
     let told = &s.new_accounts;
     told.add(&s.provider, &admin.auth.user, &admin.visitor, &user)
         .await;
-    Ok((StatusCode::CREATED, Json(UserView::new(&user, now))).into_response())
+    // Nobody is going to come for a decoy.
+    let invited = !req.decoy
+        && s.provider
+            .invite(&user, Some(admin.auth.user.id), &admin.visitor)
+            .await?;
+    let created = Created {
+        user: UserView::new(&user, now),
+        invited,
+    };
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct Created {
+    #[serde(flatten)]
+    user: UserView,
+    /// Its owner gets mail with a link, and chooses a password.
+    invited: bool,
+}
+
+/// Send somebody another link to choose their first password with.
+async fn invite_user(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_USERS).await?;
+    admin.require_change(&s, builtin::USERS_WRITE).await?;
+    let user = admin.user_in_tenant(&s, &id).await?;
+    admin.require_authority_over(&s, &user, false)?;
+    if !user.is_waiting_for_owner() {
+        return Err(ApiError::bad_request(
+            "this account isn't waiting for its owner: it has a way to sign in already, or is \
+             switched off",
+        ));
+    }
+    if user.email.is_none() || s.provider.alerts.is_none() {
+        return Err(ApiError::bad_request(
+            "there is no way to write to them: the account needs an e-mail address, and IAMS an \
+             [email] section",
+        ));
+    }
+    let by = Some(admin.auth.user.id);
+    if !s.provider.invite(&user, by, &admin.visitor).await? {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_requests",
+            "they have got enough mail in this hour",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn disable_user(

@@ -29,6 +29,12 @@ pub const ALERT_PATH: &str = "/security/alert";
 pub const ALERT_SIGN_OUT_PATH: &str = "/security/alert/sign-out";
 /// "Change my password" form target.
 pub const ALERT_SECURE_PATH: &str = "/security/alert/secure";
+/// The page an invitation links to.
+pub const INVITATION_PATH: &str = "/invitation";
+/// "This is my password" form target.
+pub const INVITATION_ACCEPT_PATH: &str = "/invitation/accept";
+/// "Send me another one" form target.
+pub const INVITATION_AGAIN_PATH: &str = "/invitation/again";
 /// Token endpoint path.
 pub const TOKEN_PATH: &str = "/token";
 /// Revocation endpoint path.

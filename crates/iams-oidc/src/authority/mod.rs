@@ -171,6 +171,11 @@ pub enum Proof {
         /// the flow is the fingerprint of `token`.
         ticket: Option<String>,
     },
+    /// The link from an invitation. It is good for the first password.
+    Invitation {
+        /// From the link.
+        token: String,
+    },
 }
 
 /// What an application with a key of its own sends along (RFC 9449), to show
@@ -319,6 +324,22 @@ pub fn mail_code_context(user: UserId) -> Vec<u8> {
     format!("iams/mail-code/v1/{user}").into_bytes()
 }
 
+/// What an invitation for `user` is sealed for, if the server isn't to read it.
+pub fn invitation_context(user: UserId) -> Vec<u8> {
+    format!("iams/invitation-mail/v1/{user}").into_bytes()
+}
+
+/// What a link in an invitation says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invited {
+    /// Whom.
+    pub user: UserId,
+    /// When.
+    pub at: u64,
+    /// It is too old to be good for anything but another one.
+    pub is_over: bool,
+}
+
 /// A code that is to be sent to somebody who has entered the right password.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MailCode {
@@ -411,6 +432,17 @@ pub struct LinkClaims {
     pub t: u64,
 }
 
+/// Contents of the link in an invitation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InvitationClaims {
+    /// User.
+    u: UserId,
+    /// Fingerprint of the address that it goes to.
+    e: String,
+    /// When.
+    t: u64,
+}
+
 /// What shows that it isn't just anybody who tries a password or code. Strangers
 /// have so many tries for an account, and those who show something have others,
 /// which strangers can't use up. The server can't have those by saying so: it only
@@ -457,7 +489,10 @@ pub trait Authority: std::fmt::Debug + Send + Sync {
 impl Ask {
     /// Whether the answer takes a while, because it takes Argon2id.
     pub fn is_hard(&self) -> bool {
-        matches!(self, Self::Password { .. } | Self::NewPassword { .. })
+        matches!(
+            self,
+            Self::Password { .. } | Self::NewPassword { .. } | Self::FirstPassword { .. }
+        )
     }
 }
 
@@ -575,6 +610,20 @@ questions! {
 
     /// An ID for an account that is a decoy.
     DecoyAccount = decoy_account() -> UserId;
+
+    /// For a message to somebody who has no password yet, and nothing else: with
+    /// this, they can choose one.
+    Invitation = invitation(user: Box<User>) -> String;
+
+    /// What such a link says.
+    OpenInvitation = open_invitation(token: String) -> Invited;
+
+    /// Will this do as the first password of `user`, who has come with such a link?
+    FirstPassword = choose_first_password(
+        user: Box<User>,
+        token: String,
+        typed: Typed,
+    ) -> Result<NewPassword, PasswordProblem>;
 
     /// By this, all instances recognise the names and addresses that they tell
     /// each other of. Nobody else can tell whose they are.

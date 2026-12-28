@@ -480,6 +480,20 @@ pub struct User {
 }
 
 impl User {
+    /// Whether nobody has ever signed in to this account, and nobody can: it is
+    /// waiting for its owner to choose a password.
+    pub fn is_waiting_for_owner(&self) -> bool {
+        let mfa = &self.mfa;
+        self.status == UserStatus::Active
+            && self.password_hash.is_none()
+            && self.previous_password.is_none()
+            && mfa.passkeys.is_empty()
+            && mfa.totp.is_none()
+            && mfa.recovery_hashes.is_empty()
+            && self.last_use.is_none()
+            && self.known_devices.is_empty()
+    }
+
     /// A new active user with no roles or factors.
     pub fn new(tenant_id: TenantId, username: String, now: u64) -> Self {
         Self {
@@ -1193,6 +1207,64 @@ mod tests {
 
     const NEW: Browser = Browser::New;
     const KNOWN: Browser = Browser::Known;
+
+    /// Whoever has the link from an invitation may choose a password then.
+    #[test]
+    fn only_an_account_that_nobody_ever_used_waits_for_its_owner() {
+        let new = User::new(TenantId::generate(), "dana".into(), 1);
+        assert!(new.is_waiting_for_owner());
+        let seen = || KnownDevice {
+            fingerprint: "x".into(),
+            last_seen: 1,
+            since: 1,
+            signature: "x".into(),
+        };
+        let changes: [&dyn Fn(&mut User); 9] = [
+            &|u| u.password_hash = Some("x".into()),
+            &|u| {
+                u.previous_password = Some(PreviousPassword {
+                    hash: "x".into(),
+                    until: 2,
+                });
+            },
+            &|u| {
+                u.mfa.passkeys.push(Passkey {
+                    credential_id: "x".into(),
+                    public_key: "x".into(),
+                    name: "x".into(),
+                    sign_count: 0,
+                    synced: false,
+                    transports: Vec::new(),
+                    created_at: 1,
+                    last_used_at: None,
+                    counts_from: 0,
+                });
+            },
+            &|u| {
+                u.mfa.totp = Some(TotpEnrollment {
+                    sealed_secret: "x".into(),
+                    last_used_step: None,
+                    enrolled_at: 1,
+                    counts_from: 0,
+                });
+            },
+            &|u| u.mfa.recovery_hashes.push("x".into()),
+            &|u| {
+                u.last_use = Some(LastUse {
+                    at: 1,
+                    signature: "x".into(),
+                });
+            },
+            &|u| u.known_devices.push(seen()),
+            &|u| u.status = UserStatus::Disabled,
+            &|u| u.status = UserStatus::Unused,
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut user = new.clone();
+            change(&mut user);
+            assert!(!user.is_waiting_for_owner(), "{n}");
+        }
+    }
 
     #[test]
     fn lockout_cycle() {

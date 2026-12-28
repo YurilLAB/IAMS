@@ -19,8 +19,8 @@ use iams_core::{Clock, SystemClock, TenantId, UserId, rbac};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, jwt};
 use iams_oidc::SCOPE_ADMIN;
 use iams_oidc::alert::{Alert, AlertKind};
-use iams_oidc::authority::mail_code_context;
 use iams_oidc::authority::records::{Record, is_genuine};
+use iams_oidc::authority::{invitation_context, mail_code_context};
 use iams_oidc::claims::AccessClaims;
 use iams_oidc::discovery::ALERT_PATH;
 use iams_oidc::unused::{Unused, WARNING_SECS};
@@ -260,8 +260,15 @@ impl Checks {
         };
         let user = user.filter(|u| u.id == alert.user && is_genuine(&self.records, u));
         let user = user.ok_or("write to somebody who doesn't exist")?;
-        if user.email.as_ref() != Some(&alert.to) && !self.is_former(user.id, &alert.to) {
+        let is_invitation = matches!(alert.kind, AlertKind::Invitation { .. });
+        let is_former = !is_invitation && self.is_former(user.id, &alert.to);
+        if user.email.as_ref() != Some(&alert.to) && !is_former {
             return Err("write to an address that nobody has");
+        }
+        if let AlertKind::Invitation { token } = &mut alert.kind {
+            let opened = self.codes.open(&invitation_context(user.id), token).ok();
+            let opened = opened.and_then(|t| std::str::from_utf8(&t).ok().map(Into::into));
+            *token = opened.ok_or("send an invitation that it made up")?;
         }
         if let AlertKind::SignInCode { code } = &mut alert.kind {
             let context = mail_code_context(user.id);
@@ -828,5 +835,45 @@ mod tests {
         assert_eq!(&*in_the_mail, "12345678");
         assert!(code("12345678".into()).await.is_err());
         assert!(code(seal(UserId::generate())).await.is_err());
+    }
+
+    /// Whoever has one gets the account.
+    #[tokio::test]
+    async fn invitations_come_from_the_keeper_and_only_go_to_the_address_of_today() {
+        let mut site = site().await;
+        let invitation = |site: &Site, token: String| {
+            site.alert(AlertKind::Invitation {
+                token: token.into(),
+            })
+        };
+        let seal = |site: &Site, user| site.codes.seal(&invitation_context(user), b"v1.abc");
+        let genuine = |site: &Site| invitation(site, seal(site, site.alice.id));
+        let sent = site.send(genuine(&site)).await.unwrap().unwrap();
+        let AlertKind::Invitation { token } = sent.kind else {
+            panic!("another kind");
+        };
+        assert_eq!(&*token, "v1.abc");
+        let code = site
+            .codes
+            .seal(&mail_code_context(site.alice.id), b"v1.abc");
+        for made_up in ["v1.abc".into(), seal(&site, UserId::generate()), code] {
+            assert!(site.send(invitation(&site, made_up)).await.is_err());
+        }
+
+        // Other alerts still go to a former address, but not this one.
+        let mut user = site.alice.clone();
+        user.email = Some("new@acme.example".into());
+        let user = sign_user(&site.keeper, user);
+        site.checks.before_update(site.store.as_ref(), &user).await;
+        site.store.update_user(user.clone()).await.unwrap();
+        site.alice = user;
+        let to = |mut alert: Alert, to: &str| {
+            alert.to = to.into();
+            site.send(alert)
+        };
+        let old = "alice@acme.example";
+        assert!(to(site.alert(AlertKind::EmailChanged), old).await.is_ok());
+        assert!(to(genuine(&site), old).await.is_err());
+        assert!(to(genuine(&site), "new@acme.example").await.is_ok());
     }
 }

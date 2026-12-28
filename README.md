@@ -22,7 +22,7 @@ another kitchen-sink IdP with every legacy protocol switched on.
 | **Directory** | Tenants (organisations), users, roles; usernames, slugs and redirect URIs strictly validated |
 | **Access control** | Deny-by-default, tenant-isolated RBAC with wildcard grants, evaluated live on every request, with a **privilege-escalation guard** (admins can't grant what they don't hold) |
 | **Segmented administration** | Users, account recovery, roles and applications are **separate areas**: a token opens exactly one. Administrators need a second factor and a recent sign-in, have an hourly change budget, and are e-mailed about what their account does, new accounts included. If you like, what opens a door to an account takes **two administrators**, and its owner can object. The admin API can have a network address of its own |
-| **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back |
+| **Security alerts** | **E-mails** for sign-ins from a new browser, recovery-code use, password and MFA changes, with a **"This wasn't me" button** that signs everyone out and lets the owner take the account back. New people are **invited** and choose their own password |
 | **Answers to attacks** | Notices password attacks that are spread over **many accounts and addresses**, as tools driven by AI do it, quickly or over hours, and reacts within seconds by itself: new browsers then need more than a password and aren't told whether it was right, while everybody else goes on as before. A **code by e-mail** for new browsers, **decoy accounts and secrets** that give an intruder away, mail to those in charge, and one setting that signs everybody out |
 | **Accounts nobody uses** | Switched off after **45 days**, as the Australian Government's Information Security Manual asks for. The owner is told a week before. Accounts for emergencies stay on, and every use of one is reported |
 | **Passkeys** | WebAuthn sign-in that **phishing sites cannot relay**: on phones (one tap from the keyboard's suggestion), on computers, or with a phone for a computer by QR code; passwordless, or after a password; offered or required by policy; accounts that have one stop accepting authenticator-app codes, which can be phished |
@@ -222,6 +222,7 @@ iams test-email -c iams.toml --to you@acme.example
 
 | Alert | Sent when |
 | --- | --- |
+| Invitation | Somebody has a new account and [no password yet](#invite-people); and once more when a password was chosen |
 | Code to sign in | Someone entered the right password in a browser this account hasn't used before, and the account has no second factor. The code is in the message (see [below](#when-somebody-attacks)) |
 | New sign-in | Someone signs in from a browser this account hasn't used before, in any other way (`sign_in_alerts = "every"` for all sign-ins, `"off"` for none) |
 | Recovery code used | Always, with how many are left |
@@ -248,6 +249,35 @@ apps added from a day before the alert onwards, and lists what still works.
   mail server on the same machine.
 - Delivery problems are retried for about 45 minutes, then audited as
   `alert.email`. A restart drops alerts that are still waiting.
+
+### Invite people
+
+An administrator who chooses somebody's first password has to tell them, and that is how it gets into
+other hands: it stays in a chat, or it goes to somebody on the phone who says that they are new. With
+`[email]`, nobody but the owner ever knows it. Create the account with an address and without a password:
+
+```sh
+curl -X POST https://id.example.com/admin/v1/users \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"username": "dana", "email": "dana@example.com"}'      # -> ... "invited": true
+```
+
+Dana gets a message with a link, and chooses a password on the page behind it. The browser encrypts it,
+and the same rules apply as for any new password, with the check for leaked ones.
+
+- The link works once, and for 72 hours. Whoever comes later can have another one sent from the same page,
+  which goes to the same address. `POST /admin/v1/users/{id}/invite` sends one as well. An account gets no
+  more than three in an hour.
+- It is good for the first password and nothing else. It signs nobody in, and does nothing for an account
+  that has a password or a passkey, was used before, or is switched off.
+- If you have mistyped the address, correct it with `PUT /admin/v1/users/{id}/email` and invite again. The
+  link that went astray stops working at once.
+- When somebody has chosen a password, the owner gets another message that says so. If that was somebody
+  else, disable the account and create another one.
+- `account.invited` and `account.accepted` are in the audit log.
+
+Whoever can read the mailbox gets the account. So give people their roles once they have signed in and
+[added a passkey](#passkeys), and administrators in any case.
 
 ### When somebody attacks
 
@@ -459,8 +489,8 @@ no set-up. Instances behind one load balancer need the same master key, as befor
 - Applications of yours that change passwords through the
   [account API](#account-api-accountv1-needs-the-iamsaccount-scope) should do the
   same. It still takes readable ones.
-- The first password that an administrator chooses for somebody passes through the
-  server readable. Have them change it.
+- A password that an administrator chooses for somebody passes through the server readable.
+  [Invite people](#invite-people) instead, and they choose their own.
 
 #### In memory
 
@@ -1138,6 +1168,10 @@ off people who were there only yesterday.
 52. Instances with one database tell each other [whose account was disabled, signed out or relieved of
     a role](#postgresql). There are two more tables for that. Instances of an earlier version don't take part, so
     update all of them.
+53. With `[email]`, whoever gets an account without a password from `POST /admin/v1/users` is
+    [invited by e-mail](#invite-people) to choose one. The answer has `invited`, which says whether a
+    message is on its way. Accounts that have been waiting for a password since before get one with
+    `POST /admin/v1/users/{id}/invite`.
 
 ### Connect an application
 
@@ -1281,6 +1315,7 @@ Every call needs the area's scope in the token **and** the permission.
 | --- | --- | --- |
 | `GET /users` · `GET /users/{id}` | `iams:admin:users` | `iams:users:read` |
 | `POST /users` · `PUT /users/{id}/email` | `iams:admin:users` | `iams:users:write`; with `"decoy": true`, the new account is a [decoy](#decoys) |
+| `POST /users/{id}/invite` | `iams:admin:users` | `iams:users:write`; sends another [invitation](#invite-people) to somebody who hasn't chosen a password yet |
 | `PUT /users/{id}/for-emergencies` | `iams:admin:users` | `iams:users:write`; the account [stays on when nobody uses it](#accounts-that-nobody-uses). Also `"for_emergencies": true` in `POST /users` |
 | `POST /users/{id}/disable` · `/enable` · `/unlock` | `iams:admin:users` | `iams:users:write` (disabling revokes every token) |
 | `POST /users/{id}/mfa/reset` | `iams:admin:recovery` | `iams:users:mfa-reset`; never on yourself |

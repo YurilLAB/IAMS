@@ -3311,6 +3311,83 @@ fn new_accounts_are_told_before_the_last_request_ends() {
     assert!(running.ended().success(), "{}", running.log());
 }
 
+/// The first password of a new account is between its owner and the key keeper. The
+/// server sees neither that nor the link, until somebody opens it.
+#[test]
+fn new_people_choose_their_own_password() {
+    let (smtp, inbox) = mail_server();
+    let settings = format!(
+        "{QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n{}",
+        email(smtp)
+    );
+    let mut site = Site::new("", &settings);
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"staff\"\npermissions = [\"iams:users:write\"]\n\
+         [[tenants.users]]\nusername = \"helen\"\nemail = \"helen@acme.example\"\n\
+         password_hash = \"{}\"\nroles = [\"staff\"]\n\
+         [[tenants.clients]]\nclient_id = \"console\"\nname = \"Console\"\n\
+         redirect_uris = [\"http://localhost:9/cb\"]\n\
+         scopes = [\"openid\", \"iams:admin\"]\n",
+        hash.unwrap()
+    );
+    let running = site.start();
+    let token = site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None);
+    let headers = format!(
+        "content-type: application/json\r\nauthorization: Bearer {}\r\n",
+        token.unwrap()
+    );
+    let account = json!({ "username": "dana", "email": "dana@acme.example" }).to_string();
+    let made = site.send("POST", "/admin/v1/users", &headers, &account);
+    assert!(made.head.starts_with("http/1.1 201"), "{}", made.body);
+    assert_eq!(made.json()["invited"], true);
+    let mail = wait_for("the invitation", || {
+        let all = inbox.lock().unwrap();
+        let mut all = all.iter().map(|m| m.replace("=\n", "").replace("=3D", "="));
+        all.find(|m| m.contains("/invitation?t="))
+    });
+    assert!(mail.contains("To: dana@acme.example"));
+    let token = between(&mail, "/invitation?t=", "\n").trim().to_string();
+    let path = format!("/invitation?t={token}");
+    if root() {
+        let needles = [token.clone().into_bytes(), b"dana@acme.example".to_vec()];
+        let [server, ..] = running.processes().map(|pid| search(pid, &needles));
+        assert_eq!(server[0], 0, "the server has the link");
+        assert!(server[1] > 0, "the search doesn't work");
+    } else {
+        eprintln!("note: only root can search the memory of the server");
+    }
+
+    // It outlives the process that has made it.
+    running.stop();
+    let running = site.start();
+    let page = site.send("GET", &path, "", "");
+    assert!(page.ok(), "{}", page.body);
+    let key = b64::decode(between(&page.body, "data-key=\"", "\"")).unwrap();
+    let challenge = between(&page.body, "data-for=\"", "\"").to_string();
+    let chosen = "a phrase about four grey owls";
+    let text = json!({ "new_password": chosen }).to_string();
+    let sealed = seal(&key, TYPED_PASSWORD, challenge.as_bytes(), text.as_bytes());
+    let answer = format!(
+        "t={token}&challenge={challenge}&sealed={}",
+        b64::encode(sealed)
+    );
+    let done = site.send("POST", "/invitation/accept", FORM, &answer);
+    assert!(done.body.contains("Your account is ready"), "{}", done.body);
+    site.sign_in_to("console", "", "dana", chosen, None)
+        .unwrap();
+    let again = site.send("POST", "/invitation/accept", FORM, &answer);
+    assert!(again.head.starts_with("http/1.1 410"), "{}", again.head);
+    let accepted = site.events().into_iter();
+    let accepted: Vec<_> = accepted
+        .filter(|e| e["action"] == "account.accepted")
+        .map(|e| e["details"]["sent"].clone())
+        .collect();
+    assert_eq!(accepted, [json!("encrypted")]);
+    let log = format!("{:?}{}", site.events(), running.stop());
+    assert!(!log.contains(&token) && !log.contains(chosen));
+}
+
 #[test]
 fn everybody_can_be_signed_out_with_a_setting() {
     let mut site = Site::new("", QUICK);

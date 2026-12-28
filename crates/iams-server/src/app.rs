@@ -13,9 +13,10 @@ use iams_core::policy::PasswordProblem;
 use iams_oidc::Provider;
 use iams_oidc::discovery::{
     ALERT_PATH, ALERT_SECURE_PATH, ALERT_SIGN_OUT_PATH, AUTHORIZE_PATH, DISCOVERY_PATH,
-    INTROSPECT_PATH, JWKS_PATH, LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH,
-    LOGIN_PASSKEY_PATH, LOGIN_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
-    PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
+    INTROSPECT_PATH, INVITATION_ACCEPT_PATH, INVITATION_AGAIN_PATH, INVITATION_PATH, JWKS_PATH,
+    LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH, LOGIN_PATH,
+    NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH, PASSKEY_REGISTER_PATH, REVOKE_PATH, TOKEN_PATH,
+    USERINFO_PATH,
 };
 use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
@@ -24,7 +25,7 @@ use crate::created::NewAccounts;
 use crate::http::ApiError;
 use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
-use crate::routes::{account, admin, decoys, oidc, security};
+use crate::routes::{account, admin, decoys, invitation, oidc, security};
 use crate::{html, http, sites};
 
 /// Everything handlers need.
@@ -185,7 +186,10 @@ pub fn router(state: Shared) -> Router {
         .route(NOTICE_CONTINUE_PATH, post(oidc::continue_after_notice))
         .route(ALERT_PATH, get(security::alert))
         .route(ALERT_SIGN_OUT_PATH, post(security::sign_out))
-        .route(ALERT_SECURE_PATH, post(security::secure));
+        .route(ALERT_SECURE_PATH, post(security::secure))
+        .route(INVITATION_PATH, get(invitation::open))
+        .route(INVITATION_AGAIN_PATH, post(invitation::again))
+        .route(INVITATION_ACCEPT_PATH, post(invitation::accept));
     let applications = Router::new()
         .route(TOKEN_PATH, post(oidc::token))
         .route(REVOKE_PATH, post(oidc::revoke));
