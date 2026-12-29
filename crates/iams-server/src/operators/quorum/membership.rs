@@ -121,6 +121,53 @@ impl Certificate {
     }
 }
 
+/// Terminal retirement is a separate, explicitly named operation. The
+/// tombstone remains authoritative. It never means "use the legacy writer".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retirement {
+    pub current: Domain,
+    pub id: [u8; 16],
+    pub issued: u64,
+    pub expires: u64,
+    pub operators: Vec<Vec<u8>>,
+    pub votes: Vec<Vote>,
+}
+
+impl Retirement {
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut bytes = b"iams retire quorum deployment v1\0".to_vec();
+        bytes.extend(self.id);
+        bytes.extend(self.issued.to_be_bytes());
+        bytes.extend(self.expires.to_be_bytes());
+        let d = &self.current;
+        bytes.extend(d.cluster);
+        bytes.extend(d.epoch.to_be_bytes());
+        bytes.extend(d.roster);
+        bytes.extend(d.policy);
+        bytes.extend(d.executor);
+        bytes.extend(d.ordering);
+        bytes
+    }
+    pub fn ballot(&self) -> Ballot {
+        Ballot {
+            digest: sha256(self.bytes()),
+            epoch: self.current.epoch,
+            expires: self.expires,
+        }
+    }
+    pub fn verifies(&self, current: &Domain, recorded: &Operators, now: u64) -> bool {
+        self.id != [0; 16]
+            && self.current == *current
+            && (self.issued..self.expires).contains(&now)
+            && self.expires - self.issued <= TTL
+            && approved(recorded, &self.bytes(), &self.operators)
+            && roster(recorded).is_some_and(|r| {
+                r.digest() == current.roster && r.approves(self.ballot(), &self.votes, now)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -171,6 +218,24 @@ mod tests {
         assert!(initial.verifies(None, &ops, &old, 10));
         initial.new[4] = initial.new[3].clone();
         assert!(!initial.verifies(None, &ops, &old, 10));
+        let mut retirement = Retirement {
+            current: one.clone(),
+            id: [5; 16],
+            issued: 10,
+            expires: 20,
+            operators: Vec::new(),
+            votes: Vec::new(),
+        };
+        retirement.operators = people.iter().map(|p| p.sign(&retirement.bytes())).collect();
+        retirement.votes = a[2..]
+            .iter()
+            .map(|k| retirement.ballot().sign(k, true))
+            .collect();
+        assert!(retirement.verifies(&one, &old, 12));
+        assert!(!retirement.verifies(&two, &new, 12));
+        assert!(!retirement.verifies(&one, &old, 20));
+        retirement.operators.pop();
+        assert!(!retirement.verifies(&one, &old, 12));
         let check = |c: &Certificate| c.verifies(Some(&one), &old, &new, 12);
         let mut change = cert(Some(one.clone()), two.clone(), &a[2..], &b[2..]);
         assert!(check(&change));

@@ -205,9 +205,16 @@ fixture uses the real scanner and TLS relay after admission, with an isolated
 test endpoint and signer. The normal HTTP administrator route does not consult
 the fixture. The isolated sign-in tests separately cover real session startup.
 
-The PostgreSQL test orders one revision in a disposable schema. A serializable
-transaction first commits a unique reservation. A second transaction rechecks
-the fence, user, role, evidence and votes. While holding the current epoch
+The PostgreSQL test requires a disposable owner connection with permission to
+create a temporary NOLOGIN role. In a new schema it revokes an old writer's
+table privileges before publishing the first epoch, then confirms SQLSTATE
+42501 for attempted legacy writes. This verifies the ACL mechanism for one
+role. A production administrator must exclude every alternate writer.
+
+One row points to an immutable history of certified epochs. A serializable
+transaction first commits a unique reservation. A second transaction records
+that dispatch may begin. Each phase takes a shared lock on the epoch pointer
+and checks the user, role, evidence and votes. While holding the current epoch
 and revision locks, the test orderer returns a signed reservation bound to a
 fresh, one-use challenge from the signer. A previous reservation cannot be
 used to obtain another signature. A confined child generates its own Ed25519 record
@@ -215,9 +222,16 @@ key, verifies that reservation, independently repeats the checks against its
 pinned snapshot and signs only the derived record. Its verification key is
 public. A separate signed completion receipt binds the resulting card and is
 committed with the conditional update. Replaying that receipt as a reservation
-fails. The fixture has no production migration, crash-safe signer restoration,
-abandoned reservation recovery or independently operated checkpoint service.
-The disposable orderer is a trusted component inside the test harness.
+fails. An expired reservation that was never dispatched can be cancelled
+without deleting its identifier. An uncertain external result blocks reuse.
+
+The replacement test takes the exclusive lock on the same pointer after
+collecting the operator and both keeper approvals. It rejects pending work
+and records only one of two competing transitions. An independently signed
+retirement creates a terminal, disabled epoch. Legacy access stays closed.
+The fixture has no production migration, crash-safe signer restoration,
+reconciliation for uncertain outcomes or independently operated checkpoint
+service. The disposable orderer is a trusted component in the test harness.
 
 Before enabling, enforce a single authority for the current epoch and deny
 old binaries and direct database writers. Require the external signer to check

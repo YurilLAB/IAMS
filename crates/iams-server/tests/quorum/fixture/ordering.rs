@@ -1,5 +1,6 @@
 //! Disposable PostgreSQL ordering and signer fixture. Never migrate a live
 //! IAMS database here. Only the test schema has this receipt table.
+mod epoch;
 use super::signer::Signer;
 use super::*;
 use iams_core::{Store, model::Tenant};
@@ -24,15 +25,17 @@ enum Outcome {
     Committed,
     Recorded,
 }
+fn serialization_failure(e: &Error) -> bool {
+    e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001")
+}
+
 impl Order {
     async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
         for _ in 0..6 {
             match self.attempt(view, r, votes).await {
                 Ok(Outcome::Reserved) => continue,
                 Ok(outcome) => return outcome,
-                Err(e)
-                    if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001") =>
-                {
+                Err(e) if serialization_failure(&e) => {
                     continue;
                 }
                 Err(e) => panic!("unexpected transaction error: {e}"),
@@ -45,27 +48,21 @@ impl Order {
         if !view.permits(r, votes, SystemClock.now()) {
             return Ok(Outcome::Denied);
         }
-        let mut tx = self.pool.begin().await?;
-        query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-            .execute(&mut *tx)
-            .await?;
-        query(&format!("SET LOCAL search_path TO {}", self.schema))
-            .execute(&mut *tx)
-            .await?;
-        let current = query("SELECT domain FROM fence WHERE active FOR SHARE")
-            .fetch_one(&mut *tx)
-            .await?;
-        if current.try_get::<Json<Domain>, _>("domain")?.0 != p.domain {
+        let Some(mut tx) = epoch::locked(self, view, p).await? else {
             return Ok(Outcome::Denied);
-        }
+        };
         let id = p.id.as_slice();
         let digest = p.ballot().digest;
-        let stored = query("SELECT digest,completion FROM receipts WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let stored = query(
+            "SELECT digest,completion,cancelled,dispatched FROM receipts WHERE id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(row) = &stored {
-            if row.try_get::<Vec<u8>, _>("digest")? != digest {
+            if row.try_get::<bool, _>("cancelled")?
+                || row.try_get::<Vec<u8>, _>("digest")? != digest
+            {
                 return Ok(Outcome::Denied);
             }
             if let Some(completion) = row.try_get::<Option<Json<Receipt>>, _>("completion")? {
@@ -98,20 +95,46 @@ impl Order {
             return Ok(Outcome::Denied);
         };
         if stored.is_none() {
+            if !epoch::consume(&mut tx, id).await? {
+                return Ok(Outcome::Denied);
+            }
+            // An expired, never dispatched reservation can be abandoned
+            // without reusing the ID or deleting its audit evidence.
+            query(
+                "UPDATE receipts SET cancelled=true WHERE target=$1 AND revision=$2
+                AND NOT dispatched AND NOT cancelled AND expires <= clock_timestamp()",
+            )
+            .bind(target)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
             let reserved = query(
-                "INSERT INTO receipts(id,digest,target,revision,votes)
-                 VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                "INSERT INTO receipts(id,digest,target,revision,votes,expires)
+                 VALUES($1,$2,$3,$4,$5,to_timestamp($6)) ON CONFLICT DO NOTHING",
             )
             .bind(id)
             .bind(digest.as_slice())
             .bind(target)
             .bind(revision)
             .bind(Json(votes))
+            .bind(p.expires as f64)
             .execute(&mut *tx)
             .await?;
             if reserved.rows_affected() != 1 {
                 return Ok(Outcome::Denied);
             }
+            tx.commit().await?;
+            return Ok(Outcome::Reserved);
+        }
+        // Once a release may have been attempted, do not recycle its
+        // reservation automatically. An uncertain result requires recovery.
+        if let Some(row) = stored
+            && !row.try_get::<bool, _>("dispatched")?
+        {
+            query("UPDATE receipts SET dispatched=true WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return Ok(Outcome::Reserved);
         }
@@ -126,8 +149,16 @@ impl Order {
         if !is_genuine(&self.signer.public, &next) {
             return Ok(Outcome::Denied);
         }
-        let result=query("UPDATE users SET data=$1,version=version+1 WHERE id=$2 AND version=$3 AND clock_timestamp()<to_timestamp($4)")
-            .bind(Json(&next)).bind(target).bind(revision).bind(p.expires as f64).execute(&mut *tx).await?;
+        let result = query(
+            "UPDATE users SET data=$1, version=version+1
+             WHERE id=$2 AND version=$3 AND clock_timestamp()<to_timestamp($4)",
+        )
+        .bind(Json(&next))
+        .bind(target)
+        .bind(revision)
+        .bind(p.expires as f64)
+        .execute(&mut *tx)
+        .await?;
         if result.rows_affected() != 1 {
             return Ok(Outcome::Denied);
         }
@@ -298,24 +329,30 @@ pub(super) async fn exercise(
     store.create_tenant(tenant).await.unwrap();
     store.create_user(site.user.clone()).await.unwrap();
     store.create_role(site.role.clone()).await.unwrap();
-    query(&format!("CREATE TABLE {schema}.receipts(id bytea PRIMARY KEY,digest bytea NOT NULL,target uuid NOT NULL,revision bigint NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,UNIQUE(target,revision))")).execute(&pool).await.unwrap();
     query(&format!(
-        "CREATE TABLE {schema}.fence(active boolean PRIMARY KEY,domain jsonb NOT NULL)"
+        "CREATE TABLE {schema}.receipts(
+        id bytea PRIMARY KEY,digest bytea NOT NULL,target uuid NOT NULL,revision bigint NOT NULL,
+        votes jsonb NOT NULL,reservation jsonb,completion jsonb,expires timestamptz NOT NULL,
+        dispatched boolean NOT NULL DEFAULT false,cancelled boolean NOT NULL DEFAULT false,
+        CHECK(NOT cancelled OR NOT dispatched))"
     ))
     .execute(&pool)
     .await
     .unwrap();
-    query(&format!("INSERT INTO {schema}.fence VALUES(true,$1)"))
-        .bind(Json(&p.domain))
-        .execute(&pool)
-        .await
-        .unwrap();
+    query(&format!(
+        "CREATE UNIQUE INDEX one_revision ON {schema}.receipts(target,revision)
+        WHERE NOT cancelled"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let order = Arc::new(Order {
         pool,
         schema: schema.clone(),
         signer,
         key,
     });
+    epoch::bootstrap(&order, site).await;
     let count = || async {
         query(&format!("SELECT count(*) AS n FROM {schema}.receipts"))
             .fetch_one(&order.pool)
@@ -404,6 +441,14 @@ pub(super) async fn exercise(
     assert_eq!(sign_again(winner, bundle).unwrap().0, current.card);
     assert!(sign_again(loser, rival_bundle).is_none());
     assert!(is_genuine(&order.signer.public, &current));
+    let winning_view = if winner.proposal == *p {
+        view
+    } else {
+        &alternative
+    };
+    epoch::replace_then_retire(&order, site, keys, winner, bundle, winning_view).await;
+    assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), current);
+    println!("PostgreSQL joint replacement, stale retry refusal and terminal retirement passed");
     query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&order.pool)
         .await

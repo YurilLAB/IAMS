@@ -224,6 +224,10 @@ impl View {
             until,
         })
     }
+    pub fn current(&self, domain: &Domain, operators: &Operators) -> bool {
+        self.domain == *domain && self.operators == *operators
+    }
+
     fn accepts(&self, r: &Request, now: u64) -> bool {
         let p = &r.proposal;
         p.domain == self.domain
