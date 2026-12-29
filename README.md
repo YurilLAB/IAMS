@@ -2610,14 +2610,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how they fit together.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo audit
 
 # The same protocol, attack and HTTP suites against PostgreSQL:
 export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
-IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server
+IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
 ```
+
+See [CI and coverage](docs/CI.md) for the measured test scope, required
+Linux and PostgreSQL checks and the exact revisions reported by CI.
 
 The suite has four layers:
 

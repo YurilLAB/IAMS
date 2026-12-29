@@ -5,46 +5,89 @@ on:
     branches: [main]
   pull_request:
 
+# Retire only superseded PR runs. Every push to main retains its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 4
+  IAMS_CI_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
   RUSTFLAGS: -D warnings
+  # Leave CPU and database capacity for servers spawned by integration tests.
+  RUST_TEST_THREADS: 2
 
 jobs:
+  definitions:
+    name: Workflow and operation inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check GitHub Actions definitions
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o lint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  lint.tgz" | sha256sum --check
+          tar -xzf lint.tgz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint"
+      - run: python3 -B -m unittest discover -s scripts/ci -v
+      - run: python3 scripts/check-quorum-inventory.py
+      - run: shellcheck deploy/test-scanner.sh scripts/ci/measure.sh
+      - name: Check deployment script syntax
+        run: for script in deploy/*.sh; do bash -n "$script"; done
+
   check:
     name: fmt, clippy, test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - *checkout
+      - &stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
-      - run: python3 scripts/check-quorum-inventory.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      # Searching the server's memory for passwords takes root.
-      - run: cargo test -p iams-server --test memory --test own_root --locked
+      - name: Test the workspace and verify the Linux and browser checks
+        run: python3 scripts/ci/evidence.py workspace cargo test --workspace --locked --no-fail-fast
+      - name: Verify memory handling and the private filesystem as root
+        run: python3 scripts/ci/evidence.py root cargo test -p iams-server --test memory --test own_root --locked --no-fail-fast
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,RUST_TEST_THREADS,CI
 
   msrv:
     name: minimum supported Rust (1.89)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --locked
+      - *checkout
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89
+        with:
+          toolchain: '1.89'
+      - *cache
+      - run: cargo check --workspace --all-targets --locked
+      - run: python3 scripts/ci/evidence.py msrv cargo test --workspace --locked --no-fail-fast --lib --test scanner
 
   postgres:
     name: tests on PostgreSQL
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     services:
-      postgres:
+      postgres: &postgres
         image: postgres:16
         env:
           POSTGRES_PASSWORD: iams-ci
@@ -52,36 +95,70 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres"
+          --health-cmd "pg_isready -U postgres -d iams_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
     env:
-      IAMS_TEST_DATABASE_URL: postgres://postgres:iams-ci@127.0.0.1:5432/iams_test
+      IAMS_TEST_DATABASE_URL: &database postgres://postgres:iams-ci@127.0.0.1:5432/iams_test
       IAMS_TEST_STORE: postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Verify PostgreSQL quorum fixture is enabled
-        run: |
-          test -n "$IAMS_TEST_DATABASE_URL"
-          cargo test --locked -p iams-server --test quorum
-      - run: cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
-      # Some of it only root can look at, or only happens to root.
-      - run: cargo test -p iams-server --test isolation --locked
+      - *checkout
+      - *stable
+      - *cache
+      - name: Check the SQL client used by the restricted role tests
+        run: psql --version
+      - name: Exercise all five voters and both PostgreSQL executors
+        run: python3 scripts/ci/evidence.py quorum cargo test --locked -p iams-server --test quorum
+      - name: Exercise PostgreSQL 16, including a second run of the process fixture
+        run: >-
+          python3 scripts/ci/evidence.py postgres
+          cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked --no-fail-fast
+      - name: Verify privileged isolation paths on the same PostgreSQL server
+        run: python3 scripts/ci/evidence.py root-postgres cargo test -p iams-server --test isolation --locked
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,RUST_TEST_THREADS,CI
+
+  coverage:
+    name: Rust line coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres: *postgres
+    env:
+      IAMS_TEST_DATABASE_URL: *database
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # The first parent of the tested merge is the PR base.
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+          fallback: none
+      - *cache
+      - name: Measure libraries and integration suites with normal confined workers
+        run: bash scripts/ci/measure.sh "$RUNNER_TEMP/iams.lcov"
+      - name: Report measured lines per crate and changes relative to the base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -B scripts/ci/coverage_report.py "$RUNNER_TEMP/iams.lcov" "$BASE"
 
   service:
     name: systemd service
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - *checkout
+      - *stable
+      - *cache
       - run: cargo build --release --locked -p iams-server
-      - name: install it as described in the file
+      - name: Install the example service on the disposable runner
         run: |
           cat > iams.toml <<'END'
           [server]
@@ -94,13 +171,15 @@ jobs:
           name = "Acme"
           END
           sed -n 's/^#   sudo /sudo /p' deploy/iams.service > install.sh
-          bash -ex install.sh
-      - name: try it
-        run: bash -ex deploy/test-service.sh
-      - name: leave the master key to systemd
-        run: bash -ex deploy/test-credential.sh host
-      - if: always()
-        run: sudo journalctl -u iams --no-pager -o cat
+          bash -e install.sh
+      - name: Check isolation, recovery and audit
+        run: bash deploy/test-service.sh
+      - name: Require the scanner through service restart
+        run: bash deploy/test-scanner.sh
+      - name: Leave the master key to systemd
+        run: bash deploy/test-credential.sh host
+      - if: failure()
+        run: sudo journalctl -u iams --no-pager -o cat -n 100
 
   static:
     name: static build on ${{ matrix.arch }}
@@ -109,55 +188,68 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     env:
       CARGO_BUILD_TARGET: ${{ matrix.arch }}-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - *checkout
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.arch }}-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      # Another C library makes other system calls.
-      - run: cargo test -p iams-crypto -p iams-core -p iams-server --locked
+      - *cache
+      - run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y musl-tools
+      - name: Test all workspace crates natively under musl
+        run: python3 scripts/ci/evidence.py workspace cargo test --workspace --locked --no-fail-fast
       - run: cargo build --release --locked -p iams-server
-      - run: target/$CARGO_BUILD_TARGET/release/iams check-hardware
-      - name: try it on systems with an older systemd and C library
+      - run: target/"$CARGO_BUILD_TARGET"/release/iams check-hardware
+      - name: Try the binary on older systemd and C library versions
         run: >-
-          deploy/test-containers.sh target/$CARGO_BUILD_TARGET/release/iams
+          deploy/test-containers.sh target/"$CARGO_BUILD_TARGET"/release/iams
           docker.io/almalinux/8-init docker.io/almalinux/9-init
 
   fuzz:
     name: fuzzing, a minute each
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - *checkout
+      - *stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: fuzz
-      - run: cargo install cargo-fuzz --locked
-      # Long enough to see that the targets still work, and find what is easy.
-      - run: |
-          for target in fields scim tokens passkeys pages; do
-            words=fuzz/seeds/$target.words
-            mkdir -p fuzz/corpus/$target
-            cargo fuzz run --sanitizer none $target fuzz/corpus/$target fuzz/seeds/$target -- \
-              -max_total_time=60 $([ ! -f $words ] || echo -dict=$words)
+      - run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Exercise every registered target with its seed corpus
+        run: |
+          cargo fuzz list > "$RUNNER_TEMP/fuzz-targets"
+          mapfile -t targets < "$RUNNER_TEMP/fuzz-targets"
+          test "${#targets[@]}" -gt 0
+          for target in "${targets[@]}"; do
+            test -d "fuzz/seeds/$target"
+            extras=()
+            words="fuzz/seeds/$target.words"
+            if test -f "$words"; then extras+=("-dict=$words"); fi
+            mkdir -p "fuzz/corpus/$target"
+            cargo fuzz run --sanitizer none "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+              -max_total_time=60 "${extras[@]}"
           done
-      - if: failure()
-        run: tail -n +1 -v fuzz/artifacts/*/* | cat -v
+          git diff --exit-code -- fuzz/Cargo.lock
 
   audit:
     name: dependency audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
+      - *checkout
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
+          fallback: none
+      - run: cargo fetch --locked && cargo fetch --manifest-path fuzz/Cargo.toml --locked
       - run: cargo audit
+      - run: cargo audit --no-fetch --file fuzz/Cargo.lock

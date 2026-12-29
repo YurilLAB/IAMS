@@ -1,0 +1,98 @@
+# Validating a change
+
+[CI](../.github/workflows/ci.yml) runs for pull requests and each push to
+`main`. Superseded runs of the same PR can be cancelled. Check the job
+summary for the **tested checkout**. On a PR, GitHub usually tests a merge
+of the proposed head and the target branch. The summary includes both
+revisions. A green run on an earlier head says nothing about a later one.
+
+| Check | What it runs |
+|---|---|
+| Workflow and operation inventory | Check the workflow and test scripts, verify the coverage and evidence readers, and compare the approval matrix with the dispatchers and HTTP registrations |
+| fmt, clippy, test | Format and lint all targets, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
+| minimum supported Rust | Compile all targets on Rust 1.89, run library tests for every crate and exercise the scanner process |
+| tests on PostgreSQL | Run the five-process fixture, the store, OIDC and server suites, and a privileged isolation run against PostgreSQL 16 |
+| Rust line coverage | Measure the libraries, selected integration suites and quorum driver with an independent PostgreSQL 16 service |
+| systemd service | Install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
+| static build | Test the workspace natively on x86-64 and ARM64 under musl, build the release, check hardware and exercise it in older distribution containers |
+| fuzzing | Check the separate lockfile, enumerate all registered targets and use their seed corpora |
+| dependency audit | Fetch and audit both lockfiles against the same advisory database |
+
+## How to read a result
+
+A local test can return early if a database, privilege or Linux feature
+is missing. [The runner](../scripts/ci/evidence.py) gives each test command
+a fresh private directory. Test-only code creates an empty file with a
+fixed name after it reaches a required condition. A failed command,
+missing condition or changed revision fails that step. Markers cannot
+carry a password, connection URL or application data. They describe
+particular conditions. They are neither a count of passed tests nor
+independent attestations against malicious test code.
+
+The PostgreSQL suite checks the connected server's major version,
+store conformance with owner and limited logins, concurrent migration,
+refresh ordering, actual HTTP and OIDC database connections, backup,
+file and TCP restrictions, the isolated role, grants and issuance.
+The quorum fixture also runs on its own. Both executions have to succeed.
+Isolated personal OIDC and administrative grant installations share a
+machine during testing. These tests establish no multi-host availability.
+
+Some kernels lack the newer Landlock service restrictions. Some runners
+deny unprivileged user namespaces. Read the separate optional results.
+The privileged mount namespace test is required. Ordinary local
+`cargo test` still works without the CI runner or PostgreSQL.
+
+The coverage table includes only tracked Rust files under each crate's
+`src` directory, including unit tests there. Its counts use LLVM's file
+totals. The changed-line column uses the PR base and distinct new or
+modified lines with a line mapping. Removed lines, documentation and
+unmapped code have no coverage value. A missing crate or corrupt report
+fails the job. The percentages are measurements, with no arbitrary pass
+threshold. The [measurement script](../scripts/ci/measure.sh) builds a
+normal worker first. Profiling hooks would try to write files when a
+confined process exits. The driver is measured and exercises those
+workers without relaxing confinement. Systemd, root and separate
+process behavior need their own checks even when a coverage figure is high.
+
+## Reproduce
+
+Run these checks from the repository root.
+
+```sh
+python3 -B -m unittest discover -s scripts/ci
+python3 scripts/check-quorum-inventory.py
+cargo +1.89 check --workspace --all-targets --locked
+python3 scripts/ci/evidence.py msrv cargo +1.89 test --workspace --locked --lib --test scanner
+cargo fetch --manifest-path fuzz/Cargo.toml --locked
+cargo audit
+cargo audit --no-fetch --file fuzz/Cargo.lock
+```
+
+For the database tests export `IAMS_TEST_DATABASE_URL` pointing at an
+**isolated, disposable PostgreSQL 16** database. The setup role must be
+able to create roles and schemas. Use a Linux machine with Landlock ABI 4
+or newer and install `psql` and Node.js. The full hosted run also uses
+privileged disposable VMs. Never run deployment test scripts on a live host.
+
+```sh
+IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres \
+    cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked --no-fail-fast
+```
+
+To reproduce coverage, leave the disposable URL set and unset
+`IAMS_TEST_STORE`. Protocol tests use memory while store conformance,
+backup and the quorum fixture exercise PostgreSQL. Use Rust stable.
+
+```sh
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --version 0.9.4 --locked
+report=$(mktemp)
+bash scripts/ci/measure.sh "$report"
+python3 -B scripts/ci/coverage_report.py "$report" "$(git merge-base HEAD origin/main)"
+```
+
+For stacked work, use the merge base with the target branch of the PR.
+When changing the workflow, update pinned action revisions and tool
+versions together. Verify the published checksum before changing the
+workflow linter. Only dependency fetches are retried. A failed test stays
+visible.
