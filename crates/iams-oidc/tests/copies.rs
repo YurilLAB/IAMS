@@ -23,6 +23,7 @@ use iams_oidc::claims::AccessClaims;
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{LoginOutcome, PasswordForm};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 const TTL: u64 = 10 * 60;
 
@@ -1080,4 +1081,152 @@ async fn only_enrolled_keepers_introduce_runs_and_removal_survives_restart() {
     exchange(&registered, &removed);
     assert!(!h.takes(&token).await);
     assert!(h.takes(&local_token).await);
+}
+
+/// IAMS after a start with a list of approved keepers, this one among them.
+async fn enrolled(
+    h: &mut H,
+    me: &iams_crypto::keeper::KeeperSecret,
+    trusted: &[iams_crypto::keeper::KeeperKey],
+) -> Arc<LocalAuthority> {
+    let rules = Rules::new(&h.p.config, false, None);
+    let (keys, hasher) = (h.p.keys.clone(), h.p.hasher.clone());
+    let (clock, audit) = (h.clock.clone(), h.p.audit.clone());
+    let me = iams_crypto::keeper::KeeperSecret::from_text(&me.to_text()).unwrap();
+    let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
+        .with_membership(me, &trusted.iter().cloned().collect())
+        .unwrap()
+        .with_history(&h.audit.records());
+    authority.has_begun().unwrap();
+    ask(&authority).open_for_business().unwrap();
+    let authority = Arc::new(authority);
+    list_store(h, &authority).await;
+    (h.p.authority, h.authority) = (authority.clone(), authority.clone());
+    authority
+}
+
+/// The operators have approved these keepers, while IAMS was stopped.
+fn approved(h: &H, keepers: &[iams_crypto::keeper::KeeperKey]) {
+    h.clock.advance(1);
+    let keepers: Vec<_> = keepers.iter().map(ToString::to_string).collect();
+    let list = Event::new("system", "system.operators_set", Outcome::Success);
+    let list = list.detail("keepers", keepers.join(" "));
+    h.p.audit.record(h.clock.now(), list).unwrap();
+    h.clock.advance(1);
+}
+
+/// Some minutes later, with everything that is looked at now and then.
+async fn some_minutes(h: &H, authority: &LocalAuthority) {
+    for _ in 0..5 {
+        h.clock.advance(MINUTE);
+        hears_nothing(authority);
+        list_store(h, authority).await;
+        ask(authority).notices().unwrap();
+    }
+}
+
+/// People still have what IAMS gave them before the operators approved the keepers. It is
+/// good for nothing any more, but nobody has a copy of the keys because of that.
+#[tokio::test]
+async fn what_is_from_before_the_list_of_keepers_is_no_sign_of_a_copy() {
+    use iams_crypto::keeper::KeeperSecret;
+    no_waiting();
+    let mut h = harness().await;
+    started(&mut h, false).await;
+    let (before, claims) = genuine(&h).await;
+    // An earlier version has marked nothing.
+    let unmarked = h.forged(&claims);
+    let me = KeeperSecret::generate();
+    let authority = enrolled(&mut h, &me, &[me.public()]).await;
+    for old in [&before, &unmarked] {
+        assert!(!h.takes(old).await);
+    }
+    some_minutes(&h, &authority).await;
+    assert_eq!(h.alarms(), [""; 0]);
+    // Whoever makes something without a mark now has a copy.
+    let (_, claims) = genuine(&h).await;
+    let forged = h.forged(&claims);
+    assert!(!h.takes(&forged).await);
+    assert_eq!(h.alarms(), [COPIED_KEYS]);
+}
+
+/// The same with a keeper that is no longer on the list: what it made before counts for
+/// nothing, and what it makes from then on is an alarm.
+#[tokio::test]
+async fn what_is_from_a_removed_keeper_is_no_sign_of_a_copy() {
+    use iams_crypto::keeper::KeeperSecret;
+    no_waiting();
+    let mut h = harness().await;
+    let (me, other) = (KeeperSecret::generate(), KeeperSecret::generate());
+    approved(&h, &[me.public(), other.public()]);
+    let one = enrolled(&mut h, &me, &[me.public(), other.public()]).await;
+    let (_, claims) = genuine(&h).await;
+    let both = BTreeSet::from([me.public(), other.public()]);
+    let two = Arc::try_unwrap(h.thief()).unwrap();
+    let two = two.with_membership(other, &both).unwrap();
+    exchange(&two, &one);
+    let theirs = two.token_for_tests(&claims).unwrap();
+    assert!(h.takes(&theirs).await);
+    approved(&h, &[me.public()]);
+    let alone = enrolled(&mut h, &me, &[me.public()]).await;
+    assert!(!h.takes(&theirs).await);
+    some_minutes(&h, &alone).await;
+    assert_eq!(h.alarms(), [""; 0]);
+    // The machine that was removed goes on.
+    let (_, claims) = genuine(&h).await;
+    let theirs = two.token_for_tests(&claims).unwrap();
+    assert!(!h.takes(&theirs).await);
+    some_minutes(&h, &alone).await;
+    assert_eq!(h.alarms(), [COPIED_KEYS]);
+}
+
+/// Neither a restart nor other operators change who was there.
+#[tokio::test]
+async fn a_restart_with_the_same_list_does_not_hide_a_copy() {
+    use iams_crypto::keeper::KeeperSecret;
+    no_waiting();
+    let mut h = harness().await;
+    let me = KeeperSecret::generate();
+    approved(&h, &[me.public()]);
+    enrolled(&mut h, &me, &[me.public()]).await;
+    h.clock.advance(1);
+    let (_, claims) = genuine(&h).await;
+    let forged = h.forged(&claims);
+    approved(&h, &[me.public()]);
+    enrolled(&mut h, &me, &[me.public()]).await;
+    assert_eq!(h.alarms(), [""; 0]);
+    assert!(!h.takes(&forged).await);
+    assert_eq!(h.alarms(), [COPIED_KEYS]);
+}
+
+/// Accounts that another instance has signed before the operators approved the keepers
+/// belong to people who have done nothing wrong.
+#[tokio::test]
+async fn accounts_from_before_the_list_of_keepers_stay_good() {
+    use iams_crypto::keeper::KeeperSecret;
+    no_waiting();
+    let mut h = harness().await;
+    let one = started(&mut h, false).await;
+    let two = h.thief();
+    ask(&two).open_for_business().unwrap();
+    h.clock.advance(MINUTE);
+    exchange(&two, &one);
+    let two = h.thief();
+    exchange(&two, &one);
+    let alice = h.p.store.user(h.user.id).await.unwrap().unwrap();
+    let mut after = alice.clone();
+    after.password_hash = Some(h.p.hasher.hash(THEIRS).unwrap());
+    let changed = ask(&two).change_user(Some(alice.into()), after.into(), Proof::Setup);
+    h.p.store.update_user(*changed.unwrap()).await.unwrap();
+    exchange(&two, &one);
+    some_minutes(&h, &one).await;
+    assert!(signs_in(&h, THEIRS).await);
+
+    let me = KeeperSecret::generate();
+    let authority = enrolled(&mut h, &me, &[me.public()]).await;
+    some_minutes(&h, &authority).await;
+    h.clock.advance(HOUR);
+    some_minutes(&h, &authority).await;
+    assert_eq!(h.alarms(), [""; 0]);
+    assert!(signs_in(&h, THEIRS).await);
 }

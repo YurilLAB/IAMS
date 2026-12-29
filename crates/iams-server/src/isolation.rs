@@ -183,6 +183,15 @@ fn too_close(cfg: &Config, porter: &Needs) -> Vec<String> {
             cfg.server.data_dir.display()
         ));
     }
+    if let Some(key) = &cfg.server.keeper_key
+        && porter.can_read(key)
+    {
+        problems.push(format!(
+            "it has to read the folder that server.keeper_key ({}) is in, and could pass for this \
+             key keeper elsewhere; keep the file away from /etc and /usr, next to data_dir",
+            key.display()
+        ));
+    }
     if let Some(agent) = &cfg.server.signing_agent
         && porter.can_connect(agent)
     {
@@ -300,6 +309,29 @@ mod tests {
         assert!(agent[0].contains("give the agent a folder of its own") && agent.len() == 1);
         let data = problems("agent/agent.sock", "data", "db");
         assert!(data[0].contains("keep data_dir away from") && data.len() == 1);
+        // The key that tells this key keeper from others is a file of its own.
+        let with_key = |key: &str| {
+            use iams_crypto::{keeper::KeeperSecret, operator::OperatorSecret};
+            let (data, key) = (path("data"), path(key));
+            let cfg = format!(
+                "[server]\nissuer = \"https://id.example.com\"\ndata_dir = {data:?}\n\
+                 keeper_key = {key:?}\n[storage]\nbackend = \"postgres\"\n\
+                 [operators]\nkeys = [\"{}\"]\nkeepers = [\"{}\"]",
+                OperatorSecret::generate().public(),
+                KeeperSecret::generate().public(),
+            );
+            let cfg = Config::parse(&cfg).unwrap();
+            let porter = Needs {
+                read: vec![path("lists")],
+                ..Needs::of_porter(&cfg)
+            };
+            too_close(&cfg, &porter)
+        };
+        std::fs::write(path("lists/keeper.key"), "").unwrap();
+        std::fs::write(path("data/keeper.key"), "").unwrap();
+        assert!(with_key("data/keeper.key").is_empty());
+        let key = with_key("lists/keeper.key");
+        assert!(key[0].contains("server.keeper_key") && key.len() == 1);
         // By way of a link.
         #[cfg(unix)]
         {
