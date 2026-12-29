@@ -103,6 +103,43 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(self.exercise(profile, expected - {"pg-backup-peer"}, **args), 1)
             self.assertEqual(self.exercise(profile, expected, **args), 0)
 
+    def test_socket_profiles_require_the_mounted_server_and_live_application(self):
+        settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
+        for profile, socket_checks in [
+            ("postgres-socket", {"pg-unix-socket"}),
+            ("root-postgres", {"pg-socket-psql", "pg-socket-sign-in"}),
+        ]:
+            expected = evidence.PROFILES[profile]
+            for path in ["", "relative"]:
+                with self.assertRaisesRegex(ValueError, "IAMS_TEST_PG_SOCKET"):
+                    self.exercise(profile, expected, IAMS_TEST_PG_SOCKET=path, **settings)
+            args = dict(settings, IAMS_TEST_PG_SOCKET="/socket")
+            for marker in socket_checks:
+                self.assertEqual(self.exercise(profile, expected - {marker}, **args), 1)
+            self.assertEqual(self.exercise(profile, expected, **args), 0)
+        self.assertNotIn("pg-socket-isolation", expected)
+        self.assertEqual(self.exercise("root-postgres", expected | {"pg-socket-isolation"}, **args), 0)
+
+    def test_shared_database_and_application_dependencies_cannot_silently_skip(self):
+        database = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
+        for profile, settings in [
+            ("workspace", {}),
+            ("postgres", database),
+            ("root-postgres", dict(database, IAMS_TEST_PG_SOCKET="/socket")),
+        ]:
+            required = {"openssh-agent", "admin-js"}
+            if profile != "root-postgres":
+                required.add("git-history")
+            else:
+                required.add("root-split-separation")
+            if profile != "workspace":
+                required.update(evidence.PG_CLUSTER)
+            expected = evidence.PROFILES[profile]
+            for marker in required:
+                with self.subTest(profile=profile, marker=marker):
+                    self.assertEqual(self.exercise(profile, expected - {marker}, **settings), 1)
+            self.assertEqual(self.exercise(profile, expected, **settings), 0)
+
     def test_quorum_requires_each_database_session_and_replay_check(self):
         settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
         for missing in [

@@ -102,17 +102,18 @@ jobs:
     services:
       postgres: &postgres
         image: postgres:16
-        env:
+        env: &database-env
           POSTGRES_PASSWORD: iams-ci
           POSTGRES_DB: iams_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d iams_test"
+          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+        ports: &database-ports
+          - 127.0.0.1:5432:5432
+        options: &database-health >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d iams_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env: &postgres-env
+    env:
       IAMS_TEST_DATABASE_URL: &database postgres://postgres:iams-ci@127.0.0.1:5432/iams_test
       IAMS_TEST_STORE: postgres
     steps:
@@ -133,21 +134,30 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
-      postgres: *postgres
-    env: *postgres-env
+      postgres:
+        image: postgres:16
+        env: *database-env
+        ports: *database-ports
+        options: *database-health
+        volumes:
+          - /tmp/iams-pg-${{ github.run_id }}:/var/run/postgresql
+    env:
+      IAMS_TEST_DATABASE_URL: *database
+      IAMS_TEST_STORE: postgres
+      IAMS_TEST_PG_SOCKET: /tmp/iams-pg-${{ github.run_id }}
     steps:
       - *checkout
       - *stable
       - *cache
-      - name: Confirm PostgreSQL 16 and the restricted application role
-        run: python3 scripts/ci/evidence.py postgres-store cargo test -p iams-store-postgres --test conformance --locked
+      - name: Confirm PostgreSQL 16 over TCP and Unix sockets and verify the restricted role
+        run: python3 scripts/ci/evidence.py postgres-socket cargo test -p iams-store-postgres --test conformance --locked
       - name: Run the release scanner, five voters and PostgreSQL executors
         run: python3 -B scripts/ci/release.py --exercise postgres
       - name: Verify privileged isolation paths on the same PostgreSQL server
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/evidence.py root-postgres cargo test -p iams-server --test isolation --locked
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,RUST_TEST_THREADS,CI
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,IAMS_TEST_PG_SOCKET,RUST_TEST_THREADS,CI
 
   coverage:
     name: Rust line coverage

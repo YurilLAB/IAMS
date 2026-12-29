@@ -15,7 +15,7 @@ A green run on an earlier head says nothing about a later one.
 | fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
 | minimum supported Rust | Compile all targets on Rust 1.89 and run library tests, the browser script, scanner, keeper admission, five voters, provisioning, authentication, renewal and human approvals |
 | tests on PostgreSQL | Exercise the complete store, OIDC and server suites including the process fixture against PostgreSQL 16 |
-| PostgreSQL keeper processes and privileged isolation | Independently verify the database version, store and restricted role, repeat the scanner and process fixtures with the optimized executable and run Linux isolation with elevated privileges |
+| PostgreSQL keeper processes and privileged isolation | Verify PostgreSQL 16 over TCP and a Unix socket, check the store and restricted role, repeat the scanner and process fixtures with the optimized executable and run Linux isolation with elevated privileges |
 | Rust line coverage | Measure library and binary tests, discovered integration suites and the quorum driver with an independent PostgreSQL 16 service |
 | systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss, verify clean group shutdown and test encrypted credentials |
 | static build | Test the workspace natively on x86-64 and ARM64 under musl, exercise the optimized scanner and voters, check hardware and exercise it in older distribution containers |
@@ -54,6 +54,21 @@ privileged run still executes after a failed process test unless the
 workflow was cancelled. A job retains every failure. Each command reports
 its duration and conditions separately. Both screened paths have to
 complete the real HTTP issuer checks at two and three votes.
+
+The process job mounts the disposable server's socket directory and uses
+SCRAM authentication for local connections. It waits for the TCP listener
+to avoid the initialization server. The store test verifies a local
+connection in PostgreSQL's session view from a TCP connection and checks
+that both transports see the same committed data. The isolation suite also
+requires a successful socket query and a real sign-in. If the kernel
+permits unprivileged user namespaces, the additional `pg-socket-isolation`
+condition tests private mounts with and without Landlock.
+
+Both database suites require local and split sign-in with a local list,
+shared sign-in and limits, account and store rollback checks, shared alarms,
+incident recovery and stopping after an alarm through each entry point.
+The native workspace checks also require the OpenSSH signing agent, the
+administrator console script and the disposable Git history test to run.
 
 The PostgreSQL suite checks the connected server's major version,
 store conformance with owner and limited logins, concurrent migration,
@@ -152,7 +167,7 @@ cargo audit --no-fetch --file fuzz/Cargo.lock
 For the database tests export `IAMS_TEST_DATABASE_URL` pointing at an
 **isolated, disposable PostgreSQL 16** database. The setup role must be
 able to create roles and schemas. Use a Linux machine with Landlock ABI 4
-or newer and install `psql` and Node.js. The full hosted run also uses
+or newer and install `psql`, Git, OpenSSH client tools and Node.js. The full hosted run also uses
 privileged disposable VMs. Never run deployment test scripts on a live host.
 
 ```sh
@@ -163,6 +178,16 @@ IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py quorum \
     cargo test -p iams-server --test quorum --locked
 IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres \
     cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked --no-fail-fast
+```
+
+To repeat the socket check, set `IAMS_TEST_PG_SOCKET` to the absolute host
+directory containing the same server's `.s.PGSQL.<port>`. Keep the URL
+pointing at its TCP address. Use a dedicated scratch directory and require
+password authentication over the socket.
+
+```sh
+IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres-socket \
+    cargo test -p iams-store-postgres --test conformance --locked
 ```
 
 To reproduce coverage, leave the disposable URL set and unset

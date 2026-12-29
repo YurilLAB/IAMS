@@ -11,13 +11,20 @@ import time
 
 SCANNER = {"scanner-both-paths", "scanner-restart"}
 BASIC = {"scanner-process", "scanner-service-stop", "password-js", "scim-lifecycle", "five-voters", "http-methods"}
-LOCAL = SCANNER | BASIC
+LOCAL = SCANNER | BASIC | {"git-history", "openssh-agent", "admin-js"}
 QUORUM = {
     "five-voters", "pg-ordering", "pg-live-grants", "pg-grant-routes", "pg-issuer",
     "pg-replay-code", "pg-replay-refresh", "pg-replay-client", "pg-replay-reconcile",
     "pg-evidence-session", "pg-grant-publication", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
 }
-STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations"}
+STORE = {
+    "pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations",
+    "pg-portable", "pg-admission", "pg-unmatched-login", "pg-idle-scan", "pg-schema-name",
+}
+PG_CLUSTER = {
+    "pg-list-local", "pg-list-split", "pg-shared-sign-in", "pg-shared-limits", "pg-account-rollback",
+    "pg-store-rollback", "pg-shared-alarm", "pg-incident-recovery", "pg-stop-local", "pg-stop-split",
+}
 RELEASE = {"scanner-process", "scanner-service-stop", "five-voters", "release-scanner", "release-voters"}
 LANDLOCK = {"landlock-files", "landlock-tcp"}
 OPTIONAL = {
@@ -25,6 +32,7 @@ OPTIONAL = {
     "coverage": LANDLOCK | {"landlock-services"},
     "postgres": {"landlock-services"},
     "root": {"unprivileged-mount-namespace"},
+    "root-postgres": {"pg-socket-isolation"},
 }
 PROFILES = {
     "workspace": LOCAL,
@@ -33,11 +41,15 @@ PROFILES = {
     "release-native": RELEASE,
     "release-postgres": RELEASE | QUORUM,
     "postgres-store": STORE,
-    "postgres": LOCAL | QUORUM | STORE | LANDLOCK | {"pg-oidc", "pg-http", "pg-backup", "pg-backup-peer", "pg-isolation"},
-    "root-postgres": SCANNER | {
-        "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
+    "postgres-socket": STORE | {"pg-unix-socket"},
+    "postgres": LOCAL | QUORUM | STORE | LANDLOCK | PG_CLUSTER | {
+        "pg-oidc", "pg-http", "pg-backup", "pg-backup-peer", "pg-isolation",
     },
-    "coverage": STORE | QUORUM | BASIC | {"pg-backup", "pg-backup-peer"},
+    "root-postgres": SCANNER | PG_CLUSTER | {
+        "root-file-ownership", "root-descriptor-limit", "root-process-separation", "root-split-separation",
+        "openssh-agent", "admin-js", "pg-isolation", "pg-socket-psql", "pg-socket-sign-in",
+    },
+    "coverage": STORE | QUORUM | BASIC | {"pg-backup", "pg-backup-peer", "git-history"},
     "msrv": BASIC,
 }
 
@@ -127,6 +139,9 @@ def run(profile, command, *, worker=None):
         raise ValueError("run this profile without PostgreSQL settings")
     if profile == "coverage" and env.get("IAMS_TEST_STORE"):
         raise ValueError("coverage runs protocol tests in memory and store tests on PostgreSQL")
+    if profile in {"postgres-socket", "root-postgres"}:
+        if not Path(env.get("IAMS_TEST_PG_SOCKET", "")).is_absolute():
+            raise ValueError("IAMS_TEST_PG_SOCKET must name the absolute test socket directory")
     if "pg-version" in required:
         env["IAMS_TEST_POSTGRES_MAJOR"] = "16"
 

@@ -54,6 +54,56 @@ async fn postgres_passes_the_store_conformance_suite() {
     iams_core::conformance::observed("pg-conformance");
 }
 
+/// The PostgreSQL service can be reached at two addresses. Confirm the
+/// store itself uses the mounted Unix socket, then read its work over TCP.
+#[tokio::test]
+async fn a_unix_socket_and_tcp_reach_the_same_postgres() {
+    use sqlx_core::{connection::Connection, query::query, row::Row};
+
+    let (Some(tcp), Ok(folder)) = (url(), std::env::var("IAMS_TEST_PG_SOCKET")) else {
+        eprintln!("skipped: requires the test database and mounted PostgreSQL socket");
+        return;
+    };
+    assert!(std::path::Path::new(&folder).is_absolute());
+    let mut local = url::Url::parse(&tcp).unwrap();
+    local.query_pairs_mut().append_pair("host", &folder);
+    let target = iams_store_postgres::connection(local.as_str()).unwrap();
+    assert_eq!(target.port, None);
+    assert_eq!(target.socket.unwrap(), std::path::Path::new(&folder));
+
+    let schema = unique("socket");
+    let options = || PostgresOptions {
+        max_connections: 1,
+        schema: Some(schema.clone()),
+        ..PostgresOptions::default()
+    };
+    let store = PostgresStore::connect(local.as_str(), options())
+        .await
+        .unwrap();
+    store.count_for_nobody(40).await.unwrap();
+    let mut db = sqlx_postgres::PgConnection::connect(&tcp).await.unwrap();
+    let row = query(
+        "SELECT inet_client_addr() IS NOT NULL AS tcp,
+                client_addr IS NULL AND client_port = -1 AS local
+         FROM pg_stat_activity WHERE datname = current_database()
+            AND starts_with(application_name, $1)",
+    )
+    .bind(format!("iams/{schema}/"))
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(row.get::<bool, _>("tcp") && row.get::<bool, _>("local"));
+    let remote = PostgresStore::connect(&tcp, options()).await.unwrap();
+    assert_eq!(remote.purge_expired(41).await.unwrap(), 1);
+    assert_eq!(store.purge_expired(41).await.unwrap(), 0);
+    drop((remote, store));
+    query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    iams_core::conformance::observed("pg-unix-socket");
+}
+
 async fn portable(url: &str) -> Arc<PostgresStore> {
     Arc::new(PostgresStore::connect(url, fresh_schema()).await.unwrap())
 }
@@ -65,6 +115,7 @@ async fn everything_can_be_taken_along() {
         return;
     };
     iams_core::conformance::is_portable(|| portable(&url)).await;
+    iams_core::conformance::observed("pg-portable");
 }
 
 #[tokio::test]
@@ -79,6 +130,7 @@ async fn people_who_are_signing_in_are_not_pushed_out_by_a_flood() {
     };
     let store = PostgresStore::connect(&url, options).await.unwrap();
     iams_core::conformance::too_many_sign_ins(Arc::new(store), 200).await;
+    iams_core::conformance::observed("pg-admission");
 }
 
 /// Something has to be written, and it doesn't stay.
@@ -94,6 +146,7 @@ async fn a_name_that_nobody_has_leaves_nothing_behind() {
     }
     assert_eq!(store.purge_expired(41).await.unwrap(), 3);
     assert_eq!(store.purge_expired(41).await.unwrap(), 0);
+    iams_core::conformance::observed("pg-unmatched-login");
 }
 
 /// Somebody who can write to the tables leaves something there that isn't an
@@ -162,6 +215,7 @@ async fn planted_rows_do_not_end_the_search_for_unused_accounts() {
     assert_eq!(found, [(ids[4], ids[5]), (ids[5], ids[5])]);
     let drop = format!("DROP SCHEMA {schema} CASCADE");
     intruder.execute(drop.as_str()).await.unwrap();
+    iams_core::conformance::observed("pg-idle-scan");
 }
 
 /// The end of a sign-in comes while a new token for it is being added.
@@ -310,4 +364,5 @@ async fn rejects_unsafe_schema_names() {
     .await
     .unwrap_err();
     assert!(matches!(err, iams_core::StoreError::Invalid(_)));
+    iams_core::conformance::observed("pg-schema-name");
 }
