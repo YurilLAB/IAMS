@@ -123,7 +123,9 @@ impl Client {
         Self::with_screening(line, false, lost)
     }
 
-    pub(crate) fn with_screening(
+    /// For an inherited connection to a scanner, bound outstanding requests
+    /// and enforce sequencing on the remote relay as well.
+    pub fn with_screening(
         line: UnixStream,
         screened: bool,
         lost: impl FnOnce(String) + Send + 'static,

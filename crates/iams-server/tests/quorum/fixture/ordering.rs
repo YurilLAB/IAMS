@@ -5,11 +5,13 @@ use iams_core::{
     Store,
     model::{Card, Tenant},
 };
-use iams_crypto::{Algorithm, SigningKey, b64};
+use iams_crypto::SigningKey;
 use iams_oidc::authority::records::{Record, is_genuine};
+use iams_server::errands;
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use sqlx_core::{error::Error, query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
+use std::sync::Arc;
 
 struct Signer(SigningKey);
 impl Signer {
@@ -133,6 +135,122 @@ impl Order {
     }
 }
 
+// A restricted test endpoint. Votes arrive out of band. Only the typed
+// update_user frame goes through the production scanner and errand server.
+struct Endpoint {
+    order: Arc<Order>,
+    view: View,
+    request: Request,
+    votes: Vec<Vote>,
+    expected: User,
+    outcome: std::sync::Mutex<Option<Outcome>>,
+}
+
+#[async_trait::async_trait]
+impl errands::Errands for Endpoint {
+    async fn run(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {
+        let outcome = if name == "update_user"
+            && errands::arguments::<(User,)>(json).is_some_and(|(user,)| user == self.expected)
+        {
+            self.order
+                .commit(&self.view, &self.request, &self.votes)
+                .await
+        } else {
+            Outcome::Denied
+        };
+        let answer: Result<(), iams_core::StoreError> = match outcome {
+            Outcome::Denied => Err(iams_core::StoreError::Invalid("not approved".into())),
+            _ => Ok(()),
+        };
+        *self.outcome.lock().unwrap() = Some(outcome);
+        errands::result(&answer)
+    }
+}
+
+/// The same mutually pinned TLS transport and back relay used after
+/// session admission. Session startup is covered by the isolation test.
+async fn through_back(client: errands::Client) -> errands::Client {
+    use iams_server::link::{self, LinkKey};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+    let front = LinkKey::generate();
+    let back = LinkKey::generate();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let from = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (to, _) = listener.accept().await.unwrap();
+    let connector = TlsConnector::from(Arc::new(link::connects(&front, back.public()).unwrap()));
+    let acceptor = TlsAcceptor::from(Arc::new(link::accepts(&back, front.public()).unwrap()));
+    let (mut uplink, downlink) = tokio::try_join!(
+        connector.connect(link::name().unwrap(), from),
+        acceptor.accept(to)
+    )
+    .unwrap();
+    let (ours, mut theirs) = tokio::net::UnixStream::pair().unwrap();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut theirs, &mut uplink).await;
+    });
+    tokio::spawn(async move {
+        let _ = link::back::forward_porter(downlink, &client, || async {
+            panic!("malformed test traffic")
+        })
+        .await;
+    });
+    errands::Client::new(ours, |_| {})
+}
+
+async fn screened(
+    split: bool,
+    order: &Arc<Order>,
+    view: &View,
+    r: &Request,
+    votes: &[Vote],
+    before: &User,
+) -> Outcome {
+    let (front, input) = UnixStream::pair().unwrap();
+    let (output, back) = UnixStream::pair().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        .arg("scanner")
+        .env_clear()
+        .stdin(OwnedFd::from(input))
+        .stdout(OwnedFd::from(output))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let socket = |line: UnixStream| {
+        line.set_nonblocking(true).unwrap();
+        tokio::net::UnixStream::from_std(line).unwrap()
+    };
+    let client = errands::Client::with_screening(socket(front), true, |_| {});
+    let client = if split {
+        through_back(client).await
+    } else {
+        client
+    };
+    let mut intended = before.clone();
+    intended.give_role(r.proposal.grant.role, None);
+    let endpoint = Arc::new(Endpoint {
+        order: order.clone(),
+        view: view.clone(),
+        request: r.clone(),
+        votes: votes.to_vec(),
+        expected: intended.clone(),
+        outcome: Default::default(),
+    });
+    let task = tokio::spawn(errands::serve(socket(back), endpoint.clone()));
+    let mut changed = intended.clone();
+    changed.email = Some("not-approved@example.invalid".into());
+    assert!(client.update_user(changed).await.is_err());
+    let answer = client.update_user(intended).await;
+    let outcome = endpoint.outcome.lock().unwrap().take().unwrap();
+    assert_eq!(answer.is_err(), outcome == Outcome::Denied);
+    drop(client);
+    task.await.unwrap().unwrap();
+    assert!(child.wait().unwrap().success());
+    outcome
+}
+
 pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[KeeperSecret; 5]) {
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
     let opts = PostgresOptions {
@@ -165,11 +283,11 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
         .execute(&pool)
         .await
         .unwrap();
-    let order = Order {
+    let order = Arc::new(Order {
         pool,
         schema: schema.clone(),
         signer: Signer(SigningKey::generate(Algorithm::EdDSA)),
-    };
+    });
     let count = || async {
         query(&format!("SELECT count(*) AS n FROM {schema}.receipts"))
             .fetch_one(&order.pool)
@@ -183,7 +301,12 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
             .issue(view, r, &votes[..2], &site.user, &site.role)
             .is_none()
     );
-    assert_eq!(order.commit(view, r, &votes[..2]).await, Outcome::Denied);
+    for split in [false, true] {
+        assert_eq!(
+            screened(split, &order, view, r, &votes[..2], &site.user).await,
+            Outcome::Denied
+        );
+    }
     assert_eq!(count().await, 0);
     assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), site.user);
     // Simulate a double-voting intersection. Both bundles are valid.
@@ -192,17 +315,22 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
     second.id = RoleId::generate();
     second.name = "auditor".into();
     store.create_role(second.clone()).await.unwrap();
-    rival.proposal.grant = Grant::derive(p.grant.actor, &site.user, &second, p.grant.evidence)
-        .unwrap()
-        .0;
+    let mut access = site.access.clone();
+    access.role = second.clone();
+    rival.proposal.grant =
+        Grant::derive(p.grant.actor, &site.user, &second, access.digest().unwrap())
+            .unwrap()
+            .0;
     let alternative = View::new(
         p.domain.clone(),
         rival.proposal.grant.clone(),
         site.ops.clone(),
+        access.clone(),
         site.until,
     )
     .unwrap();
     rival.proposal.id = *random::bytes();
+    rival.intent = intent(&site.app, &access, &rival.proposal);
     rival.approvals = vec![site.operator.sign(&rival.proposal.bytes())];
     let other: Vec<_> = keys[..3]
         .iter()
@@ -210,12 +338,16 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
         .collect();
     assert!(alternative.permits(&rival, &other, SystemClock.now()));
     let (a, b) = tokio::join!(
-        order.commit(view, r, &votes[2..]),
-        order.commit(&alternative, &rival, &other)
+        screened(false, &order, view, r, &votes[2..], &site.user),
+        screened(true, &order, &alternative, &rival, &other, &site.user)
     );
     let retry = match (a, b) {
-        (Outcome::Committed, Outcome::Denied) => order.commit(view, r, &votes[2..]).await,
-        (Outcome::Denied, Outcome::Committed) => order.commit(&alternative, &rival, &other).await,
+        (Outcome::Committed, Outcome::Denied) => {
+            screened(true, &order, view, r, &votes[2..], &site.user).await
+        }
+        (Outcome::Denied, Outcome::Committed) => {
+            screened(false, &order, &alternative, &rival, &other, &site.user).await
+        }
         pair => panic!("unexpected ordering {pair:?}"),
     };
     assert_eq!(retry, Outcome::Recorded);

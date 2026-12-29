@@ -1,3 +1,5 @@
+use iams_crypto::{Algorithm, b64, dpop::testing::App};
+use iams_server::operators::quorum::Access;
 mod ordering;
 use iams_core::{
     Clock, RoleId, SystemClock, TenantId, UserId,
@@ -49,12 +51,18 @@ fn receive<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
 
 fn worker(path: &Path) {
     let _protection = iams_server::harden::protect_memory();
-    let (secret, domain, grant, ops, until): (String, Domain, Grant, Operators, u64) =
-        receive(&mut io::stdin()).unwrap();
+    let (secret, domain, grant, ops, access, until): (
+        String,
+        Domain,
+        Grant,
+        Operators,
+        Access,
+        u64,
+    ) = receive(&mut io::stdin()).unwrap();
     let secret = Zeroizing::new(secret);
     let key = KeeperSecret::from_text(&secret).unwrap();
     drop(secret);
-    let view = View::new(domain, grant, ops, until).unwrap();
+    let view = View::new(domain, grant, ops, access, until).unwrap();
     let journal = File::options().read(true).append(true).open(path).unwrap();
     let mut voter = Voter::open(key, journal).unwrap();
     let mut line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
@@ -88,7 +96,14 @@ impl Peer {
         let p = &site.request.proposal;
         send(
             &mut child.stdin.take().unwrap(),
-            &(&*key.to_text(), &p.domain, &p.grant, &site.ops, site.until),
+            &(
+                &*key.to_text(),
+                &p.domain,
+                &p.grant,
+                &site.ops,
+                &site.access,
+                site.until,
+            ),
         )
         .unwrap();
         Self { line, child }
@@ -105,7 +120,13 @@ impl Drop for Peer {
     }
 }
 
+fn intent(app: &App, access: &Access, p: &Proposal) -> String {
+    app.sign(&app.header(),&serde_json::json!({"htm":"POST","htu":access.url(&p.grant),"iat":p.issued,"jti":b64::encode(p.ballot().digest),"iams_change":{"user":access.username,"role":access.role.name}}))
+}
+
 struct Site {
+    access: Access,
+    app: App,
     user: User,
     role: Role,
     ops: Operators,
@@ -130,17 +151,28 @@ impl Site {
             tenant_id: user.tenant_id,
             name: "reviewer".into(),
             description: None,
-            permissions: Default::default(),
+            permissions: [iams_core::Permission::parse("docs:read").unwrap()].into(),
             created_at: now,
             card: Default::default(),
         };
-        let (grant, _) = Grant::derive(
-            UserId::generate(),
-            &user,
-            &role,
-            sha256(b"fixture evidence"),
-        )
-        .unwrap();
+        let app = App::new(Algorithm::EdDSA);
+        let access = Access {
+            actor: UserId::generate(),
+            tenant: user.tenant_id,
+            actor_revision: 1,
+            session: *random::bytes(),
+            verified_mfa_at: now,
+            scope: "iams:admin:roles".into(),
+            permissions: ["docs:read", "iams:roles:assign"]
+                .map(|s| iams_core::Permission::parse(s).unwrap())
+                .into(),
+            device: app.0.kid().into(),
+            origin: "https://id.example".into(),
+            username: user.username.clone(),
+            role: role.clone(),
+        };
+        let (grant, _) =
+            Grant::derive(access.actor, &user, &role, access.digest().unwrap()).unwrap();
         let domain = Domain {
             cluster: *random::bytes(),
             epoch: 1,
@@ -149,7 +181,14 @@ impl Site {
             executor: sha256(b"isolated test executor"),
         };
         let until = now + 60;
-        let view = View::new(domain.clone(), grant.clone(), ops.clone(), until).unwrap();
+        let view = View::new(
+            domain.clone(),
+            grant.clone(),
+            ops.clone(),
+            access.clone(),
+            until,
+        )
+        .unwrap();
         let proposal = Proposal {
             domain,
             id: *random::bytes(),
@@ -158,12 +197,16 @@ impl Site {
             expires: now + 30,
         };
         let approvals = vec![operator.sign(&proposal.bytes())];
+        let intent = intent(&app, &access, &proposal);
         Self {
             user,
             role,
             ops,
             operator,
+            access,
+            app,
             request: Request {
+                intent,
                 proposal,
                 approvals,
             },
@@ -208,11 +251,18 @@ pub fn run() {
     bad.approvals.clear();
     assert!(peers[0].vote(&bad).is_none());
     assert!(!site.view.permits(&bad, &votes, now));
+    let mut unbound = r.clone();
+    unbound.intent = site
+        .app
+        .proof("POST", &site.access.url(&r.proposal.grant), None, now);
+    assert!(peers[1].vote(&unbound).is_none());
+    assert!(!site.view.permits(&unbound, &votes, now));
     drop(peers);
     let mut restarted = Peer::start(&keys[0], &site, &path(0));
     assert_eq!(restarted.vote(r).unwrap(), votes[0]);
     let mut other = r.clone();
     other.proposal.id = *random::bytes();
+    other.intent = intent(&site.app, &site.access, &other.proposal);
     other.approvals = vec![site.operator.sign(&other.proposal.bytes())];
     assert!(!restarted.vote(&other).unwrap().yes);
     assert!(!site.view.permits(&other, &votes, now));

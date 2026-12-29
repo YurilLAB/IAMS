@@ -1,6 +1,8 @@
 //! Experimental authorization for a single, independently provisioned role
 //! grant. There is deliberately no production activation path yet.
+mod evidence;
 pub mod membership;
+pub use evidence::Access;
 
 use super::{MOST_OPERATORS, Operators};
 use iams_core::{
@@ -137,11 +139,18 @@ impl Proposal {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    pub intent: String,
     pub proposal: Proposal,
     pub approvals: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request").finish_non_exhaustive()
+    }
 }
 
 fn approved(ops: &Operators, bytes: &[u8], sigs: &[Vec<u8>]) -> bool {
@@ -159,6 +168,7 @@ fn approved(ops: &Operators, bytes: &[u8], sigs: &[Vec<u8>]) -> bool {
 /// must come from recorded state. Its expiry also bounds disconnected use.
 #[derive(Clone, Debug)]
 pub struct View {
+    access: Access,
     domain: Domain,
     grant: Grant,
     roster: Roster,
@@ -167,12 +177,19 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(domain: Domain, grant: Grant, operators: Operators, until: u64) -> Option<Self> {
+    pub fn new(
+        domain: Domain,
+        grant: Grant,
+        operators: Operators,
+        access: Access,
+        until: u64,
+    ) -> Option<Self> {
         let roster = membership::roster(&operators)?;
-        if domain.epoch == 0 || domain.roster != roster.digest() {
+        if !access.covers(&grant) || domain.epoch == 0 || domain.roster != roster.digest() {
             return None;
         }
         Some(Self {
+            access,
             domain,
             grant,
             operators,
@@ -189,6 +206,7 @@ impl View {
             && now < p.expires
             && p.expires <= self.until
             && p.expires - p.issued <= TTL
+            && self.access.confirms(p, &r.intent, now)
             && approved(&self.operators, &p.bytes(), &r.approvals)
     }
     pub fn permits(&self, r: &Request, votes: &[Vote], now: u64) -> bool {
@@ -203,7 +221,7 @@ impl View {
         user: &User,
         role: &Role,
     ) -> Option<User> {
-        if !self.permits(r, votes, now) {
+        if self.access.username != user.username || !self.permits(r, votes, now) {
             return None;
         }
         let (grant, next) = Grant::derive(self.grant.actor, user, role, self.grant.evidence)?;
@@ -385,11 +403,47 @@ mod tests {
         ops.keepers = keys.iter().map(KeeperSecret::public).collect();
         let mut p = vector();
         p.domain.roster = membership::roster(&ops).unwrap().digest();
-        let view =
-            |p: &Proposal| View::new(p.domain.clone(), p.grant.clone(), ops.clone(), 90).unwrap();
-        let request = |p: &Proposal| Request {
+        let app = iams_crypto::dpop::testing::App::new(iams_crypto::Algorithm::EdDSA);
+        let role = Role {
+            id: p.grant.role,
+            tenant_id: p.grant.tenant,
+            name: "reader".into(),
+            description: None,
+            permissions: Default::default(),
+            created_at: 1,
+            card: Default::default(),
+        };
+        p.grant.role_digest = fingerprint(&role).unwrap();
+        let access = Access {
+            actor: p.grant.actor,
+            tenant: p.grant.tenant,
+            actor_revision: 1,
+            session: [2; 32],
+            verified_mfa_at: 15,
+            scope: "iams:admin:roles".into(),
+            permissions: [iams_core::Permission::parse("iams:roles:assign").unwrap()].into(),
+            device: app.0.kid().into(),
+            origin: "https://id.example".into(),
+            username: "alice".into(),
+            role,
+        };
+        p.grant.evidence = access.digest().unwrap();
+        let view = |p: &Proposal| {
+            View::new(
+                p.domain.clone(),
+                p.grant.clone(),
+                ops.clone(),
+                access.clone(),
+                90,
+            )
+            .unwrap()
+        };
+        let request = |p: &Proposal| {
+            Request {
+            intent:app.sign(&app.header(),&serde_json::json!({"htm":"POST","htu":access.url(&p.grant),"iat":p.issued,"jti":iams_crypto::b64::encode(p.ballot().digest),"iams_change":{"user":"alice","role":"reader"}})),
             proposal: p.clone(),
             approvals: vec![operator.sign(&p.bytes())],
+        }
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");

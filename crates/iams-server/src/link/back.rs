@@ -398,69 +398,82 @@ impl Office {
 
     /// Pass on what the porter is asked for, many things at the same time.
     async fn for_porter(self: &Arc<Self>, stream: Stream) -> io::Result<()> {
-        let (from, to) = tokio::io::split(stream);
-        let (answers, mut to_send) = mpsc::unbounded_channel::<errands::Bytes>();
-        let (unread, mut is_read) = watch::channel(0_usize);
-        let unread = Arc::new(unread);
-        let counted = unread.clone();
-        let writing = async move {
-            let mut to = BufWriter::new(to);
-            while let Some(first) = to_send.recv().await {
-                let mut next = Some(first);
-                while let Some(answer) = next {
-                    to.write_all(&answer).await?;
-                    counted.send_modify(|n| *n -= answer.len());
-                    next = to_send.try_recv().ok();
-                }
-                to.flush().await?;
+        forward_porter(stream, &self.workers.porter, || {
+            self.alarm("confuse the porter")
+        })
+        .await
+    }
+}
+
+/// Forward typed errands on an already authenticated Porter line. The caller
+/// owns peer admission, session lifetime and the independent alarm channel.
+pub async fn forward_porter<F: Future<Output = ()>>(
+    stream: Stream,
+    client: &errands::Client,
+    alarm: impl Fn() -> F,
+) -> io::Result<()> {
+    let (from, to) = tokio::io::split(stream);
+    let (answers, mut to_send) = mpsc::unbounded_channel::<errands::Bytes>();
+    let (unread, mut is_read) = watch::channel(0_usize);
+    let unread = Arc::new(unread);
+    let counted = unread.clone();
+    let writing = async move {
+        let mut to = BufWriter::new(to);
+        while let Some(first) = to_send.recv().await {
+            let mut next = Some(first);
+            while let Some(answer) = next {
+                to.write_all(&answer).await?;
+                counted.send_modify(|n| *n -= answer.len());
+                next = to_send.try_recv().ok();
             }
-            Ok::<_, io::Error>(())
-        };
-        // Whatever is still going on when this ends is given up.
-        let mut under_way = JoinSet::new();
-        let screened = self.workers.porter.screened();
-        let room = Arc::new(Semaphore::new(if screened { 16 } else { MOST_ERRANDS }));
-        let (failed, mut failures) = mpsc::channel::<()>(1);
-        let reading = async {
-            let mut from = BufReader::new(from);
-            let mut expected = 0u64;
-            loop {
-                let is_little = is_read.wait_for(|n| *n < MOST_UNREAD).await;
-                is_little.map_err(io::Error::other)?;
-                let next = errands::receive(&mut from, errands::LONGEST_QUESTION).await?;
-                let Some((number, question)) = next else {
-                    return Ok(());
-                };
-                if screened && number != expected || !errands::is_question(&question) {
-                    self.alarm("confuse the porter").await;
-                    return Err(io::Error::other("not a question"));
-                }
-                expected = expected
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("request number exhausted"))?;
-                let failed = failed.clone();
-                let seat = room.clone().acquire_owned().await;
-                let porter = self.workers.porter.clone();
-                let (answers, unread) = (answers.clone(), unread.clone());
-                while under_way.try_join_next().is_some() {}
-                under_way.spawn(async move {
-                    if let Ok(answer) = porter.pass_on(&question).await
-                        && let Ok(answer) = errands::frame(number, &[&answer])
-                    {
-                        unread.send_modify(|n| *n += answer.len());
-                        let _ = answers.send(answer);
-                    } else if screened {
-                        let _ = failed.try_send(());
-                    }
-                    drop(seat);
-                });
-            }
-        };
-        tokio::select! {
-            read = reading => read,
-            written = writing => written,
-            _ = failures.recv() => Err(io::Error::other("screened request unavailable")),
+            to.flush().await?;
         }
+        Ok::<_, io::Error>(())
+    };
+    // Whatever is still going on when this ends is given up.
+    let mut under_way = JoinSet::new();
+    let screened = client.screened();
+    let room = Arc::new(Semaphore::new(if screened { 16 } else { MOST_ERRANDS }));
+    let (failed, mut failures) = mpsc::channel::<()>(1);
+    let reading = async {
+        let mut from = BufReader::new(from);
+        let mut expected = 0u64;
+        loop {
+            let is_little = is_read.wait_for(|n| *n < MOST_UNREAD).await;
+            is_little.map_err(io::Error::other)?;
+            let next = errands::receive(&mut from, errands::LONGEST_QUESTION).await?;
+            let Some((number, question)) = next else {
+                return Ok(());
+            };
+            if screened && number != expected || !errands::is_question(&question) {
+                alarm().await;
+                return Err(io::Error::other("not a question"));
+            }
+            expected = expected
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("request number exhausted"))?;
+            let failed = failed.clone();
+            let seat = room.clone().acquire_owned().await;
+            let porter = client.clone();
+            let (answers, unread) = (answers.clone(), unread.clone());
+            while under_way.try_join_next().is_some() {}
+            under_way.spawn(async move {
+                if let Ok(answer) = porter.pass_on(&question).await
+                    && let Ok(answer) = errands::frame(number, &[&answer])
+                {
+                    unread.send_modify(|n| *n += answer.len());
+                    let _ = answers.send(answer);
+                } else if screened {
+                    let _ = failed.try_send(());
+                }
+                drop(seat);
+            });
+        }
+    };
+    tokio::select! {
+        read = reading => read,
+        written = writing => written,
+        _ = failures.recv() => Err(io::Error::other("screened request unavailable")),
     }
 }
 
