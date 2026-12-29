@@ -14,6 +14,8 @@
 //! record is stored as JSONB next to them. Column values are authoritative
 //! and are overlaid on the record when it is read.
 
+pub mod credentials;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1075,15 +1077,9 @@ impl Store for PostgresStore {
 
     // ---- authorization codes ------------------------------------------
     async fn put_code(&self, code: AuthCode) -> Result<(), StoreError> {
-        query("INSERT INTO auth_codes (code_hash, used, expires_at, data) VALUES ($1, $2, $3, $4)")
-            .bind(&code.code_hash)
-            .bind(code.used)
-            .bind(ts(code.expires_at))
-            .bind(json(&code))
-            .execute(&self.pool)
+        credentials::insert_code(&self.pool, &code)
             .await
-            .map_err(db)?;
-        Ok(())
+            .map_err(db)
     }
 
     async fn redeem_code(&self, code_hash: &str) -> Result<Redemption<AuthCode>, StoreError> {
@@ -1112,55 +1108,12 @@ impl Store for PostgresStore {
     // ---- refresh tokens -----------------------------------------------
     async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        // Waits for whoever is ending the family, and lets them wait for us.
-        let family = query(
-            "INSERT INTO refresh_families AS f (family_id, mark, tokens, expires_at)
-             VALUES ($1, $2, 1, $3)
-             ON CONFLICT (family_id) DO UPDATE
-                 SET mark = EXCLUDED.mark, tokens = f.tokens + 1,
-                     expires_at = GREATEST(f.expires_at, EXCLUDED.expires_at)
-             RETURNING tokens, ended",
-        )
-        .bind(&token.family_id)
-        .bind(&token.mark)
-        .bind(ts(token.expires_at))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
-        if family.try_get("ended").map_err(db)? {
+        if !credentials::insert_refresh(&mut tx, &token)
+            .await
+            .map_err(db)?
+        {
             return Err(StoreError::Ended);
         }
-        let number: i64 = family.try_get("tokens").map_err(db)?;
-        query(
-            "INSERT INTO refresh_tokens
-                 (token_hash, family_id, user_id, consumed, revoked, expires_at, data, number)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(&token.token_hash)
-        .bind(&token.family_id)
-        .bind(token.user_id.0)
-        .bind(token.consumed)
-        .bind(token.revoked)
-        .bind(ts(token.expires_at))
-        .bind(json(&token))
-        .bind(number)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        // Somebody may be revoking all tokens of the user: leave theirs for
-        // the next time instead of waiting for each other.
-        query(
-            "DELETE FROM refresh_tokens WHERE token_hash IN (
-                 SELECT token_hash FROM refresh_tokens
-                 WHERE family_id = $1 AND consumed AND number < $2
-                 FOR UPDATE SKIP LOCKED
-             )",
-        )
-        .bind(&token.family_id)
-        .bind(number - ts(USED_TOKENS_KEPT))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
         tx.commit().await.map_err(db)
     }
 
