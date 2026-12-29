@@ -57,6 +57,7 @@ impl Installation {
             startup,
             policy: *policy.clone(),
             retry,
+            subject: None,
         }
     }
     pub(super) async fn worker(
@@ -120,7 +121,7 @@ pub(super) fn credential_porter(
     plan: &Plan,
     access: &rights::Access,
     probes: bool,
-) -> (Supervisor, iams_server::errands::Client) {
+) -> (Supervisor, UnixStream) {
     let launch = |p: &Plan| {
         Supervisor::launch(
             Path::new(env!("CARGO_BIN_EXE_iams")),
@@ -158,12 +159,36 @@ pub(super) fn credential_porter(
     let health = monitor.status().unwrap();
     assert!(health.lease_current && health.epoch == 1);
     assert_eq!((health.accepted, health.refused, health.alarms), (0, 0, 0));
+    (monitor, app)
+}
+
+pub(super) async fn evidence(
+    mut plan: Plan,
+    subject: UserId,
+    credentials: UnixStream,
+    access: &rights::Access,
+    split: bool,
+) -> (Supervisor, iams_server::errands::Client) {
+    plan.database.writer = access.auth.writer.clone();
+    plan.subject = Some(subject);
+    let (mut monitor, app) = Supervisor::evidence(
+        Path::new(env!("CARGO_BIN_EXE_iams")),
+        &plan,
+        &access.auth.password,
+        credentials,
+    )
+    .unwrap();
+    let status = monitor.status().unwrap();
+    assert!(status.epoch == 1 && status.lease_current && status.accepted == 0);
     app.set_nonblocking(true).unwrap();
     let line = tokio::net::UnixStream::from_std(app).unwrap();
-    (
-        monitor,
-        iams_server::errands::Client::with_screening(line, true, |_| {}),
-    )
+    let client = iams_server::errands::Client::with_screening(line, true, |_| {});
+    let client = if split {
+        super::super::ordering::through_back(client).await
+    } else {
+        client
+    };
+    (monitor, client)
 }
 
 /// A substituted collector can read an attestation and return any bytes.

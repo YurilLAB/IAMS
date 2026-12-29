@@ -4,6 +4,7 @@
 //! channel, the decision key or the key for encrypted retry results.
 mod client;
 pub mod credentials;
+mod evidence;
 use super::{Attestation, Authorized, Bodies, Digest, Evidence, Issuance, SealKey, TokenOrder};
 use crate::{
     confine::{self, Needs},
@@ -46,6 +47,8 @@ pub struct Plan {
     /// Fingerprint of a separately provisioned, stable random key. Absent
     /// for the credential writer. Never the deployment encryption key.
     pub retry: Option<Digest>,
+    /// Only the private evidence reader is pinned to one account.
+    pub subject: Option<iams_core::UserId>,
 }
 impl std::fmt::Debug for Plan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -59,10 +62,11 @@ impl Plan {
     fn view(&self, now: u64) -> Option<Issuance> {
         let last = self.lease.history.last()?;
         let domain = &last.certificate.transition.to;
-        let expected = if self.retry.is_some() {
-            self.roles.ordering()
-        } else {
-            self.roles.credentials()
+        let expected = match (self.retry, self.subject) {
+            (Some(_), None) => self.roles.ordering(),
+            (None, None) => self.roles.credentials(),
+            (None, Some(_)) => self.roles.evidence(),
+            (Some(_), Some(_)) => return None,
         };
         if self.database.writer != expected
             || sha256(&self.signer) != domain.executor
@@ -74,7 +78,14 @@ impl Plan {
         }
         Issuance::new(domain.clone(), last.recorded.clone(), self.policy.clone())
     }
-    async fn check(&self, pool: &PgPool, view: &Issuance) -> Option<()> {
+    async fn current(
+        &self,
+        pool: &PgPool,
+        view: &Issuance,
+    ) -> Option<sqlx_core::transaction::Transaction<'static, sqlx_postgres::Postgres>> {
+        if !(self.lease.issued..self.lease.until).contains(&SystemClock.now()) {
+            return None;
+        }
         let db = &self.database;
         let mut tx = epoch::transaction(pool, &db.schema).await.ok()?;
         let (domain, ops) = epoch::pinned(&mut tx, self.lease.issued, self.lease.until)
@@ -90,6 +101,11 @@ impl Plan {
         {
             return None;
         }
+        Some(tx)
+    }
+
+    async fn check(&self, pool: &PgPool, view: &Issuance) -> Option<()> {
+        let mut tx = self.current(pool, view).await?;
         activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
         tx.commit().await.ok()
     }

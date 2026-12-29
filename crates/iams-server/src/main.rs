@@ -425,6 +425,13 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Internal sign-in evidence only, with a separate credential scanner.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    EvidencePorter {
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Restricted OIDC credential writer behind an inherited scanner.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -840,6 +847,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|_| "signer key creation failed".to_string())?;
             println!("{key}");
             Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::EvidencePorter { pin } => {
+            operators::quorum::order::tokens::process::credentials::run_evidence(&pin)
+                .map_err(|_| "evidence Porter stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::CredentialPorter { pin } => {

@@ -1,5 +1,4 @@
 use super::super::measure::{self, Case, Sample, Start};
-use super::super::ordering::SessionTask;
 use super::{
     Algorithm, App, Arc, Bridge, Clock, Context, ISSUER, Installation, KeyRing, Mutex, PgPool,
     Policy, REDIRECT, Row, Schedule, Signer, SigningKey, SystemClock, T, UserId, mpsc, query,
@@ -47,7 +46,7 @@ struct Realm {
     t: T,
     secret: Zeroizing<Vec<u8>>,
     worker: std::thread::JoinHandle<super::Counts>,
-    session: SessionTask,
+    reader: Supervisor,
     writer: Supervisor,
     client: Client,
     pids: Vec<u32>,
@@ -101,7 +100,14 @@ async fn realm(
     let plan = install.plan(pool, url, schema, &access, None).await;
     let probes = !matches!(*schedule.lock().unwrap(), Schedule::Bench(_));
     let (writer, credentials) = super::worker::credential_porter(&plan, &access, probes);
-    let (store, session) = screened::attach(split, credentials, &prior, &keys).await;
+    let subject = prior
+        .store
+        .user_by_username(prior.tenant, "bob")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let (reader, store) = super::worker::evidence(plan, subject, credentials, &access, split).await;
     let (tx, rx) = mpsc::channel(8);
     let roster = Context::Issuer(&install.view).roster().clone();
     let domain = install.provision.domain.clone();
@@ -114,7 +120,7 @@ async fn realm(
     let (mut pids, online) = ids
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
-    pids.push(session.1.id());
+    pids.extend(reader.processes());
     pids.extend(writer.processes());
     let bridge = Bridge {
         online,
@@ -140,7 +146,7 @@ async fn realm(
         t,
         secret,
         worker,
-        session,
+        reader,
         writer,
         client: store,
         pids,
@@ -231,7 +237,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         t,
         secret,
         worker,
-        session: (task, mut scanner),
+        mut reader,
         mut writer,
         client: _,
         pids: _,
@@ -330,12 +336,8 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         (0, 0, 0)
     );
     assert_eq!(counts.peak, 1);
-    tokio::time::timeout(std::time::Duration::from_secs(4), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(scanner.wait().unwrap().success());
+    reader.stop().unwrap();
+    assert!(reader.scan_failure().is_none());
     writer.stop().unwrap();
     query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(pool)
@@ -421,7 +423,7 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
             t,
             secret,
             worker,
-            session: (task, mut scanner),
+            mut reader,
             mut writer,
             client,
             pids,
@@ -436,8 +438,8 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
         assert_eq!(counts.timed_out, 0);
         login.voter_peak = counts.peak;
         refresh.voter_peak = counts.peak;
-        task.await.unwrap().unwrap();
-        assert!(scanner.wait().unwrap().success());
+        reader.stop().unwrap();
+        assert!(reader.scan_failure().is_none());
         writer.stop().unwrap();
         (login, refresh)
     } else {

@@ -1,4 +1,4 @@
-//! Dedicated writer for authorized login codes and refresh tokens.
+//! Supervise separate workers for login evidence and credential storage.
 //! No private key or unrestricted store. Only the scanner-facing socket
 //! carries application errands. Readiness follows the PostgreSQL checks.
 use super::*;
@@ -8,7 +8,12 @@ use crate::{
     porter::credentials::CredentialPorter,
     scanner::supervised::{Worker, screen},
 };
-use std::{process::Stdio, sync::Arc};
+use evidence::Reader;
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    process::Stdio,
+    sync::Arc,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,16 +35,37 @@ impl Supervisor {
     /// Return only the scanner's application side. Keep the supervisor
     /// and the PostgreSQL password outside the HTTP and back-relay hosts.
     pub fn launch(binary: &Path, plan: &Plan, password: &str) -> io::Result<(Self, UnixStream)> {
-        if plan.retry.is_some() || plan.view(SystemClock.now()).is_none() {
+        Self::start(binary, plan, password, None)
+    }
+    /// The reader receives the scanner-facing connection from a separately
+    /// supervised credential writer. Never give it the writer password.
+    pub fn evidence(
+        binary: &Path,
+        plan: &Plan,
+        password: &str,
+        writer: UnixStream,
+    ) -> io::Result<(Self, UnixStream)> {
+        Self::start(binary, plan, password, Some(writer))
+    }
+    fn start(
+        binary: &Path,
+        plan: &Plan,
+        password: &str,
+        writer: Option<UnixStream>,
+    ) -> io::Result<(Self, UnixStream)> {
+        if plan.retry.is_some()
+            || plan.subject.is_some() != writer.is_some()
+            || plan.view(SystemClock.now()).is_none()
+        {
             return Err(invalid());
         }
         let pin = plan.pin().ok_or_else(invalid)?;
         let mut command = std::process::Command::new(binary);
-        command
-            .arg("credential-porter")
-            .arg(format!("--pin={pin}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
+        match writer {
+            Some(writer) => command.arg("evidence-porter").stdin(OwnedFd::from(writer)),
+            None => command.arg("credential-porter").stdin(Stdio::null()),
+        };
+        command.arg(format!("--pin={pin}")).stdout(Stdio::null());
         let (worker, app) = Worker::launch(command, plan, |line| {
             // Do not transmit the restricted secret until after the
             // scanner has replaced its process image and reported ready.
@@ -62,12 +88,44 @@ impl Supervisor {
     }
 }
 
+enum Porter {
+    Store(Box<CredentialPorter>),
+    Read(Box<Reader>),
+}
+impl Porter {
+    fn counts(&self) -> (u64, u64) {
+        match self {
+            Self::Store(p) => p.counts(),
+            Self::Read(p) => p.counts(),
+        }
+    }
+    async fn serve(&self, line: tokio::net::UnixStream) -> io::Result<()> {
+        match self {
+            Self::Store(p) => errands::serve_restricted(line, &**p).await,
+            Self::Read(p) => errands::serve_scoped(line, &**p, 256 * 1024).await,
+        }
+    }
+}
 pub fn run(pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-creds");
+    serve(pin, None)
+}
+pub fn run_evidence(pin: &str) -> io::Result<()> {
+    let _ = rustix::thread::set_name(c"iams-q-evidence");
+    let writer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    writer.peer_addr()?;
+    writer.set_nonblocking(true)?;
+    serve(pin, Some(writer))
+}
+
+fn serve(pin: &str, endpoint: Option<UnixStream>) -> io::Result<()> {
     let control = supervision()?;
     let mut line = Wire::new(control.try_clone()?)?;
     let plan: Plan = line.receive(MAX)?;
-    if plan.retry.is_some() || plan.pin().as_deref() != Some(pin) {
+    if plan.retry.is_some()
+        || plan.subject.is_some() != endpoint.is_some()
+        || plan.pin().as_deref() != Some(pin)
+    {
         return Err(invalid());
     }
     let view = plan.view(SystemClock.now()).ok_or_else(invalid)?;
@@ -86,14 +144,20 @@ pub fn run(pin: &str) -> io::Result<()> {
         return Err(invalid());
     }
     rt.block_on(plan.check(&pool, &view)).ok_or_else(invalid)?;
-    let mut writer = Storage::new(pool, plan.database.schema, view.clone()).restricted(plan.roles);
     let window = plan.lease.issued..plan.lease.until;
-    writer.window = window.clone();
     let alarms = Arc::new(AtomicU64::new(0));
-    let alarm = alarms.clone();
-    let porter = CredentialPorter::new(view, writer, move |_| {
-        alarm.fetch_add(1, Ordering::Relaxed);
-    });
+    let porter = if let Some(writer) = endpoint {
+        let service = rt.block_on(Reader::open(plan, view, pool, writer, exit.try_clone()?))?;
+        Porter::Read(Box::new(service))
+    } else {
+        let mut writer =
+            Storage::new(pool, plan.database.schema, view.clone()).restricted(plan.roles);
+        writer.window = window.clone();
+        let alarm = alarms.clone();
+        Porter::Store(Box::new(CredentialPorter::new(view, writer, move |_| {
+            alarm.fetch_add(1, Ordering::Relaxed);
+        })))
+    };
     let private = {
         let _enter = rt.enter();
         tokio::net::UnixStream::from_std(private)?
@@ -121,7 +185,7 @@ pub fn run(pin: &str) -> io::Result<()> {
             let _ = exit.shutdown(std::net::Shutdown::Both);
             result
         });
-        let result = rt.block_on(errands::serve_restricted(private, &porter));
+        let result = rt.block_on(porter.serve(private));
         let _ = control.shutdown(std::net::Shutdown::Both);
         watcher.join().map_err(|_| invalid())??;
         result

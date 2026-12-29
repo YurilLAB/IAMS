@@ -101,6 +101,25 @@ network round. A release requires a second independent check of the stored
 statement, input, output, digest, votes and current state, including on retry.
 Expiry or loss of a channel requires a new supervised launch.
 
+### Evidence Porter
+
+In the test realm, the supervisor pins one account and one client for a
+password and TOTP flow. The private Linux `evidence-porter` starts a
+scanner before connecting under the authentication login. It uses a
+preconfigured single connection. The HTTP or split-relay test has only
+the scanner front. The reader checks the signed active account, exact
+client, tenant, redirect, scopes and permitted pending stages. The test
+uses the default lockout policy and a new browser. The only direct account
+update it reconstructs is an advancing TOTP replay watermark with the
+matching pending attempt and signed login bookkeeping. Its code and refresh
+writes go to a second scanner, never to its own login.
+
+The reader can see sealed internal records. Its channel must stay inside
+the trusted authentication service. It cannot be exposed as a public
+account lookup endpoint. Its status counts dispatched and refused requests.
+The supervisor still owns the disposable test database for setup,
+negative tests and verification.
+
 ### Credential Porter
 
 `credential-porter` has only a supervisor socket at startup. It creates
@@ -125,7 +144,7 @@ its votes, read the encrypted JWT result, delete tokens or edit accounts.
 Neither login may alter a user or client. Their only update permission on
 those records covers a constant `guard` column for PostgreSQL row locks.
 
-The services check the schema owner, both logins, memberships, grants,
+The services check the schema owner, all three logins, memberships, grants,
 table ownership and column access inside their transactions. Additional
 direct privileges stop both. Protected refresh insertion does not prune
 other records. Retention needs its own authorization. Ordinary deployments

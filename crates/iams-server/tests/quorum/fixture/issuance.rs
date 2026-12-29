@@ -5,7 +5,7 @@ use super::signer::Signer;
 use super::*;
 use crate::common::{ISSUER, REDIRECT, T};
 use iams_core::ManualClock;
-use iams_crypto::{KeyRing, SealKey, SigningKey};
+use iams_crypto::{KeyRing, SigningKey};
 use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Service};
 use iams_server::operators::quorum::{
     collect::{Counts, Stop},

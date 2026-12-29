@@ -235,6 +235,42 @@ fn name_of_connections(schema: Option<&str>) -> String {
 }
 
 impl PostgresStore {
+    /// Attach to one already authenticated, dedicated evidence connection.
+    /// The caller must check the database role and the installed guards,
+    /// and forbid reconnection before calling this. No schema creation,
+    /// migrations, owner password or privilege changes on this path.
+    pub async fn for_evidence(pool: PgPool, schema: &str) -> Result<Self, StoreError> {
+        if !valid_schema(schema)
+            || schema == "public"
+            || pool.size() != 1
+            || pool.options().get_max_connections() != 1
+            || pool.options().get_max_lifetime().is_some()
+            || pool.options().get_idle_timeout().is_some()
+        {
+            return Err(StoreError::Invalid("invalid evidence connection".into()));
+        }
+        let own_name = name_of_connections(Some(schema));
+        query(
+            "SELECT pg_catalog.set_config('search_path',
+            pg_catalog.format('pg_catalog,%I,pg_temp',$1::text),false),
+            pg_catalog.set_config('application_name',$2,false),
+            pg_catalog.set_config('statement_timeout','4s',false),
+            pg_catalog.set_config('idle_in_transaction_session_timeout','8s',false),
+            pg_catalog.set_config('lock_timeout','2s',false)",
+        )
+        .bind(schema)
+        .bind(&own_name)
+        .execute(&pool)
+        .await
+        .map_err(db)?;
+        Ok(Self {
+            pool,
+            own_name,
+            most_pending: MOST_PENDING,
+            begun: Arc::default(),
+        })
+    }
+
     /// Connect and apply pending migrations.
     pub async fn connect(url: &str, opts: PostgresOptions) -> Result<Self, StoreError> {
         if let Some(schema) = &opts.schema {
