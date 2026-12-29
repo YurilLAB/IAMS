@@ -56,6 +56,33 @@ impl LaunchRecord {
     }
 }
 
+/// Call under the live epoch lock. A copy of the history alone cannot
+/// replace the external startup checkpoint or shorten the lease fence.
+pub(super) async fn pinned(
+    tx: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+    root: [u8; 32],
+    anchor: [u8; 32],
+) -> Option<()> {
+    let until = i64::try_from(lease.fence_until()?).ok()?;
+    let row = query(
+        "SELECT proof,published FROM startup WHERE singleton AND EXISTS
+        (SELECT FROM fence WHERE singleton AND leased_until >= $1)",
+    )
+    .bind(until)
+    .fetch_one(&mut **tx)
+    .await
+    .ok()?;
+    let record = row.try_get::<Json<LaunchRecord>, _>("proof").ok()?.0;
+    let published = u64::try_from(row.try_get::<i64, _>("published").ok()?).ok()?;
+    let expected = Expected {
+        domain: lease.history.first()?.certificate.transition.to.clone(),
+        root,
+        challenge: record.proof.challenge,
+    };
+    (record.anchor(published)? == anchor && record.verifies(&expected, published)).then_some(())
+}
+
 /// For a new explicit schema only. Caller owns the serializable transaction
 /// that excludes prior writers. Refuse existing relations, even if empty.
 pub async fn create(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {

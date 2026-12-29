@@ -22,6 +22,9 @@ pub(super) async fn transaction(
     .bind(schema)
     .execute(&mut *tx)
     .await?;
+    query("SET LOCAL idle_in_transaction_session_timeout='8s'")
+        .execute(&mut *tx)
+        .await?;
     query("SET LOCAL statement_timeout='5s'")
         .execute(&mut *tx)
         .await?;

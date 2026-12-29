@@ -1,5 +1,5 @@
-//! Disposable issuer realm. A separate runtime owns the online decision
-//! service. It uses a separate PostgreSQL pool and only fingerprints. No
+//! Disposable issuer realm. A confined process owns the online decision
+//! service. It uses a restricted PostgreSQL login. No
 //! unconstrained JWT signing key exists in the HTTP or voting processes.
 use super::signer::Signer;
 use super::*;
@@ -10,7 +10,7 @@ use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Se
 use iams_server::operators::quorum::{
     collect::{Counts, Stop},
     issuer::{Issuance, Policy},
-    order::tokens::{TokenOrder, TokenSigner},
+    order::tokens::TokenSigner,
 };
 use sqlx_core::{query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 pub(super) mod flows;
 mod rights;
 mod screened;
+mod worker;
 
 #[derive(Debug, Copy, Clone)]
 enum Schedule {
@@ -112,11 +113,6 @@ impl Installation {
             now + 60,
         )
         .unwrap();
-        signer.install(
-            &lease,
-            &order,
-            iams_server::operators::quorum::signing::Material::Tokens(Box::new(policy.clone())),
-        );
         let view = Issuance::new(domain.clone(), ops.clone(), policy.clone()).unwrap();
         let provision = Provision {
             domain,
@@ -183,24 +179,15 @@ impl Installation {
         access: rights::Access,
     ) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
+        let (mut child, mut monitor, order) = self.worker(&pool, &url, &schema, &access).await;
         let peers = self.peers;
         let path = |i: usize| self.dir.path().join(i.to_string());
         let mut connections = relays(None, &self.keys, &peers).await;
-        let seal = SealKey::new(&random::bytes());
-        let restricted = access.order.pool(&url).await;
-        let order = TokenOrder::new(
-            &restricted,
-            &schema,
-            &self.view,
-            &self.order,
-            &seal,
-            &self.signer,
-        )
-        .restricted(access.policy);
-        let mut ids = vec![self.signer.pid()];
+        let mut ids = vec![self.signer.pid(), child.id()];
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
         ready.send(ids).unwrap();
+        let mut inspected = false;
         while let Some(job) = rx.recv().await {
             let reachable = match job.schedule {
                 Schedule::Reach(n) => n,
@@ -209,7 +196,6 @@ impl Installation {
             };
             let e = order
                 .prepare(job.factors)
-                .await
                 .unwrap()
                 .expect("independent state attestation");
             let q = Question::Issue(Box::new(e.clone()));
@@ -236,7 +222,6 @@ impl Installation {
                     .votes;
                 let done = order
                     .release(&e, &votes, job.bodies.as_ref())
-                    .await
                     .unwrap()
                     .unwrap();
                 job.reply.send(Some(done)).unwrap();
@@ -262,7 +247,7 @@ impl Installation {
             }
             let votes = responses.unwrap().votes;
             let b = job.bodies.as_ref();
-            assert!(order.release(&e, &votes[..2], b).await.unwrap().is_none());
+            assert!(order.release(&e, &votes[..2], b).unwrap().is_none());
             if let Some(b) = b {
                 let reserve =
                     |nonce| Ordered::reserve(&self.order, e.statement(), SystemClock.now(), nonce);
@@ -298,18 +283,53 @@ impl Installation {
                         .rows_affected(),
                     1
                 );
-                assert!(order.release(&e, &votes, b).await.unwrap().is_none());
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
                 job.reply.send(None).unwrap();
                 continue;
             }
             let done = order
                 .release(&e, &votes, b)
-                .await
                 .unwrap()
                 .expect("exact authorized release");
+            if !inspected {
+                // The test owner changes the register, never the worker's
+                // input or password. No signed result can escape on retry.
+                let sql = format!(
+                    "UPDATE {schema}.releases SET evidence=$2,input=$3,output=$4 WHERE id=$1"
+                );
+                let p = e.statement();
+                for changed in 0..4 {
+                    let mut original = e.clone();
+                    let (mut input, mut output) = (p.input, p.output);
+                    match changed {
+                        0 => original.state[0] ^= 1,
+                        1 => input[0] ^= 1,
+                        2 => output[0] ^= 1,
+                        _ => {}
+                    }
+                    // The preceding denial must also release its row lock
+                    // while the client is idle, before any new submission.
+                    let updated = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        query(&sql)
+                            .bind(p.id.as_slice())
+                            .bind(Json(&original))
+                            .bind(input.as_slice())
+                            .bind(output.as_slice())
+                            .execute(&pool),
+                    )
+                    .await
+                    .expect("idle worker retained its transaction")
+                    .unwrap();
+                    assert_eq!(updated.rows_affected(), 1);
+                    if changed < 3 {
+                        assert!(order.release(&e, &votes, b).unwrap().is_none());
+                    }
+                }
+                inspected = true;
+            }
             let retry = order
                 .release(&e, &votes, b)
-                .await
                 .unwrap()
                 .expect("same ordered result");
             assert_eq!(retry.completion, done.completion);
@@ -341,7 +361,11 @@ impl Installation {
                 );
             }
         }
-        restricted.close().await;
+        let status = monitor.status().unwrap();
+        assert!(status.lease_current && status.prepared > 0);
+        drop(order);
+        drop(monitor);
+        assert!(child.wait().unwrap().success());
         pool.close().await;
         connections.network.counts()
     }

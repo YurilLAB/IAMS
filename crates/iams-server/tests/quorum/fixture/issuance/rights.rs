@@ -49,7 +49,7 @@ impl Access {
                 "GRANT SELECT, INSERT(id,input,output,digest,evidence,votes), UPDATE(reservation,completion,encrypted) ON releases TO {orderer}"
             ),
             format!(
-                "GRANT SELECT(id,output,digest,evidence,votes,completion,applied), UPDATE(applied) ON releases TO {storage}"
+                "GRANT SELECT(id,input,output,digest,evidence,votes,completion,applied), UPDATE(applied) ON releases TO {storage}"
             ),
             format!("GRANT INSERT ON auth_codes,refresh_tokens,refresh_families TO {storage}"),
             format!("GRANT UPDATE(mark,tokens,expires_at) ON refresh_families TO {storage}"),

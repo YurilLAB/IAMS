@@ -7,11 +7,7 @@ mod database;
 pub use client::{Control, Submit};
 pub use database::Database;
 
-use super::{
-    Orderer, ResultOfGrant,
-    activation::{Expected, LaunchRecord},
-    epoch,
-};
+use super::{Orderer, ResultOfGrant, activation, epoch};
 use crate::{
     confine::{self, Needs},
     operators::quorum::{
@@ -27,7 +23,6 @@ use crate::{
 use iams_core::{Clock, SystemClock};
 use iams_crypto::{Algorithm, SigningKey, VerifyingKey, b64, hash::sha256, keeper::vote::Vote};
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
 use std::{
     io,
@@ -74,29 +69,10 @@ impl Plan {
         let mut tx = epoch::fenced(order, view, self.lease.issued, self.lease.until)
             .await
             .ok()??;
-        let row = query("SELECT proof,published FROM startup WHERE singleton")
-            .fetch_one(&mut *tx)
+        activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
+        if !super::access::current(&mut tx, view, &self.request.proposal)
             .await
-            .ok()?;
-        let record = row.try_get::<Json<LaunchRecord>, _>("proof").ok()?.0;
-        let published = u64::try_from(row.try_get::<i64, _>("published").ok()?).ok()?;
-        let expected = Expected {
-            domain: self
-                .lease
-                .history
-                .first()?
-                .certificate
-                .transition
-                .to
-                .clone(),
-            root: self.root,
-            challenge: record.proof.challenge,
-        };
-        if record.anchor(published)? != self.startup
-            || !record.verifies(&expected, published)
-            || !super::access::current(&mut tx, view, &self.request.proposal)
-                .await
-                .ok()?
+            .ok()?
         {
             return None;
         }
@@ -172,7 +148,7 @@ struct Service<'a> {
     counts: Counts,
 }
 impl Service<'_> {
-    fn observe(&self, rt: &tokio::runtime::Runtime, nonce: Digest) -> Option<Proof> {
+    fn observe(&self, rt: &tokio::runtime::Handle, nonce: Digest) -> Option<Proof> {
         let plan = self.plan;
         let now = SystemClock.now();
         if self.order.held(self.view) || !self.view.accepts(&plan.request, now) {
@@ -196,7 +172,7 @@ impl Service<'_> {
         )
     }
 
-    fn process(&self, rt: &tokio::runtime::Runtime, mut work: Wire) -> io::Result<()> {
+    fn process(&self, rt: &tokio::runtime::Handle, mut work: Wire) -> io::Result<()> {
         let request = &self.plan.request;
         let lease = &self.plan.lease;
         let expected = request.proposal.ballot().digest;
@@ -229,6 +205,24 @@ impl Service<'_> {
         }
         Ok(())
     }
+}
+
+/// SQLx returns pooled connections and rolls back dropped transactions
+/// on the runtime. Keep that driver awake even when the next submission
+/// never arrives. Start all additional threads only after confinement.
+pub(super) fn drive(
+    rt: &tokio::runtime::Runtime,
+    work: impl FnOnce(&tokio::runtime::Handle) -> io::Result<()> + Send,
+) -> io::Result<()> {
+    std::thread::scope(|scope| {
+        let (finished, end) = tokio::sync::oneshot::channel::<()>();
+        let worker = scope.spawn(move || {
+            let _until_return = finished;
+            work(rt.handle())
+        });
+        let _ = rt.block_on(end);
+        worker.join().map_err(|_| invalid())?
+    })
 }
 
 pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
@@ -285,7 +279,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
             let _ = stop_work.shutdown(std::net::Shutdown::Both);
             result
         });
-        let result = service.process(&runtime, work);
+        let result = drive(&runtime, |rt| service.process(rt, work));
         let _ = stop_control.shutdown(std::net::Shutdown::Both);
         control.join().map_err(|_| invalid())??;
         result

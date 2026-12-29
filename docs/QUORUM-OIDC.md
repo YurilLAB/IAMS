@@ -70,6 +70,24 @@ personal-client policies into one deployed cluster.
    A duplicate checks the existing live row. It cannot recreate a deleted,
    used, consumed or revoked credential.
 
+### Private orderer
+
+The Linux `token-orderer` runs with a dedicated ordering key. The trusted
+supervisor pins the entire plan, including the policy, public signer, lease,
+initial publication checkpoint, PostgreSQL endpoint, roles and the digest of
+a random 32-byte result encryption key. It supplies that key and the worker
+password once over a private Unix socket. The result key must survive a
+legitimate restart. Keep it separate from all IAMS server and signing keys.
+
+The worker connects to PostgreSQL on loopback before confinement, verifies
+the lease fence, publication and grants and serves one bounded submission at
+a time. Its other two sockets carry submissions from the trusted authority
+and challenges from the JWT signer. Only supervision can read the active
+epoch, lease status and request counters. Preparing evidence precedes the
+network round. A release requires a second independent check of the stored
+statement, input, output, digest, votes and current state, including on retry.
+Expiry or loss of a channel requires a new supervised launch.
+
 ### Separate PostgreSQL privileges
 
 The test owner provisions two temporary, non-inheriting logins. The
@@ -112,7 +130,7 @@ controls. Production activation remains unavailable.
 
 Set `IAMS_TEST_DATABASE_URL` to a disposable PostgreSQL 16 database with schema
 creation privileges. The general grant suite also needs permission to create
-a temporary NOLOGIN role. Run the OIDC branch alone with the following command.
+temporary restricted roles. Run the OIDC branch alone with the following command.
 
 ```sh
 cargo test -p iams-server --locked --test quorum -- --oidc

@@ -11,9 +11,11 @@ pub(super) async fn current(
     schema: &str,
     view: &Issuance,
     a: &Attestation,
+    window: &std::ops::Range<u64>,
     profile: Option<(&rights::Issuer, rights::Writer)>,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-    if !view.verified(a, SystemClock.now()) {
+    let now = SystemClock.now();
+    if !window.contains(&now) || !view.verified(a, now) {
         return Ok(None);
     }
     let p = &a.statement;
@@ -23,7 +25,13 @@ pub(super) async fn current(
     {
         return Ok(None);
     }
-    let Some((domain, ops)) = epoch::pinned(&mut tx, p.issued, p.expires).await? else {
+    let Some((domain, ops)) = epoch::pinned(
+        &mut tx,
+        p.issued.max(window.start),
+        p.expires.min(window.end),
+    )
+    .await?
+    else {
         return Ok(None);
     };
     if domain != view.domain || ops != view.operators {
@@ -78,14 +86,16 @@ async fn previous(
         Flow::Redeem(pair) | Flow::Refresh(pair) => pair,
     };
     let row = query(
-        "SELECT evidence,votes,completion FROM releases
+        "SELECT id,input,output,digest,evidence,votes,completion FROM releases
         WHERE output=$1 AND applied AND completion IS NOT NULL FOR SHARE",
     )
     .bind(p.input.as_slice())
     .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else { return Ok(false) };
-    let proof = Proof::read(&row)?;
+    let Some(proof) = Proof::read(&row)? else {
+        return Ok(false);
+    };
     let old = proof.statement();
     let now = SystemClock.now();
     if old.output != p.input

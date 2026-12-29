@@ -105,6 +105,7 @@ const ORDER: &[Privilege] = &[
 ];
 const STORE: &[Privilege] = &[
     ("releases", "id", "SELECT"),
+    ("releases", "input", "SELECT"),
     ("releases", "output", "SELECT"),
     ("releases", "digest", "SELECT"),
     ("releases", "evidence", "SELECT"),

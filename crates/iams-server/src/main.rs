@@ -425,6 +425,15 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Private OIDC ordering worker with a dedicated JWT signer channel.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    TokenOrderer {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Restricted grant worker for the independent ordering host.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -824,6 +833,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|_| "signer key creation failed".to_string())?;
             println!("{key}");
             Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::TokenOrderer { key, pin } => {
+            operators::quorum::order::tokens::process::run(&key, &pin)
+                .map_err(|_| "token ordering service stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::GrantOrderer { key, holds, pin } => {

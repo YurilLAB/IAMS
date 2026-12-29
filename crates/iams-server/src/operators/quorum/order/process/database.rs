@@ -1,11 +1,11 @@
-//! Grant writer and PostgreSQL 16 are colocated in this restricted
+//! Restricted workers and PostgreSQL 16 are colocated in this restricted
 //! profile. All other destinations are refused before connection.
 use super::*;
 use crate::operators::quorum::order::rights::Writer;
 use sqlx_postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{net::IpAddr, time::Duration};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
     pub address: IpAddr,
@@ -15,7 +15,10 @@ pub struct Database {
     pub writer: Writer,
 }
 impl Database {
-    pub(super) async fn open(&self, password: &str) -> io::Result<PgPool> {
+    pub(in crate::operators::quorum::order) async fn open(
+        &self,
+        password: &str,
+    ) -> io::Result<PgPool> {
         if !self.address.is_loopback()
             || self.port == 0
             || password.is_empty()
@@ -38,7 +41,7 @@ impl Database {
             .username(&self.writer.login)
             .password(password)
             .ssl_mode(PgSslMode::Disable)
-            .application_name("iams-grant-orderer");
+            .application_name("iams-quorum-worker");
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(2))

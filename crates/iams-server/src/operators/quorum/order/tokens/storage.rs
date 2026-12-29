@@ -139,12 +139,22 @@ pub struct Proof {
     completion: Ordered,
 }
 impl Proof {
-    pub(super) fn read(row: &PgRow) -> Result<Self, Error> {
-        Ok(Self {
-            evidence: row.try_get::<Json<Evidence>, _>("evidence")?.0,
+    pub(super) fn matches(row: &PgRow, p: &Statement) -> Result<bool, Error> {
+        Ok(row.try_get::<Vec<u8>, _>("id")? == p.id
+            && row.try_get::<Vec<u8>, _>("input")? == p.input
+            && row.try_get::<Vec<u8>, _>("output")? == p.output
+            && row.try_get::<Vec<u8>, _>("digest")? == p.ballot().digest)
+    }
+    pub(super) fn read(row: &PgRow) -> Result<Option<Self>, Error> {
+        let evidence = row.try_get::<Json<Evidence>, _>("evidence")?.0;
+        if !Self::matches(row, evidence.statement())? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            evidence,
             votes: row.try_get::<Json<Vec<Vote>>, _>("votes")?.0,
             completion: row.try_get::<Json<Ordered>, _>("completion")?.0,
-        })
+        }))
     }
     pub fn statement(&self) -> &Statement {
         self.evidence.statement()
@@ -171,6 +181,7 @@ pub struct Storage {
     schema: String,
     view: Issuance,
     rights: Option<rights::Issuer>,
+    pub(super) window: std::ops::Range<u64>,
 }
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -184,6 +195,7 @@ impl Storage {
             schema,
             view,
             rights: None,
+            window: 0..u64::MAX,
         }
     }
     pub fn restricted(mut self, roles: rights::Issuer) -> Self {
@@ -193,6 +205,9 @@ impl Storage {
     /// The Porter independently validates this against its own pinned view.
     /// The returned proof alone cannot cause a write.
     pub async fn decision(&self, entry: Entry<'_>) -> Result<Option<Proof>, Unavailable> {
+        if !self.window.contains(&SystemClock.now()) {
+            return Ok(None);
+        }
         let Some(id) = entry.hash() else {
             return Ok(None);
         };
@@ -207,12 +222,13 @@ impl Storage {
         {
             return Ok(None);
         }
-        let row=query("SELECT evidence,votes,completion FROM releases WHERE output=$1 AND completion IS NOT NULL")
+        let row=query("SELECT id,input,output,digest,evidence,votes,completion FROM releases WHERE output=$1 AND completion IS NOT NULL")
             .bind(id.as_slice()).fetch_optional(&mut *tx).await.map_err(|_|Unavailable)?;
         tx.commit().await.map_err(|_| Unavailable)?;
         row.as_ref()
             .map(Proof::read)
             .transpose()
+            .map(Option::flatten)
             .map_err(|_| Unavailable)
     }
     pub async fn store(&self, entry: Entry<'_>, proof: &Proof) -> Result<bool, Unavailable> {
@@ -235,6 +251,7 @@ impl Storage {
             &self.schema,
             &self.view,
             &proof.evidence.factors,
+            &self.window,
             self.rights.as_ref().map(|r| (r, r.credentials())),
         )
         .await?
@@ -242,7 +259,7 @@ impl Storage {
             return Ok(false);
         };
         let row = query(
-            "SELECT evidence,votes,completion,applied FROM releases
+            "SELECT id,input,output,digest,evidence,votes,completion,applied FROM releases
             WHERE id=$1 AND digest=$2 AND output=$3 AND completion IS NOT NULL FOR UPDATE",
         )
         .bind(p.id.as_slice())
@@ -251,7 +268,9 @@ impl Storage {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(false) };
-        let current = Proof::read(&row)?;
+        let Some(current) = Proof::read(&row)? else {
+            return Ok(false);
+        };
         if current.completion != proof.completion
             || !current.permits(&self.view, entry, SystemClock.now())
         {
@@ -275,14 +294,20 @@ impl Storage {
                 AND clock_timestamp()<to_timestamp($2)",
             )
             .bind(p.id.as_slice())
-            .bind(p.expires as f64)
+            .bind(p.expires.min(self.window.end) as f64)
             .execute(&mut *tx)
             .await?;
             if applied.rows_affected() != 1 {
                 return Ok(false);
             }
         }
+        if !self.window.contains(&SystemClock.now())
+            || !proof.permits(&self.view, entry, SystemClock.now())
+        {
+            return Ok(false);
+        }
         tx.commit().await?;
-        Ok(p.current(SystemClock.now()))
+        let now = SystemClock.now();
+        Ok(self.window.contains(&now) && p.current(now))
     }
 }

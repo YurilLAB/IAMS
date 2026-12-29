@@ -1,0 +1,80 @@
+//! Fail-stop channels. One call in flight, no payloads on supervision, no
+//! credentials or configuration on the submission line.
+use super::*;
+use std::sync::Mutex;
+
+pub struct Control(Option<Wire>);
+impl std::fmt::Debug for Control {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Control").finish_non_exhaustive()
+    }
+}
+impl Control {
+    pub fn start(
+        socket: UnixStream,
+        plan: &Plan,
+        password: &str,
+        retry: &Digest,
+    ) -> io::Result<Self> {
+        if plan.retry != Some(sha256(retry))
+            || retry == &[0; 32]
+            || plan.database.writer != plan.roles.ordering()
+        {
+            return Err(invalid());
+        }
+        let mut line = Wire::new(socket)?;
+        line.send(&(plan, password, retry), MAX)?;
+        if !line.receive::<bool>(5)? {
+            return Err(invalid());
+        }
+        Ok(Self(Some(line)))
+    }
+
+    pub fn status(&mut self) -> io::Result<Status> {
+        let mut line = self.0.take().ok_or_else(invalid)?;
+        line.start();
+        line.send(&Command::Status, 32)?;
+        let reply = line.receive(512)?;
+        self.0 = Some(line);
+        Ok(reply)
+    }
+}
+
+pub struct Client(Mutex<Option<Wire>>);
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").finish_non_exhaustive()
+    }
+}
+impl Client {
+    pub fn new(socket: UnixStream) -> io::Result<Self> {
+        Ok(Self(Mutex::new(Some(Wire::new(socket)?))))
+    }
+    fn exchange<T: serde::de::DeserializeOwned + Serialize>(&self, command: Work) -> io::Result<T> {
+        let mut slot = self.0.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut line = slot.take().ok_or_else(invalid)?;
+        line.start();
+        line.send(&command, MAX)?;
+        let reply = line.receive(MAX)?;
+        *slot = Some(line);
+        Ok(reply)
+    }
+    pub fn prepare(&self, factors: Attestation) -> io::Result<Option<Evidence>> {
+        self.exchange(Work::Prepare(Box::new(factors)))
+    }
+    pub fn release(
+        &self,
+        e: &Evidence,
+        votes: &[Vote],
+        bodies: Option<&Bodies>,
+    ) -> io::Result<Option<Authorized>> {
+        if votes.len() > 5 {
+            return Err(invalid());
+        }
+        self.exchange(Work::Release(
+            Box::new(e.clone()),
+            votes.to_vec(),
+            bodies.cloned(),
+        ))
+    }
+}

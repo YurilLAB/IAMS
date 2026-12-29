@@ -1,6 +1,8 @@
 //! Independent OIDC work register. A committed reservation consumes one
 //! input. The orderer never waits for votes under a database lock. A bounded
 //! synchronous exchange with the exclusive signer occurs only after ordering.
+#[cfg(target_os = "linux")]
+pub mod process;
 mod state;
 mod storage;
 use super::*;
@@ -32,6 +34,7 @@ pub struct TokenOrder<'a> {
     seal: &'a SealKey,
     signer: &'a dyn TokenSigner,
     rights: Option<rights::Issuer>,
+    window: std::ops::Range<u64>,
 }
 impl std::fmt::Debug for TokenOrder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,6 +64,7 @@ impl<'a> TokenOrder<'a> {
             seal,
             signer,
             rights: None,
+            window: 0..u64::MAX,
         }
     }
     pub fn restricted(mut self, roles: rights::Issuer) -> Self {
@@ -81,6 +85,7 @@ impl<'a> TokenOrder<'a> {
             self.schema,
             self.view,
             a,
+            &self.window,
             self.rights.as_ref().map(|r| (r, r.ordering())),
         )
         .await
@@ -120,7 +125,13 @@ impl<'a> TokenOrder<'a> {
             }
             .await;
             match result {
-                Ok(true) => return Ok(Evidence::certify(factors, SystemClock.now(), self.key)),
+                Ok(true) => {
+                    let now = SystemClock.now();
+                    if !self.window.contains(&now) || !self.view.verified(&factors, now) {
+                        return Ok(None);
+                    }
+                    return Ok(Evidence::certify(factors, now, self.key));
+                }
                 Ok(false) => return Ok(None),
                 Err(e) if serialization_failure(&e) => continue,
                 Err(_) => return Err(Unavailable),
@@ -160,7 +171,7 @@ impl<'a> TokenOrder<'a> {
             return Ok(Phase::Denied);
         };
         let digest = p.ballot().digest;
-        let row=query("SELECT digest,completion,encrypted,votes,reservation FROM releases WHERE id=$1 FOR UPDATE")
+        let row=query("SELECT id,input,output,digest,evidence,completion,encrypted,votes,reservation FROM releases WHERE id=$1 FOR UPDATE")
             .bind(p.id.as_slice()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             if !epoch::consume(&mut tx, p.id.as_slice()).await? {
@@ -168,7 +179,8 @@ impl<'a> TokenOrder<'a> {
             }
             let selected = query(
                 "INSERT INTO releases(id,input,output,digest,evidence,votes)
-                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                SELECT $1,$2,$3,$4,$5,$6 WHERE clock_timestamp()>=to_timestamp($7)
+                    AND clock_timestamp()<to_timestamp($8) ON CONFLICT DO NOTHING",
             )
             .bind(p.id.as_slice())
             .bind(p.input.as_slice())
@@ -176,15 +188,27 @@ impl<'a> TokenOrder<'a> {
             .bind(digest.as_slice())
             .bind(Json(e))
             .bind(Json(votes))
+            .bind(p.issued.max(self.window.start) as f64)
+            .bind(p.expires.min(self.window.end) as f64)
             .execute(&mut *tx)
             .await?;
-            if selected.rows_affected() != 1 {
+            let now = SystemClock.now();
+            if selected.rows_affected() != 1
+                || !self.window.contains(&now)
+                || !self.view.permits(e, votes, now)
+            {
                 return Ok(Phase::Denied);
             }
             tx.commit().await?;
             return Ok(Phase::Selected);
         };
-        if row.try_get::<Vec<u8>, _>("digest")? != digest {
+        // Check the stored evidence as well as the incoming retry. The
+        // authority can be reattested, but the statement cannot change.
+        let original = row.try_get::<Json<Evidence>, _>("evidence")?.0;
+        if !Proof::matches(&row, p)?
+            || original.statement() != p
+            || !self.view.accepts(&original, SystemClock.now())
+        {
             return Ok(Phase::Denied);
         }
         let votes = row.try_get::<Json<Vec<Vote>>, _>("votes")?.0;
@@ -235,7 +259,8 @@ impl<'a> TokenOrder<'a> {
             }
             _ => false,
         };
-        if !exact || !done.permits(domain, &self.view.roster, p, now) {
+        if !self.window.contains(&now) || !exact || !done.permits(domain, &self.view.roster, p, now)
+        {
             return Ok(Phase::Denied);
         }
         if !completed {
@@ -255,7 +280,7 @@ impl<'a> TokenOrder<'a> {
             .bind(Json(&done.completion))
             .bind(encrypted)
             .bind(reservation.map(Json))
-            .bind(p.expires as f64)
+            .bind(p.expires.min(self.window.end) as f64)
             .execute(&mut *tx)
             .await?;
             if result.rows_affected() != 1 {
@@ -263,7 +288,8 @@ impl<'a> TokenOrder<'a> {
             }
         }
         tx.commit().await?;
-        if !p.current(SystemClock.now()) {
+        let now = SystemClock.now();
+        if !self.window.contains(&now) || !p.current(now) {
             return Ok(Phase::Denied);
         }
         Ok(Phase::Released(Box::new(done)))
@@ -284,7 +310,7 @@ impl<'a> TokenOrder<'a> {
                 b,
                 Box::new(|challenge| {
                     let at = SystemClock.now();
-                    if !self.view.permits(e, &votes, at) {
+                    if !self.window.contains(&at) || !self.view.permits(e, &votes, at) {
                         return None;
                     }
                     let r = Ordered::reserve(self.key, p, at, challenge)?;

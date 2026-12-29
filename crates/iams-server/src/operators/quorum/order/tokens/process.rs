@@ -1,0 +1,223 @@
+//! Private PostgreSQL worker for the signed OIDC profile. The three
+//! inherited sockets carry signer challenges, submissions and supervision,
+//! respectively. The separate credential writer never gets the signing
+//! channel, the decision key or the key for encrypted retry results.
+mod client;
+use super::{Attestation, Authorized, Bodies, Digest, Evidence, Issuance, SealKey, TokenOrder};
+use crate::{
+    confine::{self, Needs},
+    operators::quorum::{
+        fingerprint,
+        issuer::Policy,
+        membership::lease::Lease,
+        order::{
+            activation, epoch,
+            process::{Database, drive},
+            rights::Issuer,
+        },
+        signing,
+        wire::{MAX, Wire, channels, invalid},
+    },
+};
+pub use client::{Client, Control};
+use iams_core::{Clock, SystemClock};
+use iams_crypto::{Algorithm, VerifyingKey, b64, hash::sha256, keeper::vote::Vote};
+use serde::{Deserialize, Serialize};
+use sqlx_postgres::PgPool;
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub database: Database,
+    pub roles: Issuer,
+    pub signer: Vec<u8>,
+    pub root: Digest,
+    pub startup: Digest,
+    pub lease: Lease,
+    pub policy: Policy,
+    /// Fingerprint of a separately provisioned, stable random key. Absent
+    /// for the credential writer. Never the deployment encryption key.
+    pub retry: Option<Digest>,
+}
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan").finish_non_exhaustive()
+    }
+}
+impl Plan {
+    pub fn pin(&self) -> Option<String> {
+        Some(b64::encode(fingerprint(&("iams oidc worker v1", self))?))
+    }
+    fn view(&self, now: u64) -> Option<Issuance> {
+        let last = self.lease.history.last()?;
+        let domain = &last.certificate.transition.to;
+        let expected = if self.retry.is_some() {
+            self.roles.ordering()
+        } else {
+            self.roles.credentials()
+        };
+        if self.database.writer != expected
+            || sha256(&self.signer) != domain.executor
+            || !self
+                .lease
+                .active(self.root, domain, &last.recorded, self.lease.challenge, now)
+        {
+            return None;
+        }
+        Issuance::new(domain.clone(), last.recorded.clone(), self.policy.clone())
+    }
+    async fn check(&self, pool: &PgPool, view: &Issuance) -> Option<()> {
+        let db = &self.database;
+        let mut tx = epoch::transaction(pool, &db.schema).await.ok()?;
+        let (domain, ops) = epoch::pinned(&mut tx, self.lease.issued, self.lease.until)
+            .await
+            .ok()??;
+        if domain != view.domain
+            || ops != view.operators
+            || !self
+                .roles
+                .check(&mut tx, &db.schema, db.writer.clone())
+                .await
+                .ok()?
+        {
+            return None;
+        }
+        activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
+        tx.commit().await.ok()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+    pub epoch: u64,
+    pub lease_current: bool,
+    pub prepared: u64,
+    /// Includes synchronous replies to authorized retries.
+    pub released: u64,
+    pub denied: u64,
+}
+#[derive(Default)]
+struct Counts {
+    prepared: AtomicU64,
+    released: AtomicU64,
+    denied: AtomicU64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Command {
+    Status,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Work {
+    Prepare(Box<Attestation>),
+    Release(Box<Evidence>, Vec<Vote>, Option<Bodies>),
+}
+
+fn control(mut line: Wire, counts: &Counts, lease: &Lease, epoch: u64) -> io::Result<()> {
+    while let Some(Command::Status) = line.accept(32)? {
+        line.send(
+            &Status {
+                epoch,
+                lease_current: (lease.issued..lease.until).contains(&SystemClock.now()),
+                prepared: counts.prepared.load(Ordering::Relaxed),
+                released: counts.released.load(Ordering::Relaxed),
+                denied: counts.denied.load(Ordering::Relaxed),
+            },
+            512,
+        )?;
+    }
+    Ok(())
+}
+
+fn serve(
+    rt: &tokio::runtime::Handle,
+    mut work: Wire,
+    order: &TokenOrder<'_>,
+    counts: &Counts,
+) -> io::Result<()> {
+    while let Some(message) = work.accept::<Work>(MAX)? {
+        let (sent, success) = match message {
+            Work::Prepare(factors) => {
+                let proof = rt
+                    .block_on(order.prepare(*factors))
+                    .map_err(|_| invalid())?;
+                work.send(&proof, MAX)?;
+                (proof.is_some(), &counts.prepared)
+            }
+            Work::Release(e, votes, bodies) => {
+                if votes.len() > 5 {
+                    return Err(invalid());
+                }
+                let authorized = rt
+                    .block_on(order.release(&e, &votes, bodies.as_ref()))
+                    .map_err(|_| invalid())?;
+                work.send(&authorized, MAX)?;
+                (authorized.is_some(), &counts.released)
+            }
+        };
+        let counter = if sent { success } else { &counts.denied };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub fn run(key: &Path, pin: &str) -> io::Result<()> {
+    let _ = rustix::thread::set_name(c"iams-q-tokens");
+    let (signing, stop_work, stop_control) = channels()?;
+    let (_lock, key) = signing::order_key(key)?;
+    let work = Wire::new(stop_work.try_clone()?)?;
+    let mut supervisor = Wire::new(stop_control.try_clone()?)?;
+    let (plan, password, seed): (Plan, String, Vec<u8>) = supervisor.receive(MAX)?;
+    let (password, seed) = (Zeroizing::new(password), Zeroizing::new(seed));
+    if plan.pin().as_deref() != Some(pin)
+        || plan.retry != Some(sha256(&*seed))
+        || seed.as_slice() == [0; 32]
+    {
+        return Err(invalid());
+    }
+    let seal = SealKey::new(seed.as_slice().try_into().map_err(|_| invalid())?);
+    drop(seed);
+    let view = plan.view(SystemClock.now()).ok_or_else(invalid)?;
+    if key.verifying_key().to_bytes() != view.domain.ordering {
+        return Err(invalid());
+    }
+    let public = VerifyingKey::from_bytes(Algorithm::EdDSA, &plan.signer).map_err(|_| invalid())?;
+    let signer = signing::Channel::new(signing, public)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = runtime.block_on(plan.database.open(&password))?;
+    drop(password);
+    let protected = confine::confine(&Needs::of_server()).map_err(|_| invalid())?;
+    if !protected.gaps().is_empty() {
+        return Err(invalid());
+    }
+    runtime
+        .block_on(plan.check(&pool, &view))
+        .ok_or_else(invalid)?;
+    let mut order = TokenOrder::new(&pool, &plan.database.schema, &view, &key, &seal, &signer)
+        .restricted(plan.roles);
+    order.window = plan.lease.issued..plan.lease.until;
+    let counts = Counts::default();
+    supervisor.send(&true, 5)?;
+    std::thread::scope(|scope| {
+        let monitor = scope.spawn(|| {
+            let result = control(supervisor, &counts, &plan.lease, view.domain.epoch);
+            let _ = stop_work.shutdown(std::net::Shutdown::Both);
+            result
+        });
+        let result = drive(&runtime, |rt| serve(rt, work, &order, &counts));
+        let _ = stop_control.shutdown(std::net::Shutdown::Both);
+        monitor.join().map_err(|_| invalid())??;
+        result
+    })
+}

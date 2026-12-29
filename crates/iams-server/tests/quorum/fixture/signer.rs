@@ -81,13 +81,15 @@ impl Signer {
         )
         .unwrap()
     }
-    pub fn install(&self, lease: &Lease, key: &SigningKey, material: Material) {
+    pub fn install(&self, lease: &Lease, key: &SigningKey, material: Material) -> UnixStream {
         let mut active = self.active.lock().unwrap();
         assert!(active.is_none());
         let (child, launch, line) = self.start_child(lease, lease.history[0].pin().unwrap());
         let proof = Self::current(lease, key, &launch);
         launch.install(&proof, &material).unwrap();
+        let endpoint = line.try_clone().unwrap();
         *active = Some((child, Channel::new(line, self.public.clone()).unwrap()));
+        endpoint
     }
     pub fn remote(&self, site: &Site, key: &SigningKey) -> (Child, UnixStream) {
         let lease = &site.lease;
