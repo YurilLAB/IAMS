@@ -1,6 +1,8 @@
 # ADR 1 · Per-action keeper approval
 
-Experimental, limited to an isolated grant service. Baseline b5279d9. The existing operator-approved
+Experimental. The isolated grant service and [OIDC fixture](QUORUM-OIDC.md)
+use separate installations. Service-wide activation is unavailable. The baseline
+is b5279d9. The existing operator-approved
 keeper list authenticates peer messages. It cannot authorize an action. Keep that
 admission check and the existing run marks, alarms, MFA, tenant RBAC, device and
 operator checks. Unknown effects are denied in the proposed mode.

@@ -164,14 +164,23 @@ impl Site {
         keys: &[KeeperSecret; 5],
         executor: [u8; 32],
         key: &iams_crypto::SigningKey,
+        lease_seconds: u64,
     ) -> Self {
-        Self::new_on(keys, executor, key, crate::common::default_store().await).await
+        Self::new_on(
+            keys,
+            executor,
+            key,
+            crate::common::default_store().await,
+            lease_seconds,
+        )
+        .await
     }
     async fn new_on(
         keys: &[KeeperSecret; 5],
         executor: [u8; 32],
         key: &iams_crypto::SigningKey,
         raw: std::sync::Arc<dyn iams_core::Store>,
+        lease_seconds: u64,
     ) -> Self {
         let operator = OperatorSecret::generate();
         let public = keys.each_ref().map(KeeperSecret::public);
@@ -218,7 +227,7 @@ impl Site {
             },
             key,
             *random::bytes(),
-            now + 14,
+            now + lease_seconds,
         )
         .unwrap();
         let snapshot = Snapshot::attest(key, &domain, &user, access.clone(), now).unwrap();
@@ -643,6 +652,7 @@ pub fn run() {
         &keys,
         sha256(signer.public.to_bytes()),
         &order_key,
+        14, // Exercise a real lease expiry before the grant proposal expires.
     ));
     refuse_bad_provisioning(dir.path(), &site, &keys[0]);
     let mut second = site.access.clone();

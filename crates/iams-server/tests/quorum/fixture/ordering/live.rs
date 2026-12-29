@@ -204,7 +204,9 @@ async fn fresh(url: &str, split: bool) {
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
     let key = SigningKey::generate(Algorithm::EdDSA);
     let signer = Signer::start();
-    let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key).await;
+    // Cold startup, negative boot checks and the live retry all use one
+    // signed proposal. Cover its full window, even on a busy runner.
+    let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key, 30).await;
     let dir = tempfile::tempdir().unwrap();
     let peers = std::array::from_fn(|i| {
         let path = dir.path().join(i.to_string());
@@ -248,6 +250,7 @@ async fn fresh(url: &str, split: bool) {
     assert_eq!(links.network.counts().denied, 0);
     for reachable in [2, 3, 5] {
         links.faults.reachable(reachable);
+        let started = std::time::Instant::now();
         let status = submit().await;
         let checkpoint = gate.supervisor.status().unwrap();
         assert_eq!(checkpoint.alarms, 1);
@@ -256,7 +259,10 @@ async fn fresh(url: &str, split: bool) {
             (0, 0, 0) => None,
             (1, 0, 0) => Some(Outcome::Committed),
             (1, 1, 0) => Some(Outcome::Recorded),
-            other => panic!("unexpected ordering counters {other:?}"),
+            other => panic!(
+                "unexpected ordering counters {other:?}, split={split}, reachable={reachable}, lease_current={}",
+                ordered.lease_current
+            ),
         };
         assert_eq!(checkpoint.submissions, ordered.commits + ordered.recorded);
         let user = store.user(site.user.id).await.unwrap().unwrap();
@@ -275,7 +281,14 @@ async fn fresh(url: &str, split: bool) {
             .unwrap();
             assert_eq!(row.get::<i64, _>("n"), 0);
         } else {
-            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(
+                status,
+                StatusCode::NO_CONTENT,
+                "split={split}, reachable={reachable}, elapsed={:?}, age_s={}, collector={:?}, porter={checkpoint:?}, orderer={ordered:?}",
+                started.elapsed(),
+                SystemClock.now().saturating_sub(site.lease.issued),
+                links.network.counts()
+            );
             assert_eq!(
                 result,
                 Some(if reachable == 3 {
@@ -387,7 +400,7 @@ pub(in crate::fixture) async fn measure(
     let executor = signer
         .as_ref()
         .map_or([2; 32], |s| sha256(s.public.to_bytes()));
-    let site = Site::new_on(&keys, executor, &key, Arc::new(auth.clone())).await;
+    let site = Site::new_on(&keys, executor, &key, Arc::new(auth.clone()), 14).await;
     let observation = if let Some(signer) = signer.take() {
         let dir = tempfile::tempdir().unwrap();
         let peers = std::array::from_fn(|i| {
