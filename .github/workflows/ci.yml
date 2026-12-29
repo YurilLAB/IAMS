@@ -151,22 +151,25 @@ jobs:
       - *cache
       - name: Confirm PostgreSQL 16 over TCP and Unix sockets and verify the restricted role
         run: python3 scripts/ci/evidence.py postgres-socket cargo test -p iams-store-postgres --test conformance --locked
-      - name: Run the release scanner, five voters and PostgreSQL executors
-        run: python3 -B scripts/ci/release.py --exercise postgres
-      # Check the service user separately from the root suite's low-privilege
-      # child. A working socket for the test harness does not prove either.
-      - name: Verify socket sign-in as the runner
+      # Put both socket clients next to the database. The independent
+      # privileged host suite below continues to use the published TCP port.
+      - name: Verify local socket sign-in as an ordinary user
         if: ${{ !cancelled() }}
-        run: |
-          uname -r
-          stat -c 'PostgreSQL %F %a %u:%g' "$IAMS_TEST_PG_SOCKET" "$IAMS_TEST_PG_SOCKET/.s.PGSQL.5432"
-          python3 scripts/ci/evidence.py postgres-login cargo test -p iams-server --test isolation --locked \
-            a_database_on_this_machine_is_reached_through_its_socket -- --exact
+        env: &local-postgres
+          IAMS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: python3 -B scripts/ci/evidence.py postgres-login python3 -B scripts/ci/pg_socket.py ordinary
+      - name: Verify local socket sign-in with an unprivileged child of the root harness
+        if: ${{ !cancelled() }}
+        env: *local-postgres
+        run: python3 -B scripts/ci/evidence.py postgres-child python3 -B scripts/ci/pg_socket.py privileged
+      - name: Run the release scanner, five voters and PostgreSQL executors
+        if: ${{ !cancelled() }}
+        run: python3 -B scripts/ci/release.py --exercise postgres
       - name: Verify privileged isolation paths on the same PostgreSQL server
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/evidence.py root-postgres cargo test -p iams-server --test isolation --locked
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,IAMS_TEST_PG_SOCKET,RUST_TEST_THREADS,CI
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,RUST_TEST_THREADS,CI
 
   coverage:
     name: Rust line coverage

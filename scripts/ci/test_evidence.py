@@ -119,7 +119,7 @@ sys.exit(int(sys.argv[1]))
         for profile, socket_checks in [
             ("postgres-socket", {"pg-unix-socket"}),
             ("postgres-login", {"pg-socket-psql", "pg-socket-sign-in"}),
-            ("root-postgres", {"pg-socket-psql", "pg-socket-application-user", "pg-socket-sign-in"}),
+            ("postgres-child", {"pg-socket-psql", "pg-socket-application-user", "pg-socket-sign-in"}),
         ]:
             expected = evidence.PROFILES[profile]
             for path in ["", "relative"]:
@@ -130,7 +130,7 @@ sys.exit(int(sys.argv[1]))
                 self.assertEqual(self.exercise(profile, expected - {marker}, **args), 1)
             self.assertEqual(self.exercise(profile, expected, **args), 0)
         self.assertNotIn("pg-socket-isolation", expected)
-        self.assertEqual(self.exercise("root-postgres", expected | {"pg-socket-isolation"}, **args), 0)
+        self.assertEqual(self.exercise("postgres-child", expected | {"pg-socket-isolation"}, **args), 0)
 
     def test_shared_database_and_application_dependencies_cannot_silently_skip(self):
         database = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}

@@ -59,10 +59,17 @@ The process job mounts the disposable server's socket directory and uses
 SCRAM authentication for local connections. It waits for the TCP listener
 to avoid the initialization server. The store test verifies a local
 connection in PostgreSQL's session view from a TCP connection and checks
-that both transports see the same committed data. CI checks a socket query
-and a real sign-in as the runner, then repeats under the privileged harness
-with IAMS running as a different ordinary account. Before launching the
-confined workers the harness verifies a query as that account too. If the kernel
+that both transports see the same committed data. CI requires two real
+socket sign-ins in the service's network namespace, first as an ordinary
+user and then under a root harness with IAMS running as a different ordinary
+account. The latter verifies a query as that account too. The driver takes
+both executables from Cargo, mounts them and the socket directory read-only
+in a fresh container using the service image, and returns evidence through
+a separate scratch directory. It shares no database files. The full
+privileged host suite runs independently over TCP. This verifies local
+socket use within the service environment. A confined process on the hosted
+runner connecting across the Docker boundary received a permission error.
+Cross-boundary application sign-in remains unverified. If the kernel
 permits unprivileged user namespaces, the additional `pg-socket-isolation`
 condition tests private mounts with and without Landlock.
 
@@ -212,6 +219,16 @@ password authentication over the socket.
 ```sh
 IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres-socket \
     cargo test -p iams-store-postgres --test conformance --locked
+```
+
+For a local Linux Docker service, set `IAMS_TEST_PG_CONTAINER` to its full ID
+and use the same internal and published port. Run the two application checks
+with the same URL and socket directory.
+
+```sh
+export IAMS_TEST_STORE=postgres
+python3 -B scripts/ci/evidence.py postgres-login python3 -B scripts/ci/pg_socket.py ordinary
+python3 -B scripts/ci/evidence.py postgres-child python3 -B scripts/ci/pg_socket.py privileged
 ```
 
 To reproduce coverage, leave the disposable URL set and unset

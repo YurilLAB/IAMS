@@ -37,7 +37,7 @@ OPTIONAL = {
     "postgres": {"landlock-services"},
     "root": {"unprivileged-mount-namespace"},
     "postgres-login": {"pg-socket-isolation"},
-    "root-postgres": {"pg-socket-isolation"},
+    "postgres-child": {"pg-socket-isolation"},
 }
 PROFILES = {
     "workspace": LOCAL,
@@ -48,13 +48,13 @@ PROFILES = {
     "postgres-store": STORE,
     "postgres-socket": STORE | {"pg-unix-socket"},
     "postgres-login": {"pg-socket-psql", "pg-socket-sign-in"},
+    "postgres-child": {"pg-socket-psql", "pg-socket-application-user", "pg-socket-sign-in"},
     "postgres": LOCAL | QUORUM | STORE | LANDLOCK | PG_CLUSTER | {
         "pg-oidc", "pg-http", "pg-backup", "pg-backup-peer", "pg-isolation",
     },
     "root-postgres": SCANNER | PG_CLUSTER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "root-split-separation",
-        "openssh-agent", "admin-js", "pg-isolation", "pg-socket-psql", "pg-socket-application-user",
-        "pg-socket-sign-in",
+        "openssh-agent", "admin-js", "pg-isolation",
     },
     "coverage": STORE | QUORUM | BASIC | {
         "pg-backup", "pg-backup-peer", "git-history", "coverage-scanner", "coverage-voters",
@@ -149,7 +149,7 @@ def run(profile, command, *, worker=None):
         raise ValueError("run this profile without PostgreSQL settings")
     if profile == "coverage" and env.get("IAMS_TEST_STORE"):
         raise ValueError("coverage runs protocol tests in memory and store tests on PostgreSQL")
-    if profile in {"postgres-socket", "postgres-login", "root-postgres"}:
+    if profile in {"postgres-socket", "postgres-login", "postgres-child"}:
         if not Path(env.get("IAMS_TEST_PG_SOCKET", "")).is_absolute():
             raise ValueError("IAMS_TEST_PG_SOCKET must name the absolute test socket directory")
     if "pg-version" in required:
