@@ -3,13 +3,14 @@
 pub mod collect;
 mod evidence;
 pub mod holds;
+pub mod issuer;
 pub mod membership;
 pub mod order;
 #[cfg(target_os = "linux")]
 pub mod private;
 mod question;
 use question::Action;
-pub use question::Question;
+pub use question::{Context, Question};
 pub mod receipt;
 pub mod revoke;
 pub use evidence::{Access, Snapshot};
@@ -394,13 +395,22 @@ impl Voter {
     /// A failed durable write poisons this instance. Expired locks do not
     /// block new proposals, but their IDs remain consumed.
     pub fn decide(&mut self, view: &View, r: &Request, now: u64) -> io::Result<Option<Vote>> {
-        self.answer(view, &Question::Grant(Box::new(r.clone())), now)
+        self.answer(
+            Context::Grants(view),
+            &Question::Grant(Box::new(r.clone())),
+            now,
+        )
     }
 
-    pub fn answer(&mut self, view: &View, r: &Question, now: u64) -> io::Result<Option<Vote>> {
+    pub fn answer(
+        &mut self,
+        view: Context<'_>,
+        r: &Question,
+        now: u64,
+    ) -> io::Result<Option<Vote>> {
         if !self.healthy
             || self.head.as_ref().is_some_and(|c| c.at > now)
-            || !view.roster.contains(&self.key.public())
+            || !view.roster().contains(&self.key.public())
             || !r.accepts(view, now)
         {
             return Ok(None);

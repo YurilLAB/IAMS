@@ -96,6 +96,14 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
 
 /// A bounded approval fixture shares real process clocks.
 pub async fn setup_at(start: u64, customise: impl FnOnce(AppState) -> AppState) -> T {
+    setup_on(start, default_store().await, customise).await
+}
+
+pub async fn setup_on(
+    start: u64,
+    raw: Arc<dyn Store>,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
     let clock = Arc::new(ManualClock::new(start));
     let audit = Arc::new(MemorySink::default());
     let config = ProviderConfig {
@@ -114,7 +122,6 @@ pub async fn setup_at(start: u64, customise: impl FnOnce(AppState) -> AppState) 
     let hasher = PasswordHasher::insecure_fast_for_tests();
     let log = audit_log(&audit);
     let setup = authority_of(&keys, &config, &clock, &log);
-    let raw = default_store().await;
     let store = guarded(&raw, &setup, &clock, &log);
     let tenant = Tenant {
         id: TenantId::generate(),
@@ -240,7 +247,7 @@ pub fn restarted(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
 }
 
 /// It goes on after what is in there.
-fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
+pub(crate) fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
     let last = sink.records().last().cloned();
     Arc::new(
         AuditLog::new(AUDIT_KEY, Box::new(sink.clone()), last.as_ref())
@@ -250,7 +257,7 @@ fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
     )
 }
 
-fn authority_of(
+pub(crate) fn authority_of(
     keys: &Arc<KeyRing>,
     config: &ProviderConfig,
     clock: &Arc<ManualClock>,
@@ -295,6 +302,26 @@ fn instance(
     customise: impl FnOnce(AppState) -> AppState,
 ) -> T {
     let authority = authority_of(&keys, &config, &clock, &log);
+    instance_with(
+        (raw, clock, keys),
+        (tenant, secret),
+        (audit, log),
+        config,
+        setup,
+        authority,
+        customise,
+    )
+}
+
+pub(crate) fn instance_with(
+    (raw, clock, keys): (Arc<dyn Store>, Arc<ManualClock>, Arc<KeyRing>),
+    (tenant, secret): (TenantId, String),
+    (audit, log): (Arc<MemorySink>, Arc<AuditLog>),
+    config: ProviderConfig,
+    setup: LocalAuthority,
+    authority: LocalAuthority,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
     let authority = Arc::new(authority.with_history(&audit.records()));
     let store = guarded(&raw, &authority, &clock, &log);
     let provider = Provider {

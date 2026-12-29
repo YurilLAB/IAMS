@@ -67,18 +67,21 @@ pub(super) fn run() {
 }
 
 pub(super) struct Signer {
-    child: Child,
-    line: Mutex<UnixStream>,
+    pub(super) child: Child,
+    pub(super) line: Mutex<UnixStream>,
     pub public: VerifyingKey,
 }
 impl Signer {
     pub fn start() -> Self {
+        Self::with_mode("--signer")
+    }
+    pub(super) fn with_mode(mode: &str) -> Self {
         let (mut line, other) = UnixStream::pair().unwrap();
         line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         line.set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
-            .arg("--signer")
+            .arg(mode)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(OwnedFd::from(other))

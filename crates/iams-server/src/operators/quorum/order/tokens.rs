@@ -1,0 +1,264 @@
+//! Independent OIDC work register. A committed reservation consumes one
+//! input. The orderer never waits for votes under a database lock. A bounded
+//! synchronous exchange with the exclusive signer occurs only after ordering.
+mod state;
+use super::*;
+use crate::operators::quorum::issuer::{Evidence, Issuance};
+use iams_crypto::SealKey;
+use iams_oidc::authority::release::{
+    Attestation, Authorized, Bodies, Digest, Flow, Ordered, Signed, Statement,
+};
+use zeroize::Zeroizing;
+
+pub type Reservation<'a> = Box<dyn FnOnce(Digest) -> Option<Ordered> + Send + 'a>;
+pub trait TokenSigner: Send + Sync {
+    fn public(&self) -> &VerifyingKey;
+    fn sign(
+        &self,
+        e: &Evidence,
+        votes: &[Vote],
+        bodies: &Bodies,
+        reserve: Reservation<'_>,
+    ) -> Option<(Signed, Ordered)>;
+}
+
+pub struct TokenOrder<'a> {
+    pool: &'a PgPool,
+    schema: &'a str,
+    view: &'a Issuance,
+    key: &'a SigningKey,
+    seal: &'a SealKey,
+    signer: &'a dyn TokenSigner,
+}
+impl std::fmt::Debug for TokenOrder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenOrder").finish_non_exhaustive()
+    }
+}
+enum Phase {
+    Selected,
+    Denied,
+    Released(Box<Authorized>),
+}
+
+impl<'a> TokenOrder<'a> {
+    pub fn new(
+        pool: &'a PgPool,
+        schema: &'a str,
+        view: &'a Issuance,
+        key: &'a SigningKey,
+        seal: &'a SealKey,
+        signer: &'a dyn TokenSigner,
+    ) -> Self {
+        Self {
+            pool,
+            schema,
+            view,
+            key,
+            seal,
+            signer,
+        }
+    }
+    /// Attest only to a statement that an independent credential verifier
+    /// has signed and that the current database records still support.
+    pub async fn prepare(&self, factors: Attestation) -> Result<Option<Evidence>, Unavailable> {
+        for _ in 0..6 {
+            let result = async {
+                let Some(tx) = state::current(self, &factors).await? else {
+                    return Ok(false);
+                };
+                tx.commit().await?;
+                Ok(true)
+            }
+            .await;
+            match result {
+                Ok(true) => return Ok(Evidence::certify(factors, SystemClock.now(), self.key)),
+                Ok(false) => return Ok(None),
+                Err(e) if serialization_failure(&e) => continue,
+                Err(_) => return Err(Unavailable),
+            }
+        }
+        Err(Unavailable)
+    }
+    pub async fn release(
+        &self,
+        e: &Evidence,
+        votes: &[Vote],
+        bodies: Option<&Bodies>,
+    ) -> Result<Option<Authorized>, Unavailable> {
+        for _ in 0..6 {
+            match self.attempt(e, votes, bodies).await {
+                Ok(Phase::Selected) => continue,
+                Ok(Phase::Denied) => return Ok(None),
+                Ok(Phase::Released(done)) => return Ok(Some(*done)),
+                Err(err) if serialization_failure(&err) => continue,
+                Err(_) => return Err(Unavailable),
+            }
+        }
+        Err(Unavailable)
+    }
+
+    async fn attempt(
+        &self,
+        e: &Evidence,
+        votes: &[Vote],
+        bodies: Option<&Bodies>,
+    ) -> Result<Phase, Error> {
+        let p = e.statement();
+        if !self.view.permits(e, votes, SystemClock.now()) || !self.view.exact(p, bodies) {
+            return Ok(Phase::Denied);
+        }
+        let Some(mut tx) = state::current(self, &e.factors).await? else {
+            return Ok(Phase::Denied);
+        };
+        let digest = p.ballot().digest;
+        let row=query("SELECT digest,completion,encrypted,votes,reservation FROM releases WHERE id=$1 FOR UPDATE")
+            .bind(p.id.as_slice()).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
+            if !epoch::consume(&mut tx, p.id.as_slice()).await? {
+                return Ok(Phase::Denied);
+            }
+            let selected = query(
+                "INSERT INTO releases(id,input,output,digest,evidence,votes)
+                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+            )
+            .bind(p.id.as_slice())
+            .bind(p.input.as_slice())
+            .bind(p.output.as_slice())
+            .bind(digest.as_slice())
+            .bind(Json(e))
+            .bind(Json(votes))
+            .execute(&mut *tx)
+            .await?;
+            if selected.rows_affected() != 1 {
+                return Ok(Phase::Denied);
+            }
+            tx.commit().await?;
+            return Ok(Phase::Selected);
+        };
+        if row.try_get::<Vec<u8>, _>("digest")? != digest {
+            return Ok(Phase::Denied);
+        }
+        let votes = row.try_get::<Json<Vec<Vote>>, _>("votes")?.0;
+        if !self.view.permits(e, &votes, SystemClock.now()) {
+            return Ok(Phase::Denied);
+        }
+        let context = [b"iams ordered jwt result v1\0".as_slice(), &digest].concat();
+        let prior = row.try_get::<Option<Json<Ordered>>, _>("completion")?;
+        let completed = prior.is_some();
+        let (done, reservation) = if let Some(Json(completion)) = prior {
+            let tokens = match row.try_get::<Option<String>, _>("encrypted")? {
+                Some(cipher) => {
+                    let Ok(plaintext) = self.seal.open(&context, &cipher) else {
+                        return Ok(Phase::Denied);
+                    };
+                    let Ok(pair) = serde_json::from_slice(&plaintext) else {
+                        return Ok(Phase::Denied);
+                    };
+                    Some(pair)
+                }
+                None => None,
+            };
+            let receipt = row
+                .try_get::<Option<Json<Ordered>>, _>("reservation")?
+                .map(|r| r.0);
+            (
+                Authorized {
+                    votes,
+                    completion,
+                    tokens,
+                },
+                receipt,
+            )
+        } else {
+            let Some(output) = self.execute(e, votes, bodies) else {
+                return Ok(Phase::Denied);
+            };
+            output
+        };
+        let domain = &self.view.domain;
+        let now = SystemClock.now();
+        let exact = match (&done.tokens, bodies, &reservation) {
+            (None, None, None) => matches!(p.flow, Flow::Login { .. }),
+            (Some(s), Some(b), Some(o)) => {
+                s.matches(&SigningKey::held_elsewhere(self.signer.public().clone()), b)
+                    && o.reserved(domain, p, now, o.challenge)
+                    && o.at <= done.completion.at
+            }
+            _ => false,
+        };
+        if !exact || !done.permits(domain, &self.view.roster, p, now) {
+            return Ok(Phase::Denied);
+        }
+        if !completed {
+            let encrypted = if let Some(pair) = &done.tokens {
+                let Ok(bytes) = serde_json::to_vec(pair) else {
+                    return Ok(Phase::Denied);
+                };
+                Some(self.seal.seal(&context, &Zeroizing::new(bytes)))
+            } else {
+                None
+            };
+            let result = query(
+                "UPDATE releases SET completion=$2,encrypted=$3,reservation=$4
+                WHERE id=$1 AND completion IS NULL AND clock_timestamp()<to_timestamp($5)",
+            )
+            .bind(p.id.as_slice())
+            .bind(Json(&done.completion))
+            .bind(encrypted)
+            .bind(reservation.map(Json))
+            .bind(p.expires as f64)
+            .execute(&mut *tx)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Ok(Phase::Denied);
+            }
+        }
+        tx.commit().await?;
+        if !p.current(SystemClock.now()) {
+            return Ok(Phase::Denied);
+        }
+        Ok(Phase::Released(Box::new(done)))
+    }
+
+    fn execute(
+        &self,
+        e: &Evidence,
+        votes: Vec<Vote>,
+        bodies: Option<&Bodies>,
+    ) -> Option<(Authorized, Option<Ordered>)> {
+        let p = e.statement();
+        let mut sent = None;
+        let tokens = if let Some(b) = bodies {
+            let (pair, receipt) = self.signer.sign(
+                e,
+                &votes,
+                b,
+                Box::new(|challenge| {
+                    let at = SystemClock.now();
+                    if !self.view.permits(e, &votes, at) {
+                        return None;
+                    }
+                    let r = Ordered::reserve(self.key, p, at, challenge)?;
+                    sent = Some(r.clone());
+                    Some(r)
+                }),
+            )?;
+            if sent.as_ref() != Some(&receipt) {
+                return None;
+            }
+            Some(pair)
+        } else {
+            None
+        };
+        let completion = Ordered::complete(self.key, p, SystemClock.now(), tokens.as_ref())?;
+        Some((
+            Authorized {
+                votes,
+                completion,
+                tokens,
+            },
+            sent,
+        ))
+    }
+}

@@ -1,7 +1,11 @@
 //! Internal Linux voting-only process. Provisioning is a separate, trusted
 //! launch input. There is deliberately no command to replace the active
 //! snapshot over the vote socket and no access to normal server configuration.
-use super::{Domain, Operators, Snapshot, Voter, membership::Certificate};
+use super::{
+    Context, Domain, Operators, Snapshot, Voter,
+    issuer::{Issuance, Policy},
+    membership::Certificate,
+};
 use crate::{
     confine::{self, Needs},
     keystore,
@@ -27,11 +31,18 @@ use zeroize::Zeroizing;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub enum Facts {
+    Grant(Box<Snapshot>),
+    Issuer(Box<Policy>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Provision {
     pub domain: Domain,
     pub recorded: Operators,
     pub initial: Certificate,
-    pub facts: Snapshot,
+    pub facts: Facts,
     pub checkpoint: Option<Checkpoint>,
 }
 
@@ -101,12 +112,20 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     {
         return Err(refused());
     }
-    let view = input
-        .facts
-        .verify(&input.domain, &input.recorded, now)
-        .ok_or_else(refused)?;
     let voter = Voter::load_locked(key, file, input.checkpoint.as_ref())?;
-    votes::private(line, voter, &view)
+    match input.facts {
+        Facts::Grant(facts) => {
+            let view = facts
+                .verify(&input.domain, &input.recorded, now)
+                .ok_or_else(refused)?;
+            votes::private(line, voter, Context::Grants(&view))
+        }
+        Facts::Issuer(policy) => {
+            let issuer =
+                Issuance::new(input.domain, input.recorded, *policy).ok_or_else(refused)?;
+            votes::private(line, voter, Context::Issuer(&issuer))
+        }
+    }
 }
 
 #[cfg(test)]

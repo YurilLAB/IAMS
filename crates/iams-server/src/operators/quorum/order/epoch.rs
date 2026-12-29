@@ -3,7 +3,13 @@ use super::*;
 const CURRENT: &str = "SELECT domain, recorded FROM fence JOIN epochs USING(epoch) WHERE enabled";
 
 async fn begin(order: &Orderer<'_>) -> Result<Transaction<'static, Postgres>, Error> {
-    let mut tx = order.pool.begin().await?;
+    transaction(order.pool, order.schema).await
+}
+pub(super) async fn transaction(
+    pool: &PgPool,
+    schema: &str,
+) -> Result<Transaction<'static, Postgres>, Error> {
+    let mut tx = pool.begin().await?;
     query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         .execute(&mut *tx)
         .await?;
@@ -13,7 +19,7 @@ async fn begin(order: &Orderer<'_>) -> Result<Transaction<'static, Postgres>, Er
         "SELECT pg_catalog.set_config('search_path',
         pg_catalog.format('pg_catalog,%I,pg_temp', $1::text),true)",
     )
-    .bind(order.schema)
+    .bind(schema)
     .execute(&mut *tx)
     .await?;
     query("SET LOCAL statement_timeout='5s'")
@@ -85,21 +91,32 @@ pub(super) async fn fenced(
     expires: u64,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
     let mut tx = begin(order).await?;
+    let Some((domain, recorded)) = pinned(&mut tx, issued, expires).await? else {
+        return Ok(None);
+    };
+    if !order.owns(&domain) || !view.current(&domain, &recorded) {
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
+
+pub(super) async fn pinned(
+    tx: &mut Transaction<'_, Postgres>,
+    issued: u64,
+    expires: u64,
+) -> Result<Option<(Domain, Operators)>, Error> {
     let row = query(&format!(
         "{CURRENT} AND clock_timestamp()>=to_timestamp($1)
         AND clock_timestamp()<to_timestamp($2) FOR SHARE OF fence"
     ))
     .bind(issued as f64)
     .bind(expires as f64)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else { return Ok(None) };
     let domain = row.try_get::<Json<Domain>, _>("domain")?.0;
     let recorded = row.try_get::<Json<Operators>, _>("recorded")?.0;
-    if !order.owns(&domain) || !view.current(&domain, &recorded) {
-        return Ok(None);
-    }
-    Ok(Some(tx))
+    Ok(Some((domain, recorded)))
 }
 
 #[derive(Debug, Clone, Copy)]

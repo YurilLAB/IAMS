@@ -5,11 +5,12 @@ use iams_server::operators::quorum::{
     revoke::{EndSession, Revocation},
 };
 use iams_server::operators::quorum::{
-    Snapshot, grant_policy,
+    Context, Snapshot, grant_policy,
     membership::{Certificate, Transition},
-    private::Provision,
+    private::{Facts, Provision},
 };
 mod admission;
+mod issuance;
 mod ordering;
 mod signer;
 use iams_core::{
@@ -70,13 +71,15 @@ impl Peer {
         path: &Path,
         checkpoint: Option<&Checkpoint>,
     ) -> Self {
+        Self::provisioned(key, path, &site.provision(checkpoint))
+    }
+    fn provisioned(key: &KeeperSecret, path: &Path, provision: &Provision) -> Self {
         let (line, other) = UnixStream::pair().unwrap();
         line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         line.set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let provision = site.provision(checkpoint);
         let key_path = path.with_extension("key");
-        if checkpoint.is_none() {
+        if provision.checkpoint.is_none() {
             iams_server::keystore::write_private(&key_path, key.to_text().as_bytes()).unwrap();
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
@@ -91,7 +94,7 @@ impl Peer {
             .stdout(OwnedFd::from(other))
             .spawn()
             .unwrap();
-        send(&mut child.stdin.take().unwrap(), &provision).unwrap();
+        send(&mut child.stdin.take().unwrap(), provision).unwrap();
         Self { line, child }
     }
     fn vote(&mut self, r: &Request) -> Option<Vote> {
@@ -129,7 +132,7 @@ impl Site {
             domain: self.request.proposal.domain.clone(),
             recorded: self.ops.clone(),
             initial: self.certificate.clone(),
-            facts: self.snapshot.clone(),
+            facts: Facts::Grant(Box::new(self.snapshot.clone())),
             checkpoint: checkpoint.cloned(),
         }
     }
@@ -223,11 +226,17 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
     iams_server::keystore::write_private(&private, key.to_text().as_bytes()).unwrap();
     let mut bad_pin = site.provision(None);
     let original = bad_pin.pin().unwrap();
-    bad_pin.facts.access.username = "somebody else".to_string();
+    let Facts::Grant(facts) = &mut bad_pin.facts else {
+        unreachable!()
+    };
+    facts.access.username = "somebody else".to_string();
     let mut missing = site.provision(None);
     missing.initial.new.pop();
     let mut changed = site.provision(None);
-    changed.facts.grant.revision += 1;
+    let Facts::Grant(facts) = &mut changed.facts else {
+        unreachable!()
+    };
+    facts.grant.revision += 1;
     for (pin, provision) in [
         ("-".repeat(43), site.provision(None)),
         (original, bad_pin),
@@ -268,12 +277,18 @@ struct Decisions {
     revoked: Vec<Vote>,
 }
 
-async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Decisions {
+async fn relays(
+    request: Option<&Request>,
+    keys: &[KeeperSecret; 5],
+    peers: &[Peer; 5],
+) -> (
+    tokio::task::JoinSet<io::Result<()>>,
+    Vec<iams_server::link::votes::Remote>,
+) {
     use iams_server::link::{
         LinkKey,
         votes::{Remote, relay},
     };
-    use iams_server::operators::quorum::collect::{Collector, Stop};
     use tokio::net::TcpListener;
     use tokio::task::JoinSet;
     let coordinator = LinkKey::generate();
@@ -290,7 +305,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
         let client = coordinator.public();
         servers.spawn(async move { relay(listener, &server, client, line).await });
         let remote = Remote::new(&coordinator, address, pinned, keys[i].public()).unwrap();
-        if i == 0 {
+        if let (0, Some(request)) = (i, request) {
             let other = LinkKey::generate();
             // Independent checks of both directions of the TLS handshake
             // and of the vote identity behind an authenticated relay.
@@ -299,11 +314,18 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
                 Remote::new(&coordinator, address, other.public(), keys[0].public()),
                 Remote::new(&coordinator, address, pinned, keys[1].public()),
             ] {
-                assert!(wrong.unwrap().ask(&site.request).await.is_none());
+                assert!(wrong.unwrap().ask(request).await.is_none());
             }
         }
         remotes.push(remote);
     }
+    (servers, remotes)
+}
+
+async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Decisions {
+    use iams_server::operators::quorum::collect::{Collector, Stop};
+    use tokio::task::JoinSet;
+    let (mut servers, remotes) = relays(Some(&site.request), keys, peers).await;
     let mut calls = JoinSet::new();
     for (i, remote) in remotes.iter().cloned().enumerate() {
         let r = site.request.clone();
@@ -374,7 +396,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
         })
     });
     let revoked = collector
-        .ask(&site.view, &q, set, Duration::from_secs(4))
+        .ask(Context::Grants(&site.view), &q, set, Duration::from_secs(4))
         .await
         .unwrap()
         .votes;
@@ -512,6 +534,12 @@ async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
 }
 
 pub fn run() {
+    if std::env::args().nth(1).as_deref() == Some("--issuer") {
+        return issuance::signer();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--oidc") {
+        return issuance::run(&std::env::var("IAMS_TEST_DATABASE_URL").unwrap());
+    }
     if std::env::args().nth(1).as_deref() == Some("--signer") {
         return signer::run();
     }
@@ -612,6 +640,7 @@ pub fn run() {
             .await
             .unwrap()
         });
+        issuance::run(&url);
     } else {
         eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
     }

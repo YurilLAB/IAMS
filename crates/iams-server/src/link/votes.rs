@@ -2,7 +2,7 @@
 //! transport keys and carries exactly one typed request. No shared application
 //! sockets, file access or keeper secret are required by the relay.
 use super::{LinkKey, Peer, accepts, connects, name};
-use crate::operators::quorum::{Question, Request, View, Voter};
+use crate::operators::quorum::{Context, Question, Request, Voter};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
 use serde::{Serialize, de::DeserializeOwned};
@@ -71,7 +71,7 @@ async fn get<T: DeserializeOwned + Serialize>(
 pub fn private(
     mut line: std::os::unix::net::UnixStream,
     mut voter: Voter,
-    view: &View,
+    view: Context<'_>,
 ) -> io::Result<()> {
     use std::io::{Read, Write};
     loop {

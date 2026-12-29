@@ -1,6 +1,6 @@
 //! Bounded parallel fan-out. The relay owns transport authentication, framing
 //! and per-peer quotas. No relay status can replace an executor's verification.
-use super::{Question, Request, View};
+use super::{Context, Question, Request, View};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
 use parking_lot::Mutex;
@@ -75,13 +75,18 @@ impl Collector {
     where
         F: Future<Output = Option<Vote>> + Send + 'static,
     {
-        self.ask(view, &Question::Grant(Box::new(r.clone())), peers, within)
-            .await
+        self.ask(
+            Context::Grants(view),
+            &Question::Grant(Box::new(r.clone())),
+            peers,
+            within,
+        )
+        .await
     }
 
     pub async fn ask<F>(
         &self,
-        view: &View,
+        view: Context<'_>,
         r: &Question,
         peers: [(KeeperKey, F); 5],
         within: Duration,
@@ -107,7 +112,7 @@ impl Collector {
     /// partially consumed stream after cancellation.
     async fn gather<F>(
         &self,
-        view: &View,
+        view: Context<'_>,
         r: &Question,
         peers: [(KeeperKey, F); 5],
         within: Duration,
@@ -126,7 +131,7 @@ impl Collector {
         if !r.accepts(view, SystemClock.now())
             || !peers
                 .iter()
-                .all(|(key, _)| view.roster.contains(key) && identities.insert(key.clone()))
+                .all(|(key, _)| view.roster().contains(key) && identities.insert(key.clone()))
         {
             return Err(Stop::Invalid);
         }
