@@ -11,7 +11,7 @@ A green run on an earlier head says nothing about a later one.
 
 | Check | What it runs |
 |---|---|
-| Workflow and operation inventory | Check the workflow and test scripts, verify the coverage and evidence readers, and compare the approval matrix with the dispatchers and HTTP registrations |
+| Workflow and operation inventory | Check the workflow and test scripts, verify the coverage and evidence readers, and compare the approval matrix with the dispatchers, HTTP paths, verbs and handlers |
 | fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
 | minimum supported Rust | Compile all targets on Rust 1.89 and run library tests, the browser script, scanner, keeper admission, five voters, provisioning, authentication, renewal and human approvals |
 | tests on PostgreSQL | Exercise the complete store, OIDC and server suites including the process fixture against PostgreSQL 16 |
@@ -33,6 +33,20 @@ missing condition or changed revision fails that step. Markers cannot
 carry a password, connection URL or application data. They describe
 particular conditions. They are neither a count of passed tests nor
 independent attestations against malicious test code.
+
+The [operation index](QUORUM.md#http-handler-index) lists the full paths.
+The static check understands the current rustfmt-formatted registrations,
+constants, decoys, prefixes and chained methods. It is a review aid for the
+supported Axum syntax. New routing conventions need explicit coverage.
+
+The `http_routes` test checks IAMS's actual responses to OPTIONS on each
+indexed path against its expected methods, including implicit HEAD on GET.
+It checks the shared application with SCIM and decoys, the public application
+without them and the separate admin router. The PostgreSQL fixture checks
+the isolated grant and personal OIDC listeners independently. A route
+meant only for one listener must be absent on the others. These checks
+exercise routing. Handler authorization and final effects need their own
+tests.
 
 The two PostgreSQL jobs and the coverage job each have a separate service.
 This allows a repeat to finish even when an unrelated suite fails. The
@@ -129,7 +143,7 @@ shellcheck deploy/*.sh
 cargo fmt --manifest-path fuzz/Cargo.toml --check
 python3 scripts/ci/evidence.py msrv cargo +1.89 test --workspace --locked --no-fail-fast \
     --lib --test scanner --test quorum --test password_js --test scim \
-    --test keeper_membership --test flows --test renewals --test approvals
+    --test keeper_membership --test flows --test renewals --test approvals --test http_routes
 cargo fetch --manifest-path fuzz/Cargo.toml --locked
 cargo audit
 cargo audit --no-fetch --file fuzz/Cargo.lock

@@ -63,6 +63,21 @@ impl Browser {
     }
 
     fn public(&self) {
+        for entry in
+            crate::methods::index(|module, _| module == "operators/quorum/issuer/entry/http")
+        {
+            let response = self.http.run(entry.options(&self.issuer, ())).unwrap();
+            entry.check(response.status(), response.headers());
+            assert!(
+                response
+                    .into_body()
+                    .into_with_config()
+                    .limit(1024)
+                    .read_to_vec()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         let get = |p| self.request(p, None, None);
         let discovery = get("/.well-known/openid-configuration");
         assert_eq!(discovery.status, StatusCode::OK);

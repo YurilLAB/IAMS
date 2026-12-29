@@ -12,6 +12,9 @@ mod common;
 #[cfg(target_os = "linux")]
 mod fixture;
 #[cfg(target_os = "linux")]
+#[path = "../common/methods.rs"]
+mod methods;
+#[cfg(target_os = "linux")]
 fn main() {
     fixture::run()
 }

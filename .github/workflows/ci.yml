@@ -93,7 +93,7 @@ jobs:
         run: >-
           python3 scripts/ci/evidence.py msrv cargo test --workspace --locked --no-fail-fast
           --lib --test scanner --test quorum --test password_js --test scim
-          --test keeper_membership --test flows --test renewals --test approvals
+          --test keeper_membership --test flows --test renewals --test approvals --test http_routes
 
   postgres:
     name: tests on PostgreSQL

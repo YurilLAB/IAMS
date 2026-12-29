@@ -57,7 +57,7 @@ sys.exit(int(sys.argv[1]))
             self.assertNotIn(unexpected, path.read_text())
 
     def test_minimum_rust_and_independent_database_require_their_real_suites(self):
-        expected = {"password-js", "scim-lifecycle", "scanner-process", "five-voters"}
+        expected = {"password-js", "scim-lifecycle", "scanner-process", "five-voters", "http-methods"}
         self.assertEqual(self.exercise("msrv", expected), 0)
         for marker in expected:
             self.assertEqual(self.exercise("msrv", expected - {marker}), 1)
@@ -106,7 +106,7 @@ sys.exit(int(sys.argv[1]))
     def test_quorum_requires_each_database_session_and_replay_check(self):
         settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
         for missing in [
-            "pg-evidence-session", "pg-grant-publication", "pg-replay-code", "pg-replay-refresh",
+            "pg-evidence-session", "pg-grant-publication", "pg-grant-routes", "pg-replay-code", "pg-replay-refresh",
             "pg-replay-client", "pg-replay-reconcile", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
         ]:
             self.assertEqual(self.exercise("quorum", evidence.QUORUM - {missing}, **settings), 1)

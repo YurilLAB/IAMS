@@ -207,6 +207,8 @@ async fn post(site: &Site, r: &Request, route: axum::Router, probes: bool) -> St
         request
     };
     if probes {
+        crate::methods::check(&route, |module, _| module == "routes/admin/grant").await;
+        iams_core::conformance::observed("pg-grant-routes");
         let missing = route
             .clone()
             .oneshot(request(body.clone(), None))

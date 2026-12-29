@@ -10,9 +10,10 @@ import tempfile
 import time
 
 SCANNER = {"scanner-both-paths", "scanner-restart"}
-LOCAL = SCANNER | {"scanner-process", "password-js", "scim-lifecycle", "five-voters"}
+BASIC = {"scanner-process", "password-js", "scim-lifecycle", "five-voters", "http-methods"}
+LOCAL = SCANNER | BASIC
 QUORUM = {
-    "five-voters", "pg-ordering", "pg-live-grants", "pg-issuer",
+    "five-voters", "pg-ordering", "pg-live-grants", "pg-grant-routes", "pg-issuer",
     "pg-replay-code", "pg-replay-refresh", "pg-replay-client", "pg-replay-reconcile",
     "pg-evidence-session", "pg-grant-publication", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
 }
@@ -36,8 +37,8 @@ PROFILES = {
     "root-postgres": SCANNER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
     },
-    "coverage": STORE | QUORUM | {"pg-backup", "pg-backup-peer", "scim-lifecycle", "password-js", "scanner-process"},
-    "msrv": {"scanner-process", "password-js", "scim-lifecycle", "five-voters"},
+    "coverage": STORE | QUORUM | BASIC | {"pg-backup", "pg-backup-peer"},
+    "msrv": BASIC,
 }
 
 
