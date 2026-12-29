@@ -66,6 +66,16 @@ sys.exit(int(sys.argv[1]))
         for marker in evidence.STORE:
             self.assertEqual(self.exercise("postgres-store", evidence.STORE - {marker}, **args), 1)
 
+    def test_release_profiles_require_both_worker_checks_and_the_full_database_fixture(self):
+        markers = {"release-scanner", "scanner-process", "release-voters", "five-voters"}
+        for marker in markers:
+            self.assertEqual(self.exercise("release-native", markers - {marker}), 1)
+        self.assertEqual(self.exercise("release-native", markers), 0)
+        args = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
+        for marker in markers | {"pg-issuer-split", "pg-ordering"}:
+            self.assertEqual(self.exercise("release-postgres", (markers | evidence.QUORUM) - {marker}, **args), 1)
+        self.assertEqual(self.exercise("release-postgres", markers | evidence.QUORUM, **args), 0)
+
     def test_stale_success_cannot_cover_a_skipped_root_check(self):
         with tempfile.TemporaryDirectory() as old:
             (Path(old) / "root-memory").touch()

@@ -732,6 +732,7 @@ pub fn run() {
     drop(restarted);
     println!("five confined voters, two/three decisions, expiry and restart passed");
     iams_core::conformance::observed("five-voters");
+    crate::worker::observed_release("release-voters");
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
             tokio::time::timeout(

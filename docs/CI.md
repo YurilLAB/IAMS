@@ -15,10 +15,10 @@ A green run on an earlier head says nothing about a later one.
 | fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
 | minimum supported Rust | Compile all targets on Rust 1.89 and run library tests, the browser script, scanner, keeper admission, five voters, provisioning, authentication, renewal and human approvals |
 | tests on PostgreSQL | Exercise the complete store, OIDC and server suites including the process fixture against PostgreSQL 16 |
-| PostgreSQL keeper processes and privileged isolation | Independently verify the database version, store and restricted role, repeat the process fixture and run Linux isolation with elevated privileges |
+| PostgreSQL keeper processes and privileged isolation | Independently verify the database version, store and restricted role, repeat the scanner and process fixtures with the optimized executable and run Linux isolation with elevated privileges |
 | Rust line coverage | Measure library and binary tests, discovered integration suites and the quorum driver with an independent PostgreSQL 16 service |
 | systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
-| static build | Test the workspace natively on x86-64 and ARM64 under musl, verify the release, check hardware and exercise it in older distribution containers |
+| static build | Test the workspace natively on x86-64 and ARM64 under musl, exercise the optimized scanner and voters, check hardware and exercise it in older distribution containers |
 | fuzzing | Check the separate lockfile, enumerate all registered targets and use their seed corpora |
 | dependency audit | Fetch and audit both lockfiles against the same advisory database |
 
@@ -64,14 +64,18 @@ a stale publication and a grant profile used with an issuer proof.
 Isolated personal OIDC and administrative grant installations share a
 machine during testing. These tests establish no multi-host availability.
 
-The service and both native static jobs build the release with
+The service, independent database and native static jobs build the release with
 [`release.py`](../scripts/ci/release.py). It checks Cargo's compiler
 artifacts, including fresh cache hits, for every IAMS library and the
 server executable. It rejects test profiles, unoptimized builds, missing
 artifacts and any IAMS `test-util` feature. Those features provide
 test-only password costs, signing helpers and a software authenticator.
-The check covers the current Cargo invocation. It cannot attest to
-the provenance of a deployed binary.
+Both native static jobs and the database repeat run the scanner and
+quorum drivers against that executable. The drivers check their selected
+path and SHA-256 digest before recording successful process checks. The
+runner rechecks the file after the tests and reports its digest. This
+covers the current Cargo invocation. It cannot attest to the provenance
+of a deployed binary. The release script uses Python 3.11 or newer.
 
 Some kernels lack the newer Landlock service restrictions. Some runners
 deny unprivileged user namespaces. Read the separate optional results.
@@ -109,7 +113,7 @@ host target unless `CARGO_BUILD_TARGET` is set.
 ```sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items
-python3 -B scripts/ci/release.py
+python3 -B scripts/ci/release.py --exercise native
 ```
 
 For the workflow scripts and test profiles use the following commands.
@@ -137,6 +141,7 @@ privileged disposable VMs. Never run deployment test scripts on a live host.
 ```sh
 IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres-store \
     cargo test -p iams-store-postgres --test conformance --locked
+IAMS_TEST_STORE=postgres python3 -B scripts/ci/release.py --exercise postgres
 IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py quorum \
     cargo test -p iams-server --test quorum --locked
 IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres \

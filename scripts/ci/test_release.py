@@ -1,11 +1,12 @@
 """Fresh and cached Cargo artifacts must satisfy the same release checks."""
 
 import copy
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
 
-from release import verify
+from release import exercise, fingerprint, verify
 
 
 class ReleaseTests(unittest.TestCase):
@@ -32,7 +33,7 @@ class ReleaseTests(unittest.TestCase):
                        artifact("iams-server", "bin"), {"reason": "build-finished", "success": True}]
 
     def test_test_util_on_any_iam_artifact_fails_even_when_cached(self):
-        self.assertEqual(verify(self.events, self.root), 2)
+        self.assertEqual(verify(self.events, self.root), (2, (self.root / "iams").resolve()))
         for pos in range(3):
             for fresh in [True, False]:
                 events = copy.deepcopy(self.events)
@@ -47,6 +48,25 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "iams").unlink()
         with self.assertRaises(ValueError):
             verify(self.events, self.root)
+
+    def test_worker_selection_matches_cargo_and_a_failed_test_stays_failed(self):
+        _, binary = verify(self.events, self.root)
+        digest = fingerprint(binary)
+        self.assertEqual(digest, "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU")
+        for profile in ["native", "postgres"]:
+            with patch("release.run", return_value=1) as run:
+                self.assertEqual(exercise(profile, binary, digest), 1)
+                self.assertEqual(run.call_args.args[0], f"release-{profile}")
+                self.assertEqual(run.call_args.kwargs["worker"], (str(binary), digest))
+                self.assertIn("scanner", run.call_args.args[1])
+                self.assertIn("quorum", run.call_args.args[1])
+
+    def test_replaced_worker_invalidates_process_evidence(self):
+        _, binary = verify(self.events, self.root)
+        digest = fingerprint(binary)
+        binary.write_bytes(b"replacement")
+        with patch("release.run", return_value=0), self.assertRaisesRegex(ValueError, "changed"):
+            exercise("native", binary, digest)
 
     def test_test_and_development_builds_are_not_release_evidence(self):
         for profile in [{"test": True}, {"debug_assertions": True}, {"opt_level": "0"}]:

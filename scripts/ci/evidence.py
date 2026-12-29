@@ -17,6 +17,7 @@ QUORUM = {
     "pg-evidence-session", "pg-grant-publication", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
 }
 STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations"}
+RELEASE = {"scanner-process", "five-voters", "release-scanner", "release-voters"}
 LANDLOCK = {"landlock-files", "landlock-tcp"}
 OPTIONAL = {
     "workspace": LANDLOCK | {"landlock-services"},
@@ -28,13 +29,15 @@ PROFILES = {
     "workspace": LOCAL,
     "root": {"root-memory", "root-mount-namespace"},
     "quorum": QUORUM,
+    "release-native": RELEASE,
+    "release-postgres": RELEASE | QUORUM,
     "postgres-store": STORE,
     "postgres": LOCAL | QUORUM | STORE | LANDLOCK | {"pg-oidc", "pg-http", "pg-backup", "pg-backup-peer", "pg-isolation"},
     "root-postgres": SCANNER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
     },
     "coverage": STORE | QUORUM | {"pg-backup", "pg-backup-peer", "scim-lifecycle", "password-js", "scanner-process"},
-    "msrv": {"scanner-process","password-js","scim-lifecycle","five-voters"},
+    "msrv": {"scanner-process", "password-js", "scim-lifecycle", "five-voters"},
 }
 
 
@@ -109,9 +112,11 @@ def markers(directory):
     return seen, invalid
 
 
-def run(profile, command):
+def run(profile, command, *, worker=None):
     required = PROFILES[profile]
     env = os.environ.copy()
+    if worker is not None:
+        env["IAMS_CI_RELEASE_WORKER"], env["IAMS_CI_RELEASE_DIGEST"] = worker
     needs_database = any(name.startswith("pg-") for name in required)
     if needs_database and not env.get("IAMS_TEST_DATABASE_URL"):
         raise ValueError("a disposable PostgreSQL database is required")

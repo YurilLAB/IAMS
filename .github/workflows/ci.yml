@@ -131,7 +131,7 @@ jobs:
   postgres-processes:
     name: PostgreSQL keeper processes and privileged isolation
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres: *postgres
     env: *postgres-env
@@ -141,8 +141,8 @@ jobs:
       - *cache
       - name: Confirm PostgreSQL 16 and the restricted application role
         run: python3 scripts/ci/evidence.py postgres-store cargo test -p iams-store-postgres --test conformance --locked
-      - name: Exercise all five voters and both PostgreSQL executors
-        run: python3 scripts/ci/evidence.py quorum cargo test --locked -p iams-server --test quorum
+      - name: Run the release scanner, five voters and PostgreSQL executors
+        run: python3 -B scripts/ci/release.py --exercise postgres
       - name: Verify privileged isolation paths on the same PostgreSQL server
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/evidence.py root-postgres cargo test -p iams-server --test isolation --locked
@@ -183,8 +183,7 @@ jobs:
       - *checkout
       - *stable
       - *cache
-      - &release
-        name: Verify the release binary and features from Cargo's build report
+      - name: Verify the release binary and features from Cargo's build report
         run: python3 -B scripts/ci/release.py
       - name: Install the example service on the disposable runner
         run: |
@@ -233,7 +232,8 @@ jobs:
       - run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y musl-tools
       - name: Test all workspace crates natively under musl
         run: python3 scripts/ci/evidence.py workspace cargo test --workspace --locked --no-fail-fast
-      - *release
+      - name: Verify and exercise the native release scanner and voters
+        run: python3 -B scripts/ci/release.py --exercise native
       - run: target/"$CARGO_BUILD_TARGET"/release/iams check-hardware
       - name: Try the binary on older systemd and C library versions
         run: >-
