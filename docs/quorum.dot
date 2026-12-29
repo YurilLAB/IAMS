@@ -18,6 +18,24 @@ digraph IAMS {
         remote -> keeper
         {rank=same; keeper;porter}
     }
+    subgraph cluster_oidc {
+        label="Isolated personal OIDC test"
+        color="#78b4a5"
+        factors [label="Credential verifier\nPassword, TOTP, PKCE and DPoP",fillcolor="#d9ebff"]
+        state [label="PostgreSQL 16\nSigned account and live family"]
+        endorsements [label="Five confined voters\n3 approvals per exact output",fillcolor="#e3f5ed"]
+        reg [label="Recheck and reserve input\nSigned orderer challenge",fillcolor="#e3f5ed"]
+        code [label="Sealed code\nVerify receipt"]
+        jwt [label="Confined JWT signer\nVerify exact claims"]
+        write [label="Scanner and restricted Porter\nCheck bundle and credential row"]
+        response [label="Conditional insert\nCode or token response",fillcolor="#e3f5ed"]
+        factors -> state -> endorsements -> reg
+        reg -> code
+        reg -> jwt
+        {code jwt} -> write
+        write -> response
+    }
+    {porter keeper} -> factors [style=invis,weight=20]
     subgraph cluster_lab {
         label="Isolated experiment   /   no production connection"
         color="#78b4a5"
@@ -36,7 +54,7 @@ digraph IAMS {
         request [label="Grant-only HTTP route\nMFA, DPoP and tenant RBAC",fillcolor="#d9ebff"]
         entry [label="Scanner and restricted Porter\nCheck full candidate",fillcolor="#d9ebff"]
         request -> entry
-        entry -> verify
+        entry -> proposal
         order [label="PostgreSQL 16\nRecheck epoch and access\nReserve ID and revision"]
         signer [label="Confined signer\nVerify bundle and reservation"]
         reject [label="No protected effect",color="#b05f42",fillcolor="#ffede2"]

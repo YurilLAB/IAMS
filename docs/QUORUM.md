@@ -108,9 +108,11 @@ even when the shared mutation or notification must wait.
 The CI check enumerates Axum registrations alongside the internal dispatchers.
 Each row describes the final effect even if an earlier step is a lookup. An
 endpoint that performs several actions must satisfy every applicable row. The
-only grant endpoint in the experiment is `routes/admin/grant`. Other protected
-routes are unavailable in that experiment. Existing installations still use the
-normal routers.
+only grant endpoint in the role experiment is `routes/admin/grant`. A separate
+[OIDC experiment](QUORUM-OIDC.md) exercises code release, redemption and
+refresh under one restricted policy. Its HTTP test harness is a synthetic
+realm, with ordinary enrollment before the experiment. Existing installations
+still use the normal routers.
 
 | Module | Method and handler | Evidence, enforcement and regression |
 |---|---|---|
@@ -188,7 +190,9 @@ keeper_quorum = false
    triggers the existing impossible-length alarm signal. No payload is logged.
    Do not rely on this process to enforce authorization.
 4. Run `cargo test --locked -p iams-server --test quorum` with a disposable
-   `IAMS_TEST_DATABASE_URL`. Require the PostgreSQL success line. Without that
+   `IAMS_TEST_DATABASE_URL`. Require the `PostgreSQL online grant` and
+   `PostgreSQL OIDC` success lines as well as the conflict, outbox,
+   revocation and replacement checks. Without that
    variable the fixture reports a skip. Never point tests at a live store.
    The fixture launches five copies of the internal Linux `iams voter` command.
    Each loads its own 0600 keeper key and locks an existing 0600 journal.
@@ -201,8 +205,10 @@ keeper_quorum = false
    signs the exact grant, its before and after digests and the authorization
    facts for at most 60 seconds. In this test the orderer is also the trusted
    state service. The policy digest covers the recorded operator rules.
-   Each voter signs a fixed-width big-endian v1 statement after checking the
-   act-specific operator signatures, device intent, policy and expiry. Each exclusively locks an
+   Grant voters check operation-specific operator signatures, device
+   intent, policy and expiry. The grant proposal has a fixed-width big-endian
+   encoding. The OIDC proposal uses its own versioned canonical struct JSON.
+   Each voter signs a purpose-specific ballot and exclusively locks an
    existing journal, syncs before answering, and refuses corrupted records.
    A request can last at most 30 seconds. A negative decision stays negative
    on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
@@ -243,8 +249,14 @@ delegation limits. It additionally checks the exact token identifier, MFA
 time, device key and body-bound proof. It refuses a configuration requiring
 a second administrator. The regular admin listener never installs this route.
 
-A dedicated Porter implementation accepts just the expected update. It checks
-the full candidate and repeats approval verification before asking the orderer,
+A dedicated Porter implementation accepts just the expected update. It
+checks the full candidate before asking five pinned peers in parallel.
+No vote follows from admission, the HTTP status or the scanner. The online
+test cuts three loopback connections and observes HTTP 403, an unchanged
+account and no receipt or outbox item. It restores K3 alongside K4 and K5
+and observes one signed update, then retries with all five. Both local and
+split paths run this sequence. A separate test deliberately supplies two
+conflicting, valid bundles. The Porter repeats approval verification before asking the orderer,
 then checks the signed completion before returning HTTP 204. The scanner runs
 as a child. The split case uses the pinned TLS back relay after admission.
 The launch fixture copies signed test data into a separate ordering schema.

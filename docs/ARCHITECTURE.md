@@ -11,7 +11,10 @@ descriptors. The independent keeper channel remains unchanged. Both sides
 check the typed request. The isolated grant router uses the existing admin
 checks, a restricted Porter, a pinned signing process and a serializable
 PostgreSQL orderer. Its only shared revocation applies to the test session
-projection. No production HTTP route is connected to it.
+projection. A separate [OIDC fixture](QUORUM-OIDC.md) checks the complete
+bundle at code release, external JWT signing and credential insertion. Both
+fixtures use real confined processes on one host. Production HTTP routes
+remain disconnected from the experiment.
 See the [decision record](QUORUM.md) and [diagram source](quorum.dot).
 
 ## Crates

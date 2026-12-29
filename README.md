@@ -18,7 +18,9 @@ another kitchen-sink IdP with every legacy protocol switched on.
 Linux administrators can test a separate request scanner with
 `server.scan_errands = true`. It screens the local and split back paths to the
 Porter. Existing installations keep their current behavior by default.
-**Three-of-five approval is limited to an isolated test fixture.** The service
+**Three-of-five approval is experimental.** Isolated PostgreSQL tests cover
+an administrator role grant, a session hold and revocation, and a narrow
+[OIDC login and refresh flow](docs/QUORUM-OIDC.md). The service
 rejects `server.keeper_quorum = true`. Check the local configuration with
 `iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md).
 

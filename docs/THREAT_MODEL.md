@@ -21,10 +21,19 @@ also roll back a local checkpoint. The test relay has pinned transport keys
 and carries only bounded vote traffic. Compromise of a relay can prevent
 progress. Independent fencing, externally enforced signing and authenticated
 current evidence remain necessary. The experimental hold journal requires
-independent retention of its exact head. The test authentication and ordering
-stores are distinct. The fixture cannot detect a change known only to the
-authentication store until its projection is updated. Production activation
-is blocked.
+independent retention of its exact head. The role fixture's authentication and ordering stores
+are distinct. The fixture cannot detect a change known only to the
+authentication store until its projection is updated.
+
+The [OIDC fixture](QUORUM-OIDC.md) uses one PostgreSQL schema across
+independent connections. It trusts the original credential verifier for
+factors, device possession and user intent. Voters rely on a second
+attestation for live account, client and credential state. The application
+has a verification-only JWT key. Its access tokens still depend on one
+issuer, one signer, a correct enrollment and trustworthy serialization.
+An intercepted JWT remains subject to the existing DPoP checks. Session
+state, token revocation and key exposure outside this narrow fixture remain
+deployment risks. Production activation is blocked.
 
 ## Assets
 
