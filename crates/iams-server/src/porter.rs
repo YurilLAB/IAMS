@@ -142,6 +142,7 @@ pub fn launch(config: &Path, metrics: Option<(&MetricsConfig, &Token)>) -> io::R
 /// A porter that is ready to work.
 #[derive(Debug)]
 pub struct Hired {
+    screened: bool,
     line: UnixStream,
     /// What whoever takes it over could still do.
     pub gaps: Vec<String>,
@@ -175,18 +176,41 @@ pub fn meet(
     let Introduction { audit, output } = introduction;
     keeper::pass_on(&line, &[audit, output.into()])?;
     Ok(match keeper::receive(&mut line)? {
-        Some(Started::Confined(gaps)) => Ok(Hired { line, gaps }),
+        Some(Started::Confined(gaps)) => Ok(Hired {
+            line,
+            gaps,
+            screened: false,
+        }),
         Some(Started::Failed(why)) => Err(why),
         None => return Err(io::Error::other("the porter has ended early")),
     })
 }
 
 impl Hired {
+    // keeper::hire has already replaced stdin. Drop the last direct application
+    // descriptor as soon as the scanner takes it over.
+    pub(crate) fn screen(&mut self) -> io::Result<()> {
+        let (ours, theirs) = UnixStream::pair()?;
+        let direct = std::mem::replace(&mut self.line, ours);
+        self.screened = true;
+        let _scanner = Command::new("/proc/self/exe")
+            .arg0("iams")
+            .arg("scanner")
+            .env_clear()
+            .process_group(0)
+            .stdin(OwnedFd::from(theirs))
+            .stdout(OwnedFd::from(direct))
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+
     /// The porter of another machine.
     pub(crate) fn from_afar(line: UnixStream) -> Self {
         Self {
             line,
             gaps: Vec::new(),
+            screened: false,
         }
     }
 
@@ -196,7 +220,8 @@ impl Hired {
         let text = |e: io::Error| e.to_string();
         self.line.set_nonblocking(true).map_err(text)?;
         let line = tokio::net::UnixStream::from_std(self.line).map_err(text)?;
-        let client = Client::new(line, |why| keeper::lost("the porter", &why));
+        let client =
+            Client::with_screening(line, self.screened, |why| keeper::lost("the porter", &why));
         client.ready().await?;
         Ok(client)
     }

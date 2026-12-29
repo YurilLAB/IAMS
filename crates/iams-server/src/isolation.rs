@@ -74,6 +74,11 @@ pub fn open(
     passwords_at_once: NonZeroUsize,
     with_porter: bool,
 ) -> Result<Opened, StartupError> {
+    if cfg.server.scan_errands && !with_porter {
+        return Err(StartupError::Other(
+            "screening requires a separate porter".into(),
+        ));
+    }
     let mut gaps = Vec::new();
     let master_key = MasterKeyFrom::configured(&cfg.server)?;
     let settings = KeySettings::new(cfg, master_key, passwords_at_once);
@@ -96,7 +101,10 @@ pub fn open(
                     Some((line, introduction)) => {
                         let keys = PublicKeys::of(&hired.held.records, &hired.held.keys);
                         let met = porter::meet(line, introduction, keys).map_err(failed)?;
-                        let porter = met.map_err(StartupError::Other)?;
+                        let mut porter = met.map_err(StartupError::Other)?;
+                        if cfg.server.scan_errands {
+                            porter.screen().map_err(failed)?;
+                        }
                         gaps.extend(porter.gaps.iter().cloned());
                         Outside::Porter(porter)
                     }

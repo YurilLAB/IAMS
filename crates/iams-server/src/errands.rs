@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -112,13 +112,22 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     questions: mpsc::UnboundedSender<Bytes>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>>,
-    next: AtomicU64,
+    next: Mutex<u64>,
+    screened: bool,
 }
 
 impl Client {
     /// Use a connection. If it breaks, `lost` hears why. Call it on the async
     /// runtime.
     pub fn new(line: UnixStream, lost: impl FnOnce(String) + Send + 'static) -> Self {
+        Self::with_screening(line, false, lost)
+    }
+
+    pub(crate) fn with_screening(
+        line: UnixStream,
+        screened: bool,
+        lost: impl FnOnce(String) + Send + 'static,
+    ) -> Self {
         let (from, to) = line.into_split();
         let (questions, to_send) = mpsc::unbounded_channel();
         let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>> = Arc::default();
@@ -150,7 +159,8 @@ impl Client {
         Self(Arc::new(Inner {
             questions,
             waiting,
-            next: AtomicU64::new(0),
+            next: Mutex::new(0),
+            screened,
         }))
     }
 
@@ -159,19 +169,31 @@ impl Client {
         if arguments.len() > LONGEST_QUESTION - 1024 {
             return Err(io::Error::other("too long"));
         }
-        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
         let len = u8::try_from(name.len()).map_err(io::Error::other)?;
-        self.send(
-            number,
-            frame(number, &[&[len], name.as_bytes(), &arguments])?,
-        )
+        self.enqueue(&[&[len], name.as_bytes(), &arguments])
+            .map(|(_, rx)| rx)
     }
 
-    fn send(&self, number: u64, question: Bytes) -> io::Result<oneshot::Receiver<Bytes>> {
-        let (answer, to_wait_for) = oneshot::channel();
-        self.0.waiting.lock().insert(number, answer);
-        self.0.questions.send(question).map_err(io::Error::other)?;
-        Ok(to_wait_for)
+    // Assign correlation numbers in wire order, even with concurrent callers.
+    fn enqueue(&self, parts: &[&[u8]]) -> io::Result<(u64, oneshot::Receiver<Bytes>)> {
+        let mut next = self.0.next.lock();
+        let number = *next;
+        let following = number
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("number exhausted"))?;
+        let question = frame(number, parts)?;
+        let (answer, rx) = oneshot::channel();
+        let mut waiting = self.0.waiting.lock();
+        if self.0.screened && waiting.len() >= 32 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.0
+            .questions
+            .send(question)
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        waiting.insert(number, answer);
+        *next = following;
+        Ok((number, rx))
     }
 
     /// Have something done for a server on another machine: `question` is what it sent,
@@ -184,9 +206,8 @@ impl Client {
                 self.0.waiting.lock().remove(&self.1);
             }
         }
-        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
+        let (number, answer) = self.enqueue(&[question])?;
         let _waiting = Waiting(&self.0, number);
-        let answer = self.send(number, frame(number, &[question])?)?;
         answer.await.map_err(io::Error::other)
     }
 
@@ -374,6 +395,13 @@ macro_rules! store {
                 let result = self.run(stringify!($name), &($(&$arg,)*)).await;
                 result.unwrap_or_else(|e| Err(StoreError::Backend(e.to_string())))
             })*
+        }
+
+        pub(crate) fn store_schema(name: &str, json: &[u8]) -> bool {
+            match name {
+                $(stringify!($name) => crate::scanner::canonical::<($($own,)*)>(json),)*
+                _ => false,
+            }
         }
 
         /// Do something with `store`. Nothing if there is no such function, or

@@ -6436,3 +6436,16 @@ fn one_ends_after_an_alarm(change: impl FnOnce(&mut Site)) {
     );
     second.stop();
 }
+
+#[test]
+fn scanned_local_and_split_sign_in() {
+    for split in [false, true] {
+        let mut site = Site::new("scan_errands = true", QUICK);
+        if split {
+            site.split();
+        }
+        let running = site.start();
+        site.sign_in(PASSWORD, None).unwrap();
+        running.stop();
+    }
+}

@@ -364,6 +364,9 @@ enum Command {
     /// The process that holds the keys, started by `serve`.
     #[command(hide = true)]
     Keeper,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Scanner,
     /// The process that makes connections, started by `serve`.
     #[command(hide = true)]
     Porter {
@@ -718,6 +721,8 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Cable { config } => iams_server::link::front::run(&config),
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
+        #[cfg(target_os = "linux")]
+        Command::Scanner => iams_server::scanner::run().map_err(|_| "scanner stopped".into()),
         #[cfg(target_os = "linux")]
         Command::Console { parent } => console::run(parent),
         #[cfg(target_os = "linux")]

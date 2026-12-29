@@ -46,6 +46,8 @@ pub mod porter;
 pub mod records;
 pub mod routes;
 pub mod runtime;
+#[cfg(target_os = "linux")]
+pub mod scanner;
 pub mod scim;
 pub mod sending;
 pub mod signing;
