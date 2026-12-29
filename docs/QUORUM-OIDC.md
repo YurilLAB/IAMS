@@ -13,7 +13,7 @@ The response contains ordinary signed access and ID tokens and a single-use
 refresh token. Refresh requires the same application key. The access token
 keeps the IAMS run mark. No additional claim needs client support.
 
-There are three separate decisions. A login approval cannot mint a token.
+There are three separate issuance decisions. A login approval cannot mint a token.
 A token approval cannot authorize a later refresh. The new refresh token,
 access token and ID token form one explicitly enumerated result.
 
@@ -22,6 +22,7 @@ access token and ID token form one explicitly enumerated result.
 | Login | Signed verifier result, subject and signed account revision, tenant, exact client and redirect, MFA methods and time, PKCE challenge, nonce, ticket fingerprint, scopes and expiry | The authority checks the signed completion and votes before returning a sealed code grant. The Porter and writer compare every code field before insertion. No browser session is issued. |
 | Redeem | The preceding authorized code, the verified client, PKCE and device proof, plus a live state attestation | The orderer checks the consumed code and that replay has not ended its family. The signer rechecks the bundle, challenge, actual marked access body and ID body. The writer checks the exact replacement credential. |
 | Refresh | The preceding authorized refresh, client, original factors and time, device, scopes, series, family and absolute expiry | Lock the consumed token and live family. Refuse a changed device, ended family or extended expiry. Run the same signing and storage checks for the exact successor. |
+| End one family | Previously approved login, live state signed by the orderer, operator threshold over the exact family and revision, fresh keeper votes | The orderer locks the login and generation, checks all version conditions again and permanently closes the family with a signed receipt. |
 
 Only a non-emergency user without roles is eligible. Other scopes, other
 factor combinations, reusable browser sessions, extra profile fields and
@@ -96,8 +97,8 @@ The supervisor passes a read-only family check channel at startup.
 The worker connects to PostgreSQL on loopback before confinement, verifies
 the lease fence, publication and grants and serves one bounded submission at
 a time. Its other two sockets carry submissions from the trusted authority
-and challenges from the JWT signer. Only supervision can read the active
-epoch, lease status and request counters. Preparing evidence precedes the
+and challenges from the JWT signer. Supervision alone can inspect status, request an end
+proposal and reconcile a family. Preparing evidence precedes the
 network round. A release requires a second independent check of the stored
 statement, input, output, digest, votes and current state, including on retry.
 Expiry or loss of a channel requires a new supervised launch.
@@ -160,15 +161,56 @@ never the code or JWT. It has no clear operation.
 This hold covers future decisions and delivery by the connected workers.
 Operations that already passed their last check can be in flight. Existing
 self-contained JWTs may be accepted until expiry. A local hold cannot
-recall those JWTs or update another host. Leave the refusal in place until
-authoritative reconciliation. This fixture exercises the local boundary
-only. The supervised grant profile has its own revocation protocol.
+recall those JWTs or update another host. Do not release the refusal when
+the shared decision is committed. The supervised grant profile has its own
+revocation protocol.
+
+### Reconcile a family after quorum loss
+
+These are the trusted supervisor interfaces in the isolated experiment.
+The HTTP worker has neither the supervision channel nor the operator keys.
+
+1. Keep the family fingerprint in restricted incident records alongside the
+   independently retained journal head. The journal alone cannot reconstruct
+   that fingerprint. Check `Supervisor::pending` after restart.
+2. With a current lease, use `Control::recorded_end` to recover a signed
+   receipt if an acknowledgement was lost. Otherwise request a fresh
+   `Control::propose_end` for the family and a unique 16-byte proposal ID.
+   The orderer signs the current code state and, if present, the refresh
+   generation, last token fingerprint, consumption state, series and expiry.
+   It releases its locks before collecting signatures.
+3. Check `Draft::verified` against the independently pinned issuer. Verify
+   tenant, account, client, family and complete prior state. Obtain the
+   configured operators' signatures on `Change::bytes()`. Submit the result
+   as `Question::EndFamily` on the vote network. There is no implicit vote.
+   The old login's approvals prove its origin only.
+4. Send the request and at least three current approvals to
+   `Control::end_family`. The orderer verifies the proof, operators and
+   votes again. A serializable transaction locks the original login,
+   compares the live generation, consumes the ID, closes the family,
+   revokes the refresh rows and stores the signed receipt together.
+   If state changed or approval expired, retain the hold and start again
+   with a fresh proposal. Refusing future releases works even before the
+   first refresh record exists.
+5. Verify the signed result, call `Supervisor::reconcile` and retain the
+   new head. The journal checks the domain, signed login, operators,
+   signatures and commit time itself. This only closes pending work.
+   A receipt from an untrusted or retired domain cannot clear that work.
+   Resolve outstanding incidents before retiring an epoch.
+
+The test `--oidc --end` covers a local hold during code exchange and a
+split worker with a live series and no local refusal. It changes the
+generation expiry while votes are outstanding, tries two and three votes,
+recovers the stored result, tests the one-way PostgreSQL guards and restarts
+the journal. Public RFC 7009, logout and account-wide revocation endpoints
+are outside this operator action.
 
 ### Separate PostgreSQL privileges
 
 The test owner provisions three temporary, non-inheriting logins. The
 orderer can append a release and update its reservation, completion and
-encrypted result. It cannot insert a code or refresh token, mark a decision
+encrypted result. It can record an end and set the corresponding termination
+and revocation flags. It cannot insert a code or refresh token, mark a decision
 applied or change membership. The storage login can inspect the public
 decision columns, append code and token rows, advance the family counter
 and mark an exact release applied. It cannot authorize a release, change
@@ -186,7 +228,8 @@ The evidence login can read the client and account, maintain pending state
 and consume an existing code or refresh token. It cannot insert credentials
 or read or change the decision register. The owner installs the invoker
 [trigger body](../crates/iams-server/src/operators/quorum/order/rights/evidence.sql)
-in the isolated schema. It permits only one-way consumption, and compares
+in the isolated schema. It guards consumption and revocation against
+rollback, freezes the ended login row and compares
 the complete user row except explicit authentication bookkeeping. Each login
 checks trigger ownership, code, flags, target and search path. Disabling a
 trigger stops all three. A trusted database administrator can still undo

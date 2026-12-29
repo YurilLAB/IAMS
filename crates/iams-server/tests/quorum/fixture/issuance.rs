@@ -17,6 +17,7 @@ use sqlx_core::{query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
 use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
+mod ending;
 pub(super) mod flows;
 mod rights;
 mod screened;
@@ -27,6 +28,7 @@ enum Schedule {
     Reach(usize),
     Direct(usize),
     RevokeWhileVoting,
+    EndFamily,
     HoldBeforeSign,
     HoldBeforeWrite,
     Bench(measure::Case),
@@ -65,6 +67,7 @@ impl Service for Bridge {
             Schedule::Reach(_)
             | Schedule::RevokeWhileVoting
             | Schedule::HoldBeforeSign
+            | Schedule::EndFamily
             | Schedule::HoldBeforeWrite => {
                 return self.probe(e, b, schedule);
             }
@@ -98,6 +101,7 @@ struct Installation {
     peers: [Peer; 5],
     keys: [KeeperSecret; 5],
     order: SigningKey,
+    operator: OperatorSecret,
     signer: Signer,
     view: Issuance,
     provision: Provision,
@@ -171,6 +175,7 @@ impl Installation {
             dir,
             keys,
             order,
+            operator,
             signer,
             view,
             provision,
@@ -188,11 +193,9 @@ impl Installation {
             .await
             .unwrap();
         activation::create(&mut tx).await.unwrap();
-        query(
-            "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
-            input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
-            evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,encrypted text,applied boolean NOT NULL DEFAULT false)",
-        ).execute(&mut *tx).await.unwrap();
+        iams_server::operators::quorum::order::tokens::install(&mut tx)
+            .await
+            .unwrap();
         let p = &self.provision;
         let expected = Expected {
             root: p.root,
@@ -251,6 +254,7 @@ impl Installation {
                 Schedule::Reach(n) => n,
                 Schedule::RevokeWhileVoting
                 | Schedule::HoldBeforeSign
+                | Schedule::EndFamily
                 | Schedule::HoldBeforeWrite => 3,
                 Schedule::Direct(_) | Schedule::Bench(_) => {
                     panic!("online path used the probe channel")
@@ -320,6 +324,26 @@ impl Installation {
                         .is_none()
                 );
             }
+            if matches!(job.schedule, Schedule::EndFamily) {
+                let (head, family, confirmed) = ending::Case {
+                    view: &self.view,
+                    operator: &self.operator,
+                    order: &mut monitor,
+                    holds: &mut holds,
+                    links: &connections,
+                    pool: &pool,
+                    schema: &schema,
+                }
+                .end(e.statement())
+                .await;
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
+                assert!(order.prepare(e.factors.clone()).unwrap().is_none());
+                if confirmed {
+                    stopped = Some((head, family, true));
+                }
+                job.reply.send(None).unwrap();
+                continue;
+            }
             if matches!(job.schedule, Schedule::HoldBeforeSign) {
                 // The votes are genuine. Apply a refusal without contacting
                 // another voter, before a signing reservation can be used.
@@ -329,7 +353,7 @@ impl Installation {
                 assert_eq!(holds.pending().unwrap(), 1);
                 assert!(order.release(&e, &votes, b).unwrap().is_none());
                 assert!(order.prepare(e.factors.clone()).unwrap().is_none());
-                stopped = Some((head, family));
+                stopped = Some((head, family, false));
                 job.reply.send(None).unwrap();
                 continue;
             }
@@ -409,7 +433,7 @@ impl Installation {
                 let head = holds.hold(family).unwrap();
                 assert_eq!(holds.pending().unwrap(), 1);
                 assert!(order.release(&e, &votes, b).unwrap().is_none());
-                stopped = Some((head, family));
+                stopped = Some((head, family, false));
             }
             job.reply.send(Some(done)).unwrap();
         }
@@ -423,7 +447,7 @@ impl Installation {
             // from the free-text privacy check. Reject extra fields.
             let key = own.public();
             for line in log.lines() {
-                let mut entry: (iams_oidc::authority::release::Statement, Vote, Checkpoint) =
+                let mut entry: (ending::Recorded, Vote, Checkpoint) =
                     serde_json::from_str(line).unwrap();
                 assert!(serde_json::to_string(&entry).unwrap() == line);
                 assert!(entry.1.authentic(&key) && entry.1.ballot == entry.0.ballot());
@@ -442,7 +466,7 @@ impl Installation {
         drop(monitor);
         assert!(child.wait().unwrap().success());
         holds.stop().unwrap();
-        if let Some((head, family)) = stopped {
+        if let Some((head, family, confirmed)) = stopped {
             let log = self.dir.path().join("holds");
             let launch = |h| {
                 family::Supervisor::launch(
@@ -454,9 +478,12 @@ impl Installation {
             };
             assert!(launch([0; 32]).is_err());
             let (mut restarted, _first, _second) = launch(head).unwrap();
-            assert_eq!(restarted.pending().unwrap(), 1);
+            assert_eq!(restarted.pending().unwrap(), usize::from(!confirmed));
             assert_eq!(restarted.hold(family).unwrap(), head);
-            assert_eq!(std::fs::metadata(log).unwrap().len(), 65);
+            assert_eq!(
+                std::fs::metadata(log).unwrap().len(),
+                if confirmed { 130 } else { 65 }
+            );
             restarted.stop().unwrap();
         }
         pool.close().await;

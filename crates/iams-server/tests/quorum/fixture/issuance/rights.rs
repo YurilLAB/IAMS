@@ -60,13 +60,14 @@ impl Access {
             ),
             format!("GRANT UPDATE(guard) ON users,clients,auth_codes,refresh_tokens TO {both}"),
             format!("GRANT UPDATE(singleton) ON fence TO {both}"),
-            format!("GRANT UPDATE(guard) ON refresh_families TO {orderer}"),
+            format!("GRANT UPDATE(guard,ended) ON refresh_families TO {orderer}"),
+            format!("GRANT UPDATE(revoked) ON refresh_tokens TO {orderer}"),
             format!("GRANT INSERT ON identifiers TO {orderer}"),
             format!(
-                "GRANT SELECT, INSERT(id,input,output,digest,evidence,votes), UPDATE(reservation,completion,encrypted) ON releases TO {orderer}"
+                "GRANT SELECT, INSERT(id,input,output,digest,evidence,votes), UPDATE(reservation,completion,encrypted,end_id,ending) ON releases TO {orderer}"
             ),
             format!(
-                "GRANT SELECT(id,input,output,digest,evidence,votes,completion,applied), UPDATE(applied) ON releases TO {storage}"
+                "GRANT SELECT(id,input,output,digest,evidence,votes,completion,applied,end_id), UPDATE(applied) ON releases TO {storage}"
             ),
             format!("GRANT INSERT ON auth_codes,refresh_tokens,refresh_families TO {storage}"),
             format!("GRANT UPDATE(mark,tokens,expires_at) ON refresh_families TO {storage}"),
@@ -127,6 +128,9 @@ impl Access {
             (&order, "INSERT INTO auth_codes DEFAULT VALUES"),
             (&order, "UPDATE fence SET epoch=epoch+1"),
             (&writer, "SELECT encrypted FROM releases"),
+            (&writer, "UPDATE releases SET end_id=NULL,ending=NULL"),
+            (&writer, "UPDATE refresh_families SET ended=true"),
+            (&auth, "UPDATE refresh_families SET ended=false"),
             (&writer, "UPDATE releases SET completion=NULL"),
             (&writer, "UPDATE users SET version=version+1"),
             (&writer, "DELETE FROM refresh_tokens"),

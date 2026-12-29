@@ -4,7 +4,13 @@
 use super::*;
 
 const BODY: &str = include_str!("evidence.sql");
-const TARGETS: [&str; 3] = ["users", "auth_codes", "refresh_tokens"];
+const TARGETS: [&str; 5] = [
+    "users",
+    "auth_codes",
+    "refresh_tokens",
+    "refresh_families",
+    "releases",
+];
 
 /// The creator owns the transaction and has set the explicit schema.
 /// Existing functions or triggers are an error, never replaced at runtime.
@@ -44,7 +50,7 @@ pub(super) async fn installed(
          FROM pg_namespace n JOIN pg_class c ON c.relnamespace=n.oid
          JOIN pg_trigger t ON t.tgrelid=c.oid
          JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_language l ON l.oid=p.prolang
-         WHERE n.nspname=$1 AND NOT t.tgisinternal LIMIT 4",
+         WHERE n.nspname=$1 AND NOT t.tgisinternal LIMIT 6",
     )
     .bind(schema)
     .bind(BODY)

@@ -2,8 +2,15 @@
 //! authority results. The state service independently looks up the account,
 //! client and preceding grant and attests to the same bytes. Neither alone
 //! authorizes release. No claims, sealed grants or credentials go to voters.
+pub mod end;
 #[cfg(target_os = "linux")]
 pub mod gate;
+pub(crate) fn family(statement: &Statement) -> Digest {
+    match statement.flow {
+        Flow::Login { .. } => statement.output,
+        Flow::Redeem(pair) | Flow::Refresh(pair) => pair.family,
+    }
+}
 use super::{
     Digest, Domain, Operators, Roster, TenantId, Vote, fingerprint, grant_policy, membership,
 };

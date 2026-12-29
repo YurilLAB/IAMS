@@ -110,7 +110,7 @@ What protects the most people for the least risk comes first.
    distribute revocations without a coordinated restart. The [five-keeper
    experiment](QUORUM.md) includes a supervised Linux grant service,
    session holds, signed revocation receipts, joint epoch changes and
-   [a restricted OIDC issuer](QUORUM-OIDC.md). The
+   [a restricted OIDC issuer with family holds and approved termination](QUORUM-OIDC.md). The
    PostgreSQL fixture tests a legacy writer fence and an idempotent outbox.
    Production still needs trusted current evidence for each flow, independent
    key enforcement and checkpoint custody, complete writer exclusion,

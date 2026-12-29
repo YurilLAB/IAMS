@@ -1,5 +1,5 @@
-//! Fail-stop channels. One call in flight, no payloads on supervision, no
-//! credentials or configuration on the submission line.
+//! Fail-stop channels. Status and family revocation on supervision.
+//! No credentials or configuration on the issuance submission line.
 use super::*;
 use std::sync::Mutex;
 
@@ -32,13 +32,36 @@ impl Control {
         Ok(Self(Some(line)))
     }
 
-    pub fn status(&mut self) -> io::Result<Status> {
+    fn query<T: serde::de::DeserializeOwned + Serialize>(
+        &mut self,
+        request: Command,
+    ) -> io::Result<T> {
         let mut line = self.0.take().ok_or_else(invalid)?;
         line.start();
-        line.send(&Command::Status, 32)?;
-        let reply = line.receive(512)?;
+        line.send(&request, MAX)?;
+        let reply = line.receive(MAX)?;
         self.0 = Some(line);
         Ok(reply)
+    }
+
+    pub fn status(&mut self) -> io::Result<Status> {
+        self.query(Command::Status)
+    }
+    pub fn propose_end(&mut self, family: Digest, id: [u8; 16]) -> io::Result<Option<end::Draft>> {
+        self.query(Command::ProposeEnd(family, id))
+    }
+    pub fn recorded_end(&mut self, family: Digest) -> io::Result<Option<end::Receipt>> {
+        self.query(Command::RecordedEnd(family))
+    }
+    pub fn end_family(
+        &mut self,
+        r: &end::Request,
+        votes: &[Vote],
+    ) -> io::Result<Option<end::Receipt>> {
+        if votes.len() > 5 {
+            return Err(invalid());
+        }
+        self.query(Command::End(Box::new(r.clone()), votes.to_vec()))
     }
 }
 

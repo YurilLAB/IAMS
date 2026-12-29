@@ -96,6 +96,10 @@ const READ: &[Privilege] = &[
 const ORDER: &[Privilege] = &[
     ("identifiers", "", "INSERT"),
     ("refresh_families", "guard", "UPDATE"),
+    ("refresh_families", "ended", "UPDATE"),
+    ("refresh_tokens", "revoked", "UPDATE"),
+    ("releases", "end_id", "UPDATE"),
+    ("releases", "ending", "UPDATE"),
     ("releases", "", "SELECT"),
     ("releases", "id", "INSERT"),
     ("releases", "input", "INSERT"),
@@ -116,6 +120,7 @@ const STORE: &[Privilege] = &[
     ("releases", "votes", "SELECT"),
     ("releases", "completion", "SELECT"),
     ("releases", "applied", "SELECT"),
+    ("releases", "end_id", "SELECT"),
     ("releases", "applied", "UPDATE"),
     ("auth_codes", "", "INSERT"),
     ("refresh_tokens", "", "INSERT"),

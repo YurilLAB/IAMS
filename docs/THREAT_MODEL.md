@@ -46,8 +46,13 @@ triggers and lease fence all depend on trusted database administration.
 The test supervisor controls that administration and worker startup.
 The local family journal requires a trusted supervisor, independent
 checkpoint retention and correct descriptor handoff. A disconnected
-journal blocks new issuance and storage. An already delivered JWT can
-outlast a local refusal. Independent custody and safe restoration still need
+journal blocks new issuance and storage. Ending the family in PostgreSQL
+requires a separate incident decision by operators and three current
+voters. Orderer credentials can stop issuance, so their custody matters
+for availability. Restoring a database from before an end can lose the
+decision. Keep the independently checkpointed refusal, reconcile all
+signed receipts and fence old writers before allowing new work.
+An already delivered JWT can outlast even a committed family termination. Independent custody and safe restoration still need
 deployment controls. Access tokens still depend on one
 issuer, one signer, a correct enrollment and trustworthy serialization.
 An intercepted JWT remains subject to the existing DPoP checks. Session

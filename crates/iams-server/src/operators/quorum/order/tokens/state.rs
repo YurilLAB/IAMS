@@ -37,6 +37,18 @@ pub(super) async fn current(
     if domain != view.domain || ops != view.operators {
         return Ok(None);
     }
+    // Serialize every family operation against its original login, even
+    // before the first refresh row exists. An end is irreversible.
+    let family = crate::operators::quorum::issuer::family(p);
+    let login = query("SELECT end_id IS NULL AS live FROM releases WHERE output=$1 FOR UPDATE")
+        .bind(family.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+    match login {
+        Some(row) if !row.try_get::<bool, _>("live")? => return Ok(None),
+        None if !matches!(p.flow, Flow::Login { .. }) => return Ok(None),
+        _ => {}
+    }
     let row = query(
         "SELECT u.data AS account,c.data AS client
         FROM users u JOIN clients c ON u.tenant_id=c.tenant_id

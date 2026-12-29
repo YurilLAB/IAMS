@@ -25,7 +25,7 @@ It cannot run the ordinary server. General server configurations still
 reject `server.keeper_quorum = true`. Check the local configuration with
 `iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md)
 for the supervised service and the isolated PostgreSQL tests of session
-revocation and [OIDC login and refresh](docs/QUORUM-OIDC.md).
+revocation and [OIDC login, refresh and family termination](docs/QUORUM-OIDC.md).
 
 ## What you get
 

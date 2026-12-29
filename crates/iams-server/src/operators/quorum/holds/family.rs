@@ -2,17 +2,19 @@
 //! and the vote network. Only a trusted supervisor can request a hold.
 //! Each executor has its own read-only connection to the locked journal.
 use super::{Digest, Holds, Session, invalid, io, sha256};
+use crate::operators::quorum::issuer::family;
 use crate::{
     confine::{self, Needs},
     operators::quorum::{
-        fingerprint,
-        issuer::Issuance,
+        Operators, fingerprint,
+        issuer::{Issuance, Policy, end},
         private::journal,
         wire::{Wire, channels},
     },
 };
+use iams_core::{Clock, SystemClock};
 use iams_crypto::{b64, random};
-use iams_oidc::authority::release::{Flow, Statement};
+use iams_oidc::authority::release::Statement;
 use serde::{Deserialize, Serialize};
 use std::{
     net::Shutdown,
@@ -41,16 +43,11 @@ fn session(scope: Digest, family: Digest) -> Session {
         [b"iams local oidc session v1\0".as_slice(), &scope, &family].concat(),
     ))
 }
-pub(crate) fn family(statement: &Statement) -> Digest {
-    match statement.flow {
-        Flow::Login { .. } => statement.output,
-        Flow::Redeem(pair) | Flow::Refresh(pair) => pair.family,
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
+    domain: Digest,
     scope: Digest,
     head: Digest,
 }
@@ -67,6 +64,29 @@ impl Start {
 enum Control {
     Pending,
     Hold(Digest),
+    Confirm(Box<Confirmation>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    operators: Operators,
+    policy: Policy,
+    receipt: end::Receipt,
+}
+
+impl Confirmation {
+    fn verified(self, start: &Start) -> Option<(Session, Digest)> {
+        let c = &self.receipt.request.draft.change;
+        if fingerprint(&c.domain)? != start.domain {
+            return None;
+        }
+        let view = Issuance::new(c.domain.clone(), self.operators, self.policy)?;
+        if scope(&view) != start.scope || !self.receipt.authentic(&view, SystemClock.now()) {
+            return None;
+        }
+        Some((session(start.scope, c.family), c.ballot().digest))
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +160,7 @@ impl Supervisor {
             binary,
             path,
             Start {
+                domain: fingerprint(&view.domain).ok_or_else(invalid)?,
                 scope: scope(view),
                 head,
             },
@@ -180,10 +201,23 @@ impl Supervisor {
     fn ask<T: Serialize + serde::de::DeserializeOwned>(&mut self, c: Control) -> io::Result<T> {
         let mut line = self.control.take().ok_or_else(invalid)?;
         line.start();
-        line.send(&c, 160)?;
+        line.send(&c, 32 * 1024)?;
         let result = line.receive(160)?;
         self.control = Some(line);
         Ok(result)
+    }
+    /// Only a committed end under this launch's independently pinned
+    /// policy can confirm an existing refusal. It never reopens the family.
+    pub fn reconcile(
+        &mut self,
+        view: &Issuance,
+        receipt: &end::Receipt,
+    ) -> io::Result<Option<Digest>> {
+        self.ask(Control::Confirm(Box::new(Confirmation {
+            operators: view.operators.clone(),
+            policy: view.policy.clone(),
+            receipt: receipt.clone(),
+        })))
     }
     pub fn pending(&mut self) -> io::Result<usize> {
         self.ask(Control::Pending)
@@ -220,10 +254,21 @@ fn check(mut wire: Wire, log: &Holds, scope: Digest) -> io::Result<()> {
     }
     Ok(())
 }
-fn manage(mut line: Wire, log: &Holds, scope: Digest) -> io::Result<()> {
+fn manage(mut line: Wire, log: &Holds, start: &Start) -> io::Result<()> {
+    let scope = start.scope;
     line.send(&true, 5)?;
-    while let Some(command) = line.accept(160)? {
+    while let Some(command) = line.accept(32 * 1024)? {
         match command {
+            Control::Confirm(c) => {
+                let mut result = None;
+                if let Some((s, digest)) = c.verified(start) {
+                    let mut state = log.0.lock();
+                    if state.sessions.contains_key(&s) {
+                        result = Some(state.append(s, Some(digest))?);
+                    }
+                }
+                line.send(&result, 160)?;
+            }
             Control::Pending => line.send(&log.pending().len(), 160)?,
             Control::Hold(family) if family == [0; 32] => return Err(invalid()),
             Control::Hold(family) => line.send(&log.deny(session(scope, family))?, 160)?,
@@ -249,7 +294,7 @@ pub fn run(path: &Path, pin: &str) -> io::Result<()> {
     std::thread::scope(|threads| {
         let a = threads.spawn(|| check(first, &log, start.scope));
         let b = threads.spawn(|| check(second, &log, start.scope));
-        let result = manage(line, &log, start.scope);
+        let result = manage(line, &log, &start);
         let _ = one.shutdown(Shutdown::Both);
         let _ = two.shutdown(Shutdown::Both);
         a.join().map_err(|_| invalid())??;

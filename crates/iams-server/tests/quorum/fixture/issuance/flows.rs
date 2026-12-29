@@ -230,6 +230,8 @@ enum Failure {
     Revoke,
     HoldBeforeWrite,
     HoldBeforeSign,
+    EndCode,
+    EndRefresh,
     DirectLocal,
     DirectSplit,
 }
@@ -244,7 +246,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let select = |s| *schedule.lock().unwrap() = s;
     let split = matches!(
         fail,
-        Failure::Login | Failure::Revoke | Failure::DirectSplit
+        Failure::Login | Failure::Revoke | Failure::DirectSplit | Failure::EndRefresh
     );
     let Realm {
         t,
@@ -311,13 +313,18 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         exchange
             .headers_mut()
             .insert("dpop", proof().parse().unwrap());
-        select(if fail == Failure::HoldBeforeSign {
+        select(if fail == Failure::EndCode {
+            Schedule::EndFamily
+        } else if fail == Failure::HoldBeforeSign {
             Schedule::HoldBeforeSign
         } else {
             path(if fail == Failure::Redeem { 2 } else { 5 })
         });
         let pair = send(&t, exchange).await;
-        if matches!(fail, Failure::Redeem | Failure::HoldBeforeSign) {
+        if matches!(
+            fail,
+            Failure::Redeem | Failure::HoldBeforeSign | Failure::EndCode
+        ) {
             refused(&pair)
         } else {
             let mut current = verify(&t, &pair);
@@ -325,14 +332,19 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             expected.issued += 1;
             expected.refresh += 1;
             expected.results += 1;
-            let steps: &[usize] = if matches!(fail, Failure::DirectLocal | Failure::DirectSplit) {
+            let steps: &[usize] = if matches!(
+                fail,
+                Failure::DirectLocal | Failure::DirectSplit | Failure::EndRefresh
+            ) {
                 &[3, 2]
             } else {
                 &[5, 4, 3, 5, 2]
             };
             for &n in steps {
                 assert_eq!(state(pool, &schema).await, expected);
-                select(if n == 2 && fail == Failure::Revoke {
+                select(if n == 2 && fail == Failure::EndRefresh {
+                    Schedule::EndFamily
+                } else if n == 2 && fail == Failure::Revoke {
                     Schedule::RevokeWhileVoting
                 } else {
                     path(n)
@@ -393,7 +405,11 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         Failure::Revoke | Failure::HoldBeforeSign | Failure::HoldBeforeWrite
     ));
     assert_eq!(counts.denied, 1 - revoked);
-    assert_eq!(counts.completed, expected.issued as u64 + revoked);
+    let endings = u64::from(matches!(fail, Failure::EndCode | Failure::EndRefresh));
+    assert_eq!(
+        counts.completed,
+        expected.issued as u64 + revoked + 2 * endings
+    );
     assert_eq!(
         (counts.timed_out, counts.busy, counts.stale_replies),
         (0, 0, 0)
@@ -410,6 +426,16 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--end") {
+        for fail in [Failure::EndCode, Failure::EndRefresh] {
+            scenario(url, &pool, fail).await;
+        }
+        pool.close().await;
+        println!(
+            "PostgreSQL OIDC operator and three-vote family revocation and signed reconciliation passed"
+        );
+        return;
+    }
     if std::env::args().nth(2).as_deref() == Some("--holds") {
         for fail in [Failure::HoldBeforeWrite, Failure::HoldBeforeSign] {
             scenario(url, &pool, fail).await;
@@ -431,6 +457,8 @@ pub(super) async fn exercise(url: &str) {
         Failure::Login,
         Failure::Redeem,
         Failure::Revoke,
+        Failure::EndCode,
+        Failure::EndRefresh,
         Failure::HoldBeforeSign,
         Failure::HoldBeforeWrite,
         Failure::DirectLocal,
@@ -448,6 +476,9 @@ pub(super) async fn exercise(url: &str) {
         "PostgreSQL OIDC confined orderer and screened credential Porter rejected stale plans and unrelated work"
     );
     println!("PostgreSQL OIDC local family holds before signing and insertion survived restart");
+    println!(
+        "PostgreSQL OIDC operator and three-vote family revocation and signed reconciliation passed"
+    );
     println!("PostgreSQL OIDC direct verifier passed on local and split entry points");
     println!("PostgreSQL OIDC evidence, ordering and credential roles cannot replace each other");
     println!(

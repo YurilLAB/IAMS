@@ -1,6 +1,7 @@
 //! Independent OIDC work register. A committed reservation consumes one
 //! input. The orderer never waits for votes under a database lock. A bounded
 //! synchronous exchange with the exclusive signer occurs only after ordering.
+mod end;
 #[cfg(target_os = "linux")]
 pub mod process;
 mod state;
@@ -23,6 +24,21 @@ fn checked(holds: &dyn FamilyCheck, window: &std::ops::Range<u64>, p: &Statement
     }
     let now = SystemClock.now();
     (window.contains(&now) && p.current(now)).then_some(now)
+}
+
+/// Created by the trusted schema owner in the bootstrap transaction only.
+pub async fn install(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+    query(
+        "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
+        input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
+        evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,
+        encrypted text,applied boolean NOT NULL DEFAULT false,
+        end_id bytea UNIQUE REFERENCES identifiers(id),ending jsonb,
+        CHECK ((end_id IS NULL) = (ending IS NULL)))",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub type Reservation<'a> = Box<dyn FnOnce(Digest) -> Option<Ordered> + Send + 'a>;

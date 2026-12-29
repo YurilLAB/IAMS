@@ -132,7 +132,8 @@ impl Entry<'_> {
 }
 
 /// Signed public evidence available without opening a stored JWT.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Proof {
     evidence: Evidence,
     votes: Vec<Vote>,
@@ -158,6 +159,15 @@ impl Proof {
     }
     pub fn statement(&self) -> &Statement {
         self.evidence.statement()
+    }
+    pub(crate) fn authenticated_login(&self, view: &Issuance, at: u64) -> bool {
+        let p = self.statement();
+        matches!(p.flow, Flow::Login { .. })
+            && self.completion.at <= at
+            && self.completion.challenge == [0; 32]
+            && self.completion.result == Some(p.sealed)
+            && self.completion.authentic(&view.domain, p)
+            && view.permits(&self.evidence, &self.votes, self.completion.at)
     }
     pub fn permits(&self, view: &Issuance, entry: Entry<'_>, now: u64) -> bool {
         let p = self.statement();

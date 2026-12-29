@@ -11,7 +11,7 @@ use crate::{
     operators::quorum::{
         fingerprint,
         holds::family,
-        issuer::Policy,
+        issuer::{Policy, end},
         membership::lease::Lease,
         order::{
             activation, epoch,
@@ -129,9 +129,12 @@ struct Counts {
     denied: AtomicU64,
 }
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Status,
+    ProposeEnd(Digest, [u8; 16]),
+    RecordedEnd(Digest),
+    End(Box<end::Request>, Vec<Vote>),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -140,18 +143,46 @@ enum Work {
     Release(Box<Evidence>, Vec<Vote>, Option<Bodies>),
 }
 
-fn control(mut line: Wire, counts: &Counts, lease: &Lease, epoch: u64) -> io::Result<()> {
-    while let Some(Command::Status) = line.accept(32)? {
-        line.send(
-            &Status {
-                epoch,
-                lease_current: (lease.issued..lease.until).contains(&SystemClock.now()),
-                prepared: counts.prepared.load(Ordering::Relaxed),
-                released: counts.released.load(Ordering::Relaxed),
-                denied: counts.denied.load(Ordering::Relaxed),
-            },
-            512,
-        )?;
+fn control(
+    mut line: Wire,
+    counts: &Counts,
+    order: &TokenOrder<'_>,
+    rt: &tokio::runtime::Handle,
+) -> io::Result<()> {
+    while let Some(command) = line.accept(MAX)? {
+        match command {
+            Command::Status => line.send(
+                &Status {
+                    epoch: order.view.domain.epoch,
+                    lease_current: order.window.contains(&SystemClock.now()),
+                    prepared: counts.prepared.load(Ordering::Relaxed),
+                    released: counts.released.load(Ordering::Relaxed),
+                    denied: counts.denied.load(Ordering::Relaxed),
+                },
+                512,
+            )?,
+            Command::ProposeEnd(family, id) => {
+                let result = rt
+                    .block_on(order.propose_end(family, id))
+                    .map_err(|_| invalid())?;
+                line.send(&result, MAX)?;
+            }
+            Command::RecordedEnd(family) => {
+                let result = rt
+                    .block_on(order.recorded_end(family))
+                    .map_err(|_| invalid())?;
+                line.send(&result, MAX)?;
+            }
+            Command::End(request, votes) => {
+                if votes.len() > 5 {
+                    return Err(invalid());
+                }
+                let result = rt
+                    .block_on(order.end_family(&request, &votes))
+                    .map_err(|_| invalid())?;
+                line.send(&result, MAX)?;
+            }
+        }
     }
     Ok(())
 }
@@ -237,15 +268,19 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     order.window = plan.lease.issued..plan.lease.until;
     let counts = Counts::default();
     supervisor.send(&true, 5)?;
-    std::thread::scope(|scope| {
-        let monitor = scope.spawn(|| {
-            let result = control(supervisor, &counts, &plan.lease, view.domain.epoch);
-            let _ = stop_work.shutdown(std::net::Shutdown::Both);
+    // Keep the I/O driver alive through the last control transaction.
+    // Losing either connection must also interrupt the other receiver.
+    drive(&runtime, |rt| {
+        std::thread::scope(|scope| {
+            let monitor = scope.spawn(|| {
+                let result = control(supervisor, &counts, &order, rt);
+                let _ = stop_work.shutdown(std::net::Shutdown::Both);
+                result
+            });
+            let result = serve(rt, work, &order, &counts);
+            let _ = stop_control.shutdown(std::net::Shutdown::Both);
+            monitor.join().map_err(|_| invalid())??;
             result
-        });
-        let result = drive(&runtime, |rt| serve(rt, work, &order, &counts));
-        let _ = stop_control.shutdown(std::net::Shutdown::Both);
-        monitor.join().map_err(|_| invalid())??;
-        result
+        })
     })
 }

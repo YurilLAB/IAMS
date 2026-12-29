@@ -113,7 +113,9 @@ Each row describes the final effect even if an earlier step is a lookup. An
 endpoint that performs several actions must satisfy every applicable row. The
 only grant endpoint in the role experiment is `routes/admin/grant`. A separate
 [OIDC experiment](QUORUM-OIDC.md) exercises code release, redemption and
-refresh under one restricted policy. Its HTTP test harness is a synthetic
+refresh under one restricted policy. Its private supervisor can hold a
+family offline and [reconcile an approved termination](QUORUM-OIDC.md#reconcile-a-family-after-quorum-loss).
+Its HTTP test harness is a synthetic
 realm, with ordinary enrollment before the experiment. Existing installations
 still use the normal routers.
 

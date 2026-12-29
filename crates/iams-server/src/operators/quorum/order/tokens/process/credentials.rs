@@ -25,6 +25,11 @@ pub struct Health {
     pub alarms: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Monitor {
+    Status,
+}
 pub struct Supervisor(Worker);
 impl std::fmt::Debug for Supervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,7 +92,7 @@ impl Supervisor {
         self.0.processes()
     }
     pub fn status(&mut self) -> io::Result<Health> {
-        self.0.query(&Command::Status, 512)
+        self.0.query(&Monitor::Status, 512)
     }
     pub fn scan_failure(&self) -> Option<(&'static str, u64)> {
         self.0.scan_failure()
@@ -192,7 +197,7 @@ fn serve(pin: &str, evidence: bool) -> io::Result<()> {
     std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             let mut monitor = || -> io::Result<()> {
-                while let Some(Command::Status) = line.accept(32)? {
+                while let Some(Monitor::Status) = line.accept(32)? {
                     let (accepted, refused) = porter.counts();
                     line.send(
                         &Health {

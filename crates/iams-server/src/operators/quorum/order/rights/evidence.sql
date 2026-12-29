@@ -22,6 +22,23 @@ BEGIN
            (to_jsonb(OLD) - 'consumed') = (to_jsonb(NEW) - 'consumed') THEN
             RETURN NEW;
         END IF;
+        IF NOT OLD.revoked AND NEW.revoked AND
+           (to_jsonb(OLD) - 'revoked') = (to_jsonb(NEW) - 'revoked') THEN
+            RETURN NEW;
+        END IF;
+    ELSIF TG_TABLE_NAME = 'refresh_families' THEN
+        -- Advance a live series or terminate it, never both.
+        IF NOT OLD.ended AND (NOT NEW.ended OR
+           (to_jsonb(OLD) - 'ended') = (to_jsonb(NEW) - 'ended')) THEN
+            RETURN NEW;
+        END IF;
+    ELSIF TG_TABLE_NAME = 'releases' THEN
+        -- Closing a login freezes its proof and application state.
+        IF OLD.end_id IS NULL AND (NEW.end_id IS NULL OR
+           (to_jsonb(OLD) - 'end_id' - 'ending') =
+           (to_jsonb(NEW) - 'end_id' - 'ending')) THEN
+            RETURN NEW;
+        END IF;
     ELSIF TG_TABLE_NAME = 'users' THEN
         old_step := coalesce((OLD.data #>> '{mfa,totp,last_used_step}')::bigint, -1);
         new_step := coalesce((NEW.data #>> '{mfa,totp,last_used_step}')::bigint, -1);
