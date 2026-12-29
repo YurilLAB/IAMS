@@ -425,6 +425,15 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Local journal and read-only OIDC family checks. No signing keys.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    FamilyHolds {
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Internal sign-in evidence only, with a separate credential scanner.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -847,6 +856,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|_| "signer key creation failed".to_string())?;
             println!("{key}");
             Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::FamilyHolds { journal, pin } => {
+            operators::quorum::holds::family::run(&journal, &pin)
+                .map_err(|_| "family journal stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::EvidencePorter { pin } => {

@@ -9,6 +9,7 @@ use iams_crypto::{KeyRing, SigningKey};
 use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Service};
 use iams_server::operators::quorum::{
     collect::{Counts, Stop},
+    holds::family,
     issuer::{Issuance, Policy, gate::Gate},
     order::tokens::TokenSigner,
 };
@@ -26,6 +27,8 @@ enum Schedule {
     Reach(usize),
     Direct(usize),
     RevokeWhileVoting,
+    HoldBeforeSign,
+    HoldBeforeWrite,
     Bench(measure::Case),
 }
 struct Job {
@@ -59,7 +62,10 @@ impl Service for Bridge {
                 }
                 case.setup(&live.faults);
             }
-            Schedule::Reach(_) | Schedule::RevokeWhileVoting => {
+            Schedule::Reach(_)
+            | Schedule::RevokeWhileVoting
+            | Schedule::HoldBeforeSign
+            | Schedule::HoldBeforeWrite => {
                 return self.probe(e, b, schedule);
             }
         }
@@ -208,13 +214,17 @@ impl Installation {
         mut rx: mpsc::Receiver<Job>,
         ready: std::sync::mpsc::SyncSender<(Vec<u32>, Live)>,
         access: rights::Access,
+        (mut holds, journal): (family::Supervisor, UnixStream),
     ) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
-        let (mut child, mut monitor, order) = self.worker(&pool, &url, &schema, &access).await;
+        let (mut child, mut monitor, order) =
+            self.worker(&pool, &url, &schema, &access, &journal).await;
+        drop(journal);
+        let mut stopped = None;
         let peers = self.peers;
         let path = |i: usize| self.dir.path().join(i.to_string());
         let mut connections = relays(None, &self.keys, &peers).await;
-        let mut ids = vec![self.signer.pid(), child.id()];
+        let mut ids = vec![self.signer.pid(), child.id(), holds.pid()];
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
         let (gate, remote) = tokio::net::UnixStream::pair().unwrap();
@@ -239,7 +249,9 @@ impl Installation {
         while let Some(job) = rx.recv().await {
             let reachable = match job.schedule {
                 Schedule::Reach(n) => n,
-                Schedule::RevokeWhileVoting => 3,
+                Schedule::RevokeWhileVoting
+                | Schedule::HoldBeforeSign
+                | Schedule::HoldBeforeWrite => 3,
                 Schedule::Direct(_) | Schedule::Bench(_) => {
                     panic!("online path used the probe channel")
                 }
@@ -307,6 +319,19 @@ impl Installation {
                         .sign(&e, &votes, b, Box::new(|_| reserve([9; 32])))
                         .is_none()
                 );
+            }
+            if matches!(job.schedule, Schedule::HoldBeforeSign) {
+                // The votes are genuine. Apply a refusal without contacting
+                // another voter, before a signing reservation can be used.
+                connections.faults.reachable(0);
+                let family = e.statement().input;
+                let head = holds.hold(family).unwrap();
+                assert_eq!(holds.pending().unwrap(), 1);
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
+                assert!(order.prepare(e.factors.clone()).unwrap().is_none());
+                stopped = Some((head, family));
+                job.reply.send(None).unwrap();
+                continue;
             }
             if matches!(job.schedule, Schedule::RevokeWhileVoting) {
                 let sql = format!(
@@ -376,6 +401,16 @@ impl Installation {
             if let (Some(a), Some(b)) = (&retry.tokens, &done.tokens) {
                 assert!(a.access == b.access && a.identity == b.identity);
             }
+            if matches!(job.schedule, Schedule::HoldBeforeWrite) {
+                // Deliberately forward the original valid completion. The
+                // independent credential Porter must refuse it at insertion.
+                connections.faults.reachable(0);
+                let family = e.statement().output;
+                let head = holds.hold(family).unwrap();
+                assert_eq!(holds.pending().unwrap(), 1);
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
+                stopped = Some((head, family));
+            }
             job.reply.send(Some(done)).unwrap();
         }
         task.await.unwrap().unwrap();
@@ -406,6 +441,24 @@ impl Installation {
         drop(order);
         drop(monitor);
         assert!(child.wait().unwrap().success());
+        holds.stop().unwrap();
+        if let Some((head, family)) = stopped {
+            let log = self.dir.path().join("holds");
+            let launch = |h| {
+                family::Supervisor::launch(
+                    Path::new(env!("CARGO_BIN_EXE_iams")),
+                    &log,
+                    h,
+                    &self.view,
+                )
+            };
+            assert!(launch([0; 32]).is_err());
+            let (mut restarted, _first, _second) = launch(head).unwrap();
+            assert_eq!(restarted.pending().unwrap(), 1);
+            assert_eq!(restarted.hold(family).unwrap(), head);
+            assert_eq!(std::fs::metadata(log).unwrap().len(), 65);
+            restarted.stop().unwrap();
+        }
         pool.close().await;
         connections.network.counts()
     }

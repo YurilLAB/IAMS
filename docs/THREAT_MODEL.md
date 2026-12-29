@@ -43,7 +43,11 @@ a restricted database password. The authority needs exclusive custody of
 the authentication channel. Exposing it would disclose internal records
 and permit denial of service. Signed records, the role checks, invoker
 triggers and lease fence all depend on trusted database administration.
-The test supervisor controls that administration and worker startup. Independent custody and safe restoration still need
+The test supervisor controls that administration and worker startup.
+The local family journal requires a trusted supervisor, independent
+checkpoint retention and correct descriptor handoff. A disconnected
+journal blocks new issuance and storage. An already delivered JWT can
+outlast a local refusal. Independent custody and safe restoration still need
 deployment controls. Access tokens still depend on one
 issuer, one signer, a correct enrollment and trustworthy serialization.
 An intercepted JWT remains subject to the existing DPoP checks. Session

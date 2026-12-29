@@ -180,6 +180,7 @@ pub struct Storage {
     pool: PgPool,
     schema: String,
     view: Issuance,
+    holds: Box<dyn FamilyCheck>,
     rights: Option<rights::Issuer>,
     pub(super) window: std::ops::Range<u64>,
 }
@@ -189,11 +190,12 @@ impl std::fmt::Debug for Storage {
     }
 }
 impl Storage {
-    pub fn new(pool: PgPool, schema: String, view: Issuance) -> Self {
+    pub fn new(pool: PgPool, schema: String, view: Issuance, holds: Box<dyn FamilyCheck>) -> Self {
         Self {
             pool,
             schema,
             view,
+            holds,
             rights: None,
             window: 0..u64::MAX,
         }
@@ -242,7 +244,9 @@ impl Storage {
         Err(Unavailable)
     }
     async fn attempt(&self, entry: Entry<'_>, proof: &Proof) -> Result<bool, Error> {
-        if !proof.permits(&self.view, entry, SystemClock.now()) {
+        if !self.holds.clear(proof.statement())
+            || !proof.permits(&self.view, entry, SystemClock.now())
+        {
             return Ok(false);
         }
         let p = proof.statement();
@@ -271,7 +275,8 @@ impl Storage {
         let Some(current) = Proof::read(&row)? else {
             return Ok(false);
         };
-        if current.completion != proof.completion
+        if checked(&*self.holds, &self.window, p).is_none()
+            || current.completion != proof.completion
             || !current.permits(&self.view, entry, SystemClock.now())
         {
             return Ok(false);
@@ -301,13 +306,12 @@ impl Storage {
                 return Ok(false);
             }
         }
-        if !self.window.contains(&SystemClock.now())
+        if checked(&*self.holds, &self.window, p).is_none()
             || !proof.permits(&self.view, entry, SystemClock.now())
         {
             return Ok(false);
         }
         tx.commit().await?;
-        let now = SystemClock.now();
-        Ok(self.window.contains(&now) && p.current(now))
+        Ok(checked(&*self.holds, &self.window, p).is_some())
     }
 }

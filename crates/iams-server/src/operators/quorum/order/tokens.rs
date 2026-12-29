@@ -6,6 +6,7 @@ pub mod process;
 mod state;
 mod storage;
 use super::*;
+use crate::operators::quorum::holds::FamilyCheck;
 use crate::operators::quorum::issuer::{Evidence, Issuance};
 use iams_crypto::SealKey;
 use iams_oidc::authority::release::{
@@ -13,6 +14,16 @@ use iams_oidc::authority::release::{
 };
 pub use storage::{Entry, Proof, Storage};
 use zeroize::Zeroizing;
+
+/// Read time *after* the bounded journal exchange. A slow response
+/// cannot carry a proposal or a lease across its deadline.
+fn checked(holds: &dyn FamilyCheck, window: &std::ops::Range<u64>, p: &Statement) -> Option<u64> {
+    if !holds.clear(p) {
+        return None;
+    }
+    let now = SystemClock.now();
+    (window.contains(&now) && p.current(now)).then_some(now)
+}
 
 pub type Reservation<'a> = Box<dyn FnOnce(Digest) -> Option<Ordered> + Send + 'a>;
 pub trait TokenSigner: Send + Sync {
@@ -33,6 +44,7 @@ pub struct TokenOrder<'a> {
     key: &'a SigningKey,
     seal: &'a SealKey,
     signer: &'a dyn TokenSigner,
+    holds: &'a dyn FamilyCheck,
     rights: Option<rights::Issuer>,
     window: std::ops::Range<u64>,
 }
@@ -55,6 +67,7 @@ impl<'a> TokenOrder<'a> {
         key: &'a SigningKey,
         seal: &'a SealKey,
         signer: &'a dyn TokenSigner,
+        holds: &'a dyn FamilyCheck,
     ) -> Self {
         Self {
             pool,
@@ -63,6 +76,7 @@ impl<'a> TokenOrder<'a> {
             key,
             seal,
             signer,
+            holds,
             rights: None,
             window: 0..u64::MAX,
         }
@@ -75,7 +89,8 @@ impl<'a> TokenOrder<'a> {
         &self,
         a: &Attestation,
     ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-        if self.key.verifying_key().to_bytes() != self.view.domain.ordering
+        if !self.holds.clear(&a.statement)
+            || self.key.verifying_key().to_bytes() != self.view.domain.ordering
             || sha256(self.signer.public().to_bytes()) != self.view.domain.executor
         {
             return Ok(None);
@@ -126,8 +141,10 @@ impl<'a> TokenOrder<'a> {
             .await;
             match result {
                 Ok(true) => {
-                    let now = SystemClock.now();
-                    if !self.window.contains(&now) || !self.view.verified(&factors, now) {
+                    let Some(now) = checked(self.holds, &self.window, &factors.statement) else {
+                        return Ok(None);
+                    };
+                    if !self.view.verified(&factors, now) {
                         return Ok(None);
                     }
                     return Ok(Evidence::certify(factors, now, self.key));
@@ -192,11 +209,10 @@ impl<'a> TokenOrder<'a> {
             .bind(p.expires.min(self.window.end) as f64)
             .execute(&mut *tx)
             .await?;
-            let now = SystemClock.now();
-            if selected.rows_affected() != 1
-                || !self.window.contains(&now)
-                || !self.view.permits(e, votes, now)
-            {
+            let Some(now) = checked(self.holds, &self.window, p) else {
+                return Ok(Phase::Denied);
+            };
+            if selected.rows_affected() != 1 || !self.view.permits(e, votes, now) {
                 return Ok(Phase::Denied);
             }
             tx.commit().await?;
@@ -249,7 +265,9 @@ impl<'a> TokenOrder<'a> {
             output
         };
         let domain = &self.view.domain;
-        let now = SystemClock.now();
+        let Some(now) = checked(self.holds, &self.window, p) else {
+            return Ok(Phase::Denied);
+        };
         let exact = match (&done.tokens, bodies, &reservation) {
             (None, None, None) => matches!(p.flow, Flow::Login { .. }),
             (Some(s), Some(b), Some(o)) => {
@@ -259,8 +277,7 @@ impl<'a> TokenOrder<'a> {
             }
             _ => false,
         };
-        if !self.window.contains(&now) || !exact || !done.permits(domain, &self.view.roster, p, now)
-        {
+        if !exact || !done.permits(domain, &self.view.roster, p, now) {
             return Ok(Phase::Denied);
         }
         if !completed {
@@ -287,9 +304,11 @@ impl<'a> TokenOrder<'a> {
                 return Ok(Phase::Denied);
             }
         }
+        if checked(self.holds, &self.window, p).is_none() {
+            return Ok(Phase::Denied);
+        }
         tx.commit().await?;
-        let now = SystemClock.now();
-        if !self.window.contains(&now) || !p.current(now) {
+        if checked(self.holds, &self.window, p).is_none() {
             return Ok(Phase::Denied);
         }
         Ok(Phase::Released(Box::new(done)))
@@ -309,8 +328,8 @@ impl<'a> TokenOrder<'a> {
                 &votes,
                 b,
                 Box::new(|challenge| {
-                    let at = SystemClock.now();
-                    if !self.window.contains(&at) || !self.view.permits(e, &votes, at) {
+                    let at = checked(self.holds, &self.window, p)?;
+                    if !self.view.permits(e, &votes, at) {
                         return None;
                     }
                     let r = Ordered::reserve(self.key, p, at, challenge)?;
@@ -325,7 +344,8 @@ impl<'a> TokenOrder<'a> {
         } else {
             None
         };
-        let completion = Ordered::complete(self.key, p, SystemClock.now(), tokens.as_ref())?;
+        let now = checked(self.holds, &self.window, p)?;
+        let completion = Ordered::complete(self.key, p, now, tokens.as_ref())?;
         Some((
             Authorized {
                 votes,

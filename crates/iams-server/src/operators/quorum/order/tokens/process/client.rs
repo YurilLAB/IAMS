@@ -15,6 +15,7 @@ impl Control {
         plan: &Plan,
         password: &str,
         retry: &Digest,
+        holds: &UnixStream,
     ) -> io::Result<Self> {
         if plan.retry != Some(sha256(retry))
             || retry == &[0; 32]
@@ -23,6 +24,7 @@ impl Control {
             return Err(invalid());
         }
         let mut line = Wire::new(socket)?;
+        line.pass(&[holds.try_clone()?.into()])?;
         line.send(&(plan, password, retry), MAX)?;
         if !line.receive::<bool>(5)? {
             return Err(invalid());

@@ -34,8 +34,13 @@ impl std::fmt::Debug for Supervisor {
 impl Supervisor {
     /// Return only the scanner's application side. Keep the supervisor
     /// and the PostgreSQL password outside the HTTP and back-relay hosts.
-    pub fn launch(binary: &Path, plan: &Plan, password: &str) -> io::Result<(Self, UnixStream)> {
-        Self::start(binary, plan, password, None)
+    pub fn launch(
+        binary: &Path,
+        plan: &Plan,
+        password: &str,
+        holds: UnixStream,
+    ) -> io::Result<(Self, UnixStream)> {
+        Self::start(binary, plan, password, holds, false)
     }
     /// The reader receives the scanner-facing connection from a separately
     /// supervised credential writer. Never give it the writer password.
@@ -45,26 +50,30 @@ impl Supervisor {
         password: &str,
         writer: UnixStream,
     ) -> io::Result<(Self, UnixStream)> {
-        Self::start(binary, plan, password, Some(writer))
+        Self::start(binary, plan, password, writer, true)
     }
     fn start(
         binary: &Path,
         plan: &Plan,
         password: &str,
-        writer: Option<UnixStream>,
+        peer: UnixStream,
+        evidence: bool,
     ) -> io::Result<(Self, UnixStream)> {
         if plan.retry.is_some()
-            || plan.subject.is_some() != writer.is_some()
+            || plan.subject.is_some() != evidence
             || plan.view(SystemClock.now()).is_none()
         {
             return Err(invalid());
         }
         let pin = plan.pin().ok_or_else(invalid)?;
         let mut command = std::process::Command::new(binary);
-        match writer {
-            Some(writer) => command.arg("evidence-porter").stdin(OwnedFd::from(writer)),
-            None => command.arg("credential-porter").stdin(Stdio::null()),
-        };
+        command
+            .arg(if evidence {
+                "evidence-porter"
+            } else {
+                "credential-porter"
+            })
+            .stdin(OwnedFd::from(peer));
         command.arg(format!("--pin={pin}")).stdout(Stdio::null());
         let (worker, app) = Worker::launch(command, plan, |line| {
             // Do not transmit the restricted secret until after the
@@ -108,27 +117,32 @@ impl Porter {
 }
 pub fn run(pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-creds");
-    serve(pin, None)
+    serve(pin, false)
 }
 pub fn run_evidence(pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-evidence");
-    let writer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    writer.peer_addr()?;
-    writer.set_nonblocking(true)?;
-    serve(pin, Some(writer))
+    serve(pin, true)
 }
 
-fn serve(pin: &str, endpoint: Option<UnixStream>) -> io::Result<()> {
+fn serve(pin: &str, evidence: bool) -> io::Result<()> {
+    let peer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    peer.peer_addr()?;
+    peer.set_nonblocking(true)?;
     let control = supervision()?;
     let mut line = Wire::new(control.try_clone()?)?;
     let plan: Plan = line.receive(MAX)?;
     if plan.retry.is_some()
-        || plan.subject.is_some() != endpoint.is_some()
+        || plan.subject.is_some() != evidence
         || plan.pin().as_deref() != Some(pin)
     {
         return Err(invalid());
     }
     let view = plan.view(SystemClock.now()).ok_or_else(invalid)?;
+    let (endpoint, journal) = if evidence {
+        (Some(peer), None)
+    } else {
+        (None, Some(family::Gate::open(peer, &view)?))
+    };
     let epoch = view.domain.epoch;
     let (mut scanner, private) = screen(&line)?;
     let password = Zeroizing::new(line.receive::<String>(4096)?);
@@ -157,8 +171,13 @@ fn serve(pin: &str, endpoint: Option<UnixStream>) -> io::Result<()> {
         ))?;
         Porter::Read(Box::new(service))
     } else {
-        let mut writer =
-            Storage::new(pool, plan.database.schema, view.clone()).restricted(plan.roles);
+        let mut writer = Storage::new(
+            pool,
+            plan.database.schema,
+            view.clone(),
+            Box::new(journal.ok_or_else(invalid)?),
+        )
+        .restricted(plan.roles);
         writer.window = window.clone();
         let alarm = alarms.clone();
         Porter::Store(Box::new(CredentialPorter::new(view, writer, move |_| {

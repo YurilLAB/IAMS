@@ -10,6 +10,7 @@ use crate::{
     confine::{self, Needs},
     operators::quorum::{
         fingerprint,
+        holds::family,
         issuer::Policy,
         membership::lease::Lease,
         order::{
@@ -193,6 +194,7 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     let (_lock, key) = signing::order_key(key)?;
     let work = Wire::new(stop_work.try_clone()?)?;
     let mut supervisor = Wire::new(stop_control.try_clone()?)?;
+    let [holds] = supervisor.take()?;
     let (plan, password, seed): (Plan, String, Vec<u8>) = supervisor.receive(MAX)?;
     let (password, seed) = (Zeroizing::new(password), Zeroizing::new(seed));
     if plan.pin().as_deref() != Some(pin)
@@ -204,6 +206,7 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     let seal = SealKey::new(seed.as_slice().try_into().map_err(|_| invalid())?);
     drop(seed);
     let view = plan.view(SystemClock.now()).ok_or_else(invalid)?;
+    let holds = family::Gate::open(UnixStream::from(holds), &view)?;
     if key.verifying_key().to_bytes() != view.domain.ordering {
         return Err(invalid());
     }
@@ -221,8 +224,16 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     runtime
         .block_on(plan.check(&pool, &view))
         .ok_or_else(invalid)?;
-    let mut order = TokenOrder::new(&pool, &plan.database.schema, &view, &key, &seal, &signer)
-        .restricted(plan.roles);
+    let mut order = TokenOrder::new(
+        &pool,
+        &plan.database.schema,
+        &view,
+        &key,
+        &seal,
+        &signer,
+        &holds,
+    )
+    .restricted(plan.roles);
     order.window = plan.lease.issued..plan.lease.until;
     let counts = Counts::default();
     supervisor.send(&true, 5)?;

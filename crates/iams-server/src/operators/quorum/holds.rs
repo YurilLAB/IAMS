@@ -1,6 +1,14 @@
 //! A refusal never needs a vote. This journal contains only fingerprints.
 //! A confirmed hold stops being pending but can never release that session.
 //! Restore requires the independently retained head, even for an empty log.
+#[cfg(target_os = "linux")]
+pub mod family;
+
+/// Every issuer executor must check local denial independently of the
+/// signature bundle. Loss of this check must fail closed.
+pub trait FamilyCheck: Send + Sync {
+    fn clear(&self, statement: &iams_oidc::authority::release::Statement) -> bool;
+}
 use super::{Digest, File, MAX_LOG, Read, Seek, View, Write, io, sha256};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;

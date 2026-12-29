@@ -99,7 +99,18 @@ async fn realm(
     }
     let plan = install.plan(pool, url, schema, &access, None).await;
     let probes = !matches!(*schedule.lock().unwrap(), Schedule::Bench(_));
-    let (writer, credentials) = super::worker::credential_porter(&plan, &access, probes);
+    let hold_path = install.dir.path().join("holds");
+    iams_server::keystore::write_private(&hold_path, b"").unwrap();
+    let (mut holds, order_checks, writer_checks) = super::family::Supervisor::launch(
+        std::path::Path::new(env!("CARGO_BIN_EXE_iams")),
+        &hold_path,
+        [0; 32],
+        &install.view,
+    )
+    .unwrap();
+    assert_eq!(holds.pending().unwrap(), 0);
+    let (writer, credentials) =
+        super::worker::credential_porter(&plan, &access, probes, writer_checks);
     let subject = prior
         .store
         .user_by_username(prior.tenant, "bob")
@@ -115,7 +126,7 @@ async fn realm(
     let schema = schema.to_owned();
     let (ready, ids) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        runtime().block_on(install.serve(url, schema, rx, ready, access))
+        runtime().block_on(install.serve(url, schema, rx, ready, access, (holds, order_checks)))
     });
     let (mut pids, online) = ids
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -217,6 +228,8 @@ enum Failure {
     Redeem,
     Refresh,
     Revoke,
+    HoldBeforeWrite,
+    HoldBeforeSign,
     DirectLocal,
     DirectSplit,
 }
@@ -259,6 +272,8 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let code = totp::code_at(&secret, t.clock.now(), &Default::default());
     if fail == Failure::Login {
         select(path(2));
+    } else if fail == Failure::HoldBeforeWrite {
+        select(Schedule::HoldBeforeWrite);
     }
     let second = send(
         &t,
@@ -269,7 +284,12 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         ),
     )
     .await;
-    if fail == Failure::Login {
+    if fail == Failure::HoldBeforeWrite {
+        refused(&second);
+        let row = query(&format!("SELECT count(*) AS n FROM {schema}.releases WHERE NOT applied AND completion IS NOT NULL AND encrypted IS NULL")).fetch_one(pool).await.unwrap();
+        assert_eq!(row.get::<i64, _>("n"), 1);
+        assert_eq!(writer.status().unwrap().refused, 1);
+    } else if fail == Failure::Login {
         refused(&second)
     } else {
         assert_eq!(second.status, StatusCode::SEE_OTHER);
@@ -291,9 +311,13 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         exchange
             .headers_mut()
             .insert("dpop", proof().parse().unwrap());
-        select(path(if fail == Failure::Redeem { 2 } else { 5 }));
+        select(if fail == Failure::HoldBeforeSign {
+            Schedule::HoldBeforeSign
+        } else {
+            path(if fail == Failure::Redeem { 2 } else { 5 })
+        });
         let pair = send(&t, exchange).await;
-        if fail == Failure::Redeem {
+        if matches!(fail, Failure::Redeem | Failure::HoldBeforeSign) {
             refused(&pair)
         } else {
             let mut current = verify(&t, &pair);
@@ -332,10 +356,29 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             }
         }
     }
-    assert_eq!(state(pool, &schema).await, expected);
+    if fail == Failure::HoldBeforeWrite {
+        // Enrollment consumed a setup code before activation. No new
+        // credential row may have appeared, including one already used.
+        let row = query(&format!(
+            "SELECT count(*) AS codes, count(*) FILTER (WHERE NOT used) AS live,
+            (SELECT count(*) FROM {schema}.refresh_tokens) AS refresh
+            FROM {schema}.auth_codes"
+        ))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("codes"), expected.codes);
+        assert_eq!(row.get::<i64, _>("refresh"), expected.refresh);
+        assert_eq!(row.get::<i64, _>("live"), 0);
+    } else {
+        assert_eq!(state(pool, &schema).await, expected);
+    }
     let health = writer.status().unwrap();
     assert!(health.lease_current && health.epoch == 1);
-    if expected.issued == 0 {
+    if fail == Failure::HoldBeforeWrite {
+        // The proof matches. A hold is a legitimate refusal, not a forged errand.
+        assert_eq!((health.accepted, health.refused, health.alarms), (0, 1, 0));
+    } else if expected.issued == 0 {
         assert_eq!((health.accepted, health.refused, health.alarms), (0, 0, 0));
     } else {
         assert!(
@@ -345,7 +388,10 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     assert_eq!(writer.scan_failure(), None);
     drop(t);
     let counts = worker.join().unwrap();
-    let revoked = u64::from(fail == Failure::Revoke);
+    let revoked = u64::from(matches!(
+        fail,
+        Failure::Revoke | Failure::HoldBeforeSign | Failure::HoldBeforeWrite
+    ));
     assert_eq!(counts.denied, 1 - revoked);
     assert_eq!(counts.completed, expected.issued as u64 + revoked);
     assert_eq!(
@@ -364,6 +410,16 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--holds") {
+        for fail in [Failure::HoldBeforeWrite, Failure::HoldBeforeSign] {
+            scenario(url, &pool, fail).await;
+        }
+        pool.close().await;
+        println!(
+            "PostgreSQL OIDC local family holds before signing and insertion survived restart"
+        );
+        return;
+    }
     if std::env::args().nth(2).as_deref() == Some("--direct") {
         scenario(url, &pool, Failure::DirectLocal).await;
         pool.close().await;
@@ -375,6 +431,8 @@ pub(super) async fn exercise(url: &str) {
         Failure::Login,
         Failure::Redeem,
         Failure::Revoke,
+        Failure::HoldBeforeSign,
+        Failure::HoldBeforeWrite,
         Failure::DirectLocal,
         Failure::DirectSplit,
     ] {
@@ -389,6 +447,7 @@ pub(super) async fn exercise(url: &str) {
     println!(
         "PostgreSQL OIDC confined orderer and screened credential Porter rejected stale plans and unrelated work"
     );
+    println!("PostgreSQL OIDC local family holds before signing and insertion survived restart");
     println!("PostgreSQL OIDC direct verifier passed on local and split entry points");
     println!("PostgreSQL OIDC evidence, ordering and credential roles cannot replace each other");
     println!(

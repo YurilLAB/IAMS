@@ -66,6 +66,7 @@ impl Installation {
         url: &str,
         schema: &str,
         access: &rights::Access,
+        journal: &UnixStream,
     ) -> (Child, Control, Client) {
         let key = self.dir.path().join("ordering");
         let mut bytes = Zeroizing::new(b"iams quorum decision service v1\0".to_vec());
@@ -99,11 +100,13 @@ impl Installation {
                 control.try_clone().unwrap(),
                 &plan,
                 &access.order.password,
-                &[0; 32]
+                &[0; 32],
+                journal
             )
             .is_err()
         );
-        let mut monitor = Control::start(control, &plan, &access.order.password, &retry).unwrap();
+        let mut monitor =
+            Control::start(control, &plan, &access.order.password, &retry, journal).unwrap();
         let status = monitor.status().unwrap();
         assert!(
             status.lease_current
@@ -121,12 +124,14 @@ pub(super) fn credential_porter(
     plan: &Plan,
     access: &rights::Access,
     probes: bool,
+    journal: UnixStream,
 ) -> (Supervisor, UnixStream) {
     let launch = |p: &Plan| {
         Supervisor::launch(
             Path::new(env!("CARGO_BIN_EXE_iams")),
             p,
             &access.store.password,
+            journal.try_clone().unwrap(),
         )
     };
     if probes {

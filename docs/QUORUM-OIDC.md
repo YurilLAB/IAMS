@@ -92,6 +92,7 @@ a random 32-byte result encryption key. It supplies that key and the worker
 password once over a private Unix socket. The result key must survive a
 legitimate restart. Keep it separate from all IAMS server and signing keys.
 
+The supervisor passes a read-only family check channel at startup.
 The worker connects to PostgreSQL on loopback before confinement, verifies
 the lease fence, publication and grants and serves one bounded submission at
 a time. Its other two sockets carry submissions from the trusted authority
@@ -127,7 +128,8 @@ negative tests and verification.
 
 ### Credential Porter
 
-`credential-porter` has only a supervisor socket at startup. It creates
+`credential-porter` receives a supervisor socket and a read-only connection
+to the family journal at startup. It creates
 its own scanner, passes the scanner front and alarm channel to supervision
 and then receives its own password. Its plan pins the storage role and
 contains no retry key. The supervisor releases the scanner front to its
@@ -136,6 +138,31 @@ The Porter accepts only `put_code` and `put_refresh`. Other errands end the
 connection. Its fixed management response reports the epoch, lease status
 and counts of accepted writes (including retries), refusals and alarms.
 The application cannot submit its own receipt or vote count.
+
+### Immediate family holds
+
+The supervisor starts `family-holds` with a private existing journal and an
+independently retained head. The journal runs under keeper confinement with
+no key, vote socket, network access or database. It checks two independent
+read-only streams. Both the token orderer and the credential writer must
+obtain a fresh answer for the authorization code fingerprint. The same
+fingerprint identifies all subsequent refreshes, scoped to the deployment,
+tenant, issuer and client. A new sign-in has a different identifier.
+
+On suspected compromise use the supervisor's dedicated hold command with
+that fingerprint. It waits for local durable storage only. Record the
+returned head separately. Restarting from a different head stops startup.
+A broken, cross-wired or stale check blocks release, including authorized
+retries. A genuine refusal adds to the refused count. Only a mismatched or
+malformed credential is an alarm. The journal stores session fingerprints,
+never the code or JWT. It has no clear operation.
+
+This hold covers future decisions and delivery by the connected workers.
+Operations that already passed their last check can be in flight. Existing
+self-contained JWTs may be accepted until expiry. A local hold cannot
+recall those JWTs or update another host. Leave the refusal in place until
+authoritative reconciliation. This fixture exercises the local boundary
+only. The supervised grant profile has its own revocation protocol.
 
 ### Separate PostgreSQL privileges
 

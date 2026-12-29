@@ -22,6 +22,8 @@ digraph IAMS {
         label="Isolated personal OIDC test"
         color="#78b4a5"
         factors [label="Credential verifier\nPassword, TOTP, PKCE and DPoP",fillcolor="#d9ebff"]
+        reader [label="Scanner and evidence Porter\nOne account and client"]
+        family [label="Local family hold\nDurable refusal",color="#b05f42",fillcolor="#ffede2"]
         state [label="PostgreSQL 16\nSigned account and live family"]
         endorsements [label="Five confined voters\n3 approvals per exact output",fillcolor="#e3f5ed"]
         reg [label="Recheck and reserve input\nSigned orderer challenge",fillcolor="#e3f5ed"]
@@ -29,7 +31,10 @@ digraph IAMS {
         jwt [label="Confined JWT signer\nVerify exact claims"]
         write [label="Scanner and restricted Porter\nCheck bundle and credential row"]
         response [label="Conditional insert\nCode or token response",fillcolor="#e3f5ed"]
-        factors -> state -> endorsements -> reg
+        factors -> reader -> state -> endorsements -> reg
+        family -> reg [style=dashed]
+        family -> write [style=dashed]
+        {rank=same;endorsements;family}
         reg -> code
         reg -> jwt
         {code jwt} -> write
