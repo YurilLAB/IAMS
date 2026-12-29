@@ -3546,6 +3546,7 @@ fn applications_hear_of_sign_outs_even_if_that_was_the_end_of_the_server() {
         heard.get(n).cloned()
     };
     let alice = change(PASSWORD, NEW);
+    let first_change = now();
     let told = wait_for("message", || heard(0));
     // The application can check that it comes from IAMS.
     let token = told.strip_prefix("logout_token=").unwrap();
@@ -3572,6 +3573,9 @@ fn applications_hear_of_sign_outs_even_if_that_was_the_end_of_the_server() {
     running = site.start();
     site.sign_in(NEW, None).unwrap();
     std::thread::sleep(Duration::from_millis(500));
+    // Sign-outs are recorded in whole seconds. A fast restart can leave the
+    // second change in the same second, which counts as the same sign-out.
+    wait_for("the next second", || (now() > first_change).then_some(()));
     assert_eq!(heard(1), None);
 
     // The application is busy, and before IAMS tries again, the server ends.
