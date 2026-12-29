@@ -3319,6 +3319,8 @@ fn one_process_tells_applications_of_sign_outs_as_well() {
     change(&site, PASSWORD, NEW);
     wait_for("message", || heard.lock().unwrap().first().cloned());
     site.sign_in(NEW, None).unwrap();
+    // Applications hear once a second of the same person. A fast machine gets here within one.
+    std::thread::sleep(Duration::from_secs(1));
     // It doesn't stop before the message is out.
     change(&site, NEW, PASSWORD);
     running.signal("-TERM");
