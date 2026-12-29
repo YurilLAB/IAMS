@@ -24,6 +24,48 @@ sys.exit(int(sys.argv[1]))
         with patch.dict(os.environ, settings, clear=True), contextlib.redirect_stdout(io.StringIO()):
             return evidence.run(profile, [sys.executable, "-c", script, str(status), *conditions])
 
+    def test_only_empty_regular_known_single_link_markers_count(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "observed"
+            directory.mkdir()
+            external = Path(root) / "outside"
+            external.touch()
+            first = directory / "root-memory"
+            first.touch()
+            self.assertEqual(evidence.markers(directory), ({"root-memory"}, False))
+            second = directory / "root-mount-namespace"
+            for build in [
+                lambda: second.symlink_to(external),
+                lambda: second.hardlink_to(external),
+                lambda: second.write_text("payload"),
+                lambda: second.mkdir(),
+                lambda: (directory / "extra").touch(),
+            ]:
+                build()
+                self.assertEqual(evidence.markers(directory), ({"root-memory"}, True))
+                for entry in directory.iterdir():
+                    if entry != first:
+                        entry.rmdir() if entry.is_dir() else entry.unlink()
+
+    def test_unknown_marker_fails_even_with_all_evidence_and_never_reaches_summary(self):
+        unexpected = "unreviewed-private-data"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary"
+            result = self.exercise("root", evidence.PROFILES["root"] | {unexpected}, GITHUB_STEP_SUMMARY=str(path))
+            self.assertEqual(result, 1)
+            self.assertIn("invalid marker", path.read_text())
+            self.assertNotIn(unexpected, path.read_text())
+
+    def test_minimum_rust_and_independent_database_require_their_real_suites(self):
+        expected = {"password-js", "scim-lifecycle", "scanner-process", "five-voters"}
+        self.assertEqual(self.exercise("msrv", expected), 0)
+        for marker in expected:
+            self.assertEqual(self.exercise("msrv", expected - {marker}), 1)
+        args = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
+        self.assertEqual(self.exercise("postgres-store", evidence.STORE, **args), 0)
+        for marker in evidence.STORE:
+            self.assertEqual(self.exercise("postgres-store", evidence.STORE - {marker}, **args), 1)
+
     def test_stale_success_cannot_cover_a_skipped_root_check(self):
         with tempfile.TemporaryDirectory() as old:
             (Path(old) / "root-memory").touch()

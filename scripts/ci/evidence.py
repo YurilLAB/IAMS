@@ -3,9 +3,11 @@
 import os
 import re
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 SCANNER = {"scanner-both-paths", "scanner-restart"}
 LOCAL = SCANNER | {"scanner-process", "password-js", "scim-lifecycle", "five-voters"}
@@ -26,12 +28,13 @@ PROFILES = {
     "workspace": LOCAL,
     "root": {"root-memory", "root-mount-namespace"},
     "quorum": QUORUM,
+    "postgres-store": STORE,
     "postgres": LOCAL | QUORUM | STORE | LANDLOCK | {"pg-oidc", "pg-http", "pg-backup", "pg-backup-peer", "pg-isolation"},
     "root-postgres": SCANNER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
     },
     "coverage": STORE | QUORUM | {"pg-backup", "pg-backup-peer", "scim-lifecycle", "password-js", "scanner-process"},
-    "msrv": {"scanner-process"},
+    "msrv": {"scanner-process","password-js","scim-lifecycle","five-voters"},
 }
 
 
@@ -90,6 +93,22 @@ def attribution(start):
     return label, None
 
 
+def markers(directory):
+    # Only a newly created empty file can represent a condition. Never
+    # read marker contents or publish unreviewed names in a job summary.
+    known = set().union(*PROFILES.values(), *OPTIONAL.values())
+    seen = set()
+    invalid = False
+    for entry in directory.iterdir():
+        info = entry.lstat()
+        if (entry.name not in known or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_size != 0):
+            invalid = True
+        else:
+            seen.add(entry.name)
+    return seen, invalid
+
+
 def run(profile, command):
     required = PROFILES[profile]
     env = os.environ.copy()
@@ -109,16 +128,20 @@ def run(profile, command):
     # Never share markers between steps, job retries, cache restores or users.
     with tempfile.TemporaryDirectory(prefix="iams-checks-") as path:
         env["IAMS_TEST_EVIDENCE"] = path
+        started = time.monotonic()
         result = subprocess.run(command, env=env, check=False)
-        seen = {p.name for p in Path(path).iterdir() if p.is_file() and not p.is_symlink()}
+        elapsed = time.monotonic() - started
+        seen, invalid = markers(Path(path))
 
     missing = required - seen
     label, error = attribution(start)
-    passed = not missing and result.returncode == 0 and not error
+    passed = not (missing or invalid or error) and result.returncode == 0
     message = [
         f"### {profile} {'passed' if passed else 'failed'}",
         "",
         label,
+        "",
+        f"Command duration {elapsed:.1f} seconds",
         "",
         f"Required conditions observed {len(required & seen)} / {len(required)}",
         "",
@@ -130,6 +153,8 @@ def run(profile, command):
         message.append(f"- Optional `{name}` {status}")
     if error:
         message.append(f"\n{error}")
+    if invalid:
+        message.append("\nEvidence directory contained an unrecognized name or invalid marker.")
     if result.returncode:
         message.append(f"\nTest command exited with status {result.returncode}.")
     if missing:

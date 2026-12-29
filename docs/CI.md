@@ -13,8 +13,9 @@ A green run on an earlier head says nothing about a later one.
 |---|---|
 | Workflow and operation inventory | Check the workflow and test scripts, verify the coverage and evidence readers, and compare the approval matrix with the dispatchers and HTTP registrations |
 | fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
-| minimum supported Rust | Compile all targets on Rust 1.89, run library tests for every crate and exercise the scanner process |
-| tests on PostgreSQL | Run the five-process fixture, the store, OIDC and server suites, and a privileged isolation run against PostgreSQL 16 |
+| minimum supported Rust | Compile all targets on Rust 1.89 and run library tests, the browser script, scanner, keeper admission, five voters, provisioning, authentication, renewal and human approvals |
+| tests on PostgreSQL | Exercise the complete store, OIDC and server suites including the process fixture against PostgreSQL 16 |
+| PostgreSQL keeper processes and privileged isolation | Independently verify the database version, store and restricted role, repeat the process fixture and run Linux isolation with elevated privileges |
 | Rust line coverage | Measure library and binary tests, discovered integration suites and the quorum driver with an independent PostgreSQL 16 service |
 | systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
 | static build | Test the workspace natively on x86-64 and ARM64 under musl, verify the release, check hardware and exercise it in older distribution containers |
@@ -26,11 +27,19 @@ A green run on an earlier head says nothing about a later one.
 A local test can return early if a database, privilege or Linux feature
 is missing. [The runner](../scripts/ci/evidence.py) gives each test command
 a fresh private directory. Test-only code creates an empty file with a
-fixed name after it reaches a required condition. A failed command,
+fixed name after it reaches a required condition. Only single-link,
+regular, empty files with known names are accepted. A failed command,
 missing condition or changed revision fails that step. Markers cannot
 carry a password, connection URL or application data. They describe
 particular conditions. They are neither a count of passed tests nor
 independent attestations against malicious test code.
+
+The two PostgreSQL jobs and the coverage job each have a separate service.
+This allows a repeat to finish even when an unrelated suite fails. The
+privileged run still executes after a failed process test unless the
+workflow was cancelled. A job retains every failure. Each command reports
+its duration and conditions separately. Both screened paths have to
+complete the real HTTP issuer checks at two and three votes.
 
 The PostgreSQL suite checks the connected server's major version,
 store conformance with owner and limited logins, concurrent migration,
@@ -109,7 +118,11 @@ For the workflow scripts and test profiles use the following commands.
 python3 -B -m unittest discover -s scripts/ci
 python3 scripts/check-quorum-inventory.py
 cargo +1.89 check --workspace --all-targets --locked
-python3 scripts/ci/evidence.py msrv cargo +1.89 test --workspace --locked --lib --test scanner
+shellcheck deploy/*.sh
+cargo fmt --manifest-path fuzz/Cargo.toml --check
+python3 scripts/ci/evidence.py msrv cargo +1.89 test --workspace --locked --no-fail-fast \
+    --lib --test scanner --test quorum --test password_js --test scim \
+    --test keeper_membership --test flows --test renewals --test approvals
 cargo fetch --manifest-path fuzz/Cargo.toml --locked
 cargo audit
 cargo audit --no-fetch --file fuzz/Cargo.lock
@@ -122,6 +135,10 @@ or newer and install `psql` and Node.js. The full hosted run also uses
 privileged disposable VMs. Never run deployment test scripts on a live host.
 
 ```sh
+IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres-store \
+    cargo test -p iams-store-postgres --test conformance --locked
+IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py quorum \
+    cargo test -p iams-server --test quorum --locked
 IAMS_TEST_STORE=postgres python3 scripts/ci/evidence.py postgres \
     cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked --no-fail-fast
 ```
