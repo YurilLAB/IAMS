@@ -63,9 +63,9 @@ pub(super) async fn bootstrap(order: &Order, site: &Site) {
     for sql in [
         "CREATE TABLE identifiers(id bytea PRIMARY KEY CHECK(octet_length(id)=16))",
         "CREATE TABLE epochs(epoch bigint PRIMARY KEY CHECK(epoch > 0), id bytea UNIQUE NOT NULL,
-         domain jsonb NOT NULL, recorded jsonb NOT NULL, proof jsonb NOT NULL, enabled boolean NOT NULL)",
+         domain jsonb NOT NULL, recorded jsonb NOT NULL, proof jsonb NOT NULL, enabled boolean NOT NULL,installed bigint NOT NULL DEFAULT floor(extract(epoch from clock_timestamp()))::bigint)",
         "CREATE TABLE fence(singleton boolean PRIMARY KEY CHECK(singleton),
-         epoch bigint NOT NULL REFERENCES epochs(epoch))",
+         epoch bigint NOT NULL REFERENCES epochs(epoch),leased_until bigint NOT NULL DEFAULT 0)",
     ] {
         query(sql).execute(&mut *tx).await.unwrap();
     }
@@ -108,7 +108,8 @@ pub(super) async fn bootstrap(order: &Order, site: &Site) {
         .await
         .unwrap()
     );
-    query("INSERT INTO fence VALUES(true,1)")
+    query("INSERT INTO fence VALUES(true,1,$1)")
+        .bind(site.lease.fence_until().unwrap() as i64)
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -151,6 +152,16 @@ pub(super) async fn bootstrap(order: &Order, site: &Site) {
     println!("PostgreSQL legacy writer fenced before publishing epoch 1");
 }
 
+// Real process and database clocks. Never modify the register to speed up
+// the test. The expiry margin is part of what is exercised here.
+async fn after_lease(until: u64) {
+    let left = until.saturating_sub(SystemClock.now());
+    assert!(left <= 18);
+    if left > 0 {
+        tokio::time::sleep(Duration::from_secs(left)).await;
+    }
+}
+
 pub(super) async fn replace_then_retire(
     order: &Order,
     site: &Site,
@@ -191,6 +202,44 @@ pub(super) async fn replace_then_retire(
     let service = order.service();
     let a = make();
     let b = make();
+    let root = site.lease.history[0].pin().unwrap();
+    let challenge = *random::bytes();
+    assert!(
+        service
+            .renew([0; 32], old, challenge, 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .renew(root, &next, challenge, 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let last = service
+        .renew(root, old, challenge, 3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(last.active(root, old, &site.ops, challenge, SystemClock.now()));
+    assert!(!last.active(root, old, &site.ops, [0; 32], SystemClock.now()));
+    assert!(!last.active(root, old, &site.ops, challenge, last.until));
+    // Even complete old and new bundles must wait for the outstanding lease
+    // and the clock margin. No locks are held while waiting.
+    assert!(
+        !Change::Replace(&a, &candidate)
+            .install(&service)
+            .await
+            .unwrap()
+    );
+    after_lease(
+        last.fence_until()
+            .unwrap()
+            .max(site.lease.fence_until().unwrap()),
+    )
+    .await;
     let mut bad = make();
     bad.old.pop();
     assert!(
@@ -216,8 +265,53 @@ pub(super) async fn replace_then_retire(
     // The old view is still internally consistent, even for a recorded
     // success. Current trusted state wins over that stale local copy.
     assert_eq!(order.commit(view, winner, bundle).await, Outcome::Denied);
+    let challenge = *random::bytes();
+    assert!(
+        service
+            .renew(root, old, challenge, 3)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let lease = service
+        .renew(root, &next, challenge, 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.history.len(), 2);
+    assert!(lease.active(root, &next, &candidate, challenge, SystemClock.now()));
+    let mut altered = lease.clone();
+    altered.history[1].certificate.old.pop();
+    assert!(!altered.active(root, &next, &candidate, challenge, SystemClock.now()));
+    // The replacement must demonstrate key possession under its own pin,
+    // and refuse every earlier proposal. No change is authorized by startup.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replacement");
+    iams_server::keystore::write_private(&path, b"").unwrap();
+    let at = SystemClock.now();
+    let facts = Snapshot::attest(&order.key, &next, &site.user, site.access.clone(), at).unwrap();
+    let next_view = facts.verify(&next, &candidate, at).unwrap();
+    let mut future = site.request.clone();
+    let p = &mut future.proposal;
+    p.id = *random::bytes();
+    p.domain = next.clone();
+    p.issued = at;
+    p.expires = at + 30;
+    future.intent = intent(&site.app, &site.access, p);
+    future.approvals = vec![site.operator.sign(&p.bytes())];
+    let provision = Provision {
+        domain: next.clone(),
+        recorded: candidate.clone(),
+        root,
+        challenge,
+        lease: lease.clone(),
+        facts: Facts::Grant(Box::new(facts)),
+        checkpoint: None,
+    };
+    let mut node = Peer::provisioned(&replacement, &path, &provision);
+    assert!(node.vote(winner).is_none());
     let mut proof = Retirement {
-        current: next,
+        current: next.clone(),
         id: *random::bytes(),
         issued: now,
         expires: now + 30,
@@ -230,7 +324,29 @@ pub(super) async fn replace_then_retire(
         .collect();
     assert!(!Change::Retire(&proof).install(&service).await.unwrap());
     proof.operators.push(site.operator.sign(&proof.bytes()));
+    assert!(!Change::Retire(&proof).install(&service).await.unwrap());
+    after_lease(lease.fence_until().unwrap()).await;
+    let votes: Vec<_> = members[..3]
+        .iter()
+        .map(|k| future.proposal.ballot().sign(k, true))
+        .collect();
+    assert!(next_view.permits(&future, &votes, SystemClock.now()));
+    assert!(node.vote(&future).is_none());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    proof.operators.clear();
+    assert!(!Change::Retire(&proof).install(&service).await.unwrap());
+    proof.operators.push(site.operator.sign(&proof.bytes()));
     assert!(Change::Retire(&proof).install(&service).await.unwrap());
+    assert!(
+        service
+            .renew(root, &next, *random::bytes(), 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    println!(
+        "PostgreSQL expiring voter leases, challenged replacement and retired register passed"
+    );
     assert!(!Change::Retire(&proof).install(&service).await.unwrap());
     assert!(!other.install(&service).await.unwrap());
     assert_eq!(order.commit(view, winner, bundle).await, Outcome::Denied);

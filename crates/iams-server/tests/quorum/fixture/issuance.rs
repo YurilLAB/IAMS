@@ -102,6 +102,17 @@ impl Installation {
             transition,
         };
         assert!(initial.verifies(None, &ops, &ops, now));
+        let lease = Lease::bootstrap(
+            Installed {
+                certificate: initial.clone(),
+                recorded: ops.clone(),
+                at: now,
+            },
+            &order,
+            *random::bytes(),
+            now + 60,
+        )
+        .unwrap();
         send(
             &mut signer.child.stdin.take().unwrap(),
             &(&domain, &ops, &initial, &policy),
@@ -111,7 +122,9 @@ impl Installation {
         let provision = Provision {
             domain,
             recorded: ops,
-            initial,
+            root: lease.history[0].pin().unwrap(),
+            challenge: lease.challenge,
+            lease,
             facts: Facts::Issuer(Box::new(policy)),
             checkpoint: None,
         };
@@ -131,14 +144,15 @@ impl Installation {
             .unwrap();
         for sql in [
             "CREATE TABLE identifiers(id bytea PRIMARY KEY CHECK(octet_length(id)=16))",
-            "CREATE TABLE epochs(epoch bigint PRIMARY KEY CHECK(epoch>0),id bytea UNIQUE NOT NULL,domain jsonb NOT NULL,recorded jsonb NOT NULL,proof jsonb NOT NULL,enabled boolean NOT NULL)",
-            "CREATE TABLE fence(singleton boolean PRIMARY KEY CHECK(singleton), epoch bigint NOT NULL REFERENCES epochs(epoch))",
+            "CREATE TABLE epochs(epoch bigint PRIMARY KEY CHECK(epoch>0),id bytea UNIQUE NOT NULL,domain jsonb NOT NULL,recorded jsonb NOT NULL,proof jsonb NOT NULL,enabled boolean NOT NULL,installed bigint NOT NULL DEFAULT floor(extract(epoch from clock_timestamp()))::bigint)",
+            "CREATE TABLE fence(singleton boolean PRIMARY KEY CHECK(singleton), epoch bigint NOT NULL REFERENCES epochs(epoch),leased_until bigint NOT NULL DEFAULT 0)",
             "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
             input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
             evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,encrypted text,applied boolean NOT NULL DEFAULT false)",
         ]{query(sql).execute(&mut *tx).await.unwrap();}
         let p = &self.provision;
-        let id = p.initial.transition.id.as_slice();
+        let initial = &p.lease.history[0].certificate;
+        let id = initial.transition.id.as_slice();
         query("INSERT INTO identifiers(id) VALUES($1)")
             .bind(id)
             .execute(&mut *tx)
@@ -148,11 +162,12 @@ impl Installation {
             .bind(id)
             .bind(Json(&p.domain))
             .bind(Json(&p.recorded))
-            .bind(Json(&p.initial))
+            .bind(Json(initial))
             .execute(&mut *tx)
             .await
             .unwrap();
-        query("INSERT INTO fence VALUES(true,1)")
+        query("INSERT INTO fence VALUES(true,1,$1)")
+            .bind(p.lease.fence_until().unwrap() as i64)
             .execute(&mut *tx)
             .await
             .unwrap();

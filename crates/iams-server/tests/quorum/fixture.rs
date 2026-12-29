@@ -6,7 +6,10 @@ use iams_server::operators::quorum::{
 };
 use iams_server::operators::quorum::{
     Context, Snapshot, grant_policy,
-    membership::{Certificate, Transition},
+    membership::{
+        Certificate, Transition,
+        lease::{Installed, Lease},
+    },
     private::{Facts, Provision},
 };
 mod admission;
@@ -23,7 +26,7 @@ use iams_crypto::{
     hash::sha256,
     keeper::{
         KeeperSecret,
-        vote::{Checkpoint, Roster, Vote},
+        vote::{Checkpoint, Ready, Roster, Vote},
     },
     operator::OperatorSecret,
     random,
@@ -84,7 +87,16 @@ impl Peer {
         if provision.checkpoint.is_none() {
             iams_server::keystore::write_private(&key_path, key.to_text().as_bytes()).unwrap();
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let (mut supervisor, boot) = UnixStream::pair().unwrap();
+        supervisor
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        supervisor
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let challenge: [u8; 32] = *random::bytes();
+        let sent = SystemClock.now();
+        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
             .arg("voter")
             .arg("--journal")
             .arg(path)
@@ -92,11 +104,18 @@ impl Peer {
             .arg(key_path)
             .arg(format!("--pin={}", provision.pin().unwrap()))
             .env_clear()
-            .stdin(Stdio::piped())
+            .stdin(OwnedFd::from(boot))
             .stdout(OwnedFd::from(other))
             .spawn()
             .unwrap();
-        send(&mut child.stdin.take().unwrap(), provision).unwrap();
+        supervisor.write_all(&challenge).unwrap();
+        send(&mut supervisor, provision).unwrap();
+        let ready: Ready = receive(&mut supervisor).unwrap();
+        let pin = b64::decode(&provision.pin().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(ready.verifies(&key.public(), pin, challenge, sent, SystemClock.now()));
         Self { line, child }
     }
     fn vote(&mut self, r: &Request) -> Option<Vote> {
@@ -126,6 +145,7 @@ struct Site {
     request: Request,
     view: View,
     certificate: Certificate,
+    lease: Lease,
     snapshot: Snapshot,
 }
 impl Site {
@@ -133,7 +153,9 @@ impl Site {
         Provision {
             domain: self.request.proposal.domain.clone(),
             recorded: self.ops.clone(),
-            initial: self.certificate.clone(),
+            root: self.lease.history[0].pin().unwrap(),
+            challenge: self.lease.challenge,
+            lease: self.lease.clone(),
             facts: Facts::Grant(Box::new(self.snapshot.clone())),
             checkpoint: checkpoint.cloned(),
         }
@@ -189,6 +211,17 @@ impl Site {
             transition,
         };
         assert!(certificate.verifies(None, &ops, &ops, now));
+        let lease = Lease::bootstrap(
+            Installed {
+                certificate: certificate.clone(),
+                recorded: ops.clone(),
+                at: now,
+            },
+            key,
+            *random::bytes(),
+            now + 14,
+        )
+        .unwrap();
         let snapshot = Snapshot::attest(key, &domain, &user, access.clone(), now).unwrap();
         let view = snapshot.verify(&domain, &ops, now).unwrap();
         assert!(snapshot.verify(&domain, &ops, now + 60).is_none());
@@ -225,6 +258,7 @@ impl Site {
             },
             view,
             certificate,
+            lease,
             snapshot,
         }
     }
@@ -241,7 +275,7 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
     };
     facts.access.username = "somebody else".to_string();
     let mut missing = site.provision(None);
-    missing.initial.new.pop();
+    missing.lease.history[0].certificate.new.pop();
     let mut changed = site.provision(None);
     let Facts::Grant(facts) = &mut changed.facts else {
         unreachable!()
@@ -255,7 +289,15 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
     ] {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let (mut supervisor, boot) = UnixStream::pair().unwrap();
+        supervisor
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        supervisor
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let challenge: [u8; 32] = *random::bytes();
+        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
             .arg("voter")
             .arg("--journal")
             .arg(&path)
@@ -264,12 +306,14 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
             .arg("--pin")
             .arg(pin)
             .env_clear()
-            .stdin(Stdio::piped())
+            .stdin(OwnedFd::from(boot))
             .stdout(OwnedFd::from(theirs))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        send(&mut child.stdin.take().unwrap(), &provision).unwrap();
+        supervisor.write_all(&challenge).unwrap();
+        send(&mut supervisor, &provision).unwrap();
+        supervisor.shutdown(std::net::Shutdown::Write).unwrap();
         ours.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = Vec::new();
         ours.read_to_end(&mut response).unwrap();
@@ -691,7 +735,7 @@ pub fn run() {
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(32),
                 ordering::exercise(&url, &site, &decisions, &keys, signer, second, order_key),
             )
             .await

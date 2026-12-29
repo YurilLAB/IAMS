@@ -4,7 +4,7 @@
 use super::{
     Context, Domain, Operators, Snapshot, Voter,
     issuer::{Issuance, Policy},
-    membership::Certificate,
+    membership::lease::Lease,
 };
 use crate::{
     confine::{self, Needs},
@@ -12,12 +12,16 @@ use crate::{
     link::votes,
 };
 use iams_core::{Clock, SystemClock};
-use iams_crypto::{b64, hash::sha256, keeper::vote::Checkpoint};
+use iams_crypto::{
+    b64,
+    hash::sha256,
+    keeper::vote::{Checkpoint, Ready},
+};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::AsFd,
         unix::{
@@ -41,7 +45,10 @@ pub enum Facts {
 pub struct Provision {
     pub domain: Domain,
     pub recorded: Operators,
-    pub initial: Certificate,
+    /// Pin, expected domain and challenge originate at the trusted supervisor.
+    pub root: [u8; 32],
+    pub challenge: [u8; 32],
+    pub lease: Lease,
     pub facts: Facts,
     pub checkpoint: Option<Checkpoint>,
 }
@@ -92,7 +99,14 @@ fn journal(path: &Path) -> io::Result<File> {
 
 pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-voter");
-    let input = Provision::read(io::stdin(), pin)?;
+    let mut supervisor = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    supervisor.peer_addr()?;
+    let budget = Some(std::time::Duration::from_secs(5));
+    supervisor.set_read_timeout(budget)?;
+    supervisor.set_write_timeout(budget)?;
+    let mut challenge = [0; 32];
+    supervisor.read_exact(&mut challenge)?;
+    let input = Provision::read(&mut supervisor, pin)?;
     let key = keystore::keeper_secret(key, Some(&input.recorded)).map_err(|_| refused())?;
     let file = journal(log)?;
     // Opening and locking are startup privileges. Parse the journal only
@@ -105,25 +119,57 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
         return Err(refused());
     }
     let now = SystemClock.now();
-    if input.initial.transition.to != input.domain
-        || !input
-            .initial
-            .verifies(None, &input.recorded, &input.recorded, now)
-    {
+    if !input.lease.active(
+        input.root,
+        &input.domain,
+        &input.recorded,
+        input.challenge,
+        now,
+    ) {
         return Err(refused());
     }
+    let window = input.lease.issued..input.lease.until;
     let voter = Voter::load_locked(key, file, input.checkpoint.as_ref())?;
+    let expected = input.domain.clone();
+    let start = move |context: Context<'_>| {
+        let now = SystemClock.now();
+        if !window.contains(&now)
+            || voter.head.as_ref().is_some_and(|h| h.at > now)
+            || voter.records.last().is_some_and(|(last, _)| {
+                let prior = last.domain();
+                prior.cluster != expected.cluster
+                    || prior.epoch > expected.epoch
+                    || (prior.epoch == expected.epoch && prior != &expected)
+            })
+            || !context.roster().contains(&voter.key.public())
+        {
+            return Err(refused());
+        }
+        let pin = b64::decode(pin)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(refused)?;
+        let ready = Ready::confirm(&voter.key, pin, challenge, now).ok_or_else(refused)?;
+        let bytes = serde_json::to_vec(&ready).map_err(|_| refused())?;
+        supervisor.write_all(
+            &u16::try_from(bytes.len())
+                .map_err(|_| refused())?
+                .to_be_bytes(),
+        )?;
+        supervisor.write_all(&bytes)?;
+        drop(supervisor);
+        votes::private(line, voter, context, window)
+    };
     match input.facts {
         Facts::Grant(facts) => {
             let view = facts
                 .verify(&input.domain, &input.recorded, now)
                 .ok_or_else(refused)?;
-            votes::private(line, voter, Context::Grants(&view))
+            start(Context::Grants(&view))
         }
         Facts::Issuer(policy) => {
             let issuer =
                 Issuance::new(input.domain, input.recorded, *policy).ok_or_else(refused)?;
-            votes::private(line, voter, Context::Issuer(&issuer))
+            start(Context::Issuer(&issuer))
         }
     }
 }

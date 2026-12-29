@@ -73,6 +73,63 @@ impl Vote {
     }
 }
 
+/// Proof of possession after a supervisor-pinned startup. The commitment
+/// covers the entire provision, including membership and journal head.
+/// This cannot be counted as a vote, a lease or a decision checkpoint.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ready {
+    pub at: u64,
+    pub signature: Vec<u8>,
+}
+impl Ready {
+    fn message(key: &KeeperKey, pin: [u8; 32], challenge: [u8; 32], at: u64) -> Vec<u8> {
+        [
+            b"iams voter readiness v1\0".as_slice(),
+            &key.0,
+            &pin,
+            &challenge,
+            &at.to_be_bytes(),
+        ]
+        .concat()
+    }
+    pub fn confirm(
+        key: &KeeperSecret,
+        pin: [u8; 32],
+        challenge: [u8; 32],
+        at: u64,
+    ) -> Option<Self> {
+        if challenge == [0; 32] || pin == [0; 32] {
+            return None;
+        }
+        let signature = key
+            .0
+            .sign(&Self::message(&key.public(), pin, challenge, at))
+            .to_bytes()
+            .to_vec();
+        Some(Self { at, signature })
+    }
+    pub fn verifies(
+        &self,
+        key: &KeeperKey,
+        pin: [u8; 32],
+        challenge: [u8; 32],
+        sent: u64,
+        now: u64,
+    ) -> bool {
+        challenge != [0; 32]
+            && pin != [0; 32]
+            && (sent..=now).contains(&self.at)
+            && now - sent <= 10
+            && VerifyingKey::from_bytes(&key.0).is_ok_and(|pk| {
+                Signature::from_slice(&self.signature).is_ok_and(|s| {
+                    pk.verify_strict(&Self::message(key, pin, challenge, self.at), &s)
+                        .is_ok()
+                })
+            })
+    }
+}
+
 /// Signed, hash-linked head of one keeper's decision journal. Keep a copy
 /// independently. A completely intact old prefix cannot reveal its own age.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,6 +233,26 @@ impl Roster {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn readiness_requires_the_fresh_supervisor_challenge_and_is_never_a_vote() {
+        let key = KeeperSecret::generate();
+        let other = KeeperSecret::generate();
+        let r = Ready::confirm(&key, [1; 32], [2; 32], 10).unwrap();
+        assert!(r.verifies(&key.public(), [1; 32], [2; 32], 9, 11));
+        assert!(!r.verifies(&other.public(), [1; 32], [2; 32], 9, 11));
+        assert!(!r.verifies(&key.public(), [1; 32], [3; 32], 9, 11));
+        assert!(!r.verifies(&key.public(), [3; 32], [2; 32], 9, 11));
+        assert!(!r.verifies(&key.public(), [1; 32], [2; 32], 11, 12));
+        assert!(!r.verifies(&key.public(), [1; 32], [2; 32], 10, 21));
+        let mut v = Ballot {
+            digest: [1; 32],
+            epoch: 2,
+            expires: 15,
+        }
+        .sign(&key, true);
+        v.signature = r.signature;
+        assert!(!v.authentic(&key.public()));
+    }
     #[test]
     fn every_checkpoint_binds_one_vote_and_its_predecessor() {
         let key = KeeperSecret::generate();

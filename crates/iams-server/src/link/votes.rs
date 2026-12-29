@@ -75,6 +75,7 @@ pub fn private(
     mut line: std::os::unix::net::UnixStream,
     mut voter: Voter,
     view: Context<'_>,
+    window: std::ops::Range<u64>,
 ) -> io::Result<()> {
     use std::io::{Read, Write};
     loop {
@@ -90,7 +91,17 @@ pub fn private(
         let mut buf = Zeroizing::new(vec![0; n]);
         line.read_exact(&mut buf)?;
         let request: Question = decode(&buf)?;
-        let vote = voter.answer(view, &request, SystemClock.now())?;
+        let now = SystemClock.now();
+        let answer = if window.contains(&now) {
+            voter.answer(view, &request, now)?
+        } else {
+            None
+        };
+        // A slow durable write can cross the end of the lease.
+        let vote = answer.filter(|v| {
+            let at = SystemClock.now();
+            window.contains(&at) && now <= at && at < v.ballot.expires
+        });
         let result = encode(&vote, ANSWER)?;
         line.write_all(
             &u16::try_from(result.len())

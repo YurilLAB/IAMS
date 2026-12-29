@@ -127,9 +127,11 @@ pub enum Change<'a> {
 impl Change<'_> {
     async fn attempt(self, order: &Orderer<'_>) -> Result<bool, Error> {
         let mut tx = begin(order).await?;
-        let row = query(&format!("{CURRENT} FOR UPDATE OF fence"))
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row = query(&format!(
+            "{CURRENT} AND clock_timestamp()>=to_timestamp(leased_until) FOR UPDATE OF fence"
+        ))
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else { return Ok(false) };
         let current = row.try_get::<Json<Domain>, _>("domain")?.0;
         if !order.owns(&current) {
@@ -155,7 +157,9 @@ impl Change<'_> {
         let (inserted, expires) = match self {
             Self::Replace(certificate, candidate) => {
                 let t = &certificate.transition;
-                if !certificate.verifies(Some(&current), &ops, candidate, now) {
+                if current.epoch >= crate::operators::quorum::membership::lease::MAX_STEPS as u64
+                    || !certificate.verifies(Some(&current), &ops, candidate, now)
+                {
                     return Ok(false);
                 }
                 (

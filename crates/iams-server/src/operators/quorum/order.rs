@@ -3,6 +3,7 @@
 //! There is no production wiring or migration, and no automatic bootstrap.
 //! All session, device and permission facts require a pinned current view.
 mod access;
+mod enrollment;
 mod epoch;
 mod outbox;
 mod revoke;

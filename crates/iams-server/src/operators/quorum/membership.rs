@@ -1,5 +1,6 @@
 //! Verification only. A certificate cannot by itself advance the trusted
 //! database fence or replace local operator admission.
+pub mod lease;
 use super::{Domain, Operators, TTL, approved};
 use iams_crypto::{
     hash::sha256,

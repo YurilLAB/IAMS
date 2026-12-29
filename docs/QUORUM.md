@@ -196,8 +196,11 @@ keeper_quorum = false
    variable the fixture reports a skip. Never point tests at a live store.
    The fixture launches five copies of the internal Linux `iams voter` command.
    Each loads its own 0600 keeper key and locks an existing 0600 journal.
-   The supervisor supplies a separate, pinned, length-limited bootstrap stream
-   on stdin. The inherited bidirectional socket on stdout carries only votes.
+   The supervisor supplies a fresh challenge and a pinned, length-limited
+   provision over a Unix socket on stdin. After confinement and journal
+   verification the voter signs a readiness response on that same socket.
+   Its purpose is separate from the approval protocol. The inherited
+   bidirectional socket on stdout carries only voting traffic.
    The command loads no server TOML, deployment master key, token key or database
    credential. The launch supervisor must independently authenticate the pin.
    Each child verifies the bootstrap operator approval and signatures from all
@@ -217,6 +220,33 @@ keeper_quorum = false
    A clock earlier than the last persisted decision causes abstention. The test
    observer retains a checkpoint outside the child. Independent custody of
    checkpoints and log compaction still need operational implementations.
+
+### Current membership in the test register
+
+The supervisor independently retains the first operator configuration and
+certificate fingerprint, the current deployment domain and each journal head.
+It sends a fresh random 32-byte challenge to the trusted ordering service.
+A signed lease covers this challenge, the full installation history, issuance
+time and an exclusive end at most 60 seconds later. The voter verifies the
+history at the recorded installation times, including all five signatures
+at bootstrap and both triples and operator approval at every subsequent
+installation. The current deployment must match the independently provisioned
+domain and operator configuration. The launch input is limited to 65,535
+bytes and eight installations. Refuse work on either limit. There is no
+automatic history truncation or reset.
+
+Renewal locks the current fence, checks the history and advances the latest
+lease end in one serializable transaction. It cannot issue a lease for a
+retired or earlier installation. The voter abstains outside its window,
+including a response that crosses expiry. Stop issuing leases before a
+planned replacement or retirement. Wait until the register permits the
+transition, including the two-second relative clock margin, then obtain
+fresh short-lived approvals. Every executor must still check the current
+fence. A lease can never authorize an action. The experimental voter must
+be relaunched with the new lease and latest checkpoint. If the clocks
+cannot be monitored within the margin or a checkpoint is unavailable, keep
+the node stopped. An isolated database restored from an old backup cannot
+certify its own currency. Never reset the independent pins from it.
 
 ### Requirements before a future activation
 

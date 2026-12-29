@@ -72,6 +72,26 @@ impl<'a> TokenOrder<'a> {
         }
         state::current(self.pool, self.schema, self.view, a).await
     }
+    pub async fn renew(
+        &self,
+        root: Digest,
+        challenge: Digest,
+        seconds: u64,
+    ) -> Result<Option<crate::operators::quorum::membership::lease::Lease>, Unavailable> {
+        if sha256(self.signer.public().to_bytes()) != self.view.domain.executor {
+            return Ok(None);
+        }
+        enrollment::renew(
+            self.pool,
+            self.schema,
+            self.key,
+            root,
+            &self.view.domain,
+            challenge,
+            seconds,
+        )
+        .await
+    }
     /// Attest only to a statement that an independent credential verifier
     /// has signed and that the current database records still support.
     pub async fn prepare(&self, factors: Attestation) -> Result<Option<Evidence>, Unavailable> {
