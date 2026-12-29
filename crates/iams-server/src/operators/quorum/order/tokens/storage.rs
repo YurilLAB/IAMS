@@ -4,7 +4,7 @@
 use super::*;
 use iams_core::model::{AuthCode, RefreshToken};
 use iams_crypto::b64;
-use iams_store_postgres::credentials::{insert_code, insert_refresh};
+use iams_store_postgres::credentials::{append_refresh, insert_code};
 use sqlx_postgres::PgRow;
 
 /// No opaque vectors or caller-selected SQL operation.
@@ -170,6 +170,7 @@ pub struct Storage {
     pool: PgPool,
     schema: String,
     view: Issuance,
+    rights: Option<rights::Issuer>,
 }
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,7 +179,16 @@ impl std::fmt::Debug for Storage {
 }
 impl Storage {
     pub fn new(pool: PgPool, schema: String, view: Issuance) -> Self {
-        Self { pool, schema, view }
+        Self {
+            pool,
+            schema,
+            view,
+            rights: None,
+        }
+    }
+    pub fn restricted(mut self, roles: rights::Issuer) -> Self {
+        self.rights = Some(roles);
+        self
     }
     /// The Porter independently validates this against its own pinned view.
     /// The returned proof alone cannot cause a write.
@@ -189,6 +199,14 @@ impl Storage {
         let mut tx = epoch::transaction(&self.pool, &self.schema)
             .await
             .map_err(|_| Unavailable)?;
+        if let Some(roles) = &self.rights
+            && !roles
+                .check(&mut tx, &self.schema, roles.credentials())
+                .await
+                .map_err(|_| Unavailable)?
+        {
+            return Ok(None);
+        }
         let row=query("SELECT evidence,votes,completion FROM releases WHERE output=$1 AND completion IS NOT NULL")
             .bind(id.as_slice()).fetch_optional(&mut *tx).await.map_err(|_|Unavailable)?;
         tx.commit().await.map_err(|_| Unavailable)?;
@@ -217,6 +235,7 @@ impl Storage {
             &self.schema,
             &self.view,
             &proof.evidence.factors,
+            self.rights.as_ref().map(|r| (r, r.credentials())),
         )
         .await?
         else {
@@ -246,7 +265,7 @@ impl Storage {
             match entry {
                 Entry::Code(c) => insert_code(&mut *tx, c).await?,
                 Entry::Refresh(t) => {
-                    if !insert_refresh(&mut tx, t).await? {
+                    if append_refresh(&mut tx, t).await?.is_none() {
                         return Ok(false);
                     }
                 }

@@ -83,8 +83,7 @@ impl Errands for Porter {
 }
 pub(super) async fn attach(
     split: bool,
-    pool: &PgPool,
-    schema: &str,
+    writer: Storage,
     view: &Issuance,
     prior: &T,
     keys: &KeyRing,
@@ -92,7 +91,6 @@ pub(super) async fn attach(
     let public = PublicKeys::of(prior.setup.records_key(), keys);
     let checks = Checks::new(&public, SealKey::new(&[5; 32]), ISSUER, None).unwrap();
     checks.open();
-    let writer = Storage::new(pool.clone(), schema.to_owned(), view.clone());
     let credentials = CredentialPorter::new(view.clone(), writer, |why| {
         assert_eq!(why, "different credential")
     });

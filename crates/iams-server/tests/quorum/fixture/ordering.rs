@@ -4,7 +4,7 @@ mod access;
 mod epoch;
 pub(super) mod live;
 mod outbox;
-mod rights;
+pub(super) mod rights;
 mod worker;
 use super::signer::Signer;
 use super::*;

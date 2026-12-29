@@ -70,6 +70,24 @@ personal-client policies into one deployed cluster.
    A duplicate checks the existing live row. It cannot recreate a deleted,
    used, consumed or revoked credential.
 
+### Separate PostgreSQL privileges
+
+The test owner provisions two temporary, non-inheriting logins. The
+orderer can append a release and update its reservation, completion and
+encrypted result. It cannot insert a code or refresh token, mark a decision
+applied or change membership. The storage login can inspect the public
+decision columns, append code and token rows, advance the family counter
+and mark an exact release applied. It cannot authorize a release, change
+its votes, read the encrypted JWT result, delete tokens or edit accounts.
+Neither login may alter a user or client. Their only update permission on
+those records covers a constant `guard` column for PostgreSQL row locks.
+
+The services check the schema owner, both logins, memberships, grants,
+table ownership and column access inside their transactions. Additional
+direct privileges stop both. Protected refresh insertion does not prune
+other records. Retention needs its own authorization. Ordinary deployments
+keep their existing insertion and pruning transaction.
+
 ## Limits and recovery
 
 A failed request can still burn a factor, code or refresh token. The existing

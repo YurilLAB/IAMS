@@ -4,32 +4,16 @@ use super::*;
 use approval::rights::Writer;
 use sqlx_postgres::{PgConnectOptions, PgPoolOptions};
 
-pub(super) struct Login {
+pub(in crate::fixture) struct Login {
     pub writer: Writer,
     pub password: Zeroizing<String>,
 }
 impl Login {
-    pub async fn provision(order: &Order) -> Self {
+    pub(super) async fn provision(order: &Order) -> Self {
         let schema = &order.schema;
         let user = format!("{schema}_writer");
-        let password = Zeroizing::new(b64::encode(*random::bytes::<32>()));
         let mut tx = order.pool.begin().await.unwrap();
-        let owner = query("SELECT current_user::text AS who")
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap()
-            .get("who");
-        // Keep the temporary password out of SQL strings and diagnostics.
-        query("SELECT set_config('iams.writer',$1,true),set_config('iams.pw',$2,true)")
-            .bind(&user)
-            .bind(&*password)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        query("DO $$ BEGIN EXECUTE format(
-            'CREATE ROLE %I NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION LOGIN PASSWORD %L',
-            current_setting('iams.writer'), current_setting('iams.pw')); END $$")
-            .execute(&mut *tx).await.unwrap();
+        let login = Self::create(&mut tx, user.clone()).await;
         for sql in [
             format!("SET LOCAL search_path TO {schema}"),
             "ALTER TABLE roles ADD COLUMN guard boolean NOT NULL DEFAULT true CHECK(guard)".to_string(),
@@ -43,6 +27,29 @@ impl Login {
             format!("GRANT UPDATE(dispatched,cancelled,reservation,completion) ON receipts TO {user}"),
         ]{query(&sql).execute(&mut *tx).await.unwrap();}
         tx.commit().await.unwrap();
+        login
+    }
+    pub async fn create(
+        tx: &mut sqlx_core::transaction::Transaction<'_, sqlx_postgres::Postgres>,
+        user: String,
+    ) -> Self {
+        let password = Zeroizing::new(b64::encode(*random::bytes::<32>()));
+        let owner = query("SELECT current_user::text AS who")
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap()
+            .get("who");
+        // Keep the temporary password out of SQL strings and diagnostics.
+        query("SELECT set_config('iams.writer',$1,true),set_config('iams.pw',$2,true)")
+            .bind(&user)
+            .bind(&*password)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+        query("DO $$ BEGIN EXECUTE format(
+            'CREATE ROLE %I NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION LOGIN PASSWORD %L',
+            current_setting('iams.writer'), current_setting('iams.pw')); END $$")
+            .execute(&mut **tx).await.unwrap();
         Self {
             writer: Writer { login: user, owner },
             password,
@@ -60,7 +67,7 @@ impl Login {
             .await
             .unwrap()
     }
-    pub async fn checks(&self, order: &Order, url: &str) {
+    pub(super) async fn checks(&self, order: &Order, url: &str) {
         let schema = &order.schema;
         let user = &self.writer.login;
         let db = self.pool(url).await;

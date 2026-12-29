@@ -17,6 +17,7 @@ use sqlx_postgres::PgPool;
 use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
 pub(super) mod flows;
+mod rights;
 mod screened;
 
 #[derive(Debug, Copy, Clone)]
@@ -179,13 +180,23 @@ impl Installation {
         schema: String,
         mut rx: mpsc::Receiver<Job>,
         ready: std::sync::mpsc::SyncSender<Vec<u32>>,
+        access: rights::Access,
     ) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
         let peers = self.peers;
         let path = |i: usize| self.dir.path().join(i.to_string());
         let mut connections = relays(None, &self.keys, &peers).await;
         let seal = SealKey::new(&random::bytes());
-        let order = TokenOrder::new(&pool, &schema, &self.view, &self.order, &seal, &self.signer);
+        let restricted = access.order.pool(&url).await;
+        let order = TokenOrder::new(
+            &restricted,
+            &schema,
+            &self.view,
+            &self.order,
+            &seal,
+            &self.signer,
+        )
+        .restricted(access.policy);
         let mut ids = vec![self.signer.pid()];
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
@@ -330,6 +341,7 @@ impl Installation {
                 );
             }
         }
+        restricted.close().await;
         pool.close().await;
         connections.network.counts()
     }

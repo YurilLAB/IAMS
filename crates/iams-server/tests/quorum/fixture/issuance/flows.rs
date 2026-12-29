@@ -1,16 +1,17 @@
 use super::super::measure::{self, Case, Sample, Start};
 use super::super::ordering::SessionTask;
-use super::screened;
 use super::{
     Algorithm, App, Arc, Bridge, Clock, Context, ISSUER, Installation, KeyRing, Mutex, PgPool,
     Policy, REDIRECT, Row, Schedule, Signer, SigningKey, SystemClock, T, UserId, mpsc, query,
     runtime, sha256,
 };
+use super::{rights::Access, screened};
 use crate::common::*;
 use axum::http::{Method, StatusCode, header};
 use iams_crypto::jwt;
 use iams_mfa::totp;
 use iams_server::errands::Client;
+use iams_server::operators::quorum::order::tokens::Storage;
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -92,8 +93,14 @@ async fn realm(
     };
     let install = Installation::new(signer, policy);
     install.register(pool, schema).await;
-    let (store, session) =
-        screened::attach(split, pool, schema, &install.view, &prior, &keys).await;
+    let access = Access::provision(pool, schema).await;
+    if !matches!(*schedule.lock().unwrap(), Schedule::Bench(_)) {
+        access.check(pool, url, schema).await;
+    }
+    let credentials = access.store.pool(url).await;
+    let storage = Storage::new(credentials, schema.into(), install.view.clone())
+        .restricted(access.policy.clone());
+    let (store, session) = screened::attach(split, storage, &install.view, &prior, &keys).await;
     let (tx, rx) = mpsc::channel(8);
     let bridge = Bridge {
         clock: prior.clock.clone(),
@@ -123,8 +130,9 @@ async fn realm(
     let url = url.to_owned();
     let schema = schema.to_owned();
     let (ready, ids) = std::sync::mpsc::sync_channel(1);
-    let worker =
-        std::thread::spawn(move || runtime().block_on(install.serve(url, schema, rx, ready)));
+    let worker = std::thread::spawn(move || {
+        runtime().block_on(install.serve(url, schema, rx, ready, access))
+    });
     let mut pids = ids
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
@@ -306,6 +314,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         .execute(pool)
         .await
         .unwrap();
+    Access::retire(pool, &schema).await;
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
@@ -323,6 +332,7 @@ pub(super) async fn exercise(url: &str) {
         .unwrap();
     }
     pool.close().await;
+    println!("PostgreSQL OIDC ordering and credential roles cannot replace each other");
     println!(
         "PostgreSQL OIDC: MFA code, DPoP exchange and rotation, independent JWT signer and blocked releases passed"
     );
@@ -415,5 +425,8 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
         pair
     };
     measure::discard(pool, &schema).await;
+    if case.voters() {
+        Access::retire(pool, &schema).await;
+    }
     pair
 }

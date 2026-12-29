@@ -23,6 +23,32 @@ pub async fn insert_refresh(
     tx: &mut Transaction<'_, Postgres>,
     token: &RefreshToken,
 ) -> Result<bool, Error> {
+    let Some(number) = append_refresh(tx, token).await? else {
+        return Ok(false);
+    };
+    // Somebody may be revoking all tokens of the user: leave theirs for
+    // the next time instead of waiting for each other.
+    query(
+        "DELETE FROM refresh_tokens WHERE token_hash IN (
+                 SELECT token_hash FROM refresh_tokens
+                 WHERE family_id = $1 AND consumed AND number < $2
+                 FOR UPDATE SKIP LOCKED
+             )",
+    )
+    .bind(&token.family_id)
+    .bind(number - ts(USED_TOKENS_KEPT))
+    .execute(&mut **tx)
+    .await?;
+    Ok(true)
+}
+
+/// Insert only the approved row. Protected issuance does not grant
+/// permission to delete older records. The ordinary store also prunes
+/// consumed tokens, in the same transaction as before.
+pub async fn append_refresh(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &RefreshToken,
+) -> Result<Option<i64>, Error> {
     // Waits for whoever is ending the family, and lets them wait for us.
     let Some(family) = query(
         "INSERT INTO refresh_families AS f (family_id, mark, tokens, expires_at)
@@ -38,7 +64,7 @@ pub async fn insert_refresh(
     .fetch_optional(&mut **tx)
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let number: i64 = family.try_get("tokens")?;
     query(
@@ -56,18 +82,5 @@ pub async fn insert_refresh(
     .bind(number)
     .execute(&mut **tx)
     .await?;
-    // Somebody may be revoking all tokens of the user: leave theirs for
-    // the next time instead of waiting for each other.
-    query(
-        "DELETE FROM refresh_tokens WHERE token_hash IN (
-                 SELECT token_hash FROM refresh_tokens
-                 WHERE family_id = $1 AND consumed AND number < $2
-                 FOR UPDATE SKIP LOCKED
-             )",
-    )
-    .bind(&token.family_id)
-    .bind(number - ts(USED_TOKENS_KEPT))
-    .execute(&mut **tx)
-    .await?;
-    Ok(true)
+    Ok(Some(number))
 }

@@ -31,6 +31,7 @@ pub struct TokenOrder<'a> {
     key: &'a SigningKey,
     seal: &'a SealKey,
     signer: &'a dyn TokenSigner,
+    rights: Option<rights::Issuer>,
 }
 impl std::fmt::Debug for TokenOrder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -59,7 +60,12 @@ impl<'a> TokenOrder<'a> {
             key,
             seal,
             signer,
+            rights: None,
         }
+    }
+    pub fn restricted(mut self, roles: rights::Issuer) -> Self {
+        self.rights = Some(roles);
+        self
     }
     async fn current(
         &self,
@@ -70,7 +76,14 @@ impl<'a> TokenOrder<'a> {
         {
             return Ok(None);
         }
-        state::current(self.pool, self.schema, self.view, a).await
+        state::current(
+            self.pool,
+            self.schema,
+            self.view,
+            a,
+            self.rights.as_ref().map(|r| (r, r.ordering())),
+        )
+        .await
     }
     pub async fn renew(
         &self,
@@ -78,7 +91,9 @@ impl<'a> TokenOrder<'a> {
         challenge: Digest,
         seconds: u64,
     ) -> Result<Option<crate::operators::quorum::membership::lease::Lease>, Unavailable> {
-        if sha256(self.signer.public().to_bytes()) != self.view.domain.executor {
+        if self.rights.is_some()
+            || sha256(self.signer.public().to_bytes()) != self.view.domain.executor
+        {
             return Ok(None);
         }
         enrollment::renew(

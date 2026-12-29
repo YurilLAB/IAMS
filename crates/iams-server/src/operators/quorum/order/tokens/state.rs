@@ -11,12 +11,18 @@ pub(super) async fn current(
     schema: &str,
     view: &Issuance,
     a: &Attestation,
+    profile: Option<(&rights::Issuer, rights::Writer)>,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
     if !view.verified(a, SystemClock.now()) {
         return Ok(None);
     }
     let p = &a.statement;
     let mut tx = epoch::transaction(pool, schema).await?;
+    if let Some((roles, login)) = profile
+        && !roles.check(&mut tx, schema, login).await?
+    {
+        return Ok(None);
+    }
     let Some((domain, ops)) = epoch::pinned(&mut tx, p.issued, p.expires).await? else {
         return Ok(None);
     };
