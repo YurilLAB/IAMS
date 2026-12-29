@@ -1,6 +1,7 @@
 //! Disposable PostgreSQL ordering and signer fixture. Never migrate a live
 //! IAMS database here. Only the test schema has this receipt table.
 mod epoch;
+mod outbox;
 use super::signer::Signer;
 use super::*;
 use iams_core::{Store, model::Tenant};
@@ -172,6 +173,7 @@ impl Order {
             .bind(Json(completion))
             .execute(&mut *tx)
             .await?;
+        outbox::enqueue(&mut tx, p).await?;
         tx.commit().await?;
         Ok(Outcome::Committed)
     }
@@ -352,6 +354,7 @@ pub(super) async fn exercise(
         signer,
         key,
     });
+    outbox::create(&order).await;
     epoch::bootstrap(&order, site).await;
     let count = || async {
         query(&format!("SELECT count(*) AS n FROM {schema}.receipts"))
@@ -367,6 +370,7 @@ pub(super) async fn exercise(
         );
     }
     assert_eq!(count().await, 0);
+    assert_eq!(outbox::counts(&order).await, (0, 0, 0));
     assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), site.user);
     // Simulate a double-voting intersection. Both bundles are valid.
     let mut rival = r.clone();
@@ -446,6 +450,7 @@ pub(super) async fn exercise(
     } else {
         &alternative
     };
+    outbox::exercise(&order, winning_view, winner, &site.user).await;
     epoch::replace_then_retire(&order, site, keys, winner, bundle, winning_view).await;
     assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), current);
     println!("PostgreSQL joint replacement, stale retry refusal and terminal retirement passed");

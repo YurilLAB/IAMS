@@ -225,6 +225,15 @@ committed with the conditional update. Replaying that receipt as a reservation
 fails. An expired reservation that was never dispatched can be cancelled
 without deleting its identifier. An uncertain external result blocks reuse.
 
+The same transaction creates a notice for the target’s tenant-local security
+inbox. The proposal covers that inbox, purpose and message digest. Before
+delivery, the worker rechecks current membership, evidence, votes, expiry,
+the resulting account and the signed receipt. In this test the receiver is
+another disposable table with its own transaction. It remembers the ID and
+exact message across a lost acknowledgment. A committed request can still
+be pending delivery. Other receivers must provide their own deduplication.
+No production mail or other outbound path is connected.
+
 The replacement test takes the exclusive lock on the same pointer after
 collecting the operator and both keeper approvals. It rejects pending work
 and records only one of two competing transitions. An independently signed

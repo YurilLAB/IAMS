@@ -118,6 +118,7 @@ pub(super) async fn bootstrap(order: &Order, site: &Site) {
         "UPDATE fence SET epoch=1",
         "DELETE FROM receipts",
         "DELETE FROM identifiers",
+        "DELETE FROM outbox",
     ] {
         let mut tx = begin(order).await.unwrap();
         query(&format!("SET LOCAL ROLE {legacy}"))
@@ -189,10 +190,13 @@ impl Change<'_> {
         };
         query("UPDATE receipts SET cancelled=true WHERE NOT dispatched AND NOT cancelled AND expires<=clock_timestamp()")
             .execute(&mut *tx).await?;
-        if query("SELECT 1 FROM receipts WHERE completion IS NULL AND NOT cancelled LIMIT 1")
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some()
+        if query(
+            "SELECT 1 FROM receipts WHERE completion IS NULL AND NOT cancelled
+            UNION ALL SELECT 1 FROM outbox WHERE NOT confirmed LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some()
         {
             return Ok(false);
         }

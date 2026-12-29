@@ -31,6 +31,39 @@ type Digest = [u8; 32];
 const TTL: u64 = 30;
 const MAX_LOG: u64 = 8 * 1024 * 1024;
 
+/// The only outbound effect of the experimental grant. A fixed message
+/// for the target's tenant-local security inbox, never a caller-supplied
+/// address, URL or arbitrary text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notice {
+    pub inbox: Digest,
+    pub body: Digest,
+}
+
+impl Notice {
+    fn derive(tenant: TenantId, target: UserId, role: RoleId, revision: u64) -> Self {
+        let inbox = sha256(
+            [
+                b"iams security inbox v1\0".as_slice(),
+                tenant.as_bytes(),
+                target.as_bytes(),
+            ]
+            .concat(),
+        );
+        let body = sha256(
+            [
+                b"iams role added v1\0".as_slice(),
+                &inbox,
+                role.as_bytes(),
+                &revision.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        Self { inbox, body }
+    }
+}
+
 /// Independently authenticated snapshot. Only digests and public IDs go to voters.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +77,7 @@ pub struct Grant {
     pub before: Digest,
     pub after: Digest,
     pub evidence: Digest,
+    pub notice: Notice,
 }
 
 fn fingerprint(value: &impl Serialize) -> Option<Digest> {
@@ -81,6 +115,7 @@ impl Grant {
                 before: fingerprint(user)?,
                 after: fingerprint(&next)?,
                 evidence,
+                notice: Notice::derive(user.tenant_id, user.id, role.id, user.version),
             },
             next,
         ))
@@ -134,6 +169,8 @@ impl Proposal {
             &self.issued.to_be_bytes(),
             &self.expires.to_be_bytes(),
             &d.ordering,
+            &g.notice.inbox,
+            &g.notice.body,
         ]
         .concat()
     }
@@ -208,6 +245,8 @@ impl View {
     ) -> Option<Self> {
         let roster = membership::roster(&operators)?;
         if domain.policy != grant_policy(&operators)?
+            || grant.notice
+                != Notice::derive(grant.tenant, grant.target, grant.role, grant.revision)
             || !access.covers(&grant)
             || domain.epoch == 0
             || domain.roster != roster.digest()
@@ -421,6 +460,10 @@ mod tests {
                 before: [13; 32],
                 after: [14; 32],
                 evidence: [15; 32],
+                notice: Notice {
+                    inbox: [19; 32],
+                    body: [20; 32],
+                },
             },
             issued: 16,
             expires: 17,
@@ -433,7 +476,7 @@ mod tests {
         // Independently construct the wire vector without a struct serializer.
         let mut expected = b"iams role grant v1\0".to_vec();
         for (i, n) in [
-            16, 8, 32, 32, 32, 16, 16, 16, 16, 16, 32, 8, 32, 32, 32, 8, 8, 32,
+            16, 8, 32, 32, 32, 16, 16, 16, 16, 16, 32, 8, 32, 32, 32, 8, 8, 32, 32, 32,
         ]
         .into_iter()
         .enumerate()
@@ -448,7 +491,7 @@ mod tests {
         assert_eq!(p.bytes(), expected);
         let key = KeeperSecret::generate();
         let vote = p.ballot().sign(&key, true);
-        let mutations: [fn(&mut Proposal); 18] = [
+        let mutations: [fn(&mut Proposal); 20] = [
             |p| p.domain.cluster[0] ^= 1,
             |p| p.domain.epoch += 1,
             |p| p.domain.roster[0] ^= 1,
@@ -467,6 +510,8 @@ mod tests {
             |p| p.issued -= 1,
             |p| p.expires += 1,
             |p| p.domain.ordering[0] ^= 1,
+            |p| p.grant.notice.inbox[0] ^= 1,
+            |p| p.grant.notice.body[0] ^= 1,
         ];
         for mutate in mutations {
             let mut altered = p.clone();
@@ -526,6 +571,12 @@ mod tests {
             card: Default::default(),
         };
         p.grant.role_digest = fingerprint(&role).unwrap();
+        p.grant.notice = Notice::derive(
+            p.grant.tenant,
+            p.grant.target,
+            p.grant.role,
+            p.grant.revision,
+        );
         let access = Access {
             actor: p.grant.actor,
             tenant: p.grant.tenant,
