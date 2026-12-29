@@ -103,6 +103,41 @@ take_stock, notices, mail, logout delivery, audit shipping, peer exchange,
 purge and unused-account handling. Restrictive local behavior stays available
 even when the shared mutation or notification must wait.
 
+### HTTP handler index
+
+The CI check enumerates Axum registrations alongside the internal dispatchers.
+Each row describes the final effect even if an earlier step is a lookup. An
+endpoint that performs several actions must satisfy every applicable row. The
+only grant endpoint in the experiment is `routes/admin/grant`. Other protected
+routes are unavailable in that experiment. Existing installations still use the
+normal routers.
+
+| Module | Method and handler | Evidence, enforcement and regression |
+|---|---|---|
+| app | GET/oidc::authorize POST/oidc::login POST/oidc::login_second_factor POST/oidc::login_email_code POST/oidc::login_again POST/session::go_on POST/oidc::login_passkey POST/oidc::continue_after_passkey POST/oidc::continue_after_notice | Request, audience, PKCE and factors at every usable code, cookie or grant. Test sign-in with two approvals |
+| app | POST/oidc::register_passkey GET/invitation::open POST/invitation::again POST/invitation::accept | Account, purpose and authenticator evidence at release or registration. Test changed invite and device |
+| app | GET/session::logout POST/session::confirm_logout POST/session::post_logout POST/oidc::revoke GET/security::alert POST/security::sign_out POST/security::secure | Show only a fixed page without sensitive data. Apply a local hold immediately. Require family, client and exact intent at shared revocation or callback. Test restart and stale links |
+| app | POST/session::bind POST/session::refresh POST/oidc::token | Exact subject, grant, client, scopes, session and proof at consumption, rotation and signing. Test two-vote refusal at each output |
+| app | POST/oidc::introspect GET/oidc::userinfo POST/oidc::userinfo | Authenticated reader, purpose, scope and fields at release. Test no protected fields with two |
+| app | GET/oidc::discovery GET/oidc::jwks GET/liveness GET/oidc::readyz | Only fixed public metadata and minimal health. Test no private fields |
+| app | GET/decoys::bait FALLBACK/decoys::nowhere | Local refusal and audit only. Check privileged responses and outbound alerts separately |
+| routes/account | GET/me GET/password_key GET/list_passkeys | Owner, session and response projection before release. Test expired proof |
+| routes/account | POST/change_password POST/totp_enroll POST/totp_confirm POST/totp_disable POST/regenerate_recovery_codes POST/request_passkey DELETE/remove_passkey | Factor evidence and exact account revision before mutation or secret release. Test unchanged factors on denial |
+| routes/account | POST/sign_out_everywhere | Immediate local hold and authenticated account-wide change. Test restart and minority |
+| routes/admin | GET/list_users GET/get_user GET/list_clients GET/list_roles GET/list_policies | Tenant, administrator, query and field projection before release. Test cross-tenant and denied reads |
+| routes/admin | POST/create_user POST/enable_user PUT/keep_for_emergencies PUT/hand_over DELETE/take_back POST/unlock_user PUT/set_email POST/invite_user POST/reset_mfa | Admin intent, human approval and exact user revision before signing, recovery or persistence. Test unchanged account and no mail |
+| routes/admin | POST/disable_user DELETE/remove_role | Block locally immediately. Check actor, revision and authorization before shared mutation. Test pending holds |
+| routes/admin | POST/assign_role POST/create_role | Administrator, delegation limits, approval and role revision before signing and storage. Test no second-admin bypass |
+| routes/admin/grant | POST/assign | Signed snapshot, operator threshold, MFA, device proof and exact votes at grant-only Porter, signer and PostgreSQL. Covered by the quorum fixture |
+| routes/admin | POST/create_client POST/rotate_client_secret PUT/change_client_keys PUT/change_logout_uri PUT/change_networks PUT/change_ways_back PUT/change_own_sign_in | Administrator, client, keys and destinations before signing, storing or returning a secret. Test altered destinations |
+| routes/approvals | GET/list POST/approve POST/refuse | Enforce reads and each human decision separately from the resulting mutation. Test conflicting approvers |
+| routes/scim | GET/find GET/show | Provisioner, tenant, filters and permitted response fields at release. Test scoped disclosure |
+| routes/scim | POST/create PUT/replace PATCH/change DELETE/remove | Source token verified only at the trusted boundary. Check exact ownership and diff at storage. Test alternate writers and retries |
+| routes/scim | GET/config GET/resource_types GET/resource_type GET/schemas GET/schema | Only public protocol metadata, subject to existing restrictions. Test no tenant data |
+| console | GET/start GET/page FALLBACK/nowhere | Only static content. Protect tenant, user and application data before any release |
+| metrics | GET/answer | Keep metrics credentials and access controls. Do not expose privileged diagnostics as public health |
+| collector/server | POST/take GET/checkpoint GET/consistency | Authenticated audit ingestion and narrowly scoped proofs. Test replay, failed append and stale history |
+
 ## Runbook
 
 ### What can run today
@@ -193,17 +228,29 @@ The limit is eight connections, four queued calls and one private exchange per
 relay. Questions are capped at 16 KiB, answers at 1 KiB. A four-second deadline
 covers the network exchange. An incomplete exchange on the private socket
 stops that relay. Disconnecting the caller cannot reassign its reply.
-The test parent generates disposable voter, orderer and
-operator keys and acts as the launch supervisor. It is trusted for the MFA,
-session, role and delegation snapshot. The state signature authenticates that
+The test parent generates disposable voter, orderer and operator keys and
+acts as the launch supervisor. It is trusted for the MFA, session, role and
+delegation snapshot. The state signature authenticates that
 source. It cannot prove the source reported true or current facts. Each voter checks
 the projected tenant, scope and permissions, and verifies a separate device
 proof with an exact `iams_change` and a proposal digest as its identifier.
 This test convention is not a new requirement for OIDC clients. Production
-still needs authenticated current snapshot and revocation sources. The role
-fixture uses the real scanner and TLS relay after admission, with an isolated
-test endpoint and signer. The normal HTTP administrator route does not consult
-the fixture. The isolated sign-in tests separately cover real session startup.
+still needs authenticated current snapshot and revocation sources. The role fixture exercises an isolated Axum router in process, with
+a normal password, TOTP, PKCE and DPoP login in a disposable realm. That login
+uses existing mode. Only the subsequent grant exercises voting. The router
+shares the usual administrator checks, including the change budget and
+delegation limits. It additionally checks the exact token identifier, MFA
+time, device key and body-bound proof. It refuses a configuration requiring
+a second administrator. The regular admin listener never installs this route.
+
+A dedicated Porter implementation accepts just the expected update. It checks
+the full candidate and repeats approval verification before asking the orderer,
+then checks the signed completion before returning HTTP 204. The scanner runs
+as a child. The split case uses the pinned TLS back relay after admission.
+The launch fixture copies signed test data into a separate ordering schema.
+It does not replicate subsequent changes to the source realm. A real service
+would need a single trusted source of current facts and independent custody of
+the keys. There is no generic writer fallback in the grant endpoint.
 
 The PostgreSQL test requires a disposable owner connection with permission to
 create a temporary NOLOGIN role. In a new schema it revokes an old writer's
@@ -214,7 +261,10 @@ role. A production administrator must exclude every alternate writer.
 One row points to an immutable history of certified epochs. A serializable
 transaction first commits a unique reservation. A second transaction records
 that dispatch may begin. Each phase takes a shared lock on the epoch pointer
-and checks the user, role, evidence and votes. While holding the current epoch
+and checks the user, role, evidence and votes. The transaction locks the
+administrator session, both accounts and the assigned roles, rejects a revoked
+or changed session, then repeats the IAMS RBAC and delegation checks. While
+holding the current epoch
 and revision locks, the test orderer returns a signed reservation bound to a
 fresh, one-use challenge from the signer. A previous reservation cannot be
 used to obtain another signature. A confined child generates its own Ed25519 record
@@ -233,6 +283,16 @@ another disposable table with its own transaction. It remembers the ID and
 exact message across a lost acknowledgment. A committed request can still
 be pending delivery. Other receivers must provide their own deduplication.
 No production mail or other outbound path is connected.
+
+The experimental session projection supports immediate local holds. Write
+and sync a fingerprint in an exclusively locked file. Retain the new journal
+head separately. The affected instance refuses that session while disconnected.
+An unreadable or rolled-back journal blocks startup, and write failure blocks
+all grants. After reconnect, a separate operator-authorized statement signed by
+three keepers can change exactly one session from active to revoked. A signed
+commit receipt ends pending reconciliation, leaving the local refusal intact.
+Test logs and held sessions have no automatic compaction. This only revokes
+the test projection. It cannot invalidate a previously issued JWT elsewhere.
 
 The replacement test takes the exclusive lock on the same pointer after
 collecting the operator and both keeper approvals. It rejects pending work

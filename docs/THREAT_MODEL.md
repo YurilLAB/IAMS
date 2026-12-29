@@ -20,7 +20,11 @@ restores only when independently retained. Restoring the entire local host can
 also roll back a local checkpoint. The test relay has pinned transport keys
 and carries only bounded vote traffic. Compromise of a relay can prevent
 progress. Independent fencing, externally enforced signing and authenticated
-current evidence remain necessary. Production activation is blocked.
+current evidence remain necessary. The experimental hold journal requires
+independent retention of its exact head. The test authentication and ordering
+stores are distinct. The fixture cannot detect a change known only to the
+authentication store until its projection is updated. Production activation
+is blocked.
 
 ## Assets
 

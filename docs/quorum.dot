@@ -1,9 +1,9 @@
 digraph IAMS {
-    graph [bgcolor="white",pad=0.24,nodesep=0.20,ranksep=0.38,fontname="DejaVu Sans",fontsize=13,compound=true,remincross=false]
-    node [shape=box,style="rounded,filled",fontname="DejaVu Sans",fontsize=11,margin="0.14,0.09",color="#3f6979",fillcolor="#eef5f7",fontcolor="#123543"]
+    graph [bgcolor="white",pad=0.22,nodesep=0.18,ranksep=0.30,fontname="DejaVu Sans",fontsize=13,compound=true,remincross=false]
+    node [shape=box,style="rounded,filled",fontname="DejaVu Sans",fontsize=11,margin="0.13,0.09",color="#3f6979",fillcolor="#eef5f7",fontcolor="#123543"]
     edge [color="#56707d",arrowsize=0.62,fontname="DejaVu Sans",fontsize=10,fontcolor="#304b59"]
     subgraph cluster_path {
-        label="Linux service   /   optional screening only"
+        label="Linux service   /   optional screening"
         color="#b5cbd6"
         local [label="HTTP server"]
         remote [label="Split back relay"]
@@ -19,11 +19,12 @@ digraph IAMS {
         {rank=same; keeper;porter}
     }
     subgraph cluster_lab {
-        label="Isolated role-grant fixture   /   no production connection"
+        label="Isolated experiment   /   no production connection"
         color="#78b4a5"
-        proposal [label="One role change\nOperator evidence and pinned state\nPinned vote relays"]
+        proposal [label="Exact proposal and evidence\nPinned vote relays"]
         node [fillcolor="#e3f5ed",color="#348269"]
         {rank=same; K1; K2; K3; K4; K5}
+        K1 -> K2 -> K3 -> K4 -> K5 [style=invis,weight=100]
         proposal [ordering=out]
         proposal -> K1
         proposal -> K2
@@ -31,16 +32,29 @@ digraph IAMS {
         proposal -> K4
         proposal -> K5
         {K1 K2 K3 K4 K5} -> verify
-        verify [label="Verify 3 distinct signatures\nRecheck epoch and expiry"]
-        order [label="PostgreSQL 16\nReserve ID and revision"]
-        signer [label="Confined signer checks votes\nand signed reservation"]
-        reject [label="No change",color="#b05f42",fillcolor="#ffede2"]
+        verify [label="Verify 3 distinct approvals\nRecheck policy and expiry"]
+        request [label="Grant-only HTTP route\nMFA, DPoP and tenant RBAC",fillcolor="#d9ebff"]
+        entry [label="Scanner and restricted Porter\nCheck full candidate",fillcolor="#d9ebff"]
+        request -> entry
+        entry -> verify
+        order [label="PostgreSQL 16\nRecheck epoch and access\nReserve ID and revision"]
+        signer [label="Confined signer\nVerify bundle and reservation"]
+        reject [label="No protected effect",color="#b05f42",fillcolor="#ffede2"]
         verify -> order
         verify -> reject [label="insufficient"]
-        order -> signer
+        order -> signer [label="grant"]
         signer -> saved
-        saved [label="Conditional update\nSigned completion receipt"]
+        saved [label="Conditional update\nSigned receipt and outbox"]
+        inbox [label="Recheck at delivery\nDeduplicate at inbox"]
+        saved -> inbox
         order -> reject [label="conflict"]
         {rank=same; order;reject}
+        deny [label="Local session hold\nImmediate refusal",color="#b05f42",fillcolor="#ffede2"]
+        revoke [label="Revoke session once\nSigned receipt"]
+        order -> revoke [label="revocation"]
+        deny -> pending
+        revoke -> pending
+        pending [label="Reconcile local hold\nKeep session blocked"]
+        {rank=same;deny;revoke}
     }
 }

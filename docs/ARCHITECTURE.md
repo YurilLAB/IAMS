@@ -8,7 +8,10 @@ The server finishes the existing keeper and Porter introduction before handing
 its sole application socket to the scanner. The split relay uses the same
 connection. The scanner receives no operator settings, credentials or audit
 descriptors. The independent keeper channel remains unchanged. Both sides
-check the typed request. The role-grant experiment runs separately.
+check the typed request. The isolated grant router uses the existing admin
+checks, a restricted Porter, a pinned signing process and a serializable
+PostgreSQL orderer. Its only shared revocation applies to the test session
+projection. No production HTTP route is connected to it.
 See the [decision record](QUORUM.md) and [diagram source](quorum.dot).
 
 ## Crates
