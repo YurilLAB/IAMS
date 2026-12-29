@@ -1,0 +1,58 @@
+from pathlib import Path
+import unittest
+
+import coverage_report as report
+
+
+class CoverageTests(unittest.TestCase):
+    def test_file_totals_keep_expansions_and_changes_use_unique_line_numbers(self):
+        files = {"crates/a/src/lib.rs", "crates/b/src/nested/b.rs"}
+        rows = """
+SF:/work/crates/a/src/lib.rs
+DA:4,7
+DA:5,1
+LF:3
+LH:2
+end_of_record
+SF:crates/a/tests/helper.rs
+DA:4,100
+end_of_record
+SF:crates/b/src/nested/b.rs
+DA:4,0
+LF:1
+LH:0
+end_of_record"""
+        hits = report.measured(rows.splitlines(), Path("/work"), files)
+        self.assertEqual(set(hits), files)
+        text = report.table(files, hits, {"crates/b/src/nested/b.rs": {3, 4}})
+        self.assertIn("Total | 2/2 | 2/4 (50.0%) | 0/1 (0.0%)", text)
+
+    def test_no_fabricated_totals_or_double_counted_sources(self):
+        record = ["SF:a", "DA:1,1", "LH:1", "LF:1", "end_of_record"]
+        for bad in [record + record, record[:2] + record[-1:], ["SF:a", "LH:2", "LF:1", "end_of_record"]]:
+            with self.assertRaises(ValueError):
+                report.measured(bad, Path("/work"), {"a"})
+
+    def test_patch_includes_only_added_lines_in_known_files(self):
+        patch = """diff --git a/old b/new
++++ b/new
+@@ -2 +2,2 @@
+-a
++b
++++ b/other
+@@ -7,0 +9 @@
++x
+@@ -9 +10,0 @@
+-y
+diff --git a/foreign b/foreign
++++ b/foreign
+@@ -0,0 +1,30 @@
+"""
+        self.assertEqual(report.additions(patch, {"new", "other"}), {"new": {2, 3, 9}})
+
+    def test_missing_crate_and_truncated_reports_do_not_produce_percentages(self):
+        with self.assertRaises(ValueError):
+            report.table({"crates/a/src/mod.rs"}, {}, {})
+        for raw in [["SF:a", "DA:2,1"], ["DA:1,1"], ["SF:a", "DA:3,-1", "end_of_record"]]:
+            with self.assertRaises(ValueError):
+                report.measured(raw, Path("/work"), {"a"})

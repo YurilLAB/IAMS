@@ -23,7 +23,7 @@ impl Gateway {
         }
     }
     fn binary() -> &'static Path {
-        Path::new(env!("CARGO_BIN_EXE_iams"))
+        Path::new(crate::IAMS)
     }
     fn check_invalid(site: &Site, worker: &worker::Worker) {
         let mut bad = Self::plan(site, worker);

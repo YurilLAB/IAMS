@@ -85,7 +85,7 @@ impl Installation {
         );
         let (app, work) = UnixStream::pair().unwrap();
         let (control, boot) = UnixStream::pair().unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .env_clear()
             .args(["token-orderer", "--key"])
             .arg(&key)
@@ -128,7 +128,7 @@ pub(super) fn credential_porter(
 ) -> (Supervisor, UnixStream) {
     let launch = |p: &Plan| {
         Supervisor::launch(
-            Path::new(env!("CARGO_BIN_EXE_iams")),
+            Path::new(crate::IAMS),
             p,
             &access.store.password,
             journal.try_clone().unwrap(),
@@ -177,7 +177,7 @@ pub(super) async fn evidence(
     plan.database.writer = access.auth.writer.clone();
     plan.subject = Some(subject);
     let (mut monitor, app) = Supervisor::evidence(
-        Path::new(env!("CARGO_BIN_EXE_iams")),
+        Path::new(crate::IAMS),
         &plan,
         &access.auth.password,
         credentials,

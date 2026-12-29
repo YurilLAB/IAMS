@@ -1,6 +1,7 @@
 """Require completion of specific test paths, including optional local tests."""
 
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -10,15 +11,21 @@ SCANNER = {"scanner-both-paths", "scanner-restart"}
 LOCAL = SCANNER | {"scanner-process", "password-js", "scim-lifecycle", "five-voters"}
 QUORUM = {"five-voters", "pg-ordering", "pg-live-grants", "pg-issuer"}
 STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations"}
+LANDLOCK = {"landlock-files", "landlock-tcp"}
+OPTIONAL = {
+    "workspace": LANDLOCK | {"landlock-services"},
+    "postgres": {"landlock-services"},
+    "root": {"unprivileged-mount-namespace"},
+}
 PROFILES = {
     "workspace": LOCAL,
     "root": {"root-memory", "root-mount-namespace"},
     "quorum": QUORUM,
-    "postgres": LOCAL | QUORUM | STORE | {"pg-oidc", "pg-http", "pg-backup", "pg-isolation"},
+    "postgres": LOCAL | QUORUM | STORE | LANDLOCK | {"pg-oidc", "pg-http", "pg-backup", "pg-isolation"},
     "root-postgres": SCANNER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
     },
-    "coverage": STORE | {"pg-backup", "scim-lifecycle"},
+    "coverage": STORE | QUORUM | {"pg-backup", "scim-lifecycle", "password-js"},
     "msrv": {"scanner-process"},
 }
 
@@ -50,6 +57,7 @@ def run(profile, command):
     if "pg-version" in required:
         env["IAMS_TEST_POSTGRES_MAJOR"] = "16"
 
+    tested = revision()
     # Never share markers between steps, job retries, cache restores or users.
     with tempfile.TemporaryDirectory(prefix="iams-checks-") as path:
         env["IAMS_TEST_EVIDENCE"] = path
@@ -57,17 +65,26 @@ def run(profile, command):
         seen = {p.name for p in Path(path).iterdir() if p.is_file() and not p.is_symlink()}
 
     missing = required - seen
-    passed = not missing and result.returncode == 0
+    changed = tested != revision()
+    passed = not missing and result.returncode == 0 and not changed
     message = [
         f"### {profile} {'passed' if passed else 'failed'}",
         "",
-        f"Tested checkout `{revision()}`",
+        f"Tested checkout `{tested}`",
         "",
         f"Required conditions observed {len(required & seen)} / {len(required)}",
         "",
     ]
+    head = env.get("IAMS_CI_HEAD", "")
+    if re.fullmatch("[0-9a-f]{40}", head) and head != tested:
+        message[2] += f" from proposed head `{head}`"
     for name in sorted(required):
         message.append(f"- [{'x' if name in seen else ' '}] {name}")
+    for name in sorted(OPTIONAL.get(profile, set())):
+        status = "exercised" if name in seen else "did not run"
+        message.append(f"- Optional `{name}` {status}")
+    if changed:
+        message.append("\nThe checkout changed during this command.")
     if result.returncode:
         message.append(f"\nTest command exited with status {result.returncode}.")
     if missing:

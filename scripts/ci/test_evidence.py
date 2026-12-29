@@ -50,6 +50,10 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(self.exercise(profile, expected - {"pg-limited-role"}, **args), 1)
             self.assertEqual(self.exercise(profile, expected, **args), 0)
 
+    def test_a_different_checkout_cannot_claim_the_results(self):
+        with patch.object(evidence, "revision", side_effect=["old", "new"]):
+            self.assertEqual(self.exercise("root", evidence.PROFILES["root"]), 1)
+
     def test_command_summary_carries_only_known_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "summary"

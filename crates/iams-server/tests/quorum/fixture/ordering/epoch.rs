@@ -149,7 +149,7 @@ fn check_status(lease: &Lease, root: [u8; 32], domain: &Domain, challenge: [u8; 
     let bytes = serde_json::to_vec(lease).unwrap();
     let pin = Lease::domain_pin(domain).unwrap();
     let run = |challenge: [u8; 32]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let mut cmd = Command::new(crate::IAMS)
             .env_clear()
             .args([
                 "quorum-status",

@@ -148,7 +148,7 @@ pub(super) async fn channel(
 ) -> (errands::Client, SessionTask) {
     let (front, input) = UnixStream::pair().unwrap();
     let (output, back) = UnixStream::pair().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+    let child = Command::new(crate::IAMS)
         .arg("scanner")
         .env_clear()
         .stdin(OwnedFd::from(input))

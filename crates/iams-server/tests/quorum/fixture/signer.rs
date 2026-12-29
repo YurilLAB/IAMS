@@ -29,7 +29,7 @@ impl Signer {
     fn new(purpose: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("executor");
-        let output = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let output = Command::new(crate::IAMS)
             .env_clear()
             .args(["quorum-key", "--purpose", purpose])
             .arg(&key)
@@ -52,7 +52,7 @@ impl Signer {
         let (line, other) = UnixStream::pair().unwrap();
         let (control, boot) = UnixStream::pair().unwrap();
         let domain = &lease.history.last().unwrap().certificate.transition.to;
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .env_clear()
             .args(["quorum-signer", "--key"])
             .arg(self.dir.path().join("executor"))

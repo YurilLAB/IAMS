@@ -87,7 +87,7 @@ startup = "{}"
         let (mut signer, channel) = order.signer.remote(site, &order.key);
         let (app, work) = UnixStream::pair().unwrap();
         let (control, boot) = UnixStream::pair().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let mut child = Command::new(crate::IAMS)
             .env_clear()
             .arg("grant-orderer")
             .arg("--key")

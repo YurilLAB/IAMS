@@ -95,7 +95,7 @@ impl Peer {
             *random::bytes()
         };
         let sent = SystemClock.now();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .arg("voter")
             .arg("--journal")
             .arg(path)
@@ -305,7 +305,7 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let challenge: [u8; 32] = *random::bytes();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .arg("voter")
             .arg("--journal")
             .arg(&path)

@@ -468,14 +468,8 @@ impl Installation {
         holds.stop().unwrap();
         if let Some((head, family, confirmed)) = stopped {
             let log = self.dir.path().join("holds");
-            let launch = |h| {
-                family::Supervisor::launch(
-                    Path::new(env!("CARGO_BIN_EXE_iams")),
-                    &log,
-                    h,
-                    &self.view,
-                )
-            };
+            let launch =
+                |h| family::Supervisor::launch(Path::new(crate::IAMS), &log, h, &self.view);
             assert!(launch([0; 32]).is_err());
             let (mut restarted, _first, _second) = launch(head).unwrap();
             assert_eq!(restarted.pending().unwrap(), usize::from(!confirmed));

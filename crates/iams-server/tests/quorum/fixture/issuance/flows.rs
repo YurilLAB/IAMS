@@ -102,7 +102,7 @@ async fn realm(
     let hold_path = install.dir.path().join("holds");
     iams_server::keystore::write_private(&hold_path, b"").unwrap();
     let (mut holds, order_checks, writer_checks) = super::family::Supervisor::launch(
-        std::path::Path::new(env!("CARGO_BIN_EXE_iams")),
+        std::path::Path::new(crate::IAMS),
         &hold_path,
         [0; 32],
         &install.view,
