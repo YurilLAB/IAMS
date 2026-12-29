@@ -12,7 +12,7 @@ impl Orderer<'_> {
         challenge: [u8; 32],
         seconds: u64,
     ) -> Result<Option<Lease>, Unavailable> {
-        if !self.owns(expected) {
+        if self.writer.is_some() || !self.owns(expected) {
             return Ok(None);
         }
         renew(

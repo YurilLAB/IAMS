@@ -17,7 +17,11 @@ async fn fresh(url: &str, split: bool) {
         Peer::start(&keys[i], &site, &path, None)
     });
     let started = peers.each_ref().map(|p| p.ready.clone());
-    let (order, store, _) = initialize(url, &site, signer, key, &started).await;
+    let (mut order, store, _) = initialize(url, &site, signer, key, &started).await;
+    let writer = rights::Login::provision(&order).await;
+    writer.checks(&order, url).await;
+    Arc::get_mut(&mut order).unwrap().restricted =
+        Some((writer.pool(url).await, writer.writer.clone()));
     let mut links = relays(None, &keys, &peers).await;
     let endpoint = Arc::new(Endpoint {
         order: order.clone(),
@@ -81,6 +85,8 @@ async fn fresh(url: &str, split: bool) {
         .execute(&order.pool)
         .await
         .unwrap();
+    order.restricted.as_ref().unwrap().0.close().await;
+    writer.retire(&order.pool).await;
 }
 pub(in crate::fixture) async fn exercise(url: &str) {
     for split in [false, true] {

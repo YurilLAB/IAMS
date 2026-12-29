@@ -9,6 +9,7 @@ mod enrollment;
 mod epoch;
 mod outbox;
 mod revoke;
+pub mod rights;
 pub mod tokens;
 use super::{
     Domain, Notice, Operators, Proposal, Request, View,
@@ -50,6 +51,7 @@ pub struct Orderer<'a> {
     signer: &'a dyn RecordSigner,
     holds: &'a Holds,
     key: &'a SigningKey,
+    writer: Option<&'a rights::Writer>,
 }
 
 impl std::fmt::Debug for Orderer<'_> {
@@ -91,7 +93,15 @@ impl<'a> Orderer<'a> {
             signer,
             holds,
             key,
+            writer: None,
         }
+    }
+
+    /// This credential may only execute grants. Keep the administrative
+    /// epoch transition, lease renewal and recovery paths separate.
+    pub fn restricted(mut self, writer: &'a rights::Writer) -> Self {
+        self.writer = Some(writer);
+        self
     }
 
     fn held(&self, view: &View) -> bool {

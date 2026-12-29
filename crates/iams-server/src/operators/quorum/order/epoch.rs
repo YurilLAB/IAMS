@@ -94,6 +94,11 @@ pub(super) async fn fenced(
     let Some((domain, recorded)) = pinned(&mut tx, issued, expires).await? else {
         return Ok(None);
     };
+    if let Some(writer) = order.writer
+        && !writer.check(&mut tx, order.schema).await?
+    {
+        return Ok(None);
+    }
     if !order.owns(&domain) || !view.current(&domain, &recorded) {
         return Ok(None);
     }
@@ -126,6 +131,9 @@ pub enum Change<'a> {
 }
 impl Change<'_> {
     async fn attempt(self, order: &Orderer<'_>) -> Result<bool, Error> {
+        if order.writer.is_some() {
+            return Ok(false);
+        }
         let mut tx = begin(order).await?;
         let row = query(&format!(
             "{CURRENT} AND clock_timestamp()>=to_timestamp(leased_until) FOR UPDATE OF fence"

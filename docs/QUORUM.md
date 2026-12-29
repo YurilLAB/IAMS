@@ -370,8 +370,20 @@ the keys. There is no generic writer fallback in the grant endpoint.
 The PostgreSQL test requires a disposable owner connection with permission to
 create a temporary NOLOGIN role. In a new schema it revokes an old writer's
 table privileges before publishing the first epoch, then confirms SQLSTATE
-42501 for attempted legacy writes. This verifies the ACL mechanism for one
-role. A production administrator must exclude every alternate writer.
+42501 for attempted legacy writes. The two online grant scenarios then use
+a separate temporary LOGIN with no inherited or administrative privileges.
+The grant writer checks its identity, the trusted schema owner, nine permanent
+tables, and exact schema, relation and column privileges. This check runs
+again in the reservation, dispatch and commit transactions. Another direct
+grant, including through PUBLIC, an unrecognized writer or the ability to
+advance the fence blocks work. PostgreSQL requires an update privilege to
+lock a row for reading. The service gets that privilege on a constant column
+of the role, session and fence tables. It cannot change those values.
+The service can insert identifiers, receipts and outbox entries, update
+specified receipt fields, and update user data and version. Its credentials
+are sensitive. The owner, superusers, role administration, extensions,
+triggers and any security-definer functions remain trusted and require
+independent operational control. The checker cannot protect against them.
 
 One row points to an immutable history of certified epochs. A serializable
 transaction first commits a unique reservation. A second transaction records

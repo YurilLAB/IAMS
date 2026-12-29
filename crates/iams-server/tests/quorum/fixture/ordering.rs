@@ -4,6 +4,7 @@ mod access;
 mod epoch;
 pub(super) mod live;
 mod outbox;
+mod rights;
 use super::signer::Signer;
 use super::*;
 use iams_core::{Store, model::Tenant};
@@ -20,6 +21,7 @@ use sqlx_postgres::PgPool;
 use std::sync::Arc;
 
 struct Order {
+    restricted: Option<(PgPool, approval::rights::Writer)>,
     cluster: [u8; 16],
     pool: PgPool,
     schema: String,
@@ -53,14 +55,20 @@ impl Order {
         self.at(&self.holds)
     }
     fn at<'a>(&'a self, holds: &'a Holds) -> approval::Orderer<'a> {
-        approval::Orderer::new(
-            &self.pool,
-            &self.schema,
-            self.cluster,
-            &self.key,
-            &self.signer,
-            holds,
-        )
+        let create = |pool| {
+            approval::Orderer::new(
+                pool,
+                &self.schema,
+                self.cluster,
+                &self.key,
+                &self.signer,
+                holds,
+            )
+        };
+        match &self.restricted {
+            Some((db, role)) => create(db).restricted(role),
+            None => create(&self.pool),
+        }
     }
     async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
         use approval::ResultOfGrant::*;
@@ -258,6 +266,7 @@ async fn initialize(
     .await
     .unwrap();
     let order = Arc::new(Order {
+        restricted: None,
         cluster: p.domain.cluster,
         pool,
         schema: schema.clone(),
