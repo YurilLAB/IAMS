@@ -23,6 +23,9 @@ impl std::fmt::Debug for Presence {
 
 impl Presence {
     const LIFE: u64 = 5;
+    /// Its clock may be ahead of the others. It can vote all the same, and the challenge says
+    /// that the answer is a new one.
+    const AHEAD: u64 = 2;
 
     fn message(
         key: &KeeperKey,
@@ -72,7 +75,7 @@ impl Presence {
     ) -> Option<u64> {
         if service == [0; 32]
             || proof == [0; 32]
-            || !(checked..=now).contains(&self.at)
+            || !(checked..=now.saturating_add(Self::AHEAD)).contains(&self.at)
             || now >= self.until
             || self.until - self.at > Self::LIFE
             || self.signature.len() != 86
@@ -106,7 +109,10 @@ mod tests {
         assert_eq!(check(&public, service, proof, 21, 23), Some(24));
         assert_eq!(check(&public, service, proof, 20, 24), None);
         assert_eq!(check(&public, service, proof, 22, 23), None);
-        assert_eq!(check(&public, service, proof, 19, 20), None);
+        // Its clock is ahead of ours. A little is no reason to miss it.
+        assert_eq!(check(&public, service, proof, 19, 20), Some(24));
+        assert_eq!(check(&public, service, proof, 18, 19), Some(24));
+        assert_eq!(check(&public, service, proof, 18, 18), None);
         assert_eq!(check(&public, proof, service, 20, 21), None);
         assert_eq!(check(&public, service, [4; 32], 20, 21), None);
         assert_eq!(

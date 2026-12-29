@@ -244,6 +244,9 @@ keeper_quorum = false
    existing journal, syncs before answering, and refuses corrupted records.
    A request can last at most 30 seconds. A negative decision stays negative
    on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
+   A voter without room for another entry repeats decisions that it has already
+   made, but makes no new one and no longer answers a survey. The service
+   goes on with the others. Watch `responding_voters` and replace it in time.
    Signed journal checkpoints chain each vote to the previous entry. Restart
    requires the exact trusted head. A missing head permits only an empty journal.
    A clock earlier than the last persisted decision causes abstention. The test
@@ -438,8 +441,10 @@ with the same challenge and trusted profile. Use the result immediately.
 The client allows one outstanding survey and waits up to two seconds for
 five parallel responses. It uses the dedicated `iams-keeper-status/1` TLS
 protocol. Only a digest of the signed proof goes to the private processes.
-Each checks its provision, clock, journal health and lease before responding
-under a distinct Ed25519 signing purpose. This path cannot request a vote.
+Each checks its provision, clock, journal health, room for another entry and
+lease before responding under a distinct Ed25519 signing purpose. Its clock
+may be up to two seconds behind the one that made the proof. This path cannot
+request a vote.
 
 The command verifies both worker signatures, the exact roster digest,
 strict key order and every included response. It reports `responding_voters`

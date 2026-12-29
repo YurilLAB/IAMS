@@ -103,7 +103,8 @@ fn five_distinct_members_and_a_shorter_lease_bound_the_report() {
             responding: Some(5)
         })
     );
-    assert!(c.report(&survey, 100).is_none());
+    // Their clocks are a second ahead of that of whoever asks. They are there all the same.
+    assert_eq!(c.report(&survey, 100).unwrap().responding, Some(5));
     assert!(c.report(&survey, 104).is_none());
     assert!(survey.verify(&c.profile, [9; 32], 102).is_none());
     assert!(Survey::collect(&c.proof, replies.clone(), 105).is_none());

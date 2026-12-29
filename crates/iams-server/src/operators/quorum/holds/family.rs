@@ -27,6 +27,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 /// Session identifiers survive voter replacement, key rotation and role
@@ -69,6 +70,8 @@ impl Start {
 enum Control {
     Pending,
     Checkpoint,
+    /// The incident after this one.
+    After(Digest),
     Hold(Digest),
     Confirm(Box<Confirmation>),
 }
@@ -226,12 +229,14 @@ impl Supervisor {
             control: None,
             report: Some(report),
         };
-        line.pass(&[channel.into()])?;
-        line.send(&start, 512)?;
-        if !line.receive::<bool>(5)? {
-            return Err(invalid());
-        }
-        service.control = Some(line);
+        // Whatever goes wrong from here on, the line has to be closed before anybody waits for
+        // the other end.
+        let begin = move || {
+            line.pass(&[channel.into()])?;
+            line.send(&start, 512)?;
+            line.receive::<bool>(5)?.then_some(line).ok_or_else(invalid)
+        };
+        service.control = Some(begin()?);
         Ok((service, ordering, storage))
     }
     /// Hand this endpoint to the evidence Porter only, after it starts
@@ -241,6 +246,11 @@ impl Supervisor {
     }
     pub fn checkpoint(&mut self) -> io::Result<Checkpoint> {
         self.ask(Control::Checkpoint)
+    }
+    /// The checkpoint has the first of those that are pending. This is the one after `family`,
+    /// so that one which can't be settled doesn't hide the others.
+    pub fn incident_after(&mut self, family: Digest) -> io::Result<Option<Digest>> {
+        self.ask(Control::After(family))
     }
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -285,9 +295,21 @@ impl Supervisor {
         Ok(())
     }
 }
+/// It ends when its line is closed, and what is in the journal is there. If it doesn't, it must
+/// not keep everybody else waiting.
+const ENDS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        let _ = self.stop();
+        drop(self.control.take());
+        let until = Instant::now() + ENDS_WITHIN;
+        while matches!(self.child.try_wait(), Ok(None)) {
+            if Instant::now() >= until {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -345,6 +367,10 @@ fn manage(mut line: Wire, log: &Holds, start: &Start, connected: &AtomicBool) ->
             }
             Control::Pending => line.send(&checkpoint(log, connected)?.pending, 160)?,
             Control::Checkpoint => line.send(&checkpoint(log, connected)?, 512)?,
+            Control::After(family) => {
+                let id = session(scope, family);
+                line.send(&log.0.lock().incident_after(id)?, 160)?;
+            }
             Control::Hold(family) => line.send(&deny(log, scope, family)?, 160)?,
         }
     }
@@ -352,6 +378,8 @@ fn manage(mut line: Wire, log: &Holds, start: &Start, connected: &AtomicBool) ->
 }
 pub fn run(path: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-holds");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (one, two, control) = channels()?;
     let (first, second) = (Wire::new(one.try_clone()?)?, Wire::new(two.try_clone()?)?);
     let mut line = Wire::new(control)?;
@@ -423,6 +451,70 @@ mod tests {
             peer.join().unwrap();
         }
     }
+    #[test]
+    fn one_incident_does_not_hide_the_others() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let log = Holds::open(file.reopen().unwrap(), [0; 32]).unwrap();
+        let scope = [9; 32];
+        for n in 1..=5 {
+            deny(&log, scope, [n; 32]).unwrap();
+        }
+        // This one is not from the evidence Porter, and has no family that could be named.
+        log.deny(session(scope, [7; 32])).unwrap();
+        let settled = session(scope, [3; 32]);
+        log.0.lock().append(settled, Some([8; 32])).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let start = Start {
+            domain: [1; 32],
+            scope,
+            head: [0; 32],
+        };
+        std::thread::scope(|threads| {
+            let (log, start) = (&log, &start);
+            let connected = AtomicBool::new(true);
+            threads.spawn(move || {
+                manage(Wire::new(theirs).unwrap(), log, start, &connected).unwrap();
+            });
+            let mut line = Wire::new(ours).unwrap();
+            assert!(line.receive::<bool>(5).unwrap());
+            let mut found = Vec::new();
+            let mut next = checkpoint(log, &AtomicBool::new(true)).unwrap().first;
+            while let Some(family) = next {
+                found.push(family[0]);
+                line.send(&Control::After(family), 512).unwrap();
+                next = line.receive(160).unwrap();
+            }
+            found.sort_unstable();
+            assert_eq!(found, [1, 2, 4, 5]);
+        });
+        log.0.lock().healthy = false;
+        assert!(log.0.lock().incident_after(settled).is_err());
+    }
+
+    /// Whoever starts it gets an error, and doesn't wait for something that doesn't end.
+    #[test]
+    fn a_launch_that_fails_is_over_soon() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // The first one goes when its line is closed, the other one never does.
+        for (what, at_least) in [("read -r x <&2", 0), ("exec sleep 60", 1)] {
+            let program = dir.path().join(at_least.to_string());
+            std::fs::write(&program, format!("#!/bin/sh\n{what}\n")).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(&program, mode).unwrap();
+            let start = Start {
+                domain: [1; 32],
+                scope: [2; 32],
+                head: [0; 32],
+            };
+            let began = Instant::now();
+            assert!(Supervisor::start(&program, Path::new("/none"), start).is_err());
+            // The answer has four seconds.
+            let took = began.elapsed().as_secs();
+            assert!((at_least..=9).contains(&took), "{what}: {took}");
+        }
+    }
+
     #[test]
     fn open_is_distinct_from_a_live_journal_with_a_reporter() {
         let file = tempfile::NamedTempFile::new().unwrap();

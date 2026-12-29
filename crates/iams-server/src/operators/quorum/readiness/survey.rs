@@ -30,6 +30,7 @@ impl Voter {
         end: u64,
     ) -> Option<Presence> {
         if !self.healthy
+            || !self.has_room()
             || self.head.as_ref().is_some_and(|head| head.at > now)
             || !context.roster().contains(&self.key.public())
         {

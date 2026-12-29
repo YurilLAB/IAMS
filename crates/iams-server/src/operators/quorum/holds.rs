@@ -12,6 +12,8 @@ pub trait FamilyCheck: Send + Sync {
 use super::{Digest, File, MAX_LOG, Read, Seek, View, Write, io, sha256};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::ops::Bound;
 
 const DENY: u8 = 1;
 const CONFIRM: u8 = 2;
@@ -80,6 +82,15 @@ impl Log {
         }
         self.head = sha256([b"iams local hold v1\0".as_slice(), &self.head, bytes].concat());
         Ok(())
+    }
+    /// Pending ones that came by themselves, in the order of their sessions.
+    #[cfg(target_os = "linux")]
+    fn incident_after(&self, s: Session) -> io::Result<Option<Digest>> {
+        if !self.healthy {
+            return Err(invalid());
+        }
+        let after = (Bound::Excluded(s), Bound::Unbounded);
+        Ok(self.incidents.range(after).next().map(|(_, f)| *f))
     }
     fn append(&mut self, s: Session, proof: Option<Digest>) -> io::Result<Digest> {
         match proof {
