@@ -220,7 +220,7 @@ pub(crate) fn stopped(line: &UnixDatagram) -> Option<(&'static str, u64)> {
 }
 
 /// Connected Unix sockets only. No configuration is loaded.
-pub fn run() -> io::Result<()> {
+pub fn run(supervised: bool) -> io::Result<()> {
     let mut front = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut porter = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
     let status = Arc::new(UnixDatagram::from(
@@ -244,7 +244,32 @@ pub fn run() -> io::Result<()> {
             }
         }
     })?;
+    if supervised {
+        // A single byte, distinct from the nine-byte failure report. No
+        // scanning until confinement and the deadline thread are ready.
+        if status.send(&[1])? != 1 {
+            return Err(reject());
+        }
+    }
     for number in 0..u64::MAX {
+        if supervised {
+            // The supervising Porter might exit while the front still
+            // holds its socket. Never wait forever or reconnect on EOF.
+            use rustix::event::{PollFd, PollFlags, poll};
+            let mut fds = [
+                PollFd::new(&front, PollFlags::IN),
+                PollFd::new(&porter, PollFlags::IN),
+            ];
+            poll(&mut fds, None)?;
+            let back = fds[1].revents();
+            if back.intersects(PollFlags::HUP | PollFlags::ERR) {
+                return Ok(());
+            }
+            if !back.is_empty() {
+                report(&status, 1, number);
+                return Err(reject());
+            }
+        }
         let mut first = [0];
         if front.read(&mut first)? == 0 {
             return Ok(());

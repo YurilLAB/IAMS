@@ -381,7 +381,10 @@ enum Command {
     Keeper,
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
-    Scanner,
+    Scanner {
+        #[arg(long)]
+        supervised: bool,
+    },
     /// Pinned network endpoint started by an independent voting supervisor.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -789,7 +792,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
         #[cfg(target_os = "linux")]
-        Command::Scanner => iams_server::scanner::run().map_err(|_| "scanner stopped".into()),
+        Command::Scanner { supervised } => {
+            iams_server::scanner::run(supervised).map_err(|_| "scanner stopped".into())
+        }
         #[cfg(target_os = "linux")]
         Command::QuorumKey { file, purpose } => {
             let parent = file

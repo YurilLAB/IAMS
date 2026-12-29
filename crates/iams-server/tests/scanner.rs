@@ -24,6 +24,9 @@ fn frame(number: u64, body: &[u8]) -> Vec<u8> {
 
 impl Filter {
     fn new() -> Self {
+        Self::launch(false)
+    }
+    fn launch(supervised: bool) -> Self {
         let (client, input) = UnixStream::pair().unwrap();
         let (porter, output) = UnixStream::pair().unwrap();
         let (report, status) = UnixDatagram::pair().unwrap();
@@ -33,6 +36,7 @@ impl Filter {
         report.set_read_timeout(limit).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_iams"))
             .arg("scanner")
+            .args(supervised.then_some("--supervised"))
             .env_clear()
             .stdin(OwnedFd::from(input))
             .stdout(OwnedFd::from(output))
@@ -114,4 +118,33 @@ fn only_the_matching_reply_is_released_and_numbers_cannot_repeat() {
             filter.stops(1, 1);
         }
     }
+}
+
+#[test]
+fn supervised_filter_announces_confinement_and_stops_if_the_porter_leaves() {
+    let mut filter = Filter::launch(true);
+    let mut status = [0; 10];
+    assert_eq!(filter.report.recv(&mut status).unwrap(), 1);
+    assert_eq!(status[0], 1);
+    filter.accept(0);
+    let reply = frame(0, b"{\"Ok\":null}");
+    filter.porter.write_all(&reply).unwrap();
+    let mut released = vec![0; reply.len()];
+    filter.client.read_exact(&mut released).unwrap();
+    assert_eq!(released, reply);
+    filter.porter.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
+    assert!(filter.child.wait().unwrap().success());
+}
+
+#[test]
+fn unsolicited_responses_never_enter_the_next_exchange() {
+    let mut filter = Filter::launch(true);
+    assert_eq!(filter.report.recv(&mut [0; 10]).unwrap(), 1);
+    filter.porter.write_all(&frame(0, b"true")).unwrap();
+    let mut status = [0; 10];
+    assert_eq!(filter.report.recv(&mut status).unwrap(), 9);
+    assert_eq!(status[0], 1);
+    assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
+    assert!(!filter.child.wait().unwrap().success());
 }
