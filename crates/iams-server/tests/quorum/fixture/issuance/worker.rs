@@ -165,3 +165,45 @@ pub(super) fn credential_porter(
         iams_server::errands::Client::with_screening(line, true, |_| {}),
     )
 }
+
+/// A substituted collector can read an attestation and return any bytes.
+/// A boolean and a syntactically valid list with two distinct signatures
+/// must both stop at the verifier, before even contacting the release API.
+pub(super) fn untrusted(
+    plan: &Provision,
+    view: &Issuance,
+    signer: &Signer,
+    order: &Arc<Client>,
+    factors: &Attestation,
+    votes: &[Vote],
+) {
+    for flag in [true, false] {
+        let (line, mut other) = UnixStream::pair().unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let gate = Gate::new(
+            plan.root,
+            &plan.lease,
+            view.clone(),
+            signer.public.clone(),
+            order.clone(),
+            line,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let proof: iams_server::operators::quorum::issuer::Evidence =
+                    receive(&mut other).unwrap();
+                assert!(proof.factors == *factors);
+                if flag {
+                    send(&mut other, &true).unwrap();
+                } else {
+                    send(&mut other, &[&votes[0], &votes[1], &votes[1]]).unwrap();
+                }
+            });
+            assert!(gate.authorize(factors, None).is_none());
+            peer.join().unwrap();
+        });
+    }
+}

@@ -2,7 +2,10 @@
 //! the proposal digest crosses from the confined Porter to the collector.
 //! Responses are untrusted, including those from the correct transport.
 use super::{Context, Network, Question, Request, Vote, get, invalid, put};
-use crate::operators::quorum::View;
+use crate::operators::quorum::{
+    View,
+    issuer::{Evidence, Issuance},
+};
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -11,12 +14,34 @@ use tokio::{
     time::timeout,
 };
 
-const BUNDLE: usize = 8192;
+pub(crate) const BUNDLE: usize = 8192;
 const DIGEST: usize = 160;
 // Allow an entire four-second relay round plus bounded handoff.
-const ROUND: Duration = Duration::from_secs(5);
+pub(crate) const ROUND: Duration = Duration::from_secs(5);
 
 impl Network {
+    /// The OIDC collector receives a typed pair of independent attestations.
+    /// It has no channel for token bodies, signing requests or credentials.
+    pub async fn collect_issuer(&self, line: UnixStream, view: &Issuance) -> io::Result<()> {
+        let mut line = BufReader::new(line);
+        while !line.fill_buf().await?.is_empty() {
+            let turn = async {
+                let proof = get::<Evidence>(&mut line, super::QUESTION).await?;
+                let question = Question::Issue(Box::new(proof));
+                let votes = self
+                    .ask(Context::Issuer(view), &question)
+                    .await
+                    .map(|v| v.votes)
+                    .unwrap_or_default();
+                put(&mut line, &votes, BUNDLE).await
+            };
+            timeout(ROUND, turn)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)??;
+        }
+        Ok(())
+    }
+
     /// This task holds the transport identity. No private voting key,
     /// protected records, application traffic or database credentials.
     pub async fn collect_grant(

@@ -103,19 +103,27 @@ async fn realm(
     let (writer, credentials) = super::worker::credential_porter(&plan, &access, probes);
     let (store, session) = screened::attach(split, credentials, &prior, &keys).await;
     let (tx, rx) = mpsc::channel(8);
+    let roster = Context::Issuer(&install.view).roster().clone();
+    let domain = install.provision.domain.clone();
+    let url = url.to_owned();
+    let schema = schema.to_owned();
+    let (ready, ids) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        runtime().block_on(install.serve(url, schema, rx, ready, access))
+    });
+    let (mut pids, online) = ids
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    pids.push(session.1.id());
+    pids.extend(writer.processes());
     let bridge = Bridge {
+        online,
         clock: prior.clock.clone(),
         schedule,
         tx,
     };
-    let roster = Context::Issuer(&install.view).roster().clone();
     let authority = authority
-        .with_external_release(
-            install.provision.domain.clone(),
-            roster,
-            verifier,
-            Box::new(bridge),
-        )
+        .with_external_release(domain, roster, verifier, Box::new(bridge))
         .unwrap();
     let setup = authority_of(&keys, &config, &prior.clock, &log);
     let t = instance_with(
@@ -128,17 +136,6 @@ async fn realm(
         |s| s,
     );
     assert!(t.keys.active().verification_only());
-    let url = url.to_owned();
-    let schema = schema.to_owned();
-    let (ready, ids) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || {
-        runtime().block_on(install.serve(url, schema, rx, ready, access))
-    });
-    let mut pids = ids
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .unwrap();
-    pids.push(session.1.id());
-    pids.extend(writer.processes());
     Realm {
         t,
         secret,
@@ -214,12 +211,22 @@ enum Failure {
     Redeem,
     Refresh,
     Revoke,
+    DirectLocal,
+    DirectSplit,
 }
 async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let schema = format!("p{}", UserId::generate()).replace('-', "");
-    let schedule = Arc::new(Mutex::new(Schedule::Reach(3)));
+    let path = if matches!(fail, Failure::DirectLocal | Failure::DirectSplit) {
+        Schedule::Direct
+    } else {
+        Schedule::Reach
+    };
+    let schedule = Arc::new(Mutex::new(path(3)));
     let select = |s| *schedule.lock().unwrap() = s;
-    let split = matches!(fail, Failure::Login | Failure::Revoke);
+    let split = matches!(
+        fail,
+        Failure::Login | Failure::Revoke | Failure::DirectSplit
+    );
     let Realm {
         t,
         secret,
@@ -238,7 +245,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     assert_eq!(password.status, StatusCode::OK);
     let code = totp::code_at(&secret, t.clock.now(), &Default::default());
     if fail == Failure::Login {
-        select(Schedule::Reach(2));
+        select(path(2));
     }
     let second = send(
         &t,
@@ -261,7 +268,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         exchange
             .headers_mut()
             .insert("dpop", proof().parse().unwrap());
-        select(Schedule::Reach(if fail == Failure::Redeem { 2 } else { 5 }));
+        select(path(if fail == Failure::Redeem { 2 } else { 5 }));
         let pair = send(&t, exchange).await;
         if fail == Failure::Redeem {
             refused(&pair)
@@ -271,12 +278,17 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             expected.issued += 1;
             expected.refresh += 1;
             expected.results += 1;
-            for n in [5, 4, 3, 5, 2] {
+            let steps: &[usize] = if matches!(fail, Failure::DirectLocal | Failure::DirectSplit) {
+                &[3, 2]
+            } else {
+                &[5, 4, 3, 5, 2]
+            };
+            for &n in steps {
                 assert_eq!(state(pool, &schema).await, expected);
                 select(if n == 2 && fail == Failure::Revoke {
                     Schedule::RevokeWhileVoting
                 } else {
-                    Schedule::Reach(n)
+                    path(n)
                 });
                 let answer = try_refresh(
                     &t,
@@ -338,6 +350,8 @@ pub(super) async fn exercise(url: &str) {
         Failure::Login,
         Failure::Redeem,
         Failure::Revoke,
+        Failure::DirectLocal,
+        Failure::DirectSplit,
     ] {
         tokio::time::timeout(
             std::time::Duration::from_secs(75),
@@ -350,6 +364,7 @@ pub(super) async fn exercise(url: &str) {
     println!(
         "PostgreSQL OIDC confined orderer and screened credential Porter rejected stale plans and unrelated work"
     );
+    println!("PostgreSQL OIDC direct verifier passed on local and split entry points");
     println!("PostgreSQL OIDC ordering and credential roles cannot replace each other");
     println!(
         "PostgreSQL OIDC: MFA code, DPoP exchange and rotation, independent JWT signer and blocked releases passed"

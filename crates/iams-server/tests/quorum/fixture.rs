@@ -392,7 +392,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
     // and recovery through real loopback connections. No simulated yes.
     let proposal = Question::Grant(Box::new(site.request.clone()));
     for side in [0b00011, 0b11100, 0b01100, 0b10000, 0b11111] {
-        connections.select(side);
+        connections.faults.select(side);
         let result = connections
             .network
             .ask(Context::Grants(&site.view), &proposal)
@@ -406,8 +406,8 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
             );
         }
     }
-    connections.delay(0, 200);
-    connections.delay(1, 200);
+    connections.faults.delay(0, 200);
+    connections.faults.delay(1, 200);
     let result = connections
         .network
         .ask(Context::Grants(&site.view), &proposal)
@@ -417,7 +417,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
         site.view
             .permits(&site.request, &result.votes, SystemClock.now())
     );
-    connections.reachable(5);
+    connections.faults.reachable(5);
     let collector = Collector::default();
     for reachable in [5, 4, 3, 2, 1, 3] {
         let set = std::array::from_fn(|i| {

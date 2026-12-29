@@ -23,7 +23,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
 const PROTOCOL: &[u8] = b"iams-keeper-vote/1";
-const QUESTION: usize = 16_384;
+pub(crate) const QUESTION: usize = 16_384;
 const ANSWER: usize = 1024;
 const LIMIT: Duration = Duration::from_secs(4);
 const CONNECTIONS: usize = 8;

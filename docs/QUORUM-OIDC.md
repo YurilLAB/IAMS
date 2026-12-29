@@ -70,6 +70,19 @@ personal-client policies into one deployed cluster.
    A duplicate checks the existing live row. It cannot recreate a deleted,
    used, consumed or revoked credential.
 
+### Verifier and collector
+
+`issuer::gate::Gate` implements the authority's bounded release interface.
+Its own view pins the leased membership, policy and JWT verification key.
+It verifies the factor attestation and exact intended contents before
+requesting live state. It sends only the resulting pair of attestations
+on a single-purpose Unix stream to `Network::collect_issuer`. That task
+uses five pinned TLS relays and can be replaced by an untrusted forwarder.
+Each response must carry the actual votes. A boolean or a list that repeats
+a voter cannot initiate release. A deadline or framing error permanently
+closes that connection. The verifier checks the signed results, bundle,
+receipt and its lease again on return.
+
 ### Private orderer
 
 The Linux `token-orderer` runs with a dedicated ordering key. The trusted
@@ -151,5 +164,5 @@ cargo test -p iams-server --locked --test quorum -- --oidc
 The test checks withheld outputs at two votes, winning triples excluding K1,
 a family ended between votes and release, a different nonce or series, a
 tampered signature or JWT body, changed vote counts, a fenced epoch, identical
-authorized retries and ordinary JWT verification. A successful run prints
+authorized retries, an untrusted collector and ordinary JWT verification. A successful run prints
 `PostgreSQL OIDC`. Both screened local and back-relay paths are exercised.

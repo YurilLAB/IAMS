@@ -30,7 +30,7 @@ impl Case {
     pub fn voters(self) -> bool {
         !matches!(self, Existing | Screened)
     }
-    pub fn setup(self, c: &partitions::Connections) {
+    pub fn setup(self, c: &partitions::Faults) {
         c.reachable(match self {
             Four => 4,
             Three | SlowThree => 3,

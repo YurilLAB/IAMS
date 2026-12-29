@@ -84,6 +84,11 @@ impl Wire {
         self.until = Instant::now() + BUDGET;
     }
 
+    /// A voting channel also allows one second for the handoff to a
+    /// four-second bounded network round.
+    pub(crate) fn vote_round(&mut self) {
+        self.until = Instant::now() + crate::link::votes::submission::ROUND;
+    }
     fn ready(&self, event: PollFlags, waiting: bool) -> io::Result<()> {
         let mut fds = [PollFd::new(&self.socket, event)];
         let left = if waiting {

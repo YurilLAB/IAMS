@@ -9,7 +9,7 @@ use iams_crypto::{KeyRing, SealKey, SigningKey};
 use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Service};
 use iams_server::operators::quorum::{
     collect::{Counts, Stop},
-    issuer::{Issuance, Policy},
+    issuer::{Issuance, Policy, gate::Gate},
     order::tokens::TokenSigner,
 };
 use sqlx_core::{query::query, row::Row, types::Json};
@@ -24,6 +24,7 @@ mod worker;
 #[derive(Debug, Copy, Clone)]
 enum Schedule {
     Reach(usize),
+    Direct(usize),
     RevokeWhileVoting,
     Bench(measure::Case),
 }
@@ -38,15 +39,45 @@ struct Bridge {
     clock: Arc<ManualClock>,
     schedule: Arc<Mutex<Schedule>>,
     tx: mpsc::Sender<Job>,
+    online: Live,
+}
+#[derive(Debug)]
+struct Live {
+    gate: Gate,
+    faults: partitions::Faults,
 }
 impl Service for Bridge {
     fn authorize(&self, e: &Attestation, b: Option<&Bodies>) -> Option<Authorized> {
+        let schedule = *self.schedule.lock().unwrap();
+        let live = &self.online;
+        match schedule {
+            Schedule::Direct(n) => live.faults.reachable(n),
+            Schedule::Bench(case) => {
+                if case == measure::Case::Recovered {
+                    live.faults.reachable(2);
+                    assert!(live.gate.authorize(e, b).is_none());
+                }
+                case.setup(&live.faults);
+            }
+            Schedule::Reach(_) | Schedule::RevokeWhileVoting => {
+                return self.probe(e, b, schedule);
+            }
+        }
+        let answer = live.gate.authorize(e, b);
+        self.clock.set(SystemClock.now());
+        answer
+    }
+}
+impl Bridge {
+    // Only the negative probes need to intervene between voting, signing
+    // and retry. Direct and timed cases use the verifier's Gate intact.
+    fn probe(&self, e: &Attestation, b: Option<&Bodies>, schedule: Schedule) -> Option<Authorized> {
         let (reply, rx) = sync_channel(1);
         self.tx
             .try_send(Job {
                 factors: e.clone(),
                 bodies: b.cloned(),
-                schedule: *self.schedule.lock().unwrap(),
+                schedule,
                 reply,
             })
             .ok()?;
@@ -175,7 +206,7 @@ impl Installation {
         url: String,
         schema: String,
         mut rx: mpsc::Receiver<Job>,
-        ready: std::sync::mpsc::SyncSender<Vec<u32>>,
+        ready: std::sync::mpsc::SyncSender<(Vec<u32>, Live)>,
         access: rights::Access,
     ) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
@@ -186,47 +217,38 @@ impl Installation {
         let mut ids = vec![self.signer.pid(), child.id()];
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
-        ready.send(ids).unwrap();
+        let (gate, remote) = tokio::net::UnixStream::pair().unwrap();
+        let order = Arc::new(order);
+        let collector = connections.network.clone();
+        let issuer = self.view.clone();
+        let task = tokio::spawn(async move { collector.collect_issuer(remote, &issuer).await });
+        let live = Live {
+            gate: Gate::new(
+                self.provision.root,
+                &self.provision.lease,
+                self.view.clone(),
+                self.signer.public.clone(),
+                order.clone(),
+                gate.into_std().unwrap(),
+            )
+            .unwrap(),
+            faults: connections.faults.clone(),
+        };
+        ready.send((ids, live)).unwrap();
         let mut inspected = false;
         while let Some(job) = rx.recv().await {
             let reachable = match job.schedule {
                 Schedule::Reach(n) => n,
                 Schedule::RevokeWhileVoting => 3,
-                Schedule::Bench(_) => 5,
+                Schedule::Direct(_) | Schedule::Bench(_) => {
+                    panic!("online path used the probe channel")
+                }
             };
             let e = order
                 .prepare(job.factors)
                 .unwrap()
                 .expect("independent state attestation");
             let q = Question::Issue(Box::new(e.clone()));
-            if let Schedule::Bench(case) = job.schedule {
-                // The timed path uses every verifier and does not run the
-                // negative probes or duplicate success assertions.
-                if case == measure::Case::Recovered {
-                    connections.reachable(2);
-                    assert_eq!(
-                        connections
-                            .network
-                            .ask(Context::Issuer(&self.view), &q)
-                            .await
-                            .unwrap_err(),
-                        Stop::Insufficient
-                    );
-                }
-                case.setup(&connections);
-                let votes = connections
-                    .network
-                    .ask(Context::Issuer(&self.view), &q)
-                    .await
-                    .unwrap()
-                    .votes;
-                let done = order
-                    .release(&e, &votes, job.bodies.as_ref())
-                    .unwrap()
-                    .unwrap();
-                job.reply.send(Some(done)).unwrap();
-                continue;
-            }
             let mut wrong = e.clone();
             wrong.state[0] ^= 1;
             assert!(
@@ -235,7 +257,7 @@ impl Installation {
                     .await
                     .is_none()
             );
-            connections.reachable(reachable);
+            connections.faults.reachable(reachable);
             let responses = connections
                 .network
                 .ask(Context::Issuer(&self.view), &q)
@@ -247,6 +269,23 @@ impl Installation {
             }
             let votes = responses.unwrap().votes;
             let b = job.bodies.as_ref();
+            if !inspected && b.is_none() {
+                let prior = monitor.status().unwrap();
+                worker::untrusted(
+                    &self.provision,
+                    &self.view,
+                    &self.signer,
+                    &order,
+                    &e.factors,
+                    &votes,
+                );
+                let after = monitor.status().unwrap();
+                assert_eq!(after.prepared - prior.prepared, 2);
+                assert_eq!(
+                    (after.released, after.denied),
+                    (prior.released, prior.denied)
+                );
+            }
             assert!(order.release(&e, &votes[..2], b).unwrap().is_none());
             if let Some(b) = b {
                 let reserve =
@@ -339,6 +378,7 @@ impl Installation {
             }
             job.reply.send(Some(done)).unwrap();
         }
+        task.await.unwrap().unwrap();
         connections.shutdown().await;
         drop(peers);
         for (i, own) in self.keys.iter().enumerate() {

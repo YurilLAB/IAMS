@@ -247,7 +247,7 @@ async fn fresh(url: &str, split: bool) {
     assert_eq!(links.network.counts().completed, 0);
     assert_eq!(links.network.counts().denied, 0);
     for reachable in [2, 3, 5] {
-        links.reachable(reachable);
+        links.faults.reachable(reachable);
         let status = submit().await;
         let checkpoint = gate.supervisor.status().unwrap();
         assert_eq!(checkpoint.alarms, 1);
@@ -406,16 +406,16 @@ pub(in crate::fixture) async fn measure(
         pids.extend(worker.pids());
         let (gate, client) = Gateway::launch(&site, &worker, links.network.clone(), false).await;
         pids.extend(gate.supervisor.processes());
-        case.setup(&links);
+        case.setup(&links.faults);
         let start = Start::new(pids);
         if case == Case::Recovered {
-            links.reachable(2);
+            links.faults.reachable(2);
             assert_eq!(
                 admission::trial(&site, Some(client.clone())).await,
                 StatusCode::FORBIDDEN
             );
             assert_eq!(worker.control.status().unwrap().commits, 0);
-            links.reachable(5);
+            links.faults.reachable(5);
         }
         let status = admission::trial(&site, Some(client.clone())).await;
         let mut sample = start.finish(&client);

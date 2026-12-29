@@ -73,7 +73,7 @@ pub(super) struct Connections {
     pub servers: JoinSet<io::Result<()>>,
     pub remotes: [Remote; 5],
     pub network: Arc<Network>,
-    pub delays: [Arc<AtomicU32>; 5],
+    pub faults: Faults,
 }
 
 impl Connections {
@@ -83,20 +83,6 @@ impl Connections {
     pub async fn shutdown(&mut self) {
         self.servers.shutdown().await;
         self.relays.clear();
-    }
-    pub fn select(&self, mask: u8) {
-        for (i, delay) in self.delays.iter().enumerate() {
-            delay.store(
-                if mask & (1 << i) == 0 { u32::MAX } else { 0 },
-                Ordering::SeqCst,
-            )
-        }
-    }
-    pub fn reachable(&self, n: usize) {
-        self.select(0b11111 << (5 - n))
-    }
-    pub fn delay(&self, i: usize, ms: u32) {
-        self.delays[i].store(ms, Ordering::SeqCst)
     }
     pub fn new(
         relays: Vec<Relay>,
@@ -114,7 +100,7 @@ impl Connections {
             servers,
             remotes,
             network,
-            delays,
+            faults: Faults { delays },
         }
     }
 }
@@ -146,4 +132,25 @@ pub(super) async fn path(
         }
     });
     address
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Faults {
+    delays: [Arc<AtomicU32>; 5],
+}
+impl Faults {
+    pub fn select(&self, mask: u8) {
+        for (i, delay) in self.delays.iter().enumerate() {
+            delay.store(
+                if mask & (1 << i) == 0 { u32::MAX } else { 0 },
+                Ordering::SeqCst,
+            )
+        }
+    }
+    pub fn reachable(&self, n: usize) {
+        self.select(0b11111 << (5 - n))
+    }
+    pub fn delay(&self, i: usize, ms: u32) {
+        self.delays[i].store(ms, Ordering::SeqCst)
+    }
 }
