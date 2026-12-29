@@ -15,7 +15,8 @@ use std::{
     io,
     ops::Range,
     os::unix::net::UnixStream,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    time::Duration,
 };
 
 pub struct Gate {
@@ -63,9 +64,24 @@ impl Gate {
     }
 }
 
+/// Others may be signing in at the same moment. Whoever isn't let in has to start again, and
+/// their old refresh token is used up by then. So wait, for as long as `is_good`.
+fn turn<T>(slot: &Mutex<T>, is_good: impl Fn() -> bool) -> Option<MutexGuard<'_, T>> {
+    while is_good() {
+        match slot.try_lock() {
+            Ok(slot) => return Some(slot),
+            Err(TryLockError::Poisoned(_)) => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    None
+}
+
 impl Service for Gate {
     fn authorize(&self, factors: &Attestation, bodies: Option<&Bodies>) -> Option<Authorized> {
-        let mut slot = self.collector.try_lock().ok()?;
+        let mut slot = turn(&self.collector, || {
+            factors.statement.current(SystemClock.now())
+        })?;
         slot.as_ref()?;
         let p = &factors.statement;
         let now = SystemClock.now();
@@ -104,5 +120,29 @@ impl Service for Gate {
             && self.view.permits(&e, &done.votes, now)
             && done.permits(&self.view.domain, &self.view.roster, p, now))
         .then_some(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn whoever_comes_second_waits_but_not_for_ever() {
+        let slot = Mutex::new(0);
+        let first = turn(&slot, || true).unwrap();
+        std::thread::scope(|all| {
+            let second = all.spawn(|| *turn(&slot, || true).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!second.is_finished());
+            // The approval that they have is over.
+            let until = std::time::Instant::now() + Duration::from_millis(50);
+            assert!(turn(&slot, || std::time::Instant::now() < until).is_none());
+            assert!(!second.is_finished());
+            drop(first);
+            assert_eq!(second.join().unwrap(), 0);
+        });
+        assert!(turn(&slot, || false).is_none());
     }
 }

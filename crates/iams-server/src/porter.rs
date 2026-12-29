@@ -229,6 +229,9 @@ impl Hired {
         let client = Client::with_screening(line, self.screening.is_some(), move |why| {
             if let Some(status) = self.screening {
                 if let Some((reason, number)) = crate::scanner::stopped(&status) {
+                    if reason == crate::scanner::PORTER_GONE {
+                        keeper::lost("the porter", "it has ended");
+                    }
                     keeper::lost("the scanner", &format!("reason={reason} request={number}"));
                 }
                 keeper::lost("the scanner", "disconnected");

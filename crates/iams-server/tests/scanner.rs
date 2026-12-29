@@ -183,3 +183,65 @@ fn a_service_stop_allows_the_scanner_to_finish_until_the_front_closes() {
     }
     iams_core::conformance::observed("scanner-service-stop");
 }
+
+/// A server that ends doesn't wait for every answer. That is no reason to tell the Porter that
+/// it makes no sense, which looks as if somebody had taken it over.
+#[test]
+fn a_server_that_ends_before_the_answer_is_no_intruder() {
+    for supervised in [false, true] {
+        let mut filter = Filter::launch(supervised);
+        if supervised {
+            assert_eq!(filter.report.recv(&mut [0; 10]).unwrap(), 1);
+        }
+        filter.accept(0);
+        filter.client.shutdown(Shutdown::Both).unwrap();
+        // It may have ended by then.
+        let _ = filter.porter.write_all(&frame(0, &[b' '; 100_000]));
+        filter.porter.shutdown(Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        if let Err(e) = filter.porter.read_to_end(&mut received) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        assert_eq!(received, [0; 0]);
+        assert!(filter.child.wait().unwrap().success());
+        filter.report.set_nonblocking(true).unwrap();
+        assert!(filter.report.recv(&mut [0; 10]).is_err());
+    }
+}
+
+/// The server hears of it at once, and not only when it has its next question.
+#[test]
+fn the_end_of_the_porter_is_reported_at_once() {
+    for is_asking in [false, true] {
+        let mut filter = Filter::new();
+        filter.accept(0);
+        let reply = frame(0, b"{\"Ok\":null}");
+        filter.porter.write_all(&reply).unwrap();
+        filter.client.read_exact(&mut vec![0; reply.len()]).unwrap();
+        if is_asking {
+            filter.accept(1);
+        }
+        filter.porter.shutdown(Shutdown::Both).unwrap();
+        let mut status = [0; 10];
+        assert_eq!(filter.report.recv(&mut status).unwrap(), 9);
+        assert_eq!(status[..9], [4, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
+        assert!(filter.child.wait().unwrap().success());
+    }
+}
+
+/// Another instance hears of everything that was seen here during an attack in one message.
+#[test]
+fn the_longest_message_for_another_instance_passes() {
+    let mut filter = Filter::new();
+    let message = "x".repeat(iams_oidc::authority::LONGEST_MESSAGE);
+    let question = frame(0, format!("\x0etell_instances[\"{message}\",1]").as_bytes());
+    let sending = std::thread::spawn({
+        let (mut client, question) = (filter.client.try_clone().unwrap(), question.clone());
+        move || client.write_all(&question).unwrap()
+    });
+    let mut received = vec![0; question.len()];
+    filter.porter.read_exact(&mut received).unwrap();
+    sending.join().unwrap();
+    assert!(received == question);
+}

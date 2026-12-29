@@ -576,7 +576,8 @@ messages. With one backend use `storage.only_instance = true` instead.
    allow outstanding changes to reach the other instances, and take a verified backup first.
 2. As the service user on **each backend**, run `iams keeper-key /var/lib/iams/keeper.key`.
    The parent directory must already exist. The command creates a new private file, refuses to
-   overwrite one and prints only the public key. Compare those public keys with the owners of
+   overwrite one and prints only the public key. Keep it in the data folder or another one that
+   only the service user can read: IAMS warns if its other processes could open it. Compare those public keys with the owners of
    the machines over a separate trusted channel. Never clone the private file, put it on the
    front machine or include it in a shared backup.
 3. Merge these settings into the existing sections. Use the same list of 1 to 32 public keys
@@ -598,7 +599,10 @@ keepers = ["iams_keeper_...", "iams_keeper_..."]
    Check every public key before approving. Use a file or a pipe for long requests. Compare
    `iams operator list` with the intended list on every backend before starting them together.
 5. Expect users to sign in again when enabling membership. Run keys without an approved identity
-   are no longer recognised. Check that new sign-ins and sign-outs work across backends before
+   are no longer recognised. Sessions and links from before the approval are refused without the
+   alarm about a copy of the keys, because nobody can tell any more who made them. What is made
+   afterwards without an approved identity still raises it. Check that new sign-ins and sign-outs
+   work across backends before
    returning them to service. Old messages in the database may cause warnings during the transition.
 
 **Adding or removing a keeper** takes the same procedure. A changed or deleted list in the file
@@ -2624,6 +2628,8 @@ cargo audit
 # The same protocol, attack and HTTP suites against PostgreSQL:
 export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
 IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
+# The whole program once more, with the experimental scanner in between
+IAMS_TEST_SCAN=1 cargo test -p iams-server --test isolation --locked
 ```
 
 See [CI and coverage](docs/CI.md) for the measured test scope, required

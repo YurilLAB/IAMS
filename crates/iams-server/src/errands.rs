@@ -17,7 +17,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use iams_core::breached::{Near, PasswordScreen};
@@ -37,7 +37,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::mail::Sent;
@@ -107,16 +107,29 @@ async fn write_all(
 // The server's side
 // ---------------------------------------------------------------------------
 
+/// Questions at the same time, if a scanner looks at one after the other.
+const SCREENED: usize = 32;
+/// As many more may be alerts. Whoever keeps the server busy must not keep people from
+/// hearing of it.
+const SCREENED_ALERTS: usize = 256;
+/// So long, a question waits for others to be answered. Then it is better to give up than to
+/// keep people waiting.
+const ROOM_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
 /// The server's connection to the porter.
 #[derive(Debug, Clone)]
 pub struct Client(Arc<Inner>);
 
+/// Whoever waits for an answer, and the place that they take up until it is there.
+type Asked = (oneshot::Sender<Bytes>, Option<OwnedSemaphorePermit>);
+
 #[derive(Debug)]
 struct Inner {
     questions: mpsc::UnboundedSender<Bytes>,
-    waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>>,
+    waiting: Arc<Mutex<HashMap<u64, Asked>>>,
     next: Mutex<u64>,
-    screened: bool,
+    /// If there is a scanner: places for questions, and for alerts.
+    room: Option<[Arc<Semaphore>; 2]>,
     peak: AtomicUsize,
     full: AtomicU64,
 }
@@ -137,14 +150,14 @@ impl Client {
     ) -> Self {
         let (from, to) = line.into_split();
         let (questions, to_send) = mpsc::unbounded_channel();
-        let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>> = Arc::default();
+        let waiting: Arc<Mutex<HashMap<u64, Asked>>> = Arc::default();
         let answers = waiting.clone();
         tokio::spawn(async move {
             let read = async {
                 let mut from = tokio::io::BufReader::new(from);
                 while let Some((number, answer)) = receive(&mut from, LONGEST_ANSWER).await? {
                     let whose = answers.lock().remove(&number);
-                    if let Some(whose) = whose {
+                    if let Some((whose, _)) = whose {
                         // They may have stopped waiting.
                         let _ = whose.send(answer);
                     }
@@ -167,24 +180,73 @@ impl Client {
             questions,
             waiting,
             next: Mutex::new(0),
-            screened,
+            room: screened.then(|| [SCREENED, SCREENED_ALERTS].map(|n| Semaphore::new(n).into())),
             peak: AtomicUsize::new(0),
             full: AtomicU64::new(0),
         }))
     }
 
+    /// A place for a question, or for an alert, if there is one now.
+    fn seat_now(&self, is_alert: bool) -> io::Result<Option<OwnedSemaphorePermit>> {
+        let Some(room) = &self.0.room else {
+            return Ok(None);
+        };
+        let seat = room[usize::from(is_alert)].clone().try_acquire_owned();
+        seat.map(Some).map_err(|_| self.is_full())
+    }
+
+    /// The same, as soon as there is one.
+    async fn seat(&self) -> io::Result<Option<OwnedSemaphorePermit>> {
+        let Some([room, _]) = &self.0.room else {
+            return Ok(None);
+        };
+        let seat = tokio::time::timeout(ROOM_WITHIN, room.clone().acquire_owned()).await;
+        let seat = seat.ok().and_then(Result::ok);
+        seat.map(Some).ok_or_else(|| self.is_full())
+    }
+
+    fn is_full(&self) -> io::Error {
+        self.0.full.fetch_add(1, Ordering::Relaxed);
+        io::ErrorKind::WouldBlock.into()
+    }
+
+    /// At once, or not at all.
+    #[cfg(test)]
     fn ask(&self, name: &str, arguments: &impl Serialize) -> io::Result<oneshot::Receiver<Bytes>> {
+        self.ask_from(self.seat_now(false)?, name, arguments)
+    }
+
+    /// Without waiting for the answer. It must not get lost because others ask so much.
+    fn tell(&self, name: &str, arguments: &impl Serialize) -> io::Result<()> {
+        self.ask_from(self.seat_now(true)?, name, arguments)?;
+        Ok(())
+    }
+
+    fn ask_from(
+        &self,
+        seat: Option<OwnedSemaphorePermit>,
+        name: &str,
+        arguments: &impl Serialize,
+    ) -> io::Result<oneshot::Receiver<Bytes>> {
         let arguments = Zeroizing::new(serde_json::to_vec(arguments)?);
         if arguments.len() > LONGEST_QUESTION - 1024 {
             return Err(io::Error::other("too long"));
         }
+        // It would end the service. One question that fails is better.
+        if self.screened() && !crate::scanner::schema(name, &arguments) {
+            return Err(io::Error::other("not a question that the scanner knows"));
+        }
         let len = u8::try_from(name.len()).map_err(io::Error::other)?;
-        self.enqueue(&[&[len], name.as_bytes(), &arguments])
+        self.enqueue(&[&[len], name.as_bytes(), &arguments], seat)
             .map(|(_, rx)| rx)
     }
 
     // Assign correlation numbers in wire order, even with concurrent callers.
-    fn enqueue(&self, parts: &[&[u8]]) -> io::Result<(u64, oneshot::Receiver<Bytes>)> {
+    fn enqueue(
+        &self,
+        parts: &[&[u8]],
+        seat: Option<OwnedSemaphorePermit>,
+    ) -> io::Result<(u64, oneshot::Receiver<Bytes>)> {
         let mut next = self.0.next.lock();
         let number = *next;
         let following = number
@@ -193,16 +255,12 @@ impl Client {
         let question = frame(number, parts)?;
         let (answer, rx) = oneshot::channel();
         let mut waiting = self.0.waiting.lock();
-        if self.0.screened && waiting.len() >= 32 {
-            self.0.full.fetch_add(1, Ordering::Relaxed);
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
         self.0
             .questions
             .send(question)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        waiting.insert(number, answer);
-        if self.0.screened {
+        waiting.insert(number, (answer, seat));
+        if self.screened() {
             self.0.peak.fetch_max(waiting.len(), Ordering::Relaxed);
         }
         *next = following;
@@ -212,7 +270,7 @@ impl Client {
     /// Outstanding frames, high water mark and refusals on this process's
     /// own connection. A remote front cannot attest to the back's condition.
     pub fn scan_pressure(&self) -> Option<(usize, usize, u64)> {
-        self.0.screened.then(|| {
+        self.screened().then(|| {
             (
                 self.0.waiting.lock().len(),
                 self.0.peak.load(Ordering::Relaxed),
@@ -222,7 +280,7 @@ impl Client {
     }
 
     pub(crate) fn screened(&self) -> bool {
-        self.0.screened
+        self.0.room.is_some()
     }
 
     /// Have something done for a server on another machine: `question` is what it sent,
@@ -232,12 +290,13 @@ impl Client {
         struct Waiting<'a>(&'a Inner, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                if !self.0.screened {
+                if self.0.room.is_none() {
                     self.0.waiting.lock().remove(&self.1);
                 }
             }
         }
-        let (number, answer) = self.enqueue(&[question])?;
+        let seat = self.seat().await?;
+        let (number, answer) = self.enqueue(&[question], seat)?;
         let _waiting = Waiting(&self.0, number);
         answer.await.map_err(io::Error::other)
     }
@@ -248,7 +307,7 @@ impl Client {
         name: &str,
         arguments: &impl Serialize,
     ) -> io::Result<T> {
-        let answer = self.ask(name, arguments)?.await;
+        let answer = self.ask_from(self.seat().await?, name, arguments)?.await;
         Ok(serde_json::from_slice(&answer.map_err(io::Error::other)?)?)
     }
 
@@ -258,7 +317,18 @@ impl Client {
         name: &str,
         arguments: &impl Serialize,
     ) -> io::Result<T> {
-        let answer = self.ask(name, arguments)?.blocking_recv();
+        let until = Instant::now() + ROOM_WITHIN;
+        let seat = loop {
+            match &self.0.room {
+                None => break None,
+                Some([room, _]) => match room.clone().try_acquire_owned() {
+                    Ok(seat) => break Some(seat),
+                    Err(_) if Instant::now() >= until => return Err(self.is_full()),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                },
+            }
+        };
+        let answer = self.ask_from(seat, name, arguments)?.blocking_recv();
         Ok(serde_json::from_slice(&answer.map_err(io::Error::other)?)?)
     }
 
@@ -287,7 +357,7 @@ impl Client {
     /// Have the security contacts told about accounts that nobody uses. The
     /// porter looks at them itself, and finds the words.
     pub fn tell_of_unused(&self, found: &UnusedAccounts) {
-        if let Err(e) = self.ask("unused", found) {
+        if let Err(e) = self.tell("unused", found) {
             tracing::error!(error = %e, "cannot write to the security contacts");
         }
     }
@@ -313,7 +383,7 @@ impl Client {
 #[async_trait]
 impl AlertSink for Client {
     fn deliver(&self, alert: Alert) {
-        if let Err(e) = self.ask("deliver", &alert) {
+        if let Err(e) = self.tell("deliver", &alert) {
             tracing::error!(error = %e, alert = alert.kind.code(), "cannot send an alert");
         }
     }
@@ -725,5 +795,94 @@ mod tests {
         );
         assert_eq!(*client.0.next.lock(), 32);
         assert_eq!(client.scan_pressure(), Some((32, 32, 1)));
+    }
+
+    fn an_alert() -> Alert {
+        Alert {
+            to: "user@example.test".into(),
+            tenant: TenantId::generate(),
+            user: UserId::generate(),
+            username: "user".into(),
+            organisation: "example".into(),
+            kind: iams_oidc::alert::AlertKind::NewSignIn,
+            at: 1,
+            ip: None,
+            from_known_network: false,
+            user_agent: None,
+            link: "https://id.example/security/alert?t=v1.abc".into(),
+        }
+    }
+
+    /// Reads questions, and answers when it is told to.
+    async fn answer(line: &mut UnixStream, times: usize) -> Vec<String> {
+        let mut names = Vec::new();
+        for _ in 0..times {
+            let (number, question) = receive(line, LONGEST_QUESTION).await.unwrap().unwrap();
+            let len = usize::from(question[0]);
+            names.push(String::from_utf8(question[1..=len].to_vec()).unwrap());
+            let answer = frame(number, &[b"{\"Ok\":null}"]).unwrap();
+            line.write_all(&answer).await.unwrap();
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn a_question_waits_for_a_place_and_an_alert_has_one() {
+        let (line, mut other) = UnixStream::pair().unwrap();
+        let client = Client::with_screening(line, true, |_| {});
+        for _ in 0..SCREENED {
+            drop(client.ask("ping", &()).unwrap());
+        }
+        // Somebody who keeps the server busy must not keep the owner from hearing of it.
+        client.deliver(an_alert());
+        client.tell_of_unused(&UnusedAccounts::default());
+        let waiting = tokio::spawn({
+            let client = client.clone();
+            async move { client.ping().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(*client.0.next.lock(), SCREENED as u64 + 2);
+        let names = answer(&mut other, SCREENED + 3).await;
+        assert_eq!(names[SCREENED..], ["deliver", "unused", "ping"]);
+        assert_eq!(waiting.await.unwrap(), Ok(()));
+        assert_eq!(client.scan_pressure(), Some((0, SCREENED + 2, 0)));
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_place_for_ever() {
+        let (line, other) = UnixStream::pair().unwrap();
+        let client = Client::with_screening(line, true, |_| {});
+        for _ in 0..SCREENED {
+            drop(client.ask("ping", &()).unwrap());
+        }
+        let refused = tokio::time::timeout(ROOM_WITHIN * 3, client.ping()).await;
+        assert!(matches!(refused, Ok(Err(StoreError::Backend(_)))));
+        assert_eq!(client.scan_pressure().unwrap().2, 1);
+        // The connection breaks while somebody waits.
+        let waits = client.ping();
+        let breaks = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(other);
+        };
+        let (refused, ()) = tokio::join!(waits, breaks);
+        assert!(matches!(refused, Err(StoreError::Backend(_))));
+    }
+
+    /// The scanner would end the service because of it.
+    #[tokio::test]
+    async fn what_the_scanner_refuses_is_an_error_for_one_request() {
+        let (line, mut other) = UnixStream::pair().unwrap();
+        let client = Client::with_screening(line, true, |_| {});
+        let asks = async {
+            let refused = client.client(&"x".repeat(600 * 1024)).await;
+            assert!(matches!(refused, Err(StoreError::Backend(_))));
+            assert!(!client.show(&"x".repeat(9000)).await);
+        };
+        // Nobody answers, in case that they are sent.
+        tokio::time::timeout(ROOM_WITHIN, asks).await.unwrap();
+        let (done, names) = tokio::join!(client.ping(), answer(&mut other, 1));
+        assert_eq!((done, names), (Ok(()), vec!["ping".to_string()]));
+        assert_eq!(client.scan_pressure(), Some((0, 1, 0)));
     }
 }

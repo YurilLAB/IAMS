@@ -8,8 +8,10 @@ This document lists what IAMS defends against, how, and what it currently does
 The optional Linux scanner can see sensitive IPC bytes. It has the keeper's
 restricted system-call profile, no key material and no authority. A compromised
 scanner can drop or substitute requests or answers. The Porter must still check
-signed records, time, destinations and alarms. Filtering serializes traffic
-and malformed requests can stop service. Existing direct authority calls,
+signed records, time, destinations and alarms. Filtering serializes traffic.
+A malformed frame stops the service, because only a compromised server can send
+one: whatever strangers type is checked before it is sent and fails their own
+request only. Existing direct authority calls,
 CLI access and background jobs are outside the filter.
 
 The [quorum experiment](QUORUM.md) assumes an honest provisioner and trusted

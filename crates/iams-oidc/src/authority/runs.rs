@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use super::compared::{FIRST, RECORDS_FOUND};
 use super::membership::Membership;
 use crate::defence::{
-    AUDIT_LOG_BEGUN, BACKUP_RESTORED, INSTANCE_JOINED, INSTANCE_TWICE, RUN_BEGAN, RUN_ELSEWHERE,
+    AUDIT_LOG_BEGUN, BACKUP_RESTORED, INSTANCE_JOINED, INSTANCE_TWICE, OPERATORS_SET, RUN_BEGAN,
+    RUN_ELSEWHERE,
 };
 
 /// In the audit log: IAMS was ready.
@@ -170,8 +171,8 @@ pub(super) struct Runs {
     /// There were other instances before this one. If there weren't, none of them can have an
     /// earlier version.
     is_later: bool,
-    /// When the audit log begins, or was put back from a backup. It doesn't know all that
-    /// were there before.
+    /// When the audit log begins, or was put back from a backup, or when the first run with
+    /// this list of approved keepers has begun. It doesn't know all that were there before.
     knows_since: u64,
     /// The other instances that are known.
     instances: BTreeSet<String>,
@@ -220,7 +221,11 @@ impl Runs {
     /// Who was there before, going by the audit log. `me` is the name of this one.
     pub(super) fn learn(&mut self, log: &[Record], me: Option<&str>) {
         self.knows_since = log.first().map_or(self.began, |first| first.ts);
+        let (mut list, mut listed_since) = (None, None);
         for record in log {
+            if record.action == OPERATORS_SET && record.details.get("keepers") != list {
+                (list, listed_since) = (record.details.get("keepers"), None);
+            }
             if record.action == BACKUP_RESTORED {
                 self.knows_since = record.ts;
             }
@@ -246,6 +251,7 @@ impl Runs {
             }
             if is_ours {
                 self.since.get_or_insert(record.ts);
+                listed_since.get_or_insert(record.ts);
             } else if !began.instance.is_empty() {
                 self.instances.insert(began.instance.clone());
             }
@@ -262,6 +268,12 @@ impl Runs {
                     ..began
                 });
             }
+        }
+        if self.membership.name().is_some() {
+            // Whoever isn't on the list may have been there until then. What they have made
+            // is good for nothing now, but nobody has to have a copy of the keys for that.
+            let since = listed_since.unwrap_or(self.began);
+            self.knows_since = self.knows_since.max(since);
         }
         let too_many = self.untold.len().saturating_sub(MOST_TOLD);
         self.untold.drain(..too_many);
@@ -427,7 +439,10 @@ impl Runs {
     pub(super) fn origin(&mut self, json: &[u8], (made_at, lasts): (u64, u64), now: u64) -> Origin {
         let Some(marked) = Marked::read(json) else {
             if self.membership.name().is_some() {
-                return Origin::Copy;
+                return match made_at < self.knows_since {
+                    true => Origin::Unknown,
+                    false => Origin::Copy,
+                };
             }
             let is_from_before = self.since.is_none_or(|since| made_at < since);
             // The last time that it was seen isn't the last time that it was there.

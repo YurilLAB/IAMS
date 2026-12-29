@@ -288,6 +288,31 @@ pub(super) async fn replace_then_retire(
             .unwrap()
     );
     let changed = Change::Replace(&a, &candidate);
+    // Nobody has delivered this one. As long as it is good, it comes first. After that, nobody
+    // can deliver it any more, and a keeper that has to go must not stay because of it.
+    let schema = &order.schema;
+    let id = random::bytes::<16>().to_vec();
+    query(&format!(
+        "WITH one AS (INSERT INTO {schema}.receipts
+            (id,digest,target,revision,votes,completion,expires,dispatched)
+            SELECT $1,digest,target,revision+1000,votes,completion,
+                clock_timestamp()+interval '1 day',true
+            FROM {schema}.receipts WHERE id=$2 RETURNING id)
+        INSERT INTO {schema}.outbox(id,proposal)
+            SELECT one.id,proposal FROM one,{schema}.outbox WHERE outbox.id=$2"
+    ))
+    .bind(&id)
+    .bind(winner.proposal.id.as_slice())
+    .execute(&order.pool)
+    .await
+    .unwrap();
+    assert!(!changed.install(&service).await.unwrap());
+    let expire = format!(
+        "UPDATE {schema}.receipts SET expires=clock_timestamp()-interval '1 second' WHERE id=$1"
+    );
+    let expired = query(&expire).bind(&id).execute(&order.pool).await;
+    let expired = expired.unwrap();
+    assert_eq!(expired.rows_affected(), 1);
     let other = Change::Replace(&b, &candidate);
     let (left, right) = tokio::join!(changed.install(&service), other.install(&service));
     assert_ne!(left.unwrap(), right.unwrap());

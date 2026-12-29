@@ -467,7 +467,15 @@ impl Machine {
     }
 
     async fn backup(&self) -> Made {
-        self.backup_to(self.folder.path()).await.unwrap()
+        loop {
+            // The name says in which second it was made, and none is written over another.
+            match self.backup_to(self.folder.path()).await {
+                Err(e) if e.ends_with("is there already") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                made => return made.unwrap(),
+            }
+        }
     }
 
     async fn backup_to(&self, to: &Path) -> Result<Made, String> {

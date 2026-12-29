@@ -445,7 +445,9 @@ pub async fn forward_porter<F: Future<Output = ()>>(
             let Some((number, question)) = next else {
                 return Ok(());
             };
-            if screened && number != expected || !errands::is_question(&question) {
+            // The scanner would end this service, and not only the connection to that machine.
+            let is_strange = screened && (number != expected || !crate::scanner::valid(&question));
+            if is_strange || !errands::is_question(&question) {
                 alarm().await;
                 return Err(io::Error::other("not a question"));
             }

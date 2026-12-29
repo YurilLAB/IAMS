@@ -252,6 +252,18 @@ fn refused(r: &Resp) {
     );
 }
 
+/// Somebody else tries a password for the same account. That is counted in its row, which
+/// has nothing to do with what the owner may do.
+async fn somebody_guesses(t: &T, pool: &PgPool, schema: &str) {
+    let versions = format!("SELECT sum(version)::bigint AS versions FROM {schema}.users");
+    let before: i64 = query(&versions).fetch_one(pool).await.unwrap().get(0);
+    let flow = start_flow(t, "openid offline_access").await;
+    let wrong = submit_password(t, &flow, "bob", "not the one of bob").await;
+    assert!(wrong.header(header::LOCATION).is_empty());
+    let after: i64 = query(&versions).fetch_one(pool).await.unwrap().get(0);
+    assert!(after > before);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Login,
@@ -382,6 +394,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         expected.codes += 1;
         screened::confirm_code(&t, pool, &schema).await;
         assert_eq!(state(pool, &schema).await, expected);
+        somebody_guesses(&t, pool, &schema).await;
         let mut exchange = exchange_request(&t, &flow, second.header(header::LOCATION));
         exchange
             .headers_mut()
@@ -422,6 +435,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             } else {
                 &[5, 4, 3, 5, 2]
             };
+            somebody_guesses(&t, pool, &schema).await;
             for &n in steps {
                 assert_eq!(state(pool, &schema).await, expected);
                 select(if n == 2 && replay {

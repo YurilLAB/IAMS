@@ -1289,6 +1289,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 println!("{}", policy.describe(SystemClock.now()));
             }
             if let Some(path) = &cfg.server.keeper_key {
+                // The service has to be able to read it, and root could read any.
+                let data = Some(&*cfg.server.data_dir).filter(|data| data.exists());
+                if let Some(folder) = data.or(path.parent()) {
+                    files::act_for_owner(folder)?;
+                }
                 let public = keystore::keeper_secret(path, cfg.operators.as_ref())
                     .map_err(|e| e.to_string())?
                     .public();
