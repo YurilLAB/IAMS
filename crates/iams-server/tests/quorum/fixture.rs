@@ -1,5 +1,10 @@
 use iams_crypto::{Algorithm, b64, dpop::testing::App};
 use iams_server::operators::quorum::{Access, receipt::Receipt};
+use iams_server::operators::quorum::{
+    Snapshot, grant_policy,
+    membership::{Certificate, Transition},
+    private::Provision,
+};
 mod ordering;
 mod signer;
 use iams_core::{
@@ -19,12 +24,11 @@ use iams_server::{
     confine::{Needs, confine},
     operators::{
         Operators,
-        quorum::{Domain, Grant, Proposal, Request, View, Voter},
+        quorum::{Domain, Grant, Proposal, Request, View},
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
@@ -50,30 +54,6 @@ fn receive<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
     serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-fn worker(path: &Path) {
-    let _protection = iams_server::harden::protect_memory();
-    let (secret, domain, grant, ops, access, until, head): (
-        String,
-        Domain,
-        Grant,
-        Operators,
-        Access,
-        u64,
-        Option<Checkpoint>,
-    ) = receive(&mut io::stdin()).unwrap();
-    let secret = Zeroizing::new(secret);
-    let key = KeeperSecret::from_text(&secret).unwrap();
-    drop(secret);
-    let view = View::new(domain, grant, ops, access, until).unwrap();
-    let journal = File::options().read(true).append(true).open(path).unwrap();
-    let voter = Voter::open(key, journal, head.as_ref()).unwrap();
-    let line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
-    assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
-    assert!(File::open("/etc/hosts").is_err());
-    assert!(UnixStream::pair().is_err());
-    iams_server::link::votes::private(line, voter, &view).unwrap();
-}
-
 struct Peer {
     child: Child,
     line: UnixStream,
@@ -89,28 +69,25 @@ impl Peer {
         line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         line.set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg("--voter")
+        let provision = site.provision(checkpoint);
+        let key_path = path.with_extension("key");
+        if checkpoint.is_none() {
+            iams_server::keystore::write_private(&key_path, key.to_text().as_bytes()).unwrap();
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+            .arg("voter")
+            .arg("--journal")
             .arg(path)
+            .arg("--key")
+            .arg(key_path)
+            .arg("--pin")
+            .arg(provision.pin().unwrap())
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(OwnedFd::from(other))
             .spawn()
             .unwrap();
-        let p = &site.request.proposal;
-        send(
-            &mut child.stdin.take().unwrap(),
-            &(
-                &*key.to_text(),
-                &p.domain,
-                &p.grant,
-                &site.ops,
-                &site.access,
-                site.until,
-                checkpoint,
-            ),
-        )
-        .unwrap();
+        send(&mut child.stdin.take().unwrap(), &provision).unwrap();
         Self { line, child }
     }
     fn vote(&mut self, r: &Request) -> Option<Vote> {
@@ -138,10 +115,21 @@ struct Site {
     operator: OperatorSecret,
     request: Request,
     view: View,
-    until: u64,
+    certificate: Certificate,
+    snapshot: Snapshot,
 }
 impl Site {
-    fn new(keys: &[KeeperSecret; 5], executor: [u8; 32], ordering: [u8; 32]) -> Self {
+    fn provision(&self, checkpoint: Option<&Checkpoint>) -> Provision {
+        Provision {
+            domain: self.request.proposal.domain.clone(),
+            recorded: self.ops.clone(),
+            initial: self.certificate.clone(),
+            facts: self.snapshot.clone(),
+            checkpoint: checkpoint.cloned(),
+        }
+    }
+
+    fn new(keys: &[KeeperSecret; 5], executor: [u8; 32], key: &iams_crypto::SigningKey) -> Self {
         let operator = OperatorSecret::generate();
         let public = keys.each_ref().map(KeeperSecret::public);
         let ops: Operators = serde_json::from_value(serde_json::json!({
@@ -182,19 +170,39 @@ impl Site {
             cluster: *random::bytes(),
             epoch: 1,
             roster: Roster::new(public).unwrap().digest(),
-            policy: sha256(b"synthetic single grant"),
+            policy: grant_policy(&ops).unwrap(),
             executor,
-            ordering,
+            ordering: key.verifying_key().to_bytes().try_into().unwrap(),
         };
-        let until = now + 60;
-        let view = View::new(
-            domain.clone(),
-            grant.clone(),
-            ops.clone(),
-            access.clone(),
-            until,
-        )
-        .unwrap();
+        let transition = Transition {
+            from: None,
+            to: domain.clone(),
+            issued: now,
+            expires: now + 30,
+            id: *random::bytes(),
+        };
+        let certificate = Certificate {
+            operators: vec![operator.sign(&transition.bytes())],
+            old: Vec::new(),
+            new: keys
+                .iter()
+                .map(|k| transition.ballot().sign(k, true))
+                .collect(),
+            transition,
+        };
+        assert!(certificate.verifies(None, &ops, &ops, now));
+        let snapshot = Snapshot::attest(key, &domain, &user, access.clone(), now).unwrap();
+        let view = snapshot.verify(&domain, &ops, now).unwrap();
+        assert!(snapshot.verify(&domain, &ops, now + 60).is_none());
+        let mut altered = snapshot.clone();
+        altered.access.actor_revision += 1;
+        assert!(altered.verify(&domain, &ops, now).is_none());
+        altered = snapshot.clone();
+        altered.grant.after[0] ^= 1;
+        assert!(altered.verify(&domain, &ops, now).is_none());
+        let mut changed_domain = domain.clone();
+        changed_domain.epoch += 1;
+        assert!(snapshot.verify(&changed_domain, &ops, now).is_none());
         let proposal = Proposal {
             domain,
             id: *random::bytes(),
@@ -217,10 +225,56 @@ impl Site {
                 approvals,
             },
             view,
-            until,
+            certificate,
+            snapshot,
         }
     }
 }
+fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
+    let path = dir.join("denied");
+    let private = dir.join("denied.key");
+    iams_server::keystore::write_private(&path, b"").unwrap();
+    iams_server::keystore::write_private(&private, key.to_text().as_bytes()).unwrap();
+    let mut bad_pin = site.provision(None);
+    let original = bad_pin.pin().unwrap();
+    bad_pin.facts.access.username = "somebody else".to_string();
+    let mut missing = site.provision(None);
+    missing.initial.new.pop();
+    let mut changed = site.provision(None);
+    changed.facts.grant.revision += 1;
+    for (pin, provision) in [
+        (original, bad_pin),
+        (missing.pin().unwrap(), missing),
+        (changed.pin().unwrap(), changed),
+    ] {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+            .arg("voter")
+            .arg("--journal")
+            .arg(&path)
+            .arg("--key")
+            .arg(&private)
+            .arg("--pin")
+            .arg(pin)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        send(&mut child.stdin.take().unwrap(), &provision).unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        ours.read_to_end(&mut response).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert_eq!(result.stderr, b"error: voter stopped\n");
+        assert!(response.is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+}
+
 async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Vec<Vote> {
     use iams_server::link::{
         LinkKey,
@@ -375,25 +429,27 @@ pub fn run() {
     if std::env::args().nth(1).as_deref() == Some("--signer") {
         return signer::run();
     }
-    if std::env::args().nth(1).as_deref() == Some("--voter") {
-        return worker(Path::new(&std::env::args_os().nth(2).unwrap()));
-    }
     let dir = tempfile::tempdir().unwrap();
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
     let mut signer = signer::Signer::start();
     let order_key = iams_crypto::SigningKey::generate(Algorithm::EdDSA);
-    let site = Site::new(
-        &keys,
-        sha256(signer.public.to_bytes()),
-        order_key.verifying_key().to_bytes().try_into().unwrap(),
-    );
+    let site = Site::new(&keys, sha256(signer.public.to_bytes()), &order_key);
+    refuse_bad_provisioning(dir.path(), &site, &keys[0]);
     let mut second = site.access.clone();
     second.role.id = RoleId::generate();
     second.role.name = "auditor".into();
+    let second = Snapshot::attest(
+        &order_key,
+        &site.request.proposal.domain,
+        &site.user,
+        second,
+        site.request.proposal.issued,
+    )
+    .unwrap();
     signer.provision(&site, &second);
     let path = |i: usize| dir.path().join(i.to_string());
     let mut peers: [Peer; 5] = std::array::from_fn(|i| {
-        File::create_new(path(i)).unwrap().sync_all().unwrap();
+        iams_server::keystore::write_private(&path(i), b"").unwrap();
         Peer::start(&keys[i], &site, &path(i), None)
     });
     let r = &site.request;

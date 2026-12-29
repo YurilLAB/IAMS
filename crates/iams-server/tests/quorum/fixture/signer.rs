@@ -13,19 +13,21 @@ pub(super) fn run() {
     assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
     let key = SigningKey::generate(Algorithm::EdDSA);
     send(&mut line, &key.verifying_key().to_bytes()).unwrap();
-    let (domain, user, ops, accesses, until): (Domain, User, Operators, Vec<Access>, u64) =
-        receive(&mut io::stdin()).unwrap();
+    let (domain, user, ops, snapshots, certificate): (
+        Domain,
+        User,
+        Operators,
+        Vec<Snapshot>,
+        Certificate,
+    ) = receive(&mut io::stdin()).unwrap();
     assert_eq!(domain.executor, sha256(key.verifying_key().to_bytes()));
-    let views = accesses
+    assert_eq!(certificate.transition.to, domain);
+    assert!(certificate.verifies(None, &ops, &ops, SystemClock.now()));
+    let views = snapshots
         .into_iter()
-        .map(|access| {
-            let role = access.role.clone();
-            let (grant, _) =
-                Grant::derive(access.actor, &user, &role, access.digest().unwrap()).unwrap();
-            (
-                View::new(domain.clone(), grant, ops.clone(), access, until).unwrap(),
-                role,
-            )
+        .map(|snapshot| {
+            let view = snapshot.verify(&domain, &ops, SystemClock.now()).unwrap();
+            (view, snapshot.access.role)
         })
         .collect::<Vec<_>>();
     // PostgreSQL owns the durable resource-version reservation. Refuse
@@ -81,15 +83,15 @@ impl Signer {
             public,
         }
     }
-    pub fn provision(&mut self, site: &Site, other: &Access) {
+    pub fn provision(&mut self, site: &Site, other: &Snapshot) {
         send(
             &mut self.child.stdin.take().unwrap(),
             &(
                 &site.request.proposal.domain,
                 &site.user,
                 &site.ops,
-                [&site.access, other],
-                site.until,
+                [&site.snapshot, other],
+                &site.certificate,
             ),
         )
         .unwrap();

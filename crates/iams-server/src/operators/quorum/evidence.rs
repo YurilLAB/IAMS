@@ -37,7 +37,12 @@ impl Access {
 
     pub(super) fn covers(&self, g: &Grant) -> bool {
         let covers = |p: &Permission| self.permissions.iter().any(|held| held.covers(p));
-        self.actor == g.actor
+        self.actor_revision != 0
+            && self.session != [0; 32]
+            && !self.username.is_empty()
+            && self.origin.starts_with("https://")
+            && self.device.len() == 43
+            && self.actor == g.actor
             && g.actor != g.target
             && self.tenant == g.tenant
             && self.scope == "iams:admin:roles"
@@ -79,5 +84,88 @@ impl Access {
             && proof.made == p.issued
             && proof.expires >= p.expires
             && proof.change == Some(serde_json::json!({"user":self.username,"role":self.role.name}))
+    }
+}
+
+/// Signed by the separately trusted state service. It is responsible for
+/// obtaining current MFA, role, device and user records. Neither the relay
+/// nor the backend that proposes the grant may hold this signing key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub access: Access,
+    pub grant: Grant,
+    pub issued: u64,
+    pub until: u64,
+    pub signature: Vec<u8>,
+}
+
+impl Snapshot {
+    fn bytes(&self, domain: &super::Domain) -> Vec<u8> {
+        let facts = Proposal {
+            domain: domain.clone(),
+            grant: self.grant.clone(),
+            // This ID can never be used for an executable proposal.
+            id: [0; 16],
+            issued: self.issued,
+            expires: self.until,
+        };
+        [b"iams grant evidence v1\0".as_slice(), &facts.bytes()].concat()
+    }
+
+    pub fn attest(
+        key: &iams_crypto::SigningKey,
+        domain: &super::Domain,
+        before: &iams_core::model::User,
+        access: Access,
+        now: u64,
+    ) -> Option<Self> {
+        if domain.ordering.as_slice() != key.verifying_key().to_bytes()
+            || access.username != before.username
+            || access.verified_mfa_at > now
+        {
+            return None;
+        }
+        let (grant, _) = Grant::derive(access.actor, before, &access.role, access.digest()?)?;
+        if !access.covers(&grant) {
+            return None;
+        }
+        let mut snapshot = Self {
+            access,
+            grant,
+            issued: now,
+            until: now.checked_add(60)?,
+            signature: Vec::new(),
+        };
+        snapshot.signature = key.try_sign(&snapshot.bytes(domain)).ok()?;
+        Some(snapshot)
+    }
+
+    /// The trust inputs must be independently pinned before this call.
+    pub fn verify(
+        &self,
+        domain: &super::Domain,
+        recorded: &super::Operators,
+        now: u64,
+    ) -> Option<super::View> {
+        use iams_crypto::{Algorithm, VerifyingKey};
+        if !(self.issued..self.until).contains(&now)
+            || self.until - self.issued > 60
+            || self.access.verified_mfa_at > self.issued
+            || !VerifyingKey::from_bytes(Algorithm::EdDSA, &domain.ordering)
+                .ok()?
+                .verify(&self.bytes(domain), &self.signature)
+        {
+            return None;
+        }
+        let mut view = super::View::new(
+            domain.clone(),
+            self.grant.clone(),
+            recorded.clone(),
+            self.access.clone(),
+            self.until,
+        )?;
+        view.since = self.issued;
+        Some(view)
     }
 }

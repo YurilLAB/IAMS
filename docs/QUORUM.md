@@ -81,7 +81,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter Porter | Startup fence and all downstream checks |
 | Command | KeeperKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -142,9 +142,19 @@ keeper_quorum = false
 4. Run `cargo test --locked -p iams-server --test quorum` with a disposable
    `IAMS_TEST_DATABASE_URL`. Require the PostgreSQL success line. Without that
    variable the fixture reports a skip. Never point tests at a live store.
-   The five children receive one key each, a time-limited snapshot and public
-   verification material. They sign a fixed-width big-endian v1 statement
-   after checking individual operator signatures. Each exclusively locks an
+   The fixture launches five copies of the internal Linux `iams voter` command.
+   Each loads its own 0600 keeper key and locks an existing 0600 journal.
+   The supervisor supplies a separate, pinned, length-limited bootstrap stream
+   on stdin. The inherited bidirectional socket on stdout carries only votes.
+   The command loads no server TOML, deployment master key, token key or database
+   credential. The launch supervisor must independently authenticate the pin.
+   Each child verifies the bootstrap operator approval and signatures from all
+   five identities before accepting decisions. A separate state attestation
+   signs the exact grant, its before and after digests and the authorization
+   facts for at most 60 seconds. In this test the orderer is also the trusted
+   state service. The policy digest covers the recorded operator rules.
+   Each voter signs a fixed-width big-endian v1 statement after checking the
+   act-specific operator signatures, device intent, policy and expiry. Each exclusively locks an
    existing journal, syncs before answering, and refuses corrupted records.
    A request can last at most 30 seconds. A negative decision stays negative
    on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
@@ -171,7 +181,9 @@ relay. Questions are capped at 16 KiB, answers at 1 KiB. A four-second deadline
 covers the network exchange. An incomplete exchange on the private socket
 stops that relay. Disconnecting the caller cannot reassign its reply.
 The test parent generates disposable voter, orderer and
-operator keys. It is trusted for the MFA, session, role and delegation snapshot. Each voter checks
+operator keys and acts as the launch supervisor. It is trusted for the MFA,
+session, role and delegation snapshot. The state signature authenticates that
+source. It cannot prove the source reported true or current facts. Each voter checks
 the projected tenant, scope and permissions, and verifies a separate device
 proof with an exact `iams_change` and a proposal digest as its identifier.
 This test convention is not a new requirement for OIDC clients. Production

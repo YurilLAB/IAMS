@@ -3,8 +3,10 @@
 pub mod collect;
 mod evidence;
 pub mod membership;
+#[cfg(target_os = "linux")]
+pub mod private;
 pub mod receipt;
-pub use evidence::Access;
+pub use evidence::{Access, Snapshot};
 
 use super::{MOST_OPERATORS, Operators};
 use iams_core::{
@@ -169,6 +171,20 @@ fn approved(ops: &Operators, bytes: &[u8], sigs: &[Vec<u8>]) -> bool {
             == ops.needed
 }
 
+/// Pin the operator and recovery rules in addition to the role policy.
+/// Membership is separately bound to the roster and epoch.
+pub fn grant_policy(ops: &Operators) -> Option<Digest> {
+    let mut rules = ops.clone();
+    rules.keepers.clear();
+    Some(sha256(
+        [
+            b"iams nonadmin permanent role grant v1\0".as_slice(),
+            &fingerprint(&rules)?,
+        ]
+        .concat(),
+    ))
+}
+
 /// One trusted view, provisioned outside the coordinator. The operator list
 /// must come from recorded state. Its expiry also bounds disconnected use.
 #[derive(Clone, Debug)]
@@ -178,11 +194,12 @@ pub struct View {
     grant: Grant,
     roster: Roster,
     operators: Operators,
+    since: u64,
     until: u64,
 }
 
 impl View {
-    pub fn new(
+    fn new(
         domain: Domain,
         grant: Grant,
         operators: Operators,
@@ -190,7 +207,11 @@ impl View {
         until: u64,
     ) -> Option<Self> {
         let roster = membership::roster(&operators)?;
-        if !access.covers(&grant) || domain.epoch == 0 || domain.roster != roster.digest() {
+        if domain.policy != grant_policy(&operators)?
+            || !access.covers(&grant)
+            || domain.epoch == 0
+            || domain.roster != roster.digest()
+        {
             return None;
         }
         Some(Self {
@@ -198,6 +219,7 @@ impl View {
             domain,
             grant,
             operators,
+            since: 0,
             roster,
             until,
         })
@@ -207,6 +229,7 @@ impl View {
         p.domain == self.domain
             && p.grant == self.grant
             && p.id != [0; 16]
+            && self.since <= p.issued
             && p.issued <= now
             && now < p.expires
             && p.expires <= self.until
@@ -268,12 +291,16 @@ impl std::fmt::Debug for Voter {
 impl Voter {
     /// Require the independently retained head on restart. None authorizes
     /// only an empty, newly provisioned journal.
-    pub fn open(
+    pub fn open(key: KeeperSecret, file: File, expected: Option<&Checkpoint>) -> io::Result<Self> {
+        file.try_lock().map_err(io::Error::from)?;
+        Self::load_locked(key, file, expected)
+    }
+
+    fn load_locked(
         key: KeeperSecret,
         mut file: File,
         expected: Option<&Checkpoint>,
     ) -> io::Result<Self> {
-        file.try_lock().map_err(io::Error::from)?;
         file.rewind()?;
         let mut data = Vec::new();
         (&mut file).take(MAX_LOG + 1).read_to_end(&mut data)?;
@@ -482,6 +509,7 @@ mod tests {
         ops.keepers = keys.iter().map(KeeperSecret::public).collect();
         let mut p = vector();
         p.domain.roster = membership::roster(&ops).unwrap().digest();
+        p.domain.policy = grant_policy(&ops).unwrap();
         let app = iams_crypto::dpop::testing::App::new(iams_crypto::Algorithm::EdDSA);
         let role = Role {
             id: p.grant.role,

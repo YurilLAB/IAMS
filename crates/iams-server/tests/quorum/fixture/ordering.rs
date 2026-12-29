@@ -269,7 +269,7 @@ pub(super) async fn exercise(
     votes: &[Vote],
     keys: &[KeeperSecret; 5],
     signer: Signer,
-    access: Access,
+    snapshot: Snapshot,
     key: iams_crypto::SigningKey,
 ) {
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
@@ -281,7 +281,15 @@ pub(super) async fn exercise(
     let pool = PgPool::connect(url).await.unwrap();
     let r = &site.request;
     let p = &r.proposal;
-    let view = &site.view;
+    assert!(
+        site.certificate
+            .verifies(None, &site.ops, &site.ops, SystemClock.now())
+    );
+    assert_eq!(site.certificate.transition.to, p.domain);
+    let view = &site
+        .snapshot
+        .verify(&p.domain, &site.ops, SystemClock.now())
+        .unwrap();
     let tenant = Tenant {
         id: p.grant.tenant,
         name: "fixture".into(),
@@ -326,20 +334,13 @@ pub(super) async fn exercise(
     assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), site.user);
     // Simulate a double-voting intersection. Both bundles are valid.
     let mut rival = r.clone();
+    let alternative = snapshot
+        .verify(&p.domain, &site.ops, SystemClock.now())
+        .unwrap();
+    let access = snapshot.access;
     let second = access.role.clone();
     store.create_role(second.clone()).await.unwrap();
-    rival.proposal.grant =
-        Grant::derive(p.grant.actor, &site.user, &second, access.digest().unwrap())
-            .unwrap()
-            .0;
-    let alternative = View::new(
-        p.domain.clone(),
-        rival.proposal.grant.clone(),
-        site.ops.clone(),
-        access.clone(),
-        site.until,
-    )
-    .unwrap();
+    rival.proposal.grant = snapshot.grant;
     rival.proposal.id = *random::bytes();
     rival.intent = intent(&site.app, &access, &rival.proposal);
     rival.approvals = vec![site.operator.sign(&rival.proposal.bytes())];

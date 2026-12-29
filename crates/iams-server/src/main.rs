@@ -372,6 +372,17 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     Scanner,
+    /// Private, offline experimental voter started by an independent supervisor.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Voter {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long)]
+        pin: String,
+    },
     /// The process that makes connections, started by `serve`.
     #[command(hide = true)]
     Porter {
@@ -728,6 +739,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Keeper => iams_server::keeper::run(),
         #[cfg(target_os = "linux")]
         Command::Scanner => iams_server::scanner::run().map_err(|_| "scanner stopped".into()),
+        #[cfg(target_os = "linux")]
+        Command::Voter { key, journal, pin } => {
+            iams_server::operators::quorum::private::run(&key, &journal, &pin)
+                .map_err(|_| "voter stopped".into())
+        }
         #[cfg(target_os = "linux")]
         Command::Console { parent } => console::run(parent),
         #[cfg(target_os = "linux")]

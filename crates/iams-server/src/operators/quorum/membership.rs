@@ -5,6 +5,7 @@ use iams_crypto::{
     hash::sha256,
     keeper::vote::{Ballot, Roster, Vote},
 };
+use serde::{Deserialize, Serialize};
 
 pub(super) fn roster(ops: &Operators) -> Option<Roster> {
     Roster::new(
@@ -17,7 +18,8 @@ pub(super) fn roster(ops: &Operators) -> Option<Roster> {
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Transition {
     pub from: Option<Domain>,
     pub to: Domain,
@@ -53,7 +55,8 @@ impl Transition {
 
 /// The old set and the proposed set sign identical bytes, including both
 /// digests. An overlapping member can appear once on each side.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Certificate {
     pub transition: Transition,
     pub operators: Vec<Vec<u8>>,
