@@ -544,6 +544,53 @@ with a copy, counts for nothing, and gives the thief away:
 - **Whoever is root while IAMS runs** can read the memory of the key keeper, and the key for the marks with it. Against
   that, only [another machine](#if-somebody-had-a-whole-machine) helps.
 
+#### Approve the key keepers that share a database
+
+For several PostgreSQL backends, give each keeper a private identity independent of the shared
+master key. The operators decide which public identities can introduce keeper runs and send
+messages. With one backend use `storage.only_instance = true` instead.
+
+1. Upgrade every backend, front and operator tool first. Plan a coordinated stop and restart.
+   Keepers using the list and those without it cannot exchange their messages. Drain traffic,
+   allow outstanding changes to reach the other instances, and take a verified backup first.
+2. As the service user on **each backend**, run `iams keeper-key /var/lib/iams/keeper.key`.
+   The parent directory must already exist. The command creates a new private file, refuses to
+   overwrite one and prints only the public key. Compare those public keys with the owners of
+   the machines over a separate trusted channel. Never clone the private file, put it on the
+   front machine or include it in a shared backup.
+3. Merge these settings into the existing sections. Use the same list of 1 to 32 public keys
+   on every backend. Use the local absolute path to the private file on each one.
+
+```toml
+[server]
+keeper_key = "/var/lib/iams/keeper.key"
+
+[operators]
+keys = ["iams_operator_...", "iams_operator_..."]
+needed = 2
+keepers = ["iams_keeper_...", "iams_keeper_..."]
+```
+
+4. Run `iams check-config` on each backend. The first set of operators and keys is trusted at
+   initial setup. If operators are already on record, run `iams operator change` on each stopped
+   backend and follow the [approval process](#commands-that-need-the-approval-of-somebody-elsewhere).
+   Check every public key before approving. Use a file or a pipe for long requests. Compare
+   `iams operator list` with the intended list on every backend before starting them together.
+5. Expect users to sign in again when enabling membership. Run keys without an approved identity
+   are no longer recognised. Check that new sign-ins and sign-outs work across backends before
+   returning them to service. Old messages in the database may cause warnings during the transition.
+
+**Adding or removing a keeper** takes the same procedure. A changed or deleted list in the file
+alone stops startup. To disable membership, remove both settings and obtain operator approval.
+For a lost identity, create a new key and replace the old public key on all remaining backends.
+Restart fronts as well as backends. Do not return a removed host to service.
+
+**Limits.** Each backend enforces its own recorded list. Membership does not revoke database
+access, replace the master key, undo earlier changes or end sessions held by other applications.
+If an approved backend was compromised, isolate it from the database and network and follow
+[whole-machine recovery](#if-somebody-had-a-whole-machine). A restored backend needs a separately
+provisioned identity. Review the roster on the restored audit log before reconnecting it.
+
 #### Take back what an intruder has left
 
 Somebody in the server can use the sign-ins of the administrators who are at work, and people's own.
@@ -924,8 +971,8 @@ Run the same command again with `--approval` and what they send back.
 - **With several instances**, each has an audit log of its own. So change the operators at each of them, and use the other
   commands where the request came from. The commands change nothing at an instance without operators if another one with the
   same database has some: put the same `[operators]` into every configuration file. Whoever has the keys and the password of
-  the database can still set up an instance with operators of their own. All others hear of that
-  (`system.instance_joined`), and with `only_instance = true` it is of no use to them.
+  the database can still set up an instance with operators of their own. To restrict who can
+  introduce keeper runs, [approve the keepers](#approve-the-key-keepers-that-share-a-database).
 - **Has everybody lost their key?** Whoever has a recovery key can restore a backup and name others there, with
   `--operators-anew`. There is no way back to having none.
 
@@ -2180,6 +2227,8 @@ off people who were there only yesterday.
 81. `iams backup restore --new-master-key` of an earlier version brought back a secret or key of an application that had been
     replaced after the backup. If you have done that, give new ones to all applications that had got another one in that time.
 82. With PostgreSQL and one instance, set [`only_instance = true`](#when-somebody-uses-a-copy-of-the-keys) under `[storage]`.
+83. [Keeper membership](#approve-the-key-keepers-that-share-a-database) is optional. Existing deployments
+    keep their current behaviour until configured. Never mix enrolled and unenrolled backends.
 
 ### Connect an application
 

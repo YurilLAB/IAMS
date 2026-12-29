@@ -26,6 +26,7 @@ use iams_core::password::PasswordHasher;
 use iams_crypto::agent::testing::{fingerprint_of, serve};
 use iams_crypto::b64;
 use iams_crypto::hpke::testing::seal;
+use iams_crypto::keeper::KeeperSecret;
 use iams_crypto::locked::RecoveryKey;
 use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{Algorithm, SigningKey, VerifyingKey};
@@ -4214,6 +4215,64 @@ fn another_one(one: &Site, sections: &str) -> Site {
         copy(&format!("signing/{}", key.file_name().to_str().unwrap()));
     }
     two
+}
+
+/// Each machine has its own private key. Both know the same list of public keys.
+#[test]
+fn approved_keepers_share_sign_ins_and_sign_outs() {
+    let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let schema = format!("iso{}", unique());
+    let (a, b) = (KeeperSecret::generate(), KeeperSecret::generate());
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
+         {QUICK}\nnew_browser_code = \"never\"\n\
+         [operators]\nkeys = [\"{}\"]\nkeepers = [\"{}\", \"{}\"]\n",
+        OperatorSecret::generate().public(),
+        a.public(),
+        b.public()
+    );
+    let install = |site: &mut Site, key: &KeeperSecret| {
+        let path = site.path("keeper.key");
+        keystore::write_private(&path, key.to_text().as_bytes()).unwrap();
+        Site::give_away(&path);
+        site.server += &format!("\nkeeper_key = {path:?}\n");
+    };
+    let mut one = Site::new("", &sections);
+    one.env.insert("DB".into(), url.clone());
+    install(&mut one, &a);
+    let first = one.start();
+    let mut two = another_one(&one, &sections);
+    install(&mut two, &b);
+    let second = two.start();
+    for site in [&one, &two] {
+        wait_for("the other keeper", || {
+            (site.count("system.run_elsewhere", "success") > 0).then_some(())
+        });
+    }
+
+    let token = one.sign_in(PASSWORD, None).unwrap();
+    let headers = format!("authorization: Bearer {token}\r\n");
+    assert!(two.send("GET", "/userinfo", &headers, "").ok());
+    assert!(two.account("/sessions/revoke", &token, &json!({})).ok());
+    wait_for("word of the sign-out", || {
+        one.events().into_iter().find(|e| {
+            e["action"] == "record.signed_elsewhere"
+                && e["details"]["changes"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("signed out"))
+        })
+    });
+    let after = one.send("GET", "/userinfo", &headers, "");
+    assert!(after.head.starts_with("http/1.1 401"), "{}", after.head);
+    first.stop();
+    second.stop();
+    for site in [&one, &two] {
+        assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
+    }
+    sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
 }
 
 /// Two servers with one database, behind a load balancer that sends everybody to

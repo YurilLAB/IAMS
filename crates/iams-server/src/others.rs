@@ -300,8 +300,7 @@ impl Others {
             self.warned = true;
             tracing::warn!(
                 messages = strange,
-                "the database has messages for key keepers that none with this master.key has \
-                 written"
+                "keeper messages failed verification. Check the master key and approved keeper identities"
             );
         }
     }

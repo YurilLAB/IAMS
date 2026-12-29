@@ -708,11 +708,15 @@ Tracked in the roadmap:
   the next start doesn't say it again, not even if the newer versions were back in the meantime. Nothing in the log shows that the store ever had an account from the
   configuration file until somebody uses or changes it: if one is deleted before that while IAMS isn't running, that is
   `system.record_missing`.
-- **Whoever has the keys and can write to the database can set up an instance of their own.** It says who it is, as every new
-  one does, and the others believe it: its marks count from then on. All that shows it is `system.instance_joined`, in the audit log
-  and as mail to the `security_contacts`. They can also use the name of an instance that is switched off, and then there is only
-  `system.run_elsewhere` in the audit log. With `only_instance = true`, neither is of any use. That new instances take the approval of the
-  operators is planned.
+- **Membership of a shared store.** By default, a new keeper with the shared keys and database
+  access is reported and trusted. Single-instance deployments can set `only_instance = true`.
+  With [operator-approved keepers](../README.md#approve-the-key-keepers-that-share-a-database),
+  a fresh identity needs approval on each existing backend before it can introduce runs or
+  participate in the message exchange. A removed identity loses that trust after coordinated
+  restart. Operators must verify the initial list and any restored configuration separately.
+  This does not exclude a compromised approved host, revoke earlier database changes or protect
+  shared secrets from root on the keeper machine. A copied local identity still represents that
+  keeper. Treat such a compromise as a deployment-wide incident.
 - **After an update, there is a time without marks.** For a day, or as long as an instance of an earlier version is there, but no
   longer than a week, IAMS can't tell what a thief has signed from the work of that one. What was in the store before the
   first start of this version, or of an instance with a new data folder, counts as known.

@@ -1008,3 +1008,76 @@ async fn an_only_instance_believes_nobody() {
         assert_eq!(alarms.contains(&COPIED_KEYS.to_string()), is_alone);
     }
 }
+
+/// Even instances sharing a database and deployment keys need separate approval.
+#[tokio::test]
+async fn only_enrolled_keepers_introduce_runs_and_removal_survives_restart() {
+    use iams_crypto::keeper::{KeeperKey, KeeperSecret};
+    use std::collections::BTreeSet;
+
+    no_waiting();
+    let mut h = harness().await;
+    let local = KeeperSecret::generate();
+    let peer = KeeperSecret::generate();
+    let other = KeeperSecret::generate();
+    let approved = BTreeSet::from([local.public(), peer.public()]);
+    let alone = BTreeSet::from([local.public()]);
+    let launch = |h: &H, trusted: &BTreeSet<KeeperKey>| {
+        let rules = Rules::new(&h.p.config, false, None);
+        let a = LocalAuthority::new(
+            test_keys(h.p.keys.clone()),
+            h.p.hasher.clone(),
+            rules,
+            h.clock.clone(),
+            h.p.audit.clone(),
+        )
+        .with_membership(KeeperSecret::from_text(&local.to_text()).unwrap(), trusted)
+        .unwrap()
+        .with_history(&h.audit.records());
+        a.has_begun().unwrap();
+        ask(&a).open_for_business().unwrap();
+        Arc::new(a)
+    };
+    let one = launch(&h, &approved);
+    list_store(&h, &one).await;
+    h.p.authority = one.clone();
+    let (local_token, claims) = genuine(&h).await;
+    let registered = Arc::try_unwrap(h.thief())
+        .unwrap()
+        .with_membership(peer, &approved)
+        .unwrap();
+    let other_public = other.public();
+    let outside = Arc::try_unwrap(h.thief())
+        .unwrap()
+        .with_membership(other, &BTreeSet::from([other_public]))
+        .unwrap();
+    let legacy = h.thief();
+    for sender in [&outside, &*legacy] {
+        exchange(sender, &one);
+        let token = sender.token_for_tests(&claims).unwrap();
+        assert_eq!(
+            ask(&one).origin_of_token(token).unwrap(),
+            TokenOrigin::Unknown
+        );
+        let message = ask(sender)
+            .exchange(Some("notice".into()), vec![])
+            .unwrap()
+            .to_tell
+            .unwrap();
+        let result = ask(&one).exchange(None, vec![message]).unwrap();
+        assert_eq!(result.strange, 1);
+        assert!(result.heard.is_empty());
+    }
+    assert_eq!(h.count("system.run_elsewhere"), 0);
+    exchange(&registered, &one);
+    let token = registered.token_for_tests(&claims).unwrap();
+    assert!(h.takes(&token).await);
+    let accepted = launch(&h, &approved);
+    h.p.authority = accepted;
+    assert!(h.takes(&token).await);
+    let removed = launch(&h, &alone);
+    h.p.authority = removed.clone();
+    exchange(&registered, &removed);
+    assert!(!h.takes(&token).await);
+    assert!(h.takes(&local_token).await);
+}

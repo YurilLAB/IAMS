@@ -12,7 +12,7 @@
 //! without giving it away.
 //!
 //! Whoever has the copy and can write to the store as well can pass for another instance.
-//! That is on record at all the others, and people hear of it.
+//! Operator-approved membership additionally requires the independent key of a listed keeper.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -21,6 +21,7 @@ use iams_crypto::{Algorithm, SigningKey, VerifyingKey, b64};
 use serde::{Deserialize, Serialize};
 
 use super::compared::{FIRST, RECORDS_FOUND};
+use super::membership::Membership;
 use crate::defence::{
     AUDIT_LOG_BEGUN, BACKUP_RESTORED, INSTANCE_JOINED, INSTANCE_TWICE, RUN_BEGAN, RUN_ELSEWHERE,
 };
@@ -62,6 +63,9 @@ pub(super) struct Began {
     at: u64,
     /// Which audit log it writes, and so which instance it is.
     instance: String,
+    /// The identity that vouched for this run. Never take it from the peer's JSON.
+    #[serde(skip)]
+    pub(super) keeper: Option<String>,
 }
 
 impl Began {
@@ -82,6 +86,7 @@ impl Began {
         is_one.then_some(())?;
         Some(Self {
             key: detail("key")?,
+            keeper: detail("keeper"),
             at: at.unwrap_or(record.ts),
             instance: detail("instance").unwrap_or_default(),
         })
@@ -147,6 +152,7 @@ struct Known {
 /// All key keepers that are known.
 #[derive(Debug)]
 pub(super) struct Runs {
+    pub(super) membership: Membership,
     key: SigningKey,
     began: u64,
     is_recorded: bool,
@@ -184,6 +190,7 @@ impl Runs {
             is_ours: true,
         };
         Self {
+            membership: Membership::default(),
             known: HashMap::from([(id, own)]),
             key,
             began: now,
@@ -228,13 +235,24 @@ impl Runs {
                 continue;
             };
             let is_ours = record.action == RUN_BEGAN;
+            // Forget removed identities after a roster change, including old announcements
+            // with no verified sender. The historical audit records themselves stay intact.
+            if !self.membership.admits(began.keeper.as_deref()) {
+                continue;
+            }
             if is_ours {
                 self.since.get_or_insert(record.ts);
             } else if !began.instance.is_empty() {
                 self.instances.insert(began.instance.clone());
             }
             self.know(&began, is_ours);
-            if is_ours && began.at.saturating_add(TOLD_SECS) > self.began {
+            if is_ours
+                && self
+                    .membership
+                    .name()
+                    .is_none_or(|name| Some(name) == began.keeper.as_deref())
+                && began.at.saturating_add(TOLD_SECS) > self.began
+            {
                 self.untold.push(Began {
                     instance: me.unwrap_or_default().into(),
                     ..began
@@ -283,7 +301,13 @@ impl Runs {
     /// See [`Self::is_on_record`].
     pub(super) fn to_record(&self) -> Option<Event> {
         let event = Event::new("system", RUN_BEGAN, Outcome::Success);
-        (!self.is_recorded).then(|| event.detail("key", self.public()))
+        (!self.is_recorded).then(|| {
+            let event = event.detail("key", self.public());
+            match self.membership.name() {
+                Some(name) => event.detail("keeper", name),
+                None => event,
+            }
+        })
     }
 
     pub(super) fn is_on_record(&mut self, now: u64) {
@@ -297,6 +321,7 @@ impl Runs {
             key: self.public(),
             at: self.began,
             instance: me,
+            keeper: self.membership.name().map(str::to_owned),
         }
     }
 
@@ -307,11 +332,16 @@ impl Runs {
 
     /// Another instance says that. What to put on record. `me` is the name of this one.
     pub(super) fn hear(&mut self, began: &Began, me: Option<&str>, now: u64) -> Vec<Event> {
-        if !self.know(began, false) {
+        if !self.membership.admits(began.keeper.as_deref()) || !self.know(began, false) {
             return Vec::new();
         }
         let about = |action| {
-            Event::new("system", action, Outcome::Success).detail("instance", &began.instance)
+            let event =
+                Event::new("system", action, Outcome::Success).detail("instance", &began.instance);
+            match &began.keeper {
+                Some(name) => event.detail("keeper", name),
+                None => event,
+            }
         };
         let mut events = vec![
             about(RUN_ELSEWHERE)
@@ -388,6 +418,9 @@ impl Runs {
     /// than `lasts`.
     pub(super) fn origin(&mut self, json: &[u8], (made_at, lasts): (u64, u64), now: u64) -> Origin {
         let Some(marked) = Marked::read(json) else {
+            if self.membership.name().is_some() {
+                return Origin::Copy;
+            }
             let is_from_before = self.since.is_none_or(|since| made_at < since);
             // The last time that it was seen isn't the last time that it was there.
             let until = self.older_until.map(|at| at + KNOWN_WITHIN_SECS);
@@ -433,7 +466,7 @@ impl Runs {
     /// Whether there may be instances of an earlier version, or were a moment ago, that
     /// don't say what they sign.
     pub(super) fn may_be_older(&self, now: u64) -> bool {
-        if self.is_alone {
+        if self.is_alone || self.membership.name().is_some() {
             return false;
         }
         let until = self.older_until;

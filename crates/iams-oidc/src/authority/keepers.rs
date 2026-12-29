@@ -30,6 +30,7 @@ use super::alarms::{self, Alarm};
 use super::compared::FINGERPRINT;
 use super::doubts::Company;
 use super::losses::in_short;
+use super::membership::Membership;
 use super::newest::{ELSEWHERE, SIGNED, matters_elsewhere};
 use super::runs::{Began, Runs};
 use crate::defence::MESSAGES_MISSING;
@@ -281,6 +282,7 @@ impl Heard {
 /// This keeper among the others.
 #[derive(Debug)]
 pub(super) struct Keepers {
+    pub(super) membership: Membership,
     me: String,
     began: u64,
     news: VecDeque<News>,
@@ -299,6 +301,7 @@ pub(super) struct Keepers {
 impl Keepers {
     pub(super) fn new(now: u64) -> Self {
         Self {
+            membership: Membership::default(),
             me: random::token(),
             began: now,
             news: VecDeque::new(),
@@ -412,7 +415,9 @@ impl Keepers {
                 versions: self.versions.drain(..some).collect(),
             };
             let json = serde_json::to_vec(&message).expect("plain structs serialize");
-            let sealed = key.seal(MESSAGE, &runs.mark(&json));
+            let sealed = self
+                .membership
+                .sign(MESSAGE, key.seal(MESSAGE, &runs.mark(&json)));
             self.untold = Some((message.number, sealed));
         }
         // A day before the store forgets them.
@@ -431,7 +436,7 @@ impl Keepers {
         };
         ForKeepers {
             name: self.me.clone(),
-            sign: seal(key, SIGN, &sign),
+            sign: self.membership.sign(SIGN, seal(key, SIGN, &sign)),
             message: self.untold.clone(),
         }
     }
@@ -454,6 +459,10 @@ impl Keepers {
     ) -> Heard {
         let mut heard = Heard::default();
         for message in messages {
+            let Some((sender, message)) = self.membership.verify(MESSAGE, message) else {
+                heard.strange += 1;
+                continue;
+            };
             let json = key.open(MESSAGE, message).ok();
             let opened = json.and_then(|json| Some((serde_json::from_slice(&json).ok()?, json)));
             let Some((message, json)) = opened else {
@@ -466,9 +475,12 @@ impl Keepers {
                 at,
                 news,
                 alarms,
-                began,
+                mut began,
                 versions,
             } = message;
+            for run in &mut began {
+                run.keeper = sender.map(str::to_owned);
+            }
             if at.saturating_add(KEEPER_MESSAGES_KEPT_SECS) < now {
                 continue;
             }
@@ -506,15 +518,22 @@ impl Keepers {
             return heard;
         };
         for sign in signs {
+            let Some((sender, sign)) = self.membership.verify(SIGN, sign) else {
+                heard.strange += 1;
+                continue;
+            };
             let Some(Sign {
                 from,
                 numbers,
-                began,
+                mut began,
             }) = open(key, SIGN, sign)
             else {
                 heard.strange += 1;
                 continue;
             };
+            if let Some(run) = &mut began {
+                run.keeper = sender.map(str::to_owned);
+            }
             if numbers.at.saturating_add(SIGNS_KEPT_SECS) < now {
                 continue;
             }
@@ -663,6 +682,33 @@ mod tests {
 
     fn targets(heard: &Heard) -> Vec<&str> {
         heard.signed().iter().map(|(t, ..)| &**t).collect()
+    }
+
+    #[test]
+    fn membership_is_checked_before_an_alarm_or_a_sequence_number_counts() {
+        use iams_crypto::keeper::KeeperSecret;
+
+        let (a, b) = (KeeperSecret::generate(), KeeperSecret::generate());
+        let allowed = BTreeSet::from([a.public(), b.public()]);
+        let mut one = Keepers::new(NOW);
+        let mut two = Keepers::new(NOW);
+        one.membership = Membership::new(a, &allowed).unwrap();
+        two.membership = Membership::new(b, &allowed).unwrap();
+        one.add(signed(3));
+        one.add_alarms(vec![Alarm::unrecorded(NOW, "read the keys").unwrap()]);
+        let (messages, sign) = all_of(&mut one, NOW);
+        let mut changed = messages.clone();
+        changed[0].push('x');
+        let rejected = two.hear(&key(), &changed, Some(&[sign.clone() + "x"]), NOW);
+        assert_eq!(rejected.strange, 2);
+        assert!(rejected.alarms.is_empty() && rejected.messages.is_empty());
+        assert_eq!(two.count(NOW), 1);
+        let heard = two.hear(&key(), &messages, Some(&[sign]), NOW);
+        assert_eq!(heard.strange, 0);
+        assert_eq!(heard.alarms.len(), 1);
+        assert_eq!(targets(&heard), ["account 3"]);
+        assert_eq!(two.count(NOW), 2);
+        assert!(two.hear(&key(), &messages, None, NOW).alarms.is_empty());
     }
 
     /// Instances of the version before are still running. They leave the alarms out, and

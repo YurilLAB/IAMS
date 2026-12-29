@@ -40,6 +40,7 @@ use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported};
 use super::keepers::{ForKeepers, HeardKeepers, Keepers, Letter, News};
 use super::losses::{Losses, StoreList};
+use super::membership::Membership;
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
 use super::outside::ToCollector;
@@ -77,6 +78,7 @@ use crate::{
     SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS, SCOPE_EMAIL,
     SCOPE_OFFLINE_ACCESS, SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
 };
+use iams_crypto::keeper::{KeeperKey, KeeperSecret};
 
 mod sessions;
 
@@ -889,6 +891,22 @@ impl LocalAuthority {
         self
     }
 
+    /// Enrol this keeper and pin the other approved identities before loading history.
+    pub fn with_membership(
+        self,
+        key: KeeperSecret,
+        allowed: &BTreeSet<KeeperKey>,
+    ) -> Result<Self, String> {
+        if self.outline.lock().is_some() {
+            return Err("set keeper membership before reading the audit log".into());
+        }
+        let membership = Membership::new(key, allowed)?;
+        self.instances.lock().membership = membership.clone();
+        self.keepers.lock().membership = membership.clone();
+        self.runs.lock().membership = membership;
+        Ok(self)
+    }
+
     /// Whether commands take the approval of operators here.
     #[must_use]
     pub fn with_operators(self, has_operators: bool) -> Self {
@@ -1228,6 +1246,7 @@ impl LocalAuthority {
             return Ok(TokenOrigin::Copy);
         }
         Ok(match self.origin(&json, claims.iat, lasts) {
+            Origin::Keeper if self.runs.lock().membership.name().is_some() => TokenOrigin::Enrolled,
             Origin::Keeper => {
                 let key = Marked::read(&json).and_then(|m| self.runs.lock().key_of(m.run()));
                 key.map_or(TokenOrigin::Unknown, TokenOrigin::Keeper)
@@ -3487,7 +3506,7 @@ impl LocalAuthority {
     fn check_caller(&self, caller: &Caller) -> Result<(Caller, AccessClaims), Refusal> {
         let claims = self.access_claims(&caller.token)?;
         match self.origin_of_token(caller.token.clone())? {
-            TokenOrigin::Keeper(_) | TokenOrigin::Older => {}
+            TokenOrigin::Keeper(_) | TokenOrigin::Enrolled | TokenOrigin::Older => {}
             // The server has asked before, and known better.
             TokenOrigin::Unknown | TokenOrigin::Copy => return Err(Refusal::Expired),
         }

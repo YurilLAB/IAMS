@@ -97,6 +97,11 @@ enum Command {
         #[arg(short, long, default_value = "front.toml")]
         config: PathBuf,
     },
+    /// Create a private identity for just this backend. Prints its public half for operators.keepers.
+    KeeperKey {
+        /// A new file for server.keeper_key, outside the shared data and backups.
+        file: PathBuf,
+    },
     /// Show the public key of this machine for the connection between a front and a back
     /// machine, which the other one has to know. Makes the key if there is none.
     LinkKey {
@@ -694,6 +699,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Collector { command } => collector::run(command, shutdown_requested),
         #[cfg(target_os = "linux")]
         Command::Front { config } => serve_as_front(&config, protection),
+        Command::KeeperKey { file } => {
+            let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
+            files::act_for_owner(folder.unwrap_or(Path::new(".")))?;
+            let key = iams_crypto::keeper::KeeperSecret::generate();
+            keystore::write_private(&file, key.to_text().as_bytes()).map_err(|e| e.to_string())?;
+            println!("{}", key.public());
+            Ok(())
+        }
         Command::LinkKey { file } => {
             let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
             files::act_for_owner(folder.unwrap_or(Path::new(".")))?;
@@ -948,7 +961,12 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             for policy in cfg.tenants.iter().flat_map(|t| &t.policies) {
                 println!("{}", policy.describe(SystemClock.now()));
             }
-            if !cfg.storage.is_alone() {
+            if let Some(path) = &cfg.server.keeper_key {
+                let public = keystore::keeper_secret(path, cfg.operators.as_ref())
+                    .map_err(|e| e.to_string())?
+                    .public();
+                println!("keeper identity: {public} (listed in the configuration file)");
+            } else if !cfg.storage.is_alone() {
                 println!(
                     "note: other instances may use the same database. If this is the only one, \
                      say so with only_instance = true under [storage]: then nothing counts that \
