@@ -8,6 +8,7 @@ use super::{
     Digest, Request, Snapshot, View, Vote,
     issuer::{Evidence, Issuance, Issuer, Policy},
     membership::lease::Lease,
+    readiness::Observation,
     receipt::Receipt,
 };
 use crate::confine::{self, Needs};
@@ -99,12 +100,19 @@ pub fn run(path: &Path, root: &str, domain_pin: &str) -> io::Result<()> {
             let mut views = Vec::with_capacity(options.len());
             for option in options {
                 let view = option.verify(domain, ops, now).ok_or_else(invalid)?;
-                if option.grant.target != before.id || option.grant.revision != before.version {
+                let (grant, _) = super::Grant::derive(
+                    option.access.actor,
+                    &before,
+                    &option.access.role,
+                    option.access.digest().ok_or_else(invalid)?,
+                )
+                .ok_or_else(invalid)?;
+                if option.grant != grant {
                     return Err(invalid());
                 }
                 views.push((view, option.access.role));
             }
-            records(line, ready()?, key, &before, &views)
+            records(line, ready()?, key, &before, &views, initial)
         }
         (Purpose::Tokens, Material::Tokens(policy)) => {
             let view = Issuance::new(domain.clone(), ops.clone(), *policy).ok_or_else(invalid)?;
@@ -115,18 +123,40 @@ pub fn run(path: &Path, root: &str, domain_pin: &str) -> io::Result<()> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum RecordWork {
+    Sign(Box<Request>, Vec<Vote>),
+    Observe(Box<Request>, Box<Observation>),
+}
+
 fn records(
     mut line: Wire,
     window: Range<u64>,
     key: SigningKey,
     before: &User,
     views: &[(View, Role)],
+    root: Digest,
 ) -> io::Result<()> {
     // Only one predecessor is installed. PostgreSQL serializes across
     // restarts and signers. A second in-process selection also fails.
     let mut issued: Option<Digest> = None;
-    while let Some((request, votes)) = line.accept::<(Request, Vec<Vote>)>(MAX)? {
+    while let Some(work) = line.accept::<RecordWork>(MAX)? {
         let now = SystemClock.now();
+        let (request, votes) = match work {
+            RecordWork::Sign(request, votes) => (request, votes),
+            RecordWork::Observe(request, observation) => {
+                let proof = if issued.is_none_or(|digest| digest == observation.action)
+                    && views.iter().any(|(view, _)| view.accepts(&request, now))
+                {
+                    observation.sign(&key, &request, root, &window, now)
+                } else {
+                    None
+                };
+                line.send(&proof, 512)?;
+                continue;
+            }
+        };
         let digest = request.proposal.ballot().digest;
         if !window.contains(&now)
             || issued.is_some_and(|previous| previous != digest)

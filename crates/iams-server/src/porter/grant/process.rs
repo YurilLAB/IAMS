@@ -13,6 +13,7 @@ use crate::{
         Snapshot, fingerprint,
         membership::lease::Lease,
         order::process::Submit,
+        readiness::Proof,
         wire::{MAX, Wire, channels, invalid},
     },
 };
@@ -40,6 +41,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub root: [u8; 32],
+    pub startup: [u8; 32],
     pub lease: Lease,
     pub snapshot: Snapshot,
     pub request: Request,
@@ -56,6 +58,27 @@ impl Plan {
             self,
         ))?))
     }
+    fn checks(&self, proof: &Proof, challenge: [u8; 32]) -> bool {
+        let Some(domain) = Lease::domain_pin(&self.request.proposal.domain) else {
+            return false;
+        };
+        proof.covers(&self.request)
+            && proof
+                .verify(
+                    self.root,
+                    domain,
+                    self.startup,
+                    challenge,
+                    SystemClock.now(),
+                )
+                .is_some()
+    }
+
+    fn observe(&self, boundary: &Boundary, challenge: [u8; 32]) -> Option<Proof> {
+        let proof = boundary.submit.observe(challenge).ok()??;
+        self.checks(&proof, challenge).then_some(proof)
+    }
+
     pub fn view(&self) -> Option<View> {
         self.snapshot
             .leased(&self.request, &self.lease, self.root, SystemClock.now())
@@ -75,6 +98,7 @@ pub struct Status {
 #[serde(rename_all = "snake_case")]
 enum Query {
     Status,
+    Observe([u8; 32]),
 }
 struct Boundary {
     submit: Submit,
@@ -103,8 +127,17 @@ impl Executor for Boundary {
     }
 }
 
-fn monitor(mut line: Wire, boundary: &Boundary, porter: &GrantPorter) -> io::Result<()> {
-    while let Some(Query::Status) = line.accept::<Query>(32)? {
+fn monitor(
+    mut line: Wire,
+    boundary: &Boundary,
+    porter: &GrantPorter,
+    plan: &Plan,
+) -> io::Result<()> {
+    while let Some(query) = line.accept::<Query>(256)? {
+        if let Query::Observe(challenge) = query {
+            line.send(&plan.observe(boundary, challenge), 4096)?;
+            continue;
+        }
         let current = porter.view.accepts(&porter.request, SystemClock.now());
         line.send(
             &Status {
@@ -160,7 +193,7 @@ pub fn run(pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-porter");
     let (collector, order, control) = channels()?;
     let mut supervisor = Wire::new(control.try_clone()?)?;
-    let plan: Plan = supervisor.receive(MAX)?;
+    let (plan, challenge): (Plan, [u8; 32]) = supervisor.receive(MAX)?;
     if plan.pin().as_deref() != Some(pin) {
         return Err(invalid());
     }
@@ -188,14 +221,15 @@ pub fn run(pin: &str) -> io::Result<()> {
     let porter = GrantPorter {
         executor: boundary.clone(),
         view,
-        request: plan.request,
+        request: plan.request.clone(),
         source: Source::External(Channel::new(socket(collector)?)),
     };
     let private = socket(private)?;
-    supervisor.send(&scanner.0.id(), 16)?;
+    let proof = plan.observe(&boundary, challenge).ok_or_else(invalid)?;
+    supervisor.send(&(scanner.0.id(), proof), 4096)?;
     std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let result = monitor(supervisor, &boundary, &porter);
+            let result = monitor(supervisor, &boundary, &porter, &plan);
             let _ = exit.shutdown(Shutdown::Both);
             result
         });

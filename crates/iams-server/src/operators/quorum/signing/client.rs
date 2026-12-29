@@ -63,6 +63,16 @@ impl Channel {
             slot: Mutex::new(Some(Wire::new(socket)?)),
         })
     }
+    pub(crate) fn observe(&self, r: &Request, observation: &Observation) -> Option<Vec<u8>> {
+        let mut slot = self.slot.try_lock().ok()?;
+        let mut line = slot.take()?;
+        line.start();
+        let request = RecordWork::Observe(Box::new(r.clone()), Box::new(observation.clone()));
+        line.send(&request, MAX).ok()?;
+        let result = line.receive::<Option<Vec<u8>>>(512).ok()?;
+        *slot = Some(line);
+        result
+    }
     fn exchange<T: Serialize, R: DeserializeOwned + Serialize>(
         &self,
         question: &impl Serialize,
@@ -97,7 +107,10 @@ impl RecordSigner for Channel {
         votes: &[Vote],
         reserve: Challenge<'_>,
     ) -> Option<(Card, Receipt)> {
-        self.exchange(&(r, votes), reserve)
+        self.exchange(
+            &RecordWork::Sign(Box::new(r.clone()), votes.to_vec()),
+            reserve,
+        )
     }
 }
 

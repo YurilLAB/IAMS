@@ -18,7 +18,9 @@ use crate::{
         Digest, Request, Snapshot, View, fingerprint,
         holds::{Holds, Session},
         membership::lease::Lease,
-        private, signing,
+        private,
+        readiness::{Observation, Proof},
+        signing,
         wire::{MAX, Wire, channels, invalid},
     },
 };
@@ -150,18 +152,57 @@ fn control(
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Work {
+    Observe(Digest),
+    Commit(Digest, Vec<Vote>),
+}
+
 struct Service<'a> {
     plan: &'a Plan,
     view: &'a View,
     order: Orderer<'a>,
+    signer: &'a signing::Channel,
     counts: Counts,
 }
 impl Service<'_> {
+    fn observe(&self, rt: &tokio::runtime::Runtime, nonce: Digest) -> Option<Proof> {
+        let plan = self.plan;
+        let now = SystemClock.now();
+        if self.order.held(self.view) || !self.view.accepts(&plan.request, now) {
+            return None;
+        }
+        let observation = Observation::new(&plan.request, plan.root, nonce, now, plan.lease.until)?;
+        let signed = self.signer.observe(&plan.request, &observation)?;
+        // Never hold a PostgreSQL lock across an external operation.
+        rt.block_on(plan.check(&self.order, self.view))?;
+        let now = SystemClock.now();
+        if self.order.held(self.view) || !self.view.accepts(&plan.request, now) {
+            return None;
+        }
+        Proof::complete(
+            observation,
+            plan.startup,
+            plan.signer.clone(),
+            signed,
+            self.order.key,
+            now,
+        )
+    }
+
     fn process(&self, rt: &tokio::runtime::Runtime, mut work: Wire) -> io::Result<()> {
         let request = &self.plan.request;
         let lease = &self.plan.lease;
         let expected = request.proposal.ballot().digest;
-        while let Some((digest, votes)) = work.accept::<(Digest, Vec<Vote>)>(8192)? {
+        while let Some(message) = work.accept::<Work>(8192)? {
+            let (digest, votes) = match message {
+                Work::Commit(digest, votes) => (digest, votes),
+                Work::Observe(nonce) => {
+                    work.send(&self.observe(rt, nonce), 4096)?;
+                    continue;
+                }
+            };
             let now = SystemClock.now();
             let result = if digest == expected
                 && (lease.issued..lease.until).contains(&now)
@@ -228,6 +269,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
         plan: &plan,
         view: &view,
         order,
+        signer: &signer,
         counts: Counts::default(),
     };
     supervisor.send(&true, 5)?;

@@ -52,6 +52,18 @@ impl Submit {
         Ok(Self(Arc::new(Mutex::new(Some(Wire::new(socket)?)))))
     }
 
+    /// The readiness proof is never accepted as a vote or a reservation.
+    /// A concurrent submission takes precedence over this observation.
+    pub fn observe(&self, challenge: Digest) -> io::Result<Option<Proof>> {
+        let mut slot = self.0.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut line = slot.take().ok_or_else(invalid)?;
+        line.start();
+        line.send(&Work::Observe(challenge), 256)?;
+        let proof = line.receive(4096)?;
+        *slot = Some(line);
+        Ok(proof)
+    }
+
     /// No unbounded worker queue, no resynchronization after a partial
     /// exchange. The consumer must still verify the signed completion.
     pub async fn submit(&self, digest: Digest, votes: &[Vote]) -> io::Result<ResultOfGrant> {
@@ -67,7 +79,7 @@ impl Submit {
         tokio::task::spawn_blocking(move || {
             let mut line = slot.take().ok_or_else(invalid)?;
             line.start();
-            line.send(&(digest, votes), 8192)?;
+            line.send(&Work::Commit(digest, votes), 8192)?;
             let reply = line.receive(2048)?;
             *slot = Some(line);
             Ok(reply)

@@ -11,6 +11,8 @@ pub mod private;
 mod question;
 use question::Action;
 pub use question::{Context, Question};
+#[cfg(target_os = "linux")]
+pub mod readiness;
 pub mod receipt;
 pub mod revoke;
 #[cfg(target_os = "linux")]

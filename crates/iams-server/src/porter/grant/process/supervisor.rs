@@ -35,10 +35,11 @@ impl Supervisor {
             .stderr(OwnedFd::from(boot))
             .spawn()?;
         let ready = || -> io::Result<_> {
-            line.send(plan, MAX)?;
+            let challenge: [u8; 32] = *iams_crypto::random::bytes();
+            line.send(&(plan, challenge), MAX)?;
             let [app, reports] = line.take()?;
-            let scanner: u32 = line.receive(16)?;
-            if scanner == 0 || scanner == worker.id() {
+            let (scanner, proof): (u32, Proof) = line.receive(4096)?;
+            if scanner == 0 || scanner == worker.id() || !plan.checks(&proof, challenge) {
                 return Err(invalid());
             }
             let alarms = UnixDatagram::from(reports);
@@ -73,6 +74,16 @@ impl Supervisor {
         line.start();
         line.send(&Query::Status, 32)?;
         let answer = line.receive(512)?;
+        self.control = Some(line);
+        Ok(answer)
+    }
+    /// A fresh challenge is required for every independent observation.
+    /// Verify the returned proof with the retained management pins.
+    pub fn observe(&mut self, challenge: [u8; 32]) -> io::Result<Option<Proof>> {
+        let mut line = self.control.take().ok_or_else(invalid)?;
+        line.start();
+        line.send(&Query::Observe(challenge), 256)?;
+        let answer = line.receive(4096)?;
         self.control = Some(line);
         Ok(answer)
     }

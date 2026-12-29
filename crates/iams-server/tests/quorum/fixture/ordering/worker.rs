@@ -11,6 +11,7 @@ use sqlx_postgres::PgConnectOptions;
 pub(super) struct Worker {
     pub control: Control,
     pub app: UnixStream,
+    pub startup: [u8; 32],
     child: Child,
     signer: Child,
 }
@@ -95,6 +96,7 @@ impl Worker {
         Self {
             control,
             app,
+            startup,
             child,
             signer,
         }

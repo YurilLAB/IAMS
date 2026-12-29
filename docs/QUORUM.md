@@ -338,7 +338,8 @@ turn off the scanner or change the threshold.
    post-confinement byte, then passes the scanner's front socket and its
    separate diagnostic receiver to the trusted supervisor. The supervisor
    releases the front socket only after the Porter confirms its own
-   confinement. Pass only that socket to the local server or split back
+   confinement and both services answer a fresh challenge. Pass only that
+   socket to the local server or split back
    relay. Neither can acquire the scanner's private side by configuration.
 3. The restricted loop checks frame numbers again and allows one exchange
    at a time, 15 seconds per operation and 1 KiB per acknowledgement.
@@ -351,6 +352,17 @@ turn off the scanner or change the threshold.
    number. Valid enrollment does not measure network reachability.
    Closing the control socket ends this instance. Expiry, rejection or
    failure requires a fresh supervised launch for further work.
+
+On startup and on `Supervisor::observe`, the record signer verifies its
+active lease and the exact installed proposal. It signs a purpose-specific
+health statement for the supplied challenge. The orderer verifies that
+signature, checks the current epoch, schema privileges, startup anchor,
+lease and local hold, then signs both the statement and the signer's proof.
+The Porter and supervisor independently verify the launch reply. The proof
+expires within five seconds, or sooner at the end of the proposal or lease.
+It neither attests to voter availability nor releases an effect. Store the
+proof only on the management channel. It includes a stable action digest.
+Use a new random challenge for every check.
 
 The supervisor is responsible for retaining the authenticated pins and
 keeping the three control endpoints separate. The fixture runs this API
@@ -371,7 +383,8 @@ the local network namespace and the database listener. The protocol does
 not authenticate a remote database host.
 
 The record signing socket is on stdin. The submission socket on stdout
-accepts only a proposal digest and at most five votes. The supervisor
+accepts a proposal digest with at most five votes or a fixed-size health
+challenge. The supervisor
 socket on stderr has only two commands after startup. It can query the
 epoch, lease window, local block and aggregate results, or durably deny
 the installed session. Retain the returned journal head independently.

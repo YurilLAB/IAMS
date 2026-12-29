@@ -13,9 +13,10 @@ struct Gateway {
     collector: tokio::task::JoinHandle<io::Result<()>>,
 }
 impl Gateway {
-    fn plan(site: &Site) -> Plan {
+    fn plan(site: &Site, worker: &worker::Worker) -> Plan {
         Plan {
             root: site.lease.history[0].pin().unwrap(),
+            startup: worker.startup,
             lease: site.lease.clone(),
             snapshot: site.snapshot.clone(),
             request: site.request.clone(),
@@ -24,26 +25,43 @@ impl Gateway {
     fn binary() -> &'static Path {
         Path::new(env!("CARGO_BIN_EXE_iams"))
     }
-    fn check_invalid(site: &Site) {
-        let mut bad = Self::plan(site);
+    fn check_invalid(site: &Site, worker: &worker::Worker) {
+        let mut bad = Self::plan(site, worker);
         bad.lease.challenge[0] ^= 1;
         let (collector, _other) = UnixStream::pair().unwrap();
         let (orderer, _worker) = UnixStream::pair().unwrap();
         assert!(Supervisor::launch(Self::binary(), &bad, collector, orderer).is_err());
+        let mut stale = Self::plan(site, worker);
+        stale.startup[0] ^= 1;
+        let (collector, _other) = UnixStream::pair().unwrap();
+        assert!(
+            Supervisor::launch(
+                Self::binary(),
+                &stale,
+                collector,
+                worker.app.try_clone().unwrap()
+            )
+            .is_err()
+        );
     }
-    fn check_shutdown(site: &Site) {
+    fn check_shutdown(site: &Site, worker: &mut worker::Worker) {
         // A malformed frame ends at the scanner. A valid legacy ping
         // reaches the restricted Porter and is also refused. Neither
         // path asks for votes or submits a decision.
         for invalid in [true, false] {
             let (collector, mut votes) = UnixStream::pair().unwrap();
-            let (orderer, mut submit) = UnixStream::pair().unwrap();
-            let (mut supervisor, mut client) =
-                Supervisor::launch(Self::binary(), &Self::plan(site), collector, orderer).unwrap();
+            let orderer = worker.app.try_clone().unwrap();
+            let (mut supervisor, mut client) = Supervisor::launch(
+                Self::binary(),
+                &Self::plan(site, worker),
+                collector,
+                orderer,
+            )
+            .unwrap();
             let limit = Some(Duration::from_secs(3));
             client.set_read_timeout(limit).unwrap();
             votes.set_read_timeout(limit).unwrap();
-            submit.set_read_timeout(limit).unwrap();
+
             if invalid {
                 client.write_all(&[255; 4]).unwrap();
             } else {
@@ -58,23 +76,24 @@ impl Gateway {
                 Some((if invalid { "invalid" } else { "transport" }, 0))
             );
             assert_eq!(votes.read(&mut [0; 1]).unwrap(), 0);
-            assert_eq!(submit.read(&mut [0; 1]).unwrap(), 0);
+            let order = worker.control.status().unwrap();
+            assert_eq!((order.commits, order.recorded, order.denied), (0, 0, 0));
         }
     }
     async fn launch(
         site: &Site,
-        app: &UnixStream,
+        worker: &worker::Worker,
         network: Arc<Network>,
         split: bool,
     ) -> (Self, errands::Client) {
-        let plan = Self::plan(site);
+        let plan = Self::plan(site, worker);
         let view = plan.view().unwrap();
         let (collector, line) = tokio::net::UnixStream::pair().unwrap();
         let (mut supervisor, front) = Supervisor::launch(
             Self::binary(),
             &plan,
             line.into_std().unwrap(),
-            app.try_clone().unwrap(),
+            worker.app.try_clone().unwrap(),
         )
         .unwrap();
         let status = supervisor.status().unwrap();
@@ -127,10 +146,30 @@ async fn fresh(url: &str, split: bool) {
     writer.checks(&order, url).await;
     let mut worker = worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
     let mut links = relays(None, &keys, &peers).await;
-    Gateway::check_invalid(&site);
-    Gateway::check_shutdown(&site);
-    let (mut gate, client) =
-        Gateway::launch(&site, &worker.app, links.network.clone(), split).await;
+    Gateway::check_invalid(&site, &worker);
+    Gateway::check_shutdown(&site, &mut worker);
+    let (mut gate, client) = Gateway::launch(&site, &worker, links.network.clone(), split).await;
+    let challenge = *random::bytes();
+    let proof = gate.supervisor.observe(challenge).unwrap().unwrap();
+    let plan = Gateway::plan(&site, &worker);
+    let domain = Lease::domain_pin(&site.request.proposal.domain).unwrap();
+    let now = SystemClock.now();
+    assert!(
+        proof
+            .verify(plan.root, domain, worker.startup, challenge, now)
+            .is_some()
+    );
+    assert!(
+        proof
+            .verify(plan.root, domain, worker.startup, [1; 32], now)
+            .is_none()
+    );
+    assert!(
+        proof
+            .verify(plan.root, domain, worker.startup, challenge, now + 5)
+            .is_none()
+    );
+    assert!(gate.supervisor.observe([0; 32]).unwrap().is_none());
     let submit = || admission::submit(&site, &site.view, &site.request, client.clone());
     assert!(client.update_user(site.user.clone()).await.is_err());
     assert_eq!(links.network.counts().completed, 0);
@@ -206,6 +245,7 @@ async fn fresh(url: &str, split: bool) {
         .await
         .unwrap();
     denied(endpoint.submit(digest, &votes).await.unwrap());
+    assert!(endpoint.observe(*random::bytes()).unwrap().is_none());
     query(&format!("REVOKE {privilege} FROM {login}"))
         .execute(&order.pool)
         .await
@@ -217,6 +257,7 @@ async fn fresh(url: &str, split: bool) {
     assert_eq!(worker.control.status().unwrap().denied, 3);
     let head = worker.control.hold().unwrap();
     assert!(worker.control.status().unwrap().held);
+    assert!(endpoint.observe(*random::bytes()).unwrap().is_none());
     denied(endpoint.submit(digest, &votes).await.unwrap());
     let stopped = worker.control.status().unwrap();
     assert_eq!(
@@ -287,8 +328,7 @@ pub(in crate::fixture) async fn measure(
         let mut worker =
             worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
         pids.extend(worker.pids());
-        let (gate, client) =
-            Gateway::launch(&site, &worker.app, links.network.clone(), false).await;
+        let (gate, client) = Gateway::launch(&site, &worker, links.network.clone(), false).await;
         pids.extend(gate.supervisor.processes());
         case.setup(&links);
         let start = Start::new(pids);
