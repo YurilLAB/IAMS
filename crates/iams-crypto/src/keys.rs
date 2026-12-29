@@ -143,6 +143,11 @@ impl SigningKey {
         }
     }
 
+    /// True only when there is no local key and no general signing handle.
+    pub fn verification_only(&self) -> bool {
+        matches!(self.secret, SecretKey::Elsewhere)
+    }
+
     /// Raw secret bytes for persistence, unless the key is held elsewhere.
     /// Handle with care.
     pub fn secret_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
