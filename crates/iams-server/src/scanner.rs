@@ -70,6 +70,11 @@ fn valid(body: &[u8]) -> bool {
     let Ok(name) = str::from_utf8(name) else {
         return false;
     };
+    schema(name, args)
+}
+
+/// The Porter repeats the same structural check before its semantic checks.
+pub(crate) fn schema(name: &str, args: &[u8]) -> bool {
     if !bounded(args) {
         return false;
     }

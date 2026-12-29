@@ -114,6 +114,11 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Report local quorum capability without opening any private keys.
+    QuorumStatus {
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+    },
     /// Validate a configuration file and exit.
     CheckConfig {
         /// Configuration file.
@@ -890,6 +895,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             if let Err(e) = attempt.make(&target.unwrap_or_default(), &needs) {
                 println!("{e}");
             }
+            Ok(())
+        }
+        Command::QuorumStatus { config } => {
+            let cfg = Config::load(&config).map_err(|_| "configuration rejected".to_string())?;
+            let count = cfg.operators.as_ref().map_or(0, |ops| ops.keepers().len());
+            println!(
+                "quorum_enforced=false activation_available=false active_epoch=none eligible_voters=0 configured_identities={count} scanner_configured={}",
+                cfg.server.scan_errands
+            );
             Ok(())
         }
         Command::CheckConfig { config } => {

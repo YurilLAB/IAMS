@@ -196,14 +196,20 @@ impl Client {
         Ok((number, rx))
     }
 
+    pub(crate) fn screened(&self) -> bool {
+        self.0.screened
+    }
+
     /// Have something done for a server on another machine: `question` is what it sent,
-    /// without the number. Nobody has looked at it. There may never be an answer, and
-    /// whoever stops waiting for it leaves nothing behind.
+    /// without the number. A screened request occupies its slot until the
+    /// reply arrives, even if the remote client disconnects in the meantime.
     pub(crate) async fn pass_on(&self, question: &[u8]) -> io::Result<Bytes> {
         struct Waiting<'a>(&'a Inner, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                self.0.waiting.lock().remove(&self.1);
+                if !self.0.screened {
+                    self.0.waiting.lock().remove(&self.1);
+                }
             }
         }
         let (number, answer) = self.enqueue(&[question])?;
@@ -577,5 +583,18 @@ mod tests {
         let err = client.tenant_by_slug(&name).await.unwrap_err();
         assert!(matches!(err, StoreError::Backend(_)), "{err}");
         assert_eq!(client.tenant_by_slug("acme").await, Ok(None));
+    }
+    #[tokio::test]
+    async fn screening_has_bounded_admission_even_after_cancellation() {
+        let (line, _other) = UnixStream::pair().unwrap();
+        let client = Client::with_screening(line, true, |_| {});
+        for _ in 0..32 {
+            drop(client.ask("ping", &()).unwrap());
+        }
+        assert_eq!(
+            client.ask("ping", &()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(*client.0.next.lock(), 32);
     }
 }

@@ -484,6 +484,9 @@ impl Porter {
         name: &str,
         json: &[u8],
     ) -> Result<Option<errands::Bytes>, &'static str> {
+        if self.cfg.server.scan_errands && !crate::scanner::schema(name, json) {
+            return Err("confuse the porter");
+        }
         if name == "ready" {
             let open = self.open.get_or_init(|| self.open()).await;
             return Ok(result(&open.as_ref().map(|_| ())));

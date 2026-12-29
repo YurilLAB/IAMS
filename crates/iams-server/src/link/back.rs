@@ -418,9 +418,12 @@ impl Office {
         };
         // Whatever is still going on when this ends is given up.
         let mut under_way = JoinSet::new();
-        let room = Arc::new(Semaphore::new(MOST_ERRANDS));
+        let screened = self.workers.porter.screened();
+        let room = Arc::new(Semaphore::new(if screened { 16 } else { MOST_ERRANDS }));
+        let (failed, mut failures) = mpsc::channel::<()>(1);
         let reading = async {
             let mut from = BufReader::new(from);
+            let mut expected = 0u64;
             loop {
                 let is_little = is_read.wait_for(|n| *n < MOST_UNREAD).await;
                 is_little.map_err(io::Error::other)?;
@@ -428,10 +431,14 @@ impl Office {
                 let Some((number, question)) = next else {
                     return Ok(());
                 };
-                if !errands::is_question(&question) {
+                if screened && number != expected || !errands::is_question(&question) {
                     self.alarm("confuse the porter").await;
                     return Err(io::Error::other("not a question"));
                 }
+                expected = expected
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("request number exhausted"))?;
+                let failed = failed.clone();
                 let seat = room.clone().acquire_owned().await;
                 let porter = self.workers.porter.clone();
                 let (answers, unread) = (answers.clone(), unread.clone());
@@ -442,6 +449,8 @@ impl Office {
                     {
                         unread.send_modify(|n| *n += answer.len());
                         let _ = answers.send(answer);
+                    } else if screened {
+                        let _ = failed.try_send(());
                     }
                     drop(seat);
                 });
@@ -450,6 +459,7 @@ impl Office {
         tokio::select! {
             read = reading => read,
             written = writing => written,
+            _ = failures.recv() => Err(io::Error::other("screened request unavailable")),
         }
     }
 }
