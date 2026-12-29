@@ -298,13 +298,25 @@ impl Installation {
         }
         connections.servers.shutdown().await;
         drop(peers);
-        for i in 0..5 {
+        for (i, own) in self.keys.iter().enumerate() {
             let log = std::fs::read_to_string(path(i)).unwrap();
-            assert!(
-                !log.contains(crate::common::PASSWORD)
-                    && !log.contains("bob")
-                    && !log.contains("access_token")
-            );
+            // A random base64url public key can contain the substring
+            // "bob". Authenticate that one field before excluding it
+            // from the free-text privacy check. Reject extra fields.
+            let key = own.public();
+            for line in log.lines() {
+                let mut entry: (iams_oidc::authority::release::Statement, Vote, Checkpoint) =
+                    serde_json::from_str(line).unwrap();
+                assert!(serde_json::to_string(&entry).unwrap() == line);
+                assert!(entry.1.authentic(&key) && entry.1.ballot == entry.0.ballot());
+                entry.1.signer.clear();
+                let record = serde_json::to_string(&entry).unwrap();
+                assert!(
+                    !record.contains(crate::common::PASSWORD)
+                        && !record.contains("bob")
+                        && !record.contains("access_token")
+                );
+            }
         }
         pool.close().await;
         connections.network.counts()
