@@ -40,24 +40,25 @@ pub(super) async fn current(
     let row = query(
         "SELECT u.data AS account,c.data AS client
         FROM users u JOIN clients c ON u.tenant_id=c.tenant_id
-        WHERE u.tenant_id=$1 AND u.id=$2 AND u.version=$3 AND c.client_id=$4 FOR SHARE OF u,c",
+        WHERE u.tenant_id=$1 AND u.id=$2 AND c.client_id=$3 FOR SHARE OF u,c",
     )
     .bind(p.tenant.0)
     .bind(p.subject.0)
-    .bind(p.revision as i64)
     .bind(&view.policy.client)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else { return Ok(None) };
     let user = row.try_get::<Json<User>, _>("account")?.0;
     let client = row.try_get::<Json<OAuthClient>, _>("client")?.0;
+    // Whoever knows the name can have attempts counted in this row, which makes it a newer
+    // one. What the authority has signed must still be the same, and it must not be older.
     if !user.is_active()
         || user.for_emergencies
         || user.id != p.subject
         || user.tenant_id != p.tenant
         || !user.roles.is_empty()
         || !user.accepts_token_issued_at(p.authenticated)
-        || user.version != p.revision
+        || user.version < p.revision
         || fingerprint(&user.card) != Some(p.card)
         || !is_genuine(&view.records, &user)
         || !is_genuine(&view.records, &client)
@@ -106,7 +107,7 @@ async fn previous(
         || old.methods != p.methods
         || old.card != p.card
         || old.valid_until <= now
-        || old.revision != p.revision
+        || old.revision > p.revision
     {
         return Ok(false);
     }

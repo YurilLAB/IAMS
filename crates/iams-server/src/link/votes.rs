@@ -11,15 +11,21 @@ use crate::operators::quorum::{
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixStream},
     sync::{mpsc, oneshot},
-    task::JoinSet,
-    time::timeout,
+    task::{AbortHandle, JoinSet},
+    time::{Instant, sleep, timeout, timeout_at},
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 use zeroize::Zeroizing;
 
 const PROTOCOL: &[u8] = b"iams-keeper-vote/1";
@@ -27,6 +33,9 @@ pub(crate) const QUESTION: usize = 16_384;
 const ANSWER: usize = 1024;
 const LIMIT: Duration = Duration::from_secs(4);
 const CONNECTIONS: usize = 8;
+/// Connections of whoever hasn't shown yet that they have the right key. Anybody can make
+/// some, so they must not take up the places of the coordinator.
+const STRANGERS: usize = 64;
 const WAITING: usize = 4;
 
 fn invalid() -> io::Error {
@@ -188,16 +197,32 @@ impl Network {
 
 type Call = (Question, oneshot::Sender<Option<Vote>>);
 
-async fn one(
-    socket: TcpStream,
-    acceptor: TlsAcceptor,
-    queue: mpsc::Sender<Call>,
-) -> io::Result<()> {
+/// Ends well only for whoever has the key that this relay knows.
+async fn greet(socket: TcpStream, acceptor: TlsAcceptor) -> io::Result<TlsStream<TcpStream>> {
     socket.set_nodelay(true)?;
-    let mut line = acceptor.accept(socket).await?;
+    let line = acceptor.accept(socket).await?;
     if line.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
         return Err(invalid());
     }
+    Ok(line)
+}
+
+/// Of those that are still at it, the first one from the address that has the most.
+fn in_the_way(greeted: &mut VecDeque<(IpAddr, AbortHandle)>) -> Option<AbortHandle> {
+    greeted.retain(|(_, task)| !task.is_finished());
+    if greeted.len() < STRANGERS {
+        return None;
+    }
+    let mut from = HashMap::<_, usize>::new();
+    for (address, _) in &*greeted {
+        *from.entry(*address).or_default() += 1;
+    }
+    let most = from.values().max().copied()?;
+    let at = greeted.iter().position(|(a, _)| from[a] == most)?;
+    greeted.remove(at).map(|(_, task)| task)
+}
+
+async fn one(mut line: TlsStream<TcpStream>, queue: mpsc::Sender<Call>) -> io::Result<()> {
     let request = get::<Question>(&mut line, QUESTION).await?;
     let (send, receive) = oneshot::channel();
     queue
@@ -222,14 +247,35 @@ pub async fn relay(
     let (send, mut queue) = mpsc::channel::<Call>(WAITING);
     let serve = async move {
         let mut peers = JoinSet::new();
+        let mut strangers = JoinSet::new();
+        let mut greeted = VecDeque::new();
         loop {
-            while peers.try_join_next().is_some() {}
-            let (socket, _) = listener.accept().await?;
-            if peers.len() >= CONNECTIONS {
-                continue;
+            tokio::select! {
+                next = listener.accept() => {
+                    let Ok((socket, from)) = next else {
+                        // They have gone again, or there are too many open files.
+                        sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    if let Some(task) = in_the_way(&mut greeted) {
+                        task.abort();
+                    }
+                    let until = Instant::now() + LIMIT;
+                    let work = greet(socket, acceptor.clone());
+                    let task = strangers.spawn(async move {
+                        Some((timeout_at(until, work).await.ok()?.ok()?, until))
+                    });
+                    greeted.push_back((from.ip(), task));
+                }
+                Some(_) = peers.join_next(), if !peers.is_empty() => {}
+                Some(done) = strangers.join_next(), if !strangers.is_empty() => {
+                    // Some may have ended while this was waiting for something else.
+                    while peers.try_join_next().is_some() {}
+                    if let Ok(Some((line, until))) = done && peers.len() < CONNECTIONS {
+                        peers.spawn(timeout_at(until, one(line, send.clone())));
+                    }
+                }
             }
-            let work = one(socket, acceptor.clone(), send.clone());
-            peers.spawn(timeout(LIMIT, work));
         }
     };
     let dispatch = async move {
@@ -271,5 +317,75 @@ mod tests {
         }
         assert!(decode::<Option<Vote>>(b"null ").is_err());
         assert!(decode::<Option<Vote>>(b"null").unwrap().is_none());
+    }
+
+    /// Whoever can reach the port can connect as often as they like.
+    #[tokio::test]
+    async fn strangers_cannot_keep_the_coordinator_out() {
+        let (relay_key, coordinator) = (LinkKey::generate(), LinkKey::generate());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (private, _voter) = UnixStream::pair().unwrap();
+        let (pin, own) = (coordinator.public(), relay_key.public());
+        let running = tokio::spawn(async move { relay(listener, &relay_key, pin, private).await });
+        let identity = iams_crypto::keeper::KeeperSecret::generate().public();
+        let connect = |key: &LinkKey| {
+            let remote = Remote::new(key, address, own, identity.clone()).unwrap();
+            async move {
+                let socket = TcpStream::connect(address).await?;
+                let mut line = remote.connector.connect(name()?, socket).await?;
+                // There is no place for whom it hangs up on before they have said anything.
+                if let Ok(early) = timeout(LIMIT / 20, line.read_u8()).await {
+                    return Err(io::Error::other(format!("{early:?}")));
+                }
+                // Not a question: the relay hangs up, but only on whom it has listened to.
+                put(&mut line, &"hello", QUESTION).await?;
+                line.read_u8().await
+            }
+        };
+        let is_heard = |answer: Result<io::Result<u8>, _>| {
+            // It has hung up in good order, after the handshake.
+            let Ok(Err(e)) = answer else { return false };
+            e.kind() == io::ErrorKind::UnexpectedEof
+        };
+        let mut idle = Vec::new();
+        for _ in 0..5 {
+            for _ in 0..STRANGERS {
+                idle.push(TcpStream::connect(address).await.unwrap());
+            }
+            let answer = timeout(LIMIT / 2, connect(&coordinator)).await;
+            assert!(is_heard(answer), "kept out by {}", idle.len());
+        }
+        // Another key is no good, whoever is there.
+        let answer = timeout(LIMIT / 2, connect(&LinkKey::generate())).await;
+        assert!(!is_heard(answer));
+        assert!(!running.is_finished());
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn whoever_makes_the_most_connections_loses_the_first_one() {
+        let address = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let mut greeted = VecDeque::new();
+        let add = |all: &mut VecDeque<_>, n| {
+            let task = tokio::spawn(std::future::pending::<()>());
+            all.push_back((address(n), task.abort_handle()));
+            task
+        };
+        let honest = add(&mut greeted, 1);
+        let mut others: Vec<_> = (1..STRANGERS - 1).map(|_| add(&mut greeted, 2)).collect();
+        assert!(in_the_way(&mut greeted).is_none());
+        others.push(add(&mut greeted, 2));
+        let first = in_the_way(&mut greeted).unwrap();
+        assert_eq!(first.id(), others[0].id());
+        assert_eq!(greeted.len(), STRANGERS - 1);
+        assert_eq!(greeted[0].1.id(), honest.id());
+        // Those that are over count for nothing.
+        others[1].abort();
+        while !others[1].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(in_the_way(&mut greeted).is_none());
+        assert_eq!(greeted.len(), STRANGERS - 2);
     }
 }

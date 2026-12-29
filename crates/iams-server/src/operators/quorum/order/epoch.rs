@@ -154,9 +154,12 @@ impl Change<'_> {
         };
         query("UPDATE receipts SET cancelled=true WHERE NOT dispatched AND NOT cancelled AND expires<=clock_timestamp()")
             .execute(&mut *tx).await?;
+        // A notice can't be delivered once its proposal has expired. It stays on record as
+        // unconfirmed, but must not keep a compromised keeper on the roster for ever.
         if query(
             "SELECT 1 FROM receipts WHERE completion IS NULL AND NOT cancelled
-            UNION ALL SELECT 1 FROM outbox WHERE NOT confirmed LIMIT 1",
+            UNION ALL SELECT 1 FROM outbox JOIN receipts USING(id)
+            WHERE NOT confirmed AND expires>clock_timestamp() LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await?

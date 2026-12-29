@@ -484,8 +484,11 @@ There is no client connect capability or general filesystem access after
 startup. Each relay accepts one typed request per connection under the
 `iams-keeper-vote/1` protocol. Both sides pin separate transport keys
 using the existing link implementation.
-The limit is eight connections, four queued calls and one private exchange per
-relay. Questions are capped at 16 KiB, answers at 1 KiB. A four-second deadline
+The limit is eight connections with the pinned key, four queued calls and one
+private exchange per relay. Up to 64 connections that have not completed the
+handshake are counted apart. When there are more, the oldest one of the address
+with the most is dropped, so idle connections cannot keep the coordinator out.
+Questions are capped at 16 KiB, answers at 1 KiB. A four-second deadline
 covers the network exchange. Private framing also uses an absolute
 four-second deadline from the first byte. An incomplete exchange on the private socket
 stops that relay. Disconnecting the caller cannot reassign its reply.
