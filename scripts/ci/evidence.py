@@ -24,11 +24,11 @@ PROFILES = {
     "workspace": LOCAL,
     "root": {"root-memory", "root-mount-namespace"},
     "quorum": QUORUM,
-    "postgres": LOCAL | QUORUM | STORE | LANDLOCK | {"pg-oidc", "pg-http", "pg-backup", "pg-isolation"},
+    "postgres": LOCAL | QUORUM | STORE | LANDLOCK | {"pg-oidc", "pg-http", "pg-backup", "pg-backup-peer", "pg-isolation"},
     "root-postgres": SCANNER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
     },
-    "coverage": STORE | QUORUM | {"pg-backup", "scim-lifecycle", "password-js"},
+    "coverage": STORE | QUORUM | {"pg-backup", "pg-backup-peer", "scim-lifecycle", "password-js"},
     "msrv": {"scanner-process"},
 }
 

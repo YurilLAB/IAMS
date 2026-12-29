@@ -732,7 +732,8 @@ impl History {
     pub fn signed_since(&self, since: u64, contents: &Contents) -> Vec<Finding> {
         let mut found = Vec::new();
         for one in all(contents) {
-            if self.explains(&one, Some(since)) == Origin::Unexplained {
+            let origin = self.explains(&one, Some(since));
+            if origin == Origin::Unexplained {
                 found.push(self.unexplained_one(one));
                 continue;
             }
@@ -744,7 +745,18 @@ impl History {
             // A serial number can be ahead of the time, but not behind it.
             let mut versions: Vec<_> = versions.flat_map(|(_, v)| v.clone()).collect();
             let last = versions.last().filter(|v| v.serial == one.serial);
-            let last = last.map(|v| v.at);
+            // Several writes in one second can advance a serial past
+            // the cutoff. With a peer, the log may have observed the
+            // exact version before it received the signing record. Use
+            // that observation only for the already classified peer
+            // version. Keep checking later changes that can grant access.
+            let last = last.map(|v| v.at).or_else(|| {
+                if origin != Origin::WasThere {
+                    return None;
+                }
+                let seen = past?.found.get(&one.fingerprint)?;
+                (!seen.is_first && seen.serial == one.serial && seen.at < since).then_some(seen.at)
+            });
             // Those that were created by the settings are not in the log one by one.
             let is_explained = one.created_at < since
                 && last.is_some_and(|last| {
@@ -1191,6 +1203,54 @@ mod tests {
             fingerprint: &fingerprint,
         };
         found(&[one], false).remove(0)
+    }
+
+    // Several changes in one second can put a serial ahead of wall time.
+    // The first server has observed this exact peer version before the
+    // incident, but the other server has not yet supplied its signing log.
+    #[test]
+    fn the_cutoff_for_an_observed_peer_version_uses_its_time_not_its_serial() {
+        let user = UserId::generate();
+        let mut log = Log::new();
+        let mut there = contents(&[(user, 103)], &[]);
+        let card = Card {
+            serial: 103,
+            signature: "peer".into(),
+            mark: None,
+        };
+        there.users[0].card = card.clone();
+        log.add(100, one_found(user, card.serial, &card));
+        let suspects = |log: &Log, at, records: &Contents| log.history().signed_since(at, records);
+        assert_eq!(suspects(&log, 101, &there).len(), 1);
+        let other = Card {
+            serial: 100,
+            signature: "other".into(),
+            mark: None,
+        };
+        log.line(100, ELSEWHERE, UserId::generate(), "disabled", &other, true);
+        assert_eq!(suspects(&log, 100, &there).len(), 1);
+        assert_eq!(
+            log.history().origin(&there.users[0], Some(101)),
+            Origin::WasThere
+        );
+        for cutoff in [101, 102, 103, 104] {
+            assert!(suspects(&log, cutoff, &there).is_empty(), "cutoff {cutoff}");
+        }
+        let mut different = there.clone();
+        different.users[0].card.signature = "another".into();
+        assert_eq!(suspects(&log, 101, &different).len(), 1);
+        different.users[0].card = card.clone();
+        different.users[0].card.serial += 1;
+        assert_eq!(suspects(&log, 101, &different).len(), 1);
+        different.users[0] = there.users[0].clone();
+        different.users[0].created_at = 101;
+        assert_eq!(suspects(&log, 101, &different).len(), 1);
+        // A known access-granting change after the cutoff remains evidence
+        // even when the earlier observation has a higher serial.
+        log.signed(102, Kind::Account, user, "password");
+        let changed = suspects(&log, 101, &there);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].versions[0].at, 102);
     }
 
     /// Whoever has the master key can sign whatever they like, under any number.

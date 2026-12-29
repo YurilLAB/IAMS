@@ -755,7 +755,11 @@ Tracked in the roadmap:
 - **A backup knows nothing about what came later.** With a later audit log, IAMS knows what was taken away,
   but not which password or passkey was chosen instead: people have the old one back, also if it was replaced because
   somebody else knew it. The command lists them. Without a later log, disabled accounts come back as well.
-  Copy the log away more often than the store.
+  Copy the log away more often than the store. During recovery, a record
+  serial can run ahead of the clock after rapid updates. For an observed peer
+  version, IAMS uses an authenticated observation strictly before the cutoff
+  only when the exact fingerprint and serial match. A refusal or a later
+  access-granting change still requires review. Preserve each instance’s log.
 - **A backup has the same master key** as the machine that it is from, so if somebody was root there, it takes
   `--new-master-key`. IAMS can't know that. Whether a backup is a real one shows only in its digest or a copy of the log
   from elsewhere; with `--not-on-record`, IAMS takes your word for it.

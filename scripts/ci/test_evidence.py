@@ -48,6 +48,7 @@ sys.exit(int(sys.argv[1]))
             expected = evidence.PROFILES[profile]
             self.assertEqual(self.exercise(profile, expected - {"pg-version"}, **args), 1)
             self.assertEqual(self.exercise(profile, expected - {"pg-limited-role"}, **args), 1)
+            self.assertEqual(self.exercise(profile, expected - {"pg-backup-peer"}, **args), 1)
             self.assertEqual(self.exercise(profile, expected, **args), 0)
 
     def test_quorum_requires_each_database_session_and_replay_check(self):

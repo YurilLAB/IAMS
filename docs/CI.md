@@ -34,7 +34,8 @@ independent attestations against malicious test code.
 The PostgreSQL suite checks the connected server's major version,
 store conformance with owner and limited logins, concurrent migration,
 refresh ordering, actual HTTP and OIDC database connections, backup,
-file and TCP restrictions, the isolated role, grants and issuance.
+recovery with an independent instance’s audit log, file and TCP
+restrictions, the isolated role, grants and issuance.
 The evidence connection test verifies the restricted login, backend
 process, schema path and statement, lock and idle timeouts. It rejects
 pools that can return more than one session or recycle it on a timer.
