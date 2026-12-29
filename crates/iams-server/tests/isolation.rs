@@ -91,6 +91,17 @@ struct Site {
 /// Messages, as they were sent.
 type Inbox = Arc<Mutex<Vec<String>>>;
 
+/// Somebody gets in before long, and doesn't ask so often that they are held up for that.
+fn soon_in<T>(sign_in: impl Fn() -> Option<T>) -> T {
+    wait_for("sign-in", || {
+        let done = sign_in();
+        if done.is_none() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        done
+    })
+}
+
 struct Running {
     child: Child,
     log: PathBuf,
@@ -3744,9 +3755,10 @@ fn an_older_store_is_brought_up_to_date() {
 
     let running = site.start();
     running.says("the store had an older version of an account");
-    // Nobody is locked out by that. Whoever signs in at that very moment is asked to start
-    // again.
-    wait_for("sign-in", || site.sign_in(PASSWORD, None).ok());
+    // Nobody is locked out by that. Only whoever signs in within the same second as they have
+    // signed out everywhere is asked to start again.
+    std::thread::sleep(Duration::from_secs(1));
+    site.sign_in(PASSWORD, None).unwrap();
     running.stop();
     tamper(&site, |store| {
         assert!(signed_out_at(store) > Some(0));
@@ -4462,7 +4474,7 @@ fn an_older_database_is_one_mail() {
     let running = site.start();
     // Just then, IAMS brings the accounts up to date. Whoever signs in while that happens to
     // theirs is asked to start again.
-    wait_for("sign-in", || enter("bob", PASSWORD).ok());
+    soon_in(|| enter("bob", PASSWORD).ok());
     running.stop();
     assert_eq!(about().len(), 1);
     assert_eq!(site.count("system.record_outdated", "denied"), 1);
@@ -5853,7 +5865,7 @@ fn what_an_intruder_has_left_behind_is_taken_back() {
     // date, which takes some seconds, a sign-in can come to nothing.
     fs::write(&path, &before).unwrap();
     let running = site.start();
-    wait_for("sign-in", || {
+    soon_in(|| {
         site.sign_in_to("console", "iams:admin:users", "helen", PASSWORD, None)
             .ok()
     });
