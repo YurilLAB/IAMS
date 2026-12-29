@@ -43,10 +43,22 @@ status=$(sudo -u iams /usr/local/bin/iams quorum-status -c "$config")
 sudo systemctl start iams
 first=$(wait_for_scanner 0)
 parent=$(service_pid)
+log=/var/lib/iams/data/audit.jsonl
+stops() { sudo grep '"system.stop"' "$log" | grep -c "\"outcome\":\"$1\"" || true; }
+clean=$(stops success)
+failed=$(stops failure)
 sudo kill -KILL "$first"
 second=$(wait_for_scanner "$parent")
 test "$second" != "$first"
+test "$(stops failure)" -eq "$((failed + 1))"
+# TERM to private processes must leave them available while the server drains.
+restarted=$(service_pid)
+sudo kill -TERM "$second"
+test "$(wait_for_scanner 0)" = "$second"
+test "$(service_pid)" = "$restarted"
 sudo systemctl stop iams
 test "$(systemctl show -p Result --value iams)" = success
+test "$(stops success)" -eq "$((clean + 1))"
+test "$(stops failure)" -eq "$((failed + 1))"
 sudo -u iams /usr/local/bin/iams audit verify -c "$config"
 echo "Scanner loss stopped the server, and systemd restored a screened service."

@@ -57,7 +57,7 @@ sys.exit(int(sys.argv[1]))
             self.assertNotIn(unexpected, path.read_text())
 
     def test_minimum_rust_and_independent_database_require_their_real_suites(self):
-        expected = {"password-js", "scim-lifecycle", "scanner-process", "five-voters", "http-methods"}
+        expected = {"password-js", "scim-lifecycle", "scanner-process", "scanner-service-stop", "five-voters", "http-methods"}
         self.assertEqual(self.exercise("msrv", expected), 0)
         for marker in expected:
             self.assertEqual(self.exercise("msrv", expected - {marker}), 1)
@@ -67,7 +67,7 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(self.exercise("postgres-store", evidence.STORE - {marker}, **args), 1)
 
     def test_release_profiles_require_both_worker_checks_and_the_full_database_fixture(self):
-        markers = {"release-scanner", "scanner-process", "release-voters", "five-voters"}
+        markers = {"release-scanner", "scanner-process", "scanner-service-stop", "release-voters", "five-voters"}
         for marker in markers:
             self.assertEqual(self.exercise("release-native", markers - {marker}), 1)
         self.assertEqual(self.exercise("release-native", markers), 0)

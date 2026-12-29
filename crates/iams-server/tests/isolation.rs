@@ -6472,10 +6472,23 @@ fn scanner_loss_stops_service_and_restart_recreates_the_filter() {
     assert!(killed.success());
     assert!(!running.ended().success());
     gone(pid);
+    wait_for("scanner failure", || {
+        (site.count("system.stop", "failure") == 1).then_some(())
+    });
     let fresh = site.start();
-    assert_ne!(fresh.process("iams-scanner"), pid);
+    let second = fresh.process("iams-scanner");
+    assert_ne!(second, pid);
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &second.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
     site.sign_in(PASSWORD, None).unwrap();
     fresh.stop();
+    assert_eq!(site.count("system.stop", "failure"), 1);
+    assert_eq!(site.count("system.stop", "success"), 1);
     iams_core::conformance::observed("scanner-restart");
 }
 

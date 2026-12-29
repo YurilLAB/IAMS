@@ -10,7 +10,7 @@ import tempfile
 import time
 
 SCANNER = {"scanner-both-paths", "scanner-restart"}
-BASIC = {"scanner-process", "password-js", "scim-lifecycle", "five-voters", "http-methods"}
+BASIC = {"scanner-process", "scanner-service-stop", "password-js", "scim-lifecycle", "five-voters", "http-methods"}
 LOCAL = SCANNER | BASIC
 QUORUM = {
     "five-voters", "pg-ordering", "pg-live-grants", "pg-grant-routes", "pg-issuer",
@@ -18,7 +18,7 @@ QUORUM = {
     "pg-evidence-session", "pg-grant-publication", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
 }
 STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations"}
-RELEASE = {"scanner-process", "five-voters", "release-scanner", "release-voters"}
+RELEASE = {"scanner-process", "scanner-service-stop", "five-voters", "release-scanner", "release-voters"}
 LANDLOCK = {"landlock-files", "landlock-tcp"}
 OPTIONAL = {
     "workspace": LANDLOCK | {"landlock-services"},

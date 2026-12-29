@@ -17,7 +17,7 @@ A green run on an earlier head says nothing about a later one.
 | tests on PostgreSQL | Exercise the complete store, OIDC and server suites including the process fixture against PostgreSQL 16 |
 | PostgreSQL keeper processes and privileged isolation | Independently verify the database version, store and restricted role, repeat the scanner and process fixtures with the optimized executable and run Linux isolation with elevated privileges |
 | Rust line coverage | Measure library and binary tests, discovered integration suites and the quorum driver with an independent PostgreSQL 16 service |
-| systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
+| systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss, verify clean group shutdown and test encrypted credentials |
 | static build | Test the workspace natively on x86-64 and ARM64 under musl, exercise the optimized scanner and voters, check hardware and exercise it in older distribution containers |
 | fuzzing | Check the separate lockfile, enumerate all registered targets and use their seed corpora |
 | dependency audit | Fetch and audit both lockfiles against the same advisory database |

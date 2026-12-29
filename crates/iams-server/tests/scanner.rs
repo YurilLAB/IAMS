@@ -152,3 +152,34 @@ fn unsolicited_responses_never_enter_the_next_exchange() {
     assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
     assert!(!filter.child.wait().unwrap().success());
 }
+
+/// With systemd's normal KillMode=control-group the scanner can be
+/// signalled before the HTTP process finishes its last request.
+#[test]
+fn a_service_stop_allows_the_scanner_to_finish_until_the_front_closes() {
+    use rustix::process::{Pid, Signal, kill_process};
+    for supervised in [false, true] {
+        let mut filter = Filter::launch(supervised);
+        if supervised {
+            assert_eq!(filter.report.recv(&mut [0; 10]).unwrap(), 1);
+        }
+        let pid = Pid::from_child(&filter.child);
+        for (number, signal) in [(0, Signal::TERM), (1, Signal::INT), (2, Signal::HUP)] {
+            // The worker has relayed this request and is waiting for its
+            // reply. Its parent is still serving application traffic.
+            filter.accept(number);
+            kill_process(pid, signal).unwrap();
+            let reply = frame(number, b"{\"Ok\":null}");
+            filter.porter.write_all(&reply).unwrap();
+            let mut received = vec![0; reply.len()];
+            filter.client.read_exact(&mut received).unwrap();
+            assert_eq!(received, reply);
+            // Signals between frames must also leave the filter ready.
+            kill_process(pid, signal).unwrap();
+        }
+        filter.client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(filter.porter.read(&mut [0; 1]).unwrap(), 0);
+        assert!(filter.child.wait().unwrap().success());
+    }
+    iams_core::conformance::observed("scanner-service-stop");
+}

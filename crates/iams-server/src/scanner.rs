@@ -227,6 +227,9 @@ pub fn run(supervised: bool) -> io::Result<()> {
     let status = Arc::new(UnixDatagram::from(
         io::stderr().as_fd().try_clone_to_owned()?,
     ));
+    // Service managers signal the entire group. Like the keeper and Porter,
+    // finish in-flight requests until the server closes its channel.
+    crate::keeper::ignore_signals().map_err(|_| reject())?;
     let _ = rustix::thread::set_name(c"iams-scanner");
     let limits = confine::confine(&confine::Needs::of_keeper()).map_err(|_| reject())?;
     if !limits.gaps().is_empty() {
@@ -261,7 +264,7 @@ pub fn run(supervised: bool) -> io::Result<()> {
                 PollFd::new(&front, PollFlags::IN),
                 PollFd::new(&porter, PollFlags::IN),
             ];
-            poll(&mut fds, None)?;
+            rustix::io::retry_on_intr(|| poll(&mut fds, None))?;
             let back = fds[1].revents();
             if back.intersects(PollFlags::HUP | PollFlags::ERR) {
                 return Ok(());
@@ -272,7 +275,7 @@ pub fn run(supervised: bool) -> io::Result<()> {
             }
         }
         let mut first = [0];
-        if front.read(&mut first)? == 0 {
+        if rustix::io::retry_on_intr(|| rustix::io::read(&front, &mut first[..]))? == 0 {
             return Ok(());
         }
         timer.send(number).map_err(|_| reject())?;

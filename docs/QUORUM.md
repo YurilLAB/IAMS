@@ -191,6 +191,9 @@ keeper_quorum = false
    through the intended entry point. A live process proves neither operator
    authorization nor a successful decision. On scanner loss the service stops.
    Investigate the cause and alarms before restarting. Never connect around it.
+   During normal shutdown, signal the service. Its private processes ignore
+   TERM, INT and HUP so the server can finish pending work and hang up. The
+   scanner's per-request deadline still applies.
 3. The scanner accepts the local v1 encoder only. Different field order, unusual
    escaping, depth above 24, more than 32,768 structural tokens, long strings
    or out-of-bounds frames can terminate a connection. Test large accounts and
