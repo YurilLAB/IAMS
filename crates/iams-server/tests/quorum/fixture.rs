@@ -652,7 +652,9 @@ pub fn run() {
         &keys,
         sha256(signer.public.to_bytes()),
         &order_key,
-        14, // Exercise a real lease expiry before the grant proposal expires.
+        // It has to run out before the grant proposal does, which is after 30 seconds. All that
+        // needs it takes up to 10 seconds, and on a slow machine 15.
+        20,
     ));
     refuse_bad_provisioning(dir.path(), &site, &keys[0]);
     let mut second = site.access.clone();
@@ -736,7 +738,7 @@ pub fn run() {
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(32),
+                Duration::from_secs(45),
                 ordering::exercise(&url, &site, &decisions, &keys, signer, second, order_key),
             )
             .await

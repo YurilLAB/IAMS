@@ -2,7 +2,7 @@
 //! the disposable test installation and observes state, never handles HTTP.
 use super::*;
 use crate::common::{self, PASSWORD, Resp, flow_cookie, form, hidden_pending};
-use axum::http::{StatusCode, header};
+use axum::http::{Response, StatusCode, header};
 use iams_audit::{Outline, verify_jsonl};
 use iams_crypto::{hash::pkce_s256, jwt};
 use iams_mfa::totp;
@@ -28,9 +28,45 @@ struct Browser {
 }
 
 impl Browser {
+    /// Everybody in here has the same address, and some programs are fast. Whoever hears that
+    /// this was too much for now tries again, as others would. Nothing has been done until then.
+    fn patiently(
+        send: impl Fn() -> Result<Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Response<ureq::Body>, ureq::Error> {
+        for _ in 0..40 {
+            let answer = send();
+            let is_too_much = |r: &Response<_>| r.status() == StatusCode::TOO_MANY_REQUESTS;
+            if !answer.as_ref().is_ok_and(is_too_much) {
+                return answer;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        send()
+    }
+
     fn request(&self, path: &str, body: Option<String>, cookie: Option<&str>) -> Resp {
+        let response = Self::patiently(|| self.once(path, body.as_deref(), cookie)).unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body
+            .into_with_config()
+            .limit(128 * 1024)
+            .read_to_string()
+            .unwrap();
+        Resp {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        }
+    }
+
+    fn once(
+        &self,
+        path: &str,
+        body: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Result<Response<ureq::Body>, ureq::Error> {
         let url = format!("{}{path}", self.issuer);
-        let response = if let Some(form) = body {
+        if let Some(form) = body {
             let mut req = self
                 .http
                 .post(&url)
@@ -51,18 +87,6 @@ impl Browser {
                 req = req.header("Cookie", cookie);
             }
             req.call()
-        }
-        .unwrap();
-        let (parts, body) = response.into_parts();
-        let body = body
-            .into_with_config()
-            .limit(128 * 1024)
-            .read_to_string()
-            .unwrap();
-        Resp {
-            status: parts.status,
-            headers: parts.headers,
-            body,
         }
     }
 
@@ -182,12 +206,7 @@ impl Browser {
                 ("password", "x"),
             ]);
             // It may hang up before it has read all of that.
-            let url = format!("{}/login", self.issuer);
-            let sent = self
-                .http
-                .post(&url)
-                .content_type("application/x-www-form-urlencoded");
-            sent.send(form.as_bytes()).map(|r| r.status())
+            Self::patiently(|| self.once("/login", Some(&form), None)).map(|r| r.status())
         };
         let refused = long(33_000);
         assert!(refused.is_err() || refused.is_ok_and(|s| s == StatusCode::PAYLOAD_TOO_LARGE));
@@ -195,25 +214,25 @@ impl Browser {
         // The secret of another application, by mistake.
         let secret = iams_crypto::issued::Kind::ClientSecret.generate();
         let url = format!("{}/token", self.issuer);
-        let proof = self.device.proof("POST", &url, None, SystemClock.now());
-        for (proof, error) in [
-            (Some(proof), "invalid_client"),
-            (None, "invalid_dpop_proof"),
-        ] {
-            let mut req = self
-                .http
-                .post(&url)
-                .header("Content-Type", "application/x-www-form-urlencoded");
-            if let Some(proof) = proof {
-                req = req.header("DPoP", proof);
-            }
-            let form = form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", "x"),
-                ("client_id", "portal"),
-                ("client_secret", &secret),
-            ]);
-            let answer = req.send(form.as_bytes()).unwrap();
+        let form = form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", "x"),
+            ("client_id", "portal"),
+            ("client_secret", &secret),
+        ]);
+        for (has_key, error) in [(true, "invalid_client"), (false, "invalid_dpop_proof")] {
+            let send = || {
+                let mut req = self
+                    .http
+                    .post(&url)
+                    .header("Content-Type", "application/x-www-form-urlencoded");
+                if has_key {
+                    let proof = self.device.proof("POST", &url, None, SystemClock.now());
+                    req = req.header("DPoP", proof);
+                }
+                req.send(form.as_bytes())
+            };
+            let answer = Self::patiently(send).unwrap();
             assert!(answer.status().is_client_error());
             let body = answer.into_body().read_to_string().unwrap();
             assert!(body.contains(error), "{body}");

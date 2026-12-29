@@ -137,7 +137,7 @@ pub(super) async fn bootstrap(order: &Order, site: &Site, started: &[Ready; 5]) 
 // the test. The expiry margin is part of what is exercised here.
 async fn after_lease(until: u64) {
     let left = until.saturating_sub(SystemClock.now());
-    assert!(left <= 18);
+    assert!(left <= 22);
     if left > 0 {
         tokio::time::sleep(Duration::from_secs(left)).await;
     }
