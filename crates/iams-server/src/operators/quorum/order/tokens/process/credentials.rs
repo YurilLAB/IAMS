@@ -147,7 +147,14 @@ fn serve(pin: &str, endpoint: Option<UnixStream>) -> io::Result<()> {
     let window = plan.lease.issued..plan.lease.until;
     let alarms = Arc::new(AtomicU64::new(0));
     let porter = if let Some(writer) = endpoint {
-        let service = rt.block_on(Reader::open(plan, view, pool, writer, exit.try_clone()?))?;
+        let service = rt.block_on(Reader::open(
+            plan,
+            view,
+            pool,
+            writer,
+            exit.try_clone()?,
+            alarms.clone(),
+        ))?;
         Porter::Read(Box::new(service))
     } else {
         let mut writer =

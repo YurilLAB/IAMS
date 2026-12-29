@@ -19,9 +19,10 @@ shared revocation applies to the test session projection.
 
 The [OIDC fixture](QUORUM-OIDC.md) checks the complete bundle at code
 release, external JWT signing and credential insertion. Its confined token
-orderer connects to the signer and a PostgreSQL decision register. A separate
-Porter has its own scanner and a different PostgreSQL login for storing only
-the authorized credentials. Both fixtures use real confined processes on one
+orderer connects to the signer and a PostgreSQL decision register. A private
+evidence Porter handles internal reads, attempts and one-way consumption.
+Credential writes cross a second scanner into the credential Porter. Each
+of the three workers has a different PostgreSQL login. Both fixtures use real confined processes on one
 host. Production HTTP routes remain disconnected from the experiment.
 See the [decision record](QUORUM.md) and [diagram source](quorum.dot).
 

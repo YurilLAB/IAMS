@@ -244,6 +244,13 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     } = realm(url, pool, &schema, schedule.clone(), split).await;
     let mut expected = state(pool, &schema).await;
     assert_eq!(expected.issued, 0);
+    let direct = matches!(fail, Failure::DirectLocal | Failure::DirectSplit);
+    if direct {
+        screened::verify_scope(&t).await;
+        let status = reader.status().unwrap();
+        assert_eq!((status.refused, status.alarms), (4, 4));
+        assert_eq!(state(pool, &schema).await, expected);
+    }
     let app = App::new(Algorithm::EdDSA);
     let proof = || app.proof("POST", &format!("{ISSUER}/token"), None, t.clock.now());
     let flow = start_flow(&t, "openid offline_access").await;
@@ -266,6 +273,16 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         refused(&second)
     } else {
         assert_eq!(second.status, StatusCode::SEE_OTHER);
+        if direct {
+            let user = t
+                .store
+                .user_by_username(t.tenant, "bob")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(user.attempts.failed_logins, 0);
+            assert_eq!(user.attempts.pending_attempts, 0);
+        }
         expected.issued += 1;
         expected.codes += 1;
         screened::confirm_code(&t, pool, &schema).await;
@@ -373,7 +390,10 @@ pub(super) async fn exercise(url: &str) {
         "PostgreSQL OIDC confined orderer and screened credential Porter rejected stale plans and unrelated work"
     );
     println!("PostgreSQL OIDC direct verifier passed on local and split entry points");
-    println!("PostgreSQL OIDC ordering and credential roles cannot replace each other");
+    println!("PostgreSQL OIDC evidence, ordering and credential roles cannot replace each other");
+    println!(
+        "PostgreSQL OIDC scoped evidence, wrong password and TOTP recovery passed on both entry points"
+    );
     println!(
         "PostgreSQL OIDC: MFA code, DPoP exchange and rotation, independent JWT signer and blocked releases passed"
     );

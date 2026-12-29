@@ -4,6 +4,42 @@
 use super::*;
 use iams_core::model::{AuthCode, RefreshToken};
 
+/// The verification channel serves exactly one account and never exposes
+/// general Store access. These refusals must leave the existing login limits
+/// intact, and the ordinary failed-password path must still work.
+pub(super) async fn verify_scope(t: &T) {
+    use crate::common::{start_flow, submit_password};
+    use iams_core::{model::Browser, policy::LockoutPolicy};
+
+    let account = || t.store.user_by_username(t.tenant, "bob");
+    let before = account().await.unwrap().unwrap();
+    assert!(t.store.user(UserId::generate()).await.is_err());
+    assert!(t.store.role_by_name(t.tenant, "admin").await.is_err());
+    assert!(t.store.update_user(before.clone()).await.is_err());
+    let different = LockoutPolicy {
+        max_failures: 99,
+        ..Default::default()
+    };
+    assert!(
+        t.store
+            .reserve_login_attempt(before.id, Browser::New, t.clock.now(), &different)
+            .await
+            .is_err()
+    );
+    assert!(account().await.unwrap().unwrap() == before);
+    let flow = start_flow(t, "openid offline_access").await;
+    let wrong = submit_password(t, &flow, "bob", "synthetic incorrect password").await;
+    assert_eq!(wrong.status, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(wrong.body.contains("Incorrect username or password."));
+    let after = account().await.unwrap().unwrap();
+    assert_eq!(
+        after.attempts.failed_logins,
+        before.attempts.failed_logins + 1
+    );
+    assert_eq!(after.attempts.pending_attempts, 0);
+    assert!(before.known_attempts == after.known_attempts && before.roles == after.roles);
+}
+
 pub(super) async fn confirm_code(t: &T, pool: &PgPool, schema: &str) {
     let row = query(&format!(
         "SELECT data FROM {schema}.auth_codes WHERE NOT used"

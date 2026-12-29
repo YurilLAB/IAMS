@@ -35,12 +35,15 @@ independent connections. It trusts the original credential verifier for
 factors, device possession and user intent. Voters rely on a second
 attestation for live account, client and credential state. The application
 has a verification-only JWT key. The token orderer holds its own signing
-key and the key for encrypted retries. The credential Porter has neither. Each
-receives its restricted database password on a private control socket and
-connects before confinement. The credential scanner starts before that
-password arrives. Each transaction verifies the database grants, signed
-state and lease window. The test supervisor can administer the database and
-the evidence adapter. Independent custody and safe restoration still need
+key and the key for encrypted retries. Neither Porter has these keys.
+The authentication Porter can inspect private records for the pinned
+subject and consume credentials. Only the credential Porter can insert
+approved successors. Both workers start their own scanner before receiving
+a restricted database password. The authority needs exclusive custody of
+the authentication channel. Exposing it would disclose internal records
+and permit denial of service. Signed records, the role checks, invoker
+triggers and lease fence all depend on trusted database administration.
+The test supervisor controls that administration and worker startup. Independent custody and safe restoration still need
 deployment controls. Access tokens still depend on one
 issuer, one signer, a correct enrollment and trustworthy serialization.
 An intercepted JWT remains subject to the existing DPoP checks. Session

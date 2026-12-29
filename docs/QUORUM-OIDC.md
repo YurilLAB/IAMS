@@ -116,7 +116,12 @@ writes go to a second scanner, never to its own login.
 
 The reader can see sealed internal records. Its channel must stay inside
 the trusted authentication service. It cannot be exposed as a public
-account lookup endpoint. Its status counts dispatched and refused requests.
+account lookup endpoint. Its status counts dispatched and refused requests
+and alarms. A failure can be investigated without exposing the account,
+arguments or a session identifier. The tests reject reading a second user,
+role lookup, a signed no-op account write and a caller-supplied lockout
+rule. They then run a wrong password followed by successful MFA and check
+that the correct attempt counter is cleared.
 The supervisor still owns the disposable test database for setup,
 negative tests and verification.
 
@@ -146,7 +151,7 @@ those records covers a constant `guard` column for PostgreSQL row locks.
 
 The services check the schema owner, all three logins, memberships, grants,
 table ownership and column access inside their transactions. Additional
-direct privileges stop both. Protected refresh insertion does not prune
+direct privileges stop all three workers. Protected refresh insertion does not prune
 other records. Retention needs its own authorization. Ordinary deployments
 keep their existing insertion and pruning transaction.
 
@@ -170,9 +175,10 @@ orderer, run, client policy or signed account revision can invalidate the
 remaining family. Old credentials from another epoch require a new sign-in.
 The fixture has no production signer restore or result-retention service.
 
-Only the tested credential effects have these checks. Existing setup, factor
-enrollment, internal reads, attempt counters, pending login records, signed
-TOTP replay updates and other ordinary operations are outside this experiment.
+Only the tested credential effects have quorum checks. Evidence reads,
+lockout bookkeeping, pending state and TOTP replay updates stay on the
+narrow authentication channel. Setup and factor enrollment precede the
+first epoch. No arbitrary account change can use that channel.
 The fixture's test supervisor provisions disposable identities, a synthetic
 realm and a trusted owner database connection. It can administer all of them.
 This demonstrates process and protocol behavior on one host. Independence

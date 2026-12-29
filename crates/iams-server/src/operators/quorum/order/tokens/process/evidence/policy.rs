@@ -17,11 +17,11 @@ impl Reader {
             return false;
         }
         old.last_used_step = new.last_used_step;
-        before.attempts.pending_attempts = 0;
-        before.attempts.pending_since = None;
+        // Match the ordinary authority's transition after a valid code.
+        // In particular it forgives failures from this browser only.
+        before.record_successful_login(Browser::New, after.updated_at);
         before.card = after.card.clone();
         before.last_use = after.last_use.clone();
-        before.updated_at = after.updated_at;
         before == *after
     }
     pub(super) fn pending(&self, p: &PendingAuthorization) -> bool {

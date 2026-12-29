@@ -16,6 +16,7 @@ use iams_crypto::{KeyRing, SigningKey, random};
 use iams_oidc::authority::records::is_genuine;
 use iams_store_postgres::PostgresStore;
 use sqlx_core::query::query;
+use std::sync::Arc;
 
 pub(super) struct Reader {
     gate: Plan,
@@ -27,6 +28,7 @@ pub(super) struct Reader {
     writer: errands::Client,
     accepted: AtomicU64,
     refused: AtomicU64,
+    alarms: Arc<AtomicU64>,
 }
 impl Reader {
     pub(super) async fn open(
@@ -35,6 +37,7 @@ impl Reader {
         pool: PgPool,
         writer: UnixStream,
         exit: UnixStream,
+        alarms: Arc<AtomicU64>,
     ) -> io::Result<Self> {
         let subject = gate.subject.ok_or_else(invalid)?;
         let public =
@@ -69,6 +72,7 @@ impl Reader {
             pool,
             store,
             writer,
+            alarms,
             accepted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
         };
@@ -183,6 +187,7 @@ impl Reader {
 impl Errands for Reader {
     async fn run(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {
         if !crate::scanner::schema(name, json) || self.checks.allow(name, json).is_err() {
+            self.alarms.fetch_add(1, Ordering::Relaxed);
             self.refused.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -194,6 +199,7 @@ impl Errands for Reader {
             return Some(reply);
         }
         self.refused.fetch_add(1, Ordering::Relaxed);
+        self.alarms.fetch_add(1, Ordering::Relaxed);
         result(&Err::<(), _>(StoreError::Invalid(
             "unsupported login evidence".into(),
         )))
