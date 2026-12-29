@@ -28,6 +28,8 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod grant;
+
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, PipeWriter};

@@ -11,6 +11,7 @@ use iams_server::operators::quorum::holds::{Holds, Session};
 use iams_server::{
     errands,
     operators::quorum::{Notice, order as approval},
+    porter::grant::{Executor, GrantPorter},
 };
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use sqlx_core::{error::Error, query::query, row::Row, types::Json};
@@ -76,35 +77,31 @@ impl Order {
     }
 }
 
-// A restricted test endpoint. Votes arrive out of band. Only the typed
-// update_user frame goes through the production scanner and errand server.
+// Only the in-process ordering adapter belongs to the fixture.
 struct Endpoint {
     order: Arc<Order>,
-    view: View,
-    request: Request,
-    votes: Vec<Vote>,
-    expected: User,
     outcome: std::sync::Mutex<Option<Outcome>>,
+    alarms: std::sync::Mutex<Vec<&'static str>>,
 }
-
 #[async_trait::async_trait]
-impl errands::Errands for Endpoint {
-    async fn run(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {
-        let outcome = if name == "update_user"
-            && errands::arguments::<(User,)>(json).is_some_and(|(user,)| user == self.expected)
-        {
-            self.order
-                .commit(&self.view, &self.request, &self.votes)
-                .await
-        } else {
-            Outcome::Denied
-        };
-        let answer: Result<(), iams_core::StoreError> = match outcome {
-            Outcome::Denied => Err(iams_core::StoreError::Invalid("not approved".into())),
-            _ => Ok(()),
-        };
-        *self.outcome.lock().unwrap() = Some(outcome);
-        errands::result(&answer)
+impl Executor for Endpoint {
+    async fn commit(
+        &self,
+        view: &View,
+        r: &Request,
+        votes: &[Vote],
+    ) -> Result<approval::ResultOfGrant, approval::Unavailable> {
+        use approval::ResultOfGrant::*;
+        let result = self.order.service().commit(view, r, votes).await?;
+        *self.outcome.lock().unwrap() = Some(match &result {
+            Denied => Outcome::Denied,
+            Committed(_) => Outcome::Committed,
+            Recorded(_) => Outcome::Recorded,
+        });
+        Ok(result)
+    }
+    fn alarm(&self, reason: &'static str) {
+        self.alarms.lock().unwrap().push(reason);
     }
 }
 
@@ -173,18 +170,28 @@ async fn screened(
     intended.give_role(r.proposal.grant.role, None);
     let endpoint = Arc::new(Endpoint {
         order: order.clone(),
-        view: view.clone(),
-        request: r.clone(),
-        votes: votes.to_vec(),
-        expected: intended.clone(),
         outcome: Default::default(),
+        alarms: Default::default(),
     });
-    let task = tokio::spawn(errands::serve(socket(back), endpoint.clone()));
+    let porter = Arc::new(GrantPorter::new(
+        endpoint.clone(),
+        view.clone(),
+        r.clone(),
+        votes.to_vec(),
+    ));
+    let task = tokio::spawn(errands::serve(socket(back), porter));
     let mut changed = intended.clone();
     changed.email = Some("not-approved@example.invalid".into());
     assert!(client.update_user(changed).await.is_err());
+    assert_eq!(*endpoint.alarms.lock().unwrap(), ["different grant"]);
+    assert!(endpoint.outcome.lock().unwrap().is_none());
     let answer = client.update_user(intended).await;
-    let outcome = endpoint.outcome.lock().unwrap().take().unwrap();
+    let outcome = endpoint
+        .outcome
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or(Outcome::Denied);
     assert_eq!(answer.is_err(), outcome == Outcome::Denied);
     drop(client);
     task.await.unwrap().unwrap();
@@ -202,6 +209,7 @@ pub(super) async fn exercise(
     key: iams_crypto::SigningKey,
 ) {
     let votes = &decisions.grants;
+    refuse_an_unauthenticated_result(site, votes).await;
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
     let opts = PostgresOptions {
         schema: Some(schema.clone()),
@@ -404,5 +412,48 @@ pub(super) async fn exercise(
         .unwrap();
     println!(
         "PostgreSQL role grant, independent signature check, conflicting bundles and retry passed"
+    );
+}
+
+async fn refuse_an_unauthenticated_result(site: &Site, votes: &[Vote]) {
+    use errands::Errands;
+    struct Untrusted(std::sync::Mutex<Vec<&'static str>>);
+    #[async_trait::async_trait]
+    impl Executor for Untrusted {
+        async fn commit(
+            &self,
+            _: &View,
+            r: &Request,
+            _: &[Vote],
+        ) -> Result<approval::ResultOfGrant, approval::Unavailable> {
+            Ok(approval::ResultOfGrant::Committed(Receipt {
+                digest: r.proposal.ballot().digest,
+                at: SystemClock.now(),
+                challenge: [0; 32],
+                card: Some([1; 32]),
+                signature: vec![0; 64],
+            }))
+        }
+        fn alarm(&self, reason: &'static str) {
+            self.0.lock().unwrap().push(reason)
+        }
+    }
+    let bad = Arc::new(Untrusted(Default::default()));
+    let porter = GrantPorter::new(
+        bad.clone(),
+        site.view.clone(),
+        site.request.clone(),
+        votes.to_vec(),
+    );
+    assert!(porter.run("ping", b"null").await.is_none());
+    let mut update = site.user.clone();
+    update.give_role(site.role.id, None);
+    let json = serde_json::to_vec(&(update,)).unwrap();
+    let answer = porter.run("update_user", &json).await.unwrap();
+    let outcome = serde_json::from_slice::<Result<(), iams_core::StoreError>>(&answer).unwrap();
+    assert!(outcome.is_err());
+    assert_eq!(
+        *bad.0.lock().unwrap(),
+        ["unexpected grant errand", "invalid grant receipt"]
     );
 }

@@ -289,6 +289,21 @@ impl View {
     pub fn permits(&self, r: &Request, votes: &[Vote], now: u64) -> bool {
         self.accepts(r, now) && self.roster.approves(r.proposal.ballot(), votes, now)
     }
+    #[cfg(target_os = "linux")]
+    /// Compare the complete candidate, including fields outside the role
+    /// list. Store update calls carry the original concurrency version.
+    pub(crate) fn exact(&self, candidate: &User) -> bool {
+        if candidate.version != self.grant.revision {
+            return false;
+        }
+        let Some(version) = candidate.version.checked_add(1) else {
+            return false;
+        };
+        let mut after = candidate.clone();
+        after.version = version;
+        fingerprint(&after) == Some(self.grant.after)
+    }
+
     /// Recheck the orderer's committed selection as well as the proposal at
     /// the signing boundary. Never use the coordinator's view as trusted state.
     pub fn release(
