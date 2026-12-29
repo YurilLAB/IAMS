@@ -115,7 +115,7 @@ The application cannot submit its own receipt or vote count.
 
 ### Separate PostgreSQL privileges
 
-The test owner provisions two temporary, non-inheriting logins. The
+The test owner provisions three temporary, non-inheriting logins. The
 orderer can append a release and update its reservation, completion and
 encrypted result. It cannot insert a code or refresh token, mark a decision
 applied or change membership. The storage login can inspect the public
@@ -130,6 +130,16 @@ table ownership and column access inside their transactions. Additional
 direct privileges stop both. Protected refresh insertion does not prune
 other records. Retention needs its own authorization. Ordinary deployments
 keep their existing insertion and pruning transaction.
+
+The evidence login can read the client and account, maintain pending state
+and consume an existing code or refresh token. It cannot insert credentials
+or read or change the decision register. The owner installs the invoker
+[trigger body](../crates/iams-server/src/operators/quorum/order/rights/evidence.sql)
+in the isolated schema. It permits only one-way consumption, and compares
+the complete user row except explicit authentication bookkeeping. Each login
+checks trigger ownership, code, flags, target and search path. Disabling a
+trigger stops all three. A trusted database administrator can still undo
+these controls. Never install the guards on an existing general IAMS schema.
 
 ## Limits and recovery
 

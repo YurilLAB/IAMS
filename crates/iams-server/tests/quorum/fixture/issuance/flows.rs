@@ -345,6 +345,12 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--direct") {
+        scenario(url, &pool, Failure::DirectLocal).await;
+        pool.close().await;
+        println!("PostgreSQL OIDC direct verifier passed on the local entry point");
+        return;
+    }
     for fail in [
         Failure::Refresh,
         Failure::Login,
