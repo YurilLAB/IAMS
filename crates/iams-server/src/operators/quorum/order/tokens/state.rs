@@ -7,23 +7,20 @@ use iams_core::model::{AuthCode, OAuthClient, RefreshToken};
 use iams_crypto::b64;
 
 pub(super) async fn current(
-    order: &TokenOrder<'_>,
+    pool: &PgPool,
+    schema: &str,
+    view: &Issuance,
     a: &Attestation,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-    let view = order.view;
     if !view.verified(a, SystemClock.now()) {
         return Ok(None);
     }
     let p = &a.statement;
-    let mut tx = epoch::transaction(order.pool, order.schema).await?;
+    let mut tx = epoch::transaction(pool, schema).await?;
     let Some((domain, ops)) = epoch::pinned(&mut tx, p.issued, p.expires).await? else {
         return Ok(None);
     };
-    if domain != view.domain
-        || ops != view.operators
-        || order.key.verifying_key().to_bytes() != domain.ordering
-        || sha256(order.signer.public().to_bytes()) != domain.executor
-    {
+    if domain != view.domain || ops != view.operators {
         return Ok(None);
     }
     let row = query(
@@ -75,20 +72,17 @@ async fn previous(
         Flow::Redeem(pair) | Flow::Refresh(pair) => pair,
     };
     let row = query(
-        "SELECT evidence,completion FROM releases
-        WHERE output=$1 AND completion IS NOT NULL FOR SHARE",
+        "SELECT evidence,votes,completion FROM releases
+        WHERE output=$1 AND applied AND completion IS NOT NULL FOR SHARE",
     )
     .bind(p.input.as_slice())
     .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else { return Ok(false) };
-    let e = row.try_get::<Json<Evidence>, _>("evidence")?.0;
-    let completed = row.try_get::<Json<Ordered>, _>("completion")?.0;
-    let old = e.statement();
+    let proof = Proof::read(&row)?;
+    let old = proof.statement();
     let now = SystemClock.now();
-    if !completed.authentic(&view.domain, old)
-        || completed.result.is_none()
-        || old.output != p.input
+    if old.output != p.input
         || old.subject != p.subject
         || old.tenant != p.tenant
         || old.client != p.client
@@ -96,25 +90,18 @@ async fn previous(
         || old.methods != p.methods
         || old.card != p.card
         || old.valid_until <= now
-        || completed.at > p.issued
+        || old.revision != p.revision
     {
         return Ok(false);
     }
     let source = b64::encode(p.input);
     match (old.flow, p.flow) {
-        (
-            Flow::Login {
-                redirect,
-                pkce,
-                nonce,
-            },
-            Flow::Redeem(_),
-        ) => {
-            let row=query("SELECT data FROM auth_codes WHERE code_hash=$1 AND used AND expires_at>$2 FOR SHARE")
-                .bind(&source).bind(now as i64).fetch_optional(&mut **tx).await?;
+        (Flow::Login { nonce, .. }, Flow::Redeem(_)) => {
+            let row=query("SELECT data FROM auth_codes WHERE code_hash=$1 AND used AND expires_at=$2 FOR SHARE")
+                .bind(&source).bind(old.valid_until as i64).fetch_optional(&mut **tx).await?;
             let Some(row) = row else { return Ok(false) };
             let code = row.try_get::<Json<AuthCode>, _>("data")?.0;
-            // A code replay might have ended the family before first issue.
+            // A replay may have ended the family before first issuance.
             let ended =
                 query("SELECT 1 FROM refresh_families WHERE family_id=$1 AND ended FOR SHARE")
                     .bind(&source)
@@ -123,48 +110,23 @@ async fn previous(
             Ok(ended.is_none()
                 && pair.nonce == nonce
                 && pair.family == p.input
-                && code.code_hash == source
-                && code.user_id == p.subject
-                && code.tenant_id == p.tenant
-                && code.client_id == view.policy.client
-                && code.auth_time == p.authenticated
-                && code.amr == p.methods
-                && code.scopes == p.scopes
                 && old.scopes == p.scopes
-                && code.expires_at > now
-                && sha256(code.grant.as_bytes()) == old.sealed
-                && sha256(code.redirect_uri.as_bytes()) == redirect
-                && sha256(code.code_challenge.as_bytes()) == pkce
-                && code.nonce.map(|n| sha256(n.as_bytes())) == nonce)
+                && proof.prior(view, Entry::Code(&code), p.issued))
         }
         (Flow::Redeem(prior) | Flow::Refresh(prior), Flow::Refresh(_)) => {
-            let row = query(
-                "SELECT t.data FROM refresh_tokens t JOIN refresh_families f USING(family_id)
+            let row=query("SELECT t.data FROM refresh_tokens t JOIN refresh_families f USING(family_id)
                 WHERE t.token_hash=$1 AND t.consumed AND NOT t.revoked AND NOT f.ended
-                AND t.expires_at>$2 FOR SHARE OF t,f",
-            )
-            .bind(&source)
-            .bind(now as i64)
-            .fetch_optional(&mut **tx)
-            .await?;
+                AND t.family_id=$2 AND t.user_id=$3 AND t.expires_at=$4 AND f.mark=$5 FOR SHARE OF t,f")
+                .bind(&source).bind(b64::encode(prior.family)).bind(old.subject.0)
+                .bind(old.valid_until as i64).bind(b64::encode(prior.series)).fetch_optional(&mut **tx).await?;
             let Some(row) = row else { return Ok(false) };
             let token = row.try_get::<Json<RefreshToken>, _>("data")?.0;
             Ok(prior.device == pair.device
                 && prior.family == pair.family
                 && prior.series == pair.series
-                && token.family_id == b64::encode(pair.family)
-                && token.mark == b64::encode(pair.series)
-                && token.token_hash == source
-                && token.user_id == p.subject
-                && token.tenant_id == p.tenant
-                && token.client_id == view.policy.client
-                && token.auth_time == p.authenticated
-                && token.amr == p.methods
-                && token.scopes == p.scopes
                 && old.scopes == p.scopes
-                && token.expires_at >= p.valid_until
                 && old.valid_until >= p.valid_until
-                && sha256(token.grant.as_bytes()) == old.sealed)
+                && proof.prior(view, Entry::Refresh(&token), p.issued))
         }
         _ => Ok(false),
     }

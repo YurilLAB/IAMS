@@ -28,6 +28,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod credentials;
 pub mod grant;
 
 use std::convert::Infallible;

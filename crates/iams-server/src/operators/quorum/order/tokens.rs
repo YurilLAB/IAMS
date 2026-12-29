@@ -2,12 +2,14 @@
 //! input. The orderer never waits for votes under a database lock. A bounded
 //! synchronous exchange with the exclusive signer occurs only after ordering.
 mod state;
+mod storage;
 use super::*;
 use crate::operators::quorum::issuer::{Evidence, Issuance};
 use iams_crypto::SealKey;
 use iams_oidc::authority::release::{
     Attestation, Authorized, Bodies, Digest, Flow, Ordered, Signed, Statement,
 };
+pub use storage::{Entry, Proof, Storage};
 use zeroize::Zeroizing;
 
 pub type Reservation<'a> = Box<dyn FnOnce(Digest) -> Option<Ordered> + Send + 'a>;
@@ -59,12 +61,23 @@ impl<'a> TokenOrder<'a> {
             signer,
         }
     }
+    async fn current(
+        &self,
+        a: &Attestation,
+    ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
+        if self.key.verifying_key().to_bytes() != self.view.domain.ordering
+            || sha256(self.signer.public().to_bytes()) != self.view.domain.executor
+        {
+            return Ok(None);
+        }
+        state::current(self.pool, self.schema, self.view, a).await
+    }
     /// Attest only to a statement that an independent credential verifier
     /// has signed and that the current database records still support.
     pub async fn prepare(&self, factors: Attestation) -> Result<Option<Evidence>, Unavailable> {
         for _ in 0..6 {
             let result = async {
-                let Some(tx) = state::current(self, &factors).await? else {
+                let Some(tx) = self.current(&factors).await? else {
                     return Ok(false);
                 };
                 tx.commit().await?;
@@ -108,7 +121,7 @@ impl<'a> TokenOrder<'a> {
         if !self.view.permits(e, votes, SystemClock.now()) || !self.view.exact(p, bodies) {
             return Ok(Phase::Denied);
         }
-        let Some(mut tx) = state::current(self, &e.factors).await? else {
+        let Some(mut tx) = self.current(&e.factors).await? else {
             return Ok(Phase::Denied);
         };
         let digest = p.ballot().digest;

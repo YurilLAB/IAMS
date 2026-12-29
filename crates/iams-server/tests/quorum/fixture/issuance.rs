@@ -10,7 +10,7 @@ use iams_oidc::authority::release::{
     Attestation, Authorized, Bodies, Digest, Ordered, Service, Signed,
 };
 use iams_server::operators::quorum::{
-    collect::{Collector, Stop},
+    collect::{Collector, Counts, Stop},
     issuer::{Evidence, Issuance, Policy},
     order::tokens::{TokenOrder, TokenSigner},
 };
@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 mod sign;
 pub(super) use sign::signer;
 mod flows;
+mod screened;
 
 #[derive(Debug, Copy, Clone)]
 enum Schedule {
@@ -133,7 +134,7 @@ impl Installation {
             "CREATE TABLE fence(singleton boolean PRIMARY KEY CHECK(singleton), epoch bigint NOT NULL REFERENCES epochs(epoch))",
             "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
             input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
-            evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,encrypted text)",
+            evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,encrypted text,applied boolean NOT NULL DEFAULT false)",
         ]{query(sql).execute(&mut *tx).await.unwrap();}
         let p = &self.provision;
         let id = p.initial.transition.id.as_slice();
@@ -156,7 +157,7 @@ impl Installation {
             .unwrap();
         tx.commit().await.unwrap();
     }
-    async fn serve(self, url: String, schema: String, mut rx: mpsc::Receiver<Job>) {
+    async fn serve(self, url: String, schema: String, mut rx: mpsc::Receiver<Job>) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = |i: usize| dir.path().join(i.to_string());
@@ -281,6 +282,7 @@ impl Installation {
             );
         }
         pool.close().await;
+        collector.counts()
     }
 }
 

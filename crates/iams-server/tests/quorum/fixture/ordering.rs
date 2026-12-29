@@ -138,17 +138,14 @@ async fn through_back(client: errands::Client) -> errands::Client {
     errands::Client::with_screening(ours, true, |_| {})
 }
 
-async fn screened(
+pub(super) type SessionTask = (tokio::task::JoinHandle<io::Result<()>>, Child);
+pub(super) async fn channel(
     split: bool,
-    order: &Arc<Order>,
-    view: &View,
-    r: &Request,
-    votes: &[Vote],
-    site: &Site,
-) -> Outcome {
+    porter: Arc<impl errands::Errands>,
+) -> (errands::Client, SessionTask) {
     let (front, input) = UnixStream::pair().unwrap();
     let (output, back) = UnixStream::pair().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_iams"))
+    let child = Command::new(env!("CARGO_BIN_EXE_iams"))
         .arg("scanner")
         .env_clear()
         .stdin(OwnedFd::from(input))
@@ -166,6 +163,18 @@ async fn screened(
     } else {
         client
     };
+    let task = tokio::spawn(errands::serve(socket(back), porter));
+    (client, (task, child))
+}
+
+async fn screened(
+    split: bool,
+    order: &Arc<Order>,
+    view: &View,
+    r: &Request,
+    votes: &[Vote],
+    site: &Site,
+) -> Outcome {
     let mut intended = site.user.clone();
     intended.give_role(r.proposal.grant.role, None);
     let endpoint = Arc::new(Endpoint {
@@ -179,7 +188,7 @@ async fn screened(
         r.clone(),
         votes.to_vec(),
     ));
-    let task = tokio::spawn(errands::serve(socket(back), porter));
+    let (client, (task, mut child)) = channel(split, porter).await;
     let mut changed = intended.clone();
     changed.email = Some("not-approved@example.invalid".into());
     assert!(client.update_user(changed).await.is_err());

@@ -1,3 +1,5 @@
+use super::super::ordering::SessionTask;
+use super::screened;
 use super::{
     Algorithm, App, Arc, Bridge, Clock, Context, ISSUER, Installation, KeyRing, Mutex, PgPool,
     Policy, REDIRECT, Row, Schedule, Signer, SigningKey, SystemClock, T, UserId, mpsc, query,
@@ -43,7 +45,13 @@ async fn realm(
     pool: &PgPool,
     schema: &str,
     schedule: Arc<Mutex<Schedule>>,
-) -> (T, Zeroizing<Vec<u8>>, std::thread::JoinHandle<()>) {
+    split: bool,
+) -> (
+    T,
+    Zeroizing<Vec<u8>>,
+    std::thread::JoinHandle<super::Counts>,
+    SessionTask,
+) {
     let raw = Arc::new(
         PostgresStore::connect(
             url,
@@ -79,6 +87,8 @@ async fn realm(
     };
     let install = Installation::new(signer, policy);
     install.register(pool, schema).await;
+    let (store, session) =
+        screened::attach(split, pool, schema, &install.view, &prior, &keys).await;
     let (tx, rx) = mpsc::channel(8);
     let bridge = Bridge {
         clock: prior.clock.clone(),
@@ -96,7 +106,7 @@ async fn realm(
         .unwrap();
     let setup = authority_of(&keys, &config, &prior.clock, &log);
     let t = instance_with(
-        (prior.raw, prior.clock, keys),
+        (store, prior.clock, keys),
         (prior.tenant, prior.secret),
         (prior.audit, log),
         config,
@@ -108,7 +118,7 @@ async fn realm(
     let url = url.to_owned();
     let schema = schema.to_owned();
     let worker = std::thread::spawn(move || runtime().block_on(install.serve(url, schema, rx)));
-    (t, secret, worker)
+    (t, secret, worker, session)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,11 +129,12 @@ struct State {
     results: i64,
 }
 async fn state(pool: &PgPool, schema: &str) -> State {
-    let row=query(&format!("SELECT (SELECT count(*) FROM {schema}.releases) AS issued,
+    let row=query(&format!("SELECT (SELECT count(*) FROM {schema}.releases) AS issued, (SELECT count(*) FROM {schema}.releases WHERE applied) AS applied,
       (SELECT count(*) FROM {schema}.auth_codes) AS codes,
       (SELECT count(*) FROM {schema}.refresh_tokens) AS refresh,
       (SELECT count(*) FROM {schema}.releases WHERE completion IS NOT NULL AND encrypted IS NOT NULL AND reservation IS NOT NULL) AS results"))
         .fetch_one(pool).await.unwrap();
+    assert_eq!(row.get::<i64, _>("applied"), row.get::<i64, _>("issued"));
     State {
         issued: row.get("issued"),
         codes: row.get("codes"),
@@ -179,7 +190,9 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let schema = format!("p{}", UserId::generate()).replace('-', "");
     let schedule = Arc::new(Mutex::new(Schedule::Reach(3)));
     let select = |s| *schedule.lock().unwrap() = s;
-    let (t, secret, worker) = realm(url, pool, &schema, schedule.clone()).await;
+    let split = matches!(fail, Failure::Login | Failure::Revoke);
+    let (t, secret, worker, (task, mut scanner)) =
+        realm(url, pool, &schema, schedule.clone(), split).await;
     let mut expected = state(pool, &schema).await;
     assert_eq!(expected.issued, 0);
     let app = App::new(Algorithm::EdDSA);
@@ -206,6 +219,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         assert_eq!(second.status, StatusCode::SEE_OTHER);
         expected.issued += 1;
         expected.codes += 1;
+        screened::confirm_code(&t, pool, &schema).await;
         assert_eq!(state(pool, &schema).await, expected);
         let mut exchange = exchange_request(&t, &flow, second.header(header::LOCATION));
         exchange
@@ -217,6 +231,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             refused(&pair)
         } else {
             let mut current = verify(&t, &pair);
+            screened::confirm_refresh(&t, pool, &schema).await;
             expected.issued += 1;
             expected.refresh += 1;
             expected.results += 1;
@@ -248,7 +263,21 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     }
     assert_eq!(state(pool, &schema).await, expected);
     drop(t);
-    worker.join().unwrap();
+    let counts = worker.join().unwrap();
+    let revoked = u64::from(fail == Failure::Revoke);
+    assert_eq!(counts.denied, 1 - revoked);
+    assert_eq!(counts.completed, expected.issued as u64 + revoked);
+    assert_eq!(
+        (counts.timed_out, counts.busy, counts.stale_replies),
+        (0, 0, 0)
+    );
+    assert_eq!(counts.peak, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(4), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(scanner.wait().unwrap().success());
     query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(pool)
         .await
@@ -262,7 +291,12 @@ pub(super) async fn exercise(url: &str) {
         Failure::Redeem,
         Failure::Revoke,
     ] {
-        scenario(url, &pool, fail).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(75),
+            scenario(url, &pool, fail),
+        )
+        .await
+        .unwrap();
     }
     pool.close().await;
     println!(
