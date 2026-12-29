@@ -83,6 +83,15 @@ enum Command {
         /// behind.
         #[arg(long, hide = true)]
         with_porter: bool,
+        /// Experimental grant-only backend. Requires a separate profile,
+        /// authenticated launch and inherited Linux supervisor channels.
+        #[arg(
+            long,
+            conflicts_with = "with_porter",
+            allow_hyphen_values = true,
+            value_name = "PLAN_PIN"
+        )]
+        quorum_grants: Option<String>,
     },
     /// The process that has the administrator console. The server starts it.
     #[command(hide = true)]
@@ -125,8 +134,9 @@ enum Command {
         /// Independently retained pin of the expected domain, including the epoch.
         #[arg(long, requires = "root", allow_hyphen_values = true)]
         domain: Option<String>,
-        /// Fresh supervisor challenge used when obtaining the lease.
-        #[arg(long, requires = "root", allow_hyphen_values = true)]
+        /// Fresh challenge for the membership lease or a supervised grant
+        /// readiness proof supplied on stdin with a grant profile (-c).
+        #[arg(long, allow_hyphen_values = true)]
         challenge: Option<String>,
     },
     /// Validate a configuration file and exit.
@@ -414,13 +424,6 @@ enum Command {
         file: PathBuf,
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
-    },
-    /// Confined, grant-only Porter and its mandatory request scanner.
-    #[cfg(target_os = "linux")]
-    #[command(hide = true)]
-    GrantPorter {
-        #[arg(long, allow_hyphen_values = true)]
-        pin: String,
     },
     /// Restricted grant worker for the independent ordering host.
     #[cfg(target_os = "linux")]
@@ -746,7 +749,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Serve {
             config,
             with_porter,
+            quorum_grants,
         } => {
+            if let Some(_pin) = quorum_grants {
+                #[cfg(target_os = "linux")]
+                return iams_server::porter::grant::process::run(&config, &_pin)
+                    .map_err(|_| "grant Porter stopped".into());
+                #[cfg(not(target_os = "linux"))]
+                return Err("supervised grants require Linux".into());
+            }
             let cfg = load(&config)?;
             let is_set = |name: &str| std::env::var(name).ok();
             let metrics = cfg.metrics.as_ref();
@@ -814,9 +825,6 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             println!("{key}");
             Ok(())
         }
-        #[cfg(target_os = "linux")]
-        Command::GrantPorter { pin } => iams_server::porter::grant::process::run(&pin)
-            .map_err(|_| "grant Porter stopped".into()),
         #[cfg(target_os = "linux")]
         Command::GrantOrderer { key, holds, pin } => {
             operators::quorum::order::process::run(&key, &holds, &pin)
@@ -1039,8 +1047,39 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             );
             Ok(())
         }
+        Command::QuorumStatus {
+            config,
+            challenge: Some(_challenge),
+            ..
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                use iams_server::porter::grant::process::Profile;
+                const INVALID: &str = "grant readiness proof rejected";
+                let profile = Profile::load(&config.ok_or(INVALID)?).map_err(|_| INVALID)?;
+                let (epoch, until) = profile
+                    .inspect(std::io::stdin().lock(), &_challenge, &SystemClock)
+                    .ok_or(INVALID)?;
+                println!(
+                    "scope=role_grant signer_and_orderer_verified=true active_epoch={epoch} eligible_voters=5 threshold=3 proof_until={until} reachability=unknown service_wide_enforcement=false"
+                );
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(config);
+                Err("supervised grants require Linux".into())
+            }
+        }
         Command::QuorumStatus { config, .. } => {
             let config = config.unwrap_or_else(|| "iams.toml".into());
+            #[cfg(target_os = "linux")]
+            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+                println!(
+                    "scope=role_grant profile_configured=true live_proof=false active_epoch=unknown eligible_voters=unknown scanner_required=true service_wide_enforcement=false"
+                );
+                return Ok(());
+            }
             let cfg = Config::load(&config).map_err(|_| "configuration rejected".to_string())?;
             let count = cfg.operators.as_ref().map_or(0, |ops| ops.keepers().len());
             println!(
@@ -1050,6 +1089,13 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         Command::CheckConfig { config } => {
+            #[cfg(target_os = "linux")]
+            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+                println!(
+                    "valid supervised grant profile, requires an independent launcher and live proofs"
+                );
+                return Ok(());
+            }
             let cfg = load(&config)?;
             println!(
                 "ok: issuer {} with {} tenant(s)",

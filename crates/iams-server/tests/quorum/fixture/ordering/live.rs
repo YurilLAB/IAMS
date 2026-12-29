@@ -30,19 +30,88 @@ impl Gateway {
         bad.lease.challenge[0] ^= 1;
         let (collector, _other) = UnixStream::pair().unwrap();
         let (orderer, _worker) = UnixStream::pair().unwrap();
-        assert!(Supervisor::launch(Self::binary(), &bad, collector, orderer).is_err());
+        assert!(
+            Supervisor::launch(Self::binary(), &worker.profile, &bad, collector, orderer).is_err()
+        );
         let mut stale = Self::plan(site, worker);
         stale.startup[0] ^= 1;
         let (collector, _other) = UnixStream::pair().unwrap();
         assert!(
             Supervisor::launch(
                 Self::binary(),
+                &worker.profile,
                 &stale,
                 collector,
                 worker.app.try_clone().unwrap()
             )
             .is_err()
         );
+        // Even a matching local file and plan cannot counterfeit the
+        // independent worker's activation checkpoint.
+        let path = worker.profile.with_file_name("restored.toml");
+        std::fs::write(&path, worker::Worker::config(site, stale.startup)).unwrap();
+        let (collector, _other) = UnixStream::pair().unwrap();
+        assert!(
+            Supervisor::launch(
+                Self::binary(),
+                &path,
+                &stale,
+                collector,
+                worker.app.try_clone().unwrap()
+            )
+            .is_err()
+        );
+        let run = |action: &str| {
+            Command::new(Self::binary())
+                .env_clear()
+                .args([action, "--config"])
+                .arg(&worker.profile)
+                .output()
+                .unwrap()
+        };
+        assert!(run("check-config").status.success());
+        let cold = run("quorum-status");
+        assert!(cold.status.success());
+        assert!(
+            String::from_utf8(cold.stdout)
+                .unwrap()
+                .contains("live_proof=false")
+        );
+        assert!(!run("serve").status.success());
+    }
+    fn status(worker: &worker::Worker, nonce: [u8; 32], proof: &impl Serialize) {
+        let bytes = serde_json::to_vec(proof).unwrap();
+        let check = |nonce: [u8; 32], input: &[u8]| {
+            let mut child = Command::new(Self::binary())
+                .env_clear()
+                .args(["quorum-status", "--config"])
+                .arg(&worker.profile)
+                .arg(format!("--challenge={}", b64::encode(nonce)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let verified = check(nonce, &bytes);
+        assert!(verified.status.success() && verified.stderr.is_empty());
+        let text = String::from_utf8(verified.stdout).unwrap();
+        assert!(text.contains(
+            "signer_and_orderer_verified=true active_epoch=1 eligible_voters=5 threshold=3"
+        ));
+        assert!(text.contains("reachability=unknown service_wide_enforcement=false"));
+        assert!(!text.contains(&b64::encode(nonce)) && text.len() < 240);
+        for rejected in [
+            check([2; 32], &bytes),
+            check(nonce, b"{\"secret\":false}"),
+            check(nonce, &[b'x'; 4097]),
+        ] {
+            assert!(!rejected.status.success());
+            assert!(rejected.stdout.is_empty());
+            assert_eq!(rejected.stderr, b"error: grant readiness proof rejected\n");
+        }
     }
     fn check_shutdown(site: &Site, worker: &mut worker::Worker) {
         // A malformed frame ends at the scanner. A valid legacy ping
@@ -53,6 +122,7 @@ impl Gateway {
             let orderer = worker.app.try_clone().unwrap();
             let (mut supervisor, mut client) = Supervisor::launch(
                 Self::binary(),
+                &worker.profile,
                 &Self::plan(site, worker),
                 collector,
                 orderer,
@@ -91,6 +161,7 @@ impl Gateway {
         let (collector, line) = tokio::net::UnixStream::pair().unwrap();
         let (mut supervisor, front) = Supervisor::launch(
             Self::binary(),
+            &worker.profile,
             &plan,
             line.into_std().unwrap(),
             worker.app.try_clone().unwrap(),
@@ -151,6 +222,7 @@ async fn fresh(url: &str, split: bool) {
     let (mut gate, client) = Gateway::launch(&site, &worker, links.network.clone(), split).await;
     let challenge = *random::bytes();
     let proof = gate.supervisor.observe(challenge).unwrap().unwrap();
+    Gateway::status(&worker, challenge, &proof);
     let plan = Gateway::plan(&site, &worker);
     let domain = Lease::domain_pin(&site.request.proposal.domain).unwrap();
     let now = SystemClock.now();

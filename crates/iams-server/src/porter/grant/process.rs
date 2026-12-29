@@ -1,6 +1,8 @@
 //! Grant-only Porter with no network access, signing key, Store or ordinary
 //! errand fallback. The only application descriptor it hands out leads to
 //! the confined scanner. Trusted launch and status never share that line.
+mod profile;
+pub use profile::Profile;
 mod supervisor;
 pub use supervisor::Supervisor;
 
@@ -189,12 +191,13 @@ fn screen(line: &Wire) -> io::Result<(Scanner, UnixStream)> {
     Ok((Scanner(child), private))
 }
 
-pub fn run(pin: &str) -> io::Result<()> {
+pub fn run(profile: &std::path::Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-porter");
     let (collector, order, control) = channels()?;
+    let profile = Profile::load(profile)?;
     let mut supervisor = Wire::new(control.try_clone()?)?;
     let (plan, challenge): (Plan, [u8; 32]) = supervisor.receive(MAX)?;
-    if plan.pin().as_deref() != Some(pin) {
+    if plan.pin().as_deref() != Some(pin) || !profile.matches(&plan) {
         return Err(invalid());
     }
     let view = plan.view().ok_or_else(invalid)?;

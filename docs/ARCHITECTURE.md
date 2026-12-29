@@ -9,7 +9,9 @@ its sole application socket to the scanner. The split relay uses the same
 connection. The scanner receives no operator settings, credentials or audit
 descriptors. The independent keeper channel remains unchanged. Both sides
 check the typed request. The isolated grant router uses the existing admin
-checks. Its grant-only Porter creates a private scanner socket pair.
+checks. Only a trusted launcher can start the separate grant profile.
+It requires three public pins and fresh signatures from the ordering
+and signing services. Its grant-only Porter creates a private scanner socket pair.
 Only the scanner's front socket leaves that process pair. A separate
 collector sees a proposal digest, the confined orderer has a restricted
 PostgreSQL login, and the record signer has a separate key. Its only shared revocation applies to the test session

@@ -1,0 +1,17 @@
+# Experimental supervised role-grant service on Linux. This file can never
+# start the ordinary IAMS server. See docs/QUORUM.md for the launch protocol.
+# The placeholders are deliberately invalid. Each pin must be a distinct
+# 32-byte digest encoded as unpadded base64url, independently authenticated.
+[server]
+keeper_quorum = true
+scan_errands = true
+isolation = "require"
+
+[quorum_grants]
+version = 1
+# Installed::pin for the operator-approved initial installation.
+enrollment = "<pinned genesis>"
+# Lease::domain_pin including current policy, epoch and roster.
+domain = "<pinned current domain>"
+# LaunchRecord::anchor including the five fresh initial readiness proofs.
+startup = "<pinned publication>"

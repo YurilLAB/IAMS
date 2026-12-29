@@ -108,7 +108,7 @@ What protects the most people for the least risk comes first.
 
 1. **Coordinate keeper membership across instances.** Check that the approved lists agree and
    distribute revocations without a coordinated restart. The [five-keeper
-   experiment](QUORUM.md) exercises an isolated administrator role grant,
+   experiment](QUORUM.md) includes a supervised Linux grant service,
    session holds, signed revocation receipts, joint epoch changes and
    [a restricted OIDC issuer](QUORUM-OIDC.md). The
    PostgreSQL fixture tests a legacy writer fence and an idempotent outbox.

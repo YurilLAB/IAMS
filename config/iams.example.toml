@@ -28,7 +28,9 @@ data_dir = "./data"
 # Optional experimental Linux filter on the local or back service.
 # Requires process isolation. See docs/QUORUM.md before testing.
 # scan_errands = true
-# Production quorum enforcement is unavailable. Setting true rejects startup.
+# This general server refuses keeper_quorum = true. The supervised Linux
+# grant service has its own strict profile in iams.grants.example.toml and
+# requires independent provisioning. Never put its keys in this file.
 # keeper_quorum = false
 
 # For several PostgreSQL backends, generate a different key on each with

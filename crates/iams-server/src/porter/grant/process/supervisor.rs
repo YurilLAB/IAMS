@@ -19,17 +19,22 @@ impl std::fmt::Debug for Supervisor {
 impl Supervisor {
     pub fn launch(
         binary: &Path,
+        profile: &Path,
         plan: &Plan,
         collector: UnixStream,
         orderer: UnixStream,
     ) -> io::Result<(Self, UnixStream)> {
+        if !Profile::load(profile)?.matches(plan) {
+            return Err(invalid());
+        }
         let pin = plan.pin().ok_or_else(invalid)?;
         let (control, boot) = UnixStream::pair()?;
         let mut line = Wire::new(control)?;
         let mut worker = Command::new(binary)
             .env_clear()
-            .arg("grant-porter")
-            .arg(format!("--pin={pin}"))
+            .args(["serve", "--config"])
+            .arg(profile)
+            .arg(format!("--quorum-grants={pin}"))
             .stdin(OwnedFd::from(collector))
             .stdout(OwnedFd::from(orderer))
             .stderr(OwnedFd::from(boot))

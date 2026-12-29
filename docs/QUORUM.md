@@ -1,6 +1,6 @@
 # ADR 1 · Per-action keeper approval
 
-Experimental, activation blocked. Baseline b5279d9. The existing operator-approved
+Experimental, limited to an isolated grant service. Baseline b5279d9. The existing operator-approved
 keeper list authenticates peer messages. It cannot authorize an action. Keep that
 admission check and the existing run marks, alarms, MFA, tenant RBAC, device and
 operator checks. Unknown effects are denied in the proposed mode.
@@ -57,8 +57,9 @@ no authority. Keep keeper reporting and audit descriptors separate.
 
 ## Operation index
 
-These are proposed boundaries. The executable configuration rejects enforcement
-even for an operation exercised by a fixture. Each row inherits the evidence,
+The supervised grant service accepts only the specified `update_user` action.
+No other route or authority command can be dispatched through it. The
+general server refuses distributed activation. Each row inherits the evidence,
 effect, enforcement point and acceptance test above. Where several effects occur,
 all corresponding checks are mandatory. An internal lookup becomes a protected
 read at any release boundary. A local counter cannot confer a grant. The CI
@@ -81,7 +82,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer GrantPorter Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -144,8 +145,13 @@ still use the normal routers.
 
 ### What can run today
 
-Nobody can enable three-vote enforcement in this build. Configuration validation
-rejects `server.keeper_quorum = true`. A five-key list still performs the existing
+Only the [supervised grant profile](#supervised-grant-only-porter) can enable
+the three-vote gate for one preauthorized action. A deployment must have an
+independently trusted initial roster, the recorded operator threshold, all
+five readiness proofs and separate ordering and signing services. The
+independent launcher starts the profile. An HTTP operator or a file edit
+alone cannot authorize it. Ordinary server validation rejects
+`server.keeper_quorum = true`. A five-key list still performs the existing
 operator-approved peer admission only. The scanner can be tried independently by
 the service administrator in a disposable Linux environment. Add these keys to
 the existing server section on the local service or the back machine.
@@ -319,11 +325,38 @@ Independent administration and protected provisioning remain necessary.
 
 ### Supervised grant-only Porter
 
+Use a separate [grant profile](../config/iams.grants.example.toml) for
+an isolated test installation. Fill in the three public pins from
+independent records. The same versioned file must be available to the
+supervisor and the child. Protect the copy used for status verification
+independently of the service host. A file restored to an old epoch must
+not be used as the source of the current pin.
+
+```toml
+[server]
+keeper_quorum = true
+scan_errands = true
+isolation = "require"
+
+[quorum_grants]
+version = 1
+enrollment = "<Installed::pin>"
+domain = "<Lease::domain_pin>"
+startup = "<LaunchRecord::anchor>"
+```
+
+Run `iams check-config -c grants.toml` to validate the profile. The command
+`iams quorum-status -c grants.toml` reports only configuration and
+`live_proof=false`. The usual `iams serve -c grants.toml` refuses this file.
+The explicit `serve --quorum-grants=PLAN_PIN -c grants.toml` path is a
+single-purpose backend started by a supervisor. It opens no HTTP listener
+and cannot bootstrap itself from disk.
+
 The experimental Linux entry point is
 `porter::grant::process::Supervisor::launch`. Use the same trusted IAMS
 binary on both sides. The supervisor pins a `Plan` containing the independent
-root, current lease, authenticated snapshot and exact signed request. Only
-a digest is passed on the command line to `iams grant-porter`. The child
+root, startup checkpoint, current lease, authenticated snapshot and exact signed request. Only
+a digest is passed with `iams serve --quorum-grants`. The child
 rechecks the entire chain, operator threshold, device intent and grant
 before accepting a single application descriptor. The CLI has no flag to
 turn off the scanner or change the threshold.
@@ -339,8 +372,7 @@ turn off the scanner or change the threshold.
    separate diagnostic receiver to the trusted supervisor. The supervisor
    releases the front socket only after the Porter confirms its own
    confinement and both services answer a fresh challenge. Pass only that
-   socket to the local server or split back
-   relay. Neither can acquire the scanner's private side by configuration.
+   socket to the local server or split back relay. Neither can acquire the scanner's private side by configuration.
 3. The restricted loop checks frame numbers again and allows one exchange
    at a time, 15 seconds per operation and 1 KiB per acknowledgement.
    Any method outside this profile closes the channel. No application
@@ -362,7 +394,24 @@ The Porter and supervisor independently verify the launch reply. The proof
 expires within five seconds, or sooner at the end of the proposal or lease.
 It neither attests to voter availability nor releases an effect. Store the
 proof only on the management channel. It includes a stable action digest.
-Use a new random challenge for every check.
+Use a new random challenge for every check. Ask the trusted supervisor to
+call `observe` with the 32-byte nonce, then immediately verify the compact
+JSON response with the same nonce encoded as unpadded base64url.
+
+```sh
+iams quorum-status -c grants.toml --challenge="$CHALLENGE" <proof.json
+```
+
+Expect `scope=role_grant`, `signer_and_orderer_verified=true`, the expected
+active epoch, five eligible identities, a threshold of three and
+`reachability=unknown`. A probe does not consume votes or measure their
+availability. Verify actual enforcement on disposable accounts by observing
+a two-voter refusal, an empty outbox and unchanged target, followed by one
+signed completion and a matching target revision with three voters.
+The executable example is the `--online` scenario in
+[`tests/quorum`](../crates/iams-server/tests/quorum/fixture/ordering/live.rs).
+No production supervisor, live credential provisioner or cross-host
+checkpoint service is supplied.
 
 The supervisor is responsible for retaining the authenticated pins and
 keeping the three control endpoints separate. The fixture runs this API

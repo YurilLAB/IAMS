@@ -12,10 +12,30 @@ pub(super) struct Worker {
     pub control: Control,
     pub app: UnixStream,
     pub startup: [u8; 32],
+    pub profile: std::path::PathBuf,
     child: Child,
     signer: Child,
 }
 impl Worker {
+    pub fn config(site: &Site, startup: [u8; 32]) -> String {
+        format!(
+            r#"[server]
+keeper_quorum = true
+scan_errands = true
+isolation = "require"
+
+[quorum_grants]
+version = 1
+enrollment = "{}"
+domain = "{}"
+startup = "{}"
+"#,
+            b64::encode(site.lease.history[0].pin().unwrap()),
+            b64::encode(Lease::domain_pin(&site.request.proposal.domain).unwrap()),
+            b64::encode(startup)
+        )
+    }
+
     pub async fn launch(
         order: &Order,
         site: &Site,
@@ -52,6 +72,8 @@ impl Worker {
             .0
             .anchor(installed.get::<i64, _>("published") as u64)
             .unwrap();
+        let profile = dir.join("grants.toml");
+        std::fs::write(&profile, Self::config(site, startup)).unwrap();
         let plan = Plan {
             database,
             signer: order.signer.public.to_bytes(),
@@ -97,6 +119,7 @@ impl Worker {
             control,
             app,
             startup,
+            profile,
             child,
             signer,
         }
