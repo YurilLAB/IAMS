@@ -169,3 +169,47 @@ impl Snapshot {
         Some(view)
     }
 }
+
+#[cfg(target_os = "linux")]
+impl super::View {
+    /// Verify the normal, token-bound DPoP proof and the signed exact intent.
+    /// Neither bearer material nor MFA secrets leave the HTTP authenticator.
+    pub(crate) fn matches_admin(
+        &self,
+        provider: &iams_oidc::Provider,
+        auth: &iams_oidc::bearer::Authenticated,
+        roles: &[Role],
+        r: &super::Request,
+    ) -> bool {
+        use iams_core::{Clock, SystemClock};
+        let a = &self.access;
+        let claims = &auth.claims;
+        let config = &provider.config;
+        let Some(proof) = auth.possession.as_ref().and_then(|proof| {
+            proof
+                .verify(
+                    &config.issuer,
+                    config.admin_url.as_deref(),
+                    Some(&auth.token),
+                    provider.now(),
+                )
+                .ok()
+        }) else {
+            return false;
+        };
+        auth.used_mfa()
+            && auth.user.id == a.actor
+            && auth.user.tenant_id == a.tenant
+            && auth.user.version == a.actor_revision
+            && a.verified_mfa_at == claims.auth_time
+            && claims.exp >= r.proposal.expires
+            && claims.has_scope(iams_oidc::SCOPE_ADMIN_ROLES)
+            && hash::sha256(claims.jti.as_bytes()) == a.session
+            && claims.cnf.as_ref().is_some_and(|cnf| cnf.jkt == a.device)
+            && config.admin_url.as_deref().unwrap_or(&config.issuer) == a.origin
+            && proof.key == a.device
+            && proof.change == Some(serde_json::json!({"user":a.username,"role":a.role.name}))
+            && roles.contains(&a.role)
+            && self.accepts(r, SystemClock.now())
+    }
+}

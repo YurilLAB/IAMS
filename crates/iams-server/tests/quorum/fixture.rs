@@ -9,10 +9,11 @@ use iams_server::operators::quorum::{
     membership::{Certificate, Transition},
     private::Provision,
 };
+mod admission;
 mod ordering;
 mod signer;
 use iams_core::{
-    Clock, RoleId, SystemClock, TenantId, UserId,
+    Clock, RoleId, SystemClock, UserId,
     model::{Role, User},
 };
 use iams_crypto::{
@@ -110,6 +111,7 @@ fn intent(app: &App, access: &Access, p: &Proposal) -> String {
 }
 
 struct Site {
+    login: admission::Login,
     access: Access,
     app: App,
     user: User,
@@ -132,7 +134,11 @@ impl Site {
         }
     }
 
-    fn new(keys: &[KeeperSecret; 5], executor: [u8; 32], key: &iams_crypto::SigningKey) -> Self {
+    async fn new(
+        keys: &[KeeperSecret; 5],
+        executor: [u8; 32],
+        key: &iams_crypto::SigningKey,
+    ) -> Self {
         let operator = OperatorSecret::generate();
         let public = keys.each_ref().map(KeeperSecret::public);
         let ops: Operators = serde_json::from_value(serde_json::json!({
@@ -140,33 +146,9 @@ impl Site {
             "keepers":public.each_ref().map(ToString::to_string)
         }))
         .unwrap();
+        let (login, app, user, access) = admission::prepare().await;
+        let role = access.role.clone();
         let now = SystemClock.now();
-        let user = User::new(TenantId::generate(), "synthetic".into(), now);
-        let role = Role {
-            id: RoleId::generate(),
-            tenant_id: user.tenant_id,
-            name: "reviewer".into(),
-            description: None,
-            permissions: [iams_core::Permission::parse("docs:read").unwrap()].into(),
-            created_at: now,
-            card: Default::default(),
-        };
-        let app = App::new(Algorithm::EdDSA);
-        let access = Access {
-            actor: UserId::generate(),
-            tenant: user.tenant_id,
-            actor_revision: 1,
-            session: *random::bytes(),
-            verified_mfa_at: now,
-            scope: "iams:admin:roles".into(),
-            permissions: ["docs:read", "iams:roles:assign"]
-                .map(|s| iams_core::Permission::parse(s).unwrap())
-                .into(),
-            device: app.0.kid().into(),
-            origin: "https://id.example".into(),
-            username: user.username.clone(),
-            role: role.clone(),
-        };
         let (grant, _) =
             Grant::derive(access.actor, &user, &role, access.digest().unwrap()).unwrap();
         let domain = Domain {
@@ -216,6 +198,7 @@ impl Site {
         let approvals = vec![operator.sign(&proposal.bytes())];
         let intent = intent(&app, &access, &proposal);
         Self {
+            login,
             user,
             role,
             ops,
@@ -536,11 +519,18 @@ pub fn run() {
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
     let mut signer = signer::Signer::start();
     let order_key = iams_crypto::SigningKey::generate(Algorithm::EdDSA);
-    let site = Site::new(&keys, sha256(signer.public.to_bytes()), &order_key);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let site = runtime.block_on(Site::new(
+        &keys,
+        sha256(signer.public.to_bytes()),
+        &order_key,
+    ));
     refuse_bad_provisioning(dir.path(), &site, &keys[0]);
     let mut second = site.access.clone();
-    second.role.id = RoleId::generate();
-    second.role.name = "auditor".into();
+    second.role = site.login.alternative.clone();
     let second = Snapshot::attest(
         &order_key,
         &site.request.proposal.domain,
@@ -556,10 +546,6 @@ pub fn run() {
         Peer::start(&keys[i], &site, &path(i), None)
     });
     let r = &site.request;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     let decisions = runtime.block_on(over_tls(&site, &keys, &peers));
     let votes = decisions.grants.clone();
     for (v, k) in votes.iter().zip(&keys) {
@@ -611,7 +597,10 @@ pub fn run() {
     for (i, key) in keys.iter().enumerate() {
         let audit = std::fs::read_to_string(path(i)).unwrap();
         assert!(!audit.contains(&*key.to_text()));
-        assert!(!audit.contains("synthetic"));
+        assert!(!audit.contains(&site.user.username));
+        assert!(!audit.contains(&*site.login.token));
+        assert!(!audit.contains(crate::common::PASSWORD));
+        assert!(!audit.contains(site.user.password_hash.as_deref().unwrap()));
     }
     println!("five confined voters, two/three decisions, expiry and restart passed");
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {

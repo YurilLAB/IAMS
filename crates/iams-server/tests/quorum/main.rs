@@ -1,6 +1,9 @@
 //! Local, single-host protocol fixture. No production trust or credentials.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(target_os = "linux")]
+#[path = "../common/mod.rs"]
+mod common;
+#[cfg(target_os = "linux")]
 mod fixture;
 #[cfg(target_os = "linux")]
 fn main() {

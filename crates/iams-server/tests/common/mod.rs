@@ -91,7 +91,12 @@ pub fn source(name: &str, token: &str) -> Source {
 
 /// Setup with a customised application state (rate limits, proxies, ...).
 pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
-    let clock = Arc::new(ManualClock::new(START));
+    setup_at(START, customise).await
+}
+
+/// A bounded approval fixture shares real process clocks.
+pub async fn setup_at(start: u64, customise: impl FnOnce(AppState) -> AppState) -> T {
+    let clock = Arc::new(ManualClock::new(start));
     let audit = Arc::new(MemorySink::default());
     let config = ProviderConfig {
         login_min_response: std::time::Duration::ZERO,
@@ -115,7 +120,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         id: TenantId::generate(),
         slug: "acme".into(),
         name: "Acme".into(),
-        created_at: START,
+        created_at: start,
     };
     store.create_tenant(tenant.clone()).await.unwrap();
     let role = |name: &str, perms: &[&str]| Role {
@@ -127,7 +132,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             .iter()
             .map(|p| Permission::parse(p).unwrap())
             .collect(),
-        created_at: START,
+        created_at: start,
         card: Card::default(),
     };
     let sign_role = |role| ask(&setup).sign_role(role, Proof::Setup).unwrap();
@@ -154,7 +159,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         ("helen", Some(&helpdesk)),
         ("bob", None),
     ] {
-        let mut u = User::new(tenant.id, name.into(), START);
+        let mut u = User::new(tenant.id, name.into(), start);
         u.email = Some(format!("{name}@acme.example"));
         u.password_hash = Some(hasher.hash(PASSWORD).unwrap());
         if let Some(r) = role {
@@ -189,7 +194,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             networks: Vec::new(),
             post_logout_redirect_uris: Vec::new(),
             own_sign_in: false,
-            created_at: START,
+            created_at: start,
             card: Card::default(),
         },
         Proof::Setup,

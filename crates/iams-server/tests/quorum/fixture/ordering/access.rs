@@ -4,19 +4,9 @@ use super::*;
 
 pub(super) async fn install(order: &Order, site: &Site, store: &PostgresStore) -> Role {
     let a = &site.access;
-    let role = Role {
-        id: RoleId::generate(),
-        tenant_id: a.tenant,
-        name: "delegator".into(),
-        permissions: a.permissions.clone(),
-        ..site.role.clone()
-    };
+    let role = site.login.delegation.clone();
     store.create_role(role.clone()).await.unwrap();
-    let mut actor = User::new(a.tenant, "administrator".into(), a.verified_mfa_at);
-    actor.id = a.actor;
-    actor.give_role(role.id, None);
-    actor.version = a.actor_revision;
-    store.create_user(actor).await.unwrap();
+    store.create_user(site.login.actor.clone()).await.unwrap();
     let db = &order.pool;
     let schema = &order.schema;
     query(&format!(

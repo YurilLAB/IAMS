@@ -135,7 +135,7 @@ async fn through_back(client: errands::Client) -> errands::Client {
         })
         .await;
     });
-    errands::Client::new(ours, |_| {})
+    errands::Client::with_screening(ours, true, |_| {})
 }
 
 async fn screened(
@@ -144,7 +144,7 @@ async fn screened(
     view: &View,
     r: &Request,
     votes: &[Vote],
-    before: &User,
+    site: &Site,
 ) -> Outcome {
     let (front, input) = UnixStream::pair().unwrap();
     let (output, back) = UnixStream::pair().unwrap();
@@ -166,7 +166,7 @@ async fn screened(
     } else {
         client
     };
-    let mut intended = before.clone();
+    let mut intended = site.user.clone();
     intended.give_role(r.proposal.grant.role, None);
     let endpoint = Arc::new(Endpoint {
         order: order.clone(),
@@ -185,14 +185,21 @@ async fn screened(
     assert!(client.update_user(changed).await.is_err());
     assert_eq!(*endpoint.alarms.lock().unwrap(), ["different grant"]);
     assert!(endpoint.outcome.lock().unwrap().is_none());
-    let answer = client.update_user(intended).await;
+    let answer = admission::submit(site, view, r, client.clone()).await;
     let outcome = endpoint
         .outcome
         .lock()
         .unwrap()
         .take()
         .unwrap_or(Outcome::Denied);
-    assert_eq!(answer.is_err(), outcome == Outcome::Denied);
+    assert_eq!(
+        answer,
+        if outcome == Outcome::Denied {
+            axum::http::StatusCode::FORBIDDEN
+        } else {
+            axum::http::StatusCode::NO_CONTENT
+        }
+    );
     drop(client);
     task.await.unwrap().unwrap();
     assert!(child.wait().unwrap().success());
@@ -287,7 +294,7 @@ pub(super) async fn exercise(
     assert!(!order.holds.refuses(session));
     for split in [false, true] {
         assert_eq!(
-            screened(split, &order, view, r, &votes[..2], &site.user).await,
+            screened(split, &order, view, r, &votes[..2], site).await,
             Outcome::Denied
         );
     }
@@ -312,15 +319,15 @@ pub(super) async fn exercise(
         .collect();
     assert!(alternative.permits(&rival, &other, SystemClock.now()));
     let (a, b) = tokio::join!(
-        screened(false, &order, view, r, &votes[2..], &site.user),
-        screened(true, &order, &alternative, &rival, &other, &site.user)
+        screened(false, &order, view, r, &votes[2..], site),
+        screened(true, &order, &alternative, &rival, &other, site)
     );
     let retry = match (a, b) {
         (Outcome::Committed, Outcome::Denied) => {
-            screened(true, &order, view, r, &votes[2..], &site.user).await
+            screened(true, &order, view, r, &votes[2..], site).await
         }
         (Outcome::Denied, Outcome::Committed) => {
-            screened(false, &order, &alternative, &rival, &other, &site.user).await
+            screened(false, &order, &alternative, &rival, &other, site).await
         }
         pair => panic!("unexpected ordering {pair:?}"),
     };
