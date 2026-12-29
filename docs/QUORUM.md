@@ -418,8 +418,31 @@ iams quorum-status -c grants.toml --challenge="$CHALLENGE" <proof.json
 
 Expect `scope=role_grant`, `signer_and_orderer_verified=true`, the expected
 active epoch, five eligible identities, a threshold of three and
-`reachability=unknown`. A probe does not consume votes or measure their
-availability. Verify actual enforcement on disposable accounts by observing
+`reachability=unknown` for the two-worker proof alone.
+
+#### Observe the voters
+
+For either supervised service, the management client can pass the fresh
+worker proof to `Network::survey(&proof).await` on its pinned voting network.
+Send the canonical JSON of the returned survey to the same status command
+with the same challenge and trusted profile. Use the result immediately.
+The client allows one outstanding survey and waits up to two seconds for
+five parallel responses. It uses the dedicated `iams-keeper-status/1` TLS
+protocol. Only a digest of the signed proof goes to the private processes.
+Each checks its provision, clock, journal health and lease before responding
+under a distinct Ed25519 signing purpose. This path cannot request a vote.
+
+The command verifies both worker signatures, the exact roster digest,
+strict key order and every included response. It reports `responding_voters`
+and `threshold_observed`. For example, two responses produce
+`responding_voters=2 threshold_observed=false`. The caller must check these
+values. A successful command means the observation verified. The earliest
+proof or voter lease expiry bounds the result. A relay can withhold replies.
+Silence includes delay, an expired lease, refusal or a disconnected host.
+Even five responses attest only to the challenged round. A factor verifier,
+database, orderer, signer or other service dependency can still be down.
+
+Verify actual enforcement on disposable accounts by observing
 a two-voter refusal, an empty outbox and unchanged target, followed by one
 signed completion and a matching target revision with three voters.
 The executable example is the `--online` scenario in

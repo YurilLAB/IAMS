@@ -3,14 +3,19 @@
 //! sockets, file access or keeper secret are required by the relay.
 pub mod process;
 pub(crate) mod submission;
+mod survey;
 use super::{LinkKey, Peer, accepts, connects, name};
 use crate::operators::quorum::{
     Context, Question, Request, Voter,
     collect::{Collector, Counts, Responses, Stop},
+    readiness::Probe,
 };
 use iams_core::{Clock, SystemClock};
-use iams_crypto::keeper::{KeeperKey, vote::Vote};
-use serde::{Serialize, de::DeserializeOwned};
+use iams_crypto::keeper::{
+    KeeperKey,
+    vote::{Presence, Vote},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -23,6 +28,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
 const PROTOCOL: &[u8] = b"iams-keeper-vote/1";
+const STATUS: &[u8] = b"iams-keeper-status/1";
+const PROBE: usize = 160;
 pub(crate) const QUESTION: usize = 16_384;
 const ANSWER: usize = 1024;
 const LIMIT: Duration = Duration::from_secs(4);
@@ -70,6 +77,15 @@ async fn get<T: DeserializeOwned + Serialize>(
     decode(&buf)
 }
 
+// Preserve the vote encoding. No health message has a ballot or can
+// enter the decision journal. The network peers use disjoint ALPNs.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Input {
+    Observe(Probe),
+    Decide(Question),
+}
+
 /// Only call after pinning the snapshot and confining the voting process.
 /// This private endpoint cannot contact the network. Its socket carries no
 /// keys, provisioning changes, or generic requests.
@@ -78,9 +94,23 @@ pub(crate) fn private(
     mut voter: Voter,
     view: Context<'_>,
     window: std::ops::Range<u64>,
+    root: [u8; 32],
 ) -> io::Result<()> {
-    while let Some(request) = line.accept::<Question>(QUESTION)? {
+    while let Some(input) = line.accept::<Input>(QUESTION)? {
         let now = SystemClock.now();
+        let request = match input {
+            Input::Decide(r) => r,
+            Input::Observe(probe) => {
+                let reply = if window.contains(&now) {
+                    voter.presence(view, root, probe, now, window.end)
+                } else {
+                    None
+                };
+                let at = SystemClock.now();
+                line.send(&reply.filter(|_| now <= at && window.contains(&at)), ANSWER)?;
+                continue;
+            }
+        };
         let answer = if window.contains(&now) {
             voter.answer(view, &request, now)?
         } else {
@@ -100,6 +130,7 @@ pub(crate) fn private(
 pub struct Remote {
     address: SocketAddr,
     connector: TlsConnector,
+    status: TlsConnector,
     identity: KeeperKey,
     pin: Peer,
 }
@@ -118,8 +149,11 @@ impl Remote {
         identity: KeeperKey,
     ) -> io::Result<Self> {
         let mut tls = connects(local, pin).map_err(|_| invalid())?;
+        tls.alpn_protocols = vec![STATUS.to_vec()];
+        let status = TlsConnector::from(Arc::new(tls.clone()));
         tls.alpn_protocols = vec![PROTOCOL.to_vec()];
         Ok(Self {
+            status,
             address,
             connector: TlsConnector::from(Arc::new(tls)),
             identity,
@@ -154,6 +188,7 @@ impl Remote {
 pub struct Network {
     peers: [Remote; 5],
     collector: Collector,
+    surveying: tokio::sync::Semaphore,
 }
 impl Network {
     pub fn new(peers: [Remote; 5]) -> io::Result<Self> {
@@ -168,6 +203,7 @@ impl Network {
         Ok(Self {
             peers,
             collector: Collector::default(),
+            surveying: tokio::sync::Semaphore::new(1),
         })
     }
     pub fn counts(&self) -> Counts {
@@ -186,7 +222,32 @@ impl Network {
     }
 }
 
-type Call = (Question, oneshot::Sender<Option<Vote>>);
+enum Call {
+    Decide(Question, oneshot::Sender<Option<Vote>>),
+    Observe(Probe, oneshot::Sender<Option<Presence>>),
+}
+
+impl Call {
+    async fn forward(self, line: &mut UnixStream) -> io::Result<()> {
+        async fn exchange<T: Serialize + DeserializeOwned>(
+            line: &mut UnixStream,
+            input: &impl Serialize,
+            bound: usize,
+            reply: oneshot::Sender<Option<T>>,
+        ) -> io::Result<()> {
+            if !reply.is_closed() {
+                put(line, input, bound).await?;
+                let response = get::<Option<T>>(line, ANSWER).await?;
+                let _ = reply.send(response);
+            }
+            Ok(())
+        }
+        match self {
+            Self::Decide(q, reply) => exchange(line, &q, QUESTION, reply).await,
+            Self::Observe(q, reply) => exchange(line, &q, PROBE, reply).await,
+        }
+    }
+}
 
 async fn one(
     socket: TcpStream,
@@ -195,16 +256,29 @@ async fn one(
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let mut line = acceptor.accept(socket).await?;
-    if line.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
-        return Err(invalid());
+    async fn respond<T: Serialize>(
+        queue: mpsc::Sender<Call>,
+        line: &mut (impl AsyncWrite + Unpin),
+        request: impl FnOnce(oneshot::Sender<Option<T>>) -> Call,
+    ) -> io::Result<()> {
+        let (send, receive) = oneshot::channel();
+        queue
+            .try_send(request(send))
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let answer = receive.await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+        put(line, &answer, ANSWER).await
     }
-    let request = get::<Question>(&mut line, QUESTION).await?;
-    let (send, receive) = oneshot::channel();
-    queue
-        .try_send((request, send))
-        .map_err(|_| io::ErrorKind::WouldBlock)?;
-    let answer = receive.await.map_err(|_| io::ErrorKind::BrokenPipe)?;
-    put(&mut line, &answer, ANSWER).await
+    match line.get_ref().1.alpn_protocol() {
+        Some(PROTOCOL) => {
+            let q = get::<Question>(&mut line, QUESTION).await?;
+            respond(queue, &mut line, |tx| Call::Decide(q, tx)).await
+        }
+        Some(STATUS) => {
+            let q = get::<Probe>(&mut line, PROBE).await?;
+            respond(queue, &mut line, |tx| Call::Observe(q, tx)).await
+        }
+        _ => Err(invalid()),
+    }
 }
 
 /// A single internal dispatcher always finishes a private exchange, including
@@ -217,7 +291,7 @@ pub async fn relay(
     mut private: UnixStream,
 ) -> io::Result<()> {
     let mut tls = accepts(local, pin).map_err(|_| invalid())?;
-    tls.alpn_protocols = vec![PROTOCOL.to_vec()];
+    tls.alpn_protocols = vec![PROTOCOL.to_vec(), STATUS.to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let (send, mut queue) = mpsc::channel::<Call>(WAITING);
     let serve = async move {
@@ -233,18 +307,10 @@ pub async fn relay(
         }
     };
     let dispatch = async move {
-        while let Some((request, responder)) = queue.recv().await {
-            if responder.is_closed() {
-                continue;
-            }
-            let exchange = async {
-                put(&mut private, &request, QUESTION).await?;
-                get::<Option<Vote>>(&mut private, ANSWER).await
-            };
-            let reply = timeout(LIMIT, exchange)
+        while let Some(call) = queue.recv().await {
+            timeout(LIMIT, call.forward(&mut private))
                 .await
                 .map_err(|_| io::ErrorKind::TimedOut)??;
-            let _ = responder.send(reply);
         }
         Ok(())
     };
@@ -268,6 +334,16 @@ mod tests {
             b"\x00\x00",
         ] {
             assert!(get::<Question>(&mut &bytes[..], QUESTION).await.is_err());
+        }
+        let probe = encode(&Probe { observe: [8; 32] }, PROBE).unwrap();
+        assert!(matches!(decode::<Input>(&probe), Ok(Input::Observe(_))));
+        assert!(decode::<Question>(&probe).is_err());
+        for malformed in [
+            br#"{"observe":[]}"#.as_slice(),
+            br#"{"observe":"vote","grant":{}}"#,
+            br#"{"ping":[]}"#,
+        ] {
+            assert!(decode::<Input>(malformed).is_err());
         }
         assert!(decode::<Option<Vote>>(b"null ").is_err());
         assert!(decode::<Option<Vote>>(b"null").unwrap().is_none());

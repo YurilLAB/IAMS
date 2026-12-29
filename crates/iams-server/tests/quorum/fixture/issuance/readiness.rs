@@ -42,7 +42,13 @@ startup = "{}"
     )
 }
 
-pub(super) async fn exercise(plan: &Plan, channel: &mut Control, pool: &PgPool, dir: &Path) {
+pub(super) async fn exercise(
+    plan: &Plan,
+    channel: &mut Control,
+    pool: &PgPool,
+    dir: &Path,
+    links: &super::super::partitions::Connections,
+) {
     let domain = &plan.lease.history.last().unwrap().certificate.transition.to;
     let current = Lease::domain_pin(domain).unwrap();
     let config = dir.join("issuer.toml");
@@ -115,6 +121,31 @@ pub(super) async fn exercise(plan: &Plan, channel: &mut Control, pool: &PgPool, 
         assert!(!rejected.status.success() && rejected.stdout.is_empty());
         assert_eq!(rejected.stderr, b"error: issuer readiness proof rejected\n");
     }
+    for n in [0, 2, 3, 4, 5] {
+        links.faults.reachable(n);
+        let fresh = *random::bytes();
+        let status = channel.observe(fresh).unwrap().unwrap();
+        let survey = links.network.survey(&status).await.unwrap();
+        let input = serde_json::to_vec(&survey).unwrap();
+        let verified = verify(&config, fresh, &input);
+        assert!(verified.status.success() && verified.stderr.is_empty());
+        let text = String::from_utf8(verified.stdout).unwrap();
+        assert!(
+            text.contains(&format!(
+                "responding_voters={n} threshold_observed={} service_wide_enforcement=false",
+                n >= 3
+            )),
+            "{text}"
+        );
+        assert!(text.len() < 240 && !text.contains(&b64::encode(fresh)));
+        assert!(!verify(&config, nonce, &input).status.success());
+    }
+    let counts = links.network.counts();
+    assert_eq!(
+        (counts.completed, counts.denied, counts.in_flight),
+        (0, 0, 0)
+    );
+    iams_core::conformance::observed("pg-issuer-voter-status");
     std::fs::write(&config, document.replace("quorum_oidc", "quorum_grants")).unwrap();
     let crossed = verify(&config, nonce, &encoded);
     assert!(!crossed.status.success() && crossed.stdout.is_empty());

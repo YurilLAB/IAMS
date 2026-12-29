@@ -258,13 +258,13 @@ impl Installation {
         let (mut child, mut monitor, order, plan) =
             self.worker(&pool, &url, &schema, &access, &journal).await;
         drop(journal);
-        if recover {
-            readiness::exercise(&plan, &mut monitor, &pool, self.dir.path()).await;
-        }
         let mut stopped = None;
         let peers = self.peers;
         let path = |i: usize| self.dir.path().join(i.to_string());
         let mut connections = relays(None, &self.keys, &peers).await;
+        if recover {
+            readiness::exercise(&plan, &mut monitor, &pool, self.dir.path(), &connections).await;
+        }
         let mut ids = vec![self.signer.pid(), child.id(), holds.pid()];
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));

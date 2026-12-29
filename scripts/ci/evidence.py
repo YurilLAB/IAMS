@@ -16,6 +16,7 @@ QUORUM = {
     "five-voters", "pg-ordering", "pg-live-grants", "pg-grant-routes", "pg-issuer",
     "pg-replay-code", "pg-replay-refresh", "pg-replay-client", "pg-replay-reconcile",
     "pg-evidence-session", "pg-grant-publication", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
+    "pg-grant-voter-status", "pg-issuer-voter-status",
 }
 STORE = {
     "pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations",

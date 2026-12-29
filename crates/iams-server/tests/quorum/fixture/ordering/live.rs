@@ -79,7 +79,12 @@ impl Gateway {
         );
         assert!(!run("serve").status.success());
     }
-    fn status(worker: &worker::Worker, nonce: [u8; 32], proof: &impl Serialize) {
+    fn status(
+        worker: &worker::Worker,
+        nonce: [u8; 32],
+        proof: &impl Serialize,
+        responding: Option<usize>,
+    ) {
         let bytes = serde_json::to_vec(proof).unwrap();
         let check = |nonce: [u8; 32], input: &[u8]| {
             let mut child = Command::new(Self::binary())
@@ -101,7 +106,17 @@ impl Gateway {
         assert!(text.contains(
             "signer_and_orderer_verified=true active_epoch=1 eligible_voters=5 threshold=3"
         ));
-        assert!(text.contains("reachability=unknown service_wide_enforcement=false"));
+        if let Some(n) = responding {
+            assert!(
+                text.contains(&format!(
+                    "responding_voters={n} threshold_observed={} service_wide_enforcement=false",
+                    n >= 3
+                )),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains("reachability=unknown service_wide_enforcement=false"));
+        }
         assert!(!text.contains(&b64::encode(nonce)) && text.len() < 240);
         for rejected in [
             check([2; 32], &bytes),
@@ -224,7 +239,7 @@ async fn fresh(url: &str, split: bool) {
     let (mut gate, client) = Gateway::launch(&site, &worker, links.network.clone(), split).await;
     let challenge = *random::bytes();
     let proof = gate.supervisor.observe(challenge).unwrap().unwrap();
-    Gateway::status(&worker, challenge, &proof);
+    Gateway::status(&worker, challenge, &proof, None);
     let plan = Gateway::plan(&site, &worker);
     let domain = Lease::domain_pin(&site.request.proposal.domain).unwrap();
     let now = SystemClock.now();
@@ -244,6 +259,17 @@ async fn fresh(url: &str, split: bool) {
             .is_none()
     );
     assert!(gate.supervisor.observe([0; 32]).unwrap().is_none());
+    // A live status query uses no voting slot, submission or decision.
+    for n in [2, 3, 5] {
+        links.faults.reachable(n);
+        let nonce = *random::bytes();
+        let proof = gate.supervisor.observe(nonce).unwrap().unwrap();
+        let survey = links.network.survey(&proof).await.unwrap();
+        Gateway::status(&worker, nonce, &survey, Some(n));
+    }
+    assert_eq!(gate.supervisor.status().unwrap().submissions, 0);
+    assert_eq!(worker.control.status().unwrap().commits, 0);
+    iams_core::conformance::observed("pg-grant-voter-status");
     let submit = || admission::submit(&site, &site.view, &site.request, client.clone());
     assert!(client.update_user(site.user.clone()).await.is_err());
     assert_eq!(links.network.counts().completed, 0);

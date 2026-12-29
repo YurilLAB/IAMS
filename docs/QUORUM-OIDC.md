@@ -227,7 +227,9 @@ a concurrent probe. The recovery-only worker cannot return a live proof.
 Look for `scope=oidc_issuer`, `signer_and_orderer_verified=true` and the
 expected `active_epoch`. The five eligible identities come from a pinned
 current roster. `reachability=unknown` means this check made no round trip
-to the voters. It cannot attest to a particular user, credential writer,
+to the voters. To check responder signatures for that same receipt,
+[observe the voters](QUORUM.md#observe-the-voters) and submit the resulting
+survey with the issuer profile. A diagnostic cannot attest to a particular user, credential writer,
 HTTP listener or successful token release. Check these components and the
 independent checkpoints separately. `service_wide_enforcement=false` remains
 true of this experiment.

@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 mod profile;
+mod survey;
 #[cfg(target_os = "linux")]
 pub use profile::Profile;
+pub(crate) use survey::Probe;
+pub use survey::{Report, Survey};
 
 const LIFE: u64 = 5;
 

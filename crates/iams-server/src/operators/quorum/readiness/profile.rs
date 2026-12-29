@@ -1,7 +1,7 @@
 //! A separate, closed configuration grammar for a supervised experimental service.
 //! The normal server cannot load this file and no profile may select a
 //! generic Store, an alternate dispatcher, a threshold or a signing key.
-use super::{Digest, Domain, Lease, Proof, Scope};
+use super::{Digest, Domain, Lease, Report, Scope};
 use crate::config::Isolation;
 use crate::operators::quorum::wire::invalid;
 use iams_crypto::b64;
@@ -39,10 +39,10 @@ struct Document {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Profile {
-    scope: Scope,
-    root: [u8; 32],
-    domain: [u8; 32],
-    startup: [u8; 32],
+    pub(super) scope: Scope,
+    pub(super) root: [u8; 32],
+    pub(super) domain: [u8; 32],
+    pub(super) startup: [u8; 32],
 }
 
 impl std::fmt::Debug for Profile {
@@ -134,6 +134,18 @@ impl Profile {
         nonce: &str,
         clock: &impl iams_core::Clock,
     ) -> Option<(u64, u64)> {
+        let report = self.report(input, nonce, clock)?;
+        Some((report.epoch, report.until))
+    }
+
+    /// Accept the original proof or one with challenged voter responses.
+    /// Both have the same strict size bound and canonical encoding.
+    pub fn report(
+        &self,
+        input: impl Read,
+        nonce: &str,
+        clock: &impl iams_core::Clock,
+    ) -> Option<Report> {
         let nonce = decode(nonce)?;
         let mut bytes = Vec::new();
         input.take(4097).read_to_end(&mut bytes).ok()?;
@@ -141,18 +153,9 @@ impl Profile {
             return None;
         }
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        let proof: Proof = serde_json::from_slice(bytes).ok()?;
-        if serde_json::to_vec(&proof).ok()? != bytes {
-            return None;
-        }
-        proof.verify_scope(
-            self.scope,
-            self.root,
-            self.domain,
-            self.startup,
-            nonce,
-            clock.now(),
-        )
+        let now = clock.now();
+        let report = self.report_bytes(bytes, nonce, now)?;
+        (now..report.until).contains(&clock.now()).then_some(report)
     }
 }
 

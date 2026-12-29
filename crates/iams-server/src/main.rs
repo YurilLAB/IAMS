@@ -1153,11 +1153,16 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 } else {
                     INVALID
                 };
-                let (epoch, until) = profile
-                    .inspect(std::io::stdin().lock(), &_challenge, &SystemClock)
+                let report = profile
+                    .report(std::io::stdin().lock(), &_challenge, &SystemClock)
                     .ok_or(rejected)?;
+                let reachability = match report.responding {
+                    Some(n) => format!("responding_voters={n} threshold_observed={}", n >= 3),
+                    None => "reachability=unknown".to_string(),
+                };
                 println!(
-                    "scope={scope} signer_and_orderer_verified=true active_epoch={epoch} eligible_voters=5 threshold=3 proof_until={until} reachability=unknown service_wide_enforcement=false"
+                    "scope={scope} signer_and_orderer_verified=true active_epoch={} eligible_voters=5 threshold=3 proof_until={} {reachability} service_wide_enforcement=false",
+                    report.epoch, report.until
                 );
                 Ok(())
             }

@@ -166,7 +166,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
         supervisor.write_all(&bytes)?;
         supervisor.shutdown(std::net::Shutdown::Both)?;
         drop(supervisor);
-        votes::private(line, voter, context, window)
+        votes::private(line, voter, context, window, input.root)
     };
     match input.facts {
         Facts::Grant(facts) => {

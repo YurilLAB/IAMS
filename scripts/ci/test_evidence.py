@@ -145,6 +145,7 @@ sys.exit(int(sys.argv[1]))
         for missing in [
             "pg-evidence-session", "pg-grant-publication", "pg-grant-routes", "pg-replay-code", "pg-replay-refresh",
             "pg-replay-client", "pg-replay-reconcile", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
+            "pg-grant-voter-status", "pg-issuer-voter-status",
         ]:
             self.assertEqual(self.exercise("quorum", evidence.QUORUM - {missing}, **settings), 1)
         self.assertEqual(self.exercise("quorum", evidence.QUORUM, **settings), 0)

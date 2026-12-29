@@ -93,6 +93,8 @@ coverage driver exercises the same four conditions and instruments a
 second session for concurrent delivery. It also checks the real issuer
 status command with both worker signatures and rejects changed challenges,
 a stale publication and a grant profile used with an issuer proof.
+Both service profiles must verify fresh voter responses during partitions
+and recovery. No survey can increment the vote or submission counters.
 Isolated personal OIDC and administrative grant installations share a
 machine during testing. These tests establish no multi-host availability.
 
