@@ -45,7 +45,8 @@ async fn enroll(t: &T) -> Zeroizing<Vec<u8>> {
 struct Realm {
     t: T,
     secret: Zeroizing<Vec<u8>>,
-    worker: std::thread::JoinHandle<super::Counts>,
+    worker: std::thread::JoinHandle<(super::Counts, Option<[u8; 32]>)>,
+    faults: super::partitions::Faults,
     reader: Supervisor,
     writer: Supervisor,
     client: Client,
@@ -118,7 +119,12 @@ async fn realm(
         .unwrap()
         .unwrap()
         .id;
-    let (reader, store) = super::worker::evidence(plan, subject, credentials, &access, split).await;
+    assert!(!holds.checkpoint().unwrap().reporter_ready);
+    let reporter = holds.take_reporter().unwrap();
+    assert!(holds.take_reporter().is_err());
+    let (reader, store) =
+        super::worker::evidence(plan, subject, credentials, &access, split, reporter).await;
+    assert!(holds.checkpoint().unwrap().reporter_ready);
     let (tx, rx) = mpsc::channel(8);
     let roster = Context::Issuer(&install.view).roster().clone();
     let domain = install.provision.domain.clone();
@@ -133,6 +139,7 @@ async fn realm(
         .unwrap();
     pids.extend(reader.processes());
     pids.extend(writer.processes());
+    let faults = online.faults.clone();
     let bridge = Bridge {
         online,
         clock: prior.clock.clone(),
@@ -160,6 +167,7 @@ async fn realm(
         reader,
         writer,
         client: store,
+        faults,
         pids,
     }
 }
@@ -234,10 +242,17 @@ enum Failure {
     EndRefresh,
     DirectLocal,
     DirectSplit,
+    ReplayCode,
+    ReplayRefresh,
+    LostClient,
 }
 async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let schema = format!("p{}", UserId::generate()).replace('-', "");
-    let path = if matches!(fail, Failure::DirectLocal | Failure::DirectSplit) {
+    let replay = matches!(
+        fail,
+        Failure::ReplayCode | Failure::ReplayRefresh | Failure::LostClient
+    );
+    let path = if replay || matches!(fail, Failure::DirectLocal | Failure::DirectSplit) {
         Schedule::Direct
     } else {
         Schedule::Reach
@@ -246,7 +261,11 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let select = |s| *schedule.lock().unwrap() = s;
     let split = matches!(
         fail,
-        Failure::Login | Failure::Revoke | Failure::DirectSplit | Failure::EndRefresh
+        Failure::Login
+            | Failure::Revoke
+            | Failure::DirectSplit
+            | Failure::EndRefresh
+            | Failure::ReplayRefresh
     );
     let Realm {
         t,
@@ -255,6 +274,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         mut reader,
         mut writer,
         client: _,
+        faults,
         pids: _,
     } = realm(url, pool, &schema, schedule.clone(), split).await;
     let mut expected = state(pool, &schema).await;
@@ -332,17 +352,32 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             expected.issued += 1;
             expected.refresh += 1;
             expected.results += 1;
-            let steps: &[usize] = if matches!(
-                fail,
-                Failure::DirectLocal | Failure::DirectSplit | Failure::EndRefresh
-            ) {
+            let alarms = reader.status().unwrap().alarms;
+            let steps: &[usize] = if fail == Failure::ReplayCode {
+                faults.reachable(0);
+                let mut again = exchange_request(&t, &flow, second.header(header::LOCATION));
+                again.headers_mut().insert("dpop", proof().parse().unwrap());
+                refused(&send(&t, again).await);
+                &[2]
+            } else if replay
+                || matches!(
+                    fail,
+                    Failure::DirectLocal | Failure::DirectSplit | Failure::EndRefresh
+                )
+            {
                 &[3, 2]
             } else {
                 &[5, 4, 3, 5, 2]
             };
             for &n in steps {
                 assert_eq!(state(pool, &schema).await, expected);
-                select(if n == 2 && fail == Failure::EndRefresh {
+                select(if n == 2 && replay {
+                    // All keepers are available for a new, legitimate
+                    // rotation. The offline hold must still win.
+                    assert_eq!(reader.status().unwrap().alarms, alarms + 1);
+                    faults.reachable(5);
+                    path(5)
+                } else if n == 2 && fail == Failure::EndRefresh {
                     Schedule::EndFamily
                 } else if n == 2 && fail == Failure::Revoke {
                     Schedule::RevokeWhileVoting
@@ -361,6 +396,24 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
                 }
                 let next = verify(&t, &answer);
                 assert!(next != current);
+                if fail == Failure::ReplayRefresh {
+                    faults.reachable(0);
+                    let again = try_refresh(
+                        &t,
+                        &current,
+                        &[(header::HeaderName::from_static("dpop"), proof())],
+                    )
+                    .await;
+                    refused(&again);
+                } else if fail == Failure::LostClient {
+                    // The caller never asks for a subsequent revoke_family.
+                    faults.reachable(0);
+                    let hash = iams_crypto::hash::fingerprint(&current);
+                    assert!(matches!(
+                        t.store.consume_refresh(&hash).await,
+                        Ok(iams_core::Redemption::Replayed(_))
+                    ));
+                }
                 current = next;
                 expected.issued += 1;
                 expected.refresh += 1;
@@ -399,12 +452,28 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     }
     assert_eq!(writer.scan_failure(), None);
     drop(t);
-    let counts = worker.join().unwrap();
+    let (counts, incident) = worker.join().unwrap();
+    assert_eq!(incident.is_some(), replay);
+    if let Some(family) = incident {
+        // No authoritative revocation or token release can have been
+        // fabricated by the local hold, even with all five back online.
+        let row = query(&format!(
+            "SELECT count(*) AS n FROM {schema}.refresh_tokens r
+            JOIN {schema}.refresh_families f USING(family_id)
+            WHERE NOT r.revoked AND NOT f.ended AND r.family_id=$1
+            AND NOT EXISTS(SELECT FROM {schema}.releases WHERE end_id IS NOT NULL)"
+        ))
+        .bind(iams_crypto::b64::encode(family))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("n"), expected.refresh);
+    }
     let revoked = u64::from(matches!(
         fail,
         Failure::Revoke | Failure::HoldBeforeSign | Failure::HoldBeforeWrite
     ));
-    assert_eq!(counts.denied, 1 - revoked);
+    assert_eq!(counts.denied, 1 - revoked - u64::from(replay));
     let endings = u64::from(matches!(fail, Failure::EndCode | Failure::EndRefresh));
     assert_eq!(
         counts.completed,
@@ -423,9 +492,27 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         .await
         .unwrap();
     Access::retire(pool, &schema).await;
+    match fail {
+        Failure::ReplayCode => iams_core::conformance::observed("pg-replay-code"),
+        Failure::ReplayRefresh => iams_core::conformance::observed("pg-replay-refresh"),
+        Failure::LostClient => iams_core::conformance::observed("pg-replay-client"),
+        _ => {}
+    }
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--replay") {
+        for fail in [
+            Failure::ReplayCode,
+            Failure::ReplayRefresh,
+            Failure::LostClient,
+        ] {
+            scenario(url, &pool, fail).await;
+        }
+        pool.close().await;
+        println!("PostgreSQL OIDC replay holds survived loss of quorum, caller and restart");
+        return;
+    }
     if std::env::args().nth(2).as_deref() == Some("--end") {
         for fail in [Failure::EndCode, Failure::EndRefresh] {
             scenario(url, &pool, fail).await;
@@ -463,6 +550,9 @@ pub(super) async fn exercise(url: &str) {
         Failure::HoldBeforeWrite,
         Failure::DirectLocal,
         Failure::DirectSplit,
+        Failure::ReplayCode,
+        Failure::ReplayRefresh,
+        Failure::LostClient,
     ] {
         tokio::time::timeout(
             std::time::Duration::from_secs(75),
@@ -480,6 +570,7 @@ pub(super) async fn exercise(url: &str) {
         "PostgreSQL OIDC operator and three-vote family revocation and signed reconciliation passed"
     );
     println!("PostgreSQL OIDC direct verifier passed on local and split entry points");
+    println!("PostgreSQL OIDC replay holds survived loss of quorum, caller and restart");
     println!("PostgreSQL OIDC evidence, ordering and credential roles cannot replace each other");
     println!(
         "PostgreSQL OIDC scoped evidence, wrong password and TOTP recovery passed on both entry points"
@@ -536,13 +627,15 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
             mut reader,
             mut writer,
             client,
+            faults: _,
             pids,
         } = realm(url, pool, &schema, schedule, false).await;
         let (mut login, mut refresh) = workload(&t, &secret, &client, pids).await;
         assert_eq!(state(pool, &schema).await.issued, 3);
         drop(t);
         drop(client);
-        let counts = worker.join().unwrap();
+        let (counts, incident) = worker.join().unwrap();
+        assert!(incident.is_none());
         assert_eq!(counts.completed, 3);
         assert_eq!(counts.denied, if case == Case::Recovered { 3 } else { 0 });
         assert_eq!(counts.timed_out, 0);

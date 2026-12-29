@@ -32,6 +32,7 @@ digraph IAMS {
         write [label="Scanner and restricted Porter\nCheck bundle and credential row"]
         response [label="Conditional insert\nCode or token response",fillcolor="#e3f5ed"]
         factors -> reader -> state -> endorsements -> reg
+        reader -> family [style=dashed,label="replay"]
         family -> reg [style=dashed]
         family -> write [style=dashed]
         {rank=same;endorsements;family}

@@ -45,7 +45,7 @@ impl Supervisor {
         password: &str,
         holds: UnixStream,
     ) -> io::Result<(Self, UnixStream)> {
-        Self::start(binary, plan, password, holds, false)
+        Self::start(binary, plan, password, holds, None)
     }
     /// The reader receives the scanner-facing connection from a separately
     /// supervised credential writer. Never give it the writer password.
@@ -54,16 +54,18 @@ impl Supervisor {
         plan: &Plan,
         password: &str,
         writer: UnixStream,
+        reporter: UnixStream,
     ) -> io::Result<(Self, UnixStream)> {
-        Self::start(binary, plan, password, writer, true)
+        Self::start(binary, plan, password, writer, Some(reporter))
     }
     fn start(
         binary: &Path,
         plan: &Plan,
         password: &str,
         peer: UnixStream,
-        evidence: bool,
+        reporter: Option<UnixStream>,
     ) -> io::Result<(Self, UnixStream)> {
+        let evidence = reporter.is_some();
         if plan.retry.is_some()
             || plan.subject.is_some() != evidence
             || plan.view(SystemClock.now()).is_none()
@@ -83,6 +85,9 @@ impl Supervisor {
         let (worker, app) = Worker::launch(command, plan, |line| {
             // Do not transmit the restricted secret until after the
             // scanner has replaced its process image and reported ready.
+            if let Some(socket) = reporter {
+                line.pass(&[socket.into()])?;
+            }
             line.send(&password, 4096)?;
             line.receive(16)
         })?;
@@ -150,6 +155,12 @@ fn serve(pin: &str, evidence: bool) -> io::Result<()> {
     };
     let epoch = view.domain.epoch;
     let (mut scanner, private) = screen(&line)?;
+    let reporter = if evidence {
+        let [report] = line.take()?;
+        Some(UnixStream::from(report))
+    } else {
+        None
+    };
     let password = Zeroizing::new(line.receive::<String>(4096)?);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -166,6 +177,7 @@ fn serve(pin: &str, evidence: bool) -> io::Result<()> {
     let window = plan.lease.issued..plan.lease.until;
     let alarms = Arc::new(AtomicU64::new(0));
     let porter = if let Some(writer) = endpoint {
+        let incident = family::Reporter::open(reporter.ok_or_else(invalid)?, &view)?;
         let service = rt.block_on(Reader::open(
             plan,
             view,
@@ -173,6 +185,7 @@ fn serve(pin: &str, evidence: bool) -> io::Result<()> {
             writer,
             exit.try_clone()?,
             alarms.clone(),
+            incident,
         ))?;
         Porter::Read(Box::new(service))
     } else {

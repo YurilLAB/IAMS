@@ -8,7 +8,7 @@ use crate::{
     errands::{self, Errands, arguments, result},
 };
 use iams_core::{
-    Store, StoreError, TenantId, UserId,
+    Redemption, Store, StoreError, TenantId, UserId,
     model::{Browser, OAuthClient, PendingAuthorization, User, Wrong},
     policy::LockoutPolicy,
 };
@@ -29,6 +29,7 @@ pub(super) struct Reader {
     accepted: AtomicU64,
     refused: AtomicU64,
     alarms: Arc<AtomicU64>,
+    reporter: family::Reporter,
 }
 impl Reader {
     pub(super) async fn open(
@@ -38,6 +39,7 @@ impl Reader {
         writer: UnixStream,
         exit: UnixStream,
         alarms: Arc<AtomicU64>,
+        reporter: family::Reporter,
     ) -> io::Result<Self> {
         let subject = gate.subject.ok_or_else(invalid)?;
         let public =
@@ -73,6 +75,7 @@ impl Reader {
             store,
             writer,
             alarms,
+            reporter,
             accepted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
         };
@@ -171,6 +174,34 @@ impl Reader {
                 if !self.credential(name, &hash).await {
                     return None;
                 }
+                // Persist the refusal before returning a replay. The caller
+                // may disappear without sending a follow-up revoke_family.
+                if name == "redeem_code" {
+                    let outcome = self.store.redeem_code(&hash).await;
+                    if let Ok(Redemption::Replayed(c)) = &outcome {
+                        self.alarms.fetch_add(1, Ordering::Relaxed);
+                        self.reporter.refuse(&c.code_hash).ok()?;
+                    }
+                    return result(&outcome);
+                }
+                let outcome = self.store.consume_refresh(&hash).await;
+                if let Ok(Redemption::Replayed(t)) = &outcome {
+                    self.alarms.fetch_add(1, Ordering::Relaxed);
+                    self.reporter.refuse(&t.family_id).ok()?;
+                }
+                return result(&outcome);
+            }
+            "revoke_family" => {
+                let (family, _) = arguments::<(String, u64)>(json)?;
+                if !self.credential("redeem_code", &family).await {
+                    return None;
+                }
+                self.reporter.refuse(&family).ok()?;
+                // A local hold cannot stand in for an authorized, committed
+                // revocation. Never report a count or confirm shared success.
+                return result(&Err::<usize, _>(StoreError::Backend(
+                    "local hold pending authorized family revocation".into(),
+                )));
             }
             "put_code" | "put_refresh" => {
                 // Only the independently confined writer has insert rights.

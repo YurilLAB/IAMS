@@ -173,6 +173,7 @@ pub(super) async fn evidence(
     credentials: UnixStream,
     access: &rights::Access,
     split: bool,
+    reporter: UnixStream,
 ) -> (Supervisor, iams_server::errands::Client) {
     plan.database.writer = access.auth.writer.clone();
     plan.subject = Some(subject);
@@ -181,6 +182,7 @@ pub(super) async fn evidence(
         &plan,
         &access.auth.password,
         credentials,
+        reporter,
     )
     .unwrap();
     let status = monitor.status().unwrap();

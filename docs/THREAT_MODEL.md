@@ -45,8 +45,13 @@ and permit denial of service. Signed records, the role checks, invoker
 triggers and lease fence all depend on trusted database administration.
 The test supervisor controls that administration and worker startup.
 The local family journal requires a trusted supervisor, independent
-checkpoint retention and correct descriptor handoff. A disconnected
-journal blocks new issuance and storage. Ending the family in PostgreSQL
+checkpoint retention and correct descriptor handoff. The evidence Porter
+can cause denial of service through its refusal-only incident channel. It
+cannot use it to inspect, clear or confirm a hold. A disconnected reporter
+or journal blocks new issuance and storage. Replay detection requires the
+store and an unexpired evidence lease. Independently record the journal head
+on every change, including automatic incidents. Losing an acknowledgement
+can require offline verification before restart. Ending the family in PostgreSQL
 requires a separate incident decision by operators and three current
 voters. Orderer credentials can stop issuance, so their custody matters
 for availability. Restoring a database from before an end can lose the

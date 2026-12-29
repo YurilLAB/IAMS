@@ -1,6 +1,7 @@
 //! A local refusal is independent of membership, PostgreSQL, the signer
-//! and the vote network. Only a trusted supervisor can request a hold.
+//! and the vote network. The evidence Porter can only add refusals.
 //! Each executor has its own read-only connection to the locked journal.
+mod incident;
 use super::{Digest, Holds, Session, invalid, io, sha256};
 use crate::operators::quorum::issuer::family;
 use crate::{
@@ -15,13 +16,17 @@ use crate::{
 use iams_core::{Clock, SystemClock};
 use iams_crypto::{b64, random};
 use iams_oidc::authority::release::Statement;
+pub(crate) use incident::Reporter;
 use serde::{Deserialize, Serialize};
 use std::{
     net::Shutdown,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Session identifiers survive voter replacement, key rotation and role
@@ -63,6 +68,7 @@ impl Start {
 #[serde(rename_all = "snake_case")]
 enum Control {
     Pending,
+    Checkpoint,
     Hold(Digest),
     Confirm(Box<Confirmation>),
 }
@@ -140,9 +146,29 @@ impl super::FamilyCheck for Gate {
     }
 }
 
+/// This view is private to the recovery supervisor. Never expose the
+/// outstanding family or the head in diagnostics, metrics or HTTP.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    pub head: Digest,
+    pub first: Option<Digest>,
+    pub pending: usize,
+    pub reporter_ready: bool,
+}
+impl std::fmt::Debug for Checkpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checkpoint")
+            .field("pending", &self.pending)
+            .field("reporter_ready", &self.reporter_ready)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct Supervisor {
     child: Child,
     control: Option<Wire>,
+    report: Option<UnixStream>,
 }
 impl std::fmt::Debug for Supervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,6 +200,7 @@ impl Supervisor {
         let (ordering, first) = UnixStream::pair()?;
         let (storage, second) = UnixStream::pair()?;
         let (ours, theirs) = UnixStream::pair()?;
+        let (report, channel) = UnixStream::pair()?;
         let mut line = Wire::new(ours)?;
         let child = Command::new(binary)
             .env_clear()
@@ -187,13 +214,23 @@ impl Supervisor {
         let mut service = Self {
             child,
             control: None,
+            report: Some(report),
         };
+        line.pass(&[channel.into()])?;
         line.send(&start, 512)?;
         if !line.receive::<bool>(5)? {
             return Err(invalid());
         }
         service.control = Some(line);
         Ok((service, ordering, storage))
+    }
+    /// Hand this endpoint to the evidence Porter only, after it starts
+    /// the scanner. The read-only executors stay closed until the handshake.
+    pub fn take_reporter(&mut self) -> io::Result<UnixStream> {
+        self.report.take().ok_or_else(invalid)
+    }
+    pub fn checkpoint(&mut self) -> io::Result<Checkpoint> {
+        self.ask(Control::Checkpoint)
     }
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -202,7 +239,7 @@ impl Supervisor {
         let mut line = self.control.take().ok_or_else(invalid)?;
         line.start();
         line.send(&c, 32 * 1024)?;
-        let result = line.receive(160)?;
+        let result = line.receive(512)?;
         self.control = Some(line);
         Ok(result)
     }
@@ -244,17 +281,40 @@ impl Drop for Supervisor {
     }
 }
 
-fn check(mut wire: Wire, log: &Holds, scope: Digest) -> io::Result<()> {
+fn deny(log: &Holds, scope: Digest, family: Digest) -> io::Result<Digest> {
+    if family == [0; 32] {
+        return Err(invalid());
+    }
+    log.0
+        .lock()
+        .record(session(scope, family), super::DENY_FAMILY, family)
+}
+
+fn check(mut wire: Wire, log: &Holds, scope: Digest, connected: &AtomicBool) -> io::Result<()> {
     while let Some(req) = wire.accept::<Check>(512)? {
         if req.scope != scope || req.family == Some([0; 32]) {
             return Err(invalid());
         }
-        let clear = req.family.is_none_or(|f| !log.refuses(session(scope, f)));
+        let clear = req
+            .family
+            .is_none_or(|f| connected.load(Ordering::Acquire) && !log.refuses(session(scope, f)));
         wire.send(&(req.nonce, clear), 96)?;
     }
     Ok(())
 }
-fn manage(mut line: Wire, log: &Holds, start: &Start) -> io::Result<()> {
+fn checkpoint(log: &Holds, connected: &AtomicBool) -> io::Result<Checkpoint> {
+    let state = log.0.lock();
+    if !state.healthy {
+        return Err(invalid());
+    }
+    Ok(Checkpoint {
+        head: state.head,
+        first: state.incidents.values().next().copied(),
+        pending: state.sessions.values().filter(|v| v.is_none()).count(),
+        reporter_ready: connected.load(Ordering::Acquire),
+    })
+}
+fn manage(mut line: Wire, log: &Holds, start: &Start, connected: &AtomicBool) -> io::Result<()> {
     let scope = start.scope;
     line.send(&true, 5)?;
     while let Some(command) = line.accept(32 * 1024)? {
@@ -269,9 +329,9 @@ fn manage(mut line: Wire, log: &Holds, start: &Start) -> io::Result<()> {
                 }
                 line.send(&result, 160)?;
             }
-            Control::Pending => line.send(&log.pending().len(), 160)?,
-            Control::Hold(family) if family == [0; 32] => return Err(invalid()),
-            Control::Hold(family) => line.send(&log.deny(session(scope, family))?, 160)?,
+            Control::Pending => line.send(&checkpoint(log, connected)?.pending, 160)?,
+            Control::Checkpoint => line.send(&checkpoint(log, connected)?, 512)?,
+            Control::Hold(family) => line.send(&deny(log, scope, family)?, 160)?,
         }
     }
     Ok(())
@@ -281,22 +341,38 @@ pub fn run(path: &Path, pin: &str) -> io::Result<()> {
     let (one, two, control) = channels()?;
     let (first, second) = (Wire::new(one.try_clone()?)?, Wire::new(two.try_clone()?)?);
     let mut line = Wire::new(control)?;
+    let [channel] = line.take()?;
+    let reports = UnixStream::from(channel);
+    let reporter = Wire::new(reports.try_clone()?)?;
     let start: Start = line.receive(512)?;
     if start.pin()? != pin {
         return Err(invalid());
     }
     let log = Holds::open(journal(path)?, start.head)?;
+    if log
+        .0
+        .lock()
+        .incidents
+        .iter()
+        .any(|(id, family)| session(start.scope, *family) != *id)
+    {
+        return Err(invalid());
+    }
+    let connected = AtomicBool::new(false);
     let protected = confine::confine(&Needs::of_keeper()).map_err(|_| invalid())?;
     if !protected.gaps().is_empty() {
         return Err(invalid());
     }
     // A stalled query must never prevent a simultaneous emergency refusal.
     std::thread::scope(|threads| {
-        let a = threads.spawn(|| check(first, &log, start.scope));
-        let b = threads.spawn(|| check(second, &log, start.scope));
-        let result = manage(line, &log, &start);
+        let a = threads.spawn(|| check(first, &log, start.scope, &connected));
+        let b = threads.spawn(|| check(second, &log, start.scope, &connected));
+        let c = threads.spawn(|| incident::accept(reporter, &log, start.scope, &connected));
+        let result = manage(line, &log, &start, &connected);
         let _ = one.shutdown(Shutdown::Both);
         let _ = two.shutdown(Shutdown::Both);
+        let _ = reports.shutdown(Shutdown::Both);
+        c.join().map_err(|_| invalid())??;
         a.join().map_err(|_| invalid())??;
         b.join().map_err(|_| invalid())??;
         result
@@ -354,7 +430,15 @@ mod tests {
             } else {
                 caller.send(&Control::Hold([4; 32]), 512).unwrap();
             }
-            assert!(check(Wire::new(remote).unwrap(), &log, [1; 32]).is_err());
+            assert!(
+                check(
+                    Wire::new(remote).unwrap(),
+                    &log,
+                    [1; 32],
+                    &AtomicBool::new(true)
+                )
+                .is_err()
+            );
         }
         assert!(log.pending().is_empty());
         assert_eq!(dir.as_file().metadata().unwrap().len(), 0);

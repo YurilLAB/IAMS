@@ -9,7 +9,10 @@ import tempfile
 
 SCANNER = {"scanner-both-paths", "scanner-restart"}
 LOCAL = SCANNER | {"scanner-process", "password-js", "scim-lifecycle", "five-voters"}
-QUORUM = {"five-voters", "pg-ordering", "pg-live-grants", "pg-issuer"}
+QUORUM = {
+    "five-voters", "pg-ordering", "pg-live-grants", "pg-issuer",
+    "pg-replay-code", "pg-replay-refresh", "pg-replay-client",
+}
 STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations"}
 LANDLOCK = {"landlock-files", "landlock-tcp"}
 OPTIONAL = {

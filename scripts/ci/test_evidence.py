@@ -50,6 +50,12 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(self.exercise(profile, expected - {"pg-limited-role"}, **args), 1)
             self.assertEqual(self.exercise(profile, expected, **args), 0)
 
+    def test_no_replay_scenario_can_be_skipped(self):
+        settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
+        for missing in ["pg-replay-code", "pg-replay-refresh", "pg-replay-client"]:
+            self.assertEqual(self.exercise("quorum", evidence.QUORUM - {missing}, **settings), 1)
+        self.assertEqual(self.exercise("quorum", evidence.QUORUM, **settings), 0)
+
     def test_a_different_checkout_cannot_claim_the_results(self):
         with patch.object(evidence, "revision", side_effect=["old", "new"]):
             self.assertEqual(self.exercise("root", evidence.PROFILES["root"]), 1)

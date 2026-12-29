@@ -150,13 +150,27 @@ obtain a fresh answer for the authorization code fingerprint. The same
 fingerprint identifies all subsequent refreshes, scoped to the deployment,
 tenant, issuer and client. A new sign-in has a different identifier.
 
+Hand the single endpoint from `Supervisor::take_reporter` to the evidence
+Porter during startup. It has its own connection to the journal. Until
+the scoped handshake completes, and after a disconnect, both executors
+refuse every family. A replayed authorization code or refresh token
+increments a bounded alarm counter. Before returning the replay result,
+the evidence Porter sends only the family fingerprint, scope and a fresh
+correlation nonce. It waits for an acknowledgement after the journal
+syncs. This works with no voters reachable even if the caller never asks
+to revoke. A later scoped `revoke_family` also requests a local hold and
+returns an error while shared revocation is outstanding. It cannot claim
+a successful revocation or supply a count. A replay check requires a
+current lease and the original credential record. If the store itself is
+unavailable, use the supervisor's offline channel.
+
 On suspected compromise use the supervisor's dedicated hold command with
 that fingerprint. It waits for local durable storage only. Record the
 returned head separately. Restarting from a different head stops startup.
 A broken, cross-wired or stale check blocks release, including authorized
-retries. A genuine refusal adds to the refused count. Only a mismatched or
-malformed credential is an alarm. The journal stores session fingerprints,
-never the code or JWT. It has no clear operation.
+retries. The credential writer counts a genuine refusal separately from
+a malformed credential. The journal stores session and family fingerprints,
+never the code, refresh secret or JWT. It has no clear operation.
 
 This hold covers future decisions and delivery by the connected workers.
 Operations that already passed their last check can be in flight. Existing
@@ -170,9 +184,13 @@ revocation protocol.
 These are the trusted supervisor interfaces in the isolated experiment.
 The HTTP worker has neither the supervision channel nor the operator keys.
 
-1. Keep the family fingerprint in restricted incident records alongside the
-   independently retained journal head. The journal alone cannot reconstruct
-   that fingerprint. Check `Supervisor::pending` after restart.
+1. Read `Supervisor::checkpoint` on its private socket. Retain the head and
+   incident separately after each change. `first` names one pending family
+   by fingerprint. Recheck after reconciling each one until `pending` is zero.
+   Older entries without a family fingerprint require the supervisor's
+   restricted incident records. An uncheckpointed append stops ordinary
+   startup. Preserve the log and independently verify it before recovery.
+   Never discard the suffix or reset the head to restore availability.
 2. With a current lease, use `Control::recorded_end` to recover a signed
    receipt if an acknowledgement was lost. Otherwise request a fresh
    `Control::propose_end` for the family and a unique 16-byte proposal ID.
@@ -197,6 +215,11 @@ The HTTP worker has neither the supervision channel nor the operator keys.
    signatures and commit time itself. This only closes pending work.
    A receipt from an untrusted or retired domain cannot clear that work.
    Resolve outstanding incidents before retiring an epoch.
+
+Run `--oidc --replay` for code reuse, refresh reuse through the split
+relay and a lost caller. Each test restores all five voters and attempts
+a legitimate refresh. It checks that nothing was released or committed
+as a shared revocation, then reopens the exact checkpoint.
 
 The test `--oidc --end` covers a local hold during code exchange and a
 split worker with a live series and no local refusal. It changes the

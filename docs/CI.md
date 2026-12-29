@@ -34,6 +34,9 @@ store conformance with owner and limited logins, concurrent migration,
 refresh ordering, actual HTTP and OIDC database connections, backup,
 file and TCP restrictions, the isolated role, grants and issuance.
 The quorum fixture also runs on its own. Both executions have to succeed.
+Each requires independent evidence for authorization code replay, refresh
+reuse via the split relay and a client that never asks for revocation.
+The coverage driver exercises the same three conditions.
 Isolated personal OIDC and administrative grant installations share a
 machine during testing. These tests establish no multi-host availability.
 

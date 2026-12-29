@@ -24,7 +24,9 @@ evidence Porter handles internal reads, attempts and one-way consumption.
 Credential writes cross a second scanner into the credential Porter. Each
 of the three workers has a different PostgreSQL login. The orderer and
 credential writer independently consult the same confined local family
-journal through read-only channels. A separate supervision channel carries
+journal through read-only channels. The evidence Porter reports replays
+through a separate refusal-only connection before returning a response.
+Loss of that connection stops releases. A separate supervision channel carries
 operator requests for a specific family. Three fresh votes authorize the
 orderer to close that family in PostgreSQL. Its signed receipt reconciles
 the local hold without removing the refusal. Both fixtures use real

@@ -218,7 +218,7 @@ impl Installation {
         ready: std::sync::mpsc::SyncSender<(Vec<u32>, Live)>,
         access: rights::Access,
         (mut holds, journal): (family::Supervisor, UnixStream),
-    ) -> Counts {
+    ) -> (Counts, Option<[u8; 32]>) {
         let pool = PgPool::connect(&url).await.unwrap();
         let (mut child, mut monitor, order) =
             self.worker(&pool, &url, &schema, &access, &journal).await;
@@ -465,14 +465,30 @@ impl Installation {
         drop(order);
         drop(monitor);
         assert!(child.wait().unwrap().success());
+        let checkpoint = holds.checkpoint().unwrap();
+        let incident = if stopped.is_none() {
+            checkpoint.first
+        } else {
+            None
+        };
+        if let Some(family) = incident {
+            assert_eq!(checkpoint.pending, 1);
+            stopped = Some((checkpoint.head, family, false));
+        }
         holds.stop().unwrap();
         if let Some((head, family, confirmed)) = stopped {
+            assert_eq!(checkpoint.head, head);
+            assert_eq!(checkpoint.first, (!confirmed).then_some(family));
             let log = self.dir.path().join("holds");
             let launch =
                 |h| family::Supervisor::launch(Path::new(crate::IAMS), &log, h, &self.view);
             assert!(launch([0; 32]).is_err());
             let (mut restarted, _first, _second) = launch(head).unwrap();
             assert_eq!(restarted.pending().unwrap(), usize::from(!confirmed));
+            let recovered = restarted.checkpoint().unwrap();
+            assert!(!recovered.reporter_ready);
+            assert_eq!(recovered.first, checkpoint.first);
+            assert_eq!(recovered.head, checkpoint.head);
             assert_eq!(restarted.hold(family).unwrap(), head);
             assert_eq!(
                 std::fs::metadata(log).unwrap().len(),
@@ -481,7 +497,7 @@ impl Installation {
             restarted.stop().unwrap();
         }
         pool.close().await;
-        connections.network.counts()
+        (connections.network.counts(), incident)
     }
 }
 
