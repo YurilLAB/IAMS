@@ -1,0 +1,150 @@
+//! Exercise the actual filter executable with only inherited Unix sockets.
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used)]
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::{
+    fd::OwnedFd,
+    unix::net::{UnixDatagram, UnixStream},
+};
+use std::process::{Child, Command};
+use std::time::Duration;
+
+struct Filter {
+    client: UnixStream,
+    porter: UnixStream,
+    report: UnixDatagram,
+    child: Child,
+}
+
+fn frame(number: u64, body: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(8 + body.len()).unwrap();
+    [&len.to_le_bytes()[..], &number.to_le_bytes(), body].concat()
+}
+
+impl Filter {
+    fn new() -> Self {
+        Self::launch(false)
+    }
+    fn launch(supervised: bool) -> Self {
+        let (client, input) = UnixStream::pair().unwrap();
+        let (porter, output) = UnixStream::pair().unwrap();
+        let (report, status) = UnixDatagram::pair().unwrap();
+        let limit = Some(Duration::from_secs(8));
+        client.set_read_timeout(limit).unwrap();
+        porter.set_read_timeout(limit).unwrap();
+        report.set_read_timeout(limit).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+            .arg("scanner")
+            .args(supervised.then_some("--supervised"))
+            .env_clear()
+            .stdin(OwnedFd::from(input))
+            .stdout(OwnedFd::from(output))
+            .stderr(OwnedFd::from(status))
+            .spawn()
+            .unwrap();
+        Self {
+            client,
+            porter,
+            report,
+            child,
+        }
+    }
+
+    fn accept(&mut self, number: u64) {
+        let valid = frame(number, b"\x04pingnull");
+        self.client.write_all(&valid).unwrap();
+        let mut received = vec![0; valid.len()];
+        self.porter.read_exact(&mut received).unwrap();
+        assert_eq!(received, valid);
+    }
+
+    fn stops(&mut self, number: u64, reason: u8) {
+        // This impossible length is the existing alarm signal. No
+        // application request before it, no fallback connection after it.
+        let mut msg = [0; 16];
+        assert_eq!(self.report.recv(&mut msg).unwrap(), 9);
+        assert_eq!(msg[0], reason);
+        assert_eq!(msg[1..9], number.to_le_bytes());
+        let mut received = Vec::new();
+        // Closing with an unread reply body can yield ECONNRESET after
+        // the alarm signal. Check every byte received before the close.
+        if let Err(e) = self.porter.read_to_end(&mut received) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        assert_eq!(received, [0; 4]);
+        assert!(!self.child.wait().unwrap().success());
+    }
+}
+impl Drop for Filter {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn no_application_work_on_malformed_input_and_no_payload_in_the_report() {
+    for (bad, reason) in [
+        (vec![255; 4], 1),
+        (vec![0, 1], 2),
+        (vec![100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5], 2),
+        (frame(1, b"\x04pingnull"), 1),
+        (frame(0, b"\x04show[\"opaque-secret\"]"), 1),
+        (frame(0, b"\x0ctell_keepers[\"opaque\",1]"), 1),
+    ] {
+        let mut filter = Filter::new();
+        filter.client.write_all(&bad).unwrap();
+        filter.client.shutdown(Shutdown::Write).unwrap();
+        filter.stops(0, reason);
+    }
+}
+
+#[test]
+fn only_the_matching_reply_is_released_and_numbers_cannot_repeat() {
+    for wrong_reply in [true, false] {
+        let mut filter = Filter::new();
+        filter.accept(0);
+        let reply = frame(u64::from(wrong_reply), b"{\"Ok\":null}");
+        filter.porter.write_all(&reply).unwrap();
+        if wrong_reply {
+            filter.stops(0, 1);
+            assert_eq!(filter.client.read(&mut [0; 1]).unwrap(), 0);
+        } else {
+            let mut released = vec![0; reply.len()];
+            filter.client.read_exact(&mut released).unwrap();
+            assert_eq!(released, reply);
+            filter.client.write_all(&frame(0, b"\x04pingnull")).unwrap();
+            filter.stops(1, 1);
+        }
+    }
+}
+
+#[test]
+fn supervised_filter_announces_confinement_and_stops_if_the_porter_leaves() {
+    let mut filter = Filter::launch(true);
+    let mut status = [0; 10];
+    assert_eq!(filter.report.recv(&mut status).unwrap(), 1);
+    assert_eq!(status[0], 1);
+    filter.accept(0);
+    let reply = frame(0, b"{\"Ok\":null}");
+    filter.porter.write_all(&reply).unwrap();
+    let mut released = vec![0; reply.len()];
+    filter.client.read_exact(&mut released).unwrap();
+    assert_eq!(released, reply);
+    filter.porter.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
+    assert!(filter.child.wait().unwrap().success());
+}
+
+#[test]
+fn unsolicited_responses_never_enter_the_next_exchange() {
+    let mut filter = Filter::launch(true);
+    assert_eq!(filter.report.recv(&mut [0; 10]).unwrap(), 1);
+    filter.porter.write_all(&frame(0, b"true")).unwrap();
+    let mut status = [0; 10];
+    assert_eq!(filter.report.recv(&mut status).unwrap(), 9);
+    assert_eq!(status[0], 1);
+    assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
+    assert!(!filter.child.wait().unwrap().success());
+}

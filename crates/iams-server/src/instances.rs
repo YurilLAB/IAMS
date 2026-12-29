@@ -34,7 +34,7 @@ const SIGNS_PER_SEC: u64 = 100;
 /// Addresses told of at once, those with the most requests first.
 const MOST_ADDRESSES: usize = 500;
 /// Accounts told of at once that have got mail, and what they got.
-const MOST_MAILS: usize = 500;
+pub(crate) const MOST_MAILS: usize = 500;
 /// Messages read at once. When starting, these are the latest ones.
 const MOST_MESSAGES: u32 = 1_000;
 /// Opened at once, in bytes. The key keeper takes no more than twice that.

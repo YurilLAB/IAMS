@@ -13,6 +13,20 @@ another kitchen-sink IdP with every legacy protocol switched on.
 > store. There is no admin web UI yet and it has not had an external security
 > review. See [the roadmap](docs/ROADMAP.md) before running it for anything important.
 
+### Experimental keeper approvals
+
+Linux administrators can test a separate request scanner with
+`server.scan_errands = true`. It screens the local and split back paths to the
+Porter. Existing installations keep their current behavior by default.
+**Three-of-five approval is experimental.** The separate [Linux grant
+profile](config/iams.grants.example.toml) requires a trusted launcher and
+independent ordering and signing. It enforces one exact role assignment.
+It cannot run the ordinary server. General server configurations still
+reject `server.keeper_quorum = true`. Check the local configuration with
+`iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md)
+for the supervised service and the isolated PostgreSQL tests of session
+revocation and [OIDC login and refresh](docs/QUORUM-OIDC.md).
+
 ## What you get
 
 | Area | Included |
@@ -1234,6 +1248,8 @@ collector, and **an audit log with fewer records than before**. To use it, call 
 | `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](#when-somebody-attacks) right now |
 | `iams_alarm_open` | 1 if there was an [alarm of the key keeper](#after-an-alarm-nobody-new-gets-in), here or at another instance, that nobody has looked into |
 | `iams_store_up` | Whether the store answers |
+| `iams_keeper_quorum_enforced` | Whether this running service enforces keeper approvals. Always 0 in this build |
+| `iams_scanner_pending`, `iams_scanner_peak`, `iams_scanner_busy_total` | Current and maximum outstanding requests and overload refusals on a local screened connection. Absent on a remote front |
 | `iams_instances` | How many instances with the same database this one hears of, with itself |
 | `iams_connections`, `iams_connections_max` | Open connections, by listener |
 | `iams_http_requests_total{route,status}`, `iams_http_request_duration_seconds` | Requests, and how long they took |

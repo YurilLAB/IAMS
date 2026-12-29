@@ -132,6 +132,10 @@ impl<'a> Marked<'a> {
         self.run
     }
 
+    pub(super) fn covers(&self, key: &VerifyingKey, original: &[u8]) -> bool {
+        self.run == short(key) && original.strip_suffix(b"}") == Some(self.rest) && self.is_by(key)
+    }
+
     pub(crate) fn is_by(&self, key: &VerifyingKey) -> bool {
         key.verify(&[CONTEXT, self.rest].concat(), &self.signature)
     }
@@ -384,6 +388,10 @@ impl Runs {
         self.older.insert(name.into());
         let event = Event::new("system", RUN_ELSEWHERE, Outcome::Success);
         is_new.then(|| event.detail("instance", name).detail("marks", "nothing"))
+    }
+
+    pub(super) fn mark_key(&self) -> VerifyingKey {
+        self.key.verifying_key().clone()
     }
 
     /// `json` is an object that isn't empty. The same with a mark.

@@ -30,6 +30,8 @@ parking_lot.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -49,7 +51,7 @@ seccompiler.workspace = true
 tokio-rustls.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 iams-store-postgres.workspace = true
@@ -73,3 +75,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "quorum"
+harness = false

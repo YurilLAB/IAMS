@@ -29,6 +29,9 @@
 //! Changes that could be a foothold are also reported to the administrator
 //! whose account made them.
 
+#[cfg(target_os = "linux")]
+pub mod grant;
+
 use std::collections::BTreeSet;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -763,8 +766,19 @@ async fn assign_role(
     Path(id): Path<String>,
     json: Result<Json<AssignRole>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
-    admin.require_change(&s, builtin::ROLES_ASSIGN).await?;
+    let (admin, user, change) = prepare_role(&s, visitor, credentials, id, json).await?;
+    admin.open_door(&s, &user, change).await
+}
+
+async fn prepare_role(
+    s: &Shared,
+    visitor: Visitor,
+    credentials: Credentials,
+    id: String,
+    json: Result<Json<AssignRole>, JsonRejection>,
+) -> Result<(Admin, User, Opening), ApiError> {
+    let admin = Admin::load(s, &credentials, visitor, SCOPE_ADMIN_ROLES).await?;
+    admin.require_change(s, builtin::ROLES_ASSIGN).await?;
     let req = body(json)?;
     let role = admin
         .roles
@@ -789,8 +803,8 @@ async fn assign_role(
             most / 3600
         )));
     }
-    admin.require_covers(&s, &role.permissions, rbac::last_second(until))?;
-    let user = admin.user_in_tenant(&s, &id).await?;
+    admin.require_covers(s, &role.permissions, rbac::last_second(until))?;
+    let user = admin.user_in_tenant(s, &id).await?;
     if user.has_role(role.id, now) && user.role_ends.get(&role.id) != until.as_ref() {
         // In a version from before that, it would still end at another time.
         return Err(ApiError::new(
@@ -803,7 +817,7 @@ async fn assign_role(
         role: role.id,
         until,
     };
-    admin.open_door(&s, &user, change).await
+    Ok((admin, user, change))
 }
 
 #[derive(Debug, Serialize)]

@@ -6436,3 +6436,171 @@ fn one_ends_after_an_alarm(change: impl FnOnce(&mut Site)) {
     );
     second.stop();
 }
+
+#[test]
+fn scanned_local_and_split_sign_in() {
+    for split in [false, true] {
+        let mut site = Site::new("scan_errands = true", QUICK);
+        if split {
+            site.split();
+        }
+        let running = site.start();
+        site.sign_in(PASSWORD, None).unwrap();
+        running.stop();
+    }
+}
+
+#[test]
+fn scanner_loss_stops_service_and_restart_recreates_the_filter() {
+    let site = Site::new("scan_errands = true", QUICK);
+    let (ok, status) = site.run(&["quorum-status"]);
+    assert!(
+        ok && status.contains("scanner_configured=true")
+            && status.contains("quorum_enforced=false")
+    );
+    let mut running = site.start();
+    let pid = running.process("iams-scanner");
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(!running.ended().success());
+    gone(pid);
+    let fresh = site.start();
+    assert_ne!(fresh.process("iams-scanner"), pid);
+    site.sign_in(PASSWORD, None).unwrap();
+    fresh.stop();
+}
+
+#[test]
+#[ignore = "local timing comparison, run alone with --ignored --nocapture"]
+fn measure_scanned_errands() {
+    fn report(scan: bool, op: &str, mut samples: Vec<Duration>) {
+        let n = samples.len();
+        samples.sort();
+        let percentile = |pct: usize| samples[(n * pct).div_ceil(100) - 1].as_micros();
+        let rate = n as f64 / samples.iter().sum::<Duration>().as_secs_f64();
+        println!(
+            "scan={scan} op={op} n={n} ops_per_s={rate:.2} p50_us={} p95_us={} p99_us={}",
+            percentile(50),
+            percentile(95),
+            percentile(99)
+        );
+    }
+    fn usage(pids: &[u32]) -> (u64, u64) {
+        let mut ticks = 0;
+        let mut rss = 0;
+        for pid in pids {
+            let stats = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            ticks += stats
+                .split_whitespace()
+                .skip(13)
+                .take(2)
+                .map(|s| s.parse::<u64>().unwrap())
+                .sum::<u64>();
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            rss += status
+                .lines()
+                .find(|s| s.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+        }
+        (ticks, rss)
+    }
+    for scan in [false, true] {
+        let mut site = Site::new(
+            &format!("scan_errands = {scan}"),
+            &format!("{QUICK}\n{OFTEN}\nadmin_require_mfa = false\nnew_browser_code = \"never\""),
+        );
+        let hash = plain_hash(PASSWORD);
+        site.more = format!(
+            r#"
+        [[tenants.roles]]
+        name = "grantor"
+        permissions = ["iams:roles:assign","docs:read"]
+        [[tenants.users]]
+        username = "helen"
+        password_hash = {hash}
+        roles = ["grantor"]
+        [[tenants.clients]]
+        client_id = "console"
+        name = "Console"
+        redirect_uris = ["http://localhost:9/cb"]
+        scopes = ["openid", "iams:admin"]
+        [[tenants.clients]]
+        client_id = "offline"
+        name = "Offline"
+        redirect_uris = ["http://localhost:9/cb"]
+        scopes = ["openid", "offline_access"]
+        "#
+        );
+        let running = site.start();
+        let mut pids = running.processes().to_vec();
+        if scan {
+            pids.push(running.process("iams-scanner"))
+        }
+        let own = site.sign_in(PASSWORD, None).unwrap();
+        let me = site
+            .send(
+                "GET",
+                "/account/v1/me",
+                &format!("authorization: Bearer {own}\r\n"),
+                "",
+            )
+            .json();
+        let path = format!("/admin/v1/users/{}/roles", me["id"].as_str().unwrap());
+        let token = site
+            .sign_in_to("console", "iams:admin:roles", "helen", PASSWORD, None)
+            .unwrap();
+        let headers =
+            format!("content-type: application/json\r\nauthorization: Bearer {token}\r\n");
+        let mut login = Vec::new();
+        let mut refresh = Vec::new();
+        let mut role = Vec::new();
+        let (cpu, mut peak) = usage(&pids);
+        // Each sample spends two of the default sixty hourly admin changes.
+        for _ in 0..24 {
+            let start = Instant::now();
+            let (done, _) = site.type_password("offline", "offline_access", "alice", PASSWORD, "");
+            let to = done.header("location").unwrap();
+            let code = between(&to, "code=", "&");
+            let exchange = format!(
+                "grant_type=authorization_code&client_id=offline&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            );
+            let tokens = site.send("POST", "/token", FORM, &exchange).json();
+            let secret = tokens["refresh_token"].as_str().unwrap();
+            login.push(start.elapsed());
+            let start = Instant::now();
+            let response = site.send(
+                "POST",
+                "/token",
+                FORM,
+                &format!("grant_type=refresh_token&client_id=offline&refresh_token={secret}"),
+            );
+            assert!(response.json()["access_token"].is_string());
+            refresh.push(start.elapsed());
+            let start = Instant::now();
+            let given = site.send("POST", &path, &headers, r#"{"role":"reader"}"#);
+            assert!(given.ok(), "role grant failed");
+            role.push(start.elapsed());
+            assert!(
+                site.send("DELETE", &format!("{path}/reader"), &headers, "")
+                    .ok()
+            );
+            peak = peak.max(usage(&pids).1);
+        }
+        println!(
+            "scan={scan} cpu_ticks={} sampled_rss_kib={peak}",
+            usage(&pids).0 - cpu
+        );
+        report(scan, "sign-in", login);
+        report(scan, "refresh", refresh);
+        report(scan, "role", role);
+        running.stop();
+    }
+}

@@ -86,6 +86,8 @@ const KEPT: &[(&str, &[&str])] = &[
             "master_key",
             "master_key_command",
             "keeper_key",
+            "scan_errands",
+            "keeper_quorum",
             "signing_agent",
             "signing_key",
             "signing_alg",
@@ -211,6 +213,8 @@ mod tests {
         data_dir = "/var/lib/secret-place"
         master_key_command = ["/usr/bin/secret-kms"]
         keeper_key = "/var/lib/secret-keeper"
+        scan_errands = true
+        keeper_quorum = false
         isolation = "require"
 
         [back]
@@ -258,6 +262,8 @@ mod tests {
         let cfg = Config::from_view(view).unwrap();
         assert_eq!(cfg.server.issuer, "https://id.example.com");
         assert_eq!(cfg.server.bind.port(), 8443);
+        assert!(!cfg.server.scan_errands);
+        assert!(!cfg.server.keeper_quorum);
         assert_eq!(cfg.security.rate_limit_per_minute, 7);
         assert_eq!(cfg.storage.backend, Backend::Postgres);
         // There is one, wherever it is.

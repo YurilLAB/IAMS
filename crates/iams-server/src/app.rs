@@ -277,7 +277,7 @@ pub fn admin_router(state: Shared) -> Router {
 }
 
 /// Health checks and the layers every listener has.
-fn finish(routes: Router<Shared>, state: Shared) -> Router {
+pub(crate) fn finish(routes: Router<Shared>, state: Shared) -> Router {
     let routes = routes
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(oidc::readyz))

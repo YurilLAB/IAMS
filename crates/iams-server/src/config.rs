@@ -395,6 +395,12 @@ impl ServerConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// Experimental Linux screening of Porter requests.
+    #[serde(default)]
+    pub scan_errands: bool,
+    /// Reserved until all final executors enforce quorum.
+    #[serde(default)]
+    pub keeper_quorum: bool,
     /// Public issuer URL, e.g. `https://id.example.com`.
     pub issuer: String,
     /// Listen address.
@@ -1230,6 +1236,16 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_string()));
+        if self.server.keeper_quorum {
+            return bad(
+                "keeper quorum unavailable: missing independent ordering, evidence and signing enforcement",
+            );
+        }
+        if self.server.scan_errands
+            && (!cfg!(target_os = "linux") || self.server.isolation == Isolation::Off)
+        {
+            return bad("scan_errands needs Linux and process isolation");
+        }
         let iss = &self.server.issuer;
         if iss.contains(['?', '#']) || iss.chars().any(char::is_whitespace) {
             return bad("server.issuer must not contain a query, fragment or whitespace");
@@ -1784,6 +1800,15 @@ mod tests {
         assert_eq!(hash(PasswordHasher::recommended()), Vec::<String>::new());
         let weak = hash(PasswordHasher::insecure_fast_for_tests());
         assert!(weak.len() == 1 && weak[0].contains("acme/a "), "{weak:?}");
+    }
+
+    #[test]
+    fn quorum_cannot_silently_fall_back() {
+        assert!(!Config::parse(MIN).unwrap().server.keeper_quorum);
+        assert!(Config::parse(&format!("{MIN}\nkeeper_quorum = true")).is_err());
+        assert!(
+            Config::parse(&format!("{MIN}\nisolation = \"off\"\nscan_errands = true")).is_err()
+        );
     }
 
     #[test]

@@ -91,7 +91,20 @@ pub fn source(name: &str, token: &str) -> Source {
 
 /// Setup with a customised application state (rate limits, proxies, ...).
 pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
-    let clock = Arc::new(ManualClock::new(START));
+    setup_at(START, customise).await
+}
+
+/// A bounded approval fixture shares real process clocks.
+pub async fn setup_at(start: u64, customise: impl FnOnce(AppState) -> AppState) -> T {
+    setup_on(start, default_store().await, customise).await
+}
+
+pub async fn setup_on(
+    start: u64,
+    raw: Arc<dyn Store>,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
+    let clock = Arc::new(ManualClock::new(start));
     let audit = Arc::new(MemorySink::default());
     let config = ProviderConfig {
         login_min_response: std::time::Duration::ZERO,
@@ -109,13 +122,12 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
     let hasher = PasswordHasher::insecure_fast_for_tests();
     let log = audit_log(&audit);
     let setup = authority_of(&keys, &config, &clock, &log);
-    let raw = default_store().await;
     let store = guarded(&raw, &setup, &clock, &log);
     let tenant = Tenant {
         id: TenantId::generate(),
         slug: "acme".into(),
         name: "Acme".into(),
-        created_at: START,
+        created_at: start,
     };
     store.create_tenant(tenant.clone()).await.unwrap();
     let role = |name: &str, perms: &[&str]| Role {
@@ -127,7 +139,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             .iter()
             .map(|p| Permission::parse(p).unwrap())
             .collect(),
-        created_at: START,
+        created_at: start,
         card: Card::default(),
     };
     let sign_role = |role| ask(&setup).sign_role(role, Proof::Setup).unwrap();
@@ -154,7 +166,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
         ("helen", Some(&helpdesk)),
         ("bob", None),
     ] {
-        let mut u = User::new(tenant.id, name.into(), START);
+        let mut u = User::new(tenant.id, name.into(), start);
         u.email = Some(format!("{name}@acme.example"));
         u.password_hash = Some(hasher.hash(PASSWORD).unwrap());
         if let Some(r) = role {
@@ -189,7 +201,7 @@ pub async fn setup_with(customise: impl FnOnce(AppState) -> AppState) -> T {
             networks: Vec::new(),
             post_logout_redirect_uris: Vec::new(),
             own_sign_in: false,
-            created_at: START,
+            created_at: start,
             card: Card::default(),
         },
         Proof::Setup,
@@ -235,7 +247,7 @@ pub fn restarted(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
 }
 
 /// It goes on after what is in there.
-fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
+pub(crate) fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
     let last = sink.records().last().cloned();
     Arc::new(
         AuditLog::new(AUDIT_KEY, Box::new(sink.clone()), last.as_ref())
@@ -245,7 +257,7 @@ fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
     )
 }
 
-fn authority_of(
+pub(crate) fn authority_of(
     keys: &Arc<KeyRing>,
     config: &ProviderConfig,
     clock: &Arc<ManualClock>,
@@ -290,6 +302,26 @@ fn instance(
     customise: impl FnOnce(AppState) -> AppState,
 ) -> T {
     let authority = authority_of(&keys, &config, &clock, &log);
+    instance_with(
+        (raw, clock, keys),
+        (tenant, secret),
+        (audit, log),
+        config,
+        setup,
+        authority,
+        customise,
+    )
+}
+
+pub(crate) fn instance_with(
+    (raw, clock, keys): (Arc<dyn Store>, Arc<ManualClock>, Arc<KeyRing>),
+    (tenant, secret): (TenantId, String),
+    (audit, log): (Arc<MemorySink>, Arc<AuditLog>),
+    config: ProviderConfig,
+    setup: LocalAuthority,
+    authority: LocalAuthority,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
     let authority = Arc::new(authority.with_history(&audit.records()));
     let store = guarded(&raw, &authority, &clock, &log);
     let provider = Provider {

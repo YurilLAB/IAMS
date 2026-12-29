@@ -1181,6 +1181,8 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "sqlx-core",
+ "sqlx-postgres",
  "tempfile",
  "thiserror",
  "tokio",

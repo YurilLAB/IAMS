@@ -80,6 +80,7 @@ use crate::{
 };
 use iams_crypto::keeper::{KeeperKey, KeeperSecret};
 
+mod external;
 mod sessions;
 
 /// What the authority goes by. It learns this once, when it starts.
@@ -304,6 +305,9 @@ struct Grant {
     exp: u64,
     /// Fingerprint of the code or refresh token.
     secret: String,
+    /// Fingerprint of the authorization code that opened a voted family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<[u8; 32]>,
     /// For codes only.
     code: Option<CodeGrant>,
     /// Fingerprint of the application's key, if it has one.
@@ -753,6 +757,7 @@ pub struct Keys {
 /// Decides on its own keys.
 #[derive(Debug)]
 pub struct LocalAuthority {
+    release: Option<super::release::Boundary>,
     tokens: Arc<KeyRing>,
     records: SigningKey,
     seal: SealKey,
@@ -843,6 +848,7 @@ impl LocalAuthority {
         let run = Run::begin(began);
         let watch_key = *hash::derive_key(&*keys.decoys, "names between instances");
         Self {
+            release: None,
             tokens: keys.tokens,
             records: keys.records,
             seal: keys.seal,
@@ -1740,6 +1746,9 @@ impl LocalAuthority {
         client: OAuthClient,
         sender: Sender,
     ) -> Result<Confirmed, Refusal> {
+        if self.release.is_some() {
+            return Err(super::release::denied());
+        }
         let waiting: Waiting = self.open(WAITING, &waiting).ok_or(Refusal::Expired)?;
         let grant = waiting.grant;
         let user = self.check_owner(&grant, &user, &client)?;
@@ -3076,6 +3085,12 @@ impl LocalAuthority {
             computer,
             ..self.grant_for_code(&request, code_hash, ip.as_deref())
         };
+        if let Some(gate) = &self.release {
+            let done = self.finished(request, &grant, &user, session);
+            self.check_code(gate, &ticket, &user, &grant, &done)?;
+            self.record(event)?;
+            return Ok(done);
+        }
         self.record(event)?;
         if user.for_emergencies {
             self.record(
@@ -3107,6 +3122,7 @@ impl LocalAuthority {
             amr: Vec::new(),
             exp: now + self.rules.read().code_ttl,
             secret: code_hash,
+            family: None,
             code: Some(CodeGrant {
                 redirect_uri: request.redirect_uri.clone(),
                 code_challenge: request.code_challenge.clone(),
@@ -3133,6 +3149,7 @@ impl LocalAuthority {
         session: Option<NewSession>,
     ) -> Finished {
         Finished {
+            approved_expiry: self.release.is_some().then_some(grant.exp),
             grant: self.seal(CODE, grant),
             redirect_uri: request.redirect_uri,
             auth_time: grant.auth_time,
@@ -3368,13 +3385,26 @@ impl LocalAuthority {
             name: user.display_name.clone().filter(|_| has(SCOPE_PROFILE)),
             email: user.email.clone().filter(|_| has(SCOPE_EMAIL)),
         });
-        self.record(
-            Event::new(&grant.client, "oauth.token", Outcome::Success)
-                .tenant(user.tenant_id)
-                .target(user.id)
-                .ip(ip)
-                .detail("grant_type", grant_type),
-        )?;
+        let event = Event::new(&grant.client, "oauth.token", Outcome::Success)
+            .tenant(user.tenant_id)
+            .target(user.id)
+            .ip(ip)
+            .detail("grant_type", grant_type);
+        // Keep the existing audit-before-signing sequence for a local key.
+        // With an external key, first require a committed result. The token
+        // still cannot leave the authority until the audit append succeeds.
+        let external = if let Some(gate) = &self.release {
+            let input = external::credential(&grant.secret)?;
+            let family = if before.is_some() {
+                grant.family.ok_or_else(super::release::denied)?
+            } else {
+                input
+            };
+            Some((gate, input, family, event))
+        } else {
+            self.record(event)?;
+            None
+        };
         let due_at = self.password_due_at(&grant.amr, grant.auth_time);
         let refresh = grant.scopes.iter().any(|s| s == SCOPE_OFFLINE_ACCESS);
         let refresh = refresh.then(|| {
@@ -3384,16 +3414,38 @@ impl LocalAuthority {
             let idle = rules.admin_idle_max.max(rules.access_token_ttl + 60);
             let grant = Grant {
                 exp: grant.exp.min(due_at),
+                family: external.as_ref().map(|e| e.2),
                 secret: hash::fingerprint(&token),
                 idle_until: grant.is_for_admins().then_some(now + idle),
                 ..grant
             };
             FreshRefreshToken {
+                approved_issue: external.is_some().then_some(now),
                 expires_at: grant.exp.min(grant.idle_until.unwrap_or(u64::MAX)),
                 grant: self.seal(REFRESH, &grant),
                 token,
             }
         });
+        if let Some((gate, input, family, event)) = external {
+            let signed = self.check_tokens(
+                gate,
+                user,
+                (input, family, before.is_some()),
+                &access,
+                id.as_ref(),
+                refresh.as_ref(),
+            )?;
+            self.record(event)?;
+            return Ok(Tokens {
+                access_token: signed.access,
+                id_token: Some(signed.identity),
+                refresh,
+                elsewhere: false,
+                has_key: access.cnf.is_some(),
+                expires_in: access.exp.saturating_sub(self.now()),
+                last_use: unused::use_now(&self.records, user, now),
+            });
+        }
         let key = self.tokens.active();
         Ok(Tokens {
             access_token: jwt::issue_json(key, jwt::TYP_ACCESS_TOKEN, &self.marked(&access)?)

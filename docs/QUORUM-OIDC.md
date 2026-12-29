@@ -1,0 +1,168 @@
+# Experimental OIDC release
+
+This test exercises a narrowly scoped grant. It does not turn on distributed
+mode in `iams serve`. See the [decision record and runbook](QUORUM.md) for the
+other paths and activation requirements.
+
+## What the client sees
+
+The application requests `openid offline_access` from a confidential client
+with one pinned redirect. The user signs in with a password and TOTP. The
+client redeems the code using PKCE S256, client authentication and DPoP.
+The response contains ordinary signed access and ID tokens and a single-use
+refresh token. Refresh requires the same application key. The access token
+keeps the IAMS run mark. No additional claim needs client support.
+
+There are three separate decisions. A login approval cannot mint a token.
+A token approval cannot authorize a later refresh. The new refresh token,
+access token and ID token form one explicitly enumerated result.
+
+| Decision | Evidence the voters check | What the final executors verify |
+|---|---|---|
+| Login | Signed verifier result, subject and signed account revision, tenant, exact client and redirect, MFA methods and time, PKCE challenge, nonce, ticket fingerprint, scopes and expiry | The authority checks the signed completion and votes before returning a sealed code grant. The Porter and writer compare every code field before insertion. No browser session is issued. |
+| Redeem | The preceding authorized code, the verified client, PKCE and device proof, plus a live state attestation | The orderer checks the consumed code and that replay has not ended its family. The signer rechecks the bundle, challenge, actual marked access body and ID body. The writer checks the exact replacement credential. |
+| Refresh | The preceding authorized refresh, client, original factors and time, device, scopes, series, family and absolute expiry | Lock the consumed token and live family. Refuse a changed device, ended family or extended expiry. Run the same signing and storage checks for the exact successor. |
+
+Only a non-emergency user without roles is eligible. Other scopes, other
+factor combinations, reusable browser sessions, extra profile fields and
+unbound tokens are outside this policy. The suite uses a new disposable
+installation for each scenario. It does not combine the administrator and
+personal-client policies into one deployed cluster.
+
+## Who verifies each fact
+
+1. The existing authority verifies actual factors, login tickets, policy,
+   client, grants, proof of possession and replay state. Its separately pinned
+   Ed25519 evidence key attests to that result. It must be trusted to check
+   facts the other keepers cannot see. DPoP does not independently sign the
+   request body. No password, TOTP seed, raw code, JWT or refresh token goes
+   over the vote channel.
+2. The state service verifies the evidence and locks the authoritative
+   PostgreSQL epoch pointer, current user and signed client. For redemption
+   and rotation it verifies the preceding decision at its original completion
+   time, the exact stored row and live consumption and revocation columns.
+   The transaction ends before the network round. Each voter verifies both
+   independent attestations, its own pinned issuer policy, tenant, scope,
+   device and lifetime constraints and the exact proposal. The state service
+   is trusted for its database observations.
+3. A serializable transaction claims a unique proposal ID, input, output and
+   digest. Whole transactions retry on SQLSTATE 40001. Immediately before
+   signing, the service checks the same facts again under locks and answers
+   a fresh signer challenge for that reservation. All issuer checks fail
+   closed. A separate command creates a dedicated Ed25519 JWT key. The
+   [signing process](QUORUM.md#independent-signing-processes) loads and
+   locks it, enters confinement and authenticates the current lease.
+   It accepts a single typed operation and checks the votes,
+   policy, challenge and exact bodies itself. The synthetic HTTP process
+   receives only the JWT verification key.
+4. The orderer records the signed completion and seals the signed JWT pair
+   with a separate result key. The issuer checks the votes, receipt, exact
+   JWT bytes, signatures and required audit append before returning. A retry
+   with the same authorized proposal can return the same signed pair while
+   current. A fresh HTTP replay still encounters normal one-use checks.
+   Receipt data excludes raw credential and token bodies. The encrypted
+   result is sensitive service state and must stay outside audit exports.
+5. The existing `put_code` or `put_refresh` errand crosses the scanner.
+   The restricted Porter looks up the decision independently and compares
+   every field. The writer checks again under the epoch and state locks,
+   inserts the exact record and marks the work applied in one transaction.
+   The provider requires that write to succeed before replying to the client.
+   A duplicate checks the existing live row. It cannot recreate a deleted,
+   used, consumed or revoked credential.
+
+### Verifier and collector
+
+`issuer::gate::Gate` implements the authority's bounded release interface.
+Its own view pins the leased membership, policy and JWT verification key.
+It verifies the factor attestation and exact intended contents before
+requesting live state. It sends only the resulting pair of attestations
+on a single-purpose Unix stream to `Network::collect_issuer`. That task
+uses five pinned TLS relays and can be replaced by an untrusted forwarder.
+Each response must carry the actual votes. A boolean or a list that repeats
+a voter cannot initiate release. A deadline or framing error permanently
+closes that connection. The verifier checks the signed results, bundle,
+receipt and its lease again on return.
+
+### Private orderer
+
+The Linux `token-orderer` runs with a dedicated ordering key. The trusted
+supervisor pins the entire plan, including the policy, public signer, lease,
+initial publication checkpoint, PostgreSQL endpoint, roles and the digest of
+a random 32-byte result encryption key. It supplies that key and the worker
+password once over a private Unix socket. The result key must survive a
+legitimate restart. Keep it separate from all IAMS server and signing keys.
+
+The worker connects to PostgreSQL on loopback before confinement, verifies
+the lease fence, publication and grants and serves one bounded submission at
+a time. Its other two sockets carry submissions from the trusted authority
+and challenges from the JWT signer. Only supervision can read the active
+epoch, lease status and request counters. Preparing evidence precedes the
+network round. A release requires a second independent check of the stored
+statement, input, output, digest, votes and current state, including on retry.
+Expiry or loss of a channel requires a new supervised launch.
+
+### Credential Porter
+
+`credential-porter` has only a supervisor socket at startup. It creates
+its own scanner, passes the scanner front and alarm channel to supervision
+and then receives its own password. Its plan pins the storage role and
+contains no retry key. The supervisor releases the scanner front to its
+caller only after the worker verifies the installation and enters confinement.
+The Porter accepts only `put_code` and `put_refresh`. Other errands end the
+connection. Its fixed management response reports the epoch, lease status
+and counts of accepted writes (including retries), refusals and alarms.
+The application cannot submit its own receipt or vote count.
+
+### Separate PostgreSQL privileges
+
+The test owner provisions two temporary, non-inheriting logins. The
+orderer can append a release and update its reservation, completion and
+encrypted result. It cannot insert a code or refresh token, mark a decision
+applied or change membership. The storage login can inspect the public
+decision columns, append code and token rows, advance the family counter
+and mark an exact release applied. It cannot authorize a release, change
+its votes, read the encrypted JWT result, delete tokens or edit accounts.
+Neither login may alter a user or client. Their only update permission on
+those records covers a constant `guard` column for PostgreSQL row locks.
+
+The services check the schema owner, both logins, memberships, grants,
+table ownership and column access inside their transactions. Additional
+direct privileges stop both. Protected refresh insertion does not prune
+other records. Retention needs its own authorization. Ordinary deployments
+keep their existing insertion and pruning transaction.
+
+## Limits and recovery
+
+A failed request can still burn a factor, code or refresh token. The existing
+one-use checks run before final release. Never reset them to retry. Start a
+fresh sign-in. A durable selection with no result cannot be repurposed. After
+its deadline it cannot release credentials. Restoring or losing the issuer,
+orderer, run, client policy or signed account revision can invalidate the
+remaining family. Old credentials from another epoch require a new sign-in.
+The fixture has no production signer restore or result-retention service.
+
+Only the tested credential effects have these checks. Existing setup, factor
+enrollment, internal reads, attempt counters, pending login records, signed
+TOTP replay updates and other ordinary operations are outside this experiment.
+The fixture's test supervisor provisions disposable identities, a synthetic
+realm and a trusted owner database connection. It can administer all of them.
+This demonstrates process and protocol behavior on one host. Independence
+of administrative domains, checkpoints, operator custody, time sources,
+availability and prevention of all alternative writes require deployment
+controls. Production activation remains unavailable.
+
+## Reproduction
+
+Set `IAMS_TEST_DATABASE_URL` to a disposable PostgreSQL 16 database with schema
+creation privileges. The general grant suite also needs permission to create
+temporary restricted roles. Run the OIDC branch alone with the following command.
+
+```sh
+cargo test -p iams-server --locked --test quorum -- --oidc
+```
+
+The test checks withheld outputs at two votes, winning triples excluding K1,
+a family ended between votes and release, a different nonce or series, a
+tampered signature or JWT body, changed vote counts, a fenced epoch, identical
+authorized retries, an untrusted collector and ordinary JWT verification. A successful run prints
+`PostgreSQL OIDC`. Both screened local and back-relay paths are exercised.

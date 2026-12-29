@@ -117,6 +117,21 @@ pub fn issue_json(key: &SigningKey, typ: &str, claims: &[u8]) -> Result<String, 
     Ok(format!("{signing_input}.{sig}"))
 }
 
+/// Check the exact output of a separately administered issuer. The protected
+/// header, key, token type and payload must match the original request byte for
+/// byte. This does not check time or authorize the claims. Consumers still use
+/// [`decode`] with their own policy.
+pub fn matches_issued(key: &SigningKey, typ: &str, claims: &[u8], token: &str) -> bool {
+    if token.len() > MAX_TOKEN_LEN || claims.len() > MAX_TOKEN_LEN {
+        return false;
+    }
+    let Some((signed, signature)) = token.rsplit_once('.') else {
+        return false;
+    };
+    signed == with_header(key, typ, claims)
+        && b64::decode(signature).is_some_and(|s| key.verifying_key().verify(signed.as_bytes(), &s))
+}
+
 /// Verify a compact JWS against `ring` and `validation`, returning its claims.
 pub fn decode<C: DeserializeOwned>(
     ring: &KeyRing,
@@ -234,6 +249,34 @@ mod tests {
 
     fn ring(alg: Algorithm) -> KeyRing {
         KeyRing::new(SigningKey::generate(alg))
+    }
+
+    #[test]
+    fn a_verifier_has_no_signing_handle_and_checks_the_complete_requested_output() {
+        for alg in [Algorithm::EdDSA, Algorithm::ES256] {
+            let key = SigningKey::generate(alg);
+            let public = SigningKey::held_elsewhere(key.verifying_key().clone());
+            assert!(public.verification_only());
+            assert!(!key.verification_only());
+            let input = serde_json::to_vec(&claims()).unwrap();
+            assert!(issue_json(&public, TYP_ACCESS_TOKEN, &input).is_err());
+            let token = issue_json(&key, TYP_ACCESS_TOKEN, &input).unwrap();
+            assert!(matches_issued(&public, TYP_ACCESS_TOKEN, &input, &token));
+            assert!(!matches_issued(&public, TYP_ID_TOKEN, &input, &token));
+            assert!(!matches_issued(&public, TYP_ACCESS_TOKEN, b"{}", &token));
+            assert!(!matches_issued(
+                &public,
+                TYP_ACCESS_TOKEN,
+                &input,
+                &format!("{token}x")
+            ));
+            assert!(!matches_issued(
+                &SigningKey::generate(alg),
+                TYP_ACCESS_TOKEN,
+                &input,
+                &token
+            ));
+        }
     }
 
     fn forge(header: Value, payload: &Claims, key: &SigningKey) -> String {

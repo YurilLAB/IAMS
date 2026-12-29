@@ -135,6 +135,39 @@ pub async fn page(s: &Shared) -> String {
     let version = env!("CARGO_PKG_VERSION");
     page.sample("iams_build_info", &[("version", &version)], 1);
 
+    // No production activation exists. Never infer enforcement from the
+    // number of configured public keys or a healthy scanner connection.
+    page.one(
+        "iams_keeper_quorum_enforced",
+        "gauge",
+        "Whether this runtime enforces per-effect keeper approvals.",
+        0,
+    );
+    #[cfg(target_os = "linux")]
+    if let Some((pending, peak, full)) = s
+        .porter
+        .as_ref()
+        .and_then(crate::errands::Client::scan_pressure)
+    {
+        page.one(
+            "iams_scanner_pending",
+            "gauge",
+            "Outstanding requests on this screened connection.",
+            pending,
+        );
+        page.one(
+            "iams_scanner_peak",
+            "gauge",
+            "Most simultaneous requests since startup.",
+            peak,
+        );
+        page.one(
+            "iams_scanner_busy_total",
+            "counter",
+            "Requests refused because the screened connection was full.",
+            full,
+        );
+    }
     let answer = tokio::time::timeout(STORE_ANSWERS_WITHIN, p.store.ping()).await;
     let is_up = matches!(answer, Ok(Ok(())));
     let help = "Whether the store answers.";

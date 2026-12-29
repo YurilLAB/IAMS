@@ -549,7 +549,7 @@ impl Provider {
             scopes: issued.scopes.clone(),
             auth_time: issued.auth_time,
             amr: issued.amr,
-            issued_at: now,
+            issued_at: fresh.approved_issue.unwrap_or(now),
             expires_at: fresh.expires_at,
             consumed: false,
             revoked: false,
@@ -780,7 +780,7 @@ impl Provider {
         self.respond(tokens, client, user, scope, ip, |fresh| RefreshToken {
             token_hash: hash::fingerprint(&fresh.token),
             mark: series_of(&fresh.token).unwrap_or_default(),
-            issued_at: now,
+            issued_at: fresh.approved_issue.unwrap_or(now),
             expires_at: fresh.expires_at,
             consumed: false,
             revoked: false,

@@ -23,6 +23,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      - run: python3 scripts/check-quorum-inventory.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       # Searching the server's memory for passwords takes root.
@@ -62,6 +63,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Verify PostgreSQL quorum fixture is enabled
+        run: |
+          test -n "$IAMS_TEST_DATABASE_URL"
+          cargo test --locked -p iams-server --test quorum
       - run: cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
       # Some of it only root can look at, or only happens to root.
       - run: cargo test -p iams-server --test isolation --locked

@@ -12,8 +12,11 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -112,13 +115,26 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     questions: mpsc::UnboundedSender<Bytes>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>>,
-    next: AtomicU64,
+    next: Mutex<u64>,
+    screened: bool,
+    peak: AtomicUsize,
+    full: AtomicU64,
 }
 
 impl Client {
     /// Use a connection. If it breaks, `lost` hears why. Call it on the async
     /// runtime.
     pub fn new(line: UnixStream, lost: impl FnOnce(String) + Send + 'static) -> Self {
+        Self::with_screening(line, false, lost)
+    }
+
+    /// For an inherited connection to a scanner, bound outstanding requests
+    /// and enforce sequencing on the remote relay as well.
+    pub fn with_screening(
+        line: UnixStream,
+        screened: bool,
+        lost: impl FnOnce(String) + Send + 'static,
+    ) -> Self {
         let (from, to) = line.into_split();
         let (questions, to_send) = mpsc::unbounded_channel();
         let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>> = Arc::default();
@@ -150,7 +166,10 @@ impl Client {
         Self(Arc::new(Inner {
             questions,
             waiting,
-            next: AtomicU64::new(0),
+            next: Mutex::new(0),
+            screened,
+            peak: AtomicUsize::new(0),
+            full: AtomicU64::new(0),
         }))
     }
 
@@ -159,34 +178,67 @@ impl Client {
         if arguments.len() > LONGEST_QUESTION - 1024 {
             return Err(io::Error::other("too long"));
         }
-        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
         let len = u8::try_from(name.len()).map_err(io::Error::other)?;
-        self.send(
-            number,
-            frame(number, &[&[len], name.as_bytes(), &arguments])?,
-        )
+        self.enqueue(&[&[len], name.as_bytes(), &arguments])
+            .map(|(_, rx)| rx)
     }
 
-    fn send(&self, number: u64, question: Bytes) -> io::Result<oneshot::Receiver<Bytes>> {
-        let (answer, to_wait_for) = oneshot::channel();
-        self.0.waiting.lock().insert(number, answer);
-        self.0.questions.send(question).map_err(io::Error::other)?;
-        Ok(to_wait_for)
+    // Assign correlation numbers in wire order, even with concurrent callers.
+    fn enqueue(&self, parts: &[&[u8]]) -> io::Result<(u64, oneshot::Receiver<Bytes>)> {
+        let mut next = self.0.next.lock();
+        let number = *next;
+        let following = number
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("number exhausted"))?;
+        let question = frame(number, parts)?;
+        let (answer, rx) = oneshot::channel();
+        let mut waiting = self.0.waiting.lock();
+        if self.0.screened && waiting.len() >= 32 {
+            self.0.full.fetch_add(1, Ordering::Relaxed);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.0
+            .questions
+            .send(question)
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        waiting.insert(number, answer);
+        if self.0.screened {
+            self.0.peak.fetch_max(waiting.len(), Ordering::Relaxed);
+        }
+        *next = following;
+        Ok((number, rx))
+    }
+
+    /// Outstanding frames, high water mark and refusals on this process's
+    /// own connection. A remote front cannot attest to the back's condition.
+    pub fn scan_pressure(&self) -> Option<(usize, usize, u64)> {
+        self.0.screened.then(|| {
+            (
+                self.0.waiting.lock().len(),
+                self.0.peak.load(Ordering::Relaxed),
+                self.0.full.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    pub(crate) fn screened(&self) -> bool {
+        self.0.screened
     }
 
     /// Have something done for a server on another machine: `question` is what it sent,
-    /// without the number. Nobody has looked at it. There may never be an answer, and
-    /// whoever stops waiting for it leaves nothing behind.
+    /// without the number. A screened request occupies its slot until the
+    /// reply arrives, even if the remote client disconnects in the meantime.
     pub(crate) async fn pass_on(&self, question: &[u8]) -> io::Result<Bytes> {
         struct Waiting<'a>(&'a Inner, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                self.0.waiting.lock().remove(&self.1);
+                if !self.0.screened {
+                    self.0.waiting.lock().remove(&self.1);
+                }
             }
         }
-        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
+        let (number, answer) = self.enqueue(&[question])?;
         let _waiting = Waiting(&self.0, number);
-        let answer = self.send(number, frame(number, &[question])?)?;
         answer.await.map_err(io::Error::other)
     }
 
@@ -320,6 +372,41 @@ pub fn arguments<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Option<T> {
     serde_json::from_slice(json).ok()
 }
 
+/// The restricted Porter has exactly one scanner and one outstanding
+/// operation. Recheck frame numbering independently, and close on an
+/// unauthorized method instead of waiting for a reply that will never come.
+/// These endpoints acknowledge writes. They never return records.
+pub(crate) async fn serve_restricted(line: UnixStream, errands: &impl Errands) -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut line = BufReader::new(line);
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    for expected in 0..u64::MAX {
+        if line.fill_buf().await?.is_empty() {
+            return Ok(());
+        }
+        let turn = async {
+            let (number, question) = receive(&mut line, LONGEST_QUESTION)
+                .await?
+                .ok_or_else(invalid)?;
+            if number != expected {
+                return Err(invalid());
+            }
+            let (&len, rest) = question.split_first().ok_or_else(invalid)?;
+            let (name, args) = rest.split_at_checked(len.into()).ok_or_else(invalid)?;
+            let name = str::from_utf8(name).map_err(|_| invalid())?;
+            let result = errands.run(name, args).await.ok_or_else(invalid)?;
+            if result.len() > 1024 {
+                return Err(invalid());
+            }
+            line.write_all(&frame(number, &[&result])?).await
+        };
+        tokio::time::timeout(Duration::from_secs(15), turn)
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+    }
+    Err(invalid())
+}
+
 /// Do what the server asks for, until it is gone. The error is that it makes no
 /// sense any more.
 pub async fn serve(line: UnixStream, errands: Arc<impl Errands>) -> io::Result<()> {
@@ -374,6 +461,16 @@ macro_rules! store {
                 let result = self.run(stringify!($name), &($(&$arg,)*)).await;
                 result.unwrap_or_else(|e| Err(StoreError::Backend(e.to_string())))
             })*
+        }
+
+        #[cfg(test)]
+        const ALL_METHODS: &[&str] = &[$(stringify!($name)),*];
+
+        pub(crate) fn store_schema(name: &str, json: &[u8]) -> bool {
+            match name {
+                $(stringify!($name) => crate::scanner::canonical::<($($own,)*)>(json),)*
+                _ => false,
+            }
         }
 
         /// Do something with `store`. Nothing if there is no such function, or
@@ -491,6 +588,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scanner_matches_the_typed_encoder_for_every_store_method() {
+        use std::collections::BTreeSet;
+        type Seen = Arc<Mutex<BTreeSet<String>>>;
+        struct Observed(MemoryStore, Seen);
+
+        #[async_trait]
+        impl Errands for Observed {
+            async fn run(&self, name: &str, arguments: &[u8]) -> Option<Bytes> {
+                let private = matches!(
+                    name,
+                    "list_records"
+                        | "keep_audit_end"
+                        | "audit_ends"
+                        | "tell_keepers"
+                        | "told_keepers"
+                        | "show_keeper"
+                        | "keepers"
+                );
+                if crate::scanner::schema(name, arguments) == private {
+                    self.1.lock().insert(format!("wrong decision for {name}"));
+                }
+                let mut extra = arguments.to_vec();
+                extra.push(b' ');
+                if crate::scanner::schema(name, &extra) {
+                    self.1.lock().insert(format!("noncanonical {name}"));
+                }
+                self.1.lock().insert(name.to_string());
+                use_store(&self.0, name, arguments).await
+            }
+        }
+
+        let seen = Seen::default();
+        // The generic store suite does not exercise this counter.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(
+            theirs,
+            Arc::new(Observed(MemoryStore::new(), seen.clone())),
+        ));
+        Client::new(ours, |_| {}).count_for_nobody(1).await.unwrap();
+        iams_core::conformance::run(|| {
+            let seen = seen.clone();
+            async move {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                tokio::spawn(serve(theirs, Arc::new(Observed(MemoryStore::new(), seen))));
+                Arc::new(Client::new(ours, |_| {})) as Arc<dyn Store>
+            }
+        })
+        .await;
+        assert_eq!(
+            *seen.lock(),
+            ALL_METHODS.iter().map(|n| n.to_string()).collect()
+        );
+    }
+
+    #[tokio::test]
     async fn questions_do_not_wait_for_each_other() {
         struct Slow;
         #[async_trait]
@@ -549,5 +701,19 @@ mod tests {
         let err = client.tenant_by_slug(&name).await.unwrap_err();
         assert!(matches!(err, StoreError::Backend(_)), "{err}");
         assert_eq!(client.tenant_by_slug("acme").await, Ok(None));
+    }
+    #[tokio::test]
+    async fn screening_has_bounded_admission_even_after_cancellation() {
+        let (line, _other) = UnixStream::pair().unwrap();
+        let client = Client::with_screening(line, true, |_| {});
+        for _ in 0..32 {
+            drop(client.ask("ping", &()).unwrap());
+        }
+        assert_eq!(
+            client.ask("ping", &()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(*client.0.next.lock(), 32);
+        assert_eq!(client.scan_pressure(), Some((32, 32, 1)));
     }
 }

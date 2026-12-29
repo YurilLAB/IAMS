@@ -83,6 +83,15 @@ enum Command {
         /// behind.
         #[arg(long, hide = true)]
         with_porter: bool,
+        /// Experimental grant-only backend. Requires a separate profile,
+        /// authenticated launch and inherited Linux supervisor channels.
+        #[arg(
+            long,
+            conflicts_with = "with_porter",
+            allow_hyphen_values = true,
+            value_name = "PLAN_PIN"
+        )]
+        quorum_grants: Option<String>,
     },
     /// The process that has the administrator console. The server starts it.
     #[command(hide = true)]
@@ -113,6 +122,22 @@ enum Command {
     Cable {
         #[arg(short, long)]
         config: PathBuf,
+    },
+    /// Report local quorum capability without opening any private keys.
+    QuorumStatus {
+        /// Local configuration, default iams.toml. Omit for offline lease verification.
+        #[arg(short, long, conflicts_with = "root")]
+        config: Option<PathBuf>,
+        /// Verify a signed membership lease on stdin with this independent bootstrap pin.
+        #[arg(long, requires_all = ["domain", "challenge"], allow_hyphen_values = true)]
+        root: Option<String>,
+        /// Independently retained pin of the expected domain, including the epoch.
+        #[arg(long, requires = "root", allow_hyphen_values = true)]
+        domain: Option<String>,
+        /// Fresh challenge for the membership lease or a supervised grant
+        /// readiness proof supplied on stdin with a grant profile (-c).
+        #[arg(long, allow_hyphen_values = true)]
+        challenge: Option<String>,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -364,6 +389,80 @@ enum Command {
     /// The process that holds the keys, started by `serve`.
     #[command(hide = true)]
     Keeper,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Scanner {
+        #[arg(long)]
+        supervised: bool,
+    },
+    /// Pinned network endpoint started by an independent voting supervisor.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    VoteRelay {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        local: String,
+        #[arg(long)]
+        coordinator: String,
+    },
+    /// Private, offline experimental voter started by an independent supervisor.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Voter {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Create an experimental signer key once on the independent signing host.
+    #[cfg(target_os = "linux")]
+    QuorumKey {
+        /// New private file. Never place this with the backend or voting keys.
+        file: PathBuf,
+        #[arg(long, value_enum)]
+        purpose: operators::quorum::signing::Purpose,
+    },
+    /// Restricted OIDC credential writer behind an inherited scanner.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    CredentialPorter {
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Private OIDC ordering worker with a dedicated JWT signer channel.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    TokenOrderer {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Restricted grant worker for the independent ordering host.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    GrantOrderer {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        holds: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Single-purpose signing service, requires a trusted launch channel.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    QuorumSigner {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        root: String,
+        #[arg(long, allow_hyphen_values = true)]
+        domain: String,
+    },
     /// The process that makes connections, started by `serve`.
     #[command(hide = true)]
     Porter {
@@ -666,7 +765,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Serve {
             config,
             with_porter,
+            quorum_grants,
         } => {
+            if let Some(_pin) = quorum_grants {
+                #[cfg(target_os = "linux")]
+                return iams_server::porter::grant::process::run(&config, &_pin)
+                    .map_err(|_| "grant Porter stopped".into());
+                #[cfg(not(target_os = "linux"))]
+                return Err("supervised grants require Linux".into());
+            }
             let cfg = load(&config)?;
             let is_set = |name: &str| std::env::var(name).ok();
             let metrics = cfg.metrics.as_ref();
@@ -718,6 +825,54 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Cable { config } => iams_server::link::front::run(&config),
         #[cfg(target_os = "linux")]
         Command::Keeper => iams_server::keeper::run(),
+        #[cfg(target_os = "linux")]
+        Command::Scanner { supervised } => {
+            iams_server::scanner::run(supervised).map_err(|_| "scanner stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::QuorumKey { file, purpose } => {
+            let parent = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            files::act_for_owner(parent)?;
+            let key = operators::quorum::signing::create(&file, purpose)
+                .map_err(|_| "signer key creation failed".to_string())?;
+            println!("{key}");
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::CredentialPorter { pin } => {
+            operators::quorum::order::tokens::process::credentials::run(&pin)
+                .map_err(|_| "credential Porter stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::TokenOrderer { key, pin } => {
+            operators::quorum::order::tokens::process::run(&key, &pin)
+                .map_err(|_| "token ordering service stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::GrantOrderer { key, holds, pin } => {
+            operators::quorum::order::process::run(&key, &holds, &pin)
+                .map_err(|_| "ordering service stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::QuorumSigner { key, root, domain } => {
+            operators::quorum::signing::run(&key, &root, &domain)
+                .map_err(|_| "signer stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::VoteRelay {
+            key,
+            local,
+            coordinator,
+        } => iams_server::link::votes::process::run(&key, local, coordinator)
+            .map_err(|_| "voting relay stopped".into()),
+        #[cfg(target_os = "linux")]
+        Command::Voter { key, journal, pin } => {
+            iams_server::operators::quorum::private::run(&key, &journal, &pin)
+                .map_err(|_| "voter stopped".into())
+        }
         #[cfg(target_os = "linux")]
         Command::Console { parent } => console::run(parent),
         #[cfg(target_os = "linux")]
@@ -887,7 +1042,86 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::QuorumStatus {
+            config,
+            root: Some(root),
+            domain,
+            challenge,
+        } => {
+            use iams_server::operators::quorum::membership::lease::Lease;
+            const INVALID: &str = "membership proof rejected";
+            let pin = |value: Option<String>| {
+                value
+                    .filter(|s| s.len() == 43)
+                    .and_then(|s| iams_crypto::b64::decode(&s))
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(INVALID)
+            };
+            if config.is_some() {
+                return Err(INVALID.to_string());
+            }
+            let (epoch, until) = Lease::inspect(
+                std::io::stdin().lock(),
+                pin(Some(root))?,
+                pin(domain)?,
+                pin(challenge)?,
+                &SystemClock,
+            )
+            .ok_or(INVALID)?;
+            println!(
+                "membership_verified=true confirmed_epoch={epoch} enrolled=5 lease_until={until} quorum_enforced=false activation_available=false active_epoch=none eligible_voters=0"
+            );
+            Ok(())
+        }
+        Command::QuorumStatus {
+            config,
+            challenge: Some(_challenge),
+            ..
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                use iams_server::porter::grant::process::Profile;
+                const INVALID: &str = "grant readiness proof rejected";
+                let profile = Profile::load(&config.ok_or(INVALID)?).map_err(|_| INVALID)?;
+                let (epoch, until) = profile
+                    .inspect(std::io::stdin().lock(), &_challenge, &SystemClock)
+                    .ok_or(INVALID)?;
+                println!(
+                    "scope=role_grant signer_and_orderer_verified=true active_epoch={epoch} eligible_voters=5 threshold=3 proof_until={until} reachability=unknown service_wide_enforcement=false"
+                );
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(config);
+                Err("supervised grants require Linux".into())
+            }
+        }
+        Command::QuorumStatus { config, .. } => {
+            let config = config.unwrap_or_else(|| "iams.toml".into());
+            #[cfg(target_os = "linux")]
+            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+                println!(
+                    "scope=role_grant profile_configured=true live_proof=false active_epoch=unknown eligible_voters=unknown scanner_required=true service_wide_enforcement=false"
+                );
+                return Ok(());
+            }
+            let cfg = Config::load(&config).map_err(|_| "configuration rejected".to_string())?;
+            let count = cfg.operators.as_ref().map_or(0, |ops| ops.keepers().len());
+            println!(
+                "quorum_enforced=false activation_available=false active_epoch=none eligible_voters=0 configured_identities={count} scanner_configured={}",
+                cfg.server.scan_errands
+            );
+            Ok(())
+        }
         Command::CheckConfig { config } => {
+            #[cfg(target_os = "linux")]
+            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+                println!(
+                    "valid supervised grant profile, requires an independent launcher and live proofs"
+                );
+                return Ok(());
+            }
             let cfg = load(&config)?;
             println!(
                 "ok: issuer {} with {} tenant(s)",

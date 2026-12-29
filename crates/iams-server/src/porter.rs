@@ -28,11 +28,14 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod credentials;
+pub mod grant;
+
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, PipeWriter};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -142,6 +145,7 @@ pub fn launch(config: &Path, metrics: Option<(&MetricsConfig, &Token)>) -> io::R
 /// A porter that is ready to work.
 #[derive(Debug)]
 pub struct Hired {
+    screening: Option<UnixDatagram>,
     line: UnixStream,
     /// What whoever takes it over could still do.
     pub gaps: Vec<String>,
@@ -175,18 +179,44 @@ pub fn meet(
     let Introduction { audit, output } = introduction;
     keeper::pass_on(&line, &[audit, output.into()])?;
     Ok(match keeper::receive(&mut line)? {
-        Some(Started::Confined(gaps)) => Ok(Hired { line, gaps }),
+        Some(Started::Confined(gaps)) => Ok(Hired {
+            line,
+            gaps,
+            screening: None,
+        }),
         Some(Started::Failed(why)) => Err(why),
         None => return Err(io::Error::other("the porter has ended early")),
     })
 }
 
 impl Hired {
+    // keeper::hire has already replaced stdin. Drop the last direct application
+    // descriptor as soon as the scanner takes it over.
+    pub(crate) fn screen(&mut self) -> io::Result<()> {
+        let (ours, theirs) = UnixStream::pair()?;
+        let direct = std::mem::replace(&mut self.line, ours);
+        let (receive, send) = UnixDatagram::pair()?;
+        receive.set_nonblocking(true)?;
+        send.set_nonblocking(true)?;
+        self.screening = Some(receive);
+        let _scanner = Command::new("/proc/self/exe")
+            .arg0("iams")
+            .arg("scanner")
+            .env_clear()
+            .process_group(0)
+            .stdin(OwnedFd::from(theirs))
+            .stdout(OwnedFd::from(direct))
+            .stderr(OwnedFd::from(send))
+            .spawn()?;
+        Ok(())
+    }
+
     /// The porter of another machine.
     pub(crate) fn from_afar(line: UnixStream) -> Self {
         Self {
             line,
             gaps: Vec::new(),
+            screening: None,
         }
     }
 
@@ -196,7 +226,15 @@ impl Hired {
         let text = |e: io::Error| e.to_string();
         self.line.set_nonblocking(true).map_err(text)?;
         let line = tokio::net::UnixStream::from_std(self.line).map_err(text)?;
-        let client = Client::new(line, |why| keeper::lost("the porter", &why));
+        let client = Client::with_screening(line, self.screening.is_some(), move |why| {
+            if let Some(status) = self.screening {
+                if let Some((reason, number)) = crate::scanner::stopped(&status) {
+                    keeper::lost("the scanner", &format!("reason={reason} request={number}"));
+                }
+                keeper::lost("the scanner", "disconnected");
+            }
+            keeper::lost("the porter", &why);
+        });
         client.ready().await?;
         Ok(client)
     }
@@ -459,6 +497,9 @@ impl Porter {
         name: &str,
         json: &[u8],
     ) -> Result<Option<errands::Bytes>, &'static str> {
+        if self.cfg.server.scan_errands && !crate::scanner::schema(name, json) {
+            return Err("confuse the porter");
+        }
         if name == "ready" {
             let open = self.open.get_or_init(|| self.open()).await;
             return Ok(result(&open.as_ref().map(|_| ())));
