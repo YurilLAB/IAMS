@@ -239,25 +239,37 @@ impl Issuer {
         e: &Evidence,
         votes: &[Vote],
         b: &Bodies,
+        window: &std::ops::Range<u64>,
         reserve: impl FnOnce(Digest) -> Option<Ordered>,
     ) -> Option<(Signed, Ordered)> {
         use iams_core::{Clock, SystemClock};
         let p = e.statement();
-        if !self.view.permits(e, votes, SystemClock.now()) || !self.view.exact(p, Some(b)) {
+        let start = SystemClock.now();
+        if !window.contains(&start)
+            || !self.view.permits(e, votes, start)
+            || !self.view.exact(p, Some(b))
+        {
             return None;
         }
         let challenge = *random::bytes();
         let receipt = reserve(challenge)?;
         let now = SystemClock.now();
-        if !receipt.reserved(&self.view.domain, p, now, challenge)
+        if now < start
+            || !window.contains(&now)
+            || !receipt.reserved(&self.view.domain, p, now, challenge)
             || !self.view.permits(e, votes, now)
         {
             return None;
         }
-        let signed = Signed {
-            access: jwt::issue_json(&self.key, jwt::TYP_ACCESS_TOKEN, &b.access).ok()?,
-            identity: jwt::issue_json(&self.key, jwt::TYP_ID_TOKEN, &b.identity).ok()?,
+        let live = || {
+            let time = SystemClock.now();
+            (time >= now && window.contains(&time) && p.current(time)).then_some(())
         };
-        p.current(SystemClock.now()).then_some((signed, receipt))
+        live()?;
+        let access = jwt::issue_json(&self.key, jwt::TYP_ACCESS_TOKEN, &b.access).ok()?;
+        live()?;
+        let identity = jwt::issue_json(&self.key, jwt::TYP_ID_TOKEN, &b.identity).ok()?;
+        live()?;
+        Some((Signed { access, identity }, receipt))
     }
 }

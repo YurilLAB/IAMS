@@ -312,6 +312,17 @@ pub(super) async fn replace_then_retire(
     assert_ne!(left.unwrap(), right.unwrap());
     assert!(!changed.install(&service).await.unwrap());
     assert!(view.permits(winner, bundle, SystemClock.now()));
+    assert!(
+        order
+            .signer
+            .issue(winner, bundle, |nonce| Receipt::reserve(
+                &order.key,
+                &winner.proposal,
+                SystemClock.now(),
+                nonce
+            ))
+            .is_none()
+    );
     // The old view is still internally consistent, even for a recorded
     // success. Current trusted state wins over that stale local copy.
     assert_eq!(order.commit(view, winner, bundle).await, Outcome::Denied);

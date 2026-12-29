@@ -73,7 +73,7 @@ async fn realm(
     let secret = enroll(&prior).await;
     let config = prior.state.provider.config.clone();
     let log = audit_log(&prior.audit);
-    let signer = Signer::with_mode("--issuer");
+    let signer = Signer::issuer();
     let keys = Arc::new(KeyRing::new(SigningKey::held_elsewhere(
         signer.public.clone(),
     )));

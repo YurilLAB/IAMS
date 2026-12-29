@@ -31,20 +31,14 @@ use iams_crypto::{
     operator::OperatorSecret,
     random,
 };
-use iams_server::{
-    confine::{Needs, confine},
-    operators::{
-        Operators,
-        quorum::{Domain, Grant, Proposal, Question, Request, View},
-    },
+use iams_server::operators::{
+    Operators,
+    quorum::{Domain, Grant, Proposal, Question, Request, View},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{self, Read, Write},
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -634,18 +628,12 @@ pub fn run() {
                 &std::env::var("IAMS_TEST_DATABASE_URL").unwrap(),
             ));
     }
-    if std::env::args().nth(1).as_deref() == Some("--issuer") {
-        return issuance::signer();
-    }
     if std::env::args().nth(1).as_deref() == Some("--oidc") {
         return issuance::run(&std::env::var("IAMS_TEST_DATABASE_URL").unwrap());
     }
-    if std::env::args().nth(1).as_deref() == Some("--signer") {
-        return signer::run();
-    }
     let dir = tempfile::tempdir().unwrap();
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
-    let mut signer = signer::Signer::start();
+    let signer = signer::Signer::start();
     let order_key = iams_crypto::SigningKey::generate(Algorithm::EdDSA);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -667,7 +655,8 @@ pub fn run() {
         site.request.proposal.issued,
     )
     .unwrap();
-    signer.provision(&site, &second);
+    signer.rejected(&site, &order_key);
+    signer.provision(&site, &second, &order_key);
     let path = |i: usize| dir.path().join(i.to_string());
     let mut peers: [Peer; 5] = std::array::from_fn(|i| {
         iams_server::keystore::write_private(&path(i), b"").unwrap();

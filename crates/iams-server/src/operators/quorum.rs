@@ -13,6 +13,8 @@ use question::Action;
 pub use question::{Context, Question};
 pub mod receipt;
 pub mod revoke;
+#[cfg(target_os = "linux")]
+pub mod signing;
 pub use evidence::{Access, Snapshot};
 
 use super::{MOST_OPERATORS, Operators};

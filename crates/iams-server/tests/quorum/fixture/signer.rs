@@ -1,136 +1,171 @@
-//! Disposable signing process. Only the verification key leaves this process.
-//! It pins one before-state and a fixed set of authorized alternatives at
-//! startup. The runtime protocol cannot provide keys, messages or user records.
+//! Disposable signing host for the local fixture. The harness generates
+//! neither key in its own address space. Real deployments require a
+//! separate administrator, filesystem and host for this launch protocol.
 use super::*;
 use iams_core::model::Card;
 use iams_crypto::{SigningKey, VerifyingKey};
-use iams_oidc::authority::records::Record;
-use std::sync::Mutex;
-
-pub(super) fn run() {
-    let _protection = iams_server::harden::protect_memory();
-    let mut line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
-    assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
-    let key = SigningKey::generate(Algorithm::EdDSA);
-    send(&mut line, &key.verifying_key().to_bytes()).unwrap();
-    let (domain, user, ops, snapshots, certificate): (
-        Domain,
-        User,
-        Operators,
-        Vec<Snapshot>,
-        Certificate,
-    ) = receive(&mut io::stdin()).unwrap();
-    assert_eq!(domain.executor, sha256(key.verifying_key().to_bytes()));
-    assert_eq!(certificate.transition.to, domain);
-    assert!(certificate.verifies(None, &ops, &ops, SystemClock.now()));
-    let views = snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let view = snapshot.verify(&domain, &ops, SystemClock.now()).unwrap();
-            (view, snapshot.access.role)
-        })
-        .collect::<Vec<_>>();
-    // PostgreSQL owns the durable resource-version reservation. Refuse
-    // even a second valid bundle for this one snapshot in this process.
-    let mut issued: Option<([u8; 32], Card)> = None;
-    while let Ok((request, votes)) = receive::<(Request, Vec<Vote>)>(&mut line) {
-        let challenge: [u8; 32] = *random::bytes();
-        send(&mut line, &challenge).unwrap();
-        let Ok(receipt) = receive::<Option<Receipt>>(&mut line) else {
-            break;
-        };
-        let Some(receipt) = receipt else {
-            send(&mut line, &None::<Card>).unwrap();
-            continue;
-        };
-        let now = SystemClock.now();
-        let next = views.iter().find_map(|(view, role)| {
-            view.release(&request, &votes, now, &user, role, (&receipt, &challenge))
-        });
-        let card = next.and_then(|next| {
-            let digest = request.proposal.ballot().digest;
-            if let Some((previous, card)) = &issued {
-                return (*previous == digest).then(|| card.clone());
-            }
-            let serial = user.card.serial.checked_add(1)?.max(now);
-            let signature = b64::encode(key.try_sign(&next.message(serial)).ok()?);
-            let signed = Card {
-                serial,
-                signature,
-                mark: None,
-            };
-            issued = Some((digest, signed.clone()));
-            Some(signed)
-        });
-        send(&mut line, &card).unwrap();
-    }
-}
+use iams_oidc::authority::release::{Bodies, Ordered, Signed};
+use iams_server::operators::quorum::{
+    issuer::Evidence,
+    order::{
+        RecordSigner,
+        tokens::{Reservation, TokenSigner},
+    },
+    signing::{Channel, Launch, Material},
+};
 
 pub(super) struct Signer {
-    pub(super) child: Child,
-    pub(super) line: Mutex<UnixStream>,
+    dir: tempfile::TempDir,
+    active: std::sync::Mutex<Option<(Child, Channel)>>,
     pub public: VerifyingKey,
 }
 impl Signer {
     pub fn start() -> Self {
-        Self::with_mode("--signer")
+        Self::new("records")
     }
-    pub(super) fn with_mode(mode: &str) -> Self {
-        let (mut line, other) = UnixStream::pair().unwrap();
-        line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        line.set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .arg(mode)
+    pub fn issuer() -> Self {
+        Self::new("tokens")
+    }
+    fn new(purpose: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("executor");
+        let output = Command::new(env!("CARGO_BIN_EXE_iams"))
             .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(OwnedFd::from(other))
-            .spawn()
+            .args(["quorum-key", "--purpose", purpose])
+            .arg(&key)
+            .output()
             .unwrap();
-        let bytes: Vec<u8> = receive(&mut line).unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        let bytes = b64::decode(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
         let public = VerifyingKey::from_bytes(Algorithm::EdDSA, &bytes).unwrap();
         Self {
-            child,
-            line: Mutex::new(line),
+            dir,
+            active: Default::default(),
             public,
         }
     }
-    pub fn provision(&mut self, site: &Site, other: &Snapshot) {
-        send(
-            &mut self.child.stdin.take().unwrap(),
-            &(
-                &site.request.proposal.domain,
-                &site.user,
-                &site.ops,
-                [&site.snapshot, other],
-                &site.certificate,
-            ),
+    pub fn pid(&self) -> u32 {
+        self.active.lock().unwrap().as_ref().unwrap().0.id()
+    }
+
+    fn start_child(&self, lease: &Lease, root: [u8; 32]) -> (Child, Launch, UnixStream) {
+        let (line, other) = UnixStream::pair().unwrap();
+        let (control, boot) = UnixStream::pair().unwrap();
+        let domain = &lease.history.last().unwrap().certificate.transition.to;
+        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+            .env_clear()
+            .args(["quorum-signer", "--key"])
+            .arg(self.dir.path().join("executor"))
+            .args([
+                "--root",
+                &b64::encode(root),
+                "--domain",
+                &b64::encode(Lease::domain_pin(domain).unwrap()),
+            ])
+            .stdin(OwnedFd::from(boot))
+            .stdout(OwnedFd::from(other))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let launch = Launch::new(control, &self.public).unwrap();
+        (child, launch, line)
+    }
+    // Never extend the register's lease in the fixture. Issue a separately
+    // challenged proof with the exact same installation and end.
+    fn current(lease: &Lease, key: &SigningKey, launch: &Launch) -> Lease {
+        Lease::bootstrap(
+            lease.history[0].clone(),
+            key,
+            launch.challenge(),
+            lease.until,
         )
-        .unwrap();
+        .unwrap()
+    }
+    pub fn install(&self, lease: &Lease, key: &SigningKey, material: Material) {
+        let mut active = self.active.lock().unwrap();
+        assert!(active.is_none());
+        let (child, launch, line) = self.start_child(lease, lease.history[0].pin().unwrap());
+        let proof = Self::current(lease, key, &launch);
+        launch.install(&proof, &material).unwrap();
+        *active = Some((child, Channel::new(line, self.public.clone()).unwrap()));
+    }
+    pub fn provision(&self, site: &Site, other: &Snapshot, key: &SigningKey) {
+        self.install(
+            &site.lease,
+            key,
+            Material::Records {
+                before: Box::new(site.user.clone()),
+                options: vec![site.snapshot.clone(), other.clone()],
+            },
+        );
+    }
+    pub fn rejected(&self, site: &Site, key: &SigningKey) {
+        let lease = &site.lease;
+        let material = Material::Records {
+            before: Box::new(site.user.clone()),
+            options: vec![site.snapshot.clone()],
+        };
+        for wrong in [true, false] {
+            let pin = if wrong {
+                [1; 32]
+            } else {
+                lease.history[0].pin().unwrap()
+            };
+            let (child, launch, _line) = self.start_child(lease, pin);
+            let proof = if wrong {
+                Self::current(lease, key, &launch)
+            } else {
+                lease.clone()
+            };
+            assert!(launch.install(&proof, &material).is_err());
+            let output = child.wait_with_output().unwrap();
+            assert!(!output.status.success());
+            assert_eq!(output.stderr, b"error: signer stopped\n");
+        }
     }
     pub fn issue(
         &self,
         r: &Request,
         votes: &[Vote],
-        reserve: impl FnOnce([u8; 32]) -> Option<Receipt>,
+        reserve: impl FnOnce([u8; 32]) -> Option<Receipt> + Send,
     ) -> Option<(Card, Receipt)> {
-        let mut line = self.line.lock().unwrap();
-        send(&mut *line, &(r, votes)).unwrap();
-        let challenge = receive(&mut *line).unwrap();
-        let receipt = reserve(challenge);
-        send(&mut *line, &receipt).unwrap();
-        let card: Option<Card> = receive(&mut *line).unwrap();
-        card.zip(receipt)
+        self.active
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .1
+            .issue(r, votes, Box::new(reserve))
+    }
+    pub fn stop(&self) {
+        let current = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((mut child, line)) = current {
+            drop(line);
+            assert!(child.wait().unwrap().success());
+        }
     }
 }
 impl Drop for Signer {
     fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self
-            .line
-            .get_mut()
-            .unwrap()
-            .shutdown(std::net::Shutdown::Both);
-        let _ = self.child.wait();
+        self.stop()
+    }
+}
+
+impl TokenSigner for Signer {
+    fn public(&self) -> &VerifyingKey {
+        &self.public
+    }
+    fn sign(
+        &self,
+        e: &Evidence,
+        votes: &[Vote],
+        bodies: &Bodies,
+        reserve: Reservation<'_>,
+    ) -> Option<(Signed, Ordered)> {
+        self.active
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .1
+            .sign(e, votes, bodies, reserve)
     }
 }

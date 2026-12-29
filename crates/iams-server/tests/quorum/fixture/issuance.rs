@@ -6,20 +6,16 @@ use super::*;
 use crate::common::{ISSUER, REDIRECT, T};
 use iams_core::ManualClock;
 use iams_crypto::{KeyRing, SealKey, SigningKey};
-use iams_oidc::authority::release::{
-    Attestation, Authorized, Bodies, Digest, Ordered, Service, Signed,
-};
+use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Service};
 use iams_server::operators::quorum::{
     collect::{Counts, Stop},
-    issuer::{Evidence, Issuance, Policy},
+    issuer::{Issuance, Policy},
     order::tokens::{TokenOrder, TokenSigner},
 };
 use sqlx_core::{query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
 use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
-mod sign;
-pub(super) use sign::signer;
 pub(super) mod flows;
 mod screened;
 
@@ -66,7 +62,7 @@ struct Installation {
     provision: Provision,
 }
 impl Installation {
-    fn new(mut signer: Signer, policy: Policy) -> Self {
+    fn new(signer: Signer, policy: Policy) -> Self {
         let order = SigningKey::generate(Algorithm::EdDSA);
         let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
         let operator = OperatorSecret::generate();
@@ -113,11 +109,11 @@ impl Installation {
             now + 60,
         )
         .unwrap();
-        send(
-            &mut signer.child.stdin.take().unwrap(),
-            &(&domain, &ops, &initial, &policy),
-        )
-        .unwrap();
+        signer.install(
+            &lease,
+            &order,
+            iams_server::operators::quorum::signing::Material::Tokens(Box::new(policy.clone())),
+        );
         let view = Issuance::new(domain.clone(), ops.clone(), policy.clone()).unwrap();
         let provision = Provision {
             domain,
@@ -190,7 +186,7 @@ impl Installation {
         let mut connections = relays(None, &self.keys, &peers).await;
         let seal = SealKey::new(&random::bytes());
         let order = TokenOrder::new(&pool, &schema, &self.view, &self.order, &seal, &self.signer);
-        let mut ids = vec![self.signer.child.id()];
+        let mut ids = vec![self.signer.pid()];
         ids.extend(peers.iter().map(|p| p.child.id()));
         ready.send(ids).unwrap();
         while let Some(job) = rx.recv().await {

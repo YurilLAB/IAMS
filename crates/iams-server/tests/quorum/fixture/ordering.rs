@@ -328,10 +328,10 @@ pub(super) async fn exercise(
     let alternative = snapshot
         .verify(&p.domain, &site.ops, SystemClock.now())
         .unwrap();
-    let access = snapshot.access;
+    let access = snapshot.access.clone();
     let second = access.role.clone();
     store.create_role(second.clone()).await.unwrap();
-    rival.proposal.grant = snapshot.grant;
+    rival.proposal.grant = snapshot.grant.clone();
     rival.proposal.id = *random::bytes();
     rival.intent = intent(&site.app, &access, &rival.proposal);
     rival.approvals = vec![site.operator.sign(&rival.proposal.bytes())];
@@ -378,6 +378,10 @@ pub(super) async fn exercise(
     };
     assert!(confirmed.completed(&p.domain, &winner.proposal, &current.card));
     assert!(selected.authentic(&p.domain, &winner.proposal));
+    // A fresh signing process must verify a new challenge and produce
+    // the same card when the register authorizes an exact retry.
+    order.signer.stop();
+    order.signer.provision(site, &snapshot, &order.key);
     // Neither a genuine previous reservation nor a completion is a fresh
     // answer to the signer's challenge.
     for receipt in [selected, confirmed] {

@@ -49,8 +49,10 @@ personal-client policies into one deployed cluster.
    digest. Whole transactions retry on SQLSTATE 40001. Immediately before
    signing, the service checks the same facts again under locks and answers
    a fresh signer challenge for that reservation. All issuer checks fail
-   closed. The signing process creates its disposable Ed25519 JWT key after
-   confinement. It accepts a single typed operation and checks the votes,
+   closed. A separate command creates a dedicated Ed25519 JWT key. The
+   [signing process](QUORUM.md#independent-signing-processes) loads and
+   locks it, enters confinement and authenticates the current lease.
+   It accepts a single typed operation and checks the votes,
    policy, challenge and exact bodies itself. The synthetic HTTP process
    receives only the JWT verification key.
 4. The orderer records the signed completion and seals the signed JWT pair

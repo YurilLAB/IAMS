@@ -393,6 +393,25 @@ enum Command {
         #[arg(long, allow_hyphen_values = true)]
         pin: String,
     },
+    /// Create an experimental signer key once on the independent signing host.
+    #[cfg(target_os = "linux")]
+    QuorumKey {
+        /// New private file. Never place this with the backend or voting keys.
+        file: PathBuf,
+        #[arg(long, value_enum)]
+        purpose: operators::quorum::signing::Purpose,
+    },
+    /// Single-purpose signing service, requires a trusted launch channel.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    QuorumSigner {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        root: String,
+        #[arg(long, allow_hyphen_values = true)]
+        domain: String,
+    },
     /// The process that makes connections, started by `serve`.
     #[command(hide = true)]
     Porter {
@@ -749,6 +768,23 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::Keeper => iams_server::keeper::run(),
         #[cfg(target_os = "linux")]
         Command::Scanner => iams_server::scanner::run().map_err(|_| "scanner stopped".into()),
+        #[cfg(target_os = "linux")]
+        Command::QuorumKey { file, purpose } => {
+            let parent = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            files::act_for_owner(parent)?;
+            let key = operators::quorum::signing::create(&file, purpose)
+                .map_err(|_| "signer key creation failed".to_string())?;
+            println!("{key}");
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::QuorumSigner { key, root, domain } => {
+            operators::quorum::signing::run(&key, &root, &domain)
+                .map_err(|_| "signer stopped".into())
+        }
         #[cfg(target_os = "linux")]
         Command::Voter { key, journal, pin } => {
             iams_server::operators::quorum::private::run(&key, &journal, &pin)

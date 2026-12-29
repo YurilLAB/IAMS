@@ -7,9 +7,9 @@ use iams_crypto::SigningKey;
 async fn fresh(url: &str, split: bool) {
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
     let key = SigningKey::generate(Algorithm::EdDSA);
-    let mut signer = Signer::start();
+    let signer = Signer::start();
     let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key).await;
-    signer.provision(&site, &site.snapshot);
+    signer.provision(&site, &site.snapshot, &key);
     let (order, store, _) = initialize(url, &site, signer, key).await;
     let dir = tempfile::tempdir().unwrap();
     let peers = std::array::from_fn(|i| {
@@ -109,9 +109,9 @@ pub(in crate::fixture) async fn measure(
         .as_ref()
         .map_or([2; 32], |s| sha256(s.public.to_bytes()));
     let site = Site::new_on(&keys, executor, &key, Arc::new(auth.clone())).await;
-    let observation = if let Some(mut signer) = signer.take() {
-        signer.provision(&site, &site.snapshot);
-        pids.push(signer.child.id());
+    let observation = if let Some(signer) = signer.take() {
+        signer.provision(&site, &site.snapshot, &key);
+        pids.push(signer.pid());
         let (order, store, _) = initialize(url, &site, signer, key).await;
         let dir = tempfile::tempdir().unwrap();
         let peers = std::array::from_fn(|i| {

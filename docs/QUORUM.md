@@ -81,8 +81,8 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter Porter | Startup fence and all downstream checks |
-| Command | KeeperKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
+| Command | Serve Console Front Cable Keeper Scanner Voter QuorumSigner Porter | Startup fence and all downstream checks |
+| Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
 | Command | QuorumStatus CheckConfig CheckIsolation CheckHardware Attempt FindSecrets | Only fixed public status is exempt. Protect diagnostics that reveal configuration or records |
@@ -265,6 +265,44 @@ cannot be monitored within the margin or a checkpoint is unavailable, keep
 the node stopped. An isolated database restored from an old backup cannot
 certify its own currency. Never reset the independent pins from it.
 
+### Independent signing processes
+
+The Linux fixture invokes the same `iams quorum-signer` binary for record
+and JWT signing with separate keys, pins and messages. On the independent
+signing host a custodian can create a **new experimental key** in an empty
+private directory. Each command prints just the unpadded base64url public key.
+
+```sh
+iams quorum-key --purpose records /private/grants.key
+iams quorum-key --purpose tokens /private/issuer.key
+```
+
+Never use the server master key, keeper identities or an existing JWT
+secret. Creation refuses an existing file. Keep each 0600 file outside
+backend access and under a separate service owner. The service only opens
+an existing, exclusively locked, single-link file. The format includes its
+purpose. Creating a key enrolls nothing. The executor fingerprint must be
+bound into the initial certified domain by the operators and keepers.
+
+A trusted supervisor supplies the bootstrap and current domain pins,
+a private bidirectional control socket on stdin and a distinct inherited
+orderer socket on stdout. After confinement the signer generates a fresh
+challenge. The supervisor uses `signing::Launch` to verify the expected
+public key, obtain a current signed lease for that challenge, and install
+either a bounded set of signed account snapshots or one issuer policy.
+The signer verifies the chain, pins, purpose and lease. It closes the
+control channel before accepting work. Use `signing::Channel` for one
+orderer exchange at a time. The absolute four-second deadline covers
+framing and the challenge round trip, with a 65,535-byte maximum frame.
+A transport failure consumes the channel. There is no generic signing
+operation. Restart needs a fresh lease and current state. A record retry
+uses a deterministic serial derived from the approved time and prior card.
+
+These processes test key custody within an honest host. On this machine
+the fixture controls both the supervisor and disposable key directory.
+Anyone able to read a signing key can still use it outside this protocol.
+Independent administration and protected provisioning remain necessary.
+
 ### Requirements before a future activation
 
 Only the recorded operator threshold may request bootstrap. Require a pinned
@@ -326,9 +364,9 @@ or changed session, then repeats the IAMS RBAC and delegation checks. While
 holding the current epoch
 and revision locks, the test orderer returns a signed reservation bound to a
 fresh, one-use challenge from the signer. A previous reservation cannot be
-used to obtain another signature. A confined child generates its own Ed25519 record
-key, verifies that reservation, independently repeats the checks against its
-pinned snapshot and signs only the derived record. Its verification key is
+used to obtain another signature. The confined record signer verifies that
+reservation, independently repeats the checks against its pinned snapshot
+and signs only the derived record. Its verification key is
 public. A separate signed completion receipt binds the resulting card and is
 committed with the conditional update. Replaying that receipt as a reservation
 fails. An expired reservation that was never dispatched can be cancelled
