@@ -52,6 +52,18 @@ impl Wire {
             until: Instant::now() + BUDGET,
         })
     }
+    /// A single startup handoff from a trusted supervisor. No descriptor
+    /// passing after either party starts to process application traffic.
+    pub(crate) fn pass(&self, lines: &[std::os::fd::OwnedFd]) -> io::Result<()> {
+        self.ready(PollFlags::OUT, false)?;
+        crate::keeper::pass_on(&self.socket, lines)
+    }
+    pub(crate) fn take<const N: usize>(&self) -> io::Result<[std::os::fd::OwnedFd; N]> {
+        self.ready(PollFlags::IN, false)?;
+        crate::keeper::take_over(&self.socket)?
+            .try_into()
+            .map_err(|_| invalid())
+    }
     pub(crate) fn close(self) -> io::Result<()> {
         self.socket.shutdown(std::net::Shutdown::Both)
     }

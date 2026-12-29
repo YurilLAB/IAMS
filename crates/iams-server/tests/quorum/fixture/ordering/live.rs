@@ -4,6 +4,112 @@ use super::*;
 use axum::http::StatusCode;
 use iams_crypto::SigningKey;
 
+use approval::process::Submit;
+use iams_server::link::votes::Network;
+use iams_server::porter::grant::process::{Plan, Supervisor};
+
+struct Gateway {
+    supervisor: Supervisor,
+    collector: tokio::task::JoinHandle<io::Result<()>>,
+}
+impl Gateway {
+    fn plan(site: &Site) -> Plan {
+        Plan {
+            root: site.lease.history[0].pin().unwrap(),
+            lease: site.lease.clone(),
+            snapshot: site.snapshot.clone(),
+            request: site.request.clone(),
+        }
+    }
+    fn binary() -> &'static Path {
+        Path::new(env!("CARGO_BIN_EXE_iams"))
+    }
+    fn check_invalid(site: &Site) {
+        let mut bad = Self::plan(site);
+        bad.lease.challenge[0] ^= 1;
+        let (collector, _other) = UnixStream::pair().unwrap();
+        let (orderer, _worker) = UnixStream::pair().unwrap();
+        assert!(Supervisor::launch(Self::binary(), &bad, collector, orderer).is_err());
+    }
+    fn check_shutdown(site: &Site) {
+        // A malformed frame ends at the scanner. A valid legacy ping
+        // reaches the restricted Porter and is also refused. Neither
+        // path asks for votes or submits a decision.
+        for invalid in [true, false] {
+            let (collector, mut votes) = UnixStream::pair().unwrap();
+            let (orderer, mut submit) = UnixStream::pair().unwrap();
+            let (mut supervisor, mut client) =
+                Supervisor::launch(Self::binary(), &Self::plan(site), collector, orderer).unwrap();
+            let limit = Some(Duration::from_secs(3));
+            client.set_read_timeout(limit).unwrap();
+            votes.set_read_timeout(limit).unwrap();
+            submit.set_read_timeout(limit).unwrap();
+            if invalid {
+                client.write_all(&[255; 4]).unwrap();
+            } else {
+                client.write_all(&17u32.to_le_bytes()).unwrap();
+                client.write_all(&0u64.to_le_bytes()).unwrap();
+                client.write_all(b"\x04pingnull").unwrap();
+            }
+            assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+            assert!(supervisor.stop().is_err());
+            assert_eq!(
+                supervisor.scan_failure(),
+                Some((if invalid { "invalid" } else { "transport" }, 0))
+            );
+            assert_eq!(votes.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(submit.read(&mut [0; 1]).unwrap(), 0);
+        }
+    }
+    async fn launch(
+        site: &Site,
+        app: &UnixStream,
+        network: Arc<Network>,
+        split: bool,
+    ) -> (Self, errands::Client) {
+        let plan = Self::plan(site);
+        let view = plan.view().unwrap();
+        let (collector, line) = tokio::net::UnixStream::pair().unwrap();
+        let (mut supervisor, front) = Supervisor::launch(
+            Self::binary(),
+            &plan,
+            line.into_std().unwrap(),
+            app.try_clone().unwrap(),
+        )
+        .unwrap();
+        let status = supervisor.status().unwrap();
+        assert!(status.current && status.epoch == 1 && status.eligible == 5);
+        assert_eq!((status.submissions, status.alarms), (0, 0));
+        let collector =
+            tokio::spawn(
+                async move { network.collect_grant(collector, &view, &plan.request).await },
+            );
+        front.set_nonblocking(true).unwrap();
+        let client = errands::Client::with_screening(
+            tokio::net::UnixStream::from_std(front).unwrap(),
+            true,
+            |_| {},
+        );
+        let client = if split {
+            through_back(client).await
+        } else {
+            client
+        };
+        (
+            Self {
+                supervisor,
+                collector,
+            },
+            client,
+        )
+    }
+    async fn stop(mut self) {
+        self.supervisor.stop().unwrap();
+        assert!(self.supervisor.scan_failure().is_none());
+        self.collector.await.unwrap().unwrap();
+    }
+}
+
 async fn fresh(url: &str, split: bool) {
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
     let key = SigningKey::generate(Algorithm::EdDSA);
@@ -20,15 +126,11 @@ async fn fresh(url: &str, split: bool) {
     let writer = rights::Login::provision(&order).await;
     writer.checks(&order, url).await;
     let mut worker = worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
-    let endpoint = worker.remote.clone();
     let mut links = relays(None, &keys, &peers).await;
-    let porter = Arc::new(GrantPorter::online(
-        endpoint.clone(),
-        site.view.clone(),
-        site.request.clone(),
-        links.network.clone(),
-    ));
-    let (client, (task, mut child)) = channel(split, porter).await;
+    Gateway::check_invalid(&site);
+    Gateway::check_shutdown(&site);
+    let (mut gate, client) =
+        Gateway::launch(&site, &worker.app, links.network.clone(), split).await;
     let submit = || admission::submit(&site, &site.view, &site.request, client.clone());
     assert!(client.update_user(site.user.clone()).await.is_err());
     assert_eq!(links.network.counts().completed, 0);
@@ -36,7 +138,16 @@ async fn fresh(url: &str, split: bool) {
     for reachable in [2, 3, 5] {
         links.reachable(reachable);
         let status = submit().await;
-        let result = endpoint.outcome.lock().unwrap().take();
+        let checkpoint = gate.supervisor.status().unwrap();
+        assert_eq!(checkpoint.alarms, 1);
+        let ordered = worker.control.status().unwrap();
+        let result = match (ordered.commits, ordered.recorded, ordered.denied) {
+            (0, 0, 0) => None,
+            (1, 0, 0) => Some(Outcome::Committed),
+            (1, 1, 0) => Some(Outcome::Recorded),
+            other => panic!("unexpected ordering counters {other:?}"),
+        };
+        assert_eq!(checkpoint.submissions, ordered.commits + ordered.recorded);
         let user = store.user(site.user.id).await.unwrap().unwrap();
         if reachable == 2 {
             assert_eq!(status, StatusCode::FORBIDDEN);
@@ -72,6 +183,9 @@ async fn fresh(url: &str, split: bool) {
     assert_eq!(links.network.counts().timed_out, 0);
     let status = worker.control.status().unwrap();
     assert_eq!((status.commits, status.recorded, status.denied), (1, 1, 0));
+    drop(client);
+    gate.stop().await;
+    let endpoint = Submit::new(worker.app.try_clone().unwrap()).unwrap();
     // Even the exact previously successful bundle cannot release a
     // recorded result after an emergency hold, including across restart.
     let votes = query(&format!("SELECT votes FROM {}.receipts", order.schema))
@@ -82,8 +196,8 @@ async fn fresh(url: &str, split: bool) {
         .0;
     let digest = site.request.proposal.ballot().digest;
     let denied = |r| assert!(matches!(r, approval::ResultOfGrant::Denied));
-    denied(endpoint.submit.submit(digest, &votes[..2]).await.unwrap());
-    denied(endpoint.submit.submit([0; 32], &votes).await.unwrap());
+    denied(endpoint.submit(digest, &votes[..2]).await.unwrap());
+    denied(endpoint.submit([0; 32], &votes).await.unwrap());
     // Newly broadened rights must stop even an already ordered result.
     let privilege = format!("UPDATE(epoch) ON {}.fence", order.schema);
     let login = &writer.writer.login;
@@ -91,19 +205,19 @@ async fn fresh(url: &str, split: bool) {
         .execute(&order.pool)
         .await
         .unwrap();
-    denied(endpoint.submit.submit(digest, &votes).await.unwrap());
+    denied(endpoint.submit(digest, &votes).await.unwrap());
     query(&format!("REVOKE {privilege} FROM {login}"))
         .execute(&order.pool)
         .await
         .unwrap();
     assert!(matches!(
-        endpoint.submit.submit(digest, &votes).await.unwrap(),
+        endpoint.submit(digest, &votes).await.unwrap(),
         approval::ResultOfGrant::Recorded(_)
     ));
     assert_eq!(worker.control.status().unwrap().denied, 3);
     let head = worker.control.hold().unwrap();
     assert!(worker.control.status().unwrap().held);
-    denied(endpoint.submit.submit(digest, &votes).await.unwrap());
+    denied(endpoint.submit(digest, &votes).await.unwrap());
     let stopped = worker.control.status().unwrap();
     assert_eq!(
         (stopped.denied, stopped.commits, stopped.recorded),
@@ -111,11 +225,10 @@ async fn fresh(url: &str, split: bool) {
     );
     worker.stop();
     let again = worker::Worker::launch(&order, &site, url, &writer, dir.path(), head).await;
-    denied(again.remote.submit.submit(digest, &votes).await.unwrap());
+    let restarted = Submit::new(again.app.try_clone().unwrap()).unwrap();
+    denied(restarted.submit(digest, &votes).await.unwrap());
     again.stop();
-    drop(client);
-    task.await.unwrap().unwrap();
-    assert!(child.wait().unwrap().success());
+
     links.shutdown().await;
     drop(peers);
     query(&format!("DROP SCHEMA {} CASCADE", order.schema))
@@ -132,6 +245,9 @@ pub(in crate::fixture) async fn exercise(url: &str) {
     }
     println!(
         "PostgreSQL confined orderer, separate signer, live ACL fence and held restart passed"
+    );
+    println!(
+        "PostgreSQL supervised Porter and scanner rejected stale boot, malformed frame and legacy action"
     );
     println!(
         "PostgreSQL online grant: both screened HTTP paths held at two, committed at three excluding K1, deduplicated at five"
@@ -156,8 +272,6 @@ pub(in crate::fixture) async fn measure(
         .map_or([2; 32], |s| sha256(s.public.to_bytes()));
     let site = Site::new_on(&keys, executor, &key, Arc::new(auth.clone())).await;
     let observation = if let Some(signer) = signer.take() {
-        signer.provision(&site, &site.snapshot, &key);
-        pids.push(signer.pid());
         let dir = tempfile::tempdir().unwrap();
         let peers = std::array::from_fn(|i| {
             let path = dir.path().join(i.to_string());
@@ -169,19 +283,13 @@ pub(in crate::fixture) async fn measure(
         let (order, store, _) = initialize(url, &site, signer, key, &started).await;
         let mut links = relays(None, &keys, &peers).await;
         pids.extend(links.pids());
-        let endpoint = Arc::new(Endpoint {
-            order: order.clone(),
-            outcome: Default::default(),
-            alarms: Default::default(),
-        });
-        let porter = Arc::new(GrantPorter::online(
-            endpoint.clone(),
-            site.view.clone(),
-            site.request.clone(),
-            links.network.clone(),
-        ));
-        let (client, (task, mut child)) = channel(false, porter).await;
-        pids.push(child.id());
+        let writer = rights::Login::provision(&order).await;
+        let mut worker =
+            worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
+        pids.extend(worker.pids());
+        let (gate, client) =
+            Gateway::launch(&site, &worker.app, links.network.clone(), false).await;
+        pids.extend(gate.supervisor.processes());
         case.setup(&links);
         let start = Start::new(pids);
         if case == Case::Recovered {
@@ -190,7 +298,7 @@ pub(in crate::fixture) async fn measure(
                 admission::trial(&site, Some(client.clone())).await,
                 StatusCode::FORBIDDEN
             );
-            assert!(endpoint.outcome.lock().unwrap().is_none());
+            assert_eq!(worker.control.status().unwrap().commits, 0);
             links.reachable(5);
         }
         let status = admission::trial(&site, Some(client.clone())).await;
@@ -201,9 +309,10 @@ pub(in crate::fixture) async fn measure(
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(counts.completed, 1);
         assert_eq!(counts.denied, u64::from(case == Case::Recovered));
+        let ordered = worker.control.status().unwrap();
         assert_eq!(
-            endpoint.outcome.lock().unwrap().take(),
-            Some(Outcome::Committed)
+            (ordered.commits, ordered.recorded, ordered.denied),
+            (1, 0, 0)
         );
         assert!(
             store
@@ -214,11 +323,12 @@ pub(in crate::fixture) async fn measure(
                 .has_role(site.role.id, SystemClock.now())
         );
         drop(client);
-        task.await.unwrap().unwrap();
-        assert!(child.wait().unwrap().success());
+        gate.stop().await;
+        worker.stop();
         links.shutdown().await;
         drop(peers);
         measure::discard(pool, &order.schema).await;
+        writer.retire(pool).await;
         sample
     } else {
         let start = Start::new(pids);

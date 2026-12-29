@@ -91,7 +91,7 @@ pub struct Grant {
     pub notice: Notice,
 }
 
-fn fingerprint(value: &impl Serialize) -> Option<Digest> {
+pub(crate) fn fingerprint(value: &impl Serialize) -> Option<Digest> {
     let bytes = Zeroizing::new(serde_json::to_vec(value).ok()?);
     Some(sha256(&*bytes))
 }
@@ -232,6 +232,7 @@ pub struct View {
     grant: Grant,
     roster: Roster,
     operators: Operators,
+    live: std::ops::Range<u64>,
     since: u64,
     until: u64,
 }
@@ -259,6 +260,7 @@ impl View {
             domain,
             grant,
             operators,
+            live: 0..until,
             since: 0,
             roster,
             until,
@@ -268,9 +270,10 @@ impl View {
         self.domain == *domain && self.operators == *operators
     }
 
-    fn accepts(&self, r: &Request, now: u64) -> bool {
+    pub(crate) fn accepts(&self, r: &Request, now: u64) -> bool {
         let p = &r.proposal;
-        p.domain == self.domain
+        self.live.contains(&now)
+            && p.domain == self.domain
             && p.grant == self.grant
             && p.id != [0; 16]
             && self.since <= p.issued

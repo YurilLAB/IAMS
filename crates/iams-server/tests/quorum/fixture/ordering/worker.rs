@@ -2,49 +2,15 @@
 //! confined child opens the restricted grant login for a real submission.
 use super::*;
 use approval::{
-    ResultOfGrant, Unavailable,
     activation::LaunchRecord,
-    process::{Control, Database, Plan, Submit},
+    process::{Control, Database, Plan},
 };
 use iams_server::keystore::write_private;
 use sqlx_postgres::PgConnectOptions;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicU64, Ordering},
-};
 
-pub(super) struct Remote {
-    pub submit: Submit,
-    pub outcome: Mutex<Option<Outcome>>,
-    pub alarms: AtomicU64,
-}
-#[async_trait::async_trait]
-impl Executor for Remote {
-    async fn commit(
-        &self,
-        _view: &View,
-        r: &Request,
-        votes: &[Vote],
-    ) -> Result<ResultOfGrant, Unavailable> {
-        let result = self
-            .submit
-            .submit(r.proposal.ballot().digest, votes)
-            .await
-            .map_err(|_| Unavailable)?;
-        *self.outcome.lock().unwrap() = Some(match &result {
-            ResultOfGrant::Committed(_) => Outcome::Committed,
-            ResultOfGrant::Recorded(_) => Outcome::Recorded,
-            ResultOfGrant::Denied => Outcome::Denied,
-        });
-        Ok(result)
-    }
-    fn alarm(&self, _: &'static str) {
-        self.alarms.fetch_add(1, Ordering::Relaxed);
-    }
-}
 pub(super) struct Worker {
     pub control: Control,
-    pub remote: Arc<Remote>,
+    pub app: UnixStream,
     child: Child,
     signer: Child,
 }
@@ -126,17 +92,15 @@ impl Worker {
         assert_eq!(status.epoch, 1);
         assert_eq!(status.held, head != [0; 32]);
         assert_eq!((status.commits, status.recorded, status.denied), (0, 0, 0));
-        let remote = Arc::new(Remote {
-            submit: Submit::new(app).unwrap(),
-            outcome: Default::default(),
-            alarms: Default::default(),
-        });
         Self {
             control,
-            remote,
+            app,
             child,
             signer,
         }
+    }
+    pub fn pids(&self) -> [u32; 2] {
+        [self.child.id(), self.signer.id()]
     }
     pub fn stop(mut self) {
         drop(self.control);

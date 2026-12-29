@@ -21,7 +21,12 @@ also roll back a local checkpoint. The test relay has pinned transport keys
 and carries only bounded vote traffic. Compromise of a relay can prevent
 progress. Independent fencing, externally enforced signing and authenticated
 current evidence remain necessary. The experimental hold journal requires
-independent retention of its exact head. The role fixture's authentication and ordering stores
+independent retention of its exact head. The supervised grant Porter
+trusts the launcher to isolate its control, voting and submission sockets.
+A compromised collector can stall or withhold votes. Both the Porter and
+the writer recheck the signed bundle. The writer's single connection
+requires a trusted local PostgreSQL listener and network namespace.
+The role fixture's authentication and ordering stores
 are distinct. The fixture cannot detect a change known only to the
 authentication store until its projection is updated.
 

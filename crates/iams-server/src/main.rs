@@ -415,6 +415,13 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Confined, grant-only Porter and its mandatory request scanner.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    GrantPorter {
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Restricted grant worker for the independent ordering host.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -807,6 +814,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             println!("{key}");
             Ok(())
         }
+        #[cfg(target_os = "linux")]
+        Command::GrantPorter { pin } => iams_server::porter::grant::process::run(&pin)
+            .map_err(|_| "grant Porter stopped".into()),
         #[cfg(target_os = "linux")]
         Command::GrantOrderer { key, holds, pin } => {
             operators::quorum::order::process::run(&key, &holds, &pin)

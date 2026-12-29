@@ -141,6 +141,27 @@ impl Snapshot {
         Some(snapshot)
     }
 
+    /// The independent launch pin covers the exact challenge and root.
+    /// Keep the lease window separate from the proposal validity window.
+    /// A renewal may start after an otherwise valid action was proposed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn leased(
+        &self,
+        request: &super::Request,
+        lease: &super::membership::lease::Lease,
+        root: Digest,
+        now: u64,
+    ) -> Option<super::View> {
+        let recorded = &lease.history.last()?.recorded;
+        let domain = &request.proposal.domain;
+        if !lease.active(root, domain, recorded, lease.challenge, now) {
+            return None;
+        }
+        let mut view = self.verify(domain, recorded, now)?;
+        view.live = lease.issued..lease.until;
+        view.accepts(request, now).then_some(view)
+    }
+
     /// The trust inputs must be independently pinned before this call.
     pub fn verify(
         &self,

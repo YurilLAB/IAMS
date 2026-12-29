@@ -2,6 +2,7 @@
 //! candidate shape. It has no Store handle, key or generic dispatch fallback.
 //! An independent orderer derives the actual record, checks its signature and
 //! conditionally commits it. No signed record is returned to the application.
+pub mod process;
 use super::{Errands, User, arguments, errands, result};
 use crate::link::votes::Network;
 use crate::operators::quorum::{
@@ -13,7 +14,7 @@ use iams_crypto::keeper::vote::Vote;
 use std::sync::Arc;
 
 /// Deployment adapters must use a bounded, authenticated channel to the
-/// ordering service. Only the test harness provides an adapter in this build.
+/// ordering service. The standalone worker inherits a private submission socket.
 #[async_trait::async_trait]
 pub trait Executor: Send + Sync + 'static {
     async fn commit(
@@ -36,6 +37,7 @@ pub struct GrantPorter {
 enum Source {
     Provided(Vec<Vote>),
     Collect(Arc<Network>),
+    External(crate::link::votes::submission::Channel),
 }
 
 impl std::fmt::Debug for GrantPorter {
@@ -82,8 +84,16 @@ impl GrantPorter {
             return Err(denied());
         }
         let received;
+        let external;
         let votes = match &self.source {
             Source::Provided(votes) => votes,
+            Source::External(line) => {
+                if !self.view.accepts(r, SystemClock.now()) {
+                    return Err(denied());
+                }
+                external = line.collect(r).await.ok_or_else(denied)?;
+                &external
+            }
             Source::Collect(network) => {
                 let q = Question::Grant(Box::new(r.clone()));
                 received = network

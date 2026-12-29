@@ -59,22 +59,14 @@ impl Plan {
         Some(b64::encode(fingerprint(&("iams grant orderer v1", self))?))
     }
     fn view(&self, key: &SigningKey, now: u64) -> Option<View> {
-        let entry = self.lease.history.last()?;
         let domain = &self.request.proposal.domain;
         if key.verifying_key().to_bytes() != domain.ordering
             || sha256(&self.signer) != domain.executor
-            || !self.lease.active(
-                self.root,
-                domain,
-                &entry.recorded,
-                self.lease.challenge,
-                now,
-            )
         {
             return None;
         }
-        let view = self.snapshot.verify(domain, &entry.recorded, now)?;
-        view.accepts(&self.request, now).then_some(view)
+        self.snapshot
+            .leased(&self.request, &self.lease, self.root, now)
     }
     async fn check(&self, order: &Orderer<'_>, view: &View) -> Option<()> {
         let mut tx = epoch::fenced(order, view, self.lease.issued, self.lease.until)

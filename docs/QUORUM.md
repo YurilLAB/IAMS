@@ -81,7 +81,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer GrantPorter Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -316,6 +316,46 @@ These processes test key custody within an honest host. On this machine
 the fixture controls both the supervisor and disposable key directory.
 Anyone able to read a signing key can still use it outside this protocol.
 Independent administration and protected provisioning remain necessary.
+
+### Supervised grant-only Porter
+
+The experimental Linux entry point is
+`porter::grant::process::Supervisor::launch`. Use the same trusted IAMS
+binary on both sides. The supervisor pins a `Plan` containing the independent
+root, current lease, authenticated snapshot and exact signed request. Only
+a digest is passed on the command line to `iams grant-porter`. The child
+rechecks the entire chain, operator threshold, device intent and grant
+before accepting a single application descriptor. The CLI has no flag to
+turn off the scanner or change the threshold.
+
+1. Give the child two private stream sockets to the untrusted collector on
+   stdin and the independent writer on stdout. The separate launch and
+   status stream is on stderr. The collector uses `Network::collect_grant`.
+   The Porter can send only the installed digest and receive up to five
+   untrusted signatures. It opens no files or network connections after
+   confinement. No raw record crosses the voting channel.
+2. The Porter launches a scanner with a fresh socket pair, waits for its
+   post-confinement byte, then passes the scanner's front socket and its
+   separate diagnostic receiver to the trusted supervisor. The supervisor
+   releases the front socket only after the Porter confirms its own
+   confinement. Pass only that socket to the local server or split back
+   relay. Neither can acquire the scanner's private side by configuration.
+3. The restricted loop checks frame numbers again and allows one exchange
+   at a time, 15 seconds per operation and 1 KiB per acknowledgement.
+   Any method outside this profile closes the channel. No application
+   work is retried over a direct socket. The frontend must treat a lost
+   reply as uncertain and check the recorded outcome before resubmission.
+4. Use `Supervisor::status` for the epoch, validity of the provisioned
+   grant, eligible count, submission count and alarms. Use
+   `Supervisor::scan_failure` for a bounded failure code and correlation
+   number. Valid enrollment does not measure network reachability.
+   Closing the control socket ends this instance. Expiry, rejection or
+   failure requires a fresh supervised launch for further work.
+
+The supervisor is responsible for retaining the authenticated pins and
+keeping the three control endpoints separate. The fixture runs this API
+with a single disposable action on each entry path. It does not install a
+general authentication service or a new production writer.
 
 ### Independent grant worker
 

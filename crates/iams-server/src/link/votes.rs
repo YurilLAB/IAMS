@@ -2,6 +2,7 @@
 //! transport keys and carries exactly one typed request. No shared application
 //! sockets, file access or keeper secret are required by the relay.
 pub mod process;
+pub(crate) mod submission;
 use super::{LinkKey, Peer, accepts, connects, name};
 use crate::operators::quorum::{
     Context, Question, Request, Voter,

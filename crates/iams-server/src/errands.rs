@@ -372,6 +372,41 @@ pub fn arguments<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Option<T> {
     serde_json::from_slice(json).ok()
 }
 
+/// The restricted Porter has exactly one scanner and one outstanding
+/// operation. Recheck frame numbering independently, and close on an
+/// unauthorized method instead of waiting for a reply that will never come.
+/// These endpoints acknowledge writes. They never return records.
+pub(crate) async fn serve_restricted(line: UnixStream, errands: &impl Errands) -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut line = BufReader::new(line);
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    for expected in 0..u64::MAX {
+        if line.fill_buf().await?.is_empty() {
+            return Ok(());
+        }
+        let turn = async {
+            let (number, question) = receive(&mut line, LONGEST_QUESTION)
+                .await?
+                .ok_or_else(invalid)?;
+            if number != expected {
+                return Err(invalid());
+            }
+            let (&len, rest) = question.split_first().ok_or_else(invalid)?;
+            let (name, args) = rest.split_at_checked(len.into()).ok_or_else(invalid)?;
+            let name = str::from_utf8(name).map_err(|_| invalid())?;
+            let result = errands.run(name, args).await.ok_or_else(invalid)?;
+            if result.len() > 1024 {
+                return Err(invalid());
+            }
+            line.write_all(&frame(number, &[&result])?).await
+        };
+        tokio::time::timeout(Duration::from_secs(15), turn)
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+    }
+    Err(invalid())
+}
+
 /// Do what the server asks for, until it is gone. The error is that it makes no
 /// sense any more.
 pub async fn serve(line: UnixStream, errands: Arc<impl Errands>) -> io::Result<()> {

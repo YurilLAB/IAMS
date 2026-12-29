@@ -77,7 +77,12 @@ fn usage(pids: &[u32]) -> (u64, u64) {
             .parse::<u64>()
             .unwrap();
         for thread in fs::read_dir(format!("{root}/task")).unwrap() {
-            let ns = fs::read_to_string(thread.unwrap().path().join("schedstat")).unwrap();
+            let ns = match fs::read_to_string(thread.unwrap().path().join("schedstat")) {
+                // A short-lived runtime thread can exit between enumeration
+                // and reading. Its CPU is absent from this endpoint sample.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                other => other.unwrap(),
+            };
             cpu += ns
                 .split_whitespace()
                 .next()

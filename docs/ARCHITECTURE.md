@@ -9,8 +9,10 @@ its sole application socket to the scanner. The split relay uses the same
 connection. The scanner receives no operator settings, credentials or audit
 descriptors. The independent keeper channel remains unchanged. Both sides
 check the typed request. The isolated grant router uses the existing admin
-checks, a restricted Porter, a pinned signing process and a serializable
-PostgreSQL orderer. Its only shared revocation applies to the test session
+checks. Its grant-only Porter creates a private scanner socket pair.
+Only the scanner's front socket leaves that process pair. A separate
+collector sees a proposal digest, the confined orderer has a restricted
+PostgreSQL login, and the record signer has a separate key. Its only shared revocation applies to the test session
 projection. A separate [OIDC fixture](QUORUM-OIDC.md) checks the complete
 bundle at code release, external JWT signing and credential insertion. Both
 fixtures use real confined processes on one host. Production HTTP routes
