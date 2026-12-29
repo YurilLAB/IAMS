@@ -8,13 +8,16 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use iams_core::model::{KnownDevice, LastUse, TotpEnrollment, User, UserStatus};
+use iams_core::model::{
+    ClientKind, KnownDevice, LastUse, OAuthClient, TotpEnrollment, User, UserStatus,
+};
 use iams_core::store::{Listed, RecordKind};
 use iams_core::{Clock, Contents, StoreError, UserId};
-use iams_crypto::SealKey;
+use iams_crypto::client_key::ClientKey;
+use iams_crypto::{Algorithm, SealKey, SigningKey, b64};
 use iams_mfa::recovery;
 use iams_oidc::ProviderError;
-use iams_oidc::authority::records::is_genuine;
+use iams_oidc::authority::records::{Record, is_genuine};
 use iams_oidc::authority::{
     Authority, LocalAuthority, Noted, Passwords, Proof, Refusal, Shown, StoreList, Typed, Which,
 };
@@ -313,7 +316,9 @@ async fn an_account_from_a_backup_is_without_what_was_taken_since() {
     assert_eq!(user.mfa.recovery_hashes, codes.hashes[2..]);
     assert!(user.browsers_since >= START + 3600);
     let records = h.audit.records();
-    let heard = records.iter().filter(|r| r.action.ends_with("elsewhere"));
+    let heard = records
+        .iter()
+        .filter(|r| r.action == "record.signed_elsewhere");
     assert_eq!(heard.count(), 1);
     let last = records.last().unwrap();
     assert_eq!(last.action, "record.signed");
@@ -350,6 +355,7 @@ async fn only_what_is_genuine_gets_another_key() {
     let user = h.signed(user);
     let client = h.p.store.client("web").await.unwrap().unwrap();
     let to = h.with_other_keys();
+    let unknown = || panic!("it is the newest version");
 
     let old = h.starting();
     let mut changed = user.clone();
@@ -360,11 +366,11 @@ async fn only_what_is_genuine_gets_another_key() {
         .collect();
     let refused = old.hand_over(changed, &to, false);
     assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
-    let refused = old.hand_over_client(theirs, &to);
+    let refused = old.hand_over_client(theirs, &to, unknown);
     assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
 
     let now = old.hand_over(user.clone(), &to, false).unwrap();
-    let app = old.hand_over_client(client.clone(), &to).unwrap();
+    let app = old.hand_over_client(client.clone(), &to, unknown).unwrap();
     for (key, is_theirs) in [(to.records_key(), true), (old.records_key(), false)] {
         assert_eq!(is_genuine(key, &now), is_theirs);
         assert_eq!(is_genuine(key, &app), is_theirs);
@@ -378,8 +384,74 @@ async fn only_what_is_genuine_gets_another_key() {
     let running = &h.authority;
     let refused = running.hand_over(user, &to, false);
     assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
-    let refused = running.hand_over_client(client, &to);
+    let refused = running.hand_over_client(client, &to, unknown);
     assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{refused:?}");
+}
+
+/// The log of the new keys can't say that a secret isn't good any more.
+#[tokio::test]
+async fn no_older_secret_becomes_good_with_another_key() {
+    let h = harness().await;
+    let hash = |secret: &str| h.p.hasher.hash(secret).unwrap();
+    let with_secret = |secret: &str| ClientKind::Confidential {
+        secret_hash: hash(secret),
+    };
+    let with_key = |byte| {
+        let key = SigningKey::from_secret_bytes(Algorithm::EdDSA, &[byte; 32]).unwrap();
+        let keys = ClientKey::all(&[key.verifying_key().jwk().clone()]).unwrap();
+        ClientKind::Keys {
+            keys: keys.iter().map(|k| k.jwk().to_string()).collect(),
+        }
+    };
+    let same = with_secret("first");
+    let change = |before: Option<OAuthClient>, after: OAuthClient| {
+        let signed = ask(&h.setup).change_client(before, after, Proof::Setup);
+        signed.unwrap()
+    };
+    let web = h.p.store.client("web").await.unwrap().unwrap();
+    for (id, before, after) in [
+        ("secret", with_secret("first"), with_secret("second")),
+        ("keys", with_key(1), with_key(2)),
+        ("both", with_secret("first"), with_key(1)),
+        ("networks", same.clone(), same),
+        ("public", ClientKind::Public, with_secret("second")),
+    ] {
+        let mut first = web.clone();
+        (first.client_id, first.kind) = (id.into(), before);
+        let first = change(None, first);
+        let mut second = first.clone();
+        second.kind = after;
+        if second.kind == first.kind {
+            second.networks = vec!["192.0.2.0/24".into()];
+        }
+        h.clock.advance(10);
+        let second = change(Some(first.clone()), second);
+
+        let (old, to) = (h.starting(), h.with_other_keys());
+        let now = old.hand_over_client(second.clone(), &to, || panic!("{id}"));
+        let now = now.unwrap();
+        assert!(is_genuine(to.records_key(), &now));
+        match (&now.kind, &second.kind) {
+            (ClientKind::Confidential { .. }, ClientKind::Confidential { .. }) => {}
+            (now, then) => assert_eq!(now, then),
+        }
+        let now = old.hand_over_client(first.clone(), &to, || hash("unknown"));
+        let now = now.unwrap();
+        assert!(is_genuine(to.records_key(), &now));
+        if first.kind == ClientKind::Public {
+            assert_eq!(now.kind, ClientKind::Public);
+            continue;
+        }
+        ask(&to).open_for_business().unwrap();
+        for (secret, is_good) in [("first", false), ("second", false), ("unknown", true)] {
+            let ClientKind::Confidential { secret_hash } = &now.kind else {
+                panic!("{now:?}");
+            };
+            let derived = h.p.hasher.derive(secret, secret_hash).unwrap();
+            let checked = ask(&to).check_client_secret(now.clone(), b64::encode(&*derived));
+            assert_eq!(checked.unwrap(), is_good, "{id}: {secret}");
+        }
+    }
 }
 
 /// What somebody else could have made or used who knew the old keys is gone, and what only
@@ -434,7 +506,21 @@ async fn an_account_with_other_keys_is_without_what_others_may_have() {
     let mut held_back = user.clone();
     held_back.held_back = Some(START);
     let held_back = h.signed(held_back);
-    for now in [after(&user, true), after(&held_back, false)] {
+    // Or there is something that nobody can open, and both go: with the password alone,
+    // somebody would get in who couldn't before.
+    let mut no_app = user.clone();
+    no_app.mfa.totp.as_mut().unwrap().sealed_secret = other.seal(&context(user.id), b"the seed");
+    let mut no_password = user.clone();
+    no_password.password_hash = Some(h.p.hasher.hash("not sealed").unwrap());
+    let key = SigningKey::from_secret_bytes(Algorithm::EdDSA, &[8; 32]).unwrap();
+    let broken = [no_app, no_password].map(|mut user| {
+        let serial = user.card.serial + 1;
+        user.card.serial = serial;
+        user.card.signature = b64::encode(key.sign(&user.message(serial)));
+        old.restored(user, false).unwrap()
+    });
+    let broken = broken.iter().map(|user| after(user, false));
+    for now in broken.chain([after(&user, true), after(&held_back, false)]) {
         assert!(now.password_hash.is_none() && now.held_back.is_none());
         assert!(now.mfa.totp.is_none() && now.mfa.recovery_hashes.is_empty());
     }
@@ -632,10 +718,16 @@ async fn an_account_that_was_changed_a_moment_ago_is_missed_too() {
     }
 }
 
-/// Another instance has signed it without telling, or somebody who has copied the master
-/// key.
+/// Another instance has signed it, and that shows. If it doesn't, somebody may have copied the
+/// master key.
 #[tokio::test]
 async fn a_version_from_somebody_else_is_on_record_if_it_is_genuine() {
+    for has_mark in [true, false] {
+        is_on_record(has_mark).await;
+    }
+}
+
+async fn is_on_record(has_mark: bool) {
     let h = harness().await;
     let alice = Box::new(alice(&h).await);
     let list = |user: &User| {
@@ -664,7 +756,7 @@ async fn a_version_from_somebody_else_is_on_record_if_it_is_genuine() {
     let (other, _) = h.elsewhere();
     let (after, proof) = new_password_at(&h, ask(&other), &alice);
     let signed = ask(&other).change_user(Some(alice.clone()), after.into(), proof);
-    let signed = signed.unwrap();
+    let mut signed = signed.unwrap();
     let strange = [(RecordKind::Account, alice.id.to_string())];
     assert_eq!(list(&signed), strange);
 
@@ -677,14 +769,44 @@ async fn a_version_from_somebody_else_is_on_record_if_it_is_genuine() {
         ask(&h.authority).look_at(shown).unwrap();
         found()
     };
+    let nobody_speaks = || {
+        let heard = ask(&h.authority).hear_keepers(vec![], Some(vec![]));
+        heard.unwrap();
+    };
     let mut altered = signed.clone();
     altered.email = Some("mallory@evil.example".into());
     assert_eq!(show(&altered), "first everything", "it counts nowhere");
     assert_eq!(list(&signed), strange);
-    for _ in 0..2 {
+    if has_mark {
+        // There is nothing to wait for.
         assert_eq!(show(&signed), "first everything later");
+    } else {
+        signed.card.mark = None;
+        // It is asked for until somebody has said whose it is, or can't do so any more.
+        // This one has crashed, as nobody hears of it any more.
+        for secs in [0, 60, 119] {
+            h.clock.advance(secs);
+            nobody_speaks();
+            assert_eq!(show(&signed), "first everything");
+            assert_eq!(list(&signed), strange);
+        }
+        h.clock.advance(1);
+        nobody_speaks();
+    }
+    let expected = if has_mark {
+        "first everything later"
+    } else {
+        "first everything"
+    };
+    for _ in 0..2 {
+        assert_eq!(show(&signed), expected);
         assert_eq!(list(&signed), []);
     }
+    let records = h.audit.records();
+    let mut unclear = records
+        .iter()
+        .filter(|r| r.action == "system.records_unclear");
+    assert_eq!(unclear.next().is_none(), has_mark);
 }
 
 /// Whoever looks after IAMS hears that nobody has written to the log for long, and that

@@ -29,14 +29,18 @@ pub struct KeptEnd {
     pub backup: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Kept {
     end: End,
     at: u64,
+    /// Whether commands take the approval of operators there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    operators: bool,
 }
 
-pub(super) fn seal(key: &SealKey, end: End, at: u64) -> Option<String> {
-    let kept = serde_json::to_vec(&Kept { end, at }).ok()?;
+pub(super) fn seal(key: &SealKey, end: End, at: u64, operators: bool) -> Option<String> {
+    let kept = Kept { end, at, operators };
+    let kept = serde_json::to_vec(&kept).ok()?;
     Some(key.seal(CONTEXT, &kept))
 }
 
@@ -59,13 +63,33 @@ pub(super) fn missing(key: &SealKey, logs: &[Outline], kept: &[String]) -> Vec<(
     all.map(|k| (k.end.log(), k.end.records(), k.at)).collect()
 }
 
+/// The other instances that have kept an end there, and when.
+pub(super) fn others(key: &SealKey, outline: &Outline, kept: &[String]) -> Vec<(String, u64)> {
+    let mut kept = open(key, kept);
+    kept.retain(|k| outline.fits(&k.end) == Fit::AnotherLog);
+    kept.iter().map(|k| (k.end.log(), k.at)).collect()
+}
+
+/// The other instances that were there since then and had operators: their names, and when that
+/// was.
+pub(super) fn with_operators(
+    key: &SealKey,
+    outline: &Outline,
+    kept: &[String],
+    since: u64,
+) -> Vec<(String, u64)> {
+    let mut kept = open(key, kept);
+    kept.retain(|k| k.operators && k.at >= since && outline.fits(&k.end) == Fit::AnotherLog);
+    kept.iter().map(|k| (k.end.log(), k.at)).collect()
+}
+
 /// What there is to say about a log that began or ended as this `outline` has
 /// it, if the store has these ends.
 pub(super) fn compare(key: &SealKey, outline: &Outline, kept: &[String]) -> Vec<Event> {
     let kept = open(key, kept);
     let mut events = Vec::new();
     let mut others = Vec::new();
-    for Kept { end, at } in kept {
+    for Kept { end, at, .. } in kept {
         let mut cut = |how, left: u64| {
             let event = Event::new("system", AUDIT_LOG_CUT, Outcome::Failure)
                 .detail("how", how)
@@ -114,7 +138,7 @@ mod tests {
     #[test]
     fn what_is_missing_is_noticed_if_the_store_knew_of_it() {
         let key = SealKey::new(&[2; 32]);
-        let kept = |end, at| seal(&key, end, at).unwrap();
+        let kept = |end, at| seal(&key, end, at, false).unwrap();
         let said = |records: &[Record], kept: &[String]| {
             let events = compare(&key, &Outline::of(records), kept);
             let events = events.into_iter().map(|e| {
@@ -145,9 +169,34 @@ mod tests {
         assert_eq!(said(&[], &[kept(end, 50), kept(other, 60)]), begun);
 
         // Nobody else can make one up. That would be a false alarm.
-        let forged = seal(&SealKey::new(&[3; 32]), end, 50).unwrap();
-        let plain = serde_json::to_string(&Kept { end, at: 50 }).unwrap();
+        let forged = seal(&SealKey::new(&[3; 32]), end, 50, false).unwrap();
+        let plain = Kept {
+            end,
+            at: 50,
+            operators: false,
+        };
+        let plain = serde_json::to_string(&plain).unwrap();
+        // That is what earlier versions write.
+        assert!(!plain.contains("operators"));
         let elsewhere = key.seal(b"something else", plain.as_bytes());
         assert_eq!(said(&mine[..9], &[forged, plain, elsewhere]), nothing);
+    }
+
+    #[test]
+    fn it_is_known_where_there_are_operators() {
+        let key = SealKey::new(&[2; 32]);
+        let kept = |end, at, operators| seal(&key, end, at, operators).unwrap();
+        let (mine, end) = log("mine", 10);
+        let (_, other) = log("other", 7);
+        let (_, without) = log("without", 3);
+        let (_, gone) = log("gone", 5);
+        let all = [
+            kept(end, 90, true),
+            kept(without, 80, false),
+            kept(other, 70, true),
+            kept(gone, 49, true),
+        ];
+        let found = with_operators(&key, &Outline::of(&mine), &all, 50);
+        assert_eq!(found, [(other.log(), 70)]);
     }
 }

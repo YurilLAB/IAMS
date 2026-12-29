@@ -63,7 +63,7 @@ impl Provider {
         };
 
         if let Ok(c) = self.verify_access_token(token) {
-            if c.tid != client.tenant_id {
+            if c.tid != client.tenant_id || !self.is_from_a_keeper(token).await? {
                 return Ok(inactive());
             }
             let found = self.user_as_it_is(c.sub).await?.filter(|(_, u)| {

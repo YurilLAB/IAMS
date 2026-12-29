@@ -11,18 +11,27 @@
 //! itself. The store can lose a message, but not without the others noticing:
 //! the messages of each keeper have numbers, and now and then it says what the
 //! last one was.
+//!
+//! Each keeper also says which versions it has signed, whatever has changed, so that the
+//! others know the work of somebody who only has a copy of the keys (see
+//! [`super::doubts`]). That one can write messages, too. So the real ones have a mark that
+//! takes a key which is only in the memory of a keeper that is running (see
+//! [`super::runs`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use iams_audit::{Event, Outcome, Record};
 use iams_core::UserId;
 use iams_core::store::KEEPER_MESSAGES_KEPT_SECS;
-use iams_crypto::{SealKey, random};
+use iams_crypto::{SealKey, b64, random};
 use serde::{Deserialize, Serialize};
 
 use super::alarms::{self, Alarm};
 use super::compared::FINGERPRINT;
+use super::doubts::Company;
+use super::losses::in_short;
 use super::newest::{ELSEWHERE, SIGNED, matters_elsewhere};
+use super::runs::{Began, Runs};
 use crate::defence::MESSAGES_MISSING;
 
 const MESSAGE: &[u8] = b"iams: from one key keeper to the others";
@@ -37,6 +46,10 @@ const IS_THERE_SECS: u64 = 3 * 60;
 const MOST_NEWS: usize = 200;
 /// In bytes, or one of them if that is longer. Somebody may have had many roles.
 const LONG: usize = 100 * 1024;
+/// Versions in one message.
+const MOST_VERSIONS: usize = 2000;
+/// After a start, those that were signed so shortly before the end are said again.
+const VERSIONS_AGAIN_SECS: u64 = DAY;
 /// What hasn't been told, at most.
 const MOST_UNTOLD: usize = 100_000;
 /// Keepers remembered at most. Each start is a new one.
@@ -153,6 +166,13 @@ struct Message {
     /// Earlier versions don't know these, and leave them out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     alarms: Vec<Alarm>,
+    /// The one that says this, and those that are over: earlier runs, and commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    began: Vec<Began>,
+    /// The beginnings of the fingerprints of versions that were signed there and that
+    /// aren't in `news`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +187,9 @@ struct Numbers {
 struct Sign {
     from: String,
     numbers: Numbers,
+    /// The one that says this. Earlier versions of IAMS mark nothing, and leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    began: Option<Began>,
 }
 
 /// What was heard of another keeper.
@@ -179,6 +202,10 @@ struct Other {
     /// By the clock of this instance.
     seen_at: u64,
     missing_since: Option<u64>,
+    /// Which instance that is. Nothing if it is one of an earlier version.
+    instance: Option<String>,
+    /// By its own clock.
+    wrote_at: u64,
 }
 
 impl Other {
@@ -209,15 +236,31 @@ impl Other {
     }
 }
 
-/// What came from the others.
+/// A message that somebody with the keys has written.
 #[derive(Debug, Default)]
-pub(super) struct Heard {
+pub(super) struct Letter {
+    /// All of it, with the mark.
+    pub json: Vec<u8>,
+    /// Key keepers that are there or were.
+    pub began: Vec<Began>,
     /// See [`News::signed_elsewhere`].
     pub signed: Vec<(String, u64, String, Event)>,
     /// Versions of accounts that the store has got.
     pub saved: Vec<(UserId, u64)>,
+    /// The beginnings of fingerprints.
+    pub versions: Vec<String>,
+}
+
+/// What came from the others.
+#[derive(Debug, Default)]
+pub(super) struct Heard {
+    pub messages: Vec<Letter>,
     /// Alarms of others.
     pub alarms: Vec<Alarm>,
+    /// Key keepers that are there.
+    pub began: Vec<Began>,
+    /// Names of those that are there and mark nothing.
+    pub older: Vec<String>,
     /// Messages are missing: whose, and how many.
     pub missing: Vec<(String, u64)>,
     /// What no keeper with this `master.key` has written.
@@ -241,12 +284,16 @@ pub(super) struct Keepers {
     me: String,
     began: u64,
     news: VecDeque<News>,
+    versions: VecDeque<String>,
     alarms: Vec<Alarm>,
+    began_before: Vec<Began>,
     last: u64,
     untold: Option<(u64, String)>,
     /// Numbers of messages that the store has got, and when.
     told: VecDeque<(u64, u64)>,
     others: HashMap<String, Other>,
+    /// Instances that the store knew of at the start, and when each was there.
+    before: HashMap<String, u64>,
 }
 
 impl Keepers {
@@ -255,11 +302,14 @@ impl Keepers {
             me: random::token(),
             began: now,
             news: VecDeque::new(),
+            versions: VecDeque::new(),
             alarms: Vec::new(),
+            began_before: Vec::new(),
             last: 0,
             untold: None,
             told: VecDeque::new(),
             others: HashMap::new(),
+            before: HashMap::new(),
         }
     }
 
@@ -273,6 +323,38 @@ impl Keepers {
         let mut last: Vec<_> = last.filter_map(News::of).collect();
         last.reverse();
         last.into_iter().for_each(|news| self.add(news));
+        let last = log.iter().rev();
+        let last = last.take_while(|r| r.ts.saturating_add(VERSIONS_AGAIN_SECS) >= end);
+        let own = last.filter(|r| r.action == SIGNED && r.outcome == Outcome::Success);
+        let own = own.filter_map(|r| r.details.get(FINGERPRINT));
+        let mut own: Vec<_> = own.take(MOST_UNTOLD).collect();
+        own.reverse();
+        own.into_iter().for_each(|f| self.add_version(f));
+    }
+
+    /// This was signed here.
+    pub(super) fn signed(&mut self, record: &Record) {
+        if let Some(news) = News::of(record) {
+            self.add(news);
+        }
+        if let Some(fingerprint) = record.details.get(FINGERPRINT) {
+            self.add_version(fingerprint);
+        }
+    }
+
+    fn add_version(&mut self, fingerprint: &str) {
+        let Some(version) = in_short(fingerprint) else {
+            return;
+        };
+        if self.versions.len() >= MOST_UNTOLD {
+            self.versions.pop_front();
+        }
+        self.versions.push_back(b64::encode(version));
+    }
+
+    /// The store knows of these instances, which were there at that time.
+    pub(super) fn were_there(&mut self, instances: impl IntoIterator<Item = (String, u64)>) {
+        self.before.extend(instances);
     }
 
     pub(super) fn add(&mut self, news: News) {
@@ -291,15 +373,25 @@ impl Keepers {
         self.alarms.drain(..too_many);
     }
 
-    /// What there is for the others. The store has `got` the message with that
-    /// number.
-    pub(super) fn tell(&mut self, key: &SealKey, got: Option<u64>, now: u64) -> ForKeepers {
+    pub(super) fn add_earlier(&mut self, began: Vec<Began>) {
+        self.began_before.extend(began);
+    }
+
+    /// What there is for the others from the one that is called `me` there and marks things
+    /// as `runs` does. The store has `got` the message with that number.
+    pub(super) fn tell(
+        &mut self,
+        key: &SealKey,
+        (runs, me): (&Runs, Option<String>),
+        got: Option<u64>,
+        now: u64,
+    ) -> ForKeepers {
+        let began = me.map(|me| runs.began(me));
         if let Some((number, _)) = self.untold.take_if(|(number, _)| got == Some(*number)) {
             self.told.push_back((number, now));
             self.last = number;
         }
-        let has_more = !self.news.is_empty() || !self.alarms.is_empty();
-        if self.untold.is_none() && has_more {
+        if self.untold.is_none() && self.has_more() {
             let (mut news, mut size) = (Vec::new(), 0);
             while let Some(next) = self.news.front()
                 && news.len() < MOST_NEWS
@@ -308,14 +400,20 @@ impl Keepers {
                 size += next.size();
                 news.extend(self.news.pop_front());
             }
+            let some = self.versions.len().min(MOST_VERSIONS);
+            let earlier = std::mem::take(&mut self.began_before);
             let message = Message {
                 from: self.me.clone(),
                 number: self.last + 1,
                 at: now,
                 news,
                 alarms: std::mem::take(&mut self.alarms),
+                began: began.iter().cloned().chain(earlier).collect(),
+                versions: self.versions.drain(..some).collect(),
             };
-            self.untold = Some((message.number, seal(key, MESSAGE, &message)));
+            let json = serde_json::to_vec(&message).expect("plain structs serialize");
+            let sealed = key.seal(MESSAGE, &runs.mark(&json));
+            self.untold = Some((message.number, sealed));
         }
         // A day before the store forgets them.
         let is_gone = |at: u64| at + KEEPER_MESSAGES_KEPT_SECS - DAY <= now;
@@ -329,12 +427,20 @@ impl Keepers {
                 last: self.last,
                 at: now,
             },
+            began,
         };
         ForKeepers {
             name: self.me.clone(),
             sign: seal(key, SIGN, &sign),
             message: self.untold.clone(),
         }
+    }
+
+    fn has_more(&self) -> bool {
+        !(self.news.is_empty()
+            && self.versions.is_empty()
+            && self.alarms.is_empty()
+            && self.began_before.is_empty())
     }
 
     /// Everything new in the store. If there are `signs`, there are no other
@@ -348,41 +454,64 @@ impl Keepers {
     ) -> Heard {
         let mut heard = Heard::default();
         for message in messages {
-            let Some(Message {
+            let json = key.open(MESSAGE, message).ok();
+            let opened = json.and_then(|json| Some((serde_json::from_slice(&json).ok()?, json)));
+            let Some((message, json)) = opened else {
+                heard.strange += 1;
+                continue;
+            };
+            let Message {
                 from,
                 number,
                 at,
                 news,
                 alarms,
-            }) = open(key, MESSAGE, message)
-            else {
-                heard.strange += 1;
-                continue;
-            };
+                began,
+                versions,
+            } = message;
             if at.saturating_add(KEEPER_MESSAGES_KEPT_SECS) < now {
                 continue;
             }
             // Before the start, the store may have been restored from a backup.
             let is_since = at >= self.began;
-            if !self.other(from, now).is_some_and(|o| o.is_new(number)) {
+            let Some(other) = self.other(from, now) else {
+                continue;
+            };
+            if !other.is_new(number) {
                 continue;
             }
+            other.wrote_at = other.wrote_at.max(at);
+            if let Some(one) = began.first() {
+                other.instance = Some(one.instance().into());
+            }
             heard.alarms.extend(alarms);
+            let mut letter = Letter {
+                json: json.to_vec(),
+                began,
+                versions,
+                ..Letter::default()
+            };
             for news in news {
                 match news {
-                    News::Signed { .. } => heard.signed.extend(news.signed_elsewhere()),
+                    News::Signed { .. } => letter.signed.extend(news.signed_elsewhere()),
                     News::Saved { account, serial } if is_since => {
-                        heard.saved.push((account, serial));
+                        letter.saved.push((account, serial));
                     }
                     News::Saved { .. } => {}
                 }
             }
+            heard.messages.push(letter);
         }
         let Some(signs) = signs else {
             return heard;
         };
         for sign in signs {
-            let Some(Sign { from, numbers }) = open(key, SIGN, sign) else {
+            let Some(Sign {
+                from,
+                numbers,
+                began,
+            }) = open(key, SIGN, sign)
+            else {
                 heard.strange += 1;
                 continue;
             };
@@ -400,15 +529,52 @@ impl Keepers {
                     other.says.is_some() || numbers.at.saturating_add(IS_THERE_SECS) >= now;
                 other.seen_at = if is_there { now } else { numbers.at };
                 other.says = Some(numbers);
+                other.instance = began.as_ref().map(|b| b.instance().into());
+                heard.began.extend(began);
             }
         }
         for (name, other) in &mut self.others {
+            if other.instance.is_none() && other.says.is_some() && other.seen_at == now {
+                heard.older.push(name.clone());
+            }
             let missing = other.missing(now);
             if missing > 0 {
                 heard.missing.push((name.clone(), missing));
             }
         }
         heard
+    }
+
+    /// Who else there is. `heard_at`: when the store was read for the last time.
+    pub(super) fn company(&self, me: Option<&str>, heard_at: Option<u64>, now: u64) -> Company {
+        let is_there = |o: &Other| o.seen_at.saturating_add(IS_THERE_SECS) > now;
+        let there = self.others.values().filter(|o| is_there(o));
+        // One that has said nothing since then may have crashed right after signing
+        // something.
+        let last_said = there.clone().map(|o| o.seen_at);
+        let heard_at = heard_at.map(|at| last_said.fold(at, u64::min));
+        let there: BTreeSet<_> = there.filter_map(|o| o.instance.as_deref()).collect();
+        let mut last: HashMap<&str, u64> = HashMap::new();
+        for other in self.others.values() {
+            let at = other.seen_at.max(other.wrote_at);
+            if let Some(instance) = other.instance.as_deref() {
+                let before = last.entry(instance).or_default();
+                *before = at.max(*before);
+            }
+        }
+        for (instance, at) in &self.before {
+            let before = last.entry(instance).or_default();
+            *before = (*at).max(*before);
+        }
+        // One that has just started again says what it signed before.
+        last.retain(|instance, _| !there.contains(instance) && Some(*instance) != me);
+        let mut gone: Vec<_> = last.into_values().collect();
+        gone.sort_unstable();
+        Company {
+            heard_at,
+            gone,
+            ..Company::default()
+        }
     }
 
     /// How many instances there are, with this one.
@@ -446,7 +612,9 @@ fn open<T: serde::de::DeserializeOwned>(key: &SealKey, context: &[u8], what: &st
 
 #[cfg(test)]
 mod tests {
+    use iams_audit::{AuditLog, MemorySink};
     use iams_core::{RoleId, UserId};
+    use iams_crypto::hash;
 
     use super::*;
 
@@ -454,6 +622,19 @@ mod tests {
 
     fn key() -> SealKey {
         SealKey::new(&[1; 32])
+    }
+
+    impl Keepers {
+        /// What there is to tell, from one without a name.
+        fn said(&mut self, got: Option<u64>, now: u64) -> ForKeepers {
+            self.tell(&key(), (&Runs::new(NOW), None), got, now)
+        }
+    }
+
+    impl Heard {
+        fn signed(&self) -> Vec<&(String, u64, String, Event)> {
+            self.messages.iter().flat_map(|m| &m.signed).collect()
+        }
     }
 
     fn signed(n: u64) -> News {
@@ -471,7 +652,7 @@ mod tests {
     fn all_of(keeper: &mut Keepers, now: u64) -> (Vec<String>, String) {
         let (mut messages, mut got) = (Vec::new(), None);
         loop {
-            let ForKeepers { sign, message, .. } = keeper.tell(&key(), got, now);
+            let ForKeepers { sign, message, .. } = keeper.said(got, now);
             let Some((number, message)) = message else {
                 return (messages, sign);
             };
@@ -481,7 +662,7 @@ mod tests {
     }
 
     fn targets(heard: &Heard) -> Vec<&str> {
-        heard.signed.iter().map(|(t, ..)| &**t).collect()
+        heard.signed().iter().map(|(t, ..)| &**t).collect()
     }
 
     /// Instances of the version before are still running. They leave the alarms out, and
@@ -533,15 +714,15 @@ mod tests {
     #[test]
     fn everybody_else_hears_it_once() {
         let [mut one, mut two, mut three] = [(); 3].map(|()| Keepers::new(NOW));
-        assert_eq!(one.tell(&key(), None, NOW).message, None);
+        assert_eq!(one.said(None, NOW).message, None);
         for n in 0..=MOST_NEWS as u64 {
             one.add(signed(n));
         }
-        let first = one.tell(&key(), None, NOW).message;
+        let first = one.said(None, NOW).message;
         assert_eq!(first.as_ref().unwrap().0, 1);
         // Until the store has it, it is the same one.
         for got in [None, Some(0), Some(2)] {
-            assert_eq!(one.tell(&key(), got, NOW + 9).message, first);
+            assert_eq!(one.said(got, NOW + 9).message, first);
         }
         let (messages, _) = all_of(&mut one, NOW);
         assert_eq!(messages.len(), 2);
@@ -550,10 +731,10 @@ mod tests {
         // In any order, and as often as the store likes.
         let backwards: Vec<_> = messages.iter().rev().cloned().collect();
         let heard = two.hear(&key(), &backwards, None, NOW);
-        assert_eq!(heard.signed.len(), MOST_NEWS + 1);
+        assert_eq!(heard.signed().len(), MOST_NEWS + 1);
         assert_eq!(targets(&heard)[..2], ["account 200", "account 0"]);
-        assert_eq!(two.hear(&key(), &messages, None, NOW).signed.len(), 0);
-        assert_eq!(one.hear(&key(), &messages, None, NOW).signed.len(), 0);
+        assert_eq!(two.hear(&key(), &messages, None, NOW).signed().len(), 0);
+        assert_eq!(one.hear(&key(), &messages, None, NOW).signed().len(), 0);
         let heard = three.hear(&key(), &messages[1..], None, NOW);
         assert_eq!(targets(&heard), ["account 200"]);
 
@@ -563,6 +744,8 @@ mod tests {
             at: NOW,
             news: vec![signed(1)],
             alarms: vec![],
+            began: vec![],
+            versions: vec![],
         };
         let strange = [
             "x".to_string(),
@@ -571,13 +754,13 @@ mod tests {
             // Meant for something else.
             seal(&key(), SIGN, &made_up),
             key().seal(MESSAGE, b"{}"),
-            one.tell(&key(), None, NOW).sign,
+            one.said(None, NOW).sign,
         ];
         let heard = two.hear(&key(), &strange, Some(&messages), NOW);
-        assert_eq!((heard.strange, heard.signed.len()), (6 + 2, 0));
+        assert_eq!((heard.strange, heard.signed().len()), (6 + 2, 0));
         let genuine = seal(&key(), MESSAGE, &made_up);
         let heard = two.hear(&key(), &[genuine], None, NOW);
-        assert_eq!((heard.strange, heard.signed.len()), (0, 1));
+        assert_eq!((heard.strange, heard.signed().len()), (0, 1));
     }
 
     #[test]
@@ -645,7 +828,7 @@ mod tests {
     fn it_knows_how_many_there_are() {
         let [mut one, mut two, mut three] = [(); 3].map(|()| Keepers::new(NOW));
         assert_eq!(one.count(NOW), 1);
-        let show = |k: &mut Keepers, now| k.tell(&key(), None, now).sign;
+        let show = |k: &mut Keepers, now| k.said(None, now).sign;
         let signs = [
             show(&mut two, NOW),
             show(&mut three, NOW),
@@ -690,7 +873,8 @@ mod tests {
         let (after, _) = all_of(&mut one, NOW + 10);
         let mut two = Keepers::new(NOW + 10);
         let heard = two.hear(&key(), &[before, after].concat(), None, NOW + 10);
-        assert_eq!(heard.saved, [(id, 6)]);
+        let saved = heard.messages.iter().flat_map(|m| m.saved.clone());
+        assert_eq!(saved.collect::<Vec<_>>(), [(id, 6)]);
         assert_eq!(targets(&heard), ["account 5"]);
         // Nor does anything count that is older than the store ever has it.
         let mut much_later = Keepers::new(NOW + 31 * DAY);
@@ -699,7 +883,7 @@ mod tests {
         one.add(signed(7));
         let (old, _) = all_of(&mut one, NOW);
         let heard = much_later.hear(&key(), &old, None, NOW + 31 * DAY);
-        assert!(heard.signed.is_empty());
+        assert!(heard.signed().is_empty());
     }
 
     #[test]
@@ -779,5 +963,138 @@ mod tests {
             keeper.other(format!("keeper {n}"), NOW);
         }
         assert!(keeper.others.len() <= MOST_OTHERS);
+    }
+
+    /// Earlier versions don't say which instance they are, and mark nothing.
+    #[test]
+    fn who_marks_nothing_yet_is_known() {
+        let runs = Runs::new(NOW);
+        let sign = |me: Option<&str>, at| {
+            let mut one = Keepers::new(NOW);
+            one.me = "one".into();
+            let me = me.map(String::from);
+            one.tell(&key(), (&runs, me), None, at).sign
+        };
+        let mut two = Keepers::new(NOW);
+        let mut hear = |sign: &String, now| {
+            let heard = two.hear(&key(), &[], Some(std::slice::from_ref(sign)), now);
+            (heard.began, heard.older)
+        };
+        let there = vec!["one".to_string()];
+        let first = sign(None, NOW);
+        assert_eq!(hear(&first, NOW), (vec![], there.clone()));
+        // It hasn't said anything since. And then it has the new version.
+        assert_eq!(hear(&first, NOW + 5), (vec![], vec![]));
+        assert_eq!(hear(&sign(None, NOW + 9), NOW + 9), (vec![], there));
+        let marks = sign(Some("log 1"), NOW + 12);
+        let began = runs.began("log 1".into());
+        assert_eq!(hear(&marks, NOW + 12), (vec![began.clone()], vec![]));
+
+        // Those that are over come with a message, once, after the one that says it.
+        let mut one = Keepers::new(NOW);
+        let earlier = Runs::new(NOW - 5).began("log 1".into());
+        one.add_earlier(vec![earlier.clone()]);
+        let mut tell = |got| {
+            let me = Some("log 1".to_string());
+            one.tell(&key(), (&runs, me), got, NOW).message
+        };
+        let (number, message) = tell(None).unwrap();
+        let heard = two.hear(&key(), &[message], None, NOW);
+        assert_eq!(heard.messages[0].began, [began, earlier]);
+        assert!(runs.is_by_a_keeper(&heard.messages[0].json));
+        assert_eq!(tell(Some(number)), None);
+    }
+
+    /// Everything that is signed, as far as the log says which version that is.
+    #[test]
+    fn it_says_which_versions_are_its_own() {
+        let log = AuditLog::new([1; 32], Box::new(MemorySink::default()), None);
+        let version = |n: u64| hash::fingerprint(&n.to_string());
+        let sign = |at: u64, action: &str, changes: &str| {
+            let event = Event::new("somebody", action, Outcome::Success)
+                .target(format!("account {at}"))
+                .detail("kind", "account")
+                .detail("changes", changes)
+                .detail("serial", at)
+                .detail(FINGERPRINT, version(at));
+            log.record(at, event).unwrap()
+        };
+        let short = |n: u64| b64::encode(in_short(&version(n)).unwrap());
+        let mut one = Keepers::new(NOW);
+        one.signed(&sign(NOW, SIGNED, "password"));
+        one.signed(&sign(NOW + 1, SIGNED, "disabled"));
+        let mut two = Keepers::new(NOW);
+        let heard = two.hear(&key(), &all_of(&mut one, NOW).0, None, NOW);
+        assert_eq!(heard.signed().len(), 1, "only this takes something away");
+        assert_eq!(heard.messages[0].versions, [short(NOW), short(NOW + 1)]);
+
+        // After a start, whoever hears it a second time doesn't mind.
+        let records = [
+            sign(NOW + 2, SIGNED, "too long ago"),
+            sign(NOW + 2 + DAY, SIGNED, "password"),
+            sign(NOW + 3 + DAY, ELSEWHERE, "password"),
+        ];
+        let mut one = Keepers::new(NOW + 2 * DAY);
+        one.say_again(&records);
+        let (messages, _) = all_of(&mut one, NOW + 2 * DAY);
+        let heard = two.hear(&key(), &messages, None, NOW + 2 * DAY);
+        assert_eq!(heard.messages[0].versions, [short(NOW + 2 + DAY)]);
+
+        // After an import, it takes a while.
+        let mut one = Keepers::new(NOW);
+        for n in 0..=MOST_VERSIONS as u64 {
+            one.add_version(&version(n));
+        }
+        let (messages, _) = all_of(&mut one, NOW);
+        let heard = Keepers::new(NOW).hear(&key(), &messages, None, NOW);
+        let told = heard.messages.iter().map(|m| m.versions.len());
+        assert_eq!(told.collect::<Vec<_>>(), [MOST_VERSIONS, 1]);
+        for n in 0..=MOST_UNTOLD as u64 {
+            one.add_version(&version(n));
+        }
+        assert_eq!(one.versions.len(), MOST_UNTOLD);
+    }
+
+    #[test]
+    fn it_knows_who_is_gone_and_since_when() {
+        let sign = |instance: &str, at: u64| {
+            let runs = (&Runs::new(at), Some(instance.to_string()));
+            Keepers::new(at).tell(&key(), runs, None, at).sign
+        };
+        let mut one = Keepers::new(NOW);
+        let nobody = one.company(Some("one"), Some(NOW), NOW);
+        assert_eq!(nobody.heard_at, Some(NOW));
+        assert!(nobody.gone.is_empty());
+        one.were_there([
+            ("one".into(), NOW - 9 * DAY),
+            ("two".into(), NOW - 5 * DAY),
+            ("three".into(), NOW - 4 * DAY),
+        ]);
+        let both = vec![NOW - 5 * DAY, NOW - 4 * DAY];
+        assert_eq!(one.company(Some("one"), None, NOW).gone, both);
+        // One has crashed, and is back.
+        let mut hear = |signs: &[String], now| {
+            one.hear(&key(), &[], Some(signs), now);
+            let company = one.company(Some("one"), Some(now), now);
+            (company.gone, company.heard_at.unwrap())
+        };
+        let signs = [
+            sign("two", NOW - 3600),
+            sign("two", NOW),
+            sign("three", NOW - 7200),
+        ];
+        assert_eq!(hear(&signs, NOW), (vec![NOW - 7200], NOW));
+        let later = NOW + IS_THERE_SECS;
+        // It may have signed something, and couldn't say so any more.
+        assert_eq!(hear(&[], later - 1), (vec![NOW - 7200], NOW));
+        assert_eq!(hear(&[], later), (vec![NOW - 7200, NOW], later));
+        // Whoever has only left a message was there when they wrote it.
+        let mut four = Keepers::new(NOW);
+        four.add(signed(1));
+        let runs = (&Runs::new(NOW), Some("four".to_string()));
+        let (_, message) = four.tell(&key(), runs, None, later + 5).message.unwrap();
+        one.hear(&key(), &[message], None, later + 9);
+        let gone = one.company(Some("one"), None, later + 9).gone;
+        assert_eq!(gone, [NOW - 7200, NOW, later + 5]);
     }
 }

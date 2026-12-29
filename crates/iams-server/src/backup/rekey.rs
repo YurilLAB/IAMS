@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +28,8 @@ use super::{AUDIT_LOG, Backup, How, hex, names, sync_folder, write_new};
 use crate::config::Config;
 use crate::keystore::{self, MasterKeyFrom};
 use crate::policies;
-use crate::runtime::{self, Held, KeySettings};
+use crate::runtime::{self, Hashing, Held, KeySettings};
+use crate::takeback::unknown_secret;
 use crate::when;
 
 /// The old folder is here until everything is done.
@@ -134,9 +136,11 @@ pub(super) fn sign_anew(
         let user = user.map_err(|e| format!("account {name:?}: {e}"))?;
         anew.users.push(user);
     }
+    let hasher = Hashing::new(cfg, NonZeroUsize::MIN).hasher();
+    let hasher = hasher.map_err(|e| text(&e))?;
     for client in contents.clients {
         let name = client.name.clone();
-        let client = old.hand_over_client(client, &new);
+        let client = old.hand_over_client(client, &new, || unknown_secret(&hasher));
         let client = client.map_err(|e| format!("application {name:?}: {e}"))?;
         anew.clients.push(client);
     }
@@ -148,7 +152,7 @@ pub(super) fn open(
     cfg: &Config,
     from: &MasterKeyFrom,
 ) -> Result<(Held, Arc<LocalAuthority>), String> {
-    let mut settings = KeySettings::new(cfg, from.clone(), std::num::NonZeroUsize::MIN);
+    let mut settings = KeySettings::new(cfg, from.clone(), NonZeroUsize::MIN);
     settings.audit_fsync = false;
     runtime::open_restored_keys(settings).map_err(|e| e.to_string())
 }
@@ -225,8 +229,8 @@ pub(super) fn says(
     let to_invite = users(&|u| u.is_waiting_for_owner() && had_password(u.id));
     if !to_invite.is_empty() {
         say(format!(
-            "{} account(s) have no password any more, because somebody else may know it. Invite \
-             their owners, who then choose a new one: {}",
+            "{} account(s) have no password any more, because somebody else may know it, or because \
+             it can't be opened. Invite their owners, who then choose a new one: {}",
             to_invite.len(),
             names(to_invite),
         ));
@@ -272,7 +276,8 @@ pub(super) fn says(
     if !with_secret.is_empty() {
         say(format!(
             "{} application(s) have a secret that was shown to the old machine with every \
-             request. Give them new ones: {}",
+             request. Give them new ones: {}. If one has got another secret or key after the \
+             backup, going by the logs, or its secret can't be opened, it doesn't get in before that",
             with_secret.len(),
             names(with_secret),
         ));

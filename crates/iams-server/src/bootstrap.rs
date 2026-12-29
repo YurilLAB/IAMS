@@ -241,9 +241,20 @@ async fn move_console(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
         ..before.clone()
     };
     let tenant = before.tenant_id;
-    let after = to
+    let after = match to
         .authority
-        .change_client(Some(before), after, Proof::Setup)?;
+        .change_client(Some(before), after, Proof::Setup)
+    {
+        Err(Refusal::Outdated) => {
+            tracing::error!(
+                client = %id,
+                "IAMS hasn't signed this application as the store has it, so nobody can use it, and \
+                 it doesn't get its new address; `iams sign-records` shows it"
+            );
+            return Ok(());
+        }
+        after => after?,
+    };
     let event = Event::new("system", "system.console_moved", Outcome::Success);
     let event = event.tenant(tenant).target(&id).detail("to", at);
     to.audit.record(now, event)?;

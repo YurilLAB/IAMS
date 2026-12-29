@@ -15,10 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use iams_audit::{Outcome, Record};
-use iams_core::model::{ClientKind, OAuthClient, Role, User, UserStatus};
+use iams_core::model::{ClientKind, MfaState, OAuthClient, Role, User, UserStatus};
 use iams_core::{Contents, RoleId, UserId};
 
-use super::compared::{self, History, Version};
+use super::compared::{self, Difference, History, Origin, Version};
 use super::newest::{ELSEWHERE, NEW_SECRET, SIGNED};
 use super::records::{CREATED, Change};
 use crate::defence::{ACCOUNT_ENABLED, ALARM, ALARM_ELSEWHERE, TAKEN_BACK};
@@ -45,6 +45,8 @@ pub struct Undone<T> {
     pub after: T,
     /// For people.
     pub why: Vec<String>,
+    /// IAMS hasn't signed what was there, so nothing can be signed as a change of it.
+    pub is_forged: bool,
 }
 
 /// What was done to something since the break-in, and nobody answers for.
@@ -54,6 +56,8 @@ struct Suspect {
     changes: BTreeSet<String>,
     /// It has been there, or was signed, since then, and no log says for whom.
     is_unexplained: bool,
+    /// See [`Aftermath::was_made_by_somebody_else`].
+    is_forged: bool,
     /// Dates in it count from here.
     since: u64,
 }
@@ -94,6 +98,8 @@ pub struct Aftermath {
     changed: BTreeMap<String, BTreeSet<String>>,
     /// Up to when all of it has been taken back already.
     taken_back: HashMap<String, u64>,
+    /// IDs of what somebody else has signed.
+    forged: BTreeSet<String>,
     uses: BTreeMap<UserId, Uses>,
     applications: BTreeSet<String>,
     /// And when that was: several instances may have it on record.
@@ -207,6 +213,18 @@ impl Aftermath {
         by.map(|(who, what)| (who.as_str(), what.len())).collect()
     }
 
+    /// Whether one of the logs says that IAMS has signed this version, at whatever instance.
+    pub fn has_signed(&self, record: &impl super::records::Record) -> bool {
+        let origin = self.history.origin(record, None);
+        [Origin::Signed, Origin::WasThere].contains(&origin)
+    }
+
+    /// This is what the store has now, with a good signature, and IAMS hasn't made it. So
+    /// nothing in it is worth anything, whenever that was.
+    pub fn was_made_by_somebody_else(&mut self, id: impl ToString) {
+        self.forged.insert(id.to_string());
+    }
+
     fn answers_for(&self, by: &str) -> bool {
         by == NOBODY || self.keep_by.contains(by)
     }
@@ -230,13 +248,24 @@ impl Aftermath {
     /// Nothing if there is nothing to look at.
     fn suspect(&self, one: &One) -> Option<Suspect> {
         let since = self.since_for(&one.id);
+        if self.forged.contains(&one.id) {
+            return Some(Suspect {
+                is_unexplained: true,
+                is_forged: true,
+                since,
+                ..Suspect::default()
+            });
+        }
         let found = self.history.signed_since(since, &one.contents).pop()?;
         let parts = |v: &Version| -> Vec<String> {
             let parts = v.changes.split(", ");
             parts.map(ToString::to_string).collect()
         };
         let is_created = |v: &Version| parts(v).iter().any(|c| c == CREATED);
-        let is_unexplained = if one.created_at >= since {
+        let is_unexplained = if found.what == Difference::Unexplained {
+            // Whoever has the keys can write any date into it, and any name.
+            true
+        } else if one.created_at >= since {
             !one.is_configured && !found.versions.iter().any(is_created)
         } else {
             found.versions.is_empty() || self.signed_by(&one.id, one.serial).is_none()
@@ -257,6 +286,7 @@ impl Aftermath {
         (is_unexplained || !changes.is_empty()).then_some(Suspect {
             changes,
             is_unexplained,
+            is_forged: false,
             since,
         })
     }
@@ -288,7 +318,12 @@ impl Aftermath {
         let mut after = role.clone();
         after.permissions.clear();
         let why = vec![format!("{suspect}, so it allows nothing any more")];
-        Some(Undone { after, why })
+        let is_forged = suspect.is_forged;
+        Some(Undone {
+            after,
+            why,
+            is_forged,
+        })
     }
 
     /// What there is to undo about an account. `roles` has their names, and which of
@@ -314,6 +349,20 @@ impl Aftermath {
         let mut suspect = suspect.unwrap_or_default();
         let mut after = user.clone();
         let mut why = Vec::new();
+        if suspect.is_forged {
+            // Somebody will enable it again one day.
+            strip(&mut after, now);
+            after.status = UserStatus::Disabled;
+            why.push(format!(
+                "{suspect}, so it is switched off, and loses its roles, its password and \
+                 everything else that somebody could sign in with"
+            ));
+            return Some(Undone {
+                after,
+                why,
+                is_forged: true,
+            });
+        }
 
         if suspect.takes(&Change::ForEmergencies) {
             after.for_emergencies = false;
@@ -343,7 +392,11 @@ impl Aftermath {
             return None;
         }
         cut_off(&mut after, now);
-        Some(Undone { after, why })
+        Some(Undone {
+            after,
+            why,
+            is_forged: false,
+        })
     }
 
     /// What happened to an account that lets nobody in, but that somebody should know of.
@@ -435,7 +488,12 @@ impl Aftermath {
                 format!("given {secrets}, so it needs a new secret or key"),
             );
         }
-        Some(Undone { after, why })
+        let is_forged = suspect.is_forged;
+        Some(Undone {
+            after,
+            why,
+            is_forged,
+        })
     }
 }
 
@@ -495,11 +553,32 @@ impl fmt::Display for Suspect {
             let changed: Vec<_> = changed.into_iter().map(String::as_str).collect();
             what.push(format!("changed ({})", changed.join(", ")));
         }
-        if self.is_unexplained {
+        if self.is_forged {
+            what.push("signed by nobody knows whom".into());
+        } else if self.is_unexplained {
             what.push("signed, but no audit log here says for whom".into());
         }
         f.write_str(&what.join(" and "))
     }
+}
+
+/// Leave nothing of what somebody else may have put into this account but its names.
+pub(super) fn strip(user: &mut User, now: u64) {
+    user.for_emergencies = false;
+    for role in user.roles.clone() {
+        user.take_role(role);
+    }
+    take_ways_in(user, now);
+}
+
+/// Take everything from it that somebody could sign in with, or go on with.
+pub fn take_ways_in(user: &mut User, now: u64) {
+    user.password_hash = None;
+    user.previous_password = None;
+    user.mfa = MfaState::default();
+    // New keys count at once until then.
+    user.let_in_until = 0;
+    cut_off(user, now);
 }
 
 /// End every sign-in, and make every browser and every link in an alert a strange one.
@@ -526,10 +605,12 @@ impl<T> fmt::Display for Undone<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::compared::FINGERPRINT;
     use super::*;
     use iams_audit::{AuditLog, Event, MemorySink};
     use iams_core::model::{Card, Passkey, Provisioned, TotpEnrollment};
     use iams_core::{Permission, TenantId};
+    use iams_crypto::hash;
 
     const SINCE: u64 = 1_800_000_000;
     const NOW: u64 = SINCE + 5000;
@@ -668,6 +749,27 @@ mod tests {
         let events = vec![signed(ADMIN, &id(&user), "kept for emergencies", 5)];
         let undone = undo(&after(events), &user).unwrap();
         assert!(!undone.after.for_emergencies && undone.after.is_active());
+    }
+
+    /// IAMS has created it from the configuration file. Somebody with the keys has made another
+    /// version of it, with a number that is on record.
+    #[test]
+    fn whoever_copies_the_number_of_another_version_explains_nothing() {
+        for is_real in [true, false] {
+            let mut user = user();
+            user.created_at = SINCE + 10;
+            user.card.signature = "real".into();
+            let fingerprint = hash::fingerprint(&user.card.signature);
+            let (at, event) = signed("system", &user.id.to_string(), "created", 10);
+            let events = vec![(at, event.detail(FINGERPRINT, fingerprint))];
+            if !is_real {
+                user.card.signature = "forged".into();
+            }
+            let mut aftermath = Aftermath::since(SINCE, BTreeSet::from(["system".into()]));
+            aftermath.read(&log(events));
+            let undone = undo_with(&aftermath, &user, true, &BTreeMap::new());
+            assert_eq!(undone.is_none(), is_real, "{undone:?}");
+        }
     }
 
     #[test]

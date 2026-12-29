@@ -24,9 +24,10 @@ use jiff::tz::TimeZone;
 
 use crate::config::Config;
 use crate::keystore::MasterKeyFrom;
-use crate::operators::{Act, Command, Gate, Pass};
+use crate::operators::{self, Act, Command, Gate, Pass};
+use crate::others::Teller;
 use crate::runtime::{self, Hashing, Held, KeySettings};
-use crate::{bootstrap, keystore, when};
+use crate::{bootstrap, keystore, records, when};
 
 /// What somebody wants of it.
 #[derive(Debug, Clone, Default)]
@@ -101,6 +102,7 @@ pub async fn run(
     let keep_by = who(&store, &wanted.keep_by).await?;
     let mut aftermath = Aftermath::since(wanted.since, keep_by);
     logs.iter().for_each(|log| aftermath.read(log));
+    look_for_forged(&mut aftermath, &store, &authority).await?;
     about_the_logs(&authority, wanted, &logs, &ends, &zone, say);
 
     let hasher = Hashing::new(cfg, std::num::NonZeroUsize::MIN).hasher();
@@ -141,9 +143,17 @@ pub async fn run(
     if !wanted.while_others_run {
         runtime::nobody_else_runs(&store).await?;
     }
+    operators::are_everywhere(own, &store, &authority, now).await?;
     let pass = Gate::new(own, &cfg.server.issuer).pass(act, &wanted.approvals, now)?;
     pass.record(&held.audit, now)?;
-    let count = plan.carry_out(&store, &held, &pass, now).await?;
+    // What the other instances have signed is genuine, so changes can go on from there.
+    for log in &logs[1..] {
+        authority.learn_from(log).map_err(|e| text(&e))?;
+    }
+    let mut teller = Teller::new(cfg, &authority, &store);
+    let count = plan
+        .carry_out(&store, &held, (&pass, &mut teller), now)
+        .await?;
     say(String::new());
     say(format!("ok: took back {count}"));
     say(format!(
@@ -180,6 +190,28 @@ fn read_logs(
         .chain(&wanted.logs)
         .map(read)
         .collect()
+}
+
+/// Whatever somebody else has signed, whenever that was. The list says what is in there now, and
+/// all of it goes.
+async fn look_for_forged(
+    aftermath: &mut Aftermath,
+    store: &dyn Store,
+    keeper: &LocalAuthority,
+) -> Result<(), String> {
+    fn look<R: records::Record>(aftermath: &mut Aftermath, keeper: &LocalAuthority, all: &[R]) {
+        // Another instance may have signed it that nobody here has heard of, and its log is there.
+        let is_forged = |r: &&R| !keeper.has_made(*r) && !aftermath.has_signed(*r);
+        let forged: Vec<_> = all.iter().filter(is_forged).collect();
+        for one in forged {
+            aftermath.was_made_by_somebody_else(one.describe().1);
+        }
+    }
+    let all = records::everything(store).await.map_err(|e| text(&e))?;
+    look(aftermath, keeper, &all.users);
+    look(aftermath, keeper, &all.roles);
+    look(aftermath, keeper, &all.clients);
+    Ok(())
 }
 
 /// The audit log has IDs of administrators, but names of other systems.
@@ -322,8 +354,8 @@ async fn plan(
     Ok(plan)
 }
 
-/// The hash of something that nobody gets to see.
-fn unknown_secret(hasher: &PasswordHasher) -> String {
+/// The hash of something that nobody gets to see, for an application that needs another secret.
+pub(crate) fn unknown_secret(hasher: &PasswordHasher) -> String {
     let secret = b64::encode(*random::bytes::<32>());
     hasher.hash(&secret).expect("it is short enough")
 }
@@ -436,17 +468,19 @@ impl Plan {
     /// Everything that this is about, and in which version.
     fn ids(&self) -> String {
         let mut all = String::new();
-        let mut add = |id: &dyn fmt::Display, version: u64| {
+        let mut add = |id: &dyn fmt::Display, version: &str| {
             let _ = writeln!(all, "{id} {version}");
         };
         let roles = self.roles.iter().map(|r| &r.before);
-        roles.for_each(|r| add(&r.id, r.card.serial));
+        roles.for_each(|r| add(&r.id, &r.card.signature));
         let accounts = self.accounts.iter().map(|a| &a.before);
         let used = self.used.iter().map(|(_, user)| user);
-        accounts.chain(used).for_each(|u| add(&u.id, u.card.serial));
+        accounts
+            .chain(used)
+            .for_each(|u| add(&u.id, &u.card.signature));
         let applications = self.applications.iter().map(|a| &a.before);
-        applications.for_each(|c| add(&c.client_id, c.card.serial));
-        self.requests.iter().for_each(|(id, _)| add(id, 0));
+        applications.for_each(|c| add(&c.client_id, &c.card.signature));
+        self.requests.iter().for_each(|(id, _)| add(id, ""));
         all
     }
 
@@ -455,7 +489,7 @@ impl Plan {
         self,
         store: &dyn Store,
         held: &Held,
-        pass: &Pass,
+        (pass, teller): (&Pass, &mut Teller<'_>),
         now: u64,
     ) -> Result<String, String> {
         let authority = held.authority.as_ref();
@@ -483,6 +517,7 @@ impl Plan {
         {
             let signed = authority.sign_role(undone.after.clone(), Proof::Setup);
             let signed = signed.map_err(|e| text(&e))?;
+            teller.in_time().await?;
             store.update_role(signed).await.map_err(|e| text(&e))?;
             record(
                 before.tenant_id,
@@ -498,7 +533,8 @@ impl Plan {
         } in self.accounts
         {
             let (tenant, id, what) = (before.tenant_id, before.id, undone.to_string());
-            change_user(store, authority, before, undone.after).await?;
+            let before = (!undone.is_forged).then_some(before);
+            change_user((store, teller), authority, before, undone.after).await?;
             record(tenant, id.to_string(), &name, &what)?;
         }
         for Named {
@@ -509,8 +545,10 @@ impl Plan {
         {
             let (tenant, id) = (before.tenant_id, before.client_id.clone());
             let what = undone.to_string();
-            let signed = authority.change_client(Some(before), undone.after, Proof::Setup);
+            let before = (!undone.is_forged).then_some(before);
+            let signed = authority.change_client(before, undone.after, Proof::Setup);
             let signed = signed.map_err(|e| text(&e))?;
+            teller.in_time().await?;
             store.update_client(signed).await.map_err(|e| text(&e))?;
             record(tenant, id, &name, &what)?;
         }
@@ -523,21 +561,23 @@ impl Plan {
         for (_, user) in self.used {
             let mut after = user.clone();
             cut_off(&mut after, now);
-            change_user(store, authority, user, after).await?;
+            change_user((store, teller), authority, Some(user), after).await?;
         }
+        teller.all().await?;
         Ok(count)
     }
 }
 
 async fn change_user(
-    store: &dyn Store,
+    (store, teller): (&dyn Store, &mut Teller<'_>),
     authority: &dyn Authority,
-    before: User,
+    before: Option<User>,
     after: User,
 ) -> Result<(), String> {
-    let id = before.id;
-    let signed = authority.change_user(Some(Box::new(before)), Box::new(after), Proof::Setup);
+    let id = after.id;
+    let signed = authority.change_user(before.map(Box::new), Box::new(after), Proof::Setup);
     let signed = signed.map_err(|e| text(&e))?;
+    teller.in_time().await?;
     store.update_user(*signed).await.map_err(|e| text(&e))?;
     let ended = store.revoke_user_tokens(id).await;
     ended.map(drop).map_err(|e| text(&e))

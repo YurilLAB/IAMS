@@ -48,10 +48,11 @@ use iams_oidc::defence::{
     APPLICATION_ACCESS, APPROVED, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS,
     AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE,
     BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED,
-    FRONT_GONE, FRONT_REFUSED, LET_IN, LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING,
-    NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED,
-    RECORDS_GONE, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
-    TAKEN_BACK,
+    FRONT_GONE, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN, LONG_SILENCE,
+    MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
+    OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR,
+    RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE,
+    SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -83,8 +84,6 @@ const MOST_LINES: usize = 128;
 /// How a server ends that has lost its keeper, or its porter. With the first, it
 /// has lost the way to the system's log.
 const LOST: i32 = 3;
-/// Events that only a porter knows of.
-const OF_THE_PORTER: [&str; 3] = ["alert.email", "logout.failed", "logout.sent"];
 /// Events that the authority records itself, when they are true.
 const ITS_OWN: [&str; 9] = [
     ADMINISTRATOR_ADDED,
@@ -103,12 +102,16 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 43] = [
+const NOT_FOR_THE_SERVER: [&str; 49] = [
     ACCOUNT_ENABLED,
     "system.stop",
     FRONT_CONNECTED,
     FRONT_GONE,
     FRONT_REFUSED,
+    INSTANCE_JOINED,
+    INSTANCE_TWICE,
+    RUN_BEGAN,
+    RUN_ELSEWHERE,
     ALARM_ELSEWHERE,
     ALARM_OPEN,
     BACKUP_MADE,
@@ -122,8 +125,10 @@ const NOT_FOR_THE_SERVER: [&str; 43] = [
     SETTINGS_CHANGED,
     LONG_SILENCE,
     MASTER_KEY_REPLACED,
+    RECORDS_FORGED,
     RECORDS_FOUND,
     RECORDS_GONE,
+    RECORDS_UNCLEAR,
     STORE_ACCEPTED,
     STORE_OLDER,
     "decoy.used",
@@ -1196,9 +1201,7 @@ impl Keeper {
     /// something. So it can't have much, either.
     fn answer_porter(&self, question: Question) -> Answer {
         match question {
-            Question::Record(event) if OF_THE_PORTER.contains(&event.action.as_str()) => {
-                self.record(event)
-            }
+            Question::Record(event) if SENT.contains(&event.action.as_str()) => self.record(event),
             Question::Alarm(tried_to) => {
                 self.authority.alarm(&tried_to);
                 Answer::Goodbye
@@ -1303,8 +1306,8 @@ impl Keeper {
                 let its_own = NOT_FOR_THE_SERVER.contains(&event.action.as_str())
                     || event.outcome == Outcome::Success
                         && ITS_OWN.contains(&event.action.as_str());
-                let of_the_porter = self.has_porter.load(Ordering::SeqCst)
-                    && OF_THE_PORTER.contains(&event.action.as_str());
+                let of_the_porter =
+                    self.has_porter.load(Ordering::SeqCst) && SENT.contains(&event.action.as_str());
                 // The one start that there was is on record already.
                 let is_start = event.action == "system.start";
                 if its_own || of_the_porter || is_start && self.front.is_in() {
@@ -1448,6 +1451,7 @@ mod tests {
             signing_alg: Algorithm::ES256,
             audit_fsync: false,
             backup_within: 0,
+            is_alone: true,
             rules: Rules::new(&ProviderConfig::new(ISSUER), false, None),
             hashing: runtime::Hashing {
                 cost: (64, 1, 1),
@@ -1528,6 +1532,8 @@ mod tests {
             "system.collector_changed",
             "system.keeper_alarm_elsewhere",
             "system.keeper_alarm_open",
+            "system.instance_joined",
+            "system.instance_twice",
             "system.let_in",
             "system.long_silence",
             "system.master_key_replaced",
@@ -1536,9 +1542,13 @@ mod tests {
             "system.operators_differ",
             "system.operators_set",
             "system.record_outdated",
+            "system.records_forged",
             "system.records_found",
             "system.records_gone",
+            "system.records_unclear",
             "system.settings_changed",
+            "system.run_began",
+            "system.run_elsewhere",
             "system.signing_agent_lost",
             "system.stop",
             "system.store_accepted",
@@ -1701,7 +1711,8 @@ mod tests {
         let Answer::AuditEnd(Some(end)) = k.answer_porter(Question::AuditEnd) else {
             panic!("no end");
         };
-        assert_eq!(end.end.records(), 2);
+        // The start, and the two alarms.
+        assert_eq!(end.end.records(), 3);
         let kept = || Question::AuditEnds(vec![end.sealed.clone()]);
         // This log was empty at the start, so what is known of it is about another.
         assert!(matches!(k.answer_porter(kept()), Answer::Goodbye));
@@ -1829,14 +1840,14 @@ mod tests {
         // How much is waiting is no secret.
         let state = ask(Ask::OutsideLog {});
         let state = matches!(state, Answer::Reply(r)
-            if matches!(*r, Ok(Reply::OutsideLog(Some(o))) if o.waiting == 2));
+            if matches!(*r, Ok(Reply::OutsideLog(Some(o))) if o.waiting == 3));
         assert!(state);
 
         let parcel = |k: &Keeper| match k.answer_porter(Question::Parcel) {
             Answer::Parcel(parcel) => parcel,
             other => panic!("{other:?}"),
         };
-        // Two records, and all that anybody can see of them is that there are two.
+        // Three records, and all that anybody can see of them is that there are three.
         let sent = parcel(&k).unwrap();
         assert!(!sent.contains("goodbye") && !sent.contains("keeper_alarm"));
         let answered = k.answer_porter(Question::ParcelAnswered(lie()));
@@ -2067,7 +2078,7 @@ mod tests {
         let said = k.answer_porter(question());
         assert!(matches!(said, Answer::LogoutToken(Ok(_))), "{said:?}");
         // What became of it is for the porter to say, too.
-        for action in OF_THE_PORTER {
+        for action in SENT {
             let event = || Event::new("system", action, Outcome::Failure);
             let said = k.answer(Question::Record(event()));
             assert!(matches!(said, Answer::Refused), "{action}");
@@ -2202,8 +2213,12 @@ mod tests {
         let path = runtime::audit_path(&data);
         let verified = runtime::verify_audit_log(&path, &secrets.audit_key).unwrap();
         // Between those of the server, what was signed for it at the start.
-        assert_eq!(verified.count, 3);
-        assert_eq!(records(&dir)[0].action, "record.signed");
+        assert_eq!(verified.count, 4);
+        let first: Vec<_> = records(&dir)[..2]
+            .iter()
+            .map(|r| r.action.clone())
+            .collect();
+        assert_eq!(first, [RUN_BEGAN, "record.signed"]);
         let last = records(&dir).pop().unwrap();
         assert_eq!(last.action, "system.stop");
         assert_eq!(last.outcome, Outcome::Success);

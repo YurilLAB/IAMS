@@ -7,21 +7,25 @@
 //! signature. A record that is genuine, and that the log knows nothing about, was signed
 //! by somebody else who has the master key, whatever time it claims to be from.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iams_audit::{Event, Outcome, Record};
 use iams_core::Contents;
 pub use iams_core::store::RecordKind as Kind;
 
+use super::doubts::{Shown, refused_in};
 use super::newest::{ELSEWHERE, SIGNED};
 use super::off;
 use super::records::{self, Change};
-use crate::defence::ACCOUNT_ENABLED;
+use crate::defence::{ACCOUNT_ENABLED, RECORDS_FORGED};
 
 /// In the audit log: what people call a record that was signed.
 pub(super) const NAME: &str = "name";
 /// In the audit log: which version was signed, see [`records::fingerprint`].
 pub(super) const FINGERPRINT: &str = "fingerprint";
+/// In the audit log: whoever has said that another instance has signed this didn't show
+/// that they are one. What it takes away is gone all the same.
+pub(super) const UNMARKED: &str = "unmarked";
 /// `iams sign-records`, or an update.
 pub const RECORDS_SIGNED: &str = "system.records_signed";
 /// Somebody knows that the store lacks what the log says it had: after going on from a
@@ -31,7 +35,7 @@ pub const STORE_ACCEPTED: &str = "system.store_accepted";
 /// [`found`].
 pub const RECORDS_FOUND: &str = "system.records_found";
 /// What was found when the log began to say so.
-const FIRST: &str = "first";
+pub(super) const FIRST: &str = "first";
 /// Nothing else was there then.
 pub(super) const EVERYTHING: &str = "everything";
 /// So many IDs go into one line of the log, if they aren't longer than [`LONGEST_LIST`]
@@ -76,7 +80,8 @@ pub(super) struct Signing<'a> {
 
 impl<'a> Signing<'a> {
     pub(super) fn of(record: &'a Record) -> Option<Self> {
-        if !Self::is_one(record) {
+        // Anybody who has a copy of the keys can say that they are another instance.
+        if !Self::is_one(record) || record.details.contains_key(UNMARKED) {
             return None;
         }
         let detail = |name: &str| record.details.get(name).map(String::as_str);
@@ -124,7 +129,10 @@ pub fn accepted(found: &[Finding]) -> Vec<Event> {
             events.push(event.detail("ids", ids));
         }
         let older = of(true);
-        let older = older.iter().map(|f| format!("{}={}", f.id, f.serial));
+        let older = older.iter().map(|f| match &*f.fingerprint {
+            "" => format!("{}={}", f.id, f.serial),
+            print => format!("{}={}={print}", f.id, f.serial),
+        });
         for ids in in_lists(older) {
             let event = Event::new("system", STORE_ACCEPTED, Outcome::Success);
             let event = event.detail("kind", kind).detail("what", "older");
@@ -207,9 +215,17 @@ pub(super) fn found_in(record: &Record) -> impl Iterator<Item = FoundOne<'_>> {
     })
 }
 
+/// The version of a record that counts from then on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Accepted {
+    pub(super) serial: u64,
+    /// Earlier versions of IAMS didn't write that down.
+    pub(super) fingerprint: Option<String>,
+}
+
 /// What a line of [`accepted`] is about: IDs, and the version that counts from then on, if there is
 /// one.
-pub(super) fn ids_in(record: &Record) -> Vec<(Kind, String, Option<u64>)> {
+pub(super) fn ids_in(record: &Record) -> Vec<(Kind, String, Option<Accepted>)> {
     let detail = |name: &str| record.details.get(name).map(String::as_str);
     let Some(kind) = detail("kind").and_then(Kind::parse) else {
         return Vec::new();
@@ -218,8 +234,19 @@ pub(super) fn ids_in(record: &Record) -> Vec<(Kind, String, Option<u64>)> {
     let ids = detail("ids").unwrap_or_default().split_ascii_whitespace();
     let ids = ids.filter_map(|id| match is_older {
         true => {
-            let (id, serial) = id.rsplit_once('=')?;
-            Some((kind, id.to_string(), Some(serial.parse().ok()?)))
+            let (rest, last) = id.rsplit_once('=')?;
+            let (id, serial, fingerprint) = match last.parse() {
+                Ok(serial) => (rest, serial, None),
+                Err(_) => {
+                    let (id, serial) = rest.rsplit_once('=')?;
+                    (id, serial.parse().ok()?, Some(last.to_string()))
+                }
+            };
+            let accepted = Accepted {
+                serial,
+                fingerprint,
+            };
+            Some((kind, id.to_string(), Some(accepted)))
         }
         false => Some((kind, id.to_string(), None)),
     });
@@ -301,6 +328,8 @@ pub struct Finding {
     pub what: Difference,
     /// The version that is there, or 0.
     pub serial: u64,
+    /// Of its signature, or nothing.
+    pub fingerprint: String,
     /// The versions that this is about, the earliest first.
     pub versions: Vec<Version>,
 }
@@ -316,8 +345,9 @@ struct Past {
     is_given_up: bool,
     /// Versions that the store had, though the log hadn't said that they were signed.
     found: BTreeMap<String, Found>,
-    /// Versions that somebody has put back on purpose.
-    accepted: BTreeSet<u64>,
+    /// Versions that somebody has put back on purpose, by serial number, and the
+    /// fingerprint if the log has it.
+    accepted: BTreeMap<u64, Option<String>>,
 }
 
 /// When the store had it for the first time, going by the log.
@@ -374,6 +404,9 @@ pub struct History {
     /// The log has those of everything that was there at some moment, and what came later.
     has_seen_all: bool,
     has_company: bool,
+    /// Fingerprints of what doesn't count, and whether that is certain to be the work of
+    /// somebody else. See [`super::doubts`].
+    refused: HashMap<String, bool>,
 }
 
 /// One record as it is there.
@@ -384,6 +417,18 @@ pub(super) struct Present {
     pub(super) serial: u64,
     pub(super) fingerprint: String,
     created_at: u64,
+}
+
+impl Present {
+    pub(super) fn into_shown(self) -> Shown {
+        Shown {
+            kind: self.kind,
+            id: self.id,
+            name: self.name,
+            serial: self.serial,
+            fingerprint: self.fingerprint,
+        }
+    }
 }
 
 pub(super) fn all(contents: &Contents) -> Vec<Present> {
@@ -427,17 +472,22 @@ impl History {
             self.signed_all.push(record.ts);
             return;
         }
+        for one in refused_in(record) {
+            let is_certain = record.action == RECORDS_FORGED;
+            self.refused.insert(one.fingerprint.into(), is_certain);
+        }
         if record.action == STORE_ACCEPTED && record.outcome == Outcome::Success {
-            for (kind, id, serial) in ids_in(record) {
+            for (kind, id, version) in ids_in(record) {
                 let past = self.records.entry((kind, id)).or_default();
-                match serial {
+                match version {
                     // Nobody misses the later ones any more.
-                    Some(serial) => {
-                        let later = past.versions.range_mut(serial.saturating_add(1)..);
+                    Some(version) => {
+                        let since = version.serial.saturating_add(1);
+                        let later = past.versions.range_mut(since..);
                         later
                             .flat_map(|(_, v)| v)
                             .for_each(|v| v.is_given_up = true);
-                        past.accepted.insert(serial);
+                        past.accepted.insert(version.serial, version.fingerprint);
                     }
                     None => past.is_given_up = true,
                 }
@@ -515,6 +565,14 @@ impl History {
         });
     }
 
+    /// Something if this version doesn't count, although its signature is good: whether it is
+    /// certain that somebody with a copy of the keys has signed it. Otherwise, nobody knows
+    /// who has.
+    pub fn refused<R: records::Record>(&self, record: &R) -> Option<bool> {
+        let fingerprint = records::fingerprint(record.card());
+        self.refused.get(&fingerprint).copied()
+    }
+
     /// Whether there were other instances that had something to tell.
     pub fn has_company(&self) -> bool {
         self.has_company
@@ -538,6 +596,9 @@ impl History {
         fingerprint: &String,
         since: Option<u64>,
     ) -> Origin {
+        if self.refused.contains_key(fingerprint) {
+            return Origin::Unexplained;
+        }
         let is_before = |at: u64| since.is_none_or(|since| at < since);
         let past = self.records.get(&id);
         let same = past.and_then(|p| p.versions.get(&serial));
@@ -566,7 +627,13 @@ impl History {
             // The log has another one under this number.
             return Origin::Unexplained;
         }
-        if same.is_some() || past.is_some_and(|p| p.accepted.contains(&serial)) {
+        let accepted = past.and_then(|p| p.accepted.get(&serial));
+        if let Some(Some(other)) = accepted
+            && other != fingerprint
+        {
+            return Origin::Unexplained;
+        }
+        if same.is_some() || accepted.is_some() {
             return Origin::Uncertain;
         }
         let is_exact = self.exact_since.is_some_and(|since| serial >= since);
@@ -605,7 +672,7 @@ impl History {
             at: found.at,
             by: "somebody else".into(),
             changes: "found in the store".into(),
-            fingerprint: Some(one.fingerprint),
+            fingerprint: Some(one.fingerprint.clone()),
             is_given_up: false,
         });
         Finding {
@@ -613,6 +680,7 @@ impl History {
             serial: one.serial,
             id: one.id,
             name: Some(one.name),
+            fingerprint: one.fingerprint,
             what: Difference::Unexplained,
             versions: version.into_iter().collect(),
         }
@@ -643,6 +711,7 @@ impl History {
             }
             found.push(Finding {
                 serial: there.map_or(0, |p| p.serial),
+                fingerprint: there.map(|p| p.fingerprint.clone()).unwrap_or_default(),
                 kind: key.0,
                 id: key.1.clone(),
                 name: there.map(|p| p.name.clone()).or_else(|| past.name.clone()),
@@ -692,6 +761,7 @@ impl History {
                 kind: one.kind,
                 id: one.id,
                 name: Some(one.name),
+                fingerprint: one.fingerprint,
                 what: Difference::Recent,
                 versions,
             });
@@ -1068,6 +1138,62 @@ mod tests {
         assert_eq!(found, []);
     }
 
+    /// The key keeper has found out that it was forged. Then nothing else counts: not how
+    /// old it says it is, and not that somebody has found it in the store later on.
+    #[test]
+    fn what_was_forged_stays_forged() {
+        let (alice, card) = (
+            UserId::generate(),
+            Card {
+                serial: 10,
+                signature: "forged".into(),
+                mark: None,
+            },
+        );
+        let mut there = contents(&[(alice, 10)], &[]);
+        there.users[0].card = card.clone();
+        let mut log = Log::new();
+        log.signed(5, Kind::Account, alice, "password");
+        assert_eq!(log.history().uncertain(&there, None), 1);
+        assert_eq!(log.history().refused(&there.users[0]), None);
+        let ids = format!("{alice}=10={}", records::fingerprint(&card));
+        let forged = |outcome| {
+            let event = Event::new("system", RECORDS_FORGED, outcome);
+            event.detail("kind", Kind::Account).detail("ids", &ids)
+        };
+        log.add(100, forged(Outcome::Denied));
+        // With other instances, that would explain it, had nobody said otherwise.
+        let another = UserId::generate();
+        log.line(105, ELSEWHERE, another, "disabled", &card, true);
+        assert!(log.history().has_company());
+        let shown = one_found(alice, 10, &card);
+        log.add(110, shown);
+        for since in [None, Some(50), Some(1000)] {
+            let history = log.history();
+            assert_eq!(
+                history.origin(&there.users[0], since),
+                Origin::Unexplained,
+                "{since:?}"
+            );
+            assert_eq!(history.uncertain(&there, since), 0);
+        }
+        assert_eq!(log.history().refused(&there.users[0]), Some(true));
+        assert_eq!(log.history().signed_since(1000, &there).len(), 1);
+        there.users[0].card.signature = "another".into();
+        assert_eq!(log.history().refused(&there.users[0]), None);
+    }
+
+    fn one_found(id: UserId, serial: u64, card: &Card) -> Event {
+        let (id, fingerprint) = (id.to_string(), records::fingerprint(card));
+        let one = FoundOne {
+            kind: Kind::Account,
+            id: &id,
+            serial,
+            fingerprint: &fingerprint,
+        };
+        found(&[one], false).remove(0)
+    }
+
     /// Whoever has the master key can sign whatever they like, under any number.
     #[test]
     fn a_version_that_the_log_does_not_know_is_found() {
@@ -1075,6 +1201,7 @@ mod tests {
         let signed = |serial, signature: &str| Card {
             serial,
             signature: signature.into(),
+            mark: None,
         };
         let what = |log: &Log, id: UserId, card: &Card| {
             let mut there = contents(&[(id, card.serial)], &[]);
@@ -1167,6 +1294,7 @@ mod tests {
         let signed = |serial, signature: &str| Card {
             serial,
             signature: signature.into(),
+            mark: None,
         };
         let print = |signature| records::fingerprint(&signed(0, signature));
         let (first, later) = (print("first"), print("later"));
@@ -1234,20 +1362,28 @@ mod tests {
         assert!(gone.iter().all(|f| f.what == Difference::Gone) && gone.len() == 2);
 
         // Somebody has put back an older version on purpose, and then the newer one again.
-        let older = Finding {
+        let older = |fingerprint: String| Finding {
             kind: Kind::Account,
             id: old.to_string(),
             name: None,
             what: Difference::Older,
             serial: 5,
+            fingerprint,
             versions: Vec::new(),
         };
         log.exact(400, old, "password", &signed(400, "newest"));
-        for event in accepted(&[older]) {
-            log.add(500, event);
+        // Earlier versions of IAMS have only written down which number it had.
+        for (fingerprint, others) in [
+            (String::new(), (None, 1)),
+            (records::fingerprint(&signed(5, "older")), (Some(0), 0)),
+        ] {
+            for event in accepted(&[older(fingerprint)]) {
+                log.add(500, event);
+            }
+            assert_eq!(is(&log, old, signed(5, "older"), None), (None, 1));
+            assert_eq!(is(&log, old, signed(5, "forged"), None), others);
+            assert_eq!(is(&log, old, signed(6, "older"), None), (Some(0), 0));
         }
-        assert_eq!(is(&log, old, signed(5, "older"), None), (None, 1));
-        assert_eq!(is(&log, old, signed(6, "older"), None), (Some(0), 0));
         assert_eq!(is(&log, old, signed(400, "newest"), None), (None, 0));
         let there = contents(&[(old, 5), (mallory, 300)], &[]);
         assert_eq!(log.history().compare(&there), []);

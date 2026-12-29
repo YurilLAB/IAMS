@@ -7,12 +7,14 @@
 //! account was disabled.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iams_core::model::User;
 use iams_core::store::InstanceMessage;
-use iams_core::{Store, StoreError, UserId};
-use iams_oidc::authority::{Authority, ForKeepers, HeardKeepers, LONGEST_MESSAGE};
+use iams_core::{Clock, Store, StoreError, SystemClock, UserId};
+use iams_oidc::authority::{Authority, ForKeepers, HeardKeepers, LONGEST_MESSAGE, LocalAuthority};
+
+use crate::config::Config;
 
 /// Messages read at once.
 const MOST_MESSAGES: u32 = 500;
@@ -24,6 +26,8 @@ const LATE_SECS: u64 = 30;
 const SHOWN_EVERY_SECS: u64 = 60;
 /// Accounts that were saved and that the keeper hasn't heard of yet, at most.
 const MOST_SAVED: usize = 100_000;
+/// How often a command says what it has signed. The others wait for a minute.
+const TOLD_EVERY: Duration = Duration::from_secs(10);
 /// Nobody waits any longer for a store that doesn't answer.
 const WITHIN: Duration = Duration::from_secs(10);
 
@@ -64,6 +68,80 @@ pub struct Others {
     read: Read,
     fails: bool,
     warned: bool,
+}
+
+/// Says for a command which records it has signed. IAMS doesn't run here in the meantime, and
+/// other instances would take that for the work of somebody with a copy of the keys.
+#[expect(missing_debug_implementations, reason = "it holds the keys")]
+pub struct Teller<'a>(Option<Telling<'a>>);
+
+struct Telling<'a> {
+    keeper: &'a LocalAuthority,
+    store: &'a dyn Store,
+    got: Option<u64>,
+    told_at: Option<Instant>,
+}
+
+impl<'a> Teller<'a> {
+    /// There is nobody to tell, or somebody else does it.
+    pub fn nobody() -> Self {
+        Self(None)
+    }
+
+    /// For the instances that use this store as well, if there may be some.
+    pub fn new(cfg: &Config, keeper: &'a LocalAuthority, store: &'a dyn Store) -> Self {
+        let telling = Telling {
+            keeper,
+            store,
+            got: None,
+            told_at: None,
+        };
+        Self((!cfg.storage.is_alone()).then_some(telling))
+    }
+
+    /// To be called with every record before the store gets it. They don't have to hear of
+    /// each at once.
+    pub async fn in_time(&mut self) -> Result<(), String> {
+        let is_due = |t: &Telling| t.told_at.is_none_or(|at| at.elapsed() >= TOLD_EVERY);
+        match self.0.as_ref().is_some_and(is_due) {
+            true => self.all().await,
+            false => Ok(()),
+        }
+    }
+
+    /// Everything that was signed until now.
+    pub async fn all(&mut self) -> Result<(), String> {
+        let Some(telling) = &mut self.0 else {
+            return Ok(());
+        };
+        let failed = |e: &dyn std::fmt::Display| {
+            format!("cannot tell the other instances what was signed here, so nothing goes on: {e}")
+        };
+        telling.keeper.has_begun().map_err(|e| failed(&e))?;
+        let keeper: &dyn Authority = telling.keeper;
+        let told = tell_all(&keeper, telling.store, telling.got).await;
+        telling.got = told.map_err(|e| failed(&e))?;
+        telling.told_at = Some(Instant::now());
+        Ok(())
+    }
+}
+
+/// The store has `got` the message with that number, and gets all that come after it. Says
+/// which one was the last.
+async fn tell_all(
+    keeper: &impl AmongKeepers,
+    store: &dyn Store,
+    mut got: Option<u64>,
+) -> Result<Option<u64>, String> {
+    while let Some((number, body)) = keeper.tell(got, vec![])?.message {
+        let tell = store.tell_keepers(&body, SystemClock.now());
+        match tokio::time::timeout(WITHIN, tell).await {
+            Ok(done) => done.map_err(|e| e.to_string())?,
+            Err(_) => return Err("the store doesn't answer".into()),
+        }
+        got = Some(number);
+    }
+    Ok(got)
 }
 
 /// Which messages have been read.
@@ -265,6 +343,17 @@ mod tests {
             self.heard.lock().extend(messages);
             *self.signs.lock() += signs.map_or(0, |s| s.len());
             Ok(HeardKeepers::default())
+        }
+    }
+
+    /// A command has no time later on.
+    #[tokio::test]
+    async fn a_command_tells_everything_at_once() {
+        let (keeper, store) = (Keeper::default(), MemoryStore::new());
+        for (got, there) in [(Some(3), 2), (Some(5), 2), (None, 7)] {
+            assert_eq!(tell_all(&keeper, &store, got).await, Ok(Some(5)));
+            let all = store.told_keepers(0, 100).await.unwrap();
+            assert_eq!(all.len(), there);
         }
     }
 

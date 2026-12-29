@@ -45,6 +45,7 @@ mod browsers;
 pub mod compared;
 mod configured;
 pub mod decoy;
+mod doubts;
 mod ends;
 mod guarded;
 mod instances;
@@ -58,6 +59,7 @@ pub mod policies;
 pub mod records;
 mod repeated;
 mod restart;
+mod runs;
 mod said;
 pub mod sources;
 pub(crate) mod typed;
@@ -106,6 +108,7 @@ pub use noted::{BACKUP_MADE, BackupMade, Noted};
 pub use outside::{OutsideLog, URGENT};
 pub use policies::Policy;
 pub use restart::Journal;
+pub(crate) use runs::Marked;
 pub use sources::Source;
 pub use typed::{Passwords, TYPED_PASSWORD, Typed, Typing};
 pub use unused::Counting;
@@ -510,6 +513,24 @@ pub fn browser_code_context(user: UserId) -> Vec<u8> {
     format!("iams/browser-code/v1/{user}").into_bytes()
 }
 
+/// Where an access token with a good signature comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenOrigin {
+    /// From a key keeper that has this public key (Ed25519, base64url). Whatever has a mark
+    /// that is signed with it does.
+    Keeper(String),
+    /// From a time or an instance without marks.
+    Older,
+    /// From one that nobody here has heard of, maybe because it has just started. Ask
+    /// again a moment later.
+    Unknown,
+    /// Somebody has made it with a copy of the keys. That is on record.
+    Copy,
+}
+
+/// What an alarm says if somebody has used a copy of the keys. It wasn't the server.
+pub const COPIED_KEYS: &str = "pass on something that was made with a copy of the keys";
+
 /// What a link in an invitation says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invited {
@@ -859,6 +880,10 @@ questions! {
         token: String,
         typed: Typed,
     ) -> Result<NewPassword, PasswordProblem>;
+
+    /// Has a key keeper made this access token? Its signature is good, but somebody may
+    /// have a copy of the keys. The answer is the key that shows it, if there is one.
+    TokenOrigin = origin_of_token(token: String) -> TokenOrigin;
 
     /// Before anybody can reach the server: this is one of the systems that say who
     /// works there.

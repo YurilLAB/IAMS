@@ -156,7 +156,7 @@ impl Unsaved {
     /// it has what others have signed. Nothing if it has `newest` in it.
     fn version_of(&self, shown: &User) -> Option<(User, u64)> {
         let (card, newest) = (&shown.card, &self.newest);
-        let is_own = self.own.contains(card);
+        let is_own = self.own.iter().any(|own| own.is_same_version(card));
         if is_own && card.serial >= newest.card.serial {
             return None;
         }
@@ -1009,6 +1009,12 @@ mod tests {
             assert_eq!(all.display_name.as_deref(), Some("Alice"));
             assert!(all.alert_links_after == 70 && all.roles.is_empty());
             assert!(all.has_ended("mine"));
+            // The server may have lost the mark on the way.
+            for mark in [None, Some("made up".to_string())] {
+                let mut other = signed.clone();
+                other.card.mark = mark;
+                assert_eq!(newest.version_of(&other).unwrap(), other);
+            }
             // Once the store has it, that is all.
             newest.note_saved(&signed, 100);
             assert_eq!(newest.version_of(&signed), Some(signed.clone()));

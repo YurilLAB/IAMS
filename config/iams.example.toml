@@ -69,6 +69,9 @@ backend = "file"
 # `iams prepare-database` sets up a role that can do no more than it has to.
 database_url_env = "IAMS_DATABASE_URL"
 max_connections = 10
+# true: no other instance uses this database. If one turns up, somebody has a copy of the keys,
+# and what it says and signs counts for nothing. The others have to be off for an hour before.
+only_instance = false
 
 [security]
 access_token_ttl_secs = 600         # 10 minutes

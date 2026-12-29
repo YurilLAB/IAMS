@@ -97,12 +97,16 @@ property ships with a test proving it.
   instance that has had an alarm can take itself out of service.
 - **v0.3, operators**: commands that give power away take the signature of people on other computers, and so do new
   recovery keys and whatever the configuration file adds. If somebody gets around that, it shows.
+- **v0.3, a stolen master key gives itself away**: whatever IAMS makes has a mark that takes a key from the memory of a running
+  instance. Accounts, tokens and links that were made with a copy of the keys count for nothing, and are an alarm.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
+1. **New instances take the approval of the operators.** Until then, somebody with the keys and the password of the database can join
+   as one, which is only told.
+2. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
 ## Later
@@ -119,8 +123,7 @@ What protects the most people for the least risk comes first.
 - Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM) for whoever wants to search it. The collector is for proving
   what was there.
-- Notice a stolen master key: keys that nobody uses, so that whoever does gives themselves away, and one step that makes all
-  instances stop trusting the old one.
+- One step that makes all instances stop trusting a stolen master key.
 - Several front machines for one back machine, so that a load balancer doesn't need several copies of the master key.
 - Several collectors at once, and one that sends its state to witnesses by itself (C2SP `tlog-cosignature`).
 - Post-quantum encryption for what goes to the collector.

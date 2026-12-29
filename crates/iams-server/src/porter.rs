@@ -348,12 +348,11 @@ async fn look_around(porter: Arc<Porter>) {
 /// See now and then whether something has been taken out of the store. This happens
 /// at the start as well, in [`Porter::open`].
 async fn take_stock(porter: Arc<Porter>) {
+    let mut pause = stock::SOONEST;
     loop {
-        tokio::time::sleep(stock::EVERY).await;
-        if let Some(Ok(Open { store, .. })) = porter.open.get()
-            && let Err(e) = stock::take(store.as_ref(), &porter.keeper).await
-        {
-            tracing::error!(error = %e, "cannot say whether the store is complete");
+        tokio::time::sleep(pause).await;
+        if let Some(Ok(Open { store, .. })) = porter.open.get() {
+            pause = stock::take_again(store.as_ref(), &porter.keeper).await;
         }
     }
 }

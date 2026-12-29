@@ -414,7 +414,7 @@ async fn an_older_link_does_not_open_an_account_that_was_taken_back() {
     // This one goes from hand to hand. The server can't make any: it isn't there yet.
     let refused = h.authority.local_invitation(&dana, HOUR);
     assert!(matches!(refused, Err(Refusal::Forbidden(_))));
-    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    let own = by_hand(&h, &dana);
     let open = async |token: &str| {
         let open = h.p.open_invitation(token).await.unwrap().unwrap();
         (open.user.id, open.is_over)
@@ -431,7 +431,7 @@ async fn an_older_link_does_not_open_an_account_that_was_taken_back() {
     let late = authority.change_user(Some(dana.clone().into()), after.into(), proof);
     assert!(matches!(late, Err(Refusal::Expired)), "{late:?}");
 
-    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    let own = by_hand(&h, &dana);
     assert_eq!(accept(&h, &own, CHOSEN).await, Accepted::Done);
     assert!(sign_in(&h, "dana", CHOSEN).await);
     let dana = load(&h, dana.id).await;
@@ -442,6 +442,14 @@ async fn an_older_link_does_not_open_an_account_that_was_taken_back() {
     );
 }
 
+/// A command makes a link, and IAMS starts after that.
+fn by_hand(h: &H, user: &User) -> String {
+    let command = h.starting();
+    let link = command.local_invitation(user, HOUR).unwrap();
+    h.introduce(&command);
+    link
+}
+
 /// Without an address, the link is good all the same: nobody has got it by mail.
 #[tokio::test]
 async fn whoever_has_no_address_can_be_let_in_as_well() {
@@ -449,12 +457,12 @@ async fn whoever_has_no_address_can_be_let_in_as_well() {
     dana.email = None;
     h.put_user(dana.clone()).await;
     let dana = load(&h, dana.id).await;
-    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    let own = by_hand(&h, &dana);
     // Once it is over there is nowhere to send another one to.
     let nobody = Visitor::default();
     h.clock.advance(HOUR);
     assert!(!h.p.invite_again(&own, &nobody).await.unwrap());
-    let own = h.starting().local_invitation(&dana, HOUR).unwrap();
+    let own = by_hand(&h, &dana);
     // It isn't for whatever address the account gets.
     let mut other = dana.clone();
     other.email = Some("eve@evil.example".into());

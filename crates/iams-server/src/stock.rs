@@ -6,7 +6,7 @@
 //! nothing is missing.
 
 use std::fmt::Display;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iams_audit::Bundle;
 use iams_core::store::RecordKind;
@@ -15,8 +15,12 @@ use iams_oidc::authority::{Authority, StoreList};
 use iams_oidc::defence::RECORD_OUTDATED;
 use serde::Serialize;
 
-/// How often.
-pub const EVERY: Duration = Duration::from_secs(60 * 60);
+/// Whatever somebody has put into the store is noticed after that, if nobody uses it before.
+pub const SOONEST: Duration = Duration::from_secs(5 * 60);
+/// The same for a store with so much in it that this takes long.
+const LATEST: Duration = Duration::from_secs(60 * 60);
+/// It isn't at work for more than one part of so many of the time.
+const PART: u32 = 200;
 /// Records at once. A question to the keeper can't be endless.
 const AT_ONCE: usize = 1000;
 
@@ -39,6 +43,19 @@ impl TakesStock for &dyn Authority {
     fn look_at(&self, shown: Contents) -> Result<(), String> {
         (**self).look_at(shown).map_err(|e| e.to_string())
     }
+}
+
+/// The same again, for as long as IAMS runs. The answer is how long to wait for the next time.
+pub async fn take_again(store: &dyn Store, keeper: &impl TakesStock) -> Duration {
+    let began = Instant::now();
+    if let Err(e) = take(store, keeper).await {
+        tracing::error!(error = %e, "cannot say whether the store is complete");
+    }
+    pause_after(began.elapsed())
+}
+
+fn pause_after(took: Duration) -> Duration {
+    took.saturating_mul(PART).clamp(SOONEST, LATEST)
 }
 
 /// Go through the whole store. If it doesn't answer, there is no complete list, and
@@ -194,6 +211,20 @@ mod tests {
     use iams_core::model::{ClientKind, OAuthClient, Role, Tenant, User};
     use iams_core::{MemoryStore, TenantId};
     use parking_lot::Mutex;
+
+    #[test]
+    fn a_large_store_has_longer_breaks() {
+        let secs = Duration::from_secs;
+        for (took, pause) in [
+            (secs(0), SOONEST),
+            (Duration::from_millis(1500), SOONEST),
+            (secs(6), secs(20 * 60)),
+            (secs(18), LATEST),
+            (Duration::MAX, LATEST),
+        ] {
+            assert_eq!(pause_after(took), pause);
+        }
+    }
 
     /// Wants to see everything.
     #[derive(Default)]

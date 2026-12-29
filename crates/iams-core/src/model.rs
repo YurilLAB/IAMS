@@ -28,6 +28,18 @@ pub struct Card {
     pub serial: u64,
     /// Signature (base64url). Empty if nobody has signed yet.
     pub signature: String,
+    /// What shows that it wasn't somebody with a copy of the keys. Earlier versions of IAMS
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
+
+impl Card {
+    /// Whether both are on the same version of a record. The mark says nothing about that:
+    /// whoever carries the record may have left it out.
+    pub fn is_same_version(&self, other: &Self) -> bool {
+        (self.serial, &self.signature) == (other.serial, &other.signature)
+    }
 }
 
 /// An organisation. Users, roles and clients always belong to exactly one.

@@ -102,7 +102,12 @@ const KEPT: &[(&str, &[&str])] = &[
     ),
     (
         "storage",
-        &["database_url_env", "max_connections", "schema"],
+        &[
+            "database_url_env",
+            "max_connections",
+            "schema",
+            "only_instance",
+        ],
     ),
     (
         "email",

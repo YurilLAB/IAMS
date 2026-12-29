@@ -1315,6 +1315,21 @@ pub const FRONT_GONE: &str = "front.gone";
 /// Another machine wanted to be one of those.
 pub const FRONT_REFUSED: &str = "front.refused";
 
+/// A key keeper has started here, or a command, and marks things with this key. See
+/// `authority/runs.rs`.
+pub const RUN_BEGAN: &str = "system.run_began";
+/// The same at another instance.
+pub const RUN_ELSEWHERE: &str = "system.run_elsewhere";
+/// That is an instance that this one has never heard of.
+pub const INSTANCE_JOINED: &str = "system.instance_joined";
+/// It says that it is this one.
+pub const INSTANCE_TWICE: &str = "system.instance_twice";
+/// The store has versions with a good signature that no instance has signed. See
+/// `authority/doubts.rs`.
+pub const RECORDS_FORGED: &str = "system.records_forged";
+/// The same, but there may be another reason.
+pub const RECORDS_UNCLEAR: &str = "system.records_unclear";
+
 /// Somebody has signed in, and a policy of their organisation doesn't let them go on.
 pub const POLICY_REFUSED: &str = "policy.refused";
 
@@ -1323,6 +1338,10 @@ pub const BROWSER_CONFIRMED: &str = "account.browser_confirmed";
 
 /// They have, but somebody has put the key of another one in its place.
 pub const BROWSER_SWAPPED: &str = "account.browser_swapped";
+
+/// What only the process that sends mail and calls applications knows of. It goes on for some
+/// seconds when the server has ended, so these can come after `system.stop`.
+pub const SENT: [&str; 3] = ["alert.email", "logout.failed", "logout.sent"];
 
 /// Records that administrators should hear of, see
 /// [`AuditLog::watching`](iams_audit::AuditLog::watching).
@@ -1358,6 +1377,10 @@ pub const NOTABLE: &[&str] = &[
     NOT_AS_SHOWN,
     BROWSER_SWAPPED,
     FRONT_REFUSED,
+    INSTANCE_JOINED,
+    INSTANCE_TWICE,
+    RECORDS_FORGED,
+    RECORDS_UNCLEAR,
     "admin.approval_refused",
     "attack.started",
     "attack.ended",
@@ -1411,7 +1434,8 @@ pub fn kind_of(record: &Record) -> String {
             and(detail("sent_by"));
         }
         "emergency.used" => and(record.target.as_deref()),
-        RECORDS_GONE => and(detail("kind")),
+        RECORDS_GONE | RECORDS_FORGED | RECORDS_UNCLEAR => and(detail("kind")),
+        INSTANCE_JOINED | INSTANCE_TWICE => and(detail("instance")),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
         ACCOUNT_ENABLED | ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT | LET_IN => {

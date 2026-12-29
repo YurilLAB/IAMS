@@ -65,7 +65,7 @@ This document lists what IAMS defends against, how, and what it currently does
 | The same, with a genuine record in the place of another: an administrator's account under somebody else's ID or name, an application with laxer addresses | Every record has to be the one that was asked for, one by one and in lists, and a token has to be for the account that comes back | yes |
 | Reading the code from an e-mail in the database, or writing there that a browser is known or that a sign-in needs no code | The key keeper makes the code and keeps it in the sealed ticket, which is worth nothing without it. Each browser that an account knows carries a signature, which takes a complete sign-in with it, or the link from an alert together with the password | yes |
 | Taking an account out of the database, so that the next start creates it again with the password in the configuration file | The key keeper has a list of what the file has created. If something on it is missing, it stays away, a warning says so, and it is recorded as `system.record_missing`. `iams sign-records --accept` creates it again | yes (also with the real program) |
-| Deleting accounts, roles or applications from the database, or putting an older copy of all of it in its place | The key keeper knows from the audit log what there was. It compares at every start, and every hour looks for what is gone. The `security_contacts` get mail with the names; a backup has the accounts | yes (also with the real program) |
+| Deleting accounts, roles or applications from the database, or putting an older copy of all of it in its place | The key keeper knows from the audit log what there was. It compares at every start, and every five minutes looks for what is gone. The `security_contacts` get mail with the names; a backup has the accounts | yes (also with the real program) |
 | Waiting until an instance starts with a new data folder, which could take planted records for those of an earlier version | A folder without an audit log signs nothing that it finds, and creates nothing in a store that is in use. Signing it takes `iams sign-records --accept` | yes (also with the real program) |
 | Putting back a browser or a network that the owner has had forgotten with "This wasn't me" | The signature of a browser and the fingerprint of a network are only good until then. This is part of the signed account, and the audit log has it as well, so neither an older version of the account nor a restart brings them back | yes |
 | Putting back an older version of an account | Once an account was disabled or signed out, or a role was taken from it, that stays so, after a restart as well: the key keeper reads it in the audit log. It also remembers replaced passwords and removed passkeys and authenticator apps, but only until it restarts. After that, an old copy that is genuine counts again: that is also what restoring a backup is. Used recovery codes and links in older alerts stay used. What IAMS only reads goes by this, too: whether a token still counts for its APIs, UserInfo and `/introspect`, which roles open the admin API, and what administrators and SCIM get to see of an account. An older version that is there a minute after a newer one was saved is recorded as `system.record_outdated`, or as `system.store_older` if there are several, and the `security_contacts` hear of it: at once if somebody uses the account, or else within an hour | yes |
@@ -75,17 +75,25 @@ This document lists what IAMS defends against, how, and what it currently does
 | Making a false backup, which anybody can who knows the public key, so that it writes elsewhere or crashes something | Names come from a list, every length has to fit, and the log and the keys in it have to be whole. Nothing is written before that | yes |
 | Making a false backup with a copied master key, where everything fits together | Every backup is in the audit log with its digest. A copy of the log that has left the machine shows that this one isn't, and `iams backup restore` then refuses it | yes |
 | Having an old backup restored, to bring back an account or a role that was taken away | With a later log, all of that is taken away again. The command says how old the backup is, and the `security_contacts` get mail | yes (also with the real program) |
-| Signing an account, a role or an application with a copied master key, with a date from long ago | The log has a fingerprint of everything that was signed. `iams backup check` names what isn't in there, `restore` only brings it back if it is told to, and `--intruder-since` switches it off or leaves it out. The log also says when the store had it for the first time | yes (with a copied key) |
+| Signing an account, a role or an application with a copied master key, and writing it to the database | Every key keeper marks what it signs with a key that only its memory has, and puts a fingerprint of it into the audit log. What has neither counts for nothing: nobody signs in with it, nobody gets a role by it, and nothing is signed that was made from it. That is an alarm (`system.records_forged`), at once if somebody uses it, or else within minutes, also after a restart and with any date in it | yes (accounts, roles and applications, with a copied key, also with the real program) |
+| The same with an excuse: the end of the audit log is missing, an instance has crashed, or the date is from before there were fingerprints | It counts for nothing either until somebody at the machine has looked at it (`system.records_unclear`) | yes |
+| Making an access token or a link with copied keys | They have no mark. Trying one out sets off an alarm. Only applications that check access tokens by themselves don't know (see [Known gaps](#known-gaps)) | yes |
+| Taking the mark of something genuine for something else, or saying in the name of an instance what it has signed | The mark is a signature over all of it, and so is that of a message between key keepers | yes |
+| Pretending to be an instance of an earlier version, which marks nothing | That counts for a day after an update, and for a week if it was there by then. The first instance of an installation knows that there is none | yes |
+| Signing an account, a role or an application with a copied master key, in a backup or with a date from long ago | The log has a fingerprint of everything that was signed. `iams backup check` names what isn't in there, `restore` only brings it back if it is told to, and `--intruder-since` switches it off or leaves it out. The log also says when the store had it for the first time | yes (with a copied key) |
 | Using `iams let-in`, `take-back`, `sign-records` or `enable-account` on the machine, or getting somebody there to do it | With `[operators]`, each of them takes the signature of people on other computers, for exactly this command, account, installation and day, and once. The request says in plain words what it is about. A server that was taken over can't start any of them, with or without operators | yes (every option changed, too few, the wrong ones, used twice, for something else, too old) |
+| Forging an account or a role with a copied master key, and waiting until somebody at the machine signs it with the best intentions | `let-in` and `enable-account` change nothing if IAMS hasn't signed the account or one of the roles as they are, and neither does a start. `take-back` and `restore --intruder-since` leave nothing in such an account. `sign-records --accept` lists it, and it loses everything that somebody could sign in with, unless somebody says otherwise, which the operators see | yes (every command, before and after IAMS has noticed it) |
 | Copying the key of an operator from their computer, or finding a recovery key | The key of an operator takes a passphrase, unless they don't want one, and a recovery key can: Argon2id with 256 MiB, four times. The terminal doesn't show it | yes (also with a real terminal) |
-| Getting around these commands with the master key and a program of one's own | Nobody can make the signature. The next start finds that it is missing: an alarm, mail, no new rights for four hours, and `iams audit verify` names it from then on | yes (with the real keys) |
+| Getting around these commands with the master key and a program of one's own | Nobody can make the signature. The next start finds that it is missing: an alarm, mail, no new rights for four hours, and `iams audit verify` names it from then on. If the audit log doesn't have it at all, what was signed counts for nothing | yes (with the real keys) |
+| Using these commands with a data folder of one's own and a copy of the keys, where the configuration file has no operators | They change nothing if another instance with the same database has some. If the thief's program doesn't ask, see above | yes (also with the real program) |
 | Naming oneself an operator in the configuration file, or taking the operators out of it | Those in the audit log count until they have approved others. The `security_contacts` get mail | yes |
 | Adding a recovery key of one's own to the configuration file, to read every backup from then on, also after a new beginning | `iams backup create` makes none for a key that the operators haven't approved. `restore` says who can open the next backups, and which keys are new | yes |
 | Adding an account, a role, an application or a system that says who works there to the configuration file | With operators, it waits for their approval. Any other change of the file is told to the `security_contacts` | yes |
 | Getting somebody to restore a backup that isn't theirs: anybody can make one who knows a public key | `restore` takes the digest from elsewhere, or a later log that knows of the backup. If somebody was in, such a log isn't enough, because it takes only the master key to write one | yes |
 | Removing the file that says that the store is signed, so that planted records get a signature at the next start | The audit log says it as well, and counts | yes (also with the real program) |
 | Coming back with a backup that was made after they had broken in | With `--intruder-since`, accounts that were signed since are switched off, and roles and applications left out, also those that the log can't explain | yes |
-| Keeping a copy of the master key for later, when the machine is long replaced | `iams backup restore --new-master-key` seals and signs everything anew. Accounts, tokens, cookies, links and decoys that are made with the old key count for nothing. Passwords that were typed while they were there go as well | yes (with a copied key, also with the real program) |
+| Keeping a copy of the master key for later, when the machine is long replaced | `iams backup restore --new-master-key` seals and signs everything anew. Accounts, tokens, cookies, links and decoys that are made with the old key count for nothing. Passwords that were typed while they were there go as well, and so does a secret of an application that was replaced after the backup, going by the logs | yes (with a copied key, also with the real program) |
+| Putting something into the store that nobody can open, so that nobody can go on with a new master key later | Such an account or application comes back without it, and all others as they were | yes |
 | Changing an account at one instance in the very moment in which it is disabled at another, so that one of the two changes gets lost | The store takes one of them. The key keeper of the other instance knows which version its own change was made from, and adds that change to the version in the store instead of putting its own version over it | yes (also with two real servers) |
 | Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
@@ -458,7 +466,9 @@ Tracked in the roadmap:
 
 - **Local-only JWT validation.** Resource servers that verify access tokens
   themselves (without `/introspect`) accept a revoked token until `exp`
-  (10 minutes by default). Use introspection where that matters.
+  (10 minutes by default). They also accept one that somebody has signed with a copy of the key for
+  tokens, because only IAMS knows the marks. Use introspection where that matters, or keep that key
+  in an HSM, which nobody can copy.
 - **Applications with sessions of their own have to listen.** Without a
   `backchannel_logout_uri`, or if they ignore what comes, a session there goes on after a
   sign-out here. They aren't told when `sign_ins_since` signs everybody out, nor when only a
@@ -647,9 +657,10 @@ Tracked in the roadmap:
   store, there is no comparison at the start at all. Damage to the last line looks like a record that was cut off, which
   `iams audit verify` mentions. With several instances, each keeps its own audit chain.
 - **The machine with the key keeper is worth everything.** Root there has the master key, which every instance has.
-  `iams backup restore --new-master-key` makes it worthless, but somebody has to notice first and do that. There is no trap
-  yet that shows that somebody uses a copy of it, and no way for one instance to tell the others to stop trusting
-  it. Its memory is kept out of swap and crash dumps, but root can read it. Two machines move the internet away
+  `iams backup restore --new-master-key` makes it worthless, but somebody has to notice first and do that. Whoever uses a
+  copy of it from elsewhere gives themselves away. Root on the running machine doesn't have to: the key for the marks is in
+  the memory there, which is kept out of swap and crash dumps, but root can read it. There is no way for one instance to
+  tell the others to stop trusting the master key. Two machines move the internet away
   from it. They don't help against somebody who comes from the inside.
 - **Two machines share a line.** Whoever has the front machine can keep the key keeper busy with questions, up to the limits
   that a server has, and can cut the connection. Then nobody can sign in, which was so before.
@@ -697,10 +708,17 @@ Tracked in the roadmap:
   the next start doesn't say it again, not even if the newer versions were back in the meantime. Nothing in the log shows that the store ever had an account from the
   configuration file until somebody uses or changes it: if one is deleted before that while IAMS isn't running, that is
   `system.record_missing`.
-- **What somebody signs with a copied master key counts** until somebody runs `iams backup check`. The log has a line
-  since when the store had it (`system.records_found`, `later`), within an hour, but nobody gets mail: with several
-  instances, that is an everyday thing. What was there before the update to this version, or before the first
-  start with an existing store, counts as known.
+- **Whoever has the keys and can write to the database can set up an instance of their own.** It says who it is, as every new
+  one does, and the others believe it: its marks count from then on. All that shows it is `system.instance_joined`, in the audit log
+  and as mail to the `security_contacts`. They can also use the name of an instance that is switched off, and then there is only
+  `system.run_elsewhere` in the audit log. With `only_instance = true`, neither is of any use. That new instances take the approval of the
+  operators is planned.
+- **After an update, there is a time without marks.** For a day, or as long as an instance of an earlier version is there, but no
+  longer than a week, IAMS can't tell what a thief has signed from the work of that one. What was in the store before the
+  first start of this version, or of an instance with a new data folder, counts as known.
+- **`system.records_unclear` isn't always an attack**, and until somebody has looked, those who own these accounts can't
+  sign in. That happens if a machine loses power right after the first start of an instance, or if somebody puts back a very old
+  copy of the store.
 - **An old snapshot of the whole machine** has an audit log that fits. IAMS only sees that the last line of it is
   old, and only if it is more than a day. A later copy of the log from elsewhere knows what is undone.
 - **Whoever has a recovery key and a backup has everything**, as with the data folder itself. IAMS doesn't split

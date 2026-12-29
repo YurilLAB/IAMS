@@ -1,18 +1,33 @@
 //! Bearer token authentication for IAMS's own APIs, and UserInfo.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use iams_audit::{Event, Outcome};
 use iams_core::model::{Role, User};
-use iams_crypto::Secret;
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::jwt::{self, JwtError, Validation};
+use iams_crypto::{Algorithm, Secret, VerifyingKey, b64};
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 
-use crate::authority::{Caller, Possession, Proof, Sender, network_of};
+use crate::authority::{
+    Caller, Marked, Possession, Proof, Refusal, Sender, TokenOrigin, network_of,
+};
 use crate::claims::AccessClaims;
 use crate::{
     ADMIN_SCOPES, Provider, ProviderError, SCOPE_EMAIL, SCOPE_OPENID, SCOPE_PROFILE, SameNetwork,
     alert,
 };
+
+/// Public keys, by what a mark says whose it is.
+pub type KeyKeepers = RwLock<HashMap<String, VerifyingKey>>;
+
+/// Of those, at most. If there are more, the rest is asked for again.
+const MOST_KEEPERS: usize = 1_000;
+/// Key keepers hear of each other every five seconds.
+const ASKED_AGAIN: usize = 12;
+const ASKED_AFTER: Duration = Duration::from_secs(1);
 
 /// Why a bearer token was refused (RFC 6750 §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +157,44 @@ impl Provider {
         )
     }
 
+    /// Whether a key keeper has made this access token. Its signature is good, but that
+    /// says nothing if somebody has a copy of the keys.
+    pub(crate) async fn is_from_a_keeper(&self, token: &str) -> Result<bool, ProviderError> {
+        let json = jwt::payload(token).unwrap_or_default();
+        let mark = Marked::read(&json);
+        let is_known = mark.as_ref().is_some_and(|mark| {
+            let known = self.key_keepers.read();
+            known.get(mark.run()).is_some_and(|key| mark.is_by(key))
+        });
+        if is_known {
+            return Ok(true);
+        }
+        for _ in 0..ASKED_AGAIN {
+            match self.authority.origin_of_token(token.into()) {
+                Ok(TokenOrigin::Keeper(key)) => {
+                    let key = b64::decode(&key).unwrap_or_default();
+                    let key = VerifyingKey::from_bytes(Algorithm::EdDSA, &key);
+                    if let (Some(mark), Ok(key)) = (&mark, key) {
+                        let known = &mut self.key_keepers.write();
+                        if known.len() >= MOST_KEEPERS {
+                            known.clear();
+                        }
+                        known.insert(mark.run().into(), key);
+                    }
+                    return Ok(true);
+                }
+                Ok(TokenOrigin::Older) => return Ok(true),
+                Ok(TokenOrigin::Copy) | Err(Refusal::Expired | Refusal::Forbidden(_)) => {
+                    return Ok(false);
+                }
+                // Another instance has just started, and this one hasn't heard of it yet.
+                Ok(TokenOrigin::Unknown) => tokio::time::sleep(ASKED_AFTER).await,
+                Err(e) => return Err(ProviderError::Internal(e.to_string())),
+            }
+        }
+        Ok(false)
+    }
+
     /// Authenticate a request to an IAMS API: valid token, required scope,
     /// and a user who still exists, is active and belongs to the token's tenant.
     pub async fn authenticate_bearer(
@@ -163,6 +216,9 @@ impl Provider {
                 return Ok(Err(BearerError::InvalidToken(e)));
             }
         };
+        if !self.is_from_a_keeper(token).await? {
+            return Ok(Err(BearerError::InvalidToken(JwtError::BadSignature)));
+        }
         let found = self
             .user_as_it_is(claims.sub)
             .await?

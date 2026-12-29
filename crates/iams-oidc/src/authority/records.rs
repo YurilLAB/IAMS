@@ -330,7 +330,11 @@ pub(super) fn sign(key: &SigningKey, record: &mut impl Record, now: u64) {
 /// Sign `record` under this serial number.
 pub(super) fn sign_as(key: &SigningKey, record: &mut impl Record, serial: u64) {
     let signature = b64::encode(key.sign(&record.message(serial)));
-    *record.card_mut() = Card { serial, signature };
+    *record.card_mut() = Card {
+        serial,
+        signature,
+        mark: None,
+    };
 }
 
 /// Which version of a record this is. The serial number alone doesn't say that: whoever

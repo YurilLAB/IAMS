@@ -1132,6 +1132,7 @@ async fn lists_of_records(s: S) {
     let card = |serial| Card {
         serial,
         signature: format!("nobody {serial}"),
+        mark: Some(format!("mark {serial}")),
     };
     let mut all = [Vec::new(), Vec::new(), Vec::new()];
     let of = [&acme, &globex, &acme, &globex, &acme];
@@ -1145,7 +1146,9 @@ async fn lists_of_records(s: S) {
             user.id = UserId::from_slice(&[0; 16]).unwrap();
         }
         all[0].push((user.id.to_string(), serial));
+        let id = user.id;
         s.create_user(user).await.unwrap();
+        assert_eq!(s.user(id).await.unwrap().unwrap().card, card(serial));
         let role = Role {
             id: RoleId::generate(),
             tenant_id: tenant.id,

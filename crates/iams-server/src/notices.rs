@@ -15,15 +15,16 @@ use std::time::Duration;
 
 use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
+use iams_oidc::authority::COPIED_KEYS;
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
     ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN,
     AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS,
-    FRONT_REFUSED, LET_IN, LONG_SILENCE, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN,
-    OPERATORS_DIFFER, OPERATORS_SET, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
-    SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT,
-    is_bait, sign,
+    FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN, LONG_SILENCE, MESSAGES_MISSING,
+    NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, RECORD_OUTDATED, RECORDS_FORGED,
+    RECORDS_GONE, RECORDS_UNCLEAR, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE,
+    SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -112,7 +113,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 50] = [
+const BY_WEIGHT: [&str; 54] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -148,6 +149,7 @@ const BY_WEIGHT: [&str; 50] = [
     OPERATORS_DIFFER,
     "system.record_missing",
     "system.record_refused",
+    RECORDS_UNCLEAR,
     RECORDS_GONE,
     STORE_OLDER,
     SOURCE_ELSEWHERE,
@@ -155,6 +157,8 @@ const BY_WEIGHT: [&str; 50] = [
     "decoy.used",
     RECORD_OUTDATED,
     MESSAGES_MISSING,
+    INSTANCE_TWICE,
+    INSTANCE_JOINED,
     COLLECTOR_CHANGED,
     AUDIT_LOG_TOUCHED,
     AUDIT_LOG_DIFFERS,
@@ -162,6 +166,7 @@ const BY_WEIGHT: [&str; 50] = [
     ALARM_OPEN,
     ALARM_ELSEWHERE,
     NOT_APPROVED,
+    RECORDS_FORGED,
     ALARM,
 ];
 
@@ -175,8 +180,17 @@ fn weight(record: &Record) -> usize {
     place.unwrap_or_default()
 }
 
+/// Not the server, but somebody elsewhere.
+fn has_copied_keys(alarm: &Record) -> bool {
+    alarm
+        .details
+        .get("tried_to")
+        .is_some_and(|it| it == COPIED_KEYS)
+}
+
 fn subject(worst: &Record) -> String {
     let what = match worst.action.as_str() {
+        ALARM | ALARM_ELSEWHERE if has_copied_keys(worst) => "somebody has a copy of the keys",
         ALARM => "the server may have been taken over",
         ALARM_ELSEWHERE => "another instance may have been taken over",
         ALARM_OPEN => "nobody has looked into an alarm yet",
@@ -193,7 +207,9 @@ fn subject(worst: &Record) -> String {
         OPERATORS_SET => "there are other operators or recovery keys",
         SETTINGS_CHANGED => "the configuration file has changed",
         LONG_SILENCE => "IAMS is back after a long time",
+        RECORDS_FORGED => "somebody has signed something with a copy of the keys",
         RECORDS_GONE => "something is missing in the store",
+        RECORDS_UNCLEAR => "nobody knows who has signed something in the store",
         STORE_OLDER => "the store is older than the audit log",
         AUDIT_LOG_CUT => "the audit log has lost records",
         AUDIT_LOG_DIFFERS => "the audit log is not the one that its collector has",
@@ -201,6 +217,8 @@ fn subject(worst: &Record) -> String {
         AUDIT_LOG_OUTSIDE_AGAIN => "the audit log gets to its collector again",
         AUDIT_LOG_TOUCHED => "somebody has changed the audit log",
         COLLECTOR_CHANGED => "the collector of the audit log can't be trusted",
+        INSTANCE_JOINED => "there is another instance of IAMS",
+        INSTANCE_TWICE => "an instance of IAMS is there twice",
         MESSAGES_MISSING => "somebody has removed messages from the database",
         RECORD_OUTDATED => "the database has an older version of an account",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
@@ -626,6 +644,29 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 names => format!("{names:?}"),
             },
         ),
+        RECORDS_FORGED => format!(
+            "The store has {} record(s) ({}) that no instance of IAMS has signed, but the \
+             signature is good: {:?}. So somebody has a copy of master.key, and can write to the \
+             store. These versions count for nothing: nobody can use an account like that, not \
+             even its owner, until somebody at the machine has put it right. The audit log has \
+             their IDs. Stop every instance, and see \"After a break-in\" in the README: IAMS \
+             needs a new master key.",
+            detail("records"),
+            detail("kind"),
+            detail("names"),
+        ),
+        RECORDS_UNCLEAR => format!(
+            "The store has {} record(s) ({}) with a good signature that are neither in the audit \
+             log nor known to another instance: {:?}. They don't count until somebody has looked \
+             at them: `iams sign-records` shows them, and signs them with --accept. If you have \
+             put back a very old copy of the store, or a machine has lost power and its disk the \
+             last lines of the audit log, that is why. If not, somebody has a copy of \
+             master.key. Then stop every instance, and see \"After a break-in\" in the README: \
+             IAMS needs a new master key.",
+            detail("records"),
+            detail("kind"),
+            detail("names"),
+        ),
         STORE_OLDER if detail(COUNTS) == AFTER_A_RESTART => format!(
             "The store is older than it was: it had newer versions of {} accounts, since {} or \
              later. Nobody can use these accounts now. If you have put back an older copy of the \
@@ -732,12 +773,39 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              Restarting IAMS would make it take what the database has now.",
             detail("username"),
         ),
-        ALARM => {
+        INSTANCE_JOINED => {
             let mut text = format!(
-                "The server tried to {}, which it never does by itself. Somebody may have taken \
-                 it over: disconnect it from the network, and don't trust e-mail from it any more.",
-                detail("tried_to"),
+                "An instance of IAMS that this one has never heard of uses the same database and \
+                 the same master.key. The others call it {:?}. If you have set one up, or updated \
+                 one, that is why. If not, somebody has a copy of the keys and the password of \
+                 the database. Then stop every instance, and see \"After a break-in\" in the \
+                 README: IAMS needs a new master key.",
+                detail("instance"),
             );
+            if record.details.contains_key("marks") {
+                text += " It has an earlier version of IAMS, or says so. What it makes counts for \
+                         nothing here until it is updated.";
+            }
+            text
+        }
+        INSTANCE_TWICE => format!(
+            "Something else uses the database and says that it is this instance ({:?}): it has a \
+             copy of its data folder. If you have restored a backup or copied the machine, that is \
+             why; each instance needs a folder of its own, so stop one of the two. If not, \
+             somebody else has copied it. Then stop every instance, and see \"After a break-in\" \
+             in the README: IAMS needs a new master key.",
+            detail("instance"),
+        ),
+        ALARM => {
+            let mut text = match has_copied_keys(record) {
+                true => COPIED.to_string(),
+                false => format!(
+                    "The server tried to {}, which it never does by itself. Somebody may have \
+                     taken it over: disconnect it from the network, and don't trust e-mail from it \
+                     any more.",
+                    detail("tried_to"),
+                ),
+            };
             if record.details.contains_key("hold_until") {
                 let _ = write!(
                     text,
@@ -754,6 +822,15 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             }
             text
         }
+        ALARM_ELSEWHERE if has_copied_keys(record) => {
+            format!("{COPIED} Another instance has noticed it ({}).", date("at"))
+        }
+        ALARM_OPEN if has_copied_keys(record) => format!(
+            "{COPIED} That was noticed on {}, and nobody has said since then that they have looked \
+             into it. A new master key ends these messages. If you know that nobody has a copy, \
+             alarms_since in the configuration file does, set to a later time.",
+            date("at"),
+        ),
         ALARM_ELSEWHERE => format!(
             "Somebody tried to {} at another instance ({}), which IAMS never does by itself. \
              They may have taken over its server or its machine: disconnect that one from the \
@@ -777,6 +854,12 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
         other => other.to_string(),
     }
 }
+
+const COPIED: &str = "Somebody has used something that has a good signature, and that no instance \
+     of IAMS has made. So they have a copy of the keys: from a backup, from a machine that IAMS \
+     runs on, or from wherever you keep the master key. It was refused, but applications that look \
+     at nothing else than the signature would take it, and nobody would notice there. Stop every \
+     instance, and see \"After a break-in\" in the README: IAMS needs a new master key.";
 
 /// What gave an attack away.
 fn how_it_shows(sign: &str, accounts: &str, addresses: &str) -> String {
@@ -1358,6 +1441,59 @@ mod tests {
         };
         assert!(!says(restored()));
         assert!(says(restored().detail("master_key", "new")));
+    }
+
+    /// The server hasn't done that, and to take it off the network wouldn't help.
+    #[test]
+    fn copied_keys_need_new_ones() {
+        for action in [ALARM, ALARM_ELSEWHERE, ALARM_OPEN] {
+            let alarm = event(action).detail("tried_to", COPIED_KEYS);
+            let (subject, text) = in_words(after([alarm.detail("at", 1_800_100_000)]));
+            let is_open = action == ALARM_OPEN;
+            assert_eq!(
+                subject.contains("a copy of the keys"),
+                !is_open,
+                "{subject}"
+            );
+            for words in ["Stop every instance", "a new master key", "from a backup"] {
+                assert!(text.contains(words), "{words}: {text}");
+            }
+            assert!(!text.contains("never does by itself"), "{text}");
+            assert_eq!(text.contains("alarms_since"), is_open, "{text}");
+            assert_eq!(text.contains("16 January 2027"), action != ALARM, "{text}");
+        }
+        for (action, words) in [
+            (INSTANCE_JOINED, "If you have set one up"),
+            (INSTANCE_TWICE, "copied the machine"),
+        ] {
+            let joined = event(action).detail("instance", "abc");
+            let (_, text) = in_words(after([joined.clone()]));
+            for words in [words, "\"abc\"", "a new master key"] {
+                assert!(text.contains(words), "{words}: {text}");
+            }
+            assert!(!text.contains("earlier version"), "{text}");
+            let (_, text) = in_words(after([joined.detail("marks", "nothing")]));
+            assert_eq!(text.contains("earlier version"), action == INSTANCE_JOINED);
+        }
+    }
+
+    /// People have to know whether that counts, and what else may have been the reason.
+    #[test]
+    fn it_matters_whether_something_was_forged_or_may_have_been() {
+        let about = |action| {
+            let event = event(action).detail("kind", "account").detail("records", 2);
+            in_words(after([event.detail("names", "alice, bob")]))
+        };
+        let (subject, text) = about(RECORDS_FORGED);
+        assert!(subject.contains("with a copy of the keys"), "{subject}");
+        for words in ["\"alice, bob\"", "count for nothing", "a new master key"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+        let (subject, text) = about(RECORDS_UNCLEAR);
+        assert!(subject.contains("nobody knows who has signed"), "{subject}");
+        for words in ["\"alice, bob\"", "They don't count", "a very old copy"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
     }
 
     /// What to do depends on whether IAMS goes by the older store already.

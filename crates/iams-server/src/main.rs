@@ -229,6 +229,10 @@ enum Command {
         /// Do it although other instances are using the same database.
         #[arg(long)]
         while_others_run: bool,
+        /// Leave the passwords and keys of accounts as they are that somebody else than IAMS
+        /// has signed. They may know them.
+        #[arg(long)]
+        with_sign_in_methods: bool,
     },
     /// Let somebody sign in again whose account is disabled, or switched off
     /// because nobody used it. For the day when there is no administrator left
@@ -740,6 +744,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             accept,
             approval,
             while_others_run,
+            with_sign_in_methods,
         } => {
             let cfg = load_for_data(&config)?;
             tokio::runtime::Builder::new_current_thread()
@@ -753,6 +758,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                         accept,
                         approvals: approval,
                         while_others_run,
+                        with_ways_in: with_sign_in_methods,
                     },
                     &mut |line| show(&line),
                 ))
@@ -941,6 +947,13 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             for policy in cfg.tenants.iter().flat_map(|t| &t.policies) {
                 println!("{}", policy.describe(SystemClock.now()));
+            }
+            if !cfg.storage.is_alone() {
+                println!(
+                    "note: other instances may use the same database. If this is the only one, \
+                     say so with only_instance = true under [storage]: then nothing counts that \
+                     somebody else signs with a copy of the master key, whoever they say they are"
+                );
             }
             for weakness in cfg.weaknesses() {
                 println!("warning: {weakness}");
@@ -1971,11 +1984,10 @@ async fn run_server(
         let state = state.clone();
         tokio::spawn(async move {
             let p = &state.provider;
+            let mut pause = stock::SOONEST;
             loop {
-                tokio::time::sleep(stock::EVERY).await;
-                if let Err(e) = stock::take(p.store.as_ref(), &&*p.authority).await {
-                    tracing::error!(error = %e, "cannot say whether the store is complete");
-                }
+                tokio::time::sleep(pause).await;
+                pause = stock::take_again(p.store.as_ref(), &&*p.authority).await;
             }
         });
     }

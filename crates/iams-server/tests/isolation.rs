@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use iams_audit::{AuditLog, Event, MemorySink, Outcome};
-use iams_core::model::User;
+use iams_core::model::{OAuthClient, User};
 use iams_core::password::PasswordHasher;
 use iams_crypto::agent::testing::{fingerprint_of, serve};
 use iams_crypto::b64;
@@ -2496,7 +2496,14 @@ fn as_an_older_version_left_it(site: &Site, mark: Option<&str>) {
     let sink = Arc::new(MemorySink::default());
     let log = AuditLog::new(key, Box::new(sink.clone()), None);
     for record in iams_audit::read_jsonl(&path).unwrap().0 {
-        if ["record.signed", "system.records_signed"].contains(&&*record.action) {
+        // It has written down none of these.
+        let later = [
+            "record.signed",
+            "system.records_found",
+            "system.records_signed",
+            "system.run_began",
+        ];
+        if later.contains(&&*record.action) {
             continue;
         }
         let mut event = Event::new(record.actor, record.action, record.outcome);
@@ -3187,49 +3194,67 @@ fn whoever_looks_after_it_hears_of_what_is_gone() {
     assert_eq!(gone(), 1);
 }
 
-/// A copy of the master key is enough to sign an account, and that can say that it is
-/// older than IAMS itself. The log at least knows since when the store had it.
+/// A copy of the master key is enough to sign an account, with a password that the thief
+/// knows. The number of the version can say that it is from today, or older than IAMS.
 #[test]
-fn the_log_says_since_when_there_was_a_version_that_nobody_here_has_signed() {
-    let site = Site::new("", QUICK);
-    let found = || {
-        let mut events = site.events();
-        events.retain(|e| e["action"] == "system.records_found");
-        let what = |e: &Value| e["details"]["what"].as_str().unwrap().to_string();
-        (events.iter().map(what).collect::<Vec<_>>(), events)
-    };
-    site.start().stop();
-    site.start().stop();
-    // What the settings have made was signed here.
-    assert_eq!(found().0, ["everything"]);
-    let stolen = std::fs::read_to_string(site.data().join("master.key")).unwrap();
-    let stolen = keystore::parse_master_key(&stolen).unwrap();
-    let key = keystore::Secrets::derive(&stolen).unwrap().records;
-    let mut id = String::new();
-    tamper(&site, |store| {
-        let users = store["users"].as_object_mut().unwrap();
-        let (own, json) = users.iter_mut().next().unwrap();
-        id.clone_from(own);
-        let mut user: User = serde_json::from_value(json.clone()).unwrap();
-        user.email = Some("mallory@evil.example".into());
-        user.card.serial = 1000;
-        user.card.signature = b64::encode(key.sign(&user.message(1000)));
-        *json = serde_json::to_value(user).unwrap();
-        // This one counts nowhere, so it isn't worth a line.
-        let mut other = json.clone();
-        other["id"] = json!("5b3c1d5e-0000-4000-8000-000000000000");
-        other["username"] = json!("mallory");
-        users.insert("5b3c1d5e-0000-4000-8000-000000000000".into(), other);
-    });
-    site.start().stop();
-    site.start().stop();
-    let (what, events) = found();
-    assert_eq!(what, ["everything", "later"]);
-    let ids = events[1]["details"]["ids"].as_str().unwrap();
-    assert!(
-        ids.starts_with(&format!("{id}=1000=")) && !ids.contains(' '),
-        "{ids}"
-    );
+fn what_a_copy_of_the_master_key_has_signed_opens_nothing() {
+    for (is_old, action, says) in [
+        (
+            false,
+            "system.records_forged",
+            "with a copy of the master key",
+        ),
+        (true, "system.records_unclear", "by nobody knows whom"),
+    ] {
+        let site = Site::new("", QUICK);
+        site.start().stop();
+        // What the settings have made was signed here.
+        assert_eq!(site.count("system.records_found", "success"), 1);
+        // It is on record that there was no start before the first one with marks. Otherwise,
+        // whoever makes none could pass for an earlier version for a day.
+        let log = std::fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
+        let at = |action: &str| log.find(action).unwrap();
+        assert!(at("system.run_began") < at("system.start"));
+        let stolen = std::fs::read_to_string(site.data().join("master.key")).unwrap();
+        let stolen = keystore::parse_master_key(&stolen).unwrap();
+        let key = keystore::Secrets::derive(&stolen).unwrap().records;
+        let serial = if is_old { 1000 } else { now() };
+        let mut honest = Value::Null;
+        tamper(&site, |store| {
+            let users = store["users"].as_object_mut().unwrap();
+            let (_, json) = users.iter_mut().next().unwrap();
+            honest = json.clone();
+            let mut user: User = serde_json::from_value(json.clone()).unwrap();
+            user.password_hash = serde_json::from_value(plain_hash(NEW)).unwrap();
+            user.card.serial = serial;
+            user.card.signature = b64::encode(key.sign(&user.message(serial)));
+            *json = serde_json::to_value(user).unwrap();
+        });
+        let running = site.start();
+        let looked = || (site.count(action, "denied") > 0).then_some(());
+        wait_for(action, looked);
+        site.sign_in(NEW, None).unwrap_err();
+        site.sign_in(PASSWORD, None).unwrap_err();
+        let log = running.stop_after_attacks();
+        assert_eq!(log.contains("with a copy of its keys"), !is_old, "{log}");
+        // Nor after the next start, and people hear of it once.
+        let running = site.start();
+        site.sign_in(NEW, None).unwrap_err();
+        running.stop_after_attacks();
+        assert_eq!(site.count(action, "denied"), 1);
+        assert_eq!(site.count("system.records_found", "success"), 1);
+        let (ok, said) = site.run(&["sign-records"]);
+        assert!(ok && said.contains(&format!("signed {says}")), "{said}");
+
+        // The owner can put back what was there.
+        tamper(&site, |store| {
+            let users = store["users"].as_object_mut().unwrap();
+            *users.values_mut().next().unwrap() = honest;
+        });
+        let running = site.start();
+        site.sign_in(PASSWORD, None).unwrap();
+        running.stop();
+    }
 }
 
 /// Whoever has taken over the server could end it as soon as they are noticed.
@@ -5551,6 +5576,34 @@ fn people_are_sent_to_the_console_where_it_is_now() {
     site.start().stop();
     assert_eq!(site.count("system.console_moved", "success"), 1);
 
+    // Somebody with a copy of the master key has changed it. IAMS starts all the same, but
+    // doesn't sign it with their changes in it.
+    let stolen = std::fs::read_to_string(site.data().join("master.key")).unwrap();
+    let stolen = keystore::parse_master_key(&stolen).unwrap();
+    let key = keystore::Secrets::derive(&stolen).unwrap().records;
+    let mut honest = Value::Null;
+    tamper(&site, |store| {
+        let console = &mut store["clients"]["iams-console.acme"];
+        honest = console.clone();
+        let mut forged: OAuthClient = serde_json::from_value(console.take()).unwrap();
+        forged.name = "Payroll".into();
+        forged.card.serial = now();
+        forged.card.signature = b64::encode(key.sign(&forged.message(now())));
+        *console = serde_json::to_value(forged).unwrap();
+    });
+    site.sections = QUICK.into();
+    let after_that = with_console(&mut site);
+    let running = site.start();
+    assert!(!sent_to(&site, after_that) && !sent_to(&site, after));
+    running.stop_after_attacks();
+    assert_eq!(site.count("system.console_moved", "success"), 1);
+    let unchanged = |store: &mut Value| {
+        let console = &mut store["clients"]["iams-console.acme"];
+        assert_eq!(console["name"], "Payroll");
+        *console = honest;
+    };
+    tamper(&site, unchanged);
+
     // There is none any more, and somebody else may have the address tomorrow.
     site.sections = QUICK.into();
     let running = site.start();
@@ -6050,7 +6103,7 @@ fn taking_back_goes_for_every_instance() {
     let (ok, said) = one.run(&["take-back", "--intruder-since", &since]);
     assert!(ok && said.contains("name it with --log"), "{said}");
     let unknown =
-        "\"acme/bob\": signed, but no audit log here says for whom, so it is switched off";
+        "\"acme/bob\": signed by nobody knows whom, so it is switched off, and loses its roles";
     assert!(said.contains(unknown), "{said}");
     let args = [
         "take-back",
@@ -6182,7 +6235,12 @@ fn whoever_has_taken_over_the_server_is_thrown_out() {
     let told = fs::read_to_string(told).unwrap_or_default();
     assert!(told.is_empty() || told == "[false, false, false]", "{told}");
     let last = wait_for("record", || {
-        site.events().pop().filter(|e| e["action"] == "system.stop")
+        // What became of its last mail can come after that.
+        let last = site
+            .events()
+            .into_iter()
+            .rfind(|e| e["action"] != "alert.email");
+        last.filter(|e| e["action"] == "system.stop")
     });
     assert_eq!(last["details"]["how"], "stopped after an alarm");
     assert_eq!(site.count("system.keeper_alarm", "denied"), 1);
@@ -6272,7 +6330,12 @@ fn one_ends_after_an_alarm(change: impl FnOnce(&mut Site)) {
         assert_eq!(front.ended().code(), Some(3), "{}", front.log());
     }
     let last = wait_for("record", || {
-        one.events().pop().filter(|e| e["action"] == "system.stop")
+        // What became of its last mail can come after that.
+        let last = one
+            .events()
+            .into_iter()
+            .rfind(|e| e["action"] != "alert.email");
+        last.filter(|e| e["action"] == "system.stop")
     });
     assert_eq!(last["details"]["how"], "stopped after an alarm");
 

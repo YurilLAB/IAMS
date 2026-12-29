@@ -35,6 +35,7 @@ use crate::keystore::{MasterKeyFrom, Signs};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::operators::{self, Operators, Pass, Standing};
+use crate::others::Teller;
 use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::records::{self, Unsigned};
 use crate::sending::Destination;
@@ -246,6 +247,8 @@ pub struct KeySettings {
     pub audit_fsync: bool,
     /// Seconds in which there should be a backup, or 0.
     pub backup_within: u64,
+    /// Whether no other instance uses the store.
+    pub is_alone: bool,
     /// What the authority goes by.
     pub rules: Rules,
     /// How it checks passwords.
@@ -272,6 +275,7 @@ impl KeySettings {
                 .backup
                 .as_ref()
                 .map_or(0, |b| u64::from(b.remind_after_days) * 24 * 60 * 60),
+            is_alone: cfg.storage.is_alone(),
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
             collector: cfg.audit_collector.as_ref().map(Destination::of),
@@ -299,7 +303,13 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
             half.display()
         )));
     }
-    open_restored_keys(settings)
+    let is_start = settings.may_make_keys;
+    let (held, authority) = open_restored_keys(settings)?;
+    if is_start {
+        let begun = authority.has_begun();
+        begun.map_err(|e| StartupError::Other(e.to_string()))?;
+    }
+    Ok((held, authority))
 }
 
 /// The same while a backup is being restored.
@@ -428,6 +438,7 @@ pub fn open_restored_keys(
         Arc::new(SystemClock),
         audit.clone(),
     )
+    .with_operators(Standing::of(&log).operators.is_some())
     .with_mark(mark)
     .with_configured(configured)
     .with_counting(counting)
@@ -439,7 +450,7 @@ pub fn open_restored_keys(
         let sender = ready.begin(audit.end(), SystemClock.now())?;
         authority = authority.with_collector(sender, needed);
     }
-    let authority = Arc::new(authority);
+    let authority = Arc::new(authority.alone(settings.is_alone));
     // Commands have to work: that is how somebody looks into it.
     if settings.may_make_keys
         && let Some((at, tried_to)) = authority.must_stop()
@@ -655,7 +666,9 @@ async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<bool, S
     if held.signed >= Signed::ButBrowsers {
         return Ok(held.signed < Signed::Completely);
     }
-    let (unsigned, genuine) = Unsigned::find(raw, &held.records).await?;
+    // What was signed with a copy of the keys is no work of an earlier version either, but
+    // nobody signs that without having seen it.
+    let (unsigned, genuine) = Unsigned::find(raw, &held.records, None).await?;
     let is_new = held.signed == Signed::NewFolder;
     if unsigned.is_empty() {
         return Ok(!is_new);
@@ -694,7 +707,9 @@ async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<bool, S
         "signing {unsigned} as they are, because no earlier version did; from now on, anything \
          in the store that IAMS has not written is ignored"
     );
-    sign_records(raw, held, unsigned, None, now).await?;
+    // The others hear of it as soon as this one has started.
+    let mut nobody = Teller::nobody();
+    sign_records(raw, held, unsigned, (None, &mut nobody), now).await?;
     Ok(true)
 }
 
@@ -722,7 +737,7 @@ pub async fn sign_records(
     raw: &dyn Store,
     held: &Held,
     unsigned: Unsigned,
-    pass: Option<&Pass>,
+    (pass, teller): (Option<&Pass>, &mut Teller<'_>),
     now: u64,
 ) -> Result<(), StartupError> {
     let failed = |e: &dyn std::fmt::Display| StartupError::Other(e.to_string());
@@ -734,7 +749,8 @@ pub async fn sign_records(
         Some(pass) => pass.mark(event),
         None => event,
     };
-    let signed = unsigned.sign(raw, held.authority.as_ref(), now).await;
+    let authority = held.authority.as_ref();
+    let signed = unsigned.sign(raw, authority, teller, now).await;
     signed.map_err(|e| failed(&e))?;
     held.audit.record(now, event).map_err(|e| failed(&e))?;
     Ok(())
@@ -985,6 +1001,7 @@ pub async fn build(
         watch: Arc::new(watch),
         breached: screen,
         screened: Arc::default(),
+        key_keepers: Arc::default(),
         alerts: mailer
             .clone()
             .map(|m| Arc::new(m) as Arc<dyn iams_oidc::alert::AlertSink>),

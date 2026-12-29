@@ -65,7 +65,8 @@ async fn authorization_code_flow_issues_valid_tokens() {
     // What was set up at the start is on record as well.
     let since = records.iter().skip_while(|r| r.actor == "system");
     let actions: Vec<_> = since.map(|r| r.action.as_str()).collect();
-    assert_eq!(actions, ["auth.password", "auth.login", "oauth.token"]);
+    let run = "system.run_began";
+    assert_eq!(actions, ["auth.password", "auth.login", "oauth.token", run]);
     assert!(iams_audit::verify(&[7; 32], &h.audit.records()).is_ok());
 }
 

@@ -651,6 +651,16 @@ pub struct StorageConfig {
     pub max_connections: u32,
     /// Optional PostgreSQL schema (default `public`).
     pub schema: Option<String>,
+    /// No other instance uses this store, and none ever will without this one having
+    /// been told. So whatever another one has signed is forged.
+    pub only_instance: bool,
+}
+
+impl StorageConfig {
+    /// Whether nobody else uses this store. Only one instance can open a file.
+    pub fn is_alone(&self) -> bool {
+        self.only_instance || self.backend == Backend::File
+    }
 }
 
 impl Default for StorageConfig {
@@ -660,6 +670,7 @@ impl Default for StorageConfig {
             database_url_env: "IAMS_DATABASE_URL".into(),
             max_connections: 10,
             schema: None,
+            only_instance: false,
         }
     }
 }
@@ -1414,7 +1425,7 @@ impl Config {
                  check-hardware` shows which suits this machine",
             );
         }
-        if s.access_token_ttl_secs == 0 || s.access_token_ttl_secs > 3600 {
+        if !(1..=iams_oidc::LONGEST_TOKEN_SECS).contains(&s.access_token_ttl_secs) {
             return bad("security.access_token_ttl_secs must be between 1 and 3600");
         }
         if s.code_ttl_secs == 0 || s.code_ttl_secs > 600 {
@@ -1890,6 +1901,10 @@ mod tests {
         assert!(with("admin_bind = \"127.0.0.1:8080\"", "").is_err());
         assert!(with("", "admin_session_max_age_secs = 60").is_err());
         assert!(with("", "password_recheck_secs = 0").is_err());
+        assert!(with("", "access_token_ttl_secs = 0").is_err());
+        assert!(with("", "access_token_ttl_secs = 3600").is_ok());
+        // The key keeper takes no token that is good for longer.
+        assert!(with("", "access_token_ttl_secs = 3601").is_err());
         assert!(with("", "password_recheck_secs = 99999999").is_err());
         assert!(with("", "password_recheck_secs = 86400").is_ok());
         assert!(with("", "new_sign_in_method_wait_secs = 0").is_ok());

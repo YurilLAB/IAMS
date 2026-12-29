@@ -481,7 +481,8 @@ decoy exactly where a real one used to be, not next to it.
    system's log by itself, so send that log to another machine beforehand.
 5. If somebody was root on the machine, or you can't rule it out, none of this is enough: they may have a copy
    of the master key. Go on from a backup, somewhere else, [with a new
-   one](#a-new-master-key-if-somebody-was-root).
+   one](#a-new-master-key-if-somebody-was-root). `system.records_forged` in the audit log, or an alarm about a copy of
+   the keys, [shows that they have one](#when-somebody-uses-a-copy-of-the-keys).
 
 #### Which command after a break-in
 
@@ -500,6 +501,48 @@ could start them.
 
 After `take-back`, make a new backup. If you ever restore that one, do it without
 `--intruder-since`, or it switches off again what you have already looked at.
+
+#### When somebody uses a copy of the keys
+
+The master key can be copied: from a backup, a disk, or by root. With it, a program of the thief's own can sign tokens and
+accounts as well as IAMS does. So IAMS marks everything that it signs with a second key. Each start makes a new one,
+which is nowhere but in the memory of the key keeper. What has a good signature and no such mark was made
+with a copy, counts for nothing, and gives the thief away:
+
+| In the audit log, and by mail | What has happened | What to do |
+|---|---|---|
+| `system.keeper_alarm`, with `made with a copy of the keys` | Somebody has shown a token or a link that no instance has made | Stop every instance, and go on [with a new master key](#a-new-master-key-if-somebody-was-root) |
+| `system.records_forged` | The store has an account, a role or an application that no instance has signed. Nobody can use it, and an account not even with the right password | The same |
+| `system.records_unclear` | The same, but there may be another reason: the last lines of the audit log are missing, an instance has ended a moment after its first start, or somebody has put back a very old copy of the store | If one of these is true, look at `iams sign-records`, and sign what is right with `--accept`. If not, take it as forged |
+| `system.instance_joined` | An instance uses the database that this one has never heard of | If it isn't yours, the same as for forged ones |
+| `system.instance_twice` | Two instances have the same audit log: somebody has copied a whole data folder | The same |
+
+- **The owner of a forged account can't get in either** until that is put right: nobody knows what else the thief has changed. A backup has
+  the account as it was. To go on without one, `iams take-back` switches such accounts off and leaves nothing in them, or
+  `iams sign-records --accept` signs them.
+- **No command makes the thief's work genuine by accident.** `iams let-in` and `iams enable-account` change nothing about a forged account,
+  or if one of the roles is forged. `take-back` takes everything from such an account, whatever date it says, and so does
+  `backup restore --intruder-since`: password, passkeys, apps, recovery codes and roles. With `sign-records --accept`, it keeps the roles and
+  the address that the list shows, but nothing that somebody could sign in with. If you have put back a very old copy of the
+  store yourself and people should keep their passwords, add `--with-sign-in-methods`. The [operators](#commands-that-need-the-approval-of-somebody-elsewhere)
+  see that in the request.
+- **Accounts that nobody uses** are looked at as well, every five minutes, or up to every hour if the store is so large that
+  this takes long.
+- **If there is only one instance, say so.** With PostgreSQL, others may use the same database, so a thief who can write
+  there could say that they are one of them. You would get the mail about `system.instance_joined`, but what they sign would count. This
+  makes it count for nothing:
+
+  ```toml
+  [storage]
+  only_instance = true
+  ```
+
+  If there were others before, stop them an hour earlier, so that this one has seen everything that they have signed. With
+  the file store, there is only one anyway.
+- **After an update from a version without marks**, IAMS believes for a day that others may not have been updated yet, and for a week
+  in those that it has seen by then. Update all of them within a day.
+- **Whoever is root while IAMS runs** can read the memory of the key keeper, and the key for the marks with it. Against
+  that, only [another machine](#if-somebody-had-a-whole-machine) helps.
 
 #### Take back what an intruder has left
 
@@ -525,6 +568,7 @@ IAMS undoes the rest:
 | Applications with other pages or addresses for signing out | Have none any more |
 | Applications that are new | Have no address and no secret any more |
 | Accounts, roles and applications that were signed since then, and no log says for whom | The same as if they were new |
+| Accounts, roles and applications that [no instance has signed](#when-somebody-uses-a-copy-of-the-keys), whenever that was | The same, and the accounts lose their roles and everything that somebody could sign in with |
 | Requests for an approval | Withdrawn |
 | Everybody who has used IAMS | Signed out, and a stranger in every browser |
 
@@ -874,9 +918,14 @@ Run the same command again with `--approval` and what they send back.
   mail. If it isn't the file of the last start, the `security_contacts` hear of it, with its SHA-256.
 - **If somebody gets around the commands**, with the master key and a program of their own, they can't make a signature. IAMS
   notices that at its next start: `system.not_approved` in the audit log, a mail, and [nobody new gets
-  in](#after-an-alarm-nobody-new-gets-in). `iams audit verify` names each of these for good.
+  in](#after-an-alarm-nobody-new-gets-in). `iams audit verify` names each of these for good. If they don't write to the
+  audit log at all, or have one of their own, what they have signed [counts for
+  nothing](#when-somebody-uses-a-copy-of-the-keys).
 - **With several instances**, each has an audit log of its own. So change the operators at each of them, and use the other
-  commands where the request came from.
+  commands where the request came from. The commands change nothing at an instance without operators if another one with the
+  same database has some: put the same `[operators]` into every configuration file. Whoever has the keys and the password of
+  the database can still set up an instance with operators of their own. All others hear of that
+  (`system.instance_joined`), and with `only_instance = true` it is of no use to them.
 - **Has everybody lost their key?** Whoever has a recovery key can restore a backup and name others there, with
   `--operators-anew`. There is no way back to having none.
 
@@ -1063,6 +1112,7 @@ systemctl start iams
 - `--role admin` makes them an administrator as well. **`--nobody-else`** takes every role from all others in that
   organisation with which they could change something in IAMS. Together they are for the day on which you can't tell any more which of the
   administrators are yours.
+- If [somebody else than IAMS has signed the account](#when-somebody-uses-a-copy-of-the-keys), it changes nothing and says so.
 - It is in the audit log (`system.let_in`), and the `security_contacts` get mail. It takes access to the master key.
   If that shouldn't be enough, name [operators](#commands-that-need-the-approval-of-somebody-elsewhere).
 
@@ -1712,7 +1762,7 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
   with any date they like. IAMS can't tell that it isn't genuine, but the log doesn't have it. With
   `--intruder-since`, those are switched off or left out as well, also if the store had them long before that. If
   you have several instances, pass the logs of all of them, or the changes that were made at the others look the
-  same. `restore` doesn't bring back anything like that unless you say so: it names them, and ends with an error. If
+  same. In accounts that are switched off for this, no password, passkey or role is left. `restore` doesn't bring back anything like that unless you say so: it names them, and ends with an error. If
   you know where all of them come from, add `--keep-unexplained`.
 - **Everybody has to sign in again.**
 - **If there are several instances**, stop all of them first, restore at one of them, and start the others again. What
@@ -1762,6 +1812,10 @@ and passkeys. What else happens:
 - **Authenticator apps** of all others still work, but their seeds were sealed with the old key. The command
   lists who has one. Ask them to set it up again, or better, a passkey. It lists applications with a secret as well:
   give them new ones.
+- **An application that has got another secret or key after the backup**, going by the logs, doesn't get in before it has
+  a new one: the one in the backup may have been replaced because somebody else had it.
+- **What nobody can open doesn't hold up the others.** An account whose password or app can't be opened with the old key
+  loses both and needs an invitation, and an application like that needs a new secret.
 - **There is a new audit log.** It begins with `system.master_key_replaced`, with the digest of the old one, which is
   next to it (`data/audit-until-20261228.jsonl`). `iams backup check` with that old backup and
   `--log` tells whether it is whole. Keep them together.
@@ -1810,8 +1864,8 @@ every start (`system.record_missing`). If you have started over with an empty da
 the configuration file, too.
 
 **If something is missing in the store, or it is an old one,** IAMS says so, in its log and by mail to the
-`security_contacts`. It compares the store with the audit log at every start, and looks every hour whether
-anything has been taken out:
+`security_contacts`. It compares the store with the audit log at every start, and looks every five minutes whether
+anything has been taken out, or less often if that takes long:
 
 | Event | What it means |
 |---|---|
@@ -1819,6 +1873,8 @@ anything has been taken out:
 | `system.store_older` | The store has none of the last changes that the audit log knows of: somebody has put back an older copy, or it couldn't be written to. Or it has older versions of several accounts again while IAMS is running (`counts: after a restart`) |
 | `system.record_outdated` | The same for one account |
 | `system.long_silence` | The last line of the audit log is more than a day old. If the machine was switched off, that is all. If it goes on from an old snapshot, everything since then is undone, and nothing else in it says so |
+
+If there is [something in it that no instance has signed](#when-somebody-uses-a-copy-of-the-keys), it says that as well.
 
 Each is said once. If you have done it yourself, there is nothing to do; `iams sign-records --accept` before
 the start says so in advance, for example if you had to delete somebody's data from the database.
@@ -2113,6 +2169,17 @@ off people who were there only yesterday.
     They go by the name that each connection has (`iams/...` as `application_name`), so update all instances first.
 76. If somebody has removed `data/records.signed` or changed it, IAMS doesn't sign what is in the store any more: the audit
     log says that it was done. If you want that, use `iams sign-records --accept`.
+77. **Update all instances within a day.** Each one marks what it signs from now on, and [believes in nothing without a
+    mark](#when-somebody-uses-a-copy-of-the-keys). For a day after its own update, it takes others for instances of an earlier version,
+    and for a week those that it has seen by then. After that, their tokens and changes count for nothing, and that is an alarm.
+78. **Don't go back to an earlier version.** What it makes has no mark. So other instances refuse what it signs, and after the
+    next update, a link from one of its mails would be an alarm.
+79. The `security_contacts` get one mail for each other instance that starts for the first time, `system.instance_joined`.
+80. `iams let-in` and `iams enable-account` change nothing about an account that IAMS hasn't signed as it is, and
+    `iams sign-records --accept` takes the passwords and keys from it, unless you add `--with-sign-in-methods`.
+81. `iams backup restore --new-master-key` of an earlier version brought back a secret or key of an application that had been
+    replaced after the backup. If you have done that, give new ones to all applications that had got another one in that time.
+82. With PostgreSQL and one instance, set [`only_instance = true`](#when-somebody-uses-a-copy-of-the-keys) under `[storage]`.
 
 ### Connect an application
 

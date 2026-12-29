@@ -11,8 +11,9 @@
 use std::sync::Arc;
 
 use iams_audit::{Event, Outcome};
-use iams_core::model::{MfaState, Role, User};
+use iams_core::model::{Role, User};
 use iams_core::{Clock, Store, SystemClock, rbac, validate};
+use iams_oidc::authority::aftermath::take_ways_in;
 use iams_oidc::authority::{GuardedStore, Proof, Signed, held_until};
 use iams_oidc::defence::LET_IN;
 use iams_oidc::discovery::INVITATION_PATH;
@@ -20,10 +21,11 @@ use jiff::tz::TimeZone;
 
 use crate::config::Config;
 use crate::keystore::MasterKeyFrom;
-use crate::operators::{Act, Command, Gate};
-use crate::policies;
+use crate::operators::{self, Act, Command, Gate};
+use crate::others::Teller;
+use crate::records;
 use crate::runtime::{self, KeySettings};
-use crate::when;
+use crate::{policies, when};
 
 /// How long the link works. Somebody has to start IAMS, and the owner has to be there.
 pub const LINK_TTL_SECS: u64 = 60 * 60;
@@ -127,6 +129,10 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
     let held_until = held_until(&log, sec.alarm_hold_secs, sec.alarms_since, now);
     let roles = store.list_roles(user.tenant_id).await;
     let roles = roles.map_err(|e| text(&e))?;
+    records::is_ours(&keeper, &user)?;
+    roles
+        .iter()
+        .try_for_each(|r| records::is_ours(&keeper, r))?;
     let mut after = emptied(&user, email, now);
     if let Some(name) = &whom.role {
         let role = role_named(&roles, name)?;
@@ -149,6 +155,7 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
         .about("email", after.email.as_deref().unwrap_or_default())
         .about("role", whom.role.as_deref().unwrap_or_default())
         .about("nobody_else", whom.nobody_else);
+    operators::are_everywhere(&log, &store, &keeper, now).await?;
     let pass = Gate::new(&log, &cfg.server.issuer).pass(act, &whom.approvals, now)?;
     pass.record(&held.audit, now)?;
 
@@ -159,7 +166,7 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
             .change_user(Some(before), after, Proof::Setup);
         signed.map_err(|e| format!("{:?}: {e}", user.username))
     };
-    let mut others = Vec::new();
+    let (mut others, mut strange) = (Vec::new(), Vec::new());
     if whom.nobody_else {
         for other in store
             .list_users(user.tenant_id)
@@ -167,6 +174,11 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
             .map_err(|e| text(&e))?
         {
             if other.id == user.id || !has_any(&other, &roles) || keeper.is_decoy(other.id) {
+                continue;
+            }
+            // Nobody can use it. Whatever is in there would be genuine otherwise.
+            if !keeper.has_made(&other) {
+                strange.push(other.username);
                 continue;
             }
             others.push(change(&other, without_admin_roles(&other, &roles, now))?);
@@ -187,6 +199,7 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
         .detail("others", others.len());
     let event = pass.mark(event);
     held.audit.record(now, event).map_err(|e| text(&e))?;
+    Teller::new(cfg, &keeper, &store).all().await?;
     let lost: Vec<_> = others.iter().map(|u| u.username.clone()).collect();
     for user in others.into_iter().chain([user.clone()]) {
         store.update_user(*user).await.map_err(|e| text(&e))?;
@@ -203,6 +216,7 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
         policies,
         is_admin: is_admin(&user),
         others: whom.nobody_else.then_some(&*lost),
+        strange,
         held_until,
         now,
     };
@@ -218,12 +232,7 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
 /// The same account without anything that somebody could sign in with or go on with.
 fn emptied(user: &User, email: Option<String>, now: u64) -> User {
     let mut after = user.clone();
-    after.password_hash = None;
-    after.previous_password = None;
-    after.mfa = MfaState::default();
-    after.forget_places_but(None);
-    after.revoke_access_tokens(now);
-    after.alert_links_after = now;
+    take_ways_in(&mut after, now);
     after.let_in_until = now.saturating_add(SETTLES_WITHIN_SECS);
     after.email = email;
     (after.last_use, after.warned_of) = (None, 0);
@@ -286,6 +295,8 @@ struct Told<'a> {
     policies: Option<String>,
     /// Those who were administrators, if they were to go.
     others: Option<&'a [String]>,
+    /// Those that somebody else has signed.
+    strange: Vec<String>,
     /// See [`held_until`].
     held_until: Option<u64>,
     now: u64,
@@ -319,6 +330,14 @@ impl Told<'_> {
             ));
         }
         says.extend(self.policies.clone());
+        if !self.strange.is_empty() {
+            says.push(format!(
+                "Nobody can use these accounts, because IAMS hasn't signed them as they are, so they \
+                 were left alone: {}. `iams sign-records` shows them, and what else somebody has \
+                 put into the store.",
+                crate::backup::names(self.strange.iter().map(|name| format!("{name:?}")))
+            ));
+        }
         match self.others {
             None => {}
             Some([]) => says.push("Nobody else was an administrator.".into()),

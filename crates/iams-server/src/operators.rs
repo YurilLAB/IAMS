@@ -24,10 +24,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use iams_audit::{AuditLog, Event, Outcome, Outline, Record};
-use iams_core::{Clock, SystemClock};
+use iams_core::{Clock, Store, SystemClock};
 use iams_crypto::locked::PublicHalf;
 use iams_crypto::operator::{OperatorKey, OperatorSecret};
 use iams_crypto::{b64, hash, random};
+use iams_oidc::authority::LocalAuthority;
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, APPROVED, BACKUP_RESTORED, LET_IN, NOT_APPROVED, OPERATORS_DIFFER,
@@ -58,6 +59,13 @@ const MOST_OPERATORS: usize = 10;
 /// Of a list, so many bytes go into a request, with every quote as two of them. It has to
 /// fit into a line of a terminal, which ends after 4096.
 const LONGEST_LIST: usize = 2_200;
+/// In a request of `iams sign-records`: what happens to passwords and keys in accounts that somebody
+/// else has signed. Nothing if there are none.
+pub const WAYS_IN: &str = "sign_in_methods";
+/// They are gone.
+pub const WAYS_IN_TAKEN: &str = "taken away";
+/// Other instances that haven't been there for so long are gone.
+const OTHERS_COUNT_SECS: u64 = 31 * 24 * 60 * 60;
 
 /// Who approves commands, and whose recovery keys open the backups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +551,38 @@ fn is_by_restore(log: &[Record], at: usize) -> bool {
             .is_some_and(|before| is_restored(&log[before]))
 }
 
+/// Fails if commands take nobody's approval here, but do at another instance that uses the
+/// same store. Whoever has the keys could set up one without operators.
+///
+/// If there are other ones here, theirs count. Otherwise, somebody could keep everybody from
+/// using the commands by saying that there is an instance with more of them.
+pub async fn are_everywhere(
+    log: &[Record],
+    store: &dyn Store,
+    keeper: &LocalAuthority,
+    now: u64,
+) -> Result<(), String> {
+    // Without a log, the gate says so.
+    if log.is_empty() || Standing::of(log).operators.is_some() {
+        return Ok(());
+    }
+    let kept = store.audit_ends().await.map_err(|e| e.to_string())?;
+    let since = now.saturating_sub(OTHERS_COUNT_SECS);
+    let others = keeper.operators_elsewhere(log, &kept, since);
+    let Some((name, at)) = others.first() else {
+        return Ok(());
+    };
+    Err(format!(
+        "nothing was changed: another instance uses the same store, and commands take the \
+         approval of operators there, but not here (its audit log is {name}, and it was there on \
+         {}). Put [operators] in the configuration file here as well, and start IAMS once. If you \
+         have never named any, somebody has a copy of the keys and uses your store: see \"After a \
+         break-in\" in the README. The commands work again once you have named operators of your \
+         own here",
+        when::describe(*at, &TimeZone::UTC)
+    ))
+}
+
 /// To be asked before such a command does anything.
 #[derive(Debug)]
 pub struct Gate {
@@ -876,6 +916,20 @@ pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, Stri
                     plain(about("list_goes_on"))
                 );
             }
+            let _ = match about(WAYS_IN) {
+                "" => Ok(()),
+                WAYS_IN_TAKEN => writeln!(
+                    says,
+                    "  Accounts in the list that somebody else than IAMS has signed lose their \
+                     passwords and keys. They keep their roles and their e-mail address."
+                ),
+                _ => writeln!(
+                    says,
+                    "  Accounts in the list that somebody else than IAMS has signed KEEP their \
+                     passwords and keys. If it was somebody with a copy of the master key, they can \
+                     sign in with those from then on."
+                ),
+            };
         }
         Command::Operators => {
             let new = Operators::read(&request.act.about);

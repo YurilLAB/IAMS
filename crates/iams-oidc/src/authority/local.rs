@@ -30,13 +30,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::aftermath;
 use super::alarms::{Alarm, Alarms, HoldRules, LONGEST_HOLD_SECS};
-use super::compared::{FINGERPRINT, NAME};
+use super::compared::{FINGERPRINT, NAME, UNMARKED};
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
+use super::doubts::{Company, Shown as ShownVersion, Worth};
 use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported};
-use super::keepers::{ForKeepers, HeardKeepers, Keepers, News};
+use super::keepers::{ForKeepers, HeardKeepers, Keepers, Letter, News};
 use super::losses::{Losses, StoreList};
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
@@ -45,25 +47,27 @@ use super::policies::{Computer, Device, Missing, Policies, Policy, Visit};
 use super::records::{self, Change, Record, check_nobody, is_genuine};
 use super::repeated::Repeated;
 use super::restart::{Journal, Line, Run};
+use super::runs::{Began, Marked, Origin, Runs};
 use super::said::Said;
 use super::sources::{self, Shown as ShownToken, Source, Sources};
 use super::typed::{FirstPassword, Typed, TypingKeys};
 use super::unused::{self, Counting};
 use super::{
-    AsItIs, Ask, Authority, CONFIRM_FOR_SECS, CONSOLE, Caller, Checked, CodeUsed, Confirmed, DECOY,
-    DECOY_BUT_RIGHT, Finished, FreshRefreshToken, InvitationClaims, Invited, Leak, LinkClaims,
-    MailCode, NewPassword, NewSession, Once, PasskeyAccepted, PasskeyProof, Passwords, Possession,
-    Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown, TOO_MANY, Tokens,
-    TotpAccepted, Unconfirmed, Which, Wish, browser_code_context, browsers, invitation_context,
-    mail_code_context, network_of, off, reason,
+    AsItIs, Ask, Authority, CONFIRM_FOR_SECS, CONSOLE, COPIED_KEYS, Caller, Checked, CodeUsed,
+    Confirmed, DECOY, DECOY_BUT_RIGHT, Finished, FreshRefreshToken, InvitationClaims, Invited,
+    Leak, LinkClaims, MailCode, NewPassword, NewSession, Once, PasskeyAccepted, PasskeyProof,
+    Passwords, Possession, Proof, REPEATED, Refusal, Replacing, Reply, Requested, Sender, Shown,
+    TOO_MANY, TokenOrigin, Tokens, TotpAccepted, Unconfirmed, Which, Wish, browser_code_context,
+    browsers, invitation_context, mail_code_context, network_of, off, reason,
 };
+use crate::LONGEST_TOKEN_SECS;
 use crate::alert::{LINK_TTL_SECS, SECURITY_NOTICE, is_suspect};
 use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{
-    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, APPLICATION_ACCESS, AUDIT_LOG_TOUCHED,
-    BROWSER_CONFIRMED, BROWSER_SWAPPED, NOT_AS_SHOWN, POLICY_REFUSED, RECORD_OUTDATED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS,
+    ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, APPLICATION_ACCESS, AUDIT_LOG_CUT,
+    AUDIT_LOG_TOUCHED, BROWSER_CONFIRMED, BROWSER_SWAPPED, NOT_AS_SHOWN, POLICY_REFUSED,
+    RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
@@ -213,6 +217,16 @@ const SEAL_VERSION: &str = "v1.";
 /// Whoever has the key for tokens doesn't sign, which can end by itself.
 fn not_signed(e: KeyError) -> Refusal {
     Refusal::Failed(format!("cannot sign a token: {e}"))
+}
+
+fn shown_version(kind: RecordKind, record: &impl Record) -> ShownVersion {
+    ShownVersion {
+        kind,
+        id: record.describe().1,
+        name: record.called().into(),
+        serial: record.card().serial,
+        fingerprint: records::fingerprint(record.card()),
+    }
 }
 
 fn password_context(user: UserId) -> Vec<u8> {
@@ -773,10 +787,18 @@ pub struct LocalAuthority {
     watch_key: [u8; 32],
     instances: Mutex<Instances>,
     keepers: Mutex<Keepers>,
+    /// What this one marks things with, and others.
+    runs: Mutex<Runs>,
     /// What was in the audit log at the start, until it has been compared.
     outline: Mutex<Option<Outline>>,
     /// Compares what the store has with the audit log.
     losses: Mutex<Losses>,
+    /// Nobody else uses the store, whatever somebody may say there.
+    is_alone: bool,
+    /// When everything was heard for the last time that other instances have said.
+    heard_at: Mutex<Option<u64>>,
+    /// See [`Self::with_operators`].
+    has_operators: bool,
     /// Backups that a command makes.
     noted: Mutex<Noted>,
     /// Whether the security contacts have got mail, and when.
@@ -813,6 +835,7 @@ impl LocalAuthority {
         clock: Arc<dyn Clock>,
         audit: Arc<AuditLog>,
     ) -> Self {
+        let runs = Runs::new(clock.now());
         let counting = Counting::from_now_on(rules.unused_after, clock.now());
         let began = clock.now();
         let run = Run::begin(began);
@@ -845,12 +868,45 @@ impl LocalAuthority {
             watch_key,
             instances: Mutex::default(),
             keepers: Mutex::new(Keepers::new(began)),
+            runs: Mutex::new(runs),
             outline: Mutex::default(),
             losses: Mutex::default(),
+            is_alone: false,
+            heard_at: Mutex::default(),
+            has_operators: false,
             noted: Mutex::default(),
             mailed_at: OnceLock::new(),
             collector: None,
         }
+    }
+
+    /// There is no other instance that uses the same store. If somebody turns up there who
+    /// says that they are one, that is on record, and they count for nothing.
+    #[must_use]
+    pub fn alone(mut self, is_alone: bool) -> Self {
+        self.is_alone = is_alone;
+        self.runs.lock().are_alone(is_alone);
+        self
+    }
+
+    /// Whether commands take the approval of operators here.
+    #[must_use]
+    pub fn with_operators(self, has_operators: bool) -> Self {
+        Self {
+            has_operators,
+            ..self
+        }
+    }
+
+    /// The other instances that use this store, were there since then, and have operators: the
+    /// name of the log, and when. `kept` is what the store has of them, and `log` the one here.
+    pub fn operators_elsewhere(
+        &self,
+        log: &[iams_audit::Record],
+        kept: &[String],
+        since: u64,
+    ) -> Vec<(String, u64)> {
+        ends::with_operators(&self.seal, &Outline::of(log), kept, since)
     }
 
     /// Go on counting how long accounts are unused.
@@ -866,6 +922,7 @@ impl LocalAuthority {
     pub fn with_history(self, log: &[iams_audit::Record]) -> Self {
         *self.outline.lock() = Some(Outline::of(log));
         self.keepers.lock().say_again(log);
+        self.runs.lock().learn(log, self.me().as_deref());
         self.noted.lock().learn_from(log);
         *self.losses.lock() = Losses::on_record(log);
         let is_mail = |r: &&iams_audit::Record| {
@@ -1026,11 +1083,18 @@ impl LocalAuthority {
             }
             Err(_) => Alarm::unrecorded(self.now(), attempt),
         };
-        tracing::error!(
-            attempt,
-            "the server tried something that it never does by itself; someone may have taken it \
-             over, or changed its store"
-        );
+        if attempt == COPIED_KEYS {
+            tracing::error!(
+                "somebody else than IAMS has made something with a copy of its keys; see \"After a \
+                 break-in\" in the README"
+            );
+        } else {
+            tracing::error!(
+                attempt,
+                "the server tried something that it never does by itself; someone may have taken \
+                 it over, or changed its store"
+            );
+        }
         if let Err(e) = recorded {
             tracing::error!(error = %e, "cannot record it");
             self.memory.lock().alarms.try_again(attempt, self.now());
@@ -1088,10 +1152,107 @@ impl LocalAuthority {
         serde_json::from_slice(&json).ok()
     }
 
+    /// What this instance is called among the others: after its audit log. Nothing if that
+    /// is empty.
+    fn me(&self) -> Option<String> {
+        self.audit.end().map(|end| end.log())
+    }
+
+    /// See [`super::runs`]. What goes with the mark is in the audit log before anybody can
+    /// see it.
+    fn marked(&self, contents: &impl Serialize) -> Result<Vec<u8>, Refusal> {
+        let json = serde_json::to_vec(contents).expect("plain structs serialize");
+        self.put_on_record()?;
+        Ok(self.runs.lock().mark(&json))
+    }
+
+    /// An access token with this in it, for tests in which nobody can sign in.
+    #[doc(hidden)]
+    pub fn token_for_tests(&self, claims: &impl Serialize) -> Result<String, Refusal> {
+        let json = self.marked(claims)?;
+        let issued = jwt::issue_json(self.tokens.active(), jwt::TYP_ACCESS_TOKEN, &json);
+        issued.map_err(not_signed)
+    }
+
+    /// This key keeper is there. To be called before anything else is on record for the
+    /// start, so that the log shows that there was none of an earlier version before it.
+    pub fn has_begun(&self) -> Result<(), Refusal> {
+        self.put_on_record()
+    }
+
+    fn put_on_record(&self) -> Result<(), Refusal> {
+        let mut runs = self.runs.lock();
+        if let Some(event) = runs.to_record() {
+            self.record(event)?;
+            runs.is_on_record(self.now());
+        }
+        Ok(())
+    }
+
+    /// Who has made `json`, which has a good signature or seal, at `made_at`. If somebody has
+    /// a copy of the keys, that is an alarm.
+    fn origin(&self, json: &[u8], made_at: u64, lasts: u64) -> Origin {
+        let now = self.now();
+        let origin = self.runs.lock().origin(json, (made_at, lasts), now);
+        if origin == Origin::Copy {
+            self.alarm(COPIED_KEYS);
+        }
+        origin
+    }
+
+    /// Something that comes back from outside, and was good for `lasts` after `made_at`.
+    fn open_marked<T: DeserializeOwned>(
+        &self,
+        context: &[u8],
+        sealed: &str,
+        lasts: u64,
+        made_at: impl Fn(&T) -> u64,
+    ) -> Result<T, Refusal> {
+        let not_ours = || Refusal::Wrong("not a link from here".into());
+        let json = self.seal.open(context, sealed).map_err(|_| not_ours())?;
+        let contents = serde_json::from_slice(&json).map_err(|_| not_ours())?;
+        match self.origin(&json, made_at(&contents), lasts) {
+            Origin::Keeper | Origin::Older => Ok(contents),
+            Origin::Unknown => Err(Refusal::Expired),
+            Origin::Copy => Err(not_ours()),
+        }
+    }
+
+    pub(super) fn origin_of_token(&self, token: String) -> Result<TokenOrigin, Refusal> {
+        let claims = self.access_claims(&token)?;
+        let json = jwt::payload(&token).unwrap_or_default();
+        let lasts = self.rules.read().access_token_ttl;
+        if claims.exp.saturating_sub(claims.iat) > LONGEST_TOKEN_SECS {
+            // No key keeper makes any that are good for so long.
+            self.alarm(COPIED_KEYS);
+            return Ok(TokenOrigin::Copy);
+        }
+        Ok(match self.origin(&json, claims.iat, lasts) {
+            Origin::Keeper => {
+                let key = Marked::read(&json).and_then(|m| self.runs.lock().key_of(m.run()));
+                key.map_or(TokenOrigin::Unknown, TokenOrigin::Keeper)
+            }
+            Origin::Older => TokenOrigin::Older,
+            Origin::Unknown => TokenOrigin::Unknown,
+            Origin::Copy => TokenOrigin::Copy,
+        })
+    }
+
+    /// Whether somebody has shown the mark of a key keeper that there is none of.
+    fn look_for_made_up_marks(&self) {
+        if self.runs.lock().is_made_up(self.now()) {
+            self.alarm(COPIED_KEYS);
+        }
+    }
+
     /// The account that the server shows, as it is now: without what has been
     /// taken away since. Fails unless it is a genuine record.
     fn current(&self, user: &User) -> Result<Box<User>, Refusal> {
         self.genuine_user(user)?;
+        self.without_what_was_taken(user)
+    }
+
+    fn without_what_was_taken(&self, user: &User) -> Result<Box<User>, Refusal> {
         let now = self.memory.lock().newest.version_of(user);
         if now.is_none() {
             self.is_outdated(user)?;
@@ -1131,10 +1292,21 @@ impl LocalAuthority {
     }
 
     /// Sign the next version of an account.
-    fn sign_user(&self, user: &mut User) {
+    fn sign_user(&self, user: &mut User) -> Result<(), Refusal> {
         let serial = self.next_serial(user.id, user.card.serial.saturating_add(1));
         records::sign_as(&self.records, user, serial);
         self.memory.lock().newest.is_signed_here(user);
+        self.mark(user)
+    }
+
+    /// Whoever has a copy of the keys can sign a record as well, but not mark it. So the other
+    /// instances know at once that this one has done it.
+    fn mark(&self, record: &mut impl Record) -> Result<(), Refusal> {
+        self.put_on_record()?;
+        let fingerprint = records::fingerprint(record.card());
+        let mark = self.runs.lock().mark_version(&fingerprint);
+        record.card_mut().mark = Some(mark);
+        Ok(())
     }
 
     fn next_serial(&self, user: UserId, at_least: u64) -> u64 {
@@ -1143,15 +1315,107 @@ impl LocalAuthority {
     }
 
     fn genuine_user(&self, user: &User) -> Result<(), Refusal> {
-        is_genuine(self.records_key(), user)
-            .then_some(())
-            .ok_or_else(|| Refusal::forbidden("use an account it made up"))
+        self.is_signed(user)?;
+        self.counts(RecordKind::Account, user)
+    }
+
+    /// That alone says nothing if somebody has a copy of the keys.
+    fn is_signed(&self, user: &User) -> Result<(), Refusal> {
+        let is_signed = is_genuine(self.records_key(), user).then_some(());
+        is_signed.ok_or_else(|| Refusal::forbidden("use an account it made up"))
     }
 
     fn genuine_client(&self, client: &OAuthClient) -> Result<(), Refusal> {
-        is_genuine(self.records_key(), client)
-            .then_some(())
-            .ok_or_else(|| Refusal::forbidden("use an application it made up"))
+        self.is_signed_client(client)?;
+        self.counts(RecordKind::Application, client)
+    }
+
+    /// The same as [`Self::is_signed`].
+    fn is_signed_client(&self, client: &OAuthClient) -> Result<(), Refusal> {
+        let is_signed = is_genuine(self.records_key(), client).then_some(());
+        is_signed.ok_or_else(|| Refusal::forbidden("use an application it made up"))
+    }
+
+    /// Whether this is a version from before it got another secret or other keys, or before they
+    /// were only good in other networks. Then it comes with older ones, too.
+    fn has_old_secret(&self, client: &OAuthClient) -> bool {
+        client.card.serial < self.memory.lock().newest.secret_since(&client.client_id)
+    }
+
+    fn genuine_role(&self, role: &Role) -> Result<(), Refusal> {
+        if !is_genuine(self.records_key(), role) {
+            return Err(Refusal::forbidden("use a role it made up"));
+        }
+        self.counts(RecordKind::Role, role)
+    }
+
+    /// Fails if somebody else than IAMS has signed this version, which has a good signature.
+    /// The server can't know that. See [`super::doubts`].
+    fn counts(&self, kind: RecordKind, record: &impl Record) -> Result<(), Refusal> {
+        // Commands don't wait for anybody. Neither they nor a start make something genuine
+        // that was made from what isn't, or somebody would only have to wait for that.
+        if self.is_starting().is_ok() {
+            return self.has_made(record).then_some(()).ok_or(Refusal::Outdated);
+        }
+        let shown = shown_version(kind, record);
+        let worth = || self.losses.lock().worth(shown.clone(), self.now());
+        if worth() == Worth::Doubtful {
+            if self.has_mark(record.card()) {
+                let version = [shown.fingerprint.clone()];
+                self.losses.lock().are_said(&version);
+            }
+            if self.is_alone {
+                self.settle()?;
+            }
+        }
+        // Until that is settled, nobody can use it, and nothing is signed that was made from it.
+        // Instances of an earlier version don't mark anything, and theirs has to count.
+        let is_good = match worth() {
+            Worth::Good => true,
+            Worth::Doubtful => self.runs.lock().may_be_older(self.now()),
+            Worth::Nothing => false,
+        };
+        is_good.then_some(()).ok_or(Refusal::Outdated)
+    }
+
+    /// Whether IAMS has signed this version, here or elsewhere, as far as anybody can say
+    /// without asking the other instances. Its signature is good, but so is that of somebody
+    /// with a copy of the keys. For commands, before they change anything.
+    pub fn has_made(&self, record: &impl Record) -> bool {
+        let Some(kind) = RecordKind::parse(record.describe().0) else {
+            return false;
+        };
+        let known = self.losses.lock().knows_of(&shown_version(kind, record));
+        known.unwrap_or_else(|| self.has_mark(record.card()))
+    }
+
+    /// Whether an instance that is known has signed this version, or this one before.
+    fn has_mark(&self, card: &Card) -> bool {
+        let mark = card.mark.as_deref();
+        let fingerprint = records::fingerprint(card);
+        mark.is_some_and(|mark| self.runs.lock().has_signed(mark, &fingerprint))
+    }
+
+    /// Put on record what has turned out to be somebody else's work, or not.
+    fn settle(&self) -> Result<(), Refusal> {
+        if !self.losses.lock().has_doubts() {
+            return Ok(());
+        }
+        let now = self.now();
+        let (me, heard_at) = (self.me(), *self.heard_at.lock());
+        let company = Company {
+            is_alone: self.is_alone,
+            may_be_older: self.runs.lock().may_be_older(now),
+            ..self.keepers.lock().company(me.as_deref(), heard_at, now)
+        };
+        let settled = self.losses.lock().settle(&company);
+        for event in settled.events {
+            self.record(event)?;
+        }
+        if settled.is_forged {
+            self.alarm(COPIED_KEYS);
+        }
+        Ok(())
     }
 
     /// Checks a password or code, but not more of them for one account than an
@@ -1797,7 +2061,7 @@ impl LocalAuthority {
         let Some(end) = self.audit.end() else {
             return Ok(None);
         };
-        let sealed = ends::seal(&self.seal, end, self.now());
+        let sealed = ends::seal(&self.seal, end, self.now(), self.has_operators);
         Ok(sealed.map(|sealed| KeptEnd {
             end,
             sealed,
@@ -1844,10 +2108,22 @@ impl LocalAuthority {
         };
         let silence = self.losses.lock().silence(self.now());
         let ends = ends::compare(&self.seal, &outline, &kept);
+        let was_cut = ends.iter().any(|e| e.action == AUDIT_LOG_CUT);
+        self.losses.lock().has_ends(was_cut);
+        let others = ends::others(&self.seal, &outline, &kept);
+        self.keepers.lock().were_there(others);
         for event in silence.into_iter().chain(ends) {
-            self.record(event)?;
+            self.record_and_learn(event)?;
         }
         Ok(())
+    }
+
+    /// Something that may say that others were there before.
+    fn record_and_learn(&self, event: Event) -> Result<(), Refusal> {
+        let mut runs = self.runs.lock();
+        runs.look_for_others(&event.action, &event.details);
+        drop(runs);
+        self.record(event)
     }
 
     pub(super) fn list_store(&self, part: StoreList) -> Result<Vec<(RecordKind, String)>, Refusal> {
@@ -1855,7 +2131,7 @@ impl LocalAuthority {
         let put_back = self.memory.lock().newest.find_put_back(&part.records, now);
         let compared = self.losses.lock().list(part, put_back, now);
         for event in compared.events {
-            self.record(event)?;
+            self.record_and_learn(event)?;
         }
         self.memory.lock().newest.is_known(&compared.put_back);
         Ok(compared.strange)
@@ -1863,10 +2139,14 @@ impl LocalAuthority {
 
     pub(super) fn look_at(&self, shown: Contents) -> Result<(), Refusal> {
         let genuine = records::genuine_in(self.records_key(), shown);
-        let events = self.losses.lock().look_at(&genuine);
-        events
-            .into_iter()
-            .try_for_each(|event| self.record(event))?;
+        let cards = genuine.users.iter().map(Record::card);
+        let cards = cards.chain(genuine.roles.iter().map(Record::card));
+        let cards = cards.chain(genuine.clients.iter().map(Record::card));
+        let marked = cards.filter(|card| self.has_mark(card));
+        let marked: Vec<_> = marked.map(records::fingerprint).collect();
+        self.losses.lock().are_said(&marked);
+        self.losses.lock().look_at(&genuine, self.now());
+        self.settle()?;
         for user in &genuine.users {
             self.is_outdated(user)?;
             self.memory.lock().newest.is_told_of(user, self.now());
@@ -1879,14 +2159,19 @@ impl LocalAuthority {
         got: Option<u64>,
         saved: Vec<(UserId, u64)>,
     ) -> Result<ForKeepers, Refusal> {
+        // The others will know this one by it.
+        self.put_on_record()?;
+        let me = self.me();
+        let runs = &mut *self.runs.lock();
         let keepers = &mut *self.keepers.lock();
+        keepers.add_earlier(runs.untold());
         for (account, serial) in saved {
             if self.memory.lock().newest.is_saved_here(account, serial) {
                 keepers.add(News::Saved { account, serial });
             }
         }
         keepers.add_alarms(self.memory.lock().alarms.untold());
-        Ok(keepers.tell(&self.seal, got, self.now()))
+        Ok(keepers.tell(&self.seal, (runs, me), got, self.now()))
     }
 
     pub(super) fn hear_keepers(
@@ -1908,16 +2193,60 @@ impl LocalAuthority {
         for event in heard.missing_events() {
             self.record(event)?;
         }
-        for signed in heard.signed {
-            self.hear_signed(signed)?;
+        self.hear_who_began(&heard.began)?;
+        for name in &heard.older {
+            let event = self.runs.lock().hear_of_older(name, now);
+            if let Some(event) = event {
+                self.record(event)?;
+            }
         }
-        for (account, serial) in heard.saved {
-            let newest = &mut self.memory.lock().newest;
-            newest.is_saved_elsewhere(account, serial, now);
+        for letter in heard.messages {
+            self.hear_letter(letter)?;
+        }
+        if signs.is_some() {
+            *self.heard_at.lock() = Some(now);
+            self.settle()?;
         }
         Ok(HeardKeepers {
             strange: heard.strange,
         })
+    }
+
+    fn hear_who_began(&self, all: &[Began]) -> Result<(), Refusal> {
+        let me = self.me();
+        for began in all {
+            let events = self.runs.lock().hear(began, me.as_deref(), self.now());
+            for event in events {
+                self.record(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One message. Whoever has a copy of the keys can write one, too, but not with the mark
+    /// of a keeper that is known. Without it, only what is taken away counts.
+    fn hear_letter(&self, letter: Letter) -> Result<(), Refusal> {
+        let now = self.now();
+        self.hear_who_began(&letter.began)?;
+        let is_by_another = {
+            let runs = self.runs.lock();
+            runs.is_by_a_keeper(&letter.json) || runs.may_be_older(now)
+        };
+        for (target, serial, changes, event) in letter.signed {
+            let event = match is_by_another {
+                true => event,
+                false => event.detail(UNMARKED, "yes"),
+            };
+            self.hear_signed((target, serial, changes, event))?;
+        }
+        if is_by_another {
+            for (account, serial) in letter.saved {
+                let newest = &mut self.memory.lock().newest;
+                newest.is_saved_elsewhere(account, serial, now);
+            }
+            self.losses.lock().are_said(&letter.versions);
+        }
+        Ok(())
     }
 
     fn hear_signed(
@@ -1946,6 +2275,11 @@ impl LocalAuthority {
         for signed in signed.filter_map(News::signed_elsewhere) {
             self.hear_signed(signed)?;
         }
+        // Everything else that it has signed is genuine as well. Nobody needs that on record:
+        // the next start finds what is made from it now.
+        let mut losses = self.losses.lock();
+        log.iter().for_each(|record| losses.hear(record));
+        drop(losses);
         self.memory.lock().recovery_codes.extend(used_codes(log));
         Ok(())
     }
@@ -1960,6 +2294,7 @@ impl LocalAuthority {
 
     pub(super) fn notices(&self) -> Result<Vec<iams_audit::Bundle>, Refusal> {
         self.remind();
+        self.look_for_made_up_marks();
         Ok(self.audit.take_bundles())
     }
 
@@ -2081,7 +2416,7 @@ impl LocalAuthority {
             t: self.now(),
             until: None,
         };
-        let token = self.seal(INVITATION, &claims);
+        let token = self.seal.seal(INVITATION, &self.marked(&claims)?);
         Ok(match self.codes.get() {
             Some(key) => key.seal(&invitation_context(user.id), token.as_bytes()),
             None => token,
@@ -2109,7 +2444,7 @@ impl LocalAuthority {
             t: now,
             until: Some(now.saturating_add(secs)),
         };
-        Ok(self.seal(INVITATION, &claims))
+        Ok(self.seal.seal(INVITATION, &self.marked(&claims)?))
     }
 
     pub(super) fn open_invitation(&self, token: String) -> Result<Invited, Refusal> {
@@ -2125,8 +2460,8 @@ impl LocalAuthority {
     }
 
     fn invitation_claims(&self, token: &str) -> Result<InvitationClaims, Refusal> {
-        self.open(INVITATION, token)
-            .ok_or_else(|| Refusal::Wrong("not a link from here".into()))
+        let at = |claims: &InvitationClaims| claims.t;
+        self.open_marked(INVITATION, token, INVITATION_TTL_SECS, at)
     }
 
     /// Whether whoever has this link may choose the first password.
@@ -2297,9 +2632,7 @@ impl LocalAuthority {
         };
         let result = self.open_hash(&client_context(&client.client_id), secret_hash)?;
         let derived = b64::decode(&derived).unwrap_or_default();
-        // An older version of the application comes with an older secret.
-        let since = self.memory.lock().newest.secret_since(&client.client_id);
-        Ok(hash::ct_eq(&derived, &result) && client.card.serial >= since)
+        Ok(hash::ct_eq(&derived, &result) && !self.has_old_secret(&client))
     }
 
     pub(super) fn check_client_assertion(
@@ -2312,8 +2645,7 @@ impl LocalAuthority {
         let ClientKind::Keys { keys } = &client.kind else {
             return no("assertion_without_registered_key");
         };
-        // An older version of the application comes with older keys.
-        if client.card.serial < self.memory.lock().newest.secret_since(&client.client_id) {
+        if self.has_old_secret(&client) {
             return no("assertion_with_unknown_key");
         }
         let keys: Vec<_> = keys
@@ -2579,7 +2911,7 @@ impl LocalAuthority {
             }
             Ok(used)
         })?;
-        self.sign_user(&mut user);
+        self.sign_user(&mut user)?;
         let event = Self::signed_event(user.id.to_string(), &*user, records::CODE_USED);
         // Spent, and hashed. The next start reads it.
         self.record(event.detail(USED_CODE, used))?;
@@ -3045,7 +3377,8 @@ impl LocalAuthority {
         });
         let key = self.tokens.active();
         Ok(Tokens {
-            access_token: jwt::issue(key, jwt::TYP_ACCESS_TOKEN, &access).map_err(not_signed)?,
+            access_token: jwt::issue_json(key, jwt::TYP_ACCESS_TOKEN, &self.marked(&access)?)
+                .map_err(not_signed)?,
             id_token: id
                 .map(|claims| jwt::issue(key, jwt::TYP_ID_TOKEN, &claims))
                 .transpose()
@@ -3079,9 +3412,7 @@ impl LocalAuthority {
         let recorded = recorded.map_err(|e| Refusal::Failed(e.to_string()))?;
         self.memory.lock().newest.learn_from(&recorded);
         self.losses.lock().hear(&recorded);
-        if let Some(news) = News::of(&recorded) {
-            self.keepers.lock().add(news);
-        }
+        self.keepers.lock().signed(&recorded);
         Ok(())
     }
 
@@ -3155,6 +3486,11 @@ impl LocalAuthority {
     /// [`Self::check_possession`] comes next.
     fn check_caller(&self, caller: &Caller) -> Result<(Caller, AccessClaims), Refusal> {
         let claims = self.access_claims(&caller.token)?;
+        match self.origin_of_token(caller.token.clone())? {
+            TokenOrigin::Keeper(_) | TokenOrigin::Older => {}
+            // The server has asked before, and known better.
+            TokenOrigin::Unknown | TokenOrigin::Copy => return Err(Refusal::Expired),
+        }
         let user = *self.current(&caller.user)?;
         if (user.id, user.tenant_id) != (claims.sub, claims.tid) {
             return Err(Refusal::forbidden("use somebody else's access token"));
@@ -3162,9 +3498,11 @@ impl LocalAuthority {
         if !user.is_active() || !self.still_counts(&user, claims.iat) {
             return Err(Refusal::Expired);
         }
-        let genuine = |r: &Role| r.tenant_id == claims.tid && is_genuine(self.records_key(), r);
-        if !caller.roles.iter().all(genuine) {
+        if caller.roles.iter().any(|r| r.tenant_id != claims.tid) {
             return Err(Refusal::forbidden("use a role it made up"));
+        }
+        for role in &caller.roles {
+            self.genuine_role(role)?;
         }
         let caller = Caller {
             user,
@@ -3884,7 +4222,7 @@ impl LocalAuthority {
         if let Some(previous) = &mut after.previous_password {
             self.seal_hash(&context, &mut previous.hash, is_setup)?;
         }
-        self.sign_user(&mut after);
+        self.sign_user(&mut after)?;
         self.log_change_for(by, asked_by, &*after, &what)?;
         if let Some(event) = about_admin {
             self.record(event)?;
@@ -3994,7 +4332,7 @@ impl LocalAuthority {
     }
 
     fn catch_up(&self, mut user: Box<User>, shown: &User) -> Result<Box<User>, Refusal> {
-        self.sign_user(&mut user);
+        self.sign_user(&mut user)?;
         self.log_change("system".into(), &*user, records::TAKEN_BEFORE)?;
         self.memory.lock().newest.has_taken_away(&user, shown);
         Ok(user)
@@ -4004,14 +4342,20 @@ impl LocalAuthority {
     /// the audit log. The owner has more ways in than before if a password, a passkey or
     /// an app was replaced, and the log doesn't say which. Every sign-in ends, also one
     /// that somebody has kept a copy of. With `switch_off`, nobody can use the account
-    /// until somebody has had a look at it. Only before anybody can reach the server.
+    /// until somebody has had a look at it, and if IAMS hasn't signed it, there is nothing in
+    /// it that the owner could go on with. Without, whoever has the backup has said that it is
+    /// in order. Only before anybody can reach the server.
     pub fn restored(&self, user: User, switch_off: bool) -> Result<User, Refusal> {
         self.is_starting()?;
-        let mut after = self.current(&user)?;
+        self.is_signed(&user)?;
+        let mut after = self.without_what_was_taken(&user)?;
         let now = self.now();
         after.revoke_access_tokens(now);
         if switch_off {
             after.status = UserStatus::Disabled;
+            if !self.has_made(&user) {
+                aftermath::strip(&mut after, now);
+            }
         }
         let mut what: Vec<_> = {
             let changes = records::changes(&user, &after, now).map_err(Refusal::forbidden)?;
@@ -4026,7 +4370,7 @@ impl LocalAuthority {
                 what.push(records::CODE_USED.into());
             }
         }
-        self.sign_user(&mut after);
+        self.sign_user(&mut after)?;
         self.log_change("system".into(), &*after, &what.join(", "))?;
         Ok(*after)
     }
@@ -4050,7 +4394,7 @@ impl LocalAuthority {
         // After an attack, only its owner in a browser that is known here could have made
         // that password good again.
         let was_held_back = user.held_back.take().is_some();
-        if (is_known || was_held_back) && !is_decoy {
+        if (is_known || was_held_back) && !is_decoy || !self.can_open(&user, before) {
             user.password_hash = None;
             user.mfa.totp = None;
             user.mfa.recovery_hashes.clear();
@@ -4078,17 +4422,43 @@ impl LocalAuthority {
         signed.map(|user| *user)
     }
 
+    /// Whether anybody could sign in with what is sealed in this account. If not, it is worth
+    /// nothing, and one like that must not keep all others from going on. The app doesn't go
+    /// alone, or the password would be enough.
+    fn can_open(&self, user: &User, id: UserId) -> bool {
+        let password = user.password_hash.as_ref();
+        let app = user.mfa.totp.as_ref();
+        password.is_none_or(|stored| self.open_hash(&password_context(id), stored).is_ok())
+            && app.is_none_or(|app| {
+                let seed = self.seal.open(&totp_context(id), &app.sealed_secret);
+                seed.is_ok()
+            })
+    }
+
     /// The same for an application. Its secret stays, as only the application can have
-    /// another one.
+    /// another one. But if it has got one since then, the authority of the new key would have
+    /// no way to know, and the old one would be good again: it gets `unknown`, which is the
+    /// hash of something that nobody knows. So does one whose secret can't be opened.
     pub fn hand_over_client(
         &self,
         mut client: OAuthClient,
         to: &Self,
+        unknown: impl FnOnce() -> String,
     ) -> Result<OAuthClient, Refusal> {
         self.is_starting()?;
-        self.genuine_client(&client)?;
-        if let ClientKind::Confidential { secret_hash } = &mut client.kind {
-            let context = client_context(&client.client_id);
+        self.is_signed_client(&client)?;
+        let context = client_context(&client.client_id);
+        let can_open = match &client.kind {
+            ClientKind::Confidential { secret_hash } => {
+                self.open_hash(&context, secret_hash).is_ok()
+            }
+            _ => true,
+        };
+        if (self.has_old_secret(&client) || !can_open) && client.kind != ClientKind::Public {
+            client.kind = ClientKind::Confidential {
+                secret_hash: unknown(),
+            };
+        } else if let ClientKind::Confidential { secret_hash } = &mut client.kind {
             *secret_hash = self.sealed_for(to, &context, &context, secret_hash)?;
         }
         to.change_client(None, client, Proof::Setup)
@@ -4184,6 +4554,7 @@ impl LocalAuthority {
         };
         role.card = Card::default();
         records::sign(&self.records, &mut role, self.now());
+        self.mark(&mut role)?;
         self.log_change(by, &role, what)?;
         Ok(role)
     }
@@ -4196,6 +4567,9 @@ impl LocalAuthority {
     ) -> Result<OAuthClient, Refusal> {
         let by = if matches!(proof, Proof::Setup) {
             self.check_setup()?;
+            if let Some(before) = &before {
+                self.genuine_client(before)?;
+            }
             None
         } else {
             if let Some(before) = &before
@@ -4292,6 +4666,7 @@ impl LocalAuthority {
         let least = self.memory.lock().newest.secret_since(&after.client_id);
         after.card.serial = after.card.serial.max(least);
         records::sign(&self.records, &mut after, self.now());
+        self.mark(&mut after)?;
         if let Some((by, what)) = by {
             self.log_change(by.id.to_string(), &after, what)?;
             if gives_access(what) {
@@ -4339,13 +4714,12 @@ impl LocalAuthority {
             // outlast the intruder who asked for it.
             t: self.now(),
         };
-        Ok(self.seal(LINK, &claims))
+        Ok(self.seal.seal(LINK, &self.marked(&claims)?))
     }
 
     pub(super) fn open_alert_link(&self, token: String) -> Result<LinkClaims, Refusal> {
-        let claims: LinkClaims = self
-            .open(LINK, &token)
-            .ok_or_else(|| Refusal::Wrong("not a link from here".into()))?;
+        let at = |claims: &LinkClaims| claims.t;
+        let claims = self.open_marked(LINK, &token, LINK_TTL_SECS, at)?;
         if self.now().saturating_sub(claims.t) >= LINK_TTL_SECS
             || claims.t < self.rules.read().sign_ins_since
         {

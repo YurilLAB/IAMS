@@ -128,7 +128,17 @@ impl H {
         before(ask(&authority.with_configured(configured)));
     }
 
-    /// The authority of another instance, and its audit log.
+    /// These two know from now on that the other one is there, as they do some seconds after
+    /// a start.
+    pub fn introduce(&self, other: &LocalAuthority) {
+        let both = [ask(&self.authority), ask(other)];
+        let [ours, theirs] = both.map(|a| a.tell_keepers(None, vec![]).unwrap().sign);
+        let [us, them] = both;
+        us.hear_keepers(vec![], Some(vec![theirs])).unwrap();
+        them.hear_keepers(vec![], Some(vec![ours])).unwrap();
+    }
+
+    /// The authority of another instance, and its audit log. This one knows it.
     pub fn elsewhere(&self) -> (LocalAuthority, Arc<MemorySink>) {
         let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
         let rules = Rules::new(&self.p.config, false, None);
@@ -137,6 +147,7 @@ impl H {
         let clock = self.clock.clone();
         let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, log);
         ask(&authority).open_for_business().unwrap();
+        self.introduce(&authority);
         (authority, sink)
     }
 
@@ -172,6 +183,7 @@ impl H {
         let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, log);
         let authority = authority.with_collector(sender, needed);
         ask(&authority).open_for_business().unwrap();
+        self.introduce(&authority);
         let folder = tempfile::tempdir().unwrap();
         let settings = outside::CollectorSettings {
             name: "log.example.org".into(),
@@ -387,6 +399,7 @@ pub async fn harness_before(
         audit: log,
         breached: None,
         screened: Arc::default(),
+        key_keepers: Arc::default(),
         alerts: None,
         config,
     };

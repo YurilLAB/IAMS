@@ -910,13 +910,43 @@ It says nothing about what is in the log, so anybody may have it.
 - The weekly mail goes by when the audit log says that there was mail for the last time, so that
   restarts neither delay it nor add another one.
 
+## Marks
+
+Whoever has a copy of the keys can sign and seal whatever IAMS does. So each key keeper makes one more key pair when it starts
+(`iams-oidc/src/authority/runs.rs`). The secret half is in its memory only, and ends with it.
+
+- **What gets a mark**: access tokens and links in mails (inside of what is signed or sealed), messages to other key keepers, and
+  every version of an account, a role or an application (`Card::mark`, next to the signature, over its fingerprint).
+- **The public half** is in the audit log (`system.run_began`) before anything with a mark leaves the keeper, and in the sign that each
+  keeper leaves in the store. Another one writes it to its own log (`system.run_elsewhere`), so it knows it after a restart. If the
+  instance is new, that is `system.instance_joined`.
+- **A token or a link** without a mark, or with a wrong one, sets off the alarm. With a mark that nobody knows, it is refused, and
+  the alarm goes off a minute later if it is still unknown: a keeper that has just started is known by then. The server gets the
+  public keys from the keeper, and checks tokens by itself.
+- **A record** (`doubts.rs`) counts if its fingerprint is in the audit log, or if it has the mark of a known keeper. Otherwise nobody
+  can use it, and the keeper signs nothing that was made from it: a new version would look genuine. If this is the only instance, it
+  is settled at once. If not, the others have a minute to say that it is theirs, as their messages have the
+  fingerprints as well. That is for the case that a server has left out the mark on the way.
+- **Forged or unclear?** Both don't count, and `iams sign-records` lists them. It is unclear if the log may have lost its last lines and
+  the version isn't older than that, if an instance has gone since the last complete list, or if it says that it is from before the log had
+  fingerprints and the log knows another version of the same record. The difference is only what people are told.
+- **Whatever is signed as a change of something is genuine**, with all that is in it. So before a start or a command does that, it asks
+  `LocalAuthority::has_made`: does the log know this version, or has a known keeper marked it? It can't wait for other instances, so
+  "nobody knows" is a no as well. What has to be signed all the same (`take-back`, `sign-records`) is signed as something new, after
+  `aftermath::strip` or `take_ways_in`.
+- **Commands** are keepers of their own for some seconds. Before one of them writes to the store, it tells the other instances about itself
+  and what it has signed (`others.rs`, `Teller`).
+- **An instance of an earlier version** says nothing about marks. It counts if it was there within a day after the first start of this
+  version, for a week at most, and never if this is the first instance of all.
+
 ## What the store has lost
 
 An empty place in the store looks like something that never was. The audit log knows better: every record that was
 signed is in there with its ID and serial number, and nothing in IAMS deletes one.
 
 - The porter lists IDs and serial numbers of everything in the store (`stock.rs`), at the start before
-  anybody can change anything, and every hour. The keeper compares (`authority/losses.rs`). The server has no part
+  anybody can change anything, and every five minutes, or up to every hour if it takes so long that this would be more than
+  half a percent of the time. The keeper compares (`authority/losses.rs`). The server has no part
   in it. A list that isn't complete, because the database has stopped answering, counts for nothing.
 - **Gone** (`system.records_gone`) is what is on no list now, if anything shows that it was there: an earlier
   list, a change, a sign-in. What was signed and never seen doesn't count, because the name may have been taken. The
@@ -926,13 +956,13 @@ signed is in there with its ID and serial number, and nothing in IAMS deletes on
   with the first list. Later lists are compared with what the keeper has heard was saved. If the store has an
   older version of two accounts or more, that is the same event (`counts: after a restart`), and of a single one, it is
   `system.record_outdated`. When somebody uses such an account first, the porter doesn't wait for the
-  next hour, so that one mail says everything.
+  next time, so that one mail says everything.
 - **More than the log knows** is worth a look, too. `record.signed` has a fingerprint of each signature, so
   a second one under the same serial number, or one with an old date, isn't in the log. Only somebody with the
   master key can make those. The first list of all goes into the log (`system.records_found`, `first`, and
   then `everything`), as nobody knows how that came to be. Later, the keeper asks to see such a record. If it is
-  genuine, there is a line that the store has it since then (`later`). This isn't an alarm: other instances only
-  tell each other what was [taken away](#several-instances), so their other changes look the same.
+  genuine, and another instance has [marked it](#marks), there is a line that the store has it since then (`later`).
+  If nobody has, it is somebody else's work.
 - **An old copy of everything** fits together. Only the clock shows it: if the last line of the log is more than
   a day old, there is a `system.long_silence`.
 
@@ -963,13 +993,16 @@ their way. Inside is a line that says which parts there are, and then the parts:
 - **`iams backup restore`** writes a mark (`data/restoring`) first and removes it last, and nothing starts while
   that is there. It writes the files, opens the log like a start does, and passes every account through
   the authority (`LocalAuthority::restored`), which takes away what the log says was taken
-  away, ends all sign-ins, and signs the account anew. Then the store is filled in one transaction.
+  away, ends all sign-ins, and signs the account anew. If it switches one off that IAMS hasn't signed, nothing stays in it
+  that somebody could sign in with. Then the store is filled in one transaction.
   Everything before that begins again if it is interrupted; after that, only the last record is missing.
 - **With `--new-master-key`** (`backup/rekey.rs`), there are two authorities. The files of the backup go into
   a folder of their own (`data/before`), and the old authority does there what it does otherwise. Then each account and
   application is passed on to the new one (`LocalAuthority::hand_over`): the old one checks the signature and opens what
   is sealed, and the new one seals and signs that as if it had been there at its first start. An Argon2 result is only sealed
-  again, so nobody needs to know the password. Decoy accounts get another ID, by which the new key
+  again, so nobody needs to know the password. The new authority starts with an empty log. So the old one doesn't pass on
+  what it knows to be worthless: a secret that an application has replaced since. What can't be opened isn't passed on either,
+  instead of ending the command, or one forged record could keep everybody out. Decoy accounts get another ID, by which the new key
   knows them. The new audit log is on the disk before the store is filled, and that happens in one
   transaction. An attempt that was interrupted before begins again, with a new key; a store that is already filled
   is recognised by the new key. In the end the old log is put next to the new one, and the folder goes.

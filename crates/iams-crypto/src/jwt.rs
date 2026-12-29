@@ -88,16 +88,33 @@ pub fn encode<C: Serialize>(key: &SigningKey, typ: &str, claims: &C) -> String {
 
 /// The same with a key that may be somewhere else, which can fail.
 pub fn issue<C: Serialize>(key: &SigningKey, typ: &str, claims: &C) -> Result<String, KeyError> {
-    let signing_input = signing_input(key, typ, claims);
-    let sig = b64::encode(key.try_sign(signing_input.as_bytes())?);
-    Ok(format!("{signing_input}.{sig}"))
+    let claims = serde_json::to_vec(claims).expect("claims serialize");
+    issue_json(key, typ, &claims)
 }
 
 fn signing_input<C: Serialize>(key: &SigningKey, typ: &str, claims: &C) -> String {
+    let claims = serde_json::to_vec(claims).expect("claims serialize");
+    with_header(key, typ, &claims)
+}
+
+fn with_header(key: &SigningKey, typ: &str, claims: &[u8]) -> String {
     let header = json!({ "alg": key.alg().as_str(), "typ": typ, "kid": key.kid() });
     let header = b64::encode(serde_json::to_vec(&header).expect("header serializes"));
-    let payload = b64::encode(serde_json::to_vec(claims).expect("claims serialize"));
+    let payload = b64::encode(claims);
     format!("{header}.{payload}")
+}
+
+/// What was signed, as it is, without looking at the signature or anything else: see
+/// [`decode`].
+pub fn payload(token: &str) -> Option<Vec<u8>> {
+    b64::decode(token.split('.').nth(1)?)
+}
+
+/// The same as [`issue`], for claims that are JSON already.
+pub fn issue_json(key: &SigningKey, typ: &str, claims: &[u8]) -> Result<String, KeyError> {
+    let signing_input = with_header(key, typ, claims);
+    let sig = b64::encode(key.try_sign(signing_input.as_bytes())?);
+    Ok(format!("{signing_input}.{sig}"))
 }
 
 /// Verify a compact JWS against `ring` and `validation`, returning its claims.

@@ -153,6 +153,9 @@ pub enum SameNetwork {
     Always,
 }
 
+/// Access tokens can be made to last for so long at most.
+pub const LONGEST_TOKEN_SECS: u64 = 60 * 60;
+
 /// Tunables. Defaults are conservative.
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
@@ -374,6 +377,8 @@ pub struct Provider {
     pub audit: Arc<AuditLog>,
     /// Passwords known to attackers, if a list is configured.
     pub breached: Option<Arc<dyn PasswordScreen>>,
+    /// Public keys of key keepers, by which their access tokens are known.
+    pub key_keepers: Arc<bearer::KeyKeepers>,
     /// Answers from `breached` that are still good.
     pub screened: Arc<screened::Screened>,
     /// Notices attacks on many accounts at once.
@@ -625,8 +630,10 @@ impl Provider {
             // must not keep anybody from changing theirs, or an administrator
             // from disabling the account.
             match self.store.user(signed.id).await? {
-                Some(stored) if stored.card == signed.card && !once => return Ok(stored),
-                Some(stored) if stored.card == before.card => {
+                Some(stored) if stored.card.is_same_version(&signed.card) && !once => {
+                    return Ok(stored);
+                }
+                Some(stored) if stored.card.is_same_version(&before.card) => {
                     next = with_newer(signed.clone(), before, stored);
                 }
                 _ => return Err(conflict.into()),

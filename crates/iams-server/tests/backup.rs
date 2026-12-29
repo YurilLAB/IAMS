@@ -6,9 +6,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use iams_audit::{AuditLog, Event, MemorySink, Outcome, Record};
 use iams_core::model::{
@@ -20,12 +22,14 @@ use iams_core::{Clock, Contents, RoleId, SystemClock, TenantId};
 use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::operator::OperatorSecret;
-use iams_crypto::{SigningKey, b64, hash, jwt, random};
+use iams_crypto::{SigningKey, b64, hash, random};
 use iams_oidc::alert::Visitor;
 use iams_oidc::authority::compared::{self, History};
 use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::{self, is_genuine};
-use iams_oidc::authority::{Caller, Passwords, Proof, Refusal, Shown, Typed, Which};
+use iams_oidc::authority::{
+    Caller, LocalAuthority, Passwords, Proof, Refusal, Shown, Typed, Which,
+};
 use iams_oidc::invite::Accepted;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use iams_server::accept;
@@ -35,6 +39,7 @@ use iams_server::isolation::Outside;
 use iams_server::keystore::{self, MasterKeyFrom, Secrets};
 use iams_server::let_in::{self, LINK_TTL_SECS, LetIn, SETTLES_WITHIN_SECS, Whom};
 use iams_server::operators::{self, Operators, Standing};
+use iams_server::others::{Others, Teller};
 use iams_server::runtime::{self, Held, KeySettings, RESTORING};
 use iams_server::stock;
 use iams_server::takeback::{self, Wanted};
@@ -59,6 +64,20 @@ struct Machine {
 struct Site {
     keys: [RecoveryKey; 2],
     pg: bool,
+}
+
+/// The keys, without anybody who could reach them.
+struct Opened {
+    held: Held,
+    keeper: Arc<LocalAuthority>,
+}
+
+impl Deref for Opened {
+    type Target = Held;
+
+    fn deref(&self) -> &Held {
+        &self.held
+    }
 }
 
 impl Drop for Machine {
@@ -110,7 +129,7 @@ impl Site {
             let schema = format!("b_{:x}", u64::from_le_bytes(*random::bytes::<8>()));
             format!(
                 "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \
-                 \"IAMS_TEST_DATABASE_URL\"\nschema = {schema:?}\n"
+                 \"IAMS_TEST_DATABASE_URL\"\nschema = {schema:?}\nonly_instance = true\n"
             )
         } else {
             String::new()
@@ -163,6 +182,42 @@ scopes = ["openid"]
             settings,
             folder,
         }
+    }
+
+    /// One more for the same store, with a copy of the keys and a folder of its own.
+    fn another(&self, one: &mut Machine) -> Machine {
+        let mut two = self.machine();
+        for machine in [&mut *one, &mut two] {
+            machine.cfg.storage.only_instance = false;
+        }
+        fs::create_dir(two.data()).unwrap();
+        for name in ["master.key", "signing"] {
+            let to = two.data().join(name);
+            let from = one.data().join(name);
+            if from.is_dir() {
+                fs::create_dir(&to).unwrap();
+                for key in fs::read_dir(from).unwrap() {
+                    let key = key.unwrap();
+                    fs::copy(key.path(), to.join(key.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(from, to).unwrap();
+            }
+        }
+        two.cfg.storage.schema.clone_from(&one.cfg.storage.schema);
+        two
+    }
+
+    /// Where there is a database, which more than one instance can use.
+    fn with_database() -> Option<Self> {
+        if std::env::var("IAMS_TEST_DATABASE_URL").is_err() {
+            eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+            return None;
+        }
+        Some(Self {
+            pg: true,
+            ..Self::new()
+        })
     }
 
     /// One that has run.
@@ -228,12 +283,28 @@ impl Machine {
         let (authority, store) = (&*provider.authority, provider.store.as_ref());
         let ends = store.audit_ends().await.unwrap();
         authority.check_audit_ends(ends).unwrap();
+        let (mut others, now) = (Others::default(), SystemClock.now());
+        others.go(&authority, store, vec![], now).await;
         stock::take(store, &authority).await.unwrap();
+        // Nothing new, but what the others have said is known by now.
+        others.go(&authority, store, vec![], now).await;
+        if let Some(end) = authority.audit_end().unwrap() {
+            let log = end.end.log();
+            store.keep_audit_end(&log, &end.sealed, now).await.unwrap();
+        }
         // It looks for new backups when it is asked for this.
         authority.audit_end().unwrap();
         let bundles = audit.take_bundles();
         let things = bundles.into_iter().flat_map(|b| b.things);
         things.map(|t| t.record.action).collect()
+    }
+
+    /// What this one has signed lately.
+    async fn tell_the_others(&self) {
+        let store = runtime::open_store(&self.cfg, None).await.unwrap();
+        let by = self.open();
+        let mut teller = Teller::new(&self.cfg, &by.keeper, store.as_ref());
+        teller.all().await.unwrap();
     }
 
     /// Alice makes an account for somebody who isn't in the configuration file, and
@@ -317,13 +388,14 @@ impl Machine {
     }
 
     /// Without anybody who could reach it.
-    fn open(&self) -> Held {
+    fn open(&self) -> Opened {
         let settings = KeySettings::new(&self.cfg, FOLDER, ONE);
-        runtime::open_keys(settings).unwrap().0
+        let (held, keeper) = runtime::open_keys(settings).unwrap();
+        Opened { held, keeper }
     }
 
     /// Alice is an administrator, and has signed in for this.
-    async fn alice(&self, held: &Held, scope: &str) -> Proof {
+    async fn alice(&self, by: &Opened, scope: &str) -> Proof {
         let there = self.contents().await;
         let (user, now) = (of(&there, "alice").clone(), SystemClock.now());
         let issuer = &self.cfg.server.issuer;
@@ -331,9 +403,8 @@ impl Machine {
             "iss": issuer, "aud": issuer, "sub": user.id, "tid": user.tenant_id, "iat": now,
             "exp": now + 60, "auth_time": now, "jti": "x", "client_id": "app", "scope": scope,
         });
-        let key = held.keys.active();
         Proof::Token(Box::new(Caller {
-            token: jwt::encode(key, jwt::TYP_ACCESS_TOKEN, &claims),
+            token: by.keeper.token_for_tests(&claims).unwrap(),
             roles: there.roles,
             user,
             ticket: None,
@@ -376,8 +447,10 @@ impl Machine {
         let store = runtime::open_store(&self.cfg, None).await.unwrap();
         let there = self.contents().await;
         for role in contents.roles {
-            if !there.roles.contains(&role) {
-                store.create_role(role).await.unwrap();
+            match there.roles.iter().find(|r| r.id == role.id) {
+                Some(before) if *before == role => {}
+                Some(_) => store.update_role(role).await.unwrap(),
+                None => store.create_role(role).await.unwrap(),
             }
         }
         for client in contents.clients {
@@ -458,7 +531,7 @@ impl Machine {
         });
         let user = Some(of(&there, name).clone().into());
         let (flow, shown) = ("flow".to_string(), Shown::Nothing);
-        let authority = self.open().authority;
+        let authority = self.open().held.authority;
         match authority.check_password(user, Which::Current, typed, flow, None, shown) {
             Ok(_) => true,
             Err(Refusal::Wrong(_)) => false,
@@ -473,7 +546,7 @@ impl Machine {
             panic!("{client:?}");
         };
         let derived = hasher().derive(secret, secret_hash).unwrap();
-        let authority = self.open().authority;
+        let authority = self.open().held.authority;
         let answer = authority.check_client_secret(client, b64::encode(&*derived));
         answer.unwrap()
     }
@@ -482,6 +555,16 @@ impl Machine {
     fn secrets(&self) -> (Vec<u8>, Secrets) {
         let key = keystore::existing_master_key(self.data(), &FOLDER).unwrap();
         (key.to_vec(), Secrets::derive(&key).unwrap())
+    }
+
+    /// IAMS itself signs an account like that, which takes a lot to come about otherwise.
+    async fn set_up(&self, name: &str, change: impl FnOnce(&mut User)) {
+        let mut user = of(&self.contents().await, name).clone();
+        change(&mut user);
+        let authority = self.open().held.authority;
+        let signed = authority.change_user(None, user.into(), Proof::Setup);
+        let store = runtime::open_store(&self.cfg, None).await.unwrap();
+        store.update_user(*signed.unwrap()).await.unwrap();
     }
 
     /// Change an account with a copy of the master key.
@@ -514,6 +597,7 @@ fn sign<R: records::Record>(key: &SigningKey, record: &R, serial: u64) -> Card {
     Card {
         serial,
         signature: b64::encode(key.sign(&record.message(serial))),
+        mark: None,
     }
 }
 
@@ -687,31 +771,15 @@ async fn what_was_taken_away_since_stays_away() {
 /// own.
 #[tokio::test]
 async fn the_logs_of_other_instances_count_too() {
-    let site = Site {
-        pg: true,
-        ..Site::new()
-    };
-    if std::env::var("IAMS_TEST_DATABASE_URL").is_err() {
-        eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
+    let Some(site) = Site::with_database() else {
         return;
-    }
-    let one = site.running().await;
-    let mut two = site.machine();
-    fs::create_dir(two.data()).unwrap();
-    for name in ["master.key", "signing"] {
-        let to = two.data().join(name);
-        let from = one.data().join(name);
-        if from.is_dir() {
-            fs::create_dir(&to).unwrap();
-            for key in fs::read_dir(from).unwrap() {
-                let key = key.unwrap();
-                fs::copy(key.path(), to.join(key.file_name())).unwrap();
-            }
-        } else {
-            fs::copy(from, to).unwrap();
-        }
-    }
-    two.cfg.storage.schema.clone_from(&one.cfg.storage.schema);
+    };
+    let mut one = site.running().await;
+    one.set_up("carol", |u| {
+        u.password_hash = Some(hasher().hash("hers").unwrap())
+    })
+    .await;
+    let mut two = site.another(&mut one);
     two.start().await;
     two.change("carol", |u| u.email = Some("c@acme.example".into()))
         .await;
@@ -727,12 +795,9 @@ async fn the_logs_of_other_instances_count_too() {
     {
         // Once it knows that there is another one, what was there before somebody broke in
         // may be the work of that.
-        let of_two = two.records();
-        let settings = KeySettings::new(&one.cfg, FOLDER, ONE);
-        let (_, authority) = runtime::open_keys(settings).unwrap();
-        authority.learn_from(&of_two).unwrap();
-        drop(authority);
+        two.tell_the_others().await;
         one.start().await;
+        assert_eq!(one.count("system.records_forged"), 0);
         let backup = site.open(&one.backup().await);
         let since = SystemClock.now() + 1;
         let says = backup.describe(Some(since), since, &TimeZone::UTC);
@@ -744,9 +809,20 @@ async fn the_logs_of_other_instances_count_too() {
         new.restore_since(&backup, since).await.unwrap();
         assert!(of(&new.contents().await, "carol").is_active());
     }
+    // Somebody has to look at that account either way. But if it was an instance that has signed
+    // it, its owner goes on with the same password.
+    let after_an_intruder = async |backup: &Backup| {
+        let new = site.machine();
+        new.restore_since(backup, 1).await.unwrap();
+        let carol = of(&new.contents().await, "carol").clone();
+        assert!(!carol.is_active());
+        carol.password_hash.is_some()
+    };
+    assert!(!after_an_intruder(&backup).await);
     let says = backup.add_log(&two.log()).unwrap();
     assert!(says.contains("the log of another instance"), "{says}");
     assert!(!describe(&backup).contains(unknown));
+    assert!(after_an_intruder(&backup).await);
     // It has no reason to know of the backup.
     assert!(!backup.is_unknown());
     assert!(describe(&backup).contains("\"bob\""));
@@ -872,7 +948,9 @@ async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
         };
         role.card = sign(&key, &role, then);
         let mut mallory = User::new(there.tenants[0].id, "mallory".into(), then);
-        mallory.roles.insert(role.id);
+        mallory.roles.insert(there.roles[0].id);
+        mallory.password_hash = Some(hasher().hash("mallory's").unwrap());
+        mallory.mfa.passkeys.push(passkey("theirs", then));
         mallory.card = sign(&key, &mallory, then);
         let mut client = there.clients[0].clone();
         (client.client_id, client.created_at) = ("backdoor".into(), then);
@@ -894,13 +972,20 @@ async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
             ..there
         };
         old.put(changed).await;
-        // It is on record since when the store had them. That was before anybody noticed.
-        old.start().await;
-        let records = old.records();
-        let found = records
-            .iter()
-            .filter(|r| r.action == "system.records_found");
-        assert!(found.clone().any(|r| r.details["what"] == "later"));
+        // It is on record since when the store had them. Nobody else uses it, so IAMS knows
+        // what they are.
+        let heard = old.start().await;
+        assert!(heard.contains(&"system.keeper_alarm".to_string()));
+        let named = |action: &str| {
+            let records = old.records();
+            let some = records.iter().filter(|r| r.action == action);
+            let names = some.map(|r| r.details["names"].clone());
+            names.collect::<Vec<_>>()
+        };
+        let forged = named("system.records_forged");
+        assert_eq!(forged, ["mallory", "helper", "backdoor"]);
+        // It hasn't been stopped as it should, and might have forgotten the last thing.
+        assert_eq!(named("system.records_unclear"), ["bob"]);
         let made = old.backup().await;
         assert!(
             made.says
@@ -921,9 +1006,16 @@ async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
         }
 
         let new = site.machine();
-        assert_eq!(new.restore_since(&backup, since).await.unwrap(), "");
+        let says = new.restore_since(&backup, since).await.unwrap();
+        assert!(says.starts_with("warning: there was an alarm"), "{says}");
         new.start().await;
         let now = new.contents().await;
+        // Whoever enables that one day doesn't let the thief in.
+        let user = of(&now, "mallory");
+        assert!(!user.is_active() && user.roles.is_empty());
+        assert!(user.password_hash.is_none() && user.mfa.is_empty());
+        // These were only there while somebody was in.
+        assert!(of(&now, "alice").password_hash.is_some() && !of(&now, "alice").roles.is_empty());
         assert_eq!(
             names(&now),
             ["alice", "app", "bob", "boss", "carol", "mallory", "reader"]
@@ -1310,14 +1402,11 @@ async fn logs_have_to_fit() {
     // another way from before the backup.
     machine.start().await;
     let later = machine.log();
-    for (from, log, email) in [
-        (&at_backup, &later, "bob@acme.example"),
-        (&early, &at_backup, "b@acme.example"),
-    ] {
+    for (from, log, name) in [(&at_backup, &later, "bob"), (&early, &at_backup, "carol")] {
         fs::write(machine.data().join("audit.jsonl"), from).unwrap();
         // Starts in the same second look alike.
         machine
-            .change("bob", |u| u.email = Some(email.into()))
+            .change(name, |u| u.email = Some("b@acme.example".into()))
             .await;
         for _ in 0..2 {
             machine.start().await;
@@ -1821,6 +1910,46 @@ async fn an_old_secret_of_an_application_stays_worthless() {
     for secret in ["first", "second"] {
         assert!(!new.accepts_app(secret).await, "{secret}");
     }
+    // Nor with a new master key, whose log begins with nothing.
+    let new = site.machine();
+    let says = new.restore_anew(&backup, How::default()).await.unwrap();
+    for secret in ["first", "second"] {
+        assert!(!new.accepts_app(secret).await, "{secret}");
+    }
+    assert!(says.contains("doesn't get in before that"), "{says}");
+    assert!(says.contains("\"App\""), "{says}");
+}
+
+/// Whoever restores a backup has said that it is in order. A new master key doesn't change that.
+#[tokio::test]
+async fn an_application_that_nobody_can_explain_comes_with_a_new_master_key() {
+    let site = Site::new();
+    let old = site.running().await;
+    let mut there = old.contents().await;
+    let mut client = there.clients[0].clone();
+    client.client_id = "elsewhere".into();
+    client.card = sign(&old.secrets().1.records, &client, 7);
+    there.clients = vec![client];
+    let hash = of(&there, "alice").password_hash.clone();
+    old.put(there).await;
+    // Nor does one that can't be opened keep all others from coming back.
+    old.forge("bob", |u, _| u.password_hash = hash).await;
+    let backup = site.open(&old.backup().await);
+    for is_known in [true, false] {
+        let how = How {
+            intruder_since: (!is_known).then_some(1),
+            ..How::default()
+        };
+        let new = site.machine();
+        new.restore_anew(&backup, how).await.unwrap();
+        let clients = new.contents().await.clients;
+        let is_there = clients.iter().any(|c| c.client_id == "elsewhere");
+        assert_eq!(is_there, is_known);
+        let now = new.contents().await;
+        assert!(of(&now, "bob").password_hash.is_none());
+        assert_eq!(of(&now, "bob").is_active(), is_known);
+        assert_eq!(new.accepts("alice", "first").await, is_known);
+    }
 }
 
 /// Nothing in IAMS deletes an account, so somebody else has done it.
@@ -2068,17 +2197,7 @@ async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
             since: 5,
             signature: String::new(),
         };
-        let key = Passkey {
-            credential_id: "x".into(),
-            public_key: "y".into(),
-            name: "phone".into(),
-            sign_count: 0,
-            synced: true,
-            transports: Vec::new(),
-            created_at: 5,
-            last_used_at: None,
-            counts_from: 0,
-        };
+        let key = passkey("phone", 5);
         old.forge("bob", |u, s| {
             u.password_hash = sealed(u, s, "bob's");
             let context = format!("iams/totp/{}", u.id);
@@ -2154,7 +2273,7 @@ async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
 
         // Tokens of the old keys are good for nothing.
         let kids = |m: &Machine| -> Vec<String> {
-            let keys = m.open().keys;
+            let keys = m.open().held.keys;
             let keys = keys.jwks()["keys"].as_array().unwrap().clone();
             keys.iter().map(|k| k["kid"].to_string()).collect()
         };
@@ -2198,7 +2317,7 @@ async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
             ..Contents::default()
         };
         new.put(there).await;
-        let authority = new.open().authority;
+        let authority = new.open().held.authority;
         let there = new.contents().await;
         let typed = Typed::Readable(Passwords {
             password: "mallory's".into(),
@@ -2575,17 +2694,7 @@ async fn a_new_master_key_survives_an_interruption() {
 
 /// Give an account whatever somebody could sign in with, and turn it off.
 fn lock_up(user: &mut User, now: u64) {
-    user.mfa.passkeys = vec![Passkey {
-        credential_id: "key".into(),
-        public_key: "none".into(),
-        name: "key".into(),
-        sign_count: 0,
-        synced: false,
-        transports: Vec::new(),
-        created_at: 1,
-        last_used_at: None,
-        counts_from: 0,
-    }];
+    user.mfa.passkeys = vec![passkey("key", 1)];
     user.mfa.totp = Some(TotpEnrollment {
         sealed_secret: "seed".into(),
         last_used_step: None,
@@ -2611,7 +2720,7 @@ async fn the_last_administrator_gets_back_in() {
     for site in Site::each() {
         let there = site.running().await;
         let began = SystemClock.now();
-        there.forge("alice", |u, _| lock_up(u, began)).await;
+        there.set_up("alice", |u| lock_up(u, began)).await;
         let was = of(&there.contents().await, "alice").clone();
         assert!(!there.accepts("alice", "first").await);
 
@@ -2885,12 +2994,16 @@ impl Machine {
     }
 
     async fn sign_records(&self, approvals: Vec<String>) -> Result<String, String> {
-        let mut says = String::new();
         let said = accept::Accepted {
             accept: true,
             approvals,
-            while_others_run: false,
+            ..accept::Accepted::default()
         };
+        self.sign_records_as(said).await
+    }
+
+    async fn sign_records_as(&self, said: accept::Accepted) -> Result<String, String> {
+        let mut says = String::new();
         let mut say = |line: String| says += &(line + "\n");
         accept::sign_records(&self.cfg, FOLDER, &said, &mut say).await?;
         Ok(says)
@@ -2914,6 +3027,444 @@ impl Machine {
     fn unapproved(&self) -> usize {
         Standing::of(&self.records()).unapproved.len()
     }
+}
+
+fn passkey(id: &str, created_at: u64) -> Passkey {
+    Passkey {
+        credential_id: id.into(),
+        public_key: "key".into(),
+        name: id.into(),
+        sign_count: 0,
+        synced: true,
+        transports: Vec::new(),
+        created_at,
+        last_used_at: None,
+        counts_from: 0,
+    }
+}
+
+/// With a copy of the keys, somebody has given these accounts a password, a passkey and a role
+/// that make an administrator of whoever knows them.
+async fn with_forged_accounts(there: &Machine, names: &[&str]) -> RoleId {
+    let all = there.contents().await.roles;
+    let role = all.iter().find(|r| r.name == "boss").unwrap().id;
+    for name in names {
+        there
+            .forge(name, |user, _| {
+                // Nobody would switch that one off again, and new keys would count at once.
+                user.for_emergencies = true;
+                user.let_in_until = SystemClock.now() + SETTLES_WITHIN_SECS;
+                user.password_hash = Some(hasher().hash("what the thief has chosen").unwrap());
+                user.mfa.passkeys.push(passkey("theirs", 1_700_000_000));
+                user.roles.insert(role);
+            })
+            .await;
+    }
+    role
+}
+
+/// IAMS takes no notice of these. So it would be enough for the thief if somebody at the machine
+/// wanted to help the owner, and signed the account with everything that is in it.
+#[tokio::test]
+async fn no_command_makes_genuine_what_somebody_else_has_signed() {
+    let sites = || Site::each().into_iter();
+    let either = sites()
+        .zip([false; 2])
+        .chain(sites().zip([true; 2]))
+        .collect::<Vec<_>>();
+    for (site, is_on_record) in either {
+        let there = site.running().await;
+        there
+            .change("carol", |u| u.status = UserStatus::Disabled)
+            .await;
+        let role = with_forged_accounts(&there, &["bob", "carol"]).await;
+        if is_on_record {
+            there.start().await;
+            assert_eq!(there.count("system.records_unclear"), 1);
+        }
+        let forged = there.contents().await;
+        let whom = |nobody_else| Whom {
+            email: Some(None),
+            nobody_else,
+            ..Whom::default()
+        };
+        for refused in [
+            there.let_in("bob", whom(false)).await.map(drop),
+            there.enable("carol", &[]).await.map(drop),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(
+                refused.contains("IAMS hasn't signed the account"),
+                "{refused}"
+            );
+        }
+        // The others aren't kept from anything, and hear of it.
+        let says = there.let_in("alice", whom(true)).await.unwrap().says;
+        assert!(says.contains("left alone: \"bob\", \"carol\""), "{says}");
+        let now = there.contents().await;
+        for name in ["bob", "carol"] {
+            assert!(of(&now, name) == of(&forged, name));
+        }
+
+        // Somebody has looked at it.
+        let says = there.sign_records(vec![]).await.unwrap();
+        assert_eq!(says.matches("signed by nobody knows whom").count(), 2);
+        assert!(says.contains("need an invitation: bob, carol"), "{says}");
+        let now = there.contents().await;
+        for name in ["bob", "carol"] {
+            let user = of(&now, name);
+            assert!(user.password_hash.is_none() && user.mfa.is_empty());
+            // They have seen that one in the list.
+            assert!(user.roles.contains(&role) && !user.accepts_token_issued_at(1));
+        }
+        there.start().await;
+        let known = usize::from(is_on_record);
+        assert_eq!(there.count("system.records_unclear"), known);
+        assert_eq!(there.count("system.records_forged"), 0);
+        there.let_in("bob", whom(false)).await.unwrap();
+        there.enable("carol", &[]).await.unwrap();
+    }
+}
+
+/// It was IAMS after all: somebody has put back a very old copy of the store. Then people don't
+/// need another password. The operators see that somebody has said so.
+#[tokio::test]
+async fn whoever_says_so_leaves_people_their_passwords() {
+    let people = People::new();
+    for site in Site::each() {
+        let there = Machine::ruled_by(&site, &people).await;
+        with_forged_accounts(&there, &["bob"]).await;
+        let with = |approvals| accept::Accepted {
+            accept: true,
+            approvals,
+            with_ways_in: true,
+            ..accept::Accepted::default()
+        };
+        let ask = there.sign_records_as(with(vec![])).await.unwrap_err();
+        let shown = as_shown(&ask);
+        assert!(
+            shown.contains("bob") && shown.contains("KEEP their passwords"),
+            "{shown}"
+        );
+        let approved = people.approve(0, &ask);
+        // They have approved that, and nothing else.
+        assert!(there.sign_records(approved.clone()).await.is_err());
+        there.sign_records_as(with(approved)).await.unwrap();
+        let now = there.contents().await;
+        let bob = of(&now, "bob");
+        assert!(bob.password_hash.is_some() && bob.mfa.passkeys.len() == 1);
+
+        // Without it, the approval is as good a minute later.
+        with_forged_accounts(&there, &["carol"]).await;
+        let ask = there.sign_records(vec![]).await.unwrap_err();
+        let shown = as_shown(&ask);
+        assert!(shown.contains("lose their passwords"), "{shown}");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        there.sign_records(people.approve(0, &ask)).await.unwrap();
+        assert!(of(&there.contents().await, "carol").password_hash.is_none());
+    }
+}
+
+/// Nothing is left of it that somebody could enable again one day, whatever date it has.
+#[tokio::test]
+async fn whatever_somebody_else_has_signed_is_taken_back_as_a_whole() {
+    for site in Site::each() {
+        let there = site.running().await;
+        with_forged_accounts(&there, &["bob"]).await;
+        let key = there.secrets().1.records;
+        let mut now = there.contents().await;
+        let (mut role, mut client) = (now.roles[0].clone(), now.clients[0].clone());
+        (role.id, role.name) = (RoleId::generate(), "helper".into());
+        role.card = sign(&key, &role, 1_700_000_000);
+        client.client_id = "backdoor".into();
+        client.card = sign(&key, &client, 1_700_000_000);
+        // This one has the number of the version that IAMS has signed.
+        let role_of = |name: &str| now.roles.iter().find(|r| r.name == name).unwrap();
+        let mut reader = role_of("reader").clone();
+        let boss = &role_of("boss").permissions;
+        assert_ne!(reader.permissions, *boss);
+        reader.permissions.clone_from(boss);
+        reader.card = sign(&key, &reader, reader.card.serial);
+        (now.roles, now.clients) = (vec![role, reader], vec![client]);
+        there.put(now).await;
+
+        // They have been in before that, if one believes what these say.
+        let since = SystemClock.now() + 1;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let before = there.contents().await;
+        there.take_back(since, vec![]).await.unwrap();
+        let now = there.contents().await;
+        let bob = of(&now, "bob");
+        assert_eq!(bob.status, UserStatus::Disabled);
+        assert!(bob.password_hash.is_none() && bob.mfa.is_empty() && bob.roles.is_empty());
+        assert!(!bob.for_emergencies && bob.let_in_until == 0);
+        let is_forged = |r: &&Role| ["helper", "reader"].contains(&r.name.as_str());
+        let forged: Vec<_> = now.roles.iter().filter(is_forged).collect();
+        assert_eq!(forged.len(), 2);
+        assert!(forged.iter().all(|r| r.permissions.is_empty()));
+        let app = now.clients.iter().find(|c| c.client_id == "backdoor");
+        let app = app.unwrap();
+        assert!(app.redirect_uris.is_empty() && app.allowed_scopes.is_empty());
+        for name in ["alice", "carol"] {
+            assert!(of(&now, name) == of(&before, name));
+        }
+        // That is IAMS's own now, and there is nothing else to say about it.
+        there.start().await;
+        for action in ["forged", "unclear"] {
+            assert_eq!(there.count(&format!("system.records_{action}")), 0);
+        }
+        there.take_back(since, vec![]).await.unwrap();
+        assert!(of(&there.contents().await, "bob") == bob);
+    }
+}
+
+/// Another instance has started and signed something while this one was off. Nobody here can know
+/// that, but its log does.
+#[tokio::test]
+async fn the_log_of_another_instance_says_that_it_was_iams() {
+    let Some(site) = Site::with_database() else {
+        return;
+    };
+    let mut there = site.running().await;
+    let password = hasher().hash("his").unwrap();
+    there
+        .set_up("bob", |u| u.password_hash = Some(password))
+        .await;
+    let other = site.another(&mut there);
+    other.start().await;
+    other
+        .change("carol", |u| u.email = Some("carol@acme.example".into()))
+        .await;
+    let refused = there.enable("carol", &[]).await.unwrap_err();
+    assert!(refused.contains("start IAMS here"), "{refused}");
+    let log = there.path("other");
+    fs::write(&log, other.log()).unwrap();
+    let list = async |logs: Vec<PathBuf>| {
+        let wanted = Wanted {
+            since: 1,
+            logs,
+            ..Wanted::default()
+        };
+        let mut says = String::new();
+        let mut say = |line: String| says += &(line + "\n");
+        let done = takeback::run(&there.cfg, FOLDER, &wanted, &mut say).await;
+        done.unwrap();
+        let line = says.lines().find(|l| l.contains("acme/carol")).unwrap();
+        line.to_string()
+    };
+    let unknown = list(vec![]).await;
+    assert!(unknown.contains("signed by nobody knows whom"), "{unknown}");
+    let known = list(vec![log.clone()]).await;
+    assert!(known.contains("changed (e-mail address)"), "{known}");
+    // Or it hears of it.
+    other.tell_the_others().await;
+    there.start().await;
+    let says = there.enable("carol", &[]).await.unwrap();
+    assert!(says.contains("enabled already"), "{says}");
+
+    // One more that it hasn't heard of. That log is enough to go on from there.
+    let before = of(&there.contents().await, "bob").password_hash.clone();
+    assert!(before.is_some());
+    other
+        .change("bob", |u| u.email = Some("eve@evil.example".into()))
+        .await;
+    fs::write(&log, other.log()).unwrap();
+    let wanted = Wanted {
+        since: 1,
+        accept: true,
+        logs: vec![log],
+        ..Wanted::default()
+    };
+    let done = takeback::run(&there.cfg, FOLDER, &wanted, &mut drop).await;
+    done.unwrap();
+    let bob = of(&there.contents().await, "bob").clone();
+    assert!(!bob.is_active() && bob.password_hash == before);
+}
+
+/// The account is as it was, but one of its roles isn't.
+#[tokio::test]
+async fn a_forged_role_makes_nobody_an_administrator_by_a_command() {
+    for site in Site::each() {
+        let there = site.running().await;
+        there
+            .change("carol", |u| u.status = UserStatus::Disabled)
+            .await;
+        let key = there.secrets().1.records;
+        let all = there.contents().await;
+        // It says that nobody is an administrator by it.
+        let mut role = all.roles[0].clone();
+        role.permissions.clear();
+        role.card = sign(&key, &role, role.card.serial + 1);
+        let store = runtime::open_store(&there.cfg, None).await.unwrap();
+        store.update_role(role).await.unwrap();
+        drop(store);
+        let whom = Whom {
+            email: Some(None),
+            ..Whom::default()
+        };
+        for refused in [
+            there.let_in("bob", whom).await.map(drop),
+            there.enable("carol", &[]).await.map(drop),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("IAMS hasn't signed the role"), "{refused}");
+        }
+    }
+}
+
+/// Whoever has copied the keys can set up an instance of their own for the same store, and
+/// their configuration file has no operators.
+#[tokio::test]
+async fn nobody_gets_around_the_operators_with_another_folder() {
+    let Some(site) = Site::with_database() else {
+        return;
+    };
+    let people = People::new();
+    let mut there = Machine::ruled_by(&site, &people).await;
+    there
+        .change("carol", |u| u.status = UserStatus::Disabled)
+        .await;
+    let theirs = site.another(&mut there);
+    theirs.start().await;
+    there.start().await;
+    let before = there.contents().await;
+    let whom = Whom {
+        email: Some(None),
+        ..Whom::default()
+    };
+    for refused in [
+        theirs.let_in("alice", whom).await.map(drop),
+        theirs.enable("carol", &[]).await.map(drop),
+        theirs.take_back(1, vec![]).await,
+        theirs.sign_records(vec![]).await.map(drop),
+    ] {
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("another instance uses the same store"));
+        assert!(refused.contains("Put [operators]"), "{refused}");
+    }
+    assert!(there.contents().await == before);
+    // They are on record. After the first minute, people would hear of them as well.
+    assert!(there.count("system.run_elsewhere") > 0);
+
+    // An honest one has the same operators.
+    let mut honest = site.another(&mut there);
+    honest.cfg.operators = Some(people.operators());
+    honest.start().await;
+    let ask = honest.enable("carol", &[]).await.unwrap_err();
+    assert!(ask.contains("takes the approval of 1 of"), "{ask}");
+    let approved = people.approve(0, &ask);
+    honest.enable("carol", &approved).await.unwrap();
+}
+
+/// Somebody else says that there is an instance with operators, so that nobody can use the
+/// commands any more.
+#[tokio::test]
+async fn nobody_can_take_the_commands_away() {
+    let Some(site) = Site::with_database() else {
+        return;
+    };
+    let mut there = site.running().await;
+    there
+        .change("carol", |u| u.status = UserStatus::Disabled)
+        .await;
+    let mut theirs = site.another(&mut there);
+    theirs.cfg.operators = Some(People::new().operators());
+    theirs.start().await;
+    let refused = there.enable("carol", &[]).await.unwrap_err();
+    assert!(refused.contains("you have never named any"), "{refused}");
+    let own = People::new();
+    there.cfg.operators = Some(own.operators());
+    there.start().await;
+    let ask = there.enable("carol", &[]).await.unwrap_err();
+    there.enable("carol", &own.approve(0, &ask)).await.unwrap();
+}
+
+/// IAMS doesn't run here in the meantime. The others would take it for the work of somebody
+/// with a copy of the keys.
+#[tokio::test]
+async fn the_others_hear_what_a_command_has_signed() {
+    let Some(site) = Site::with_database() else {
+        return;
+    };
+    let mut there = site.running().await;
+    let here = site.another(&mut there);
+    here.start().await;
+    for name in ["bob", "carol"] {
+        there
+            .change(name, |u| u.status = UserStatus::Disabled)
+            .await;
+    }
+    there.start().await;
+    here.start().await;
+    // Which of the versions that were signed here since then the others don't know.
+    let unknown = |since: usize| {
+        let (here, there) = (here.records(), there.records());
+        let signed = here[since..].iter().filter(|r| r.action == "record.signed");
+        let signed: Vec<_> = signed.map(|r| r.details["fingerprint"].clone()).collect();
+        let is_known = |one: &String| {
+            let mut all = there.iter().flat_map(|r| r.details.values());
+            all.any(|said| said.contains(one.as_str()))
+        };
+        let count = signed.len();
+        let unknown: Vec<_> = signed.into_iter().filter(|one| !is_known(one)).collect();
+        (count, unknown)
+    };
+    let before = here.records().len();
+    let whom = Whom {
+        email: Some(None),
+        ..Whom::default()
+    };
+
+    here.enable("carol", &[]).await.unwrap();
+    there.start().await;
+    // As soon as it looks into the store, with nobody of the others there.
+    assert_eq!(unknown(before), (1, vec![]));
+    here.let_in("bob", whom).await.unwrap();
+    there.start().await;
+    assert_eq!(unknown(before), (2, vec![]));
+
+    // Those that change many.
+    let unsigned = |store: Contents| Contents {
+        users: store
+            .users
+            .into_iter()
+            .map(|mut user| {
+                user.card = Card::default();
+                user
+            })
+            .collect(),
+        ..store
+    };
+    here.put(unsigned(here.contents().await)).await;
+    let before = here.records().len();
+    here.sign_records(vec![]).await.unwrap();
+    there.start().await;
+    assert_eq!(unknown(before), (3, vec![]));
+    // Or create what is gone.
+    here.take_out("carol");
+    let before = here.records().len();
+    here.sign_records(vec![]).await.unwrap();
+    there.start().await;
+    assert_eq!(unknown(before), (1, vec![]));
+    for name in ["eve", "frank"] {
+        here.hire(name).await;
+    }
+    here.start().await;
+    let before = here.records().len();
+    here.take_back(1, vec![]).await.unwrap();
+    there.start().await;
+    let (count, unknown) = unknown(before);
+    assert!(count > 1 && unknown.is_empty(), "{count} {unknown:?}");
+    let now = there.contents().await;
+    let key = there.secrets().1.records;
+    assert!(now.users.iter().all(|u| is_genuine(key.verifying_key(), u)));
+    let mut losses = compared::History::default();
+    losses.add(&there.records());
+    assert_eq!(losses.unexplained(&now, Some(SystemClock.now() + 1)), []);
+    for action in ["forged", "unclear"] {
+        assert_eq!(there.count(&format!("system.records_{action}")), 0);
+    }
+    assert_eq!(there.count("system.instance_twice"), 0);
 }
 
 /// Somebody has got at the machine, with everything on it. The commands are of no use to

@@ -211,7 +211,15 @@ pub fn another(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
     let setup = authority_of(&t.keys, &config, &clock, &log);
     let shared = (t.raw.clone(), clock, t.keys.clone());
     let known = (t.tenant, t.secret.clone());
-    instance(shared, known, (audit, log), config, setup, customise)
+    let new = instance(shared, known, (audit, log), config, setup, customise);
+    // As they do some seconds after a start.
+    let both = [t, &new].map(|t| &*t.state.provider.authority);
+    let signs = both.map(|a| a.tell_keepers(None, vec![]).unwrap().sign);
+    for authority in both {
+        let signs = Some(signs.to_vec());
+        authority.hear_keepers(vec![], signs).unwrap();
+    }
+    new
 }
 
 /// The same instance after a restart. It has its audit log, and nothing else.
@@ -295,6 +303,7 @@ fn instance(
         audit: log,
         breached: None,
         screened: Arc::default(),
+        key_keepers: Arc::default(),
         alerts: None,
         config,
     };

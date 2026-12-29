@@ -12,8 +12,12 @@ use std::fmt;
 use iams_core::model::{OAuthClient, Role, User};
 use iams_core::{Contents, Store, StoreError, UserId};
 use iams_crypto::VerifyingKey;
-use iams_oidc::authority::records::{Record, is_genuine};
-use iams_oidc::authority::{Authority, Proof, Refusal};
+use iams_oidc::authority::aftermath::take_ways_in;
+pub use iams_oidc::authority::records::Record;
+use iams_oidc::authority::records::is_genuine;
+use iams_oidc::authority::{Authority, LocalAuthority, Proof, Refusal};
+
+use crate::others::Teller;
 
 /// Attempts to save an account that somebody else is changing, too.
 const TRIES: usize = 8;
@@ -27,6 +31,9 @@ pub enum SignError {
     /// The authority.
     #[error("cannot sign: {0}")]
     Refused(#[from] Refusal),
+    /// Other instances would take it for the work of somebody else.
+    #[error("{0}")]
+    Untold(String),
 }
 
 /// All that is in the store, one after the other.
@@ -67,7 +74,23 @@ pub async fn is_of_another_key(raw: &dyn Store, key: &VerifyingKey) -> Result<bo
     Ok(is_signed)
 }
 
-/// Records without a valid signature.
+/// Fails if nobody knows who has signed this version. What a command changes is genuine from then
+/// on, with everything that is in it.
+pub fn is_ours(keeper: &LocalAuthority, record: &impl Record) -> Result<(), String> {
+    if keeper.has_made(record) {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was changed: IAMS hasn't signed the {} {:?} as the store has it, or doesn't know \
+         of that. Somebody with a copy of the master key may have, with a password or a role that \
+         they have chosen. `iams sign-records` shows it. If another instance has signed it, start \
+         IAMS here, and run this again a minute later",
+        record.describe().0,
+        record.called(),
+    ))
+}
+
+/// Records without a valid signature, or with one that IAMS hasn't made.
 #[derive(Debug, Default)]
 pub struct Unsigned {
     /// Accounts.
@@ -92,20 +115,43 @@ impl fmt::Display for Unsigned {
 
 impl Unsigned {
     /// Look through the whole store, which must not be a guarded one. Also
-    /// says how many records are genuine.
-    pub async fn find(raw: &dyn Store, key: &VerifyingKey) -> Result<(Self, usize), StoreError> {
-        fn sift<R: Record>(key: &VerifyingKey, all: Vec<R>, unsigned: &mut Vec<R>) -> usize {
-            let (genuine, mut other): (Vec<R>, Vec<R>) =
-                all.into_iter().partition(|r| is_genuine(key, r));
+    /// says how many records are genuine. With a `keeper`, what was signed with a copy of the
+    /// keys isn't.
+    pub async fn find(
+        raw: &dyn Store,
+        key: &VerifyingKey,
+        keeper: Option<&LocalAuthority>,
+    ) -> Result<(Self, usize), StoreError> {
+        fn sift<R: Record>(
+            (key, keeper): (&VerifyingKey, Option<&LocalAuthority>),
+            all: Vec<R>,
+            unsigned: &mut Vec<R>,
+        ) -> usize {
+            let is_ours = |r: &R| is_genuine(key, r) && keeper.is_none_or(|k| k.has_made(r));
+            let (genuine, mut other): (Vec<R>, Vec<R>) = all.into_iter().partition(is_ours);
             unsigned.append(&mut other);
             genuine.len()
         }
         let all = everything(raw).await?;
         let mut found = Self::default();
-        let genuine = sift(key, all.roles, &mut found.roles)
-            + sift(key, all.users, &mut found.users)
-            + sift(key, all.clients, &mut found.clients);
+        let by = (key, keeper);
+        let genuine = sift(by, all.roles, &mut found.roles)
+            + sift(by, all.users, &mut found.users)
+            + sift(by, all.clients, &mut found.clients);
         Ok((found, genuine))
+    }
+
+    /// The accounts that somebody else has signed: the signature is good, but IAMS hasn't made
+    /// it.
+    pub fn of_somebody_else(&self, key: &VerifyingKey) -> Vec<&str> {
+        let theirs = self.users.iter().filter(|user| is_genuine(key, *user));
+        theirs.map(|user| user.username.as_str()).collect()
+    }
+
+    /// Take everything from these that somebody could sign in with, as it may be theirs.
+    pub fn take_ways_in(&mut self, key: &VerifyingKey, now: u64) {
+        let theirs = self.users.iter_mut().filter(|user| is_genuine(key, *user));
+        theirs.for_each(|user| take_ways_in(user, now));
     }
 
     /// Whether there are none.
@@ -118,11 +164,13 @@ impl Unsigned {
         self,
         raw: &dyn Store,
         authority: &dyn Authority,
+        teller: &mut Teller<'_>,
         now: u64,
     ) -> Result<(), SignError> {
         for role in self.roles {
-            raw.update_role(authority.sign_role(role, Proof::Setup)?)
-                .await?;
+            let signed = authority.sign_role(role, Proof::Setup)?;
+            teller.in_time().await.map_err(SignError::Untold)?;
+            raw.update_role(signed).await?;
         }
         for mut user in self.users {
             // Nobody can tell when it was last used, as that was signed with the
@@ -143,6 +191,7 @@ impl Unsigned {
                 }
                 signed => signed?,
             };
+            teller.in_time().await.map_err(SignError::Untold)?;
             raw.update_user(*signed).await?;
         }
         for client in self.clients {
@@ -155,9 +204,10 @@ impl Unsigned {
                 }
                 Err(e) => return Err(e.into()),
             };
+            teller.in_time().await.map_err(SignError::Untold)?;
             raw.update_client(signed).await?;
         }
-        Ok(())
+        teller.all().await.map_err(SignError::Untold)
     }
 }
 
