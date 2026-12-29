@@ -43,6 +43,7 @@ impl Scenario<'_> {
         assert!(!bad.wait().unwrap().success());
         let (child, start) = self.worker(pin);
         let mut worker = start.unwrap();
+        assert!(worker.observe(*random::bytes()).unwrap().is_none());
         let status = worker.status().unwrap();
         let last = self.plan.lease.history.last().unwrap();
         assert!(status.lease_current && status.epoch == last.certificate.transition.to.epoch);

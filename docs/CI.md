@@ -48,7 +48,9 @@ reuse via the split relay and a client that never asks for revocation.
 An additional test stops the JWT signer, restarts a pending journal and
 requires a signed termination using the confined recovery worker. The
 coverage driver exercises the same four conditions and instruments a
-second session for concurrent delivery.
+second session for concurrent delivery. It also checks the real issuer
+status command with both worker signatures and rejects changed challenges,
+a stale publication and a grant profile used with an issuer proof.
 Isolated personal OIDC and administrative grant installations share a
 machine during testing. These tests establish no multi-host availability.
 

@@ -59,6 +59,11 @@ impl Control {
     pub fn status(&mut self) -> io::Result<Status> {
         self.query(Command::Status)
     }
+    /// Only an online issuer can prove the independent signing and
+    /// ordering keys are live. No token can be obtained with this command.
+    pub fn observe(&mut self, nonce: Digest) -> io::Result<Option<Proof>> {
+        self.query(Command::Observe(nonce))
+    }
     pub fn propose_end(&mut self, family: Digest, id: [u8; 16]) -> io::Result<Option<end::Draft>> {
         self.query(Command::ProposeEnd(family, id))
     }

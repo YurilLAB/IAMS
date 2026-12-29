@@ -21,6 +21,7 @@ use crate::{
             process::{Database, drive},
             rights::Issuer,
         },
+        readiness::{Observation, Proof},
         signing,
         wire::{MAX, Wire, channels, invalid},
     },
@@ -168,6 +169,7 @@ struct Counts {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Status,
+    Observe(Digest),
     ProposeEnd(Digest, [u8; 16]),
     RecordedEnd(Digest),
     End(Box<end::Request>, Vec<Vote>),
@@ -179,11 +181,58 @@ enum Work {
     Release(Box<Evidence>, Vec<Vote>, Option<Bodies>),
 }
 
+struct Online<'a> {
+    signer: &'a signing::Channel,
+    holds: &'a family::Gate,
+    plan: &'a Plan,
+    serial: parking_lot::Mutex<()>,
+}
+impl Online<'_> {
+    fn observe(
+        &self,
+        rt: &tokio::runtime::Handle,
+        order: &Termination<'_>,
+        nonce: Digest,
+    ) -> Option<Proof> {
+        // Never interleave health traffic with a reservation or wait in
+        // a queue for a probe. Database locks do not cross IPC exchanges.
+        let _guard = self.serial.try_lock()?;
+        let window = &order.permit.window;
+        let now = SystemClock.now();
+        if !window.contains(&now) {
+            return None;
+        }
+        let observation =
+            Observation::issuer(&order.view.domain, self.plan.root, nonce, now, window.end)?;
+        let signature = self.signer.observe_issuer(&observation)?;
+        let tx = rt
+            .block_on(
+                order
+                    .permit
+                    .current(order.pool, &order.view, window.clone()),
+            )
+            .ok()??;
+        rt.block_on(tx.commit()).ok()?;
+        if !self.holds.ready() {
+            return None;
+        }
+        Proof::complete(
+            observation,
+            self.plan.startup,
+            self.plan.signer.clone(),
+            signature,
+            order.key,
+            SystemClock.now(),
+        )
+    }
+}
+
 fn control(
     mut line: Wire,
     counts: &Counts,
     order: &Termination<'_>,
     rt: &tokio::runtime::Handle,
+    online: Option<&Online<'_>>,
 ) -> io::Result<()> {
     while let Some(command) = line.accept(MAX)? {
         match command {
@@ -197,6 +246,10 @@ fn control(
                 },
                 512,
             )?,
+            Command::Observe(nonce) => {
+                let proof = online.and_then(|live| live.observe(rt, order, nonce));
+                line.send(&proof, 4096)?;
+            }
             Command::ProposeEnd(family, id) => {
                 let result = rt
                     .block_on(order.propose_end(family, id))
@@ -228,8 +281,13 @@ fn serve(
     mut work: Wire,
     order: &TokenOrder<'_>,
     counts: &Counts,
+    online: &Online<'_>,
 ) -> io::Result<()> {
     while let Some(message) = work.accept::<Work>(MAX)? {
+        let _guard = online
+            .serial
+            .try_lock_for(std::time::Duration::from_secs(1))
+            .ok_or_else(invalid)?;
         let (sent, success) = match message {
             Work::Prepare(factors) => {
                 let proof = rt
@@ -280,7 +338,9 @@ pub fn recover(key: &Path, pin: &str) -> io::Result<()> {
         .block_on(plan.termination(&pool, &key, pin))
         .ok_or_else(invalid)?;
     line.send(&true, 5)?;
-    drive(&runtime, |rt| control(line, &Counts::default(), &end, rt))
+    drive(&runtime, |rt| {
+        control(line, &Counts::default(), &end, rt, None)
+    })
 }
 
 pub fn run(key: &Path, pin: &str) -> io::Result<()> {
@@ -335,6 +395,12 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
         &holds,
     )
     .online(&end.permit);
+    let online = Online {
+        signer: &signer,
+        holds: &holds,
+        plan: &plan,
+        serial: parking_lot::Mutex::new(()),
+    };
     let counts = Counts::default();
     supervisor.send(&true, 5)?;
     // Keep the I/O driver alive through the last control transaction.
@@ -342,11 +408,11 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     drive(&runtime, |rt| {
         std::thread::scope(|scope| {
             let monitor = scope.spawn(|| {
-                let result = control(supervisor, &counts, &end, rt);
+                let result = control(supervisor, &counts, &end, rt, Some(&online));
                 let _ = stop_work.shutdown(std::net::Shutdown::Both);
                 result
             });
-            let result = serve(rt, work, &order, &counts);
+            let result = serve(rt, work, &order, &counts, &online);
             let _ = stop_control.shutdown(std::net::Shutdown::Both);
             monitor.join().map_err(|_| invalid())??;
             result

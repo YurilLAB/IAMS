@@ -12,7 +12,7 @@ LOCAL = SCANNER | {"scanner-process", "password-js", "scim-lifecycle", "five-vot
 QUORUM = {
     "five-voters", "pg-ordering", "pg-live-grants", "pg-issuer",
     "pg-replay-code", "pg-replay-refresh", "pg-replay-client", "pg-replay-reconcile",
-    "pg-evidence-session", "pg-grant-publication",
+    "pg-evidence-session", "pg-grant-publication", "pg-issuer-readiness",
 }
 STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "pg-migrations"}
 LANDLOCK = {"landlock-files", "landlock-tcp"}

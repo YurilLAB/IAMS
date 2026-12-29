@@ -134,8 +134,8 @@ enum Command {
         /// Independently retained pin of the expected domain, including the epoch.
         #[arg(long, requires = "root", allow_hyphen_values = true)]
         domain: Option<String>,
-        /// Fresh challenge for the membership lease or a supervised grant
-        /// readiness proof supplied on stdin with a grant profile (-c).
+        /// Fresh challenge for the membership lease or a supervised
+        /// readiness proof on stdin with a grant or issuer profile (-c).
         #[arg(long, allow_hyphen_values = true)]
         challenge: Option<String>,
     },
@@ -1118,14 +1118,20 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         } => {
             #[cfg(target_os = "linux")]
             {
-                use iams_server::porter::grant::process::Profile;
+                use iams_server::operators::quorum::readiness::Profile;
                 const INVALID: &str = "grant readiness proof rejected";
                 let profile = Profile::load(&config.ok_or(INVALID)?).map_err(|_| INVALID)?;
+                let scope = profile.scope();
+                let rejected = if profile.issuer() {
+                    "issuer readiness proof rejected"
+                } else {
+                    INVALID
+                };
                 let (epoch, until) = profile
                     .inspect(std::io::stdin().lock(), &_challenge, &SystemClock)
-                    .ok_or(INVALID)?;
+                    .ok_or(rejected)?;
                 println!(
-                    "scope=role_grant signer_and_orderer_verified=true active_epoch={epoch} eligible_voters=5 threshold=3 proof_until={until} reachability=unknown service_wide_enforcement=false"
+                    "scope={scope} signer_and_orderer_verified=true active_epoch={epoch} eligible_voters=5 threshold=3 proof_until={until} reachability=unknown service_wide_enforcement=false"
                 );
                 Ok(())
             }
@@ -1138,9 +1144,10 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::QuorumStatus { config, .. } => {
             let config = config.unwrap_or_else(|| "iams.toml".into());
             #[cfg(target_os = "linux")]
-            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+            if let Ok(profile) = iams_server::operators::quorum::readiness::Profile::load(&config) {
+                let scope = profile.scope();
                 println!(
-                    "scope=role_grant profile_configured=true live_proof=false active_epoch=unknown eligible_voters=unknown scanner_required=true service_wide_enforcement=false"
+                    "scope={scope} profile_configured=true live_proof=false active_epoch=unknown eligible_voters=unknown scanner_required=true service_wide_enforcement=false"
                 );
                 return Ok(());
             }
@@ -1154,9 +1161,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         }
         Command::CheckConfig { config } => {
             #[cfg(target_os = "linux")]
-            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+            if let Ok(profile) = iams_server::operators::quorum::readiness::Profile::load(&config) {
+                let kind = if profile.issuer() {
+                    "OIDC issuer"
+                } else {
+                    "grant"
+                };
                 println!(
-                    "valid supervised grant profile, requires an independent launcher and live proofs"
+                    "valid supervised {kind} profile, requires an independent launcher and live proofs"
                 );
                 return Ok(());
             }

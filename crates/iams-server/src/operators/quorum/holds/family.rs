@@ -99,6 +99,7 @@ impl Confirmation {
 struct Check {
     scope: Digest,
     family: Option<Digest>,
+    live: bool,
     nonce: [u8; 16],
 }
 
@@ -116,7 +117,15 @@ impl Gate {
         };
         gate.query(None)?.then_some(gate).ok_or_else(invalid)
     }
+    pub(crate) fn ready(&self) -> bool {
+        self.probe(None, true).unwrap_or(false)
+    }
+
     fn query(&self, family: Option<Digest>) -> io::Result<bool> {
+        self.probe(family, false)
+    }
+
+    fn probe(&self, family: Option<Digest>, live: bool) -> io::Result<bool> {
         if family == Some([0; 32]) {
             return Ok(false);
         }
@@ -128,6 +137,7 @@ impl Gate {
             &Check {
                 scope: self.scope,
                 family,
+                live,
                 nonce,
             },
             512,
@@ -292,12 +302,16 @@ fn deny(log: &Holds, scope: Digest, family: Digest) -> io::Result<Digest> {
 
 fn check(mut wire: Wire, log: &Holds, scope: Digest, connected: &AtomicBool) -> io::Result<()> {
     while let Some(req) = wire.accept::<Check>(512)? {
-        if req.scope != scope || req.family == Some([0; 32]) {
+        if req.scope != scope || req.family == Some([0; 32]) || (req.live && req.family.is_some()) {
             return Err(invalid());
         }
-        let clear = req
-            .family
-            .is_none_or(|f| connected.load(Ordering::Acquire) && !log.refuses(session(scope, f)));
+        let clear = match req.family {
+            Some(f) => connected.load(Ordering::Acquire) && !log.refuses(session(scope, f)),
+            // The writer connects before the incident reporter. A launch
+            // handshake alone must never attest that the reporter is ready.
+            None if req.live => connected.load(Ordering::Acquire) && log.0.lock().healthy,
+            None => true,
+        };
         wire.send(&(req.nonce, clear), 96)?;
     }
     Ok(())
@@ -410,6 +424,30 @@ mod tests {
         }
     }
     #[test]
+    fn open_is_distinct_from_a_live_journal_with_a_reporter() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let log = Holds::open(file.reopen().unwrap(), [0; 32]).unwrap();
+        let connected = AtomicBool::new(false);
+        let (local, remote) = UnixStream::pair().unwrap();
+        let gate = Gate {
+            scope: [9; 32],
+            line: Mutex::new(Some(Wire::new(local).unwrap())),
+        };
+        std::thread::scope(|scope| {
+            let listener =
+                scope.spawn(|| check(Wire::new(remote).unwrap(), &log, [9; 32], &connected));
+            assert!(gate.query(None).unwrap());
+            assert!(!gate.ready());
+            connected.store(true, Ordering::Release);
+            assert!(gate.ready());
+            log.0.lock().healthy = false;
+            assert!(!gate.ready());
+            drop(gate);
+            listener.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
     fn read_channels_cannot_request_a_hold_or_switch_installations() {
         let dir = tempfile::NamedTempFile::new().unwrap();
         let log = Holds::open(dir.reopen().unwrap(), [0; 32]).unwrap();
@@ -423,6 +461,7 @@ mod tests {
                             scope: [2; 32],
                             nonce: [3; 16],
                             family: Some([4; 32]),
+                            live: false,
                         },
                         512,
                     )

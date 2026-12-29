@@ -108,6 +108,44 @@ A plan accepted at launch cannot keep working against a rolled back startup
 record or a shorter database lease. The register and database administrator
 remain trusted for ordering and durability.
 
+### Check a live issuer
+
+Prepare a separate [issuer profile](../config/iams.issuer.example.toml).
+Verify the three pins independently. Keep the expected enrollment, current
+domain and original launch record outside database backups. Include only
+one of `[quorum_oidc]` or `[quorum_grants]`. Changing the profile cannot
+enable quorum, issue a token or start the ordinary server.
+
+```sh
+iams check-config -c issuer.toml
+iams quorum-status -c issuer.toml
+iams quorum-status -c issuer.toml --challenge="$CHALLENGE" <issuer-proof.json
+```
+
+The second command reports `live_proof=false`. For the third command the
+trusted monitor chooses 32 fresh random bytes, sends them once with
+`Control::observe` and sets `CHALLENGE` to their unpadded base64url
+encoding. Supply the canonical JSON of the returned proof immediately.
+Reject an absent proof and never cache the response or reuse a challenge.
+Transport this evidence on the private management channel only.
+
+A live proof lasts at most five seconds. The signing service covers the
+challenge, scope, enrollment, policy, membership and validity interval.
+The orderer rechecks the restricted login, epoch, lease floor and startup
+record in PostgreSQL. It checks that the family journal and incident
+reporter are available, then signs the observation, signer evidence and
+launch checkpoint. Signing purposes are different for grants, issuer
+health, decisions and tokens. An issuer handling a reservation can decline
+a concurrent probe. The recovery-only worker cannot return a live proof.
+
+Look for `scope=oidc_issuer`, `signer_and_orderer_verified=true` and the
+expected `active_epoch`. The five eligible identities come from a pinned
+current roster. `reachability=unknown` means this check made no round trip
+to the voters. It cannot attest to a particular user, credential writer,
+HTTP listener or successful token release. Check these components and the
+independent checkpoints separately. `service_wide_enforcement=false` remains
+true of this experiment.
+
 ### Evidence Porter
 
 In the test realm, the supervisor pins one account and one client for a

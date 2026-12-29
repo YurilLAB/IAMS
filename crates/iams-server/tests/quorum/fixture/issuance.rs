@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
 mod ending;
 pub(super) mod flows;
+mod readiness;
 mod recovery;
 mod rights;
 mod screened;
@@ -224,6 +225,9 @@ impl Installation {
         let (mut child, mut monitor, order, plan) =
             self.worker(&pool, &url, &schema, &access, &journal).await;
         drop(journal);
+        if recover {
+            readiness::exercise(&plan, &mut monitor, &pool, self.dir.path()).await;
+        }
         let mut stopped = None;
         let peers = self.peers;
         let path = |i: usize| self.dir.path().join(i.to_string());

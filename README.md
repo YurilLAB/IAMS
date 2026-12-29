@@ -26,6 +26,9 @@ reject `server.keeper_quorum = true`. Check the local configuration with
 `iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md)
 for the supervised service and the isolated PostgreSQL tests of session
 revocation and [OIDC login, refresh and family termination](docs/QUORUM-OIDC.md).
+Use the separate [issuer pins](config/iams.issuer.example.toml) to verify
+a fresh response from a supervised issuer. A configuration check alone
+cannot establish that the workers are online.
 
 ## What you get
 

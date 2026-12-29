@@ -243,6 +243,17 @@ impl Issuer {
             && sha256(key.verifying_key().to_bytes()) == view.domain.executor)
             .then_some(Self { key, view })
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn observe(
+        &self,
+        observation: &super::readiness::Observation,
+        root: Digest,
+        window: &std::ops::Range<u64>,
+        now: u64,
+    ) -> Option<Vec<u8>> {
+        observation.sign_issuer(&self.key, &self.view.domain, root, window, now)
+    }
+
     pub fn sign(
         &self,
         e: &Evidence,
