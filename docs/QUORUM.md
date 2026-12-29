@@ -81,7 +81,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter QuorumSigner Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -321,12 +321,21 @@ independently administered hosts, for example in zones of two, two and one.
 Use per-host protected provisioning, a bounded mutually authenticated pinned
 relay and no network on the private process. Keep the master key, signing keys,
 raw factors and database credentials off voting-only hosts. The fixture uses
-five loopback TLS 1.3 relays and five private Unix sockets. Each relay accepts
-one typed request per connection under the `iams-keeper-vote/1` protocol.
-Both sides pin separate transport keys using the existing link implementation.
+five loopback TLS 1.3 relay processes and five private Unix sockets.
+The supervisor launches `iams vote-relay` with a dedicated existing
+`iams link-key` file, its expected public identity and the coordinator pin.
+The relay refuses unexpected or missing keys. It inherits a private voter
+connection on stdin, a listening socket on stdout and a separate supervisor
+socket on stderr. After Linux server confinement it writes one liveness byte
+on the supervisor socket. Closing the supervisor socket stops the relay.
+There is no client connect capability or general filesystem access after
+startup. Each relay accepts one typed request per connection under the
+`iams-keeper-vote/1` protocol. Both sides pin separate transport keys
+using the existing link implementation.
 The limit is eight connections, four queued calls and one private exchange per
 relay. Questions are capped at 16 KiB, answers at 1 KiB. A four-second deadline
-covers the network exchange. An incomplete exchange on the private socket
+covers the network exchange. Private framing also uses an absolute
+four-second deadline from the first byte. An incomplete exchange on the private socket
 stops that relay. Disconnecting the caller cannot reassign its reply.
 The test parent generates disposable voter, orderer and operator keys and
 acts as the launch supervisor. It is trusted for the MFA, session, role and

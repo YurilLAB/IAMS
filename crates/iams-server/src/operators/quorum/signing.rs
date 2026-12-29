@@ -3,7 +3,7 @@
 //! closes before the orderer's restricted socket (stdout) can be used.
 mod client;
 mod key;
-mod wire;
+use super::wire;
 use super::{
     Digest, Request, Snapshot, View, Vote,
     issuer::{Evidence, Issuance, Issuer, Policy},

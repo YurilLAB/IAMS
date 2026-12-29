@@ -15,7 +15,61 @@ use tokio::{
     task::JoinSet,
 };
 
+/// The only supervisor message is one readiness byte. Closing our
+/// end stops the relay and waits for it to release the private socket.
+pub(super) struct Relay {
+    process: Child,
+    control: UnixStream,
+}
+impl Relay {
+    pub fn launch(
+        listener: TcpListener,
+        line: &UnixStream,
+        coordinator: iams_server::link::Peer,
+    ) -> (Self, iams_server::link::Peer) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transport");
+        let local = iams_server::link::LinkKey::open(&path).unwrap().public();
+        let (mut control, boot) = UnixStream::pair().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut process = Command::new(env!("CARGO_BIN_EXE_iams"))
+            .arg("vote-relay")
+            .arg("--key")
+            .arg(&path)
+            .args([
+                "--local",
+                &local.to_string(),
+                "--coordinator",
+                &coordinator.to_string(),
+            ])
+            .env_clear()
+            .stdin(OwnedFd::from(line.try_clone().unwrap()))
+            .stdout(OwnedFd::from(listener.into_std().unwrap()))
+            .stderr(OwnedFd::from(boot))
+            .spawn()
+            .unwrap();
+        let mut message = [0; 1];
+        if control.read_exact(&mut message).is_err() || message != [1] {
+            let _ = control.shutdown(std::net::Shutdown::Both);
+            let _ = process.kill();
+            panic!("relay startup failed {:?}", process.wait().unwrap());
+        }
+        (Self { process, control }, local)
+    }
+}
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        let status = self.process.wait();
+        if !std::thread::panicking() {
+            assert!(status.unwrap().success());
+        }
+    }
+}
 pub(super) struct Connections {
+    relays: Vec<Relay>,
     pub servers: JoinSet<io::Result<()>>,
     pub remotes: [Remote; 5],
     pub network: Arc<Network>,
@@ -23,6 +77,13 @@ pub(super) struct Connections {
 }
 
 impl Connections {
+    pub fn pids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.relays.iter().map(|r| r.process.id())
+    }
+    pub async fn shutdown(&mut self) {
+        self.servers.shutdown().await;
+        self.relays.clear();
+    }
     pub fn select(&self, mask: u8) {
         for (i, delay) in self.delays.iter().enumerate() {
             delay.store(
@@ -38,6 +99,7 @@ impl Connections {
         self.delays[i].store(ms, Ordering::SeqCst)
     }
     pub fn new(
+        relays: Vec<Relay>,
         servers: JoinSet<io::Result<()>>,
         remotes: Vec<Remote>,
         delays: [Arc<AtomicU32>; 5],
@@ -48,6 +110,7 @@ impl Connections {
         repeated[3] = remotes[0].clone();
         assert!(Network::new(repeated).is_err());
         Self {
+            relays,
             servers,
             remotes,
             network,

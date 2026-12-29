@@ -336,15 +336,13 @@ async fn relays(
     keys: &[KeeperSecret; 5],
     peers: &[Peer; 5],
 ) -> partitions::Connections {
-    use iams_server::link::{
-        LinkKey,
-        votes::{Remote, relay},
-    };
+    use iams_server::link::{LinkKey, votes::Remote};
     use tokio::net::TcpListener;
     use tokio::task::JoinSet;
     let coordinator = LinkKey::generate();
     let mut servers = JoinSet::new();
     let mut remotes = Vec::new();
+    let mut processes = Vec::new();
     let delays: [std::sync::Arc<std::sync::atomic::AtomicU32>; 5] = Default::default();
     for (i, peer) in peers.iter().enumerate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -354,13 +352,8 @@ async fn relays(
             delays[i].clone(),
         )
         .await;
-        let server = LinkKey::generate();
-        let pinned = server.public();
-        let line = peer.line.try_clone().unwrap();
-        line.set_nonblocking(true).unwrap();
-        let line = tokio::net::UnixStream::from_std(line).unwrap();
-        let client = coordinator.public();
-        servers.spawn(async move { relay(listener, &server, client, line).await });
+        let (relay, pinned) = partitions::Relay::launch(listener, &peer.line, coordinator.public());
+        processes.push(relay);
         let remote = Remote::new(&coordinator, address, pinned, keys[i].public()).unwrap();
         if let (0, Some(request)) = (i, request) {
             let other = LinkKey::generate();
@@ -376,7 +369,7 @@ async fn relays(
         }
         remotes.push(remote);
     }
-    partitions::Connections::new(servers, remotes, delays)
+    partitions::Connections::new(processes, servers, remotes, delays)
 }
 
 async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Decisions {
@@ -498,7 +491,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
     let mut altered = end.clone();
     altered.change.revision += 1;
     assert!(!altered.permits(&site.view, &revoked, SystemClock.now()));
-    connections.servers.shutdown().await;
+    connections.shutdown().await;
     for peer in peers {
         peer.line.set_nonblocking(false).unwrap();
     }

@@ -1,6 +1,7 @@
 //! Bounded one-shot vote relay. Each TLS connection presents both pinned
 //! transport keys and carries exactly one typed request. No shared application
 //! sockets, file access or keeper secret are required by the relay.
+pub mod process;
 use super::{LinkKey, Peer, accepts, connects, name};
 use crate::operators::quorum::{
     Context, Question, Request, Voter,
@@ -71,26 +72,13 @@ async fn get<T: DeserializeOwned + Serialize>(
 /// Only call after pinning the snapshot and confining the voting process.
 /// This private endpoint cannot contact the network. Its socket carries no
 /// keys, provisioning changes, or generic requests.
-pub fn private(
-    mut line: std::os::unix::net::UnixStream,
+pub(crate) fn private(
+    mut line: crate::operators::quorum::wire::Wire,
     mut voter: Voter,
     view: Context<'_>,
     window: std::ops::Range<u64>,
 ) -> io::Result<()> {
-    use std::io::{Read, Write};
-    loop {
-        let mut head = [0; 2];
-        if line.read(&mut head[..1])? == 0 {
-            return Ok(());
-        }
-        line.read_exact(&mut head[1..])?;
-        let n = usize::from(u16::from_be_bytes(head));
-        if !(1..=QUESTION).contains(&n) {
-            return Err(invalid());
-        }
-        let mut buf = Zeroizing::new(vec![0; n]);
-        line.read_exact(&mut buf)?;
-        let request: Question = decode(&buf)?;
+    while let Some(request) = line.accept::<Question>(QUESTION)? {
         let now = SystemClock.now();
         let answer = if window.contains(&now) {
             voter.answer(view, &request, now)?
@@ -102,14 +90,9 @@ pub fn private(
             let at = SystemClock.now();
             window.contains(&at) && now <= at && at < v.ballot.expires
         });
-        let result = encode(&vote, ANSWER)?;
-        line.write_all(
-            &u16::try_from(result.len())
-                .map_err(|_| invalid())?
-                .to_be_bytes(),
-        )?;
-        line.write_all(&result)?;
+        line.send(&vote, ANSWER)?;
     }
+    Ok(())
 }
 
 #[derive(Clone)]

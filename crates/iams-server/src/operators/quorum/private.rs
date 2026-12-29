@@ -121,6 +121,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     file.try_lock().map_err(io::Error::from)?;
     let line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
     line.peer_addr()?;
+    let line = super::wire::Wire::new(line)?;
     let protected = confine::confine(&Needs::of_keeper()).map_err(|_| refused())?;
     if !protected.gaps().is_empty() {
         return Err(refused());
@@ -163,6 +164,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
                 .to_be_bytes(),
         )?;
         supervisor.write_all(&bytes)?;
+        supervisor.shutdown(std::net::Shutdown::Both)?;
         drop(supervisor);
         votes::private(line, voter, context, window)
     };

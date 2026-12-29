@@ -75,7 +75,7 @@ async fn fresh(url: &str, split: bool) {
     drop(client);
     task.await.unwrap().unwrap();
     assert!(child.wait().unwrap().success());
-    links.servers.shutdown().await;
+    links.shutdown().await;
     drop(peers);
     query(&format!("DROP SCHEMA {} CASCADE", order.schema))
         .execute(&order.pool)
@@ -123,6 +123,7 @@ pub(in crate::fixture) async fn measure(
         let started = peers.each_ref().map(|p| p.ready.clone());
         let (order, store, _) = initialize(url, &site, signer, key, &started).await;
         let mut links = relays(None, &keys, &peers).await;
+        pids.extend(links.pids());
         let endpoint = Arc::new(Endpoint {
             order: order.clone(),
             outcome: Default::default(),
@@ -170,7 +171,7 @@ pub(in crate::fixture) async fn measure(
         drop(client);
         task.await.unwrap().unwrap();
         assert!(child.wait().unwrap().success());
-        links.servers.shutdown().await;
+        links.shutdown().await;
         drop(peers);
         measure::discard(pool, &order.schema).await;
         sample

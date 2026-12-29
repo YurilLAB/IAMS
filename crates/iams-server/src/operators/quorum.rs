@@ -15,6 +15,8 @@ pub mod receipt;
 pub mod revoke;
 #[cfg(target_os = "linux")]
 pub mod signing;
+#[cfg(target_os = "linux")]
+pub(crate) mod wire;
 pub use evidence::{Access, Snapshot};
 
 use super::{MOST_OPERATORS, Operators};

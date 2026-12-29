@@ -382,6 +382,17 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     Scanner,
+    /// Pinned network endpoint started by an independent voting supervisor.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    VoteRelay {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        local: String,
+        #[arg(long)]
+        coordinator: String,
+    },
     /// Private, offline experimental voter started by an independent supervisor.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -785,6 +796,13 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             operators::quorum::signing::run(&key, &root, &domain)
                 .map_err(|_| "signer stopped".into())
         }
+        #[cfg(target_os = "linux")]
+        Command::VoteRelay {
+            key,
+            local,
+            coordinator,
+        } => iams_server::link::votes::process::run(&key, local, coordinator)
+            .map_err(|_| "voting relay stopped".into()),
         #[cfg(target_os = "linux")]
         Command::Voter { key, journal, pin } => {
             iams_server::operators::quorum::private::run(&key, &journal, &pin)

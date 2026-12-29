@@ -187,6 +187,7 @@ impl Installation {
         let seal = SealKey::new(&random::bytes());
         let order = TokenOrder::new(&pool, &schema, &self.view, &self.order, &seal, &self.signer);
         let mut ids = vec![self.signer.pid()];
+        ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
         ready.send(ids).unwrap();
         while let Some(job) = rx.recv().await {
@@ -307,7 +308,7 @@ impl Installation {
             }
             job.reply.send(Some(done)).unwrap();
         }
-        connections.servers.shutdown().await;
+        connections.shutdown().await;
         drop(peers);
         for (i, own) in self.keys.iter().enumerate() {
             let log = std::fs::read_to_string(path(i)).unwrap();

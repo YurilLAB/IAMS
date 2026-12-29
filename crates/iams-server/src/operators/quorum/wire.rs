@@ -11,19 +11,19 @@ use std::{
 use zeroize::Zeroizing;
 
 const BUDGET: Duration = Duration::from_secs(4);
-pub(super) const MAX: usize = u16::MAX as usize;
+pub(crate) const MAX: usize = u16::MAX as usize;
 
-pub(super) fn invalid() -> io::Error {
+pub(crate) fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-pub(super) struct Wire {
+pub(crate) struct Wire {
     socket: UnixStream,
     until: Instant,
 }
 
 impl Wire {
-    pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
+    pub(crate) fn new(socket: UnixStream) -> io::Result<Self> {
         socket.peer_addr()?;
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -31,10 +31,10 @@ impl Wire {
             until: Instant::now() + BUDGET,
         })
     }
-    pub(super) fn close(self) -> io::Result<()> {
+    pub(crate) fn close(self) -> io::Result<()> {
         self.socket.shutdown(std::net::Shutdown::Both)
     }
-    pub(super) fn start(&mut self) {
+    pub(crate) fn start(&mut self) {
         self.until = Instant::now() + BUDGET;
     }
 
@@ -79,7 +79,7 @@ impl Wire {
         Ok(())
     }
 
-    pub(super) fn send(&mut self, value: &impl Serialize, max: usize) -> io::Result<()> {
+    pub(crate) fn send(&mut self, value: &impl Serialize, max: usize) -> io::Result<()> {
         let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| invalid())?);
         if bytes.len() > max {
             return Err(invalid());
@@ -111,14 +111,14 @@ impl Wire {
         Ok(decoded)
     }
 
-    pub(super) fn receive<T: DeserializeOwned + Serialize>(&mut self, max: usize) -> io::Result<T> {
+    pub(crate) fn receive<T: DeserializeOwned + Serialize>(&mut self, max: usize) -> io::Result<T> {
         let mut head = [0; 2];
         self.read(&mut head)?;
         self.body(head, max)
     }
 
     // No deadline while idle. This operation cannot run on a busy channel.
-    pub(super) fn accept<T: DeserializeOwned + Serialize>(
+    pub(crate) fn accept<T: DeserializeOwned + Serialize>(
         &mut self,
         max: usize,
     ) -> io::Result<Option<T>> {
