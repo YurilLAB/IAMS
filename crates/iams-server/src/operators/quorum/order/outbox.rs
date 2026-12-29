@@ -68,7 +68,7 @@ async fn deliver(
     let stored = item.try_get::<Json<Proposal>, _>("proposal")?.0;
     let votes = item.try_get::<Json<Vec<Vote>>, _>("votes")?.0;
     let receipt = item.try_get::<Json<Receipt>, _>("completion")?.0;
-    if stored != *p || !view.permits(request, &votes, SystemClock.now()) {
+    if order.held(view) || stored != *p || !view.permits(request, &votes, SystemClock.now()) {
         return Ok(Denied);
     }
     if item.try_get::<bool, _>("confirmed")? {
@@ -92,7 +92,8 @@ async fn deliver(
         return Ok(Denied);
     };
     expected.card = user.card.clone();
-    if !is_genuine(order.signer.public(), &user)
+    if order.held(view)
+        || !is_genuine(order.signer.public(), &user)
         || !receipt.completed(&p.domain, p, &user.card)
         || expected != user
     {

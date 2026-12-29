@@ -7,6 +7,7 @@ mod epoch;
 mod outbox;
 use super::{
     Domain, Notice, Operators, Proposal, Request, View,
+    holds::{Holds, Session},
     membership::{Certificate, Retirement},
     receipt::Receipt,
 };
@@ -42,6 +43,7 @@ pub struct Orderer<'a> {
     schema: &'a str,
     cluster: [u8; 16],
     signer: &'a dyn RecordSigner,
+    holds: &'a Holds,
     key: &'a SigningKey,
 }
 
@@ -75,14 +77,20 @@ impl<'a> Orderer<'a> {
         cluster: [u8; 16],
         key: &'a SigningKey,
         signer: &'a dyn RecordSigner,
+        holds: &'a Holds,
     ) -> Self {
         Self {
             pool,
             schema,
             cluster,
             signer,
+            holds,
             key,
         }
+    }
+
+    fn held(&self, view: &View) -> bool {
+        self.holds.refuses(Session::of(view))
     }
 
     fn owns(&self, domain: &Domain) -> bool {
@@ -113,7 +121,7 @@ impl<'a> Orderer<'a> {
     }
     async fn attempt(&self, view: &View, r: &Request, votes: &[Vote]) -> Result<Step, Error> {
         let p = &r.proposal;
-        if !view.permits(r, votes, SystemClock.now()) {
+        if self.held(view) || !view.permits(r, votes, SystemClock.now()) {
             return Ok(Step::Denied);
         }
         let Some(mut tx) = epoch::locked(self, view, p).await? else {
@@ -214,7 +222,7 @@ impl<'a> Orderer<'a> {
             votes,
             Box::new(|nonce| {
                 let now = SystemClock.now();
-                if !view.permits(r, votes, now) {
+                if self.held(view) || !view.permits(r, votes, now) {
                     return None;
                 }
                 let receipt = Receipt::reserve(self.key, p, now, nonce)?;
@@ -225,7 +233,8 @@ impl<'a> Orderer<'a> {
             return Ok(Step::Denied);
         };
         next.card = card;
-        if sent.as_ref() != Some(&reservation)
+        if self.held(view)
+            || sent.as_ref() != Some(&reservation)
             || !is_genuine(self.signer.public(), &next)
             || !reservation.reserved(&p.domain, p, SystemClock.now(), &reservation.challenge)
             || !view.permits(r, votes, SystemClock.now())
@@ -255,6 +264,9 @@ impl<'a> Orderer<'a> {
             .execute(&mut *tx)
             .await?;
         outbox::enqueue(&mut tx, p).await?;
+        if self.held(view) || !view.permits(r, votes, SystemClock.now()) {
+            return Ok(Step::Denied);
+        }
         tx.commit().await?;
         Ok(Step::Committed(completion))
     }

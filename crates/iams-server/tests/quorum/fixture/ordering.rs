@@ -7,6 +7,7 @@ use super::signer::Signer;
 use super::*;
 use iams_core::{Store, model::Tenant};
 use iams_oidc::authority::records::is_genuine;
+use iams_server::operators::quorum::holds::{Holds, Session};
 use iams_server::{
     errands,
     operators::quorum::{Notice, order as approval},
@@ -21,6 +22,7 @@ struct Order {
     pool: PgPool,
     schema: String,
     signer: Signer,
+    holds: Holds,
     key: iams_crypto::SigningKey,
 }
 
@@ -46,12 +48,16 @@ impl approval::RecordSigner for Signer {
 
 impl Order {
     fn service(&self) -> approval::Orderer<'_> {
+        self.at(&self.holds)
+    }
+    fn at<'a>(&'a self, holds: &'a Holds) -> approval::Orderer<'a> {
         approval::Orderer::new(
             &self.pool,
             &self.schema,
             self.cluster,
             &self.key,
             &self.signer,
+            holds,
         )
     }
     async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
@@ -244,6 +250,7 @@ pub(super) async fn exercise(
         pool,
         schema: schema.clone(),
         signer,
+        holds: Holds::open(tempfile::tempfile().unwrap(), [0; 32]).unwrap(),
         key,
     });
     let delegator = access::install(&order, site, &store).await;
@@ -257,6 +264,18 @@ pub(super) async fn exercise(
             .get::<i64, _>("n")
     };
     access::exercise(&order, site, &delegator, votes).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let hold = Holds::open(file.reopen().unwrap(), [0; 32]).unwrap();
+    let session = Session::of(view);
+    let head = hold.deny(session).unwrap();
+    drop(hold);
+    let hold = Holds::open(file.reopen().unwrap(), head).unwrap();
+    assert!(hold.pending() == [session]);
+    assert_eq!(
+        order.at(&hold).commit(view, r, votes).await.unwrap(),
+        approval::ResultOfGrant::Denied
+    );
+    assert!(!order.holds.refuses(session));
     for split in [false, true] {
         assert_eq!(
             screened(split, &order, view, r, &votes[..2], &site.user).await,

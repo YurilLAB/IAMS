@@ -2,6 +2,7 @@
 //! grant. There is deliberately no production activation path yet.
 pub mod collect;
 mod evidence;
+pub mod holds;
 pub mod membership;
 pub mod order;
 #[cfg(target_os = "linux")]
