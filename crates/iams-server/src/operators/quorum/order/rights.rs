@@ -143,6 +143,8 @@ const AUTHENTICATION: &[Privilege] = &[
     ("auth_codes", "used", "UPDATE"),
     ("refresh_tokens", "", "SELECT"),
     ("refresh_tokens", "consumed", "UPDATE"),
+    ("refresh_families", "family_id", "SELECT"),
+    ("refresh_families", "mark", "SELECT"),
     ("pending_authorizations", "", "SELECT"),
     ("pending_authorizations", "", "INSERT"),
     ("pending_authorizations", "", "UPDATE"),

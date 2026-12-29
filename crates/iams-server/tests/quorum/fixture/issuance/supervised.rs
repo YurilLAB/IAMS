@@ -217,6 +217,33 @@ impl Browser {
         assert_eq!(get("iss"), self.issuer);
         assert_eq!(get("state"), "local_state");
         let code = get("code");
+        // An absent credential is an OAuth refusal. It must not consume
+        // the real grant, create a reservation or request any votes.
+        let unknown = iams_crypto::issued::Kind::RefreshToken.generate();
+        for request in [
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", "unknown-code"),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", &verifier),
+            ],
+            vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "unknown-refresh"),
+            ],
+            vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", unknown.as_str()),
+            ],
+        ] {
+            let denied = self.token(&request);
+            assert_eq!(denied.status, StatusCode::BAD_REQUEST);
+            let error = denied.json();
+            assert_eq!(error["error"], "invalid_grant");
+            for key in ["access_token", "id_token", "refresh_token"] {
+                assert!(error.get(key).is_none());
+            }
+        }
         let pair = self.token(&[
             ("grant_type", "authorization_code"),
             ("code", &code),
@@ -237,7 +264,14 @@ impl Browser {
                 && !refusal.body.contains("id_token")
                 && !refusal.body.contains("refresh_token")
         );
-        let mut protected = vec![code, refresh, next];
+        // A missing member of a known series is a replay signal. No
+        // credential may be released, even after connectivity returns.
+        let same_series = iams_crypto::issued::Kind::RefreshToken.next(Some(&next));
+        voters.reachable(5);
+        let replay = change(&same_series);
+        assert!(!replay.status.is_success());
+        assert!(!replay.body.contains("access_token") && !replay.body.contains("refresh_token"));
+        let mut protected = vec![code, refresh, next, unknown, same_series];
         for p in [pair, rotated] {
             for name in ["access_token", "id_token"] {
                 protected.push(p.json()[name].as_str().unwrap().to_string());
@@ -428,6 +462,7 @@ async fn scenario(url: &str, pool: &PgPool, split: bool, approve: bool) {
     reader.stop().unwrap();
     assert!(reader.scan_failure().is_none());
     writer.stop().unwrap();
+    assert_eq!(holds.pending().unwrap(), usize::from(approve));
     holds.stop().unwrap();
     connections.shutdown().await;
     let (log, verified) = verify_jsonl(&keys.audit, &audit).unwrap();

@@ -51,6 +51,7 @@ impl Access {
             format!("GRANT UPDATE(data,version) ON users TO {authentication}"),
             format!("GRANT UPDATE(used) ON auth_codes TO {authentication}"),
             format!("GRANT UPDATE(consumed) ON refresh_tokens TO {authentication}"),
+            format!("GRANT SELECT(mark,family_id) ON refresh_families TO {authentication}"),
             format!("GRANT INSERT ON used_once TO {authentication}"),
             format!(
                 "GRANT SELECT,INSERT,UPDATE,DELETE ON pending_authorizations TO {authentication}"
@@ -131,6 +132,7 @@ impl Access {
             (&writer, "UPDATE releases SET end_id=NULL,ending=NULL"),
             (&writer, "UPDATE refresh_families SET ended=true"),
             (&auth, "UPDATE refresh_families SET ended=false"),
+            (&auth, "SELECT ended FROM refresh_families"),
             (&writer, "UPDATE releases SET completion=NULL"),
             (&writer, "UPDATE users SET version=version+1"),
             (&writer, "DELETE FROM refresh_tokens"),

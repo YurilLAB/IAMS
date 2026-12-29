@@ -40,29 +40,37 @@ impl Reader {
         before.record_successful_login(Browser::New, after.updated_at);
         before == *after
     }
-    /// Neither the evidence role nor the credential writer can replace the
-    /// subject, client or tenant of an existing credential. A missing row
-    /// is treated as a refusal before the one-way consumption operation.
-    pub(super) async fn credential(&self, name: &str, hash: &str) -> bool {
+    /// Only a successful lookup with no row is a normal missing grant.
+    /// Invalid input, failed SQL and foreign or incomplete rows fail closed.
+    pub(super) async fn credential(&self, name: &str, hash: &str) -> Option<Credential> {
+        use sqlx_core::row::Row;
         if !Policy::token(hash) {
-            return false;
+            return None;
         }
-        let sql = match name {
-            "redeem_code" => "SELECT FROM auth_codes WHERE code_hash=$1",
-            "consume_refresh" => "SELECT FROM refresh_tokens WHERE token_hash=$1",
-            _ => return false,
+        let source = match name {
+            "redeem_code" => "auth_codes WHERE code_hash=$1",
+            "consume_refresh" => "refresh_tokens WHERE token_hash=$1",
+            _ => return None,
         };
         let sql = format!(
-            "{sql} AND data->>'user_id'=$2 AND data->>'tenant_id'=$3 AND data->>'client_id'=$4"
+            "SELECT data->>'user_id'=$2 AND data->>'tenant_id'=$3 AND data->>'client_id'=$4 AS scoped
+             FROM {source}"
         );
-        query(&sql)
+        let row = query(&sql)
             .bind(hash)
             .bind(self.subject.to_string())
             .bind(self.view.policy.tenant.to_string())
             .bind(&self.view.policy.client)
             .fetch_optional(&self.pool)
             .await
-            .is_ok_and(|row| row.is_some())
+            .ok()?;
+        match row {
+            None => Some(Credential::Missing),
+            Some(row) => row
+                .try_get::<bool, _>("scoped")
+                .ok()?
+                .then_some(Credential::Scoped),
+        }
     }
 }
 

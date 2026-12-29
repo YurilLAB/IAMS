@@ -9,13 +9,18 @@ use crate::{
 };
 use iams_core::{
     Redemption, Store, StoreError, TenantId, UserId,
-    model::{Browser, OAuthClient, PendingAuthorization, User, Wrong},
+    model::{AuthCode, Browser, OAuthClient, PendingAuthorization, RefreshToken, User, Wrong},
     policy::LockoutPolicy,
 };
 use iams_crypto::{KeyRing, SigningKey, random};
 use iams_store_postgres::PostgresStore;
 use sqlx_core::query::query;
 use std::sync::Arc;
+
+enum Credential {
+    Scoped,
+    Missing,
+}
 
 pub(super) struct Reader {
     permit: Permit,
@@ -166,8 +171,12 @@ impl Reader {
             }
             "redeem_code" | "consume_refresh" => {
                 let (hash,) = arguments::<(String,)>(json)?;
-                if !self.credential(name, &hash).await {
-                    return None;
+                if matches!(self.credential(name, &hash).await?, Credential::Missing) {
+                    return if name == "redeem_code" {
+                        result(&Ok::<_, StoreError>(Redemption::<AuthCode>::Missing))
+                    } else {
+                        result(&Ok::<_, StoreError>(Redemption::<RefreshToken>::Missing))
+                    };
                 }
                 // Persist the refusal before returning a replay. The caller
                 // may disappear without sending a follow-up revoke_family.
@@ -186,9 +195,39 @@ impl Reader {
                 }
                 return result(&outcome);
             }
+            "family_marked" => {
+                // A missing rotated token can still belong to a known
+                // family. Preserve replay handling without releasing a
+                // foreign credential or granting access to the full table.
+                let (mark,) = arguments::<(String,)>(json)?;
+                if !Policy::token(&mark) {
+                    return None;
+                }
+                let family = self.store.family_marked(&mark).await;
+                if let Ok(Some(t)) = &family {
+                    if t.user_id != self.subject
+                        || t.tenant_id != self.view.policy.tenant
+                        || t.client_id != self.view.policy.client
+                        || t.mark != mark
+                    {
+                        return None;
+                    }
+                    self.alarms.fetch_add(1, Ordering::Relaxed);
+                    self.reporter.refuse(&t.family_id).ok()?;
+                    // Never return the matching record to a caller who
+                    // presented only a series fingerprint.
+                    return result(&Err::<Option<RefreshToken>, _>(StoreError::Backend(
+                        "local hold pending authorized family revocation".into(),
+                    )));
+                }
+                return result(&family);
+            }
             "revoke_family" => {
                 let (family, _) = arguments::<(String, u64)>(json)?;
-                if !self.credential("redeem_code", &family).await {
+                if !matches!(
+                    self.credential("redeem_code", &family).await?,
+                    Credential::Scoped
+                ) {
                     return None;
                 }
                 self.reporter.refuse(&family).ok()?;

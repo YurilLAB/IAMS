@@ -423,7 +423,15 @@ other records. Retention needs its own authorization. Ordinary deployments
 keep their existing insertion and pruning transaction.
 
 The evidence login can read the client and account, maintain pending state
-and consume an existing code or refresh token. It cannot insert credentials
+and consume an existing code or refresh token. A successful lookup with no
+row yields an OAuth `invalid_grant` for an unknown code or token. A database
+failure, malformed record or scope mismatch still fails closed. For an
+unrecognized refresh token in IAMS format the reader checks the series
+before reporting a miss. The evidence login needs `SELECT(mark, family_id)`
+on `refresh_families`. The other family columns remain unavailable. A known
+series triggers a durable local hold without returning the matching token.
+The factor verifier can check a well-formed refresh token against its decoys.
+The evidence login cannot insert credentials
 or read or change the decision register. The owner installs the invoker
 [trigger body](../crates/iams-server/src/operators/quorum/order/rights/evidence.sql)
 in the isolated schema. It guards consumption and revocation against

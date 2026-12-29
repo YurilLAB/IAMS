@@ -99,6 +99,15 @@ fn only_scoped_questions_reach_the_factor_verifier() {
     assert!(admits(request(CALLBACK)));
     assert!(!admits(request("https://other.example")));
     assert!(admits(Ask::Challenge {}));
+    let decoy = |secret| Ask::Decoy {
+        secret,
+        from: None,
+        by_other_site: false,
+    };
+    use iams_crypto::issued::Kind;
+    assert!(admits(decoy(Kind::RefreshToken.generate())));
+    assert!(!admits(decoy(Kind::ClientSecret.generate())));
+    assert!(!admits(decoy("untyped".into())));
     assert!(admits(Ask::TypingKey {
         challenge: "challenge".into()
     }));

@@ -103,6 +103,10 @@ fn allowed(view: &Issuance, q: &Ask) -> bool {
             ..
         } => view.account(user),
         Ask::ClientSecret { client, .. } => view.client(client),
+        Ask::Decoy { secret, .. } => matches!(
+            iams_crypto::issued::carried(secret),
+            Some((iams_crypto::issued::Kind::RefreshToken, _))
+        ),
         Ask::Redeem {
             user,
             client,
