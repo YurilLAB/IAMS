@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +9,7 @@ import subprocess
 import tempfile
 
 import coverage_report
+from release import fingerprint, verify
 from evidence import checkout, run, summary
 
 # These are mandatory outside instrumentation. Their tests depend on the
@@ -49,6 +49,15 @@ def inventory(metadata):
     return names, len(selected)
 
 
+def build_worker():
+    build = subprocess.run([
+        "cargo", "build", "--locked", "-p", "iams-server", "--bin", "iams",
+        "--message-format=json-render-diagnostics",
+    ], text=True, check=True, stdout=subprocess.PIPE)
+    _, binary = verify(map(json.loads, build.stdout.splitlines()), Path.cwd(), optimized=False)
+    return binary
+
+
 def measure(base, output):
     start = checkout()
     workspace = json.loads(subprocess.check_output([
@@ -65,11 +74,9 @@ The uninstrumented jobs cover the following targets separately.
 """)
     # A confined child cannot write an LLVM profile at exit. Use a normal
     # worker from this checkout. Instrument its callers and the CLI tests.
-    subprocess.run(["cargo", "build", "--locked", "-p", "iams-server", "--bin", "iams"], check=True)
-    binary = Path(workspace["target_directory"]) / "debug" / "iams"
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError("missing uninstrumented worker")
-    os.environ["IAMS_COVERAGE_WORKER"] = str(binary.resolve())
+    binary = build_worker()
+    digest = fingerprint(binary)
+    inputs = coverage_report.worker_sources(Path.cwd(), binary, coverage_report.sources())
     subprocess.run(["cargo", "llvm-cov", "clean", "--profraw-only", "--locked"], check=True)
     with tempfile.TemporaryDirectory(prefix="iams-coverage-") as tmp:
         report = Path(tmp) / "iams.lcov"
@@ -78,14 +85,17 @@ The uninstrumented jobs cover the following targets separately.
         result = run("coverage", [
             "cargo", "llvm-cov", "--workspace", "--locked", "--no-fail-fast",
             "--lib", "--bins", *targets, "--lcov", "--output-path", str(report),
-        ])
+        ], worker=(str(binary), digest))
         if result:
             return result
+        if fingerprint(binary) != digest:
+            raise ValueError("the coverage worker changed during the tests")
         subprocess.run([
             "cargo", "llvm-cov", "report", "--json", "--summary-only",
             "--output-path", str(native),
         ], check=True)
-        coverage_report.publish(start, report, native, base)
+        coverage_report.publish(start, report, native, base, inputs)
+        summary(f"Verified both confined worker drivers. Worker SHA-256 (base64url) `{digest}`.")
         if output:
             shutil.copyfile(report, output)
             shutil.copyfile(native, str(output) + ".json")

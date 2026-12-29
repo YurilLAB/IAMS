@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -62,7 +63,9 @@ class MeasureTests(unittest.TestCase):
             with (
                 patch.object(measure, "checkout"),
                 patch.object(measure, "summary"),
-                patch.dict(measure.os.environ, {}, clear=True),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(measure, "build_worker", return_value=binary),
+                patch.object(measure.coverage_report, "worker_sources", return_value={"input"}),
                 patch.object(measure.subprocess, "check_output", return_value=json.dumps(project)),
                 patch.object(measure.subprocess, "run"),
                 patch.object(measure, "run", return_value=1) as run,
@@ -71,7 +74,31 @@ class MeasureTests(unittest.TestCase):
                 self.assertEqual(measure.measure("", previous), 1)
             publish.assert_not_called()
             args = run.call_args.args[1]
+            self.assertEqual(run.call_args.kwargs["worker"], (str(binary), measure.fingerprint(binary)))
             self.assertIn("new_suite", args)
             self.assertEqual(args.count("common"), 1)
             self.assertNotEqual(args[-1], str(previous))
             self.assertEqual(previous.read_text(), "old report")
+
+    def test_replaced_worker_cannot_count_as_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "iamstest"
+            binary.write_bytes(b"worker")
+
+            def replace(*args, **kwargs):
+                binary.write_bytes(b"other")
+                return 0
+
+            with (
+                patch.object(measure, "checkout"),
+                patch.object(measure, "summary"),
+                patch.object(measure, "build_worker", return_value=binary),
+                patch.object(measure.coverage_report, "worker_sources", return_value={"input"}),
+                patch.object(measure.subprocess, "check_output", return_value=json.dumps(workspace())),
+                patch.object(measure.subprocess, "run"),
+                patch.object(measure, "run", side_effect=replace),
+                patch.object(measure.coverage_report, "publish") as publish,
+            ):
+                with self.assertRaisesRegex(ValueError, "worker changed"):
+                    measure.measure("", None)
+                publish.assert_not_called()

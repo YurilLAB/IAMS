@@ -54,7 +54,9 @@ PROFILES = {
         "openssh-agent", "admin-js", "pg-isolation", "pg-socket-psql", "pg-socket-application-user",
         "pg-socket-sign-in",
     },
-    "coverage": STORE | QUORUM | BASIC | {"pg-backup", "pg-backup-peer", "git-history"},
+    "coverage": STORE | QUORUM | BASIC | {
+        "pg-backup", "pg-backup-peer", "git-history", "coverage-scanner", "coverage-voters",
+    },
     "msrv": BASIC,
 }
 
@@ -134,7 +136,8 @@ def run(profile, command, *, worker=None):
     required = PROFILES[profile]
     env = os.environ.copy()
     if worker is not None:
-        env["IAMS_CI_RELEASE_WORKER"], env["IAMS_CI_RELEASE_DIGEST"] = worker
+        prefix = "IAMS_COVERAGE" if profile == "coverage" else "IAMS_CI_RELEASE"
+        env[f"{prefix}_WORKER"], env[f"{prefix}_DIGEST"] = worker
     needs_database = any(name.startswith("pg-") for name in required)
     if needs_database and not env.get("IAMS_TEST_DATABASE_URL"):
         raise ValueError("a disposable PostgreSQL database is required")

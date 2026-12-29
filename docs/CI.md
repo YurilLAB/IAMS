@@ -122,9 +122,16 @@ deny unprivileged user namespaces. Read the separate optional results.
 The privileged mount namespace test is required. Ordinary local
 `cargo test` still works without the CI runner or PostgreSQL.
 
-The coverage table includes only tracked Rust files under each crate's
-`src` directory, including unit tests there. Its counts use LLVM's file
-totals. Each file must agree with LLVM's native JSON summary. The
+The first coverage table includes every tracked Rust file under each
+crate's `src` directory, including unit tests there. A second table
+restricts those same counters to the files in Cargo's dependency rule
+for the normal server executable. Separate test modules and helpers
+absent from this build cannot inflate that measure. Both tables still
+include inline tests and conditional code inside those files. They measure
+test execution. Neither measures live production traffic or code exercised
+only in an uninstrumented child. A missing or inconsistent dependency rule
+fails the run. Both tables use LLVM's file totals. Each file must agree
+with LLVM's native JSON summary. The
 changed-line column uses the PR base and distinct new or modified lines
 with a position counter. Those counters and LLVM file totals can differ
 in either direction. Added lines with no mapping, including comments,
@@ -139,9 +146,13 @@ memory and own_root targets run separately with uninstrumented executables.
 An obsolete exclusion, conflicting target name or suite requiring an
 unselected feature fails the inventory. The job cleans raw counters and
 uses fresh, private report files. Only verified reports can be copied
-to the optional output path. It builds a normal worker first. Profiling hooks would try to write files when a
-confined process exits. The scanner and quorum drivers are measured.
-They exercise those workers without relaxing confinement. Required library
+to the optional output path. The driver obtains the normal worker path
+from Cargo's build report and checks that all workspace libraries were
+built without `test-util`. The scanner and quorum drivers each confirm
+the selected path and SHA-256 before recording separate evidence. The
+measurement script checks the file again before exporting coverage.
+Profiling hooks would try to write files when a confined process exits,
+so only the drivers run with profiling enabled in those process tests. Required library
 tests also exercise the issuer's launch, signed enrollment, authority filter,
 discovery, key publication, lease expiry and private audit protocol directly.
 These use synthetic records, ephemeral keys and in-memory exchanges. They

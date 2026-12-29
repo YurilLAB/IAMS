@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 from evidence import attribution, summary
@@ -15,6 +16,34 @@ def git(*args):
 def sources():
     names = git("ls-files", "-z", "--", ":(glob)crates/*/src/**/*.rs")
     return {name for name in names.split("\0") if name}
+
+
+def worker_sources(root, binary, files):
+    """Read Cargo's single-target make rule for this Linux worker."""
+    rule = binary.with_suffix(".d").read_text(encoding="utf-8").splitlines()
+    if len(rule) != 1:
+        raise ValueError("expected one Cargo dependency rule")
+    words = shlex.split(rule[0])
+    if not words or words[0] != f"{binary}:":
+        raise ValueError("dependency rule is for a different binary")
+    result = set()
+    for entry in words[1:]:
+        path = Path(entry)
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("missing or relative worker input")
+        if path.suffix != ".rs" or not path.is_relative_to(root / "crates"):
+            continue
+        relative = path.relative_to(root)
+        if relative.parts[2:3] != ("src",):
+            continue
+        name = relative.as_posix()
+        if name not in files or path.resolve() != path:
+            raise ValueError("worker uses an untracked or redirected source")
+        result.add(name)
+    roots = {name for name in files if re.fullmatch(r"crates/[^/]+/src/lib\.rs", name)}
+    if not roots or not (roots | {"crates/iams-server/src/main.rs"}) <= result:
+        raise ValueError("incomplete workspace source dependencies")
+    return result
 
 
 def changed(base, files):
@@ -171,7 +200,7 @@ def gaps(hits, diff, limit=15):
     return "\n".join(rows)
 
 
-def publish(start, lcov, native_path, base):
+def publish(start, lcov, native_path, base, inputs):
     files = sources()
     diff = changed(base, files) if base else {}
     with lcov.open(encoding="utf-8") as report:
@@ -186,14 +215,25 @@ def publish(start, lcov, native_path, base):
 
 {label}. {note}
 
+#### All tracked Rust sources in crate src directories
+
 {table(files, hits, diff)}
 
-Only tracked Rust files under each crate's src directory count. The overall numbers
+#### Files used by the normal server build
+
+{table(inputs, hits, diff)}
+
+Cargo lists {len(inputs)} of the {len(files)} tracked files as dependencies of
+the uninstrumented worker. The second table excludes separate test modules
+and other files absent from that build. Both tables measure test execution
+and retain inline tests and conditional code within each file.
+
+The overall numbers
 use LLVM file totals (LF and LH), checked against the native JSON summary.
 The changes column counts distinct added or modified lines with a DA mapping.
 LLVM computes these measures separately. A dash means no mapped changes.
 Unmapped lines include comments, blank lines and code with no line counter.
-This includes unit tests in source files and selected integration suites.
+The measurements include unit tests and selected integration suites.
 The scanner and quorum test drivers are measured. Their confined child
 processes run without instrumentation. Root and systemd checks run in other jobs.
 

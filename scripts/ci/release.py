@@ -12,7 +12,7 @@ import sys
 from evidence import attribution, checkout, run, summary
 
 
-def verify(messages, root):
+def verify(messages, root, *, optimized=True):
     crates = {manifest.resolve(): manifest.parent.name
               for manifest in (root / "crates").glob("iams-*/Cargo.toml")}
     libraries = set()
@@ -24,7 +24,7 @@ def verify(messages, root):
         if message["reason"] == "build-finished":
             finished = message["success"] is True
             if not finished:
-                raise ValueError("release build failed")
+                raise ValueError("Cargo build failed")
         if message["reason"] != "compiler-artifact":
             continue
         crate = crates.get(Path(message["manifest_path"]).resolve())
@@ -36,8 +36,8 @@ def verify(messages, root):
         if target["kind"] not in (["lib"], ["bin"]):
             continue
         profile = message["profile"]
-        if profile["test"] or profile["debug_assertions"] or profile["opt_level"] == "0":
-            raise ValueError(f"unexpected release profile for {crate}")
+        if profile["test"] or (optimized and (profile["debug_assertions"] or profile["opt_level"] == "0")):
+            raise ValueError(f"unexpected build profile for {crate}")
         if target["kind"] == ["lib"]:
             libraries.add(crate)
         elif crate == "iams-server" and target["name"] == "iams":
@@ -46,7 +46,7 @@ def verify(messages, root):
             binary = Path(message["executable"])
     missing = set(crates.values()) - libraries
     if not finished or not libraries or missing:
-        raise ValueError(f"incomplete Cargo release report, missing {sorted(missing)}")
+        raise ValueError(f"incomplete Cargo artifact report, missing {sorted(missing)}")
     if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("missing iams executable")
     return len(libraries), binary.resolve()

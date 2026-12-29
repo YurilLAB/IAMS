@@ -1,4 +1,5 @@
 from pathlib import Path
+import tempfile
 import unittest
 
 import coverage_report as report
@@ -97,3 +98,56 @@ diff --git a/foreign b/foreign
         self.assertIn("other source", text)
         self.assertIn("1–3", text)
         self.assertEqual(report.intervals([1, 2, 4, 5, 8], limit=2), "1–2, 4–5, …")
+
+
+class WorkerInputsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="workspace with spaces ")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.binary = self.root / "target" / "iams"
+        self.binary.parent.mkdir()
+        self.binary.touch()
+        self.inputs = {"crates/iams-server/src/main.rs", "crates/iams-server/src/lib.rs",
+                       "crates/iams-core/src/lib.rs"}
+        self.extra = "crates/iams-core/src/tests.rs"
+        self.files = self.inputs | {self.extra}
+        for path in self.files | {"crates/iams-server/src/app.js", "crates/iams-core/src/untracked.rs"}:
+            source = self.root / path
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.touch()
+        self.depfile = self.binary.with_suffix(".d")
+
+    def read(self, files, *, name="iams", after=""):
+        paths = [f"{self.binary.with_name(name)}:", *[str(self.root / f) for f in files]]
+        self.depfile.write_text(" ".join(p.replace(" ", "\\ ") for p in paths) + "\n" + after)
+        return report.worker_sources(self.root, self.binary, self.files)
+
+    def test_dedicated_tests_cannot_inflate_the_worker_file_total(self):
+        inputs = self.read(self.inputs | {"crates/iams-server/src/app.js"})
+        self.assertEqual(inputs, self.inputs)
+        hits = {f: (0, 1, {4: False}) for f in inputs}
+        hits[self.extra] = (97, 97, {4: True})
+        changes = {f: {4} for f in self.files}
+        self.assertIn("3/3 | 0/3 (0.0%) | 0/3 (0.0%)", report.table(inputs, hits, changes))
+        self.assertIn("4/4 | 97/100 (97.0%) | 1/4 (25.0%)", report.table(self.files, hits, changes))
+        # Cargo, rather than a filename convention, determines inclusion.
+        self.assertEqual(self.read(self.files), self.files)
+
+    def test_wrong_target_missing_files_and_truncated_dependencies_fail(self):
+        with self.assertRaises(FileNotFoundError):
+            report.worker_sources(self.root, self.binary, self.files)
+        with self.assertRaisesRegex(ValueError, "different binary"):
+            self.read(self.inputs, name="other")
+        with self.assertRaisesRegex(ValueError, "one Cargo"):
+            self.read(self.inputs, after="other: file\n")
+        for root in self.inputs:
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                self.read(self.inputs - {root})
+        for wrong in ["crates/iams-core/src/missing.rs", "crates/iams-core/src/untracked.rs"]:
+            with self.assertRaises(ValueError):
+                self.read(self.inputs | {wrong})
+        (self.root / self.extra).unlink()
+        (self.root / self.extra).symlink_to("lib.rs")
+        with self.assertRaisesRegex(ValueError, "redirected"):
+            self.read(self.files)

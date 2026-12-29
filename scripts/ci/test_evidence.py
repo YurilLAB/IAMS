@@ -106,6 +106,14 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(self.exercise(profile, expected - {"pg-backup-peer"}, **args), 1)
             self.assertEqual(self.exercise(profile, expected, **args), 0)
 
+    def test_release_markers_cannot_stand_in_for_a_missing_coverage_driver(self):
+        settings = {"IAMS_TEST_DATABASE_URL": "unused"}
+        expected = evidence.PROFILES["coverage"]
+        for child in ["scanner", "voters"]:
+            conditions = (expected - {f"coverage-{child}"}) | {f"release-{child}"}
+            self.assertEqual(self.exercise("coverage", conditions, **settings), 1)
+        self.assertEqual(self.exercise("coverage", expected, **settings), 0)
+
     def test_socket_profiles_require_the_mounted_server_and_live_application(self):
         settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
         for profile, socket_checks in [

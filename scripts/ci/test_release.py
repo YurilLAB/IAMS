@@ -74,3 +74,18 @@ class ReleaseTests(unittest.TestCase):
             events[0]["profile"].update(profile)
             with self.assertRaises(ValueError):
                 verify(events, self.root)
+
+    def test_coverage_worker_supports_debug_builds_but_rejects_test_artifacts(self):
+        events = copy.deepcopy(self.events)
+        for artifact in events[:-1]:
+            artifact["profile"].update(debug_assertions=True, opt_level="0")
+        self.assertEqual(verify(events, self.root, optimized=False)[0], 2)
+        for pos in range(3):
+            for field in ["test", "test-util"]:
+                settings = copy.deepcopy(events)
+                if field == "test":
+                    settings[pos]["profile"]["test"] = True
+                else:
+                    settings[pos]["features"] = ["test-util"]
+                with self.assertRaises(ValueError):
+                    verify(settings, self.root, optimized=False)
