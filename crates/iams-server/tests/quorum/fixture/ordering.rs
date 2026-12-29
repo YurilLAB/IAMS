@@ -1,0 +1,238 @@
+//! Disposable PostgreSQL ordering and signer fixture. Never migrate a live
+//! IAMS database here. Only the test schema has this receipt table.
+use super::*;
+use iams_core::{
+    Store,
+    model::{Card, Tenant},
+};
+use iams_crypto::{Algorithm, SigningKey, b64};
+use iams_oidc::authority::records::{Record, is_genuine};
+use iams_store_postgres::{PostgresOptions, PostgresStore};
+use sqlx_core::{error::Error, query::query, row::Row, types::Json};
+use sqlx_postgres::PgPool;
+
+struct Signer(SigningKey);
+impl Signer {
+    fn issue(
+        &self,
+        view: &View,
+        r: &Request,
+        votes: &[Vote],
+        user: &User,
+        role: &Role,
+    ) -> Option<User> {
+        let now = SystemClock.now();
+        let mut next = view.apply(r, votes, now, user, role)?;
+        let serial = user.card.serial.checked_add(1)?.max(now);
+        let signature = b64::encode(self.0.try_sign(&next.message(serial)).ok()?);
+        next.card = Card {
+            serial,
+            signature,
+            mark: None,
+        };
+        Some(next)
+    }
+}
+
+struct Order {
+    pool: PgPool,
+    schema: String,
+    signer: Signer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Denied,
+    Committed,
+    Recorded,
+}
+impl Order {
+    async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
+        for _ in 0..4 {
+            match self.attempt(view, r, votes).await {
+                Ok(outcome) => return outcome,
+                Err(e)
+                    if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001") =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("unexpected transaction error: {e}"),
+            }
+        }
+        Outcome::Denied
+    }
+    async fn attempt(&self, view: &View, r: &Request, votes: &[Vote]) -> Result<Outcome, Error> {
+        let p = &r.proposal;
+        if !view.permits(r, votes, SystemClock.now()) {
+            return Ok(Outcome::Denied);
+        }
+        let mut tx = self.pool.begin().await?;
+        query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .execute(&mut *tx)
+            .await?;
+        query(&format!("SET LOCAL search_path TO {}", self.schema))
+            .execute(&mut *tx)
+            .await?;
+        let current = query("SELECT domain FROM fence WHERE active FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await?;
+        if current.try_get::<Json<Domain>, _>("domain")?.0 != p.domain {
+            return Ok(Outcome::Denied);
+        }
+        let id = p.id.as_slice();
+        let digest = p.ballot().digest;
+        if let Some(row) = query("SELECT digest FROM receipts WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            return Ok(if row.try_get::<Vec<u8>, _>("digest")? == digest {
+                Outcome::Recorded
+            } else {
+                Outcome::Denied
+            });
+        }
+        let target = p.grant.target.0;
+        let row = query("SELECT data,version FROM users WHERE id=$1 AND tenant_id=$2 FOR UPDATE")
+            .bind(target)
+            .bind(p.grant.tenant.0)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut user = row.try_get::<Json<User>, _>("data")?.0;
+        let revision = row.try_get::<i64, _>("version")?;
+        user.version = revision as u64;
+        let role = query("SELECT data FROM roles WHERE id=$1 AND tenant_id=$2 FOR SHARE")
+            .bind(p.grant.role.0)
+            .bind(p.grant.tenant.0)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get::<Json<Role>, _>("data")?
+            .0;
+        if view
+            .apply(r, votes, SystemClock.now(), &user, &role)
+            .is_none()
+        {
+            return Ok(Outcome::Denied);
+        }
+        let reserved=query("INSERT INTO receipts(id,digest,target,revision,votes) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            .bind(id).bind(digest.as_slice()).bind(target).bind(revision).bind(Json(votes)).execute(&mut *tx).await?;
+        if reserved.rows_affected() != 1 {
+            return Ok(Outcome::Denied);
+        }
+        // No bytes leave this transaction before COMMIT succeeds.
+        let Some(next) = self.signer.issue(view, r, votes, &user, &role) else {
+            return Ok(Outcome::Denied);
+        };
+        let result=query("UPDATE users SET data=$1,version=version+1 WHERE id=$2 AND version=$3 AND clock_timestamp()<to_timestamp($4)")
+            .bind(Json(&next)).bind(target).bind(revision).bind(p.expires as f64).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Ok(Outcome::Denied);
+        }
+        tx.commit().await?;
+        Ok(Outcome::Committed)
+    }
+}
+
+pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[KeeperSecret; 5]) {
+    let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
+    let opts = PostgresOptions {
+        schema: Some(schema.clone()),
+        ..Default::default()
+    };
+    let store = PostgresStore::connect(url, opts).await.unwrap();
+    let pool = PgPool::connect(url).await.unwrap();
+    let r = &site.request;
+    let p = &r.proposal;
+    let view = &site.view;
+    let tenant = Tenant {
+        id: p.grant.tenant,
+        name: "fixture".into(),
+        slug: "test".into(),
+        created_at: p.issued,
+    };
+    store.create_tenant(tenant).await.unwrap();
+    store.create_user(site.user.clone()).await.unwrap();
+    store.create_role(site.role.clone()).await.unwrap();
+    query(&format!("CREATE TABLE {schema}.receipts(id bytea PRIMARY KEY,digest bytea NOT NULL,target uuid NOT NULL,revision bigint NOT NULL,votes jsonb NOT NULL,UNIQUE(target,revision))")).execute(&pool).await.unwrap();
+    query(&format!(
+        "CREATE TABLE {schema}.fence(active boolean PRIMARY KEY,domain jsonb NOT NULL)"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    query(&format!("INSERT INTO {schema}.fence VALUES(true,$1)"))
+        .bind(Json(&p.domain))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let order = Order {
+        pool,
+        schema: schema.clone(),
+        signer: Signer(SigningKey::generate(Algorithm::EdDSA)),
+    };
+    let count = || async {
+        query(&format!("SELECT count(*) AS n FROM {schema}.receipts"))
+            .fetch_one(&order.pool)
+            .await
+            .unwrap()
+            .get::<i64, _>("n")
+    };
+    assert!(
+        order
+            .signer
+            .issue(view, r, &votes[..2], &site.user, &site.role)
+            .is_none()
+    );
+    assert_eq!(order.commit(view, r, &votes[..2]).await, Outcome::Denied);
+    assert_eq!(count().await, 0);
+    assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), site.user);
+    // Simulate a double-voting intersection. Both bundles are valid.
+    let mut rival = r.clone();
+    let mut second = site.role.clone();
+    second.id = RoleId::generate();
+    second.name = "auditor".into();
+    store.create_role(second.clone()).await.unwrap();
+    rival.proposal.grant = Grant::derive(p.grant.actor, &site.user, &second, p.grant.evidence)
+        .unwrap()
+        .0;
+    let alternative = View::new(
+        p.domain.clone(),
+        rival.proposal.grant.clone(),
+        site.ops.clone(),
+        site.until,
+    )
+    .unwrap();
+    rival.proposal.id = *random::bytes();
+    rival.approvals = vec![site.operator.sign(&rival.proposal.bytes())];
+    let other: Vec<_> = keys[..3]
+        .iter()
+        .map(|k| rival.proposal.ballot().sign(k, true))
+        .collect();
+    assert!(alternative.permits(&rival, &other, SystemClock.now()));
+    let (a, b) = tokio::join!(
+        order.commit(view, r, &votes[2..]),
+        order.commit(&alternative, &rival, &other)
+    );
+    let retry = match (a, b) {
+        (Outcome::Committed, Outcome::Denied) => order.commit(view, r, &votes[2..]).await,
+        (Outcome::Denied, Outcome::Committed) => order.commit(&alternative, &rival, &other).await,
+        pair => panic!("unexpected ordering {pair:?}"),
+    };
+    assert_eq!(retry, Outcome::Recorded);
+    assert_eq!(count().await, 1);
+    let current = store.user(site.user.id).await.unwrap().unwrap();
+    assert_eq!(current.version, site.user.version + 1);
+    assert_ne!(
+        current.has_role(site.role.id, SystemClock.now()),
+        current.has_role(second.id, SystemClock.now())
+    );
+    assert_eq!(current.roles.len(), 1);
+    assert!(is_genuine(order.signer.0.verifying_key(), &current));
+    query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&order.pool)
+        .await
+        .unwrap();
+    println!(
+        "PostgreSQL role grant, independent signature check, conflicting bundles and retry passed"
+    );
+}

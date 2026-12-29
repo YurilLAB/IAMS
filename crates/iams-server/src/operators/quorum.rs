@@ -1,0 +1,443 @@
+//! Experimental authorization for a single, independently provisioned role
+//! grant. There is deliberately no production activation path yet.
+pub mod membership;
+
+use super::{MOST_OPERATORS, Operators};
+use iams_core::{
+    RoleId, TenantId, UserId,
+    model::{Role, User},
+};
+use iams_crypto::{
+    hash::sha256,
+    keeper::{
+        KeeperSecret,
+        vote::{Ballot, Roster, Vote},
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, Write},
+};
+use zeroize::Zeroizing;
+
+type Digest = [u8; 32];
+const TTL: u64 = 30;
+const MAX_LOG: u64 = 8 * 1024 * 1024;
+
+/// Independently authenticated snapshot. Only digests and public IDs go to voters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub tenant: TenantId,
+    pub actor: UserId,
+    pub target: UserId,
+    pub role: RoleId,
+    pub role_digest: Digest,
+    pub revision: u64,
+    pub before: Digest,
+    pub after: Digest,
+    pub evidence: Digest,
+}
+
+fn fingerprint(value: &impl Serialize) -> Option<Digest> {
+    let bytes = Zeroizing::new(serde_json::to_vec(value).ok()?);
+    Some(sha256(&*bytes))
+}
+
+impl Grant {
+    /// Derive the only allowed outcome from authoritative records. Never
+    /// accept a caller-supplied replacement user.
+    pub fn derive(
+        actor: UserId,
+        user: &User,
+        role: &Role,
+        evidence: Digest,
+    ) -> Option<(Self, User)> {
+        if actor == user.id
+            || !user.is_active()
+            || user.tenant_id != role.tenant_id
+            || user.roles.contains(&role.id)
+        {
+            return None;
+        }
+        let mut next = user.clone();
+        next.give_role(role.id, None);
+        next.version = next.version.checked_add(1)?;
+        Some((
+            Self {
+                tenant: user.tenant_id,
+                actor,
+                target: user.id,
+                role: role.id,
+                role_digest: fingerprint(role)?,
+                revision: user.version,
+                before: fingerprint(user)?,
+                after: fingerprint(&next)?,
+                evidence,
+            },
+            next,
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Domain {
+    pub cluster: [u8; 16],
+    pub epoch: u64,
+    pub roster: Digest,
+    pub policy: Digest,
+    pub executor: Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    pub domain: Domain,
+    pub id: [u8; 16],
+    pub grant: Grant,
+    pub issued: u64,
+    pub expires: u64,
+}
+
+impl Proposal {
+    /// Fixed-width, big-endian fields. Operation and schema in the prefix.
+    pub fn bytes(&self) -> Vec<u8> {
+        let d = &self.domain;
+        let g = &self.grant;
+        [
+            b"iams role grant v1\0".as_slice(),
+            &d.cluster,
+            &d.epoch.to_be_bytes(),
+            &d.roster,
+            &d.policy,
+            &d.executor,
+            &self.id,
+            g.tenant.as_bytes(),
+            g.actor.as_bytes(),
+            g.target.as_bytes(),
+            g.role.as_bytes(),
+            &g.role_digest,
+            &g.revision.to_be_bytes(),
+            &g.before,
+            &g.after,
+            &g.evidence,
+            &self.issued.to_be_bytes(),
+            &self.expires.to_be_bytes(),
+        ]
+        .concat()
+    }
+    pub fn ballot(&self) -> Ballot {
+        Ballot {
+            digest: sha256(self.bytes()),
+            epoch: self.domain.epoch,
+            expires: self.expires,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub proposal: Proposal,
+    pub approvals: Vec<Vec<u8>>,
+}
+
+fn approved(ops: &Operators, bytes: &[u8], sigs: &[Vec<u8>]) -> bool {
+    sigs.len() <= MOST_OPERATORS
+        && ops
+            .keys
+            .iter()
+            .filter(|key| sigs.iter().any(|sig| key.has_signed(bytes, sig)))
+            .take(ops.needed)
+            .count()
+            == ops.needed
+}
+
+/// One trusted view, provisioned outside the coordinator. The operator list
+/// must come from recorded state. Its expiry also bounds disconnected use.
+#[derive(Clone, Debug)]
+pub struct View {
+    domain: Domain,
+    grant: Grant,
+    roster: Roster,
+    operators: Operators,
+    until: u64,
+}
+
+impl View {
+    pub fn new(domain: Domain, grant: Grant, operators: Operators, until: u64) -> Option<Self> {
+        let roster = membership::roster(&operators)?;
+        if domain.epoch == 0 || domain.roster != roster.digest() {
+            return None;
+        }
+        Some(Self {
+            domain,
+            grant,
+            operators,
+            roster,
+            until,
+        })
+    }
+    fn accepts(&self, r: &Request, now: u64) -> bool {
+        let p = &r.proposal;
+        p.domain == self.domain
+            && p.grant == self.grant
+            && p.id != [0; 16]
+            && p.issued <= now
+            && now < p.expires
+            && p.expires <= self.until
+            && p.expires - p.issued <= TTL
+            && approved(&self.operators, &p.bytes(), &r.approvals)
+    }
+    pub fn permits(&self, r: &Request, votes: &[Vote], now: u64) -> bool {
+        self.accepts(r, now) && self.roster.approves(r.proposal.ballot(), votes, now)
+    }
+    /// Called separately at ordering and at release against freshly read state.
+    pub fn apply(
+        &self,
+        r: &Request,
+        votes: &[Vote],
+        now: u64,
+        user: &User,
+        role: &Role,
+    ) -> Option<User> {
+        if !self.permits(r, votes, now) {
+            return None;
+        }
+        let (grant, next) = Grant::derive(self.grant.actor, user, role, self.grant.evidence)?;
+        (grant == self.grant).then_some(next)
+    }
+}
+
+/// A single writer owns the journal for this identity. Refuse torn, corrupt
+/// or oversized histories. Losing a journal requires offline recovery.
+pub struct Voter {
+    key: KeeperSecret,
+    file: File,
+    records: Vec<(Proposal, Vote)>,
+    healthy: bool,
+}
+impl std::fmt::Debug for Voter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Voter").finish_non_exhaustive()
+    }
+}
+impl Voter {
+    pub fn open(key: KeeperSecret, mut file: File) -> io::Result<Self> {
+        file.try_lock().map_err(io::Error::from)?;
+        file.rewind()?;
+        let mut data = Vec::new();
+        (&mut file).take(MAX_LOG + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_LOG || (!data.is_empty() && !data.ends_with(b"\n")) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut records = Vec::new();
+        for bytes in data.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+            let (p, v): (Proposal, Vote) =
+                serde_json::from_slice(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+            if p.ballot() != v.ballot || !v.authentic(&key.public()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            records.push((p, v));
+        }
+        Ok(Self {
+            key,
+            file,
+            records,
+            healthy: true,
+        })
+    }
+
+    /// A failed durable write poisons this instance. Expired locks do not
+    /// block new proposals, but their IDs remain consumed.
+    pub fn decide(&mut self, view: &View, r: &Request, now: u64) -> io::Result<Option<Vote>> {
+        if !self.healthy || !view.roster.contains(&self.key.public()) || !view.accepts(r, now) {
+            return Ok(None);
+        }
+        let p = &r.proposal;
+        // Consult the most recent epoch before looking up a retry. Never
+        // revive a signed vote from an earlier epoch after restart.
+        if self.records.last().is_some_and(|(last, _)| {
+            last.domain.cluster != p.domain.cluster
+                || last.domain.epoch > p.domain.epoch
+                || (last.domain.epoch == p.domain.epoch && last.domain != p.domain)
+        }) {
+            return Ok(None);
+        }
+        let mut yes = true;
+        for (old, v) in &self.records {
+            if old.id == p.id {
+                return Ok((old == p).then(|| v.clone()));
+            }
+            if v.yes
+                && old.expires > now
+                && old.domain.cluster == p.domain.cluster
+                && old.grant.tenant == p.grant.tenant
+                && old.grant.target == p.grant.target
+                && old.grant.revision == p.grant.revision
+            {
+                yes = false;
+            }
+        }
+        let v = p.ballot().sign(&self.key, yes);
+        let mut line = serde_json::to_vec(&(p, &v))?;
+        line.push(b'\n');
+        self.healthy = false;
+        if self.file.stream_position()? + line.len() as u64 > MAX_LOG {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.file.write_all(&line)?;
+        self.file.sync_all()?;
+        self.records.push((p.clone(), v.clone()));
+        self.healthy = true;
+        Ok(Some(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use iams_crypto::operator::OperatorSecret;
+
+    fn vector() -> Proposal {
+        Proposal {
+            domain: Domain {
+                cluster: [1; 16],
+                epoch: 2,
+                roster: [3; 32],
+                policy: [4; 32],
+                executor: [5; 32],
+            },
+            id: [6; 16],
+            grant: Grant {
+                tenant: TenantId::from_slice(&[7; 16]).unwrap(),
+                actor: UserId::from_slice(&[8; 16]).unwrap(),
+                target: UserId::from_slice(&[9; 16]).unwrap(),
+                role: RoleId::from_slice(&[10; 16]).unwrap(),
+                role_digest: [11; 32],
+                revision: 12,
+                before: [13; 32],
+                after: [14; 32],
+                evidence: [15; 32],
+            },
+            issued: 16,
+            expires: 17,
+        }
+    }
+
+    #[test]
+    fn stable_v1_encoding_and_every_field_is_bound() {
+        let p = vector();
+        // Independently construct the wire vector without a struct serializer.
+        let mut expected = b"iams role grant v1\0".to_vec();
+        for (i, n) in [
+            16, 8, 32, 32, 32, 16, 16, 16, 16, 16, 32, 8, 32, 32, 32, 8, 8,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if n == 8 {
+                expected.extend([0; 7]);
+                expected.push(i as u8 + 1)
+            } else {
+                expected.extend(std::iter::repeat_n(i as u8 + 1, n))
+            }
+        }
+        assert_eq!(p.bytes(), expected);
+        let key = KeeperSecret::generate();
+        let vote = p.ballot().sign(&key, true);
+        let mutations: [fn(&mut Proposal); 17] = [
+            |p| p.domain.cluster[0] ^= 1,
+            |p| p.domain.epoch += 1,
+            |p| p.domain.roster[0] ^= 1,
+            |p| p.domain.policy[0] ^= 1,
+            |p| p.domain.executor[0] ^= 1,
+            |p| p.id[0] ^= 1,
+            |p| p.grant.tenant = TenantId::generate(),
+            |p| p.grant.actor = UserId::generate(),
+            |p| p.grant.target = UserId::generate(),
+            |p| p.grant.role = RoleId::generate(),
+            |p| p.grant.role_digest[0] ^= 1,
+            |p| p.grant.revision += 1,
+            |p| p.grant.before[0] ^= 1,
+            |p| p.grant.after[0] ^= 1,
+            |p| p.grant.evidence[0] ^= 1,
+            |p| p.issued -= 1,
+            |p| p.expires += 1,
+        ];
+        for mutate in mutations {
+            let mut altered = p.clone();
+            mutate(&mut altered);
+            let mut copy = vote.clone();
+            copy.ballot = altered.ballot();
+            assert!(!copy.authentic(&key.public()));
+        }
+    }
+
+    #[test]
+    fn restart_fences_earlier_epoch_and_expiry_releases_the_lock() {
+        let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
+        let operator = OperatorSecret::generate();
+        let mut ops = Operators::new(vec![operator.public()], 1).unwrap();
+        ops.keepers = keys.iter().map(KeeperSecret::public).collect();
+        let mut p = vector();
+        p.domain.roster = membership::roster(&ops).unwrap().digest();
+        let view =
+            |p: &Proposal| View::new(p.domain.clone(), p.grant.clone(), ops.clone(), 90).unwrap();
+        let request = |p: &Proposal| Request {
+            proposal: p.clone(),
+            approvals: vec![operator.sign(&p.bytes())],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        File::create_new(&path).unwrap();
+        let open = || {
+            Voter::open(
+                KeeperSecret::from_text(&keys[0].to_text()).unwrap(),
+                File::options().read(true).append(true).open(&path).unwrap(),
+            )
+        };
+        let mut keeper = open().unwrap();
+        assert!(open().is_err());
+        let old = request(&p);
+        assert!(keeper.decide(&view(&p), &old, 16).unwrap().unwrap().yes);
+        let mut next = p.clone();
+        next.id[0] += 1;
+        next.expires = 20;
+        let no = keeper
+            .decide(&view(&p), &request(&next), 16)
+            .unwrap()
+            .unwrap();
+        assert!(!no.yes);
+        assert_eq!(
+            keeper
+                .decide(&view(&p), &request(&next), 17)
+                .unwrap()
+                .unwrap(),
+            no
+        );
+        next.id[0] += 1;
+        next.domain.epoch += 1;
+        assert!(
+            keeper
+                .decide(&view(&next), &request(&next), 17)
+                .unwrap()
+                .unwrap()
+                .yes
+        );
+        drop(keeper);
+        let mut recovered = open().unwrap();
+        assert!(recovered.decide(&view(&p), &old, 16).unwrap().is_none());
+        drop(recovered);
+        File::options()
+            .append(true)
+            .open(path.as_path())
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        assert!(open().is_err());
+    }
+}

@@ -1,0 +1,234 @@
+mod ordering;
+use iams_core::{
+    Clock, RoleId, SystemClock, TenantId, UserId,
+    model::{Role, User},
+};
+use iams_crypto::{
+    hash::sha256,
+    keeper::{
+        KeeperSecret,
+        vote::{Roster, Vote},
+    },
+    operator::OperatorSecret,
+    random,
+};
+use iams_server::{
+    confine::{Needs, confine},
+    operators::{
+        Operators,
+        quorum::{Domain, Grant, Proposal, Request, View, Voter},
+    },
+};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+fn send(to: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(value)?);
+    let n = u16::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    to.write_all(&n.to_be_bytes())?;
+    to.write_all(&bytes)
+}
+fn receive<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
+    let mut size = [0; 2];
+    from.read_exact(&mut size)?;
+    let mut data = Zeroizing::new(vec![0; u16::from_be_bytes(size) as usize]);
+    from.read_exact(&mut data)?;
+    serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn worker(path: &Path) {
+    let _protection = iams_server::harden::protect_memory();
+    let (secret, domain, grant, ops, until): (String, Domain, Grant, Operators, u64) =
+        receive(&mut io::stdin()).unwrap();
+    let secret = Zeroizing::new(secret);
+    let key = KeeperSecret::from_text(&secret).unwrap();
+    drop(secret);
+    let view = View::new(domain, grant, ops, until).unwrap();
+    let journal = File::options().read(true).append(true).open(path).unwrap();
+    let mut voter = Voter::open(key, journal).unwrap();
+    let mut line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
+    assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
+    assert!(File::open("/etc/hosts").is_err());
+    assert!(UnixStream::pair().is_err());
+    while let Ok(r) = receive::<Request>(&mut line) {
+        let decision = voter.decide(&view, &r, SystemClock.now()).unwrap();
+        send(&mut line, &decision).unwrap();
+    }
+}
+
+struct Peer {
+    child: Child,
+    line: UnixStream,
+}
+impl Peer {
+    fn start(key: &KeeperSecret, site: &Site, path: &Path) -> Self {
+        let (line, other) = UnixStream::pair().unwrap();
+        line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        line.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--voter")
+            .arg(path)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(OwnedFd::from(other))
+            .spawn()
+            .unwrap();
+        let p = &site.request.proposal;
+        send(
+            &mut child.stdin.take().unwrap(),
+            &(&*key.to_text(), &p.domain, &p.grant, &site.ops, site.until),
+        )
+        .unwrap();
+        Self { line, child }
+    }
+    fn vote(&mut self, r: &Request) -> Option<Vote> {
+        send(&mut self.line, r).ok()?;
+        receive(&mut self.line).ok()?
+    }
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.line.shutdown(std::net::Shutdown::Both);
+        let _ = self.child.wait();
+    }
+}
+
+struct Site {
+    user: User,
+    role: Role,
+    ops: Operators,
+    operator: OperatorSecret,
+    request: Request,
+    view: View,
+    until: u64,
+}
+impl Site {
+    fn new(keys: &[KeeperSecret; 5]) -> Self {
+        let operator = OperatorSecret::generate();
+        let public = keys.each_ref().map(KeeperSecret::public);
+        let ops: Operators = serde_json::from_value(serde_json::json!({
+            "keys":[operator.public().to_string()],"needed":1,"recovery":[],
+            "keepers":public.each_ref().map(ToString::to_string)
+        }))
+        .unwrap();
+        let now = SystemClock.now();
+        let user = User::new(TenantId::generate(), "synthetic".into(), now);
+        let role = Role {
+            id: RoleId::generate(),
+            tenant_id: user.tenant_id,
+            name: "reviewer".into(),
+            description: None,
+            permissions: Default::default(),
+            created_at: now,
+            card: Default::default(),
+        };
+        let (grant, _) = Grant::derive(
+            UserId::generate(),
+            &user,
+            &role,
+            sha256(b"fixture evidence"),
+        )
+        .unwrap();
+        let domain = Domain {
+            cluster: *random::bytes(),
+            epoch: 1,
+            roster: Roster::new(public).unwrap().digest(),
+            policy: sha256(b"synthetic single grant"),
+            executor: sha256(b"isolated test executor"),
+        };
+        let until = now + 60;
+        let view = View::new(domain.clone(), grant.clone(), ops.clone(), until).unwrap();
+        let proposal = Proposal {
+            domain,
+            id: *random::bytes(),
+            grant,
+            issued: now,
+            expires: now + 30,
+        };
+        let approvals = vec![operator.sign(&proposal.bytes())];
+        Self {
+            user,
+            role,
+            ops,
+            operator,
+            request: Request {
+                proposal,
+                approvals,
+            },
+            view,
+            until,
+        }
+    }
+}
+pub fn run() {
+    if std::env::args().nth(1).as_deref() == Some("--voter") {
+        return worker(Path::new(&std::env::args_os().nth(2).unwrap()));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let keys = std::array::from_fn(|_| KeeperSecret::generate());
+    let site = Site::new(&keys);
+    let path = |i: usize| dir.path().join(i.to_string());
+    let mut peers: [Peer; 5] = std::array::from_fn(|i| {
+        File::create_new(path(i)).unwrap().sync_all().unwrap();
+        Peer::start(&keys[i], &site, &path(i))
+    });
+    let r = &site.request;
+    let votes = std::thread::scope(|s| {
+        let calls = peers
+            .iter_mut()
+            .map(|peer| s.spawn(|| peer.vote(r)))
+            .collect::<Vec<_>>();
+        calls
+            .into_iter()
+            .map(|c| c.join().unwrap().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for (v, k) in votes.iter().zip(&keys) {
+        assert!(v.yes && v.authentic(&k.public()))
+    }
+    let now = SystemClock.now();
+    let apply = |votes: &[Vote]| site.view.apply(r, votes, now, &site.user, &site.role);
+    assert!(apply(&votes[..2]).is_none());
+    assert!(apply(&votes[2..]).unwrap().has_role(site.role.id, now));
+    assert!(!site.view.permits(r, &votes, r.proposal.expires));
+    assert!(!site.view.permits(r, &votes, r.proposal.issued - 1));
+    let mut bad = r.clone();
+    bad.approvals.clear();
+    assert!(peers[0].vote(&bad).is_none());
+    assert!(!site.view.permits(&bad, &votes, now));
+    drop(peers);
+    let mut restarted = Peer::start(&keys[0], &site, &path(0));
+    assert_eq!(restarted.vote(r).unwrap(), votes[0]);
+    let mut other = r.clone();
+    other.proposal.id = *random::bytes();
+    other.approvals = vec![site.operator.sign(&other.proposal.bytes())];
+    assert!(!restarted.vote(&other).unwrap().yes);
+    assert!(!site.view.permits(&other, &votes, now));
+    for (i, key) in keys.iter().enumerate() {
+        let audit = std::fs::read_to_string(path(i)).unwrap();
+        assert!(!audit.contains(&*key.to_text()));
+        assert!(!audit.contains("synthetic"));
+    }
+    println!("five confined voters, two/three decisions, expiry and restart passed");
+    if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ordering::exercise(&url, &site, &votes, &keys));
+    } else {
+        eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
+    }
+}

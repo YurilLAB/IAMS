@@ -22,6 +22,8 @@
 //! of their own. But they can't make a signature, so what they do has none: the next
 //! start tells the security contacts, and `iams audit verify` says it for ever.
 
+pub mod quorum;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;

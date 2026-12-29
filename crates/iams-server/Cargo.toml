@@ -52,6 +52,8 @@ tokio-rustls.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
 iams-store-postgres.workspace = true
 proptest.workspace = true
 http-body-util.workspace = true
@@ -73,3 +75,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "quorum"
+harness = false
