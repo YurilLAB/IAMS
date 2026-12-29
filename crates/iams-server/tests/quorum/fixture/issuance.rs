@@ -4,7 +4,6 @@
 use super::signer::Signer;
 use super::*;
 use crate::common::{ISSUER, REDIRECT, T};
-use iams_core::ManualClock;
 use iams_crypto::{KeyRing, SigningKey};
 use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Service};
 use iams_server::operators::quorum::{
@@ -44,7 +43,6 @@ struct Job {
 }
 #[derive(Debug)]
 struct Bridge {
-    clock: Arc<ManualClock>,
     schedule: Arc<Mutex<Schedule>>,
     tx: mpsc::Sender<Job>,
     online: Live,
@@ -75,9 +73,7 @@ impl Service for Bridge {
                 return self.probe(e, b, schedule);
             }
         }
-        let answer = live.gate.authorize(e, b);
-        self.clock.set(SystemClock.now());
-        answer
+        live.gate.authorize(e, b)
     }
 }
 impl Bridge {
@@ -93,9 +89,7 @@ impl Bridge {
                 reply,
             })
             .ok()?;
-        let result = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        self.clock.set(SystemClock.now());
-        result
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 }
 

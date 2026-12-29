@@ -22,7 +22,12 @@ pub(super) async fn verify_scope(t: &T) {
     };
     assert!(
         t.store
-            .reserve_login_attempt(before.id, Browser::New, t.clock.now(), &different)
+            .reserve_login_attempt(
+                before.id,
+                Browser::New,
+                t.state.provider.clock.now(),
+                &different
+            )
             .await
             .is_err()
     );

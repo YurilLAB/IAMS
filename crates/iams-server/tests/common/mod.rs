@@ -139,7 +139,7 @@ pub(crate) async fn setup_with_cost(
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
     let log = audit_log(&audit);
     let setup = authority_with_cost(&keys, &config, &clock, &log, make_hasher());
-    let store = guarded(&raw, &setup, &clock, &log);
+    let store = guarded(&raw, &setup, clock.clone(), &log);
     let tenant = Tenant {
         id: TenantId::generate(),
         slug: "acme".into(),
@@ -226,14 +226,13 @@ pub(crate) async fn setup_with_cost(
     store.create_client(portal.unwrap()).await.unwrap();
 
     let authority = authority_with_cost(&keys, &config, &clock, &log, make_hasher());
-    let shared = (raw, clock, keys);
     let known = (tenant.id, secret);
     instance_with(
-        shared,
+        (raw, clock.clone(), keys),
         known,
         (audit, log),
         config,
-        setup,
+        (setup, clock),
         authority,
         |mut s| {
             s.provider.hasher = make_hasher();
@@ -289,7 +288,7 @@ pub(crate) fn audit_log(sink: &Arc<MemorySink>) -> Arc<AuditLog> {
 pub(crate) fn authority_of(
     keys: &Arc<KeyRing>,
     config: &ProviderConfig,
-    clock: &Arc<ManualClock>,
+    clock: &Arc<impl Clock + 'static>,
     log: &Arc<AuditLog>,
 ) -> LocalAuthority {
     authority_with_cost(
@@ -304,7 +303,7 @@ pub(crate) fn authority_of(
 fn authority_with_cost(
     keys: &Arc<KeyRing>,
     config: &ProviderConfig,
-    clock: &Arc<ManualClock>,
+    clock: &Arc<impl Clock + 'static>,
     log: &Arc<AuditLog>,
     hasher: PasswordHasher,
 ) -> LocalAuthority {
@@ -326,16 +325,11 @@ fn authority_with_cost(
 fn guarded(
     raw: &Arc<dyn Store>,
     authority: &LocalAuthority,
-    clock: &Arc<ManualClock>,
+    clock: Arc<dyn Clock>,
     log: &Arc<AuditLog>,
 ) -> Arc<dyn Store> {
     let key = authority.records_key().clone();
-    Arc::new(GuardedStore::new(
-        raw.clone(),
-        key,
-        log.clone(),
-        clock.clone(),
-    ))
+    Arc::new(GuardedStore::new(raw.clone(), key, log.clone(), clock))
 }
 
 fn instance(
@@ -348,33 +342,35 @@ fn instance(
 ) -> T {
     let authority = authority_of(&keys, &config, &clock, &log);
     instance_with(
-        (raw, clock, keys),
+        (raw, clock.clone(), keys),
         (tenant, secret),
         (audit, log),
         config,
-        setup,
+        (setup, clock),
         authority,
         customise,
     )
 }
 
+/// The setup clock may be frozen in a prior TOTP step. A live service
+/// can instead share wall time with independent executors.
 pub(crate) fn instance_with(
-    (raw, clock, keys): (Arc<dyn Store>, Arc<ManualClock>, Arc<KeyRing>),
+    (raw, service_clock, keys): (Arc<dyn Store>, Arc<dyn Clock>, Arc<KeyRing>),
     (tenant, secret): (TenantId, String),
     (audit, log): (Arc<MemorySink>, Arc<AuditLog>),
     config: ProviderConfig,
-    setup: LocalAuthority,
+    (setup, clock): (LocalAuthority, Arc<ManualClock>),
     authority: LocalAuthority,
     customise: impl FnOnce(AppState) -> AppState,
 ) -> T {
     let authority = Arc::new(authority.with_history(&audit.records()));
-    let store = guarded(&raw, &authority, &clock, &log);
+    let store = guarded(&raw, &authority, service_clock.clone(), &log);
     let provider = Provider {
         watch: Arc::default(),
         store: store.clone(),
         authority: authority.clone(),
         keys: keys.clone(),
-        clock: clock.clone(),
+        clock: service_clock,
         hasher: PasswordHasher::insecure_fast_for_tests(),
         queues: Arc::default(),
         audit: log,

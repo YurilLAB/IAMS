@@ -80,7 +80,8 @@ async fn realm(
     let keys = Arc::new(KeyRing::new(SigningKey::held_elsewhere(
         signer.public.clone(),
     )));
-    let authority = authority_of(&keys, &config, &prior.clock, &log);
+    let service_clock = Arc::new(SystemClock);
+    let authority = authority_of(&keys, &config, &service_clock, &log);
     let verifier = SigningKey::generate(Algorithm::EdDSA);
     let client = prior.store.client("portal").await.unwrap().unwrap();
     let subject = prior
@@ -154,7 +155,6 @@ async fn realm(
     let faults = online.faults.clone();
     let bridge = Bridge {
         online,
-        clock: prior.clock.clone(),
         schedule,
         tx,
     };
@@ -163,19 +163,15 @@ async fn realm(
         .unwrap();
     let setup = authority_of(&keys, &config, &prior.clock, &log);
     let t = instance_with(
-        (Arc::new(store.clone()), prior.clock, keys),
+        (Arc::new(store.clone()), service_clock, keys),
         (prior.tenant, prior.secret),
         (prior.audit, log),
         config,
-        setup,
+        (setup, prior.clock),
         authority,
         |s| s,
     );
     assert!(t.keys.active().verification_only());
-    // Enrollment uses a manual clock in an earlier TOTP step. Real
-    // provisioning and ACL checks above may outlast the Porter's entire
-    // freshness window. Begin the interactive requests at wall time.
-    t.clock.set(SystemClock.now());
     Realm {
         t,
         secret,
@@ -233,7 +229,7 @@ fn verify(t: &T, r: &Resp) -> String {
             issuer: ISSUER,
             audience: "portal",
             typ: jwt::TYP_ID_TOKEN,
-            now: t.clock.now(),
+            now: t.state.provider.clock.now(),
             leeway: 0,
         },
     )
@@ -256,7 +252,7 @@ fn refused(r: &Resp) {
     );
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Login,
     Redeem,
@@ -323,11 +319,22 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         assert_eq!(state(pool, &schema).await, expected);
     }
     let app = App::new(Algorithm::EdDSA);
-    let proof = || app.proof("POST", &format!("{ISSUER}/token"), None, t.clock.now());
+    let proof = || {
+        app.proof(
+            "POST",
+            &format!("{ISSUER}/token"),
+            None,
+            t.state.provider.clock.now(),
+        )
+    };
     let flow = start_flow(&t, "openid offline_access").await;
     let password = submit_password(&t, &flow, "bob", PASSWORD).await;
     assert_eq!(password.status, StatusCode::OK);
-    let code = totp::code_at(&secret, t.clock.now(), &Default::default());
+    if fail == Failure::DirectLocal {
+        // Reproduce a user taking longer than the five-second evidence window.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    }
+    let code = totp::code_at(&secret, t.state.provider.clock.now(), &Default::default());
     if fail == Failure::Login {
         select(path(2));
     } else if fail == Failure::HoldBeforeWrite {
@@ -350,7 +357,14 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     } else if fail == Failure::Login {
         refused(&second)
     } else {
-        assert_eq!(second.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            second.status,
+            StatusCode::SEE_OTHER,
+            "case={fail:?}, clock_delta={}, reader={:?}, writer={:?}",
+            t.state.provider.clock.now().abs_diff(SystemClock.now()),
+            reader.status(),
+            writer.status()
+        );
         if direct {
             let user = t
                 .store
@@ -360,6 +374,9 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
                 .unwrap();
             assert_eq!(user.attempts.failed_logins, 0);
             assert_eq!(user.attempts.pending_attempts, 0);
+            if fail == Failure::DirectLocal {
+                iams_core::conformance::observed("pg-delayed-mfa");
+            }
         }
         expected.issued += 1;
         expected.codes += 1;
@@ -647,14 +664,21 @@ pub(super) async fn exercise(url: &str) {
 
 async fn workload(t: &T, secret: &[u8], client: &Client, pids: Vec<u32>) -> (Sample, Sample) {
     let app = App::new(Algorithm::EdDSA);
-    let proof = || app.proof("POST", &format!("{ISSUER}/token"), None, t.clock.now());
+    let proof = || {
+        app.proof(
+            "POST",
+            &format!("{ISSUER}/token"),
+            None,
+            t.state.provider.clock.now(),
+        )
+    };
     let start = Start::new(pids.clone());
     let flow = start_flow(t, "openid offline_access").await;
     assert_eq!(
         submit_password(t, &flow, "bob", PASSWORD).await.status,
         StatusCode::OK
     );
-    let code = totp::code_at(secret, t.clock.now(), &Default::default());
+    let code = totp::code_at(secret, t.state.provider.clock.now(), &Default::default());
     let second = send(
         t,
         post_form(
@@ -718,14 +742,15 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
         let config = prior.state.provider.config.clone();
         let log = audit_log(&prior.audit);
         let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA)));
-        let authority = authority_of(&keys, &config, &prior.clock, &log);
+        let service_clock = Arc::new(SystemClock);
+        let authority = authority_of(&keys, &config, &service_clock, &log);
         let setup = authority_of(&keys, &config, &prior.clock, &log);
         let t = instance_with(
-            (Arc::new(client.clone()), prior.clock, keys),
+            (Arc::new(client.clone()), service_clock, keys),
             (prior.tenant, prior.secret),
             (prior.audit, log),
             config,
-            setup,
+            (setup, prior.clock),
             authority,
             |s| s,
         );
