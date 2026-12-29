@@ -57,7 +57,7 @@ pub struct Visitor {
     /// What this browser has of an earlier sign-in
     /// ([`NewSession::cookie`](crate::authority::NewSession::cookie)).
     pub session: Option<String>,
-    /// [`Here::Shown`](crate::authority::Here::Shown), a few minutes ago.
+    /// Recent proof of the browser key from [`crate::authority::Presence::Shown`].
     pub here: Option<String>,
 }
 

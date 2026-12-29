@@ -4,17 +4,19 @@
 `main`. Superseded runs of the same PR can be cancelled. Check the job
 summary for the **tested checkout**. On a PR, GitHub usually tests a merge
 of the proposed head and the target branch. The summary includes both
-revisions. A green run on an earlier head says nothing about a later one.
+revisions. Test, coverage and release reports fail on a changed revision
+or uncommitted files in CI. Local reports identify worktrees with edits.
+A green run on an earlier head says nothing about a later one.
 
 | Check | What it runs |
 |---|---|
 | Workflow and operation inventory | Check the workflow and test scripts, verify the coverage and evidence readers, and compare the approval matrix with the dispatchers and HTTP registrations |
-| fmt, clippy, test | Format and lint all targets, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
+| fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
 | minimum supported Rust | Compile all targets on Rust 1.89, run library tests for every crate and exercise the scanner process |
 | tests on PostgreSQL | Run the five-process fixture, the store, OIDC and server suites, and a privileged isolation run against PostgreSQL 16 |
 | Rust line coverage | Measure the libraries, selected integration suites and quorum driver with an independent PostgreSQL 16 service |
-| systemd service | Install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
-| static build | Test the workspace natively on x86-64 and ARM64 under musl, build the release, check hardware and exercise it in older distribution containers |
+| systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
+| static build | Test the workspace natively on x86-64 and ARM64 under musl, verify the release, check hardware and exercise it in older distribution containers |
 | fuzzing | Check the separate lockfile, enumerate all registered targets and use their seed corpora |
 | dependency audit | Fetch and audit both lockfiles against the same advisory database |
 
@@ -40,6 +42,15 @@ The coverage driver exercises the same three conditions.
 Isolated personal OIDC and administrative grant installations share a
 machine during testing. These tests establish no multi-host availability.
 
+The service and both native static jobs build the release with
+[`release.py`](../scripts/ci/release.py). It checks Cargo's compiler
+artifacts, including fresh cache hits, for every IAMS library and the
+server executable. It rejects test profiles, unoptimized builds, missing
+artifacts and any IAMS `test-util` feature. Those features provide
+test-only password costs, signing helpers and a software authenticator.
+The check covers the current Cargo invocation. It cannot attest to
+the provenance of a deployed binary.
+
 Some kernels lack the newer Landlock service restrictions. Some runners
 deny unprivileged user namespaces. Read the separate optional results.
 The privileged mount namespace test is required. Ordinary local
@@ -47,10 +58,12 @@ The privileged mount namespace test is required. Ordinary local
 
 The coverage table includes only tracked Rust files under each crate's
 `src` directory, including unit tests there. Its counts use LLVM's file
-totals. The changed-line column uses the PR base and distinct new or
-modified lines with a line mapping. Removed lines, documentation and
-unmapped code have no coverage value. A missing crate or corrupt report
-fails the job. The percentages are measurements, with no arbitrary pass
+totals. Each file must agree with LLVM's native JSON summary. The
+changed-line column uses the PR base and distinct new or modified lines
+with a position counter. Those counters and LLVM file totals can differ
+in either direction. Added lines with no mapping, including comments,
+are reported separately. Removed lines have no coverage value. A missing
+crate, mismatched export or corrupt report fails the job. The percentages are measurements, with no arbitrary pass
 threshold. The [measurement script](../scripts/ci/measure.sh) builds a
 normal worker first. Profiling hooks would try to write files when a
 confined process exits. The driver is measured and exercises those
@@ -59,7 +72,17 @@ process behavior need their own checks even when a coverage figure is high.
 
 ## Reproduce
 
-Run these checks from the repository root.
+Run these checks from the repository root. The documentation checks
+treat stale or private links as errors. The release build uses the default
+host target unless `CARGO_BUILD_TARGET` is set.
+
+```sh
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items
+python3 -B scripts/ci/release.py
+```
+
+For the workflow scripts and test profiles use the following commands.
 
 ```sh
 python3 -B -m unittest discover -s scripts/ci
@@ -89,7 +112,7 @@ backup and the quorum fixture exercise PostgreSQL. Use Rust stable.
 ```sh
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov --version 0.9.4 --locked
-report=$(mktemp)
+report="$(mktemp -d)/iams.lcov"
 bash scripts/ci/measure.sh "$report"
 python3 -B scripts/ci/coverage_report.py "$report" "$(git merge-base HEAD origin/main)"
 ```

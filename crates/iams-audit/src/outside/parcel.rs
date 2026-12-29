@@ -142,7 +142,7 @@ fn is_log(name: &str) -> bool {
 pub struct Contents {
     /// Lines of the audit log, as they are there.
     pub lines: Vec<String>,
-    /// The second MAC of each, see [`super::evolving`]. Empty if there is none.
+    /// The second MAC for each line, empty if no evolving key is in use.
     pub tags: Vec<String>,
     /// From which record on there is a new key, and the key, encrypted once more.
     pub keys: Vec<(u64, String)>,

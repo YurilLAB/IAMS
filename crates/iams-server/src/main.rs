@@ -99,7 +99,7 @@ enum Command {
         /// Who has started it.
         parent: u32,
     },
-    /// Answer the internet for an IAMS on another machine, which has a section [back] in
+    /// Answer the internet for an IAMS on another machine, which has a `[back]` section in
     /// its configuration file. This one has no keys, no database and no mail.
     Front {
         /// Its own, small configuration file.

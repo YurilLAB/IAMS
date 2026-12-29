@@ -8,8 +8,8 @@
 //! * a request has to arrive and be answered in [`REQUEST_WITHIN`]. A slow phone
 //!   needs a fraction of that;
 //! * a connection without a request is closed after [`IDLE_FOR`];
-//! * a request is kept in memory until all of it is there. It can be longer than
-//!   [`SHORT`] in one of 16 connections at a time, and never than [`LONGEST`].
+//! * a request is kept in memory until all of it is there. One in 16
+//!   connections can exceed 16 KiB, up to [`Limits::longest`].
 //!   Those that browsers send are far below that;
 //! * there are never more than [`Limits::most`] of them, and never more than a
 //!   quarter of that from one address, except for trusted proxies.
@@ -70,7 +70,7 @@ pub struct Limits {
     pub request_within: Duration,
     /// See [`IDLE_FOR`].
     pub idle_for: Duration,
-    /// See [`LONGEST`].
+    /// Maximum bytes per request, including headers.
     pub longest: u64,
 }
 

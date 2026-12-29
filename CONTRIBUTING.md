@@ -26,7 +26,8 @@ cargo audit
 ```
 
 See [CI and coverage](docs/CI.md) to reproduce the PostgreSQL and minimum Rust
-checks, interpret optional Linux results and measure the affected lines.
+checks, verify release features and Rust documentation, interpret optional Linux
+results and measure the affected lines.
 When changing workspace dependencies, also check the [standalone lockfile](fuzz/Cargo.lock)
 with `cargo fetch --locked --manifest-path fuzz/Cargo.toml`.
 

@@ -950,7 +950,7 @@ fn message(mut bundles: Vec<Bundle>, issuer: &str, zone: &TimeZone) -> (String, 
 /// them itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UnusedAccounts {
-    /// Those that are off now: the first [`MOST_LINES`], and how many more.
+    /// The first 20 disabled accounts and the remaining count.
     pub switched_off: (Vec<UserId>, usize),
     /// Those that will be soon, and when.
     pub warned: (Vec<(UserId, u64)>, usize),

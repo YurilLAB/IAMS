@@ -71,7 +71,7 @@ pub enum AuthorizeOutcome {
         not_allowed: Option<String>,
     },
     /// They have signed in before. As with
-    /// [`LoginOutcome::Redirect`](crate::login::LoginOutcome::Redirect).
+    /// [`LoginOutcome::Redirect`].
     GoOn(String, Option<NewSession>),
     /// The client or redirect URI is invalid: show an error page and
     /// **never** redirect (RFC 6749 §4.1.2.1).

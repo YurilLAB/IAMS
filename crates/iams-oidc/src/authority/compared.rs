@@ -31,8 +31,7 @@ pub const RECORDS_SIGNED: &str = "system.records_signed";
 /// Somebody knows that the store lacks what the log says it had: after going on from a
 /// backup, or because they have taken it out themselves. See [`accepted`].
 pub const STORE_ACCEPTED: &str = "system.store_accepted";
-/// The store had these versions, and the log hadn't said that they were signed. See
-/// [`found`].
+/// The store contained versions whose signatures were absent from the log.
 pub const RECORDS_FOUND: &str = "system.records_found";
 /// What was found when the log began to say so.
 pub(super) const FIRST: &str = "first";

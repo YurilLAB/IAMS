@@ -17,7 +17,6 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/YurilLAB/IAMS"
-homepage = "https://github.com/YurilLAB/IAMS"
 authors = ["YurilLAB"]
 keywords = ["iam", "oidc", "oauth2", "rbac", "security"]
 categories = ["authentication", "web-programming"]
