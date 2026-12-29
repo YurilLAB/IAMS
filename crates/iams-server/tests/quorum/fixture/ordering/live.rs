@@ -306,6 +306,10 @@ async fn fresh(url: &str, split: bool) {
         .get::<Json<Vec<Vote>>, _>("votes")
         .0;
     let digest = site.request.proposal.ballot().digest;
+    access::stale_retry(&order, &site, &votes).await;
+    access::revoked(&order, true).await;
+    assert!(endpoint.observe(*random::bytes()).unwrap().is_none());
+    access::revoked(&order, false).await;
     let denied = |r| assert!(matches!(r, approval::ResultOfGrant::Denied));
     denied(endpoint.submit(digest, &votes[..2]).await.unwrap());
     denied(endpoint.submit([0; 32], &votes).await.unwrap());

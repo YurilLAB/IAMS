@@ -565,7 +565,14 @@ mod tests {
         assert!(!reservation.reserved(&p.domain, &p, 15, &[1; 32]));
         assert!(!reservation.reserved(&p.domain, &p, 16, &[2; 32]));
         let mut card = Card::default();
-        let outcome = Receipt::complete(&key, &p, 16, &card).unwrap();
+        let mut record = User::new(p.grant.tenant, "sample".into(), 10);
+        record.id = p.grant.target;
+        record.version = p.grant.revision + 1;
+        record.card = card.clone();
+        let outcome = Receipt::complete(&key, &p, 16, &record).unwrap();
+        assert!(outcome.matches_record(&p.domain, &p, &record));
+        record.display_name = Some("other".into());
+        assert!(!outcome.matches_record(&p.domain, &p, &record));
         assert!(outcome.completed(&p.domain, &p, &card));
         assert!(!outcome.reserved(&p.domain, &p, 16, &[1; 32]));
         assert!(!reservation.completed(&p.domain, &p, &card));

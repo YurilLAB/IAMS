@@ -439,6 +439,11 @@ epoch, lease window, local block and aggregate results, or durably deny
 the installed session. Retain the returned journal head independently.
 Losing a control or submission channel requires fresh provisioning.
 A hold always blocks retry, including a previously authorized result.
+Version 2 completion receipts bind the signed card and the entire saved
+record. A retry requires both the original and the submitted approvals,
+the same current role definition, the committed version and matching
+record bytes. A stale completion can remain valid history without being
+accepted as a current result.
 Neither the password, user row nor key material is returned by the worker.
 
 The grant worker cannot renew membership or create the database schema.

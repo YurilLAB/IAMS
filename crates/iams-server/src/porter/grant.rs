@@ -113,6 +113,7 @@ impl GrantPorter {
         };
         // Never acknowledge an unauthenticated coordinator success.
         if receipt.card.is_none()
+            || receipt.at > SystemClock.now()
             || !receipt.authentic(&r.proposal.domain, &r.proposal)
             || !self.view.permits(r, votes, SystemClock.now())
         {

@@ -138,3 +138,50 @@ pub(super) async fn reconcile(order: &Order, site: &Site, decisions: &Decisions,
     );
     println!("PostgreSQL offline session hold, quorum revocation and signed reconciliation passed");
 }
+
+/// Exercise the transaction's retry branch independently of the remote
+/// worker's counters. Restore each synthetic row before the next case.
+pub(super) async fn stale_retry(order: &Order, site: &Site, votes: &[Vote]) {
+    let schema = &order.schema;
+    let grant = &site.request.proposal.grant;
+    let retry = || order.commit(&site.view, &site.request, votes);
+    for version in [grant.revision + 2, grant.revision + 1] {
+        query(&format!("UPDATE {schema}.users SET version=$1 WHERE id=$2"))
+            .bind(version as i64)
+            .bind(grant.target.0)
+            .execute(&order.pool)
+            .await
+            .unwrap();
+        if version != grant.revision + 1 {
+            assert_eq!(retry().await, Outcome::Denied);
+        }
+    }
+    let mut changed = site.role.clone();
+    changed.description = Some("revised".into());
+    for role in [&changed, &site.role] {
+        query(&format!("UPDATE {schema}.roles SET data=$1 WHERE id=$2"))
+            .bind(Json(role))
+            .bind(grant.role.0)
+            .execute(&order.pool)
+            .await
+            .unwrap();
+        if role == &changed {
+            assert_eq!(retry().await, Outcome::Denied);
+        }
+    }
+    for bundle in [&votes[..2], votes] {
+        query(&format!(
+            "UPDATE {schema}.receipts SET votes=$1 WHERE id=$2"
+        ))
+        .bind(Json(bundle))
+        .bind(site.request.proposal.id.as_slice())
+        .execute(&order.pool)
+        .await
+        .unwrap();
+        if bundle.len() < 3 {
+            assert_eq!(retry().await, Outcome::Denied);
+        }
+    }
+    assert_eq!(retry().await, Outcome::Recorded);
+    assert_eq!(outbox::counts(order).await, (1, 0, 0));
+}

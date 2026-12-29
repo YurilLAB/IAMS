@@ -148,7 +148,7 @@ impl<'a> Orderer<'a> {
         let id = p.id.as_slice();
         let digest = p.ballot().digest;
         let stored = query(
-            "SELECT digest,completion,cancelled,dispatched FROM receipts WHERE id=$1 FOR UPDATE",
+            "SELECT digest,completion,cancelled,dispatched,votes FROM receipts WHERE id=$1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -159,14 +159,9 @@ impl<'a> Orderer<'a> {
             {
                 return Ok(Step::Denied);
             }
-            if let Some(completion) = row.try_get::<Option<Json<Receipt>>, _>("completion")? {
-                return Ok(
-                    if completion.0.card.is_some() && completion.0.authentic(&p.domain, p) {
-                        Step::Recorded(completion.0)
-                    } else {
-                        Step::Denied
-                    },
-                );
+            let original = row.try_get::<Json<Vec<Vote>>, _>("votes")?.0;
+            if !view.permits(r, &original, SystemClock.now()) {
+                return Ok(Step::Denied);
             }
         }
         let target = p.grant.target.0;
@@ -185,6 +180,21 @@ impl<'a> Orderer<'a> {
             .await?
             .try_get::<Json<Role>, _>("data")?
             .0;
+        if let Some(row) = &stored
+            && let Some(completion) = row.try_get::<Option<Json<Receipt>>, _>("completion")?
+        {
+            if !row.try_get::<bool, _>("dispatched")?
+                || self.held(view)
+                || super::fingerprint(&role) != Some(p.grant.role_digest)
+                || !is_genuine(self.signer.public(), &user)
+                || !completion.0.matches_record(&p.domain, p, &user)
+                || !view.permits(r, votes, SystemClock.now())
+            {
+                return Ok(Step::Denied);
+            }
+            tx.commit().await?;
+            return Ok(Step::Recorded(completion.0));
+        }
         let Some(mut next) = view.apply(r, votes, SystemClock.now(), &user, &role) else {
             return Ok(Step::Denied);
         };
@@ -272,7 +282,7 @@ impl<'a> Orderer<'a> {
         if result.rows_affected() != 1 {
             return Ok(Step::Denied);
         }
-        let Some(completion) = Receipt::complete(self.key, p, SystemClock.now(), &next.card) else {
+        let Some(completion) = Receipt::complete(self.key, p, SystemClock.now(), &next) else {
             return Ok(Step::Denied);
         };
         query("UPDATE receipts SET reservation=$2,completion=$3 WHERE id=$1")

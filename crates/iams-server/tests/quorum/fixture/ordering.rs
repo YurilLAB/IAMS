@@ -467,6 +467,7 @@ async fn refuse_an_unauthenticated_result(site: &Site, votes: &[Vote]) {
                 at: SystemClock.now(),
                 challenge: [0; 32],
                 card: Some([1; 32]),
+                outcome: Some([1; 32]),
                 signature: vec![0; 64],
             }))
         }

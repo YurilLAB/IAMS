@@ -94,7 +94,7 @@ async fn deliver(
     expected.card = user.card.clone();
     if order.held(view)
         || !is_genuine(order.signer.public(), &user)
-        || !receipt.completed(&p.domain, p, &user.card)
+        || !receipt.matches_record(&p.domain, p, &user)
         || expected != user
     {
         return Ok(Denied);

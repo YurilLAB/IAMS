@@ -92,7 +92,12 @@ impl Plan {
             root: self.root,
             challenge: record.proof.challenge,
         };
-        if record.anchor(published)? != self.startup || !record.verifies(&expected, published) {
+        if record.anchor(published)? != self.startup
+            || !record.verifies(&expected, published)
+            || !super::access::current(&mut tx, view, &self.request.proposal)
+                .await
+                .ok()?
+        {
             return None;
         }
         tx.commit().await.ok()
