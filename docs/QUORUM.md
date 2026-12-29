@@ -388,6 +388,10 @@ operation is certified for IAMS here.
 
 ## Local timing sample
 
+The [PostgreSQL 16 comparison](QUORUM-TIMINGS.md) includes 2,400
+operations across eight conditions with scanner-only, five, four, three,
+slow and recovering voters. The separate file-store control follows.
+
 Revision `60af8c1ab71e8b691812f881395466c3c21e877a`, Rust 1.101.0 test
 profile with debug symbols disabled, x86-64 Linux 6.18.64, 4 CPU cores and
 16 GiB available. Run alone with the file store, loopback HTTP and disposable
