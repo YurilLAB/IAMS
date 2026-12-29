@@ -102,6 +102,11 @@ proposal and reconcile a family. Preparing evidence precedes the
 network round. A release requires a second independent check of the stored
 statement, input, output, digest, votes and current state, including on retry.
 Expiry or loss of a channel requires a new supervised launch.
+All three online database workers check the externally pinned publication,
+minimum fence, live epoch and login inside each authorization transaction.
+A plan accepted at launch cannot keep working against a rolled back startup
+record or a shorter database lease. The register and database administrator
+remain trusted for ordering and durability.
 
 ### Evidence Porter
 
@@ -215,6 +220,36 @@ The HTTP worker has neither the supervision channel nor the operator keys.
    signatures and commit time itself. This only closes pending work.
    A receipt from an untrusted or retired domain cannot clear that work.
    Resolve outstanding incidents before retiring an epoch.
+
+### Finish a hold with the JWT issuer offline
+
+The ordering supervisor can launch the hidden Linux
+`token-orderer --recovery-only --key <ordering-key> --pin <recovery-pin>`
+after the online ordering process has stopped. It must have exclusive
+custody of the same ordering key. Both launch modes take an exclusive
+file lock. Do not copy the key to an application machine. Derive and
+retain `Plan::recovery_pin` in the independent supervisor during trusted
+provisioning, separately from the ordinary worker pin. Require a live
+lease and an independently current startup checkpoint. Do not obtain a
+replacement pin from a restored database.
+
+Leave stdin and stdout closed to application traffic. Connect a private
+Unix stream to stderr and use `Control::recover` to send the pinned public
+plan and the restricted ordering password. The worker opens its single
+loopback database session before confinement. It receives no JWT channel,
+retry decryption key, factor key, credential writer login or application
+errands. The plan contains the public JWT key and a digest of the retry
+key. Use the same five steps above, including operator approval and three
+votes. The worker cannot issue a token or release a stored response. Stop
+it before restarting the online orderer. If any required service, vote or
+checkpoint is missing, keep the refusal pending.
+
+Run `--oidc --reconcile` to replay a refresh, stop the signer and worker,
+restart the journal and attempt an authorized end. The fixture checks
+stale publication and lease fences, two approvals, three approvals, a
+concurrent duplicate and a lost acknowledgement. A second database
+session in the test harness uses the same disposable ordering key to
+exercise concurrency. This is a single-host test.
 
 Run `--oidc --replay` for code reuse, refresh reuse through the split
 relay and a lost caller. Each test restores all five voters and attempts

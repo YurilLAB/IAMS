@@ -17,40 +17,39 @@ struct Current {
 
 type Tx = Transaction<'static, Postgres>;
 
-impl TokenOrder<'_> {
+/// Recovery and termination only. Holds no JWT channel, factor key,
+/// credential login, plaintext token or encryption key for stored replies.
+pub struct Termination<'a> {
+    pub(super) pool: &'a PgPool,
+    pub(super) key: &'a SigningKey,
+    pub(super) view: Issuance,
+    pub(super) permit: Permit,
+}
+
+impl std::fmt::Debug for Termination<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Termination").finish_non_exhaustive()
+    }
+}
+
+impl Termination<'_> {
     async fn locked_family(
         &self,
         family: Digest,
         issued: u64,
         expires: u64,
     ) -> Result<Option<(Tx, Current)>, Error> {
-        let Some(roles) = &self.rights else {
-            return Ok(None);
-        };
         let at = SystemClock.now();
-        if family == [0; 32]
-            || !self.window.contains(&at)
-            || !(issued..expires).contains(&at)
-            || self.key.verifying_key().to_bytes() != self.view.domain.ordering
-        {
+        if family == [0; 32] || self.key.verifying_key().to_bytes() != self.view.domain.ordering {
             return Ok(None);
         }
-        let mut tx = epoch::transaction(self.pool, self.schema).await?;
-        let Some((domain, ops)) = epoch::pinned(
-            &mut tx,
-            self.window.start.max(issued),
-            self.window.end.min(expires),
-        )
-        .await?
+        let Some(mut tx) = self
+            .permit
+            .current(self.pool, &self.view, issued..expires)
+            .await?
         else {
             return Ok(None);
         };
-        if domain != self.view.domain
-            || ops != self.view.operators
-            || !roles.check(&mut tx, self.schema, roles.ordering()).await?
-        {
-            return Ok(None);
-        }
         let row = query(
             "SELECT id,input,output,digest,evidence,votes,completion,applied,end_id,ending
             FROM releases WHERE output=$1 AND completion IS NOT NULL FOR UPDATE",
@@ -62,7 +61,7 @@ impl TokenOrder<'_> {
         let Some(login) = Proof::read(&row)? else {
             return Ok(None);
         };
-        if !login.authenticated_login(self.view, at) {
+        if !login.authenticated_login(&self.view, at) {
             return Ok(None);
         }
         let end_id = row.try_get::<Option<Vec<u8>>, _>("end_id")?;
@@ -81,7 +80,7 @@ impl TokenOrder<'_> {
             (false, None) => CodeState::Prepared,
             (true, Some(row)) => {
                 let code = row.try_get::<Json<AuthCode>, _>("data")?.0;
-                if !login.prior(self.view, Entry::Code(&code), at)
+                if !login.prior(&self.view, Entry::Code(&code), at)
                     || row.try_get::<i64, _>("expires_at")? != code.expires_at as i64
                 {
                     return Ok(None);
@@ -94,7 +93,7 @@ impl TokenOrder<'_> {
             }
             _ => return Ok(None),
         };
-        let Some(refresh) = generation(&mut tx, &login, self.view, ended.is_some(), at).await?
+        let Some(refresh) = generation(&mut tx, &login, &self.view, ended.is_some(), at).await?
         else {
             return Ok(None);
         };
@@ -117,27 +116,28 @@ impl TokenOrder<'_> {
         for _ in 0..6 {
             let result = async {
                 let Some((tx, state)) = self
-                    .locked_family(family, self.window.start, self.window.end)
+                    .locked_family(family, self.permit.window.start, self.permit.window.end)
                     .await?
                 else {
                     return Ok(None);
                 };
                 if state.ended.is_some() {
+                    tx.rollback().await?;
                     return Ok(None);
                 }
                 tx.commit().await?;
                 let now = SystemClock.now();
-                if !self.window.contains(&now) {
+                if !self.permit.window.contains(&now) {
                     return Ok(None);
                 }
                 Ok(Draft::issue(
-                    self.view,
+                    &self.view,
                     self.key,
                     state.login,
                     state.before,
                     id,
                     now,
-                    self.window.end,
+                    self.permit.window.end,
                 ))
             }
             .await;
@@ -157,23 +157,31 @@ impl TokenOrder<'_> {
         for _ in 0..6 {
             let result = async {
                 let Some((tx, state)) = self
-                    .locked_family(family, self.window.start, self.window.end)
+                    .locked_family(family, self.permit.window.start, self.permit.window.end)
                     .await?
                 else {
                     return Ok(None);
                 };
                 let Some(done) = state.ended else {
+                    // The supervisor can immediately ask a different
+                    // worker to propose an end. Finish releasing the login
+                    // lock before handing control back to a blocking caller.
+                    tx.rollback().await?;
                     return Ok(None);
                 };
                 let c = &done.request.draft.change;
                 if c.family != family
                     || fingerprint(&state.login) != Some(c.login)
-                    || !done.authentic(self.view, SystemClock.now())
+                    || !done.authentic(&self.view, SystemClock.now())
                 {
                     return Ok(None);
                 }
                 tx.commit().await?;
-                Ok(self.window.contains(&SystemClock.now()).then_some(done))
+                Ok(self
+                    .permit
+                    .window
+                    .contains(&SystemClock.now())
+                    .then_some(done))
             }
             .await;
             match result {
@@ -202,7 +210,7 @@ impl TokenOrder<'_> {
 
     async fn end_attempt(&self, r: &Request, votes: &[Vote]) -> Result<Option<Receipt>, Error> {
         let c = &r.draft.change;
-        if !r.permits(self.view, votes, SystemClock.now()) {
+        if !r.permits(&self.view, votes, SystemClock.now()) {
             return Ok(None);
         }
         let Some((mut tx, current)) = self.locked_family(c.family, c.issued, c.expires).await?
@@ -213,7 +221,7 @@ impl TokenOrder<'_> {
             return Ok(None);
         }
         let receipt = if let Some(done) = current.ended {
-            if done.request.draft.change != *c || !done.authentic(self.view, SystemClock.now()) {
+            if done.request.draft.change != *c || !done.authentic(&self.view, SystemClock.now()) {
                 return Ok(None);
             }
             done
@@ -249,7 +257,7 @@ impl TokenOrder<'_> {
                     return Ok(None);
                 }
             }
-            let Some(done) = Receipt::complete(self.key, self.view, r, votes, SystemClock.now())
+            let Some(done) = Receipt::complete(self.key, &self.view, r, votes, SystemClock.now())
             else {
                 return Ok(None);
             };
@@ -261,8 +269,8 @@ impl TokenOrder<'_> {
             .bind(c.id.as_slice())
             .bind(Json(&done))
             .bind(c.family.as_slice())
-            .bind(c.issued.max(self.window.start) as f64)
-            .bind(c.expires.min(self.window.end) as f64)
+            .bind(c.issued.max(self.permit.window.start) as f64)
+            .bind(c.expires.min(self.permit.window.end) as f64)
             .execute(&mut *tx)
             .await?;
             if result.rows_affected() != 1 {
@@ -271,7 +279,7 @@ impl TokenOrder<'_> {
             done
         };
         let now = SystemClock.now();
-        if !self.window.contains(&now) || !r.permits(self.view, votes, now) {
+        if !self.permit.window.contains(&now) || !r.permits(&self.view, votes, now) {
             return Ok(None);
         }
         tx.commit().await?;

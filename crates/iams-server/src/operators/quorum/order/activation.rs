@@ -3,7 +3,9 @@
 //! have excluded legacy writers and verified the signer and public pins.
 //! These routines never read server configuration or recover a missing fence.
 use super::*;
-use crate::operators::quorum::{membership::lease::Lease, private::Provision};
+use crate::operators::quorum::membership::lease::Lease;
+#[cfg(target_os = "linux")]
+use crate::operators::quorum::private::Provision;
 use iams_crypto::keeper::vote::Ready;
 use serde::Deserialize;
 
@@ -56,31 +58,60 @@ impl LaunchRecord {
     }
 }
 
+/// The external startup checkpoint and minimum lease fence. Build it
+/// from a verified supervisor plan, never from the database under test.
+#[derive(Clone)]
+pub(super) struct Publication {
+    anchor: [u8; 32],
+    until: i64,
+}
+impl Publication {
+    async fn read(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<Option<(LaunchRecord, u64)>, Error> {
+        let row = query(
+            "SELECT proof,published FROM startup WHERE singleton AND EXISTS
+            (SELECT FROM fence WHERE singleton AND leased_until >= $1)",
+        )
+        .bind(self.until)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let record = row.try_get::<Json<LaunchRecord>, _>("proof")?.0;
+        let Ok(at) = u64::try_from(row.try_get::<i64, _>("published")?) else {
+            return Ok(None);
+        };
+        Ok((record.anchor(at) == Some(self.anchor)).then_some((record, at)))
+    }
+
+    /// Under the current epoch lock, compare the entire publication
+    /// with the independently verified copy from worker startup.
+    pub(super) async fn matches(&self, tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
+        Ok(self.read(tx).await?.is_some())
+    }
+}
+
 /// Call under the live epoch lock. A copy of the history alone cannot
 /// replace the external startup checkpoint or shorten the lease fence.
+#[cfg(target_os = "linux")]
 pub(super) async fn pinned(
     tx: &mut Transaction<'_, Postgres>,
     lease: &Lease,
     root: [u8; 32],
     anchor: [u8; 32],
-) -> Option<()> {
-    let until = i64::try_from(lease.fence_until()?).ok()?;
-    let row = query(
-        "SELECT proof,published FROM startup WHERE singleton AND EXISTS
-        (SELECT FROM fence WHERE singleton AND leased_until >= $1)",
-    )
-    .bind(until)
-    .fetch_one(&mut **tx)
-    .await
-    .ok()?;
-    let record = row.try_get::<Json<LaunchRecord>, _>("proof").ok()?.0;
-    let published = u64::try_from(row.try_get::<i64, _>("published").ok()?).ok()?;
+) -> Option<Publication> {
+    let publication = Publication {
+        anchor,
+        until: i64::try_from(lease.fence_until()?).ok()?,
+    };
+    let (record, published) = publication.read(tx).await.ok()??;
     let expected = Expected {
         domain: lease.history.first()?.certificate.transition.to.clone(),
         root,
         challenge: record.proof.challenge,
     };
-    (record.anchor(published)? == anchor && record.verifies(&expected, published)).then_some(())
+    record.verifies(&expected, published).then_some(publication)
 }
 
 /// For a new explicit schema only. Caller owns the serializable transaction
@@ -106,6 +137,7 @@ pub async fn create(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
 /// Consume the transition identifier and publish the epoch and readiness
 /// evidence together. No network waits or partial publication. Caller must
 /// restart the entire provisioning transaction on serialization failure.
+#[cfg(target_os = "linux")]
 pub async fn publish(
     tx: &mut Transaction<'_, Postgres>,
     expected: &Expected,

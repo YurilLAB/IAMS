@@ -3,7 +3,6 @@
 //! There is no production wiring or migration, and no automatic bootstrap.
 //! All session, device and permission facts require a pinned current view.
 mod access;
-#[cfg(target_os = "linux")]
 pub mod activation;
 mod enrollment;
 mod epoch;

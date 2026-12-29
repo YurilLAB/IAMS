@@ -9,6 +9,7 @@ mod storage;
 use super::*;
 use crate::operators::quorum::holds::FamilyCheck;
 use crate::operators::quorum::issuer::{Evidence, Issuance};
+pub use end::Termination;
 use iams_crypto::SealKey;
 use iams_oidc::authority::release::{
     Attestation, Authorized, Bodies, Digest, Flow, Ordered, Signed, Statement,
@@ -53,6 +54,51 @@ pub trait TokenSigner: Send + Sync {
     ) -> Option<(Signed, Ordered)>;
 }
 
+/// Only an authenticated worker plan can create a permit. The login and
+/// lifetime are properties of that plan, never arguments from an errand.
+struct Permit {
+    schema: String,
+    roles: rights::Issuer,
+    login: rights::Writer,
+    publication: activation::Publication,
+    window: std::ops::Range<u64>,
+}
+
+impl Permit {
+    async fn current(
+        &self,
+        pool: &PgPool,
+        view: &Issuance,
+        valid: std::ops::Range<u64>,
+    ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
+        let now = SystemClock.now();
+        if !self.window.contains(&now) || !valid.contains(&now) {
+            return Ok(None);
+        }
+        let mut tx = epoch::transaction(pool, &self.schema).await?;
+        let Some((domain, ops)) = epoch::pinned(
+            &mut tx,
+            self.window.start.max(valid.start),
+            self.window.end.min(valid.end),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if domain != view.domain
+            || ops != view.operators
+            || !self.publication.matches(&mut tx).await?
+            || !self
+                .roles
+                .check(&mut tx, &self.schema, self.login.clone())
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(tx))
+    }
+}
+
 pub struct TokenOrder<'a> {
     pool: &'a PgPool,
     schema: &'a str,
@@ -61,7 +107,7 @@ pub struct TokenOrder<'a> {
     seal: &'a SealKey,
     signer: &'a dyn TokenSigner,
     holds: &'a dyn FamilyCheck,
-    rights: Option<rights::Issuer>,
+    permit: Option<&'a Permit>,
     window: std::ops::Range<u64>,
 }
 impl std::fmt::Debug for TokenOrder<'_> {
@@ -76,6 +122,8 @@ enum Phase {
 }
 
 impl<'a> TokenOrder<'a> {
+    /// Enrollment only. An issuer must separately verify the external
+    /// startup pin, live lease and restricted database login in its worker.
     pub fn new(
         pool: &'a PgPool,
         schema: &'a str,
@@ -93,12 +141,14 @@ impl<'a> TokenOrder<'a> {
             seal,
             signer,
             holds,
-            rights: None,
-            window: 0..u64::MAX,
+            permit: None,
+            window: 0..0,
         }
     }
-    pub fn restricted(mut self, roles: rights::Issuer) -> Self {
-        self.rights = Some(roles);
+    #[cfg(target_os = "linux")]
+    fn online(mut self, permit: &'a Permit) -> Self {
+        self.permit = Some(permit);
+        self.window = permit.window.clone();
         self
     }
     async fn current(
@@ -111,15 +161,10 @@ impl<'a> TokenOrder<'a> {
         {
             return Ok(None);
         }
-        state::current(
-            self.pool,
-            self.schema,
-            self.view,
-            a,
-            &self.window,
-            self.rights.as_ref().map(|r| (r, r.ordering())),
-        )
-        .await
+        let Some(permit) = self.permit else {
+            return Ok(None);
+        };
+        state::current(self.pool, self.view, a, permit).await
     }
     pub async fn renew(
         &self,
@@ -127,7 +172,7 @@ impl<'a> TokenOrder<'a> {
         challenge: Digest,
         seconds: u64,
     ) -> Result<Option<crate::operators::quorum::membership::lease::Lease>, Unavailable> {
-        if self.rights.is_some()
+        if self.permit.is_some()
             || sha256(self.signer.public().to_bytes()) != self.view.domain.executor
         {
             return Ok(None);

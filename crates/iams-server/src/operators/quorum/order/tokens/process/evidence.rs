@@ -19,7 +19,7 @@ use sqlx_core::query::query;
 use std::sync::Arc;
 
 pub(super) struct Reader {
-    gate: Plan,
+    permit: Permit,
     subject: UserId,
     view: Issuance,
     checks: Checks,
@@ -33,7 +33,7 @@ pub(super) struct Reader {
 }
 impl Reader {
     pub(super) async fn open(
-        gate: Plan,
+        (gate, permit): (Plan, Permit),
         view: Issuance,
         pool: PgPool,
         writer: UnixStream,
@@ -68,7 +68,7 @@ impl Reader {
         );
         let reader = Self {
             subject,
-            gate,
+            permit,
             view,
             checks,
             pool,
@@ -90,7 +90,11 @@ impl Reader {
         )
     }
     async fn current(&self) -> bool {
-        let Some(tx) = self.gate.current(&self.pool, &self.view).await else {
+        let Ok(Some(tx)) = self
+            .permit
+            .current(&self.pool, &self.view, self.permit.window.clone())
+            .await
+        else {
             return false;
         };
         tx.commit().await.is_ok()
@@ -222,7 +226,7 @@ impl Errands for Reader {
             self.refused.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let window = self.gate.lease.issued..self.gate.lease.until;
+        let window = &self.permit.window;
         if let Some(reply) = self.dispatch(name, json).await
             && window.contains(&SystemClock.now())
         {

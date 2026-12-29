@@ -32,6 +32,18 @@ impl Control {
         Ok(Self(Some(line)))
     }
 
+    /// Supervision of a dedicated termination-only worker. The worker
+    /// must have an independent copy of the expected recovery pin.
+    pub fn recover(socket: UnixStream, plan: &Plan, password: &str) -> io::Result<Self> {
+        plan.recovery_pin().ok_or_else(invalid)?;
+        let mut line = Wire::new(socket)?;
+        line.send(&(plan, password), MAX)?;
+        if !line.receive::<bool>(5)? {
+            return Err(invalid());
+        }
+        Ok(Self(Some(line)))
+    }
+
     fn query<T: serde::de::DeserializeOwned + Serialize>(
         &mut self,
         request: Command,

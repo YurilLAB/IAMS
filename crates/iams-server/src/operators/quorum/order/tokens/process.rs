@@ -5,7 +5,10 @@
 mod client;
 pub mod credentials;
 mod evidence;
-use super::{Attestation, Authorized, Bodies, Digest, Evidence, Issuance, SealKey, TokenOrder};
+use super::{
+    Attestation, Authorized, Bodies, Digest, Evidence, Issuance, Permit, SealKey, Termination,
+    TokenOrder,
+};
 use crate::{
     confine::{self, Needs},
     operators::quorum::{
@@ -24,7 +27,7 @@ use crate::{
 };
 pub use client::{Client, Control};
 use iams_core::{Clock, SystemClock};
-use iams_crypto::{Algorithm, VerifyingKey, b64, hash::sha256, keeper::vote::Vote};
+use iams_crypto::{Algorithm, SigningKey, VerifyingKey, b64, hash::sha256, keeper::vote::Vote};
 use serde::{Deserialize, Serialize};
 use sqlx_postgres::PgPool;
 use std::{
@@ -60,6 +63,18 @@ impl Plan {
     pub fn pin(&self) -> Option<String> {
         Some(b64::encode(fingerprint(&("iams oidc worker v1", self))?))
     }
+    /// Separate launch purpose. The fingerprint of the reply key is
+    /// public, and the key itself is never supplied to recovery.
+    pub fn recovery_pin(&self) -> Option<String> {
+        self.retry?;
+        if self.subject.is_some() || self.database.writer != self.roles.ordering() {
+            return None;
+        }
+        Some(b64::encode(fingerprint(&(
+            "iams oidc family recovery v1",
+            self,
+        ))?))
+    }
     fn view(&self, now: u64) -> Option<Issuance> {
         let last = self.lease.history.last()?;
         let domain = &last.certificate.transition.to;
@@ -79,17 +94,11 @@ impl Plan {
         }
         Issuance::new(domain.clone(), last.recorded.clone(), self.policy.clone())
     }
-    async fn current(
-        &self,
-        pool: &PgPool,
-        view: &Issuance,
-    ) -> Option<sqlx_core::transaction::Transaction<'static, sqlx_postgres::Postgres>> {
-        if !(self.lease.issued..self.lease.until).contains(&SystemClock.now()) {
-            return None;
-        }
+    async fn check(&self, pool: &PgPool, view: &Issuance) -> Option<Permit> {
         let db = &self.database;
+        let window = self.lease.issued..self.lease.until;
         let mut tx = epoch::transaction(pool, &db.schema).await.ok()?;
-        let (domain, ops) = epoch::pinned(&mut tx, self.lease.issued, self.lease.until)
+        let (domain, ops) = epoch::pinned(&mut tx, window.start, window.end)
             .await
             .ok()??;
         if domain != view.domain
@@ -102,13 +111,40 @@ impl Plan {
         {
             return None;
         }
-        Some(tx)
+        let publication = activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
+        tx.commit().await.ok()?;
+        window.contains(&SystemClock.now()).then(|| Permit {
+            schema: db.schema.clone(),
+            roles: self.roles.clone(),
+            login: db.writer.clone(),
+            publication,
+            window,
+        })
     }
 
-    async fn check(&self, pool: &PgPool, view: &Issuance) -> Option<()> {
-        let mut tx = self.current(pool, view).await?;
-        activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
-        tx.commit().await.ok()
+    /// Construct a recovery-only executor from an independently pinned
+    /// ordering plan. Only public fingerprints of the JWT and retry keys
+    /// are needed. Re-check the register and the login on every transaction.
+    pub async fn termination<'a>(
+        &self,
+        pool: &'a PgPool,
+        key: &'a SigningKey,
+        expected: &str,
+    ) -> Option<Termination<'a>> {
+        if self.recovery_pin().as_deref() != Some(expected) {
+            return None;
+        }
+        let view = self.view(SystemClock.now())?;
+        if key.verifying_key().to_bytes() != view.domain.ordering {
+            return None;
+        }
+        let permit = self.check(pool, &view).await?;
+        Some(Termination {
+            pool,
+            view,
+            key,
+            permit,
+        })
     }
 }
 
@@ -146,7 +182,7 @@ enum Work {
 fn control(
     mut line: Wire,
     counts: &Counts,
-    order: &TokenOrder<'_>,
+    order: &Termination<'_>,
     rt: &tokio::runtime::Handle,
 ) -> io::Result<()> {
     while let Some(command) = line.accept(MAX)? {
@@ -154,7 +190,7 @@ fn control(
             Command::Status => line.send(
                 &Status {
                     epoch: order.view.domain.epoch,
-                    lease_current: order.window.contains(&SystemClock.now()),
+                    lease_current: order.permit.window.contains(&SystemClock.now()),
                     prepared: counts.prepared.load(Ordering::Relaxed),
                     released: counts.released.load(Ordering::Relaxed),
                     denied: counts.denied.load(Ordering::Relaxed),
@@ -219,6 +255,34 @@ fn serve(
     Ok(())
 }
 
+/// An independent recovery launch takes the exclusive ordering key lock
+/// and opens only the restricted ordering session plus supervision. It
+/// has no issuance, JWT, voter or credential port.
+pub fn recover(key: &Path, pin: &str) -> io::Result<()> {
+    let _ = rustix::thread::set_name(c"iams-q-recover");
+    let mut line = Wire::new(crate::operators::quorum::wire::supervision()?)?;
+    let (_lock, key) = signing::order_key(key)?;
+    let (plan, password): (Plan, String) = line.receive(MAX)?;
+    let password = Zeroizing::new(password);
+    if plan.recovery_pin().as_deref() != Some(pin) {
+        return Err(invalid());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = runtime.block_on(plan.database.open(&password))?;
+    drop(password);
+    let protected = confine::confine(&Needs::of_server()).map_err(|_| invalid())?;
+    if !protected.gaps().is_empty() {
+        return Err(invalid());
+    }
+    let end = runtime
+        .block_on(plan.termination(&pool, &key, pin))
+        .ok_or_else(invalid)?;
+    line.send(&true, 5)?;
+    drive(&runtime, |rt| control(line, &Counts::default(), &end, rt))
+}
+
 pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-tokens");
     let (signing, stop_work, stop_control) = channels()?;
@@ -252,20 +316,25 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     if !protected.gaps().is_empty() {
         return Err(invalid());
     }
-    runtime
+    let permit = runtime
         .block_on(plan.check(&pool, &view))
         .ok_or_else(invalid)?;
-    let mut order = TokenOrder::new(
+    let end = Termination {
+        pool: &pool,
+        view,
+        key: &key,
+        permit,
+    };
+    let order = TokenOrder::new(
         &pool,
         &plan.database.schema,
-        &view,
+        &end.view,
         &key,
         &seal,
         &signer,
         &holds,
     )
-    .restricted(plan.roles);
-    order.window = plan.lease.issued..plan.lease.until;
+    .online(&end.permit);
     let counts = Counts::default();
     supervisor.send(&true, 5)?;
     // Keep the I/O driver alive through the last control transaction.
@@ -273,7 +342,7 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     drive(&runtime, |rt| {
         std::thread::scope(|scope| {
             let monitor = scope.spawn(|| {
-                let result = control(supervisor, &counts, &order, rt);
+                let result = control(supervisor, &counts, &end, rt);
                 let _ = stop_work.shutdown(std::net::Shutdown::Both);
                 result
             });

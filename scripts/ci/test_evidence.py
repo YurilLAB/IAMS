@@ -53,7 +53,10 @@ sys.exit(int(sys.argv[1]))
 
     def test_quorum_requires_each_database_session_and_replay_check(self):
         settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
-        for missing in ["pg-evidence-session", "pg-replay-code", "pg-replay-refresh", "pg-replay-client"]:
+        for missing in [
+            "pg-evidence-session", "pg-replay-code", "pg-replay-refresh",
+            "pg-replay-client", "pg-replay-reconcile",
+        ]:
             self.assertEqual(self.exercise("quorum", evidence.QUORUM - {missing}, **settings), 1)
         self.assertEqual(self.exercise("quorum", evidence.QUORUM, **settings), 0)
 

@@ -31,8 +31,8 @@ pub(crate) fn channels() -> io::Result<(UnixStream, UnixStream, UnixStream)> {
     Ok((input, output, control))
 }
 
-/// Supervision is the only inherited socket for a credential Porter.
-/// The application receives a new scanner endpoint after confinement.
+/// Single inherited channel for workers launched under supervision.
+/// No application socket or diagnostics survive on standard streams.
 pub(crate) fn supervision() -> io::Result<UnixStream> {
     let control = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
     reset_stdio()?;

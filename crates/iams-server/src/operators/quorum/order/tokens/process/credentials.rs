@@ -173,13 +173,13 @@ fn serve(pin: &str, evidence: bool) -> io::Result<()> {
     if !protected.gaps().is_empty() {
         return Err(invalid());
     }
-    rt.block_on(plan.check(&pool, &view)).ok_or_else(invalid)?;
+    let permit = rt.block_on(plan.check(&pool, &view)).ok_or_else(invalid)?;
     let window = plan.lease.issued..plan.lease.until;
     let alarms = Arc::new(AtomicU64::new(0));
     let porter = if let Some(writer) = endpoint {
         let incident = family::Reporter::open(reporter.ok_or_else(invalid)?, &view)?;
         let service = rt.block_on(Reader::open(
-            plan,
+            (plan, permit),
             view,
             pool,
             writer,
@@ -189,14 +189,12 @@ fn serve(pin: &str, evidence: bool) -> io::Result<()> {
         ))?;
         Porter::Read(Box::new(service))
     } else {
-        let mut writer = Storage::new(
+        let writer = Storage::new(
             pool,
-            plan.database.schema,
             view.clone(),
             Box::new(journal.ok_or_else(invalid)?),
-        )
-        .restricted(plan.roles);
-        writer.window = window.clone();
+            permit,
+        );
         let alarm = alarms.clone();
         Porter::Store(Box::new(CredentialPorter::new(view, writer, move |_| {
             alarm.fetch_add(1, Ordering::Relaxed);

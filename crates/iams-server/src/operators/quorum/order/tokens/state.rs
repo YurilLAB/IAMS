@@ -8,35 +8,17 @@ use iams_crypto::b64;
 
 pub(super) async fn current(
     pool: &PgPool,
-    schema: &str,
     view: &Issuance,
     a: &Attestation,
-    window: &std::ops::Range<u64>,
-    profile: Option<(&rights::Issuer, rights::Writer)>,
+    permit: &Permit,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-    let now = SystemClock.now();
-    if !window.contains(&now) || !view.verified(a, now) {
+    if !view.verified(a, SystemClock.now()) {
         return Ok(None);
     }
     let p = &a.statement;
-    let mut tx = epoch::transaction(pool, schema).await?;
-    if let Some((roles, login)) = profile
-        && !roles.check(&mut tx, schema, login).await?
-    {
-        return Ok(None);
-    }
-    let Some((domain, ops)) = epoch::pinned(
-        &mut tx,
-        p.issued.max(window.start),
-        p.expires.min(window.end),
-    )
-    .await?
-    else {
+    let Some(mut tx) = permit.current(pool, view, p.issued..p.expires).await? else {
         return Ok(None);
     };
-    if domain != view.domain || ops != view.operators {
-        return Ok(None);
-    }
     // Serialize every family operation against its original login, even
     // before the first refresh row exists. An end is irreversible.
     let family = crate::operators::quorum::issuer::family(p);

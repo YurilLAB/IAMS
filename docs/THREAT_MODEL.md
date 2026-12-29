@@ -54,7 +54,11 @@ on every change, including automatic incidents. Losing an acknowledgement
 can require offline verification before restart. Ending the family in PostgreSQL
 requires a separate incident decision by operators and three current
 voters. Orderer credentials can stop issuance, so their custody matters
-for availability. Restoring a database from before an end can lose the
+for availability. The termination-only worker takes the same ordering key
+lock as the online worker and checks its own launch pin. It cannot mint
+JWTs or recover encrypted replies. A file lock covers a single inode on
+one machine. Provisioning must exclude other copies of the key.
+Restoring a database from before an end can lose the
 decision. Keep the independently checkpointed refusal, reconcile all
 signed receipts and fence old writers before allowing new work.
 An already delivered JWT can outlast even a committed family termination. Independent custody and safe restoration still need

@@ -42,7 +42,10 @@ pools that can return more than one session or recycle it on a timer.
 The quorum fixture also runs on its own. Both executions have to succeed.
 Each requires independent evidence for authorization code replay, refresh
 reuse via the split relay and a client that never asks for revocation.
-The coverage driver exercises the same three conditions.
+An additional test stops the JWT signer, restarts a pending journal and
+requires a signed termination using the confined recovery worker. The
+coverage driver exercises the same four conditions and instruments a
+second session for concurrent delivery.
 Isolated personal OIDC and administrative grant installations share a
 machine during testing. These tests establish no multi-host availability.
 

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
 mod ending;
 pub(super) mod flows;
+mod recovery;
 mod rights;
 mod screened;
 mod worker;
@@ -217,10 +218,10 @@ impl Installation {
         mut rx: mpsc::Receiver<Job>,
         ready: std::sync::mpsc::SyncSender<(Vec<u32>, Live)>,
         access: rights::Access,
-        (mut holds, journal): (family::Supervisor, UnixStream),
+        (mut holds, journal, recover): (family::Supervisor, UnixStream, bool),
     ) -> (Counts, Option<[u8; 32]>) {
         let pool = PgPool::connect(&url).await.unwrap();
-        let (mut child, mut monitor, order) =
+        let (mut child, mut monitor, order, plan) =
             self.worker(&pool, &url, &schema, &access, &journal).await;
         drop(journal);
         let mut stopped = None;
@@ -438,33 +439,13 @@ impl Installation {
             job.reply.send(Some(done)).unwrap();
         }
         task.await.unwrap().unwrap();
-        connections.shutdown().await;
-        drop(peers);
-        for (i, own) in self.keys.iter().enumerate() {
-            let log = std::fs::read_to_string(path(i)).unwrap();
-            // A random base64url public key can contain the substring
-            // "bob". Authenticate that one field before excluding it
-            // from the free-text privacy check. Reject extra fields.
-            let key = own.public();
-            for line in log.lines() {
-                let mut entry: (ending::Recorded, Vote, Checkpoint) =
-                    serde_json::from_str(line).unwrap();
-                assert!(serde_json::to_string(&entry).unwrap() == line);
-                assert!(entry.1.authentic(&key) && entry.1.ballot == entry.0.ballot());
-                entry.1.signer.clear();
-                let record = serde_json::to_string(&entry).unwrap();
-                assert!(
-                    !record.contains(crate::common::PASSWORD)
-                        && !record.contains("bob")
-                        && !record.contains("access_token")
-                );
-            }
-        }
         let status = monitor.status().unwrap();
         assert!(status.lease_current && status.prepared > 0);
         drop(order);
         drop(monitor);
         assert!(child.wait().unwrap().success());
+        self.signer.stop();
+        let counts = connections.network.counts();
         let checkpoint = holds.checkpoint().unwrap();
         let incident = if stopped.is_none() {
             checkpoint.first
@@ -494,10 +475,48 @@ impl Installation {
                 std::fs::metadata(log).unwrap().len(),
                 if confirmed { 130 } else { 65 }
             );
+            if recover {
+                assert_eq!(incident, Some(family));
+                recovery::Scenario {
+                    plan: &plan,
+                    key_file: &self.dir.path().join("ordering"),
+                    owner: &pool,
+                    access: &access,
+                    url: &url,
+                    view: &self.view,
+                    key: &self.order,
+                    operator: &self.operator,
+                    links: &connections,
+                }
+                .finish(&mut restarted)
+                .await;
+            }
             restarted.stop().unwrap();
         }
+        connections.shutdown().await;
+        drop(peers);
+        for (i, own) in self.keys.iter().enumerate() {
+            let log = std::fs::read_to_string(path(i)).unwrap();
+            // A random base64url public key can contain the substring
+            // "bob". Authenticate that one field before excluding it
+            // from the free-text privacy check. Reject extra fields.
+            let key = own.public();
+            for line in log.lines() {
+                let mut entry: (ending::Recorded, Vote, Checkpoint) =
+                    serde_json::from_str(line).unwrap();
+                assert!(serde_json::to_string(&entry).unwrap() == line);
+                assert!(entry.1.authentic(&key) && entry.1.ballot == entry.0.ballot());
+                entry.1.signer.clear();
+                let record = serde_json::to_string(&entry).unwrap();
+                assert!(
+                    !record.contains(crate::common::PASSWORD)
+                        && !record.contains("bob")
+                        && !record.contains("access_token")
+                );
+            }
+        }
         pool.close().await;
-        (connections.network.counts(), incident)
+        (counts, incident)
     }
 }
 

@@ -58,6 +58,7 @@ async fn realm(
     schema: &str,
     schedule: Arc<Mutex<Schedule>>,
     split: bool,
+    recover: bool,
 ) -> Realm {
     let raw = Arc::new(
         PostgresStore::connect(
@@ -135,7 +136,14 @@ async fn realm(
     let schema = schema.to_owned();
     let (ready, ids) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        runtime().block_on(install.serve(url, schema, rx, ready, access, (holds, order_checks)))
+        runtime().block_on(install.serve(
+            url,
+            schema,
+            rx,
+            ready,
+            access,
+            (holds, order_checks, recover),
+        ))
     });
     let (mut pids, online) = ids
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -248,12 +256,13 @@ enum Failure {
     ReplayCode,
     ReplayRefresh,
     LostClient,
+    Reconcile,
 }
 async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let schema = format!("p{}", UserId::generate()).replace('-', "");
     let replay = matches!(
         fail,
-        Failure::ReplayCode | Failure::ReplayRefresh | Failure::LostClient
+        Failure::ReplayCode | Failure::ReplayRefresh | Failure::LostClient | Failure::Reconcile
     );
     let path = if replay || matches!(fail, Failure::DirectLocal | Failure::DirectSplit) {
         Schedule::Direct
@@ -269,6 +278,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
             | Failure::DirectSplit
             | Failure::EndRefresh
             | Failure::ReplayRefresh
+            | Failure::Reconcile
     );
     let Realm {
         t,
@@ -279,7 +289,15 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         client: _,
         faults,
         pids: _,
-    } = realm(url, pool, &schema, schedule.clone(), split).await;
+    } = realm(
+        url,
+        pool,
+        &schema,
+        schedule.clone(),
+        split,
+        fail == Failure::Reconcile,
+    )
+    .await;
     let mut expected = state(pool, &schema).await;
     assert_eq!(expected.issued, 0);
     let direct = matches!(fail, Failure::DirectLocal | Failure::DirectSplit);
@@ -399,7 +417,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
                 }
                 let next = verify(&t, &answer);
                 assert!(next != current);
-                if fail == Failure::ReplayRefresh {
+                if matches!(fail, Failure::ReplayRefresh | Failure::Reconcile) {
                     faults.reachable(0);
                     let again = try_refresh(
                         &t,
@@ -457,7 +475,20 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     drop(t);
     let (counts, incident) = worker.join().unwrap();
     assert_eq!(incident.is_some(), replay);
-    if let Some(family) = incident {
+    if fail == Failure::Reconcile {
+        let row = query(&format!(
+            "SELECT count(*) AS n FROM {schema}.refresh_tokens r
+            JOIN {schema}.refresh_families f USING(family_id)
+            WHERE r.revoked AND f.ended AND r.family_id=$1
+            AND (SELECT count(*) FROM {schema}.releases WHERE end_id IS NOT NULL) = 1"
+        ))
+        .bind(iams_crypto::b64::encode(incident.unwrap()))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("n"), expected.refresh);
+        assert_eq!(state(pool, &schema).await, expected);
+    } else if let Some(family) = incident {
         // No authoritative revocation or token release can have been
         // fabricated by the local hold, even with all five back online.
         let row = query(&format!(
@@ -499,11 +530,20 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         Failure::ReplayCode => iams_core::conformance::observed("pg-replay-code"),
         Failure::ReplayRefresh => iams_core::conformance::observed("pg-replay-refresh"),
         Failure::LostClient => iams_core::conformance::observed("pg-replay-client"),
+        Failure::Reconcile => iams_core::conformance::observed("pg-replay-reconcile"),
         _ => {}
     }
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--reconcile") {
+        scenario(url, &pool, Failure::Reconcile).await;
+        pool.close().await;
+        println!(
+            "PostgreSQL OIDC reconciled a replay after journal restart without the JWT signer"
+        );
+        return;
+    }
     if std::env::args().nth(2).as_deref() == Some("--replay") {
         for fail in [
             Failure::ReplayCode,
@@ -556,6 +596,7 @@ pub(super) async fn exercise(url: &str) {
         Failure::ReplayCode,
         Failure::ReplayRefresh,
         Failure::LostClient,
+        Failure::Reconcile,
     ] {
         tokio::time::timeout(
             std::time::Duration::from_secs(75),
@@ -632,7 +673,7 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
             client,
             faults: _,
             pids,
-        } = realm(url, pool, &schema, schedule, false).await;
+        } = realm(url, pool, &schema, schedule, false, false).await;
         let (mut login, mut refresh) = workload(&t, &secret, &client, pids).await;
         assert_eq!(state(pool, &schema).await.issued, 3);
         drop(t);

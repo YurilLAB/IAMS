@@ -29,7 +29,10 @@ through a separate refusal-only connection before returning a response.
 Loss of that connection stops releases. A separate supervision channel carries
 operator requests for a specific family. Three fresh votes authorize the
 orderer to close that family in PostgreSQL. Its signed receipt reconciles
-the local hold without removing the refusal. Both fixtures use real
+the local hold without removing the refusal. When the JWT signer is offline,
+a separately pinned, confined recovery launch can use the ordering key
+and the same supervisory protocol to complete an end. It accepts no
+issuance requests. Both fixtures use real
 confined processes on one host. Production HTTP routes remain disconnected from the experiment.
 See the [decision record](QUORUM.md) and [diagram source](quorum.dot).
 

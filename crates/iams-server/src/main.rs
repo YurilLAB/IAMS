@@ -454,6 +454,9 @@ enum Command {
     TokenOrderer {
         #[arg(long)]
         key: PathBuf,
+        /// Accept family termination commands only, without the JWT signer.
+        #[arg(long)]
+        recovery_only: bool,
         #[arg(long, allow_hyphen_values = true)]
         pin: String,
     },
@@ -873,9 +876,18 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|_| "credential Porter stopped".into())
         }
         #[cfg(target_os = "linux")]
-        Command::TokenOrderer { key, pin } => {
-            operators::quorum::order::tokens::process::run(&key, &pin)
-                .map_err(|_| "token ordering service stopped".into())
+        Command::TokenOrderer {
+            key,
+            pin,
+            recovery_only,
+        } => {
+            use operators::quorum::order::tokens::process;
+            if recovery_only {
+                process::recover(&key, &pin)
+            } else {
+                process::run(&key, &pin)
+            }
+            .map_err(|_| "token ordering service stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::GrantOrderer { key, holds, pin } => {

@@ -188,11 +188,9 @@ impl Proof {
 /// access to the live state and the register. No master or signing key.
 pub struct Storage {
     pool: PgPool,
-    schema: String,
     view: Issuance,
     holds: Box<dyn FamilyCheck>,
-    rights: Option<rights::Issuer>,
-    pub(super) window: std::ops::Range<u64>,
+    permit: Permit,
 }
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -200,40 +198,34 @@ impl std::fmt::Debug for Storage {
     }
 }
 impl Storage {
-    pub fn new(pool: PgPool, schema: String, view: Issuance, holds: Box<dyn FamilyCheck>) -> Self {
+    #[cfg(target_os = "linux")]
+    pub(super) fn new(
+        pool: PgPool,
+        view: Issuance,
+        holds: Box<dyn FamilyCheck>,
+        permit: Permit,
+    ) -> Self {
         Self {
             pool,
-            schema,
             view,
             holds,
-            rights: None,
-            window: 0..u64::MAX,
+            permit,
         }
-    }
-    pub fn restricted(mut self, roles: rights::Issuer) -> Self {
-        self.rights = Some(roles);
-        self
     }
     /// The Porter independently validates this against its own pinned view.
     /// The returned proof alone cannot cause a write.
     pub async fn decision(&self, entry: Entry<'_>) -> Result<Option<Proof>, Unavailable> {
-        if !self.window.contains(&SystemClock.now()) {
-            return Ok(None);
-        }
         let Some(id) = entry.hash() else {
             return Ok(None);
         };
-        let mut tx = epoch::transaction(&self.pool, &self.schema)
+        let Some(mut tx) = self
+            .permit
+            .current(&self.pool, &self.view, self.permit.window.clone())
             .await
-            .map_err(|_| Unavailable)?;
-        if let Some(roles) = &self.rights
-            && !roles
-                .check(&mut tx, &self.schema, roles.credentials())
-                .await
-                .map_err(|_| Unavailable)?
-        {
+            .map_err(|_| Unavailable)?
+        else {
             return Ok(None);
-        }
+        };
         let row=query("SELECT id,input,output,digest,evidence,votes,completion FROM releases WHERE output=$1 AND completion IS NOT NULL")
             .bind(id.as_slice()).fetch_optional(&mut *tx).await.map_err(|_|Unavailable)?;
         tx.commit().await.map_err(|_| Unavailable)?;
@@ -262,11 +254,9 @@ impl Storage {
         let p = proof.statement();
         let Some(mut tx) = state::current(
             &self.pool,
-            &self.schema,
             &self.view,
             &proof.evidence.factors,
-            &self.window,
-            self.rights.as_ref().map(|r| (r, r.credentials())),
+            &self.permit,
         )
         .await?
         else {
@@ -285,7 +275,7 @@ impl Storage {
         let Some(current) = Proof::read(&row)? else {
             return Ok(false);
         };
-        if checked(&*self.holds, &self.window, p).is_none()
+        if checked(&*self.holds, &self.permit.window, p).is_none()
             || current.completion != proof.completion
             || !current.permits(&self.view, entry, SystemClock.now())
         {
@@ -309,19 +299,19 @@ impl Storage {
                 AND clock_timestamp()<to_timestamp($2)",
             )
             .bind(p.id.as_slice())
-            .bind(p.expires.min(self.window.end) as f64)
+            .bind(p.expires.min(self.permit.window.end) as f64)
             .execute(&mut *tx)
             .await?;
             if applied.rows_affected() != 1 {
                 return Ok(false);
             }
         }
-        if checked(&*self.holds, &self.window, p).is_none()
+        if checked(&*self.holds, &self.permit.window, p).is_none()
             || !proof.permits(&self.view, entry, SystemClock.now())
         {
             return Ok(false);
         }
         tx.commit().await?;
-        Ok(checked(&*self.holds, &self.window, p).is_some())
+        Ok(checked(&*self.holds, &self.permit.window, p).is_some())
     }
 }
