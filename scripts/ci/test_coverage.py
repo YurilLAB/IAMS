@@ -25,7 +25,29 @@ end_of_record"""
         hits = report.measured(rows.splitlines(), Path("/work"), files)
         self.assertEqual(set(hits), files)
         text = report.table(files, hits, {"crates/b/src/nested/b.rs": {3, 4}})
-        self.assertIn("Total | 2/2 | 2/4 (50.0%) | 0/1 (0.0%)", text)
+        self.assertIn("Total | 2/2 | 2/4 (50.0%) | 0/1 (0.0%) | 1 |", text)
+
+    def test_native_summary_validates_file_counts_even_when_more_positions_were_hit(self):
+        # The OIDC and grant modules have both directions of this difference.
+        files = {"crates/a/src/lib.rs"}
+        root = Path("/work")
+        name = next(iter(files))
+        record = [f"SF:{name}", "DA:4,1", "DA:5,1", "LH:1", "LF:3", "end_of_record"]
+        hits = report.measured(record, root, files)
+        entry = {"filename": str(root / name), "summary": {"lines": {"count": 3, "covered": 1}}}
+
+        def verify(entries):
+            native = {"type": "llvm.coverage.json.export", "data": [{"files": entries}]}
+            report.cross_check(hits, native, root, files)
+
+        verify([entry])
+        self.assertIn("1/3 (33.3%) | 2/2 (100.0%)", report.table(files, hits, {name: {4, 5}}))
+        for bad in [[], [entry, entry]]:
+            with self.assertRaises(ValueError):
+                verify(bad)
+        entry["summary"]["lines"]["covered"] = 2
+        with self.assertRaises(ValueError):
+            verify([entry])
 
     def test_no_fabricated_totals_or_double_counted_sources(self):
         record = ["SF:a", "DA:1,1", "LH:1", "LF:1", "end_of_record"]

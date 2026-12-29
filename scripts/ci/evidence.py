@@ -45,6 +45,30 @@ def revision():
     return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 
 
+def checkout():
+    # Check untracked Rust modules too. Never publish local path names.
+    status = subprocess.check_output(["git", "status", "--porcelain=v1", "-z"])
+    return revision(), bool(status)
+
+
+def attribution(start):
+    tested, dirty_before = start
+    final, dirty_after = checkout()
+    head = os.getenv("IAMS_CI_HEAD", "")
+    label = f"Tested checkout `{tested}`"
+    if head and not re.fullmatch("[0-9a-f]{40}", head):
+        return label, "Invalid proposed revision."
+    if head and head != tested:
+        label += f" from proposed head `{head}`"
+    if final != tested:
+        return label, "The checkout changed during this command."
+    if dirty_before or dirty_after:
+        if head:
+            return label, "The CI checkout has uncommitted files."
+        label += " with local changes"
+    return label, None
+
+
 def run(profile, command):
     required = PROFILES[profile]
     env = os.environ.copy()
@@ -60,7 +84,7 @@ def run(profile, command):
     if "pg-version" in required:
         env["IAMS_TEST_POSTGRES_MAJOR"] = "16"
 
-    tested = revision()
+    start = checkout()
     # Never share markers between steps, job retries, cache restores or users.
     with tempfile.TemporaryDirectory(prefix="iams-checks-") as path:
         env["IAMS_TEST_EVIDENCE"] = path
@@ -68,26 +92,23 @@ def run(profile, command):
         seen = {p.name for p in Path(path).iterdir() if p.is_file() and not p.is_symlink()}
 
     missing = required - seen
-    changed = tested != revision()
-    passed = not missing and result.returncode == 0 and not changed
+    label, error = attribution(start)
+    passed = not missing and result.returncode == 0 and not error
     message = [
         f"### {profile} {'passed' if passed else 'failed'}",
         "",
-        f"Tested checkout `{tested}`",
+        label,
         "",
         f"Required conditions observed {len(required & seen)} / {len(required)}",
         "",
     ]
-    head = env.get("IAMS_CI_HEAD", "")
-    if re.fullmatch("[0-9a-f]{40}", head) and head != tested:
-        message[2] += f" from proposed head `{head}`"
     for name in sorted(required):
         message.append(f"- [{'x' if name in seen else ' '}] {name}")
     for name in sorted(OPTIONAL.get(profile, set())):
         status = "exercised" if name in seen else "did not run"
         message.append(f"- Optional `{name}` {status}")
-    if changed:
-        message.append("\nThe checkout changed during this command.")
+    if error:
+        message.append(f"\n{error}")
     if result.returncode:
         message.append(f"\nTest command exited with status {result.returncode}.")
     if missing:

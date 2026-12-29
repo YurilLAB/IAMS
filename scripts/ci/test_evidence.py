@@ -60,6 +60,28 @@ sys.exit(int(sys.argv[1]))
         with patch.object(evidence, "revision", side_effect=["old", "new"]):
             self.assertEqual(self.exercise("root", evidence.PROFILES["root"]), 1)
 
+    def test_dirty_worktrees_are_labelled_locally_and_rejected_on_ci(self):
+        sha = "f" * 40
+        for initial, final in [(False, True), (True, False), (True, True)]:
+            with patch.object(evidence, "checkout", return_value=(sha, final)):
+                with patch.dict(os.environ, {}, clear=True):
+                    label, error = evidence.attribution((sha, initial))
+                    self.assertIn("local changes", label)
+                    self.assertIsNone(error)
+                with patch.dict(os.environ, {"IAMS_CI_HEAD": sha}, clear=True):
+                    self.assertIsNotNone(evidence.attribution((sha, initial))[1])
+
+    def test_proposed_revision_does_not_replace_the_tested_revision(self):
+        tested = ("0" * 40, False)
+        with patch.object(evidence, "checkout", return_value=tested):
+            with patch.dict(os.environ, {"IAMS_CI_HEAD": "a" * 40}, clear=True):
+                label, error = evidence.attribution(tested)
+                self.assertIn("a" * 40, label)
+                self.assertIn(tested[0], label)
+                self.assertIsNone(error)
+            with patch.dict(os.environ, {"IAMS_CI_HEAD": "invalid"}, clear=True):
+                self.assertIsNotNone(evidence.attribution(tested)[1])
+
     def test_command_summary_carries_only_known_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "summary"

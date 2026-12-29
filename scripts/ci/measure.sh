@@ -15,3 +15,5 @@ python3 scripts/ci/evidence.py coverage cargo llvm-cov --workspace --locked --no
     --test features --test alerts --test policies --test client_keys --test invitations \
     --test metrics --test outside --test unused --test waiting --test confirmed --test typed \
     --test renewals --test intruder --lcov --output-path "$report"
+# Export file totals from the same profiles without running any tests again.
+cargo llvm-cov report --json --summary-only --output-path "$report.json"

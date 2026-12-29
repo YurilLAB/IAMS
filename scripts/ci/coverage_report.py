@@ -1,11 +1,12 @@
 """Report measured Rust source lines, including changed lines on a pull request."""
 
+import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-from evidence import revision, summary
+from evidence import attribution, checkout, summary
 
 
 def git(*args):
@@ -73,10 +74,13 @@ def measured(records, root, files):
                 raise ValueError("missing LCOV filename")
             if name in files:
                 count, covered = totals.get("LF", -1), totals.get("LH", -1)
-                if name in result or count < len(lines) or not sum(lines.values()) <= covered <= count:
+                # DA counts hits by source position. LLVM's file statistics
+                # are computed separately, including function expansions.
+                # Either count of covered lines can be the larger one.
+                if name in result or not 0 <= covered <= count:
                     raise ValueError("duplicate source or inconsistent LCOV totals")
-                if count and not lines:
-                    raise ValueError("missing per-line coverage")
+                if bool(count) != bool(lines):
+                    raise ValueError("missing or unexpected per-line coverage")
                 if count:
                     result[name] = (covered, count, lines)
             name = None
@@ -85,13 +89,32 @@ def measured(records, root, files):
     return result
 
 
+def cross_check(hits, document, root, files):
+    """Check every LCOV file total against LLVM's native summary."""
+    if document["type"] != "llvm.coverage.json.export" or len(document["data"]) != 1:
+        raise ValueError("unexpected LLVM summary format")
+    expected = {}
+    for record in document["data"][0]["files"]:
+        path = (root / record["filename"]).resolve()
+        name = path.relative_to(root).as_posix() if path.is_relative_to(root) else ""
+        if name not in files:
+            continue
+        lines = record["summary"]["lines"]
+        if name in expected or not 0 <= lines["covered"] <= lines["count"]:
+            raise ValueError("duplicate source or inconsistent LLVM totals")
+        if lines["count"]:
+            expected[name] = (lines["covered"], lines["count"])
+    if not expected or expected != {f: value[:2] for f, value in hits.items()}:
+        raise ValueError("LCOV and LLVM summaries disagree on measured files or line totals")
+
+
 def fraction(covered, total):
     return f"{covered:,}/{total:,} ({covered / total:.1%})" if total else "—"
 
 
 def table(files, hits, diff):
-    rows = ["| Crate | Files measured | Lines covered | Changed lines covered |",
-            "|---|---:|---:|---:|"]
+    rows = ["| Crate | Files measured | Lines covered | Changed lines covered | Changes without mappings |",
+            "|---|---:|---:|---:|---:|"]
     crates = sorted({name.split("/")[1] for name in files})
     if not crates:
         raise ValueError("no tracked Rust sources")
@@ -105,29 +128,37 @@ def table(files, hits, diff):
         covered = sum(hits[f][0] for f in found)
         count = sum(hits[f][1] for f in found)
         added = [hit for f in found for n, hit in hits[f][2].items() if n in diff.get(f, ())]
+        unmapped = sum(len(diff.get(f, ())) for f in scope) - len(added)
         rows.append(f"| {crate} | {len(found)}/{len(scope)} | "
                     f"{fraction(covered, count)} | "
-                    f"{fraction(sum(added), len(added))} |")
+                    f"{fraction(sum(added), len(added))} | {unmapped:,} |")
     return "\n".join(rows)
 
 
 if __name__ == "__main__":
+    start = checkout()
     files = sources()
     base = sys.argv[2] if len(sys.argv) > 2 else ""
     diff = changed(base, files) if base else {}
     with open(sys.argv[1], encoding="utf-8") as report:
         hits = measured(report, Path.cwd(), files)
+    with open(sys.argv[1] + ".json", encoding="utf-8") as native:
+        cross_check(hits, json.load(native), Path.cwd(), files)
     note = f"Changes relative to `{base}`." if base else "No pull request base for comparison."
+    label, error = attribution(start)
+    if error:
+        sys.exit(error)
     summary(f"""### Rust line coverage
 
-Tested checkout `{revision()}`. {note}
+{label}. {note}
 
 {table(files, hits, diff)}
 
 Only tracked Rust files under each crate's src directory count. The overall numbers
-use LLVM file totals (LF and LH). The changes column counts distinct added or
-modified line numbers with a DA mapping. LLVM totals can include multiple
-mappings for a source line. A dash means no mapped changes.
+use LLVM file totals (LF and LH), checked against the native JSON summary.
+The changes column counts distinct added or modified lines with a DA mapping.
+LLVM computes these measures separately. A dash means no mapped changes.
+Unmapped lines include comments, blank lines and code with no line counter.
 This includes unit tests in source files and selected integration suites.
 The quorum test driver is measured. Its confined child processes are not
 instrumented. Root and systemd checks run in other jobs.
