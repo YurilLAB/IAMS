@@ -10,7 +10,7 @@ use iams_oidc::authority::release::{
     Attestation, Authorized, Bodies, Digest, Ordered, Service, Signed,
 };
 use iams_server::operators::quorum::{
-    collect::{Collector, Counts, Stop},
+    collect::{Counts, Stop},
     issuer::{Evidence, Issuance, Policy},
     order::tokens::{TokenOrder, TokenSigner},
 };
@@ -165,8 +165,7 @@ impl Installation {
             iams_server::keystore::write_private(&path(i), b"").unwrap();
             Peer::provisioned(&self.keys[i], &path(i), &self.provision)
         });
-        let (mut servers, remotes) = relays(None, &self.keys, &peers).await;
-        let collector = Collector::default();
+        let mut connections = relays(None, &self.keys, &peers).await;
         let seal = SealKey::new(&random::bytes());
         let order = TokenOrder::new(&pool, &schema, &self.view, &self.order, &seal, &self.signer);
         while let Some(job) = rx.recv().await {
@@ -183,29 +182,15 @@ impl Installation {
             let mut wrong = e.clone();
             wrong.state[0] ^= 1;
             assert!(
-                remotes[4]
+                connections.remotes[4]
                     .question(&Question::Issue(Box::new(wrong)))
                     .await
                     .is_none()
             );
-            let peers = std::array::from_fn(|i| {
-                let q = q.clone();
-                let remote = remotes[i].clone();
-                (self.keys[i].public(), async move {
-                    if i < 5 - reachable {
-                        None
-                    } else {
-                        remote.question(&q).await
-                    }
-                })
-            });
-            let responses = collector
-                .ask(
-                    Context::Issuer(&self.view),
-                    &q,
-                    peers,
-                    Duration::from_secs(4),
-                )
+            connections.reachable(reachable);
+            let responses = connections
+                .network
+                .ask(Context::Issuer(&self.view), &q)
                 .await;
             if reachable < 3 {
                 assert_eq!(responses.unwrap_err(), Stop::Insufficient);
@@ -271,7 +256,7 @@ impl Installation {
             }
             job.reply.send(Some(done)).unwrap();
         }
-        servers.shutdown().await;
+        connections.servers.shutdown().await;
         drop(peers);
         for i in 0..5 {
             let log = std::fs::read_to_string(path(i)).unwrap();
@@ -282,7 +267,7 @@ impl Installation {
             );
         }
         pool.close().await;
-        collector.counts()
+        connections.network.counts()
     }
 }
 

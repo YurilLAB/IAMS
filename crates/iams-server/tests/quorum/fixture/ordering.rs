@@ -2,6 +2,7 @@
 //! IAMS database here. Only the test schema has this receipt table.
 mod access;
 mod epoch;
+pub(super) mod live;
 mod outbox;
 use super::signer::Signer;
 use super::*;
@@ -215,17 +216,12 @@ async fn screened(
     outcome
 }
 
-pub(super) async fn exercise(
+async fn initialize(
     url: &str,
     site: &Site,
-    decisions: &Decisions,
-    keys: &[KeeperSecret; 5],
     signer: Signer,
-    snapshot: Snapshot,
     key: iams_crypto::SigningKey,
-) {
-    let votes = &decisions.grants;
-    refuse_an_unauthenticated_result(site, votes).await;
+) -> (Arc<Order>, PostgresStore, Role) {
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
     let opts = PostgresOptions {
         schema: Some(schema.clone()),
@@ -233,17 +229,7 @@ pub(super) async fn exercise(
     };
     let store = PostgresStore::connect(url, opts).await.unwrap();
     let pool = PgPool::connect(url).await.unwrap();
-    let r = &site.request;
-    let p = &r.proposal;
-    assert!(
-        site.certificate
-            .verifies(None, &site.ops, &site.ops, SystemClock.now())
-    );
-    assert_eq!(site.certificate.transition.to, p.domain);
-    let view = &site
-        .snapshot
-        .verify(&p.domain, &site.ops, SystemClock.now())
-        .unwrap();
+    let p = &site.request.proposal;
     let tenant = Tenant {
         id: p.grant.tenant,
         name: "fixture".into(),
@@ -281,6 +267,33 @@ pub(super) async fn exercise(
     let delegator = access::install(&order, site, &store).await;
     outbox::create(&order).await;
     epoch::bootstrap(&order, site).await;
+    (order, store, delegator)
+}
+
+pub(super) async fn exercise(
+    url: &str,
+    site: &Site,
+    decisions: &Decisions,
+    keys: &[KeeperSecret; 5],
+    signer: Signer,
+    snapshot: Snapshot,
+    key: iams_crypto::SigningKey,
+) {
+    let votes = &decisions.grants;
+    refuse_an_unauthenticated_result(site, votes).await;
+    let (order, store, delegator) = initialize(url, site, signer, key).await;
+    let schema = &order.schema;
+    let r = &site.request;
+    let p = &r.proposal;
+    assert!(
+        site.certificate
+            .verifies(None, &site.ops, &site.ops, SystemClock.now())
+    );
+    assert_eq!(site.certificate.transition.to, p.domain);
+    let view = &site
+        .snapshot
+        .verify(&p.domain, &site.ops, SystemClock.now())
+        .unwrap();
     let count = || async {
         query(&format!("SELECT count(*) AS n FROM {schema}.receipts"))
             .fetch_one(&order.pool)
@@ -394,7 +407,7 @@ pub(super) async fn exercise(
     let pool = PgPool::connect(url).await.unwrap();
     let reader = approval::Orderer::new(
         &pool,
-        &schema,
+        schema,
         p.domain.cluster,
         &order.key,
         &order.signer,

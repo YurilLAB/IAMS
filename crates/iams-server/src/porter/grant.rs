@@ -3,8 +3,9 @@
 //! An independent orderer derives the actual record, checks its signature and
 //! conditionally commits it. No signed record is returned to the application.
 use super::{Errands, User, arguments, errands, result};
+use crate::link::votes::Network;
 use crate::operators::quorum::{
-    Request, View,
+    Context, Question, Request, View,
     order::{ResultOfGrant, Unavailable},
 };
 use iams_core::{Clock, StoreError, SystemClock};
@@ -30,7 +31,11 @@ pub struct GrantPorter {
     executor: Arc<dyn Executor>,
     view: View,
     request: Request,
-    votes: Vec<Vote>,
+    source: Source,
+}
+enum Source {
+    Provided(Vec<Vote>),
+    Collect(Arc<Network>),
 }
 
 impl std::fmt::Debug for GrantPorter {
@@ -50,7 +55,22 @@ impl GrantPorter {
             executor,
             view,
             request,
-            votes,
+            source: Source::Provided(votes),
+        }
+    }
+    /// The network must be shared. No voting until the complete candidate
+    /// has passed the local state check and the collector accepts the proof.
+    pub fn online(
+        executor: Arc<dyn Executor>,
+        view: View,
+        request: Request,
+        network: Arc<Network>,
+    ) -> Self {
+        Self {
+            executor,
+            view,
+            request,
+            source: Source::Collect(network),
         }
     }
 
@@ -61,10 +81,22 @@ impl GrantPorter {
             self.executor.alarm("different grant");
             return Err(denied());
         }
-        if !self.view.permits(r, &self.votes, SystemClock.now()) {
+        let received;
+        let votes = match &self.source {
+            Source::Provided(votes) => votes,
+            Source::Collect(network) => {
+                let q = Question::Grant(Box::new(r.clone()));
+                received = network
+                    .ask(Context::Grants(&self.view), &q)
+                    .await
+                    .map_err(|_| denied())?;
+                &received.votes
+            }
+        };
+        if !self.view.permits(r, votes, SystemClock.now()) {
             return Err(denied());
         }
-        let result = self.executor.commit(&self.view, r, &self.votes).await;
+        let result = self.executor.commit(&self.view, r, votes).await;
         let receipt = match result {
             Ok(ResultOfGrant::Committed(done) | ResultOfGrant::Recorded(done)) => done,
             _ => return Err(denied()),
@@ -72,7 +104,7 @@ impl GrantPorter {
         // Never acknowledge an unauthenticated coordinator success.
         if receipt.card.is_none()
             || !receipt.authentic(&r.proposal.domain, &r.proposal)
-            || !self.view.permits(r, &self.votes, SystemClock.now())
+            || !self.view.permits(r, votes, SystemClock.now())
         {
             self.executor.alarm("invalid grant receipt");
             return Err(denied());

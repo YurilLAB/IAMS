@@ -2,7 +2,10 @@
 //! transport keys and carries exactly one typed request. No shared application
 //! sockets, file access or keeper secret are required by the relay.
 use super::{LinkKey, Peer, accepts, connects, name};
-use crate::operators::quorum::{Context, Question, Request, Voter};
+use crate::operators::quorum::{
+    Context, Question, Request, Voter,
+    collect::{Collector, Counts, Responses, Stop},
+};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
 use serde::{Serialize, de::DeserializeOwned};
@@ -103,6 +106,7 @@ pub struct Remote {
     address: SocketAddr,
     connector: TlsConnector,
     identity: KeeperKey,
+    pin: Peer,
 }
 impl std::fmt::Debug for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -124,6 +128,7 @@ impl Remote {
             address,
             connector: TlsConnector::from(Arc::new(tls)),
             identity,
+            pin,
         })
     }
     pub async fn ask(&self, request: &Request) -> Option<Vote> {
@@ -144,6 +149,45 @@ impl Remote {
         put(&mut line, request, QUESTION).await?;
         let reply: Option<Vote> = get(&mut line, ANSWER).await?;
         Ok(reply.filter(|v| v.ballot == request.ballot() && v.authentic(&self.identity)))
+    }
+}
+
+/// One bounded collector shared across requests for this independently
+/// provisioned set. Duplicate relay pins or vote identities are a startup
+/// error. At every use the collector requires exactly the current roster.
+#[derive(Debug)]
+pub struct Network {
+    peers: [Remote; 5],
+    collector: Collector,
+}
+impl Network {
+    pub fn new(peers: [Remote; 5]) -> io::Result<Self> {
+        for (i, r) in peers.iter().enumerate() {
+            if peers[..i]
+                .iter()
+                .any(|other| other.identity == r.identity || other.pin == r.pin)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Self {
+            peers,
+            collector: Collector::default(),
+        })
+    }
+    pub fn counts(&self) -> Counts {
+        self.collector.counts()
+    }
+    pub async fn ask(&self, context: Context<'_>, question: &Question) -> Result<Responses, Stop> {
+        let calls = self.peers.each_ref().map(|remote| {
+            let remote = remote.clone();
+            let q = question.clone();
+            (
+                remote.identity.clone(),
+                async move { remote.question(&q).await },
+            )
+        });
+        self.collector.ask(context, question, calls, LIMIT).await
     }
 }
 

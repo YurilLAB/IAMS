@@ -12,6 +12,7 @@ use iams_server::operators::quorum::{
 mod admission;
 mod issuance;
 mod ordering;
+mod partitions;
 mod signer;
 use iams_core::{
     Clock, RoleId, SystemClock, UserId,
@@ -281,10 +282,7 @@ async fn relays(
     request: Option<&Request>,
     keys: &[KeeperSecret; 5],
     peers: &[Peer; 5],
-) -> (
-    tokio::task::JoinSet<io::Result<()>>,
-    Vec<iams_server::link::votes::Remote>,
-) {
+) -> partitions::Connections {
     use iams_server::link::{
         LinkKey,
         votes::{Remote, relay},
@@ -294,9 +292,15 @@ async fn relays(
     let coordinator = LinkKey::generate();
     let mut servers = JoinSet::new();
     let mut remotes = Vec::new();
+    let delays: [std::sync::Arc<std::sync::atomic::AtomicU32>; 5] = Default::default();
     for (i, peer) in peers.iter().enumerate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let address = partitions::path(
+            &mut servers,
+            listener.local_addr().unwrap(),
+            delays[i].clone(),
+        )
+        .await;
         let server = LinkKey::generate();
         let pinned = server.public();
         let line = peer.line.try_clone().unwrap();
@@ -319,13 +323,14 @@ async fn relays(
         }
         remotes.push(remote);
     }
-    (servers, remotes)
+    partitions::Connections::new(servers, remotes, delays)
 }
 
 async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Decisions {
     use iams_server::operators::quorum::collect::{Collector, Stop};
     use tokio::task::JoinSet;
-    let (mut servers, remotes) = relays(Some(&site.request), keys, peers).await;
+    let mut connections = relays(Some(&site.request), keys, peers).await;
+    let remotes = &connections.remotes;
     let mut calls = JoinSet::new();
     for (i, remote) in remotes.iter().cloned().enumerate() {
         let r = site.request.clone();
@@ -337,6 +342,36 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
     }
     all.sort_by_key(|(i, _)| *i);
 
+    // Exercise both sides of a 3-2 split, all sides of a 2-2-1 split
+    // and recovery through real loopback connections. No simulated yes.
+    let proposal = Question::Grant(Box::new(site.request.clone()));
+    for side in [0b00011, 0b11100, 0b01100, 0b10000, 0b11111] {
+        connections.select(side);
+        let result = connections
+            .network
+            .ask(Context::Grants(&site.view), &proposal)
+            .await;
+        if side.count_ones() < 3 {
+            assert_eq!(result.unwrap_err(), Stop::Insufficient);
+        } else {
+            assert!(
+                site.view
+                    .permits(&site.request, &result.unwrap().votes, SystemClock.now())
+            );
+        }
+    }
+    connections.delay(0, 200);
+    connections.delay(1, 200);
+    let result = connections
+        .network
+        .ask(Context::Grants(&site.view), &proposal)
+        .await
+        .unwrap();
+    assert!(
+        site.view
+            .permits(&site.request, &result.votes, SystemClock.now())
+    );
+    connections.reachable(5);
     let collector = Collector::default();
     for reachable in [5, 4, 3, 2, 1, 3] {
         let set = std::array::from_fn(|i| {
@@ -410,7 +445,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
     let mut altered = end.clone();
     altered.change.revision += 1;
     assert!(!altered.permits(&site.view, &revoked, SystemClock.now()));
-    servers.shutdown().await;
+    connections.servers.shutdown().await;
     for peer in peers {
         peer.line.set_nonblocking(false).unwrap();
     }
@@ -534,6 +569,15 @@ async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
 }
 
 pub fn run() {
+    if std::env::args().nth(1).as_deref() == Some("--online") {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ordering::live::exercise(
+                &std::env::var("IAMS_TEST_DATABASE_URL").unwrap(),
+            ));
+    }
     if std::env::args().nth(1).as_deref() == Some("--issuer") {
         return issuance::signer();
     }
@@ -630,6 +674,7 @@ pub fn run() {
         assert!(!audit.contains(crate::common::PASSWORD));
         assert!(!audit.contains(site.user.password_hash.as_deref().unwrap()));
     }
+    drop(restarted);
     println!("five confined voters, two/three decisions, expiry and restart passed");
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
@@ -640,6 +685,7 @@ pub fn run() {
             .await
             .unwrap()
         });
+        runtime.block_on(ordering::live::exercise(&url));
         issuance::run(&url);
     } else {
         eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
