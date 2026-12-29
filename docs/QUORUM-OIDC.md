@@ -24,7 +24,11 @@ access token and ID token form one explicitly enumerated result.
 | Refresh | The preceding authorized refresh, client, original factors and time, device, scopes, series, family and absolute expiry | Lock the consumed token and live family. Refuse a changed device, ended family or extended expiry. Run the same signing and storage checks for the exact successor. |
 | End one family | Previously approved login, live state signed by the orderer, operator threshold over the exact family and revision, fresh keeper votes | The orderer locks the login and generation, checks all version conditions again and permanently closes the family with a signed receipt. |
 
-Only a non-emergency user without roles is eligible. Other scopes, other
+The v2 policy digest pins the subject as well as the tenant. Every voter
+checks the account ID. Both the evidence reader and the orderer check
+the signed account, active TOTP enrollment and the same confidential
+client with a single approved redirect. A v1 experiment requires fresh
+enrollment in a separate realm. Only a non-emergency user without roles is eligible. Other scopes, other
 factor combinations, reusable browser sessions, extra profile fields and
 unbound tokens are outside this policy. The suite uses a new disposable
 installation for each scenario. It does not combine the administrator and

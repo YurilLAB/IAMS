@@ -176,6 +176,17 @@ pub(super) async fn evidence(
     reporter: UnixStream,
 ) -> (Supervisor, iams_server::errands::Client) {
     plan.database.writer = access.auth.writer.clone();
+    plan.subject = Some(UserId::generate());
+    assert!(
+        Supervisor::evidence(
+            Path::new(crate::IAMS),
+            &plan,
+            &access.auth.password,
+            credentials.try_clone().unwrap(),
+            reporter.try_clone().unwrap(),
+        )
+        .is_err()
+    );
     plan.subject = Some(subject);
     let (mut monitor, app) = Supervisor::evidence(
         Path::new(crate::IAMS),

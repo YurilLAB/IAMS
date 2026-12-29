@@ -45,23 +45,13 @@ pub(super) async fn current(
     let Some(row) = row else { return Ok(None) };
     let user = row.try_get::<Json<User>, _>("account")?.0;
     let client = row.try_get::<Json<OAuthClient>, _>("client")?.0;
-    if !user.is_active()
-        || user.for_emergencies
+    if !view.account(&user)
+        || !view.client(&client)
         || user.id != p.subject
         || user.tenant_id != p.tenant
-        || !user.roles.is_empty()
         || !user.accepts_token_issued_at(p.authenticated)
         || user.version != p.revision
         || fingerprint(&user.card) != Some(p.card)
-        || !is_genuine(&view.records, &user)
-        || !is_genuine(&view.records, &client)
-        || client.client_id != view.policy.client
-        || client.tenant_id != p.tenant
-        || fingerprint(&client) != Some(view.policy.client_digest)
-        || !client
-            .redirect_uris
-            .iter()
-            .any(|u| sha256(u.as_bytes()) == view.policy.redirect)
         || !p.scopes.iter().all(|s| client.allowed_scopes.contains(s))
         || !previous(&mut tx, p, view).await?
     {

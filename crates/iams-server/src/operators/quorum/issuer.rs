@@ -5,6 +5,8 @@
 pub mod end;
 #[cfg(target_os = "linux")]
 pub mod gate;
+#[cfg(test)]
+mod tests;
 pub(crate) fn family(statement: &Statement) -> Digest {
     match statement.flow {
         Flow::Login { .. } => statement.output,
@@ -14,7 +16,12 @@ pub(crate) fn family(statement: &Statement) -> Digest {
 use super::{
     Digest, Domain, Operators, Roster, TenantId, Vote, fingerprint, grant_policy, membership,
 };
+use iams_core::{
+    UserId,
+    model::{ClientKind, OAuthClient, User},
+};
 use iams_crypto::{Algorithm, SigningKey, VerifyingKey, hash::sha256, jwt, random};
+use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::release::{Attestation, Bodies, Flow, Ordered, Signed, Statement};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +29,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub tenant: TenantId,
+    /// This isolated realm admits one pre-enrolled account. Each voter
+    /// checks its identity against the independently approved policy.
+    pub subject: UserId,
     pub issuer: String,
     pub client: String,
     /// Full, signed client record in the trusted store.
@@ -37,7 +47,7 @@ impl Policy {
     pub fn digest(&self, ops: &Operators) -> Option<Digest> {
         Some(sha256(
             [
-                b"iams personal oidc policy v1\0".as_slice(),
+                b"iams personal oidc policy v2\0".as_slice(),
                 &grant_policy(ops)?,
                 &fingerprint(self)?,
             ]
@@ -110,6 +120,10 @@ impl Issuance {
             || domain.cluster == [0; 16]
             || domain.roster != roster.digest()
             || domain.policy != policy.digest(&operators)?
+            || policy.tenant.as_bytes() == &[0; 16]
+            || policy.subject.as_bytes() == &[0; 16]
+            || policy.redirect == [0; 32]
+            || policy.client_digest == [0; 32]
             || policy.client.is_empty()
             || policy.client.len() > 256
             || !(issuer.scheme() == "https"
@@ -134,11 +148,35 @@ impl Issuance {
         })
     }
 
+    pub(super) fn account(&self, user: &User) -> bool {
+        user.id == self.policy.subject
+            && user.tenant_id == self.policy.tenant
+            && user.is_active()
+            && !user.for_emergencies
+            && user.roles.is_empty()
+            && user.mfa.totp.is_some()
+            && is_genuine(&self.records, user)
+    }
+
+    pub(super) fn client(&self, client: &OAuthClient) -> bool {
+        let policy = &self.policy;
+        client.tenant_id == policy.tenant
+            && client.client_id == policy.client
+            && matches!(client.kind, ClientKind::Confidential { .. })
+            && matches!(client.redirect_uris.as_slice(), [uri] if sha256(uri.as_bytes()) == policy.redirect)
+            && ["openid", "offline_access"]
+                .iter()
+                .all(|s| client.allowed_scopes.contains(*s))
+            && fingerprint(client) == Some(policy.client_digest)
+            && is_genuine(&self.records, client)
+    }
+
     pub(super) fn verified(&self, e: &Attestation, now: u64) -> bool {
         let p = &e.statement;
         let rules = &self.policy;
         if p.domain != self.domain
             || p.tenant != rules.tenant
+            || p.subject != rules.subject
             || !p.current(now)
             || p.issuer != sha256(rules.issuer.as_bytes())
             || p.client != sha256(rules.client.as_bytes())

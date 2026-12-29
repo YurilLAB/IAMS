@@ -83,7 +83,15 @@ async fn realm(
     let authority = authority_of(&keys, &config, &prior.clock, &log);
     let verifier = SigningKey::generate(Algorithm::EdDSA);
     let client = prior.store.client("portal").await.unwrap().unwrap();
+    let subject = prior
+        .store
+        .user_by_username(prior.tenant, "bob")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let policy = Policy {
+        subject,
         tenant: prior.tenant,
         issuer: ISSUER.into(),
         client: "portal".into(),
@@ -116,13 +124,6 @@ async fn realm(
     assert_eq!(holds.pending().unwrap(), 0);
     let (writer, credentials) =
         super::worker::credential_porter(&plan, &access, probes, writer_checks);
-    let subject = prior
-        .store
-        .user_by_username(prior.tenant, "bob")
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
     assert!(!holds.checkpoint().unwrap().reporter_ready);
     let reporter = holds.take_reporter().unwrap();
     assert!(holds.take_reporter().is_err());

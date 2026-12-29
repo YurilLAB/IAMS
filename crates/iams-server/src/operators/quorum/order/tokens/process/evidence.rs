@@ -13,7 +13,6 @@ use iams_core::{
     policy::LockoutPolicy,
 };
 use iams_crypto::{KeyRing, SigningKey, random};
-use iams_oidc::authority::records::is_genuine;
 use iams_store_postgres::PostgresStore;
 use sqlx_core::query::query;
 use std::sync::Arc;
@@ -101,23 +100,12 @@ impl Reader {
     }
     async fn account(&self) -> Option<User> {
         let user = self.store.user(self.subject).await.ok()??;
-        (user.id == self.subject
-            && user.tenant_id == self.view.policy.tenant
-            && user.is_active()
-            && !user.for_emergencies
-            && user.roles.is_empty()
-            && user.mfa.totp.is_some()
-            && is_genuine(&self.view.records, &user))
-        .then_some(user)
+        self.view.account(&user).then_some(user)
     }
     async fn client(&self) -> Option<OAuthClient> {
         let policy = &self.view.policy;
         let client = self.store.client(&policy.client).await.ok()??;
-        (client.tenant_id == policy.tenant
-            && client.client_id == policy.client
-            && fingerprint(&client) == Some(policy.client_digest)
-            && is_genuine(&self.view.records, &client))
-        .then_some(client)
+        self.view.client(&client).then_some(client)
     }
 
     async fn dispatch(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {

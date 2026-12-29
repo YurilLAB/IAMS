@@ -82,8 +82,8 @@ impl Plan {
         let expected = match (self.retry, self.subject) {
             (Some(_), None) => self.roles.ordering(),
             (None, None) => self.roles.credentials(),
-            (None, Some(_)) => self.roles.evidence(),
-            (Some(_), Some(_)) => return None,
+            (None, Some(id)) if id == self.policy.subject => self.roles.evidence(),
+            (_, Some(_)) => return None,
         };
         if self.database.writer != expected
             || sha256(&self.signer) != domain.executor
