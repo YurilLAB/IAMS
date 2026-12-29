@@ -1176,6 +1176,8 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "sqlx-core",
+ "sqlx-postgres",
  "thiserror",
  "tokio",
  "tokio-rustls",
