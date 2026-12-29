@@ -32,7 +32,7 @@ use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, PipeWriter};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -142,7 +142,7 @@ pub fn launch(config: &Path, metrics: Option<(&MetricsConfig, &Token)>) -> io::R
 /// A porter that is ready to work.
 #[derive(Debug)]
 pub struct Hired {
-    screened: bool,
+    screening: Option<UnixDatagram>,
     line: UnixStream,
     /// What whoever takes it over could still do.
     pub gaps: Vec<String>,
@@ -179,7 +179,7 @@ pub fn meet(
         Some(Started::Confined(gaps)) => Ok(Hired {
             line,
             gaps,
-            screened: false,
+            screening: None,
         }),
         Some(Started::Failed(why)) => Err(why),
         None => return Err(io::Error::other("the porter has ended early")),
@@ -192,7 +192,10 @@ impl Hired {
     pub(crate) fn screen(&mut self) -> io::Result<()> {
         let (ours, theirs) = UnixStream::pair()?;
         let direct = std::mem::replace(&mut self.line, ours);
-        self.screened = true;
+        let (receive, send) = UnixDatagram::pair()?;
+        receive.set_nonblocking(true)?;
+        send.set_nonblocking(true)?;
+        self.screening = Some(receive);
         let _scanner = Command::new("/proc/self/exe")
             .arg0("iams")
             .arg("scanner")
@@ -200,7 +203,7 @@ impl Hired {
             .process_group(0)
             .stdin(OwnedFd::from(theirs))
             .stdout(OwnedFd::from(direct))
-            .stderr(Stdio::null())
+            .stderr(OwnedFd::from(send))
             .spawn()?;
         Ok(())
     }
@@ -210,7 +213,7 @@ impl Hired {
         Self {
             line,
             gaps: Vec::new(),
-            screened: false,
+            screening: None,
         }
     }
 
@@ -220,8 +223,15 @@ impl Hired {
         let text = |e: io::Error| e.to_string();
         self.line.set_nonblocking(true).map_err(text)?;
         let line = tokio::net::UnixStream::from_std(self.line).map_err(text)?;
-        let client =
-            Client::with_screening(line, self.screened, |why| keeper::lost("the porter", &why));
+        let client = Client::with_screening(line, self.screening.is_some(), move |why| {
+            if let Some(status) = self.screening {
+                if let Some((reason, number)) = crate::scanner::stopped(&status) {
+                    keeper::lost("the scanner", &format!("reason={reason} request={number}"));
+                }
+                keeper::lost("the scanner", "disconnected");
+            }
+            keeper::lost("the porter", &why);
+        });
         client.ready().await?;
         Ok(client)
     }

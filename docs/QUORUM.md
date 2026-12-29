@@ -137,8 +137,14 @@ keeper_quorum = false
    across the filter at a time. There are up to 32 pending client requests and
    16 concurrent split relay tasks. The 30 second deadline starts with the first
    byte at the filter. Waiting in the client queue adds latency. Socket buffers
-   and the existing response limits still matter. Destination policy remains
-   with the Porter. Do not rely on this process to enforce authorization.
+   and the existing response limits still matter. The scanner checks redirect
+   and logout URI syntax, alert addresses and alert link shape. The Porter
+   still checks account ownership, exact issuer and signed records. The scanner
+   can only report a fixed code (`invalid`, `transport`, `deadline`) and the
+   expected request number over a separate diagnostic socket. On connection
+   loss without a report the parent records a disconnect. A rejected frame
+   triggers the existing impossible-length alarm signal. No payload is logged.
+   Do not rely on this process to enforce authorization.
 4. Run `cargo test --locked -p iams-server --test quorum` with a disposable
    `IAMS_TEST_DATABASE_URL`. Require the PostgreSQL success line. Without that
    variable the fixture reports a skip. Never point tests at a live store.

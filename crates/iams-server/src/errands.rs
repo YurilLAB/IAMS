@@ -405,6 +405,9 @@ macro_rules! store {
             })*
         }
 
+        #[cfg(test)]
+        const ALL_METHODS: &[&str] = &[$(stringify!($name)),*];
+
         pub(crate) fn store_schema(name: &str, json: &[u8]) -> bool {
             match name {
                 $(stringify!($name) => crate::scanner::canonical::<($($own,)*)>(json),)*
@@ -524,6 +527,61 @@ mod tests {
     #[tokio::test]
     async fn a_store_behind_a_line_is_as_good_as_any() {
         iams_core::conformance::run(|| async { Arc::new(connected().0) as Arc<dyn Store> }).await;
+    }
+
+    #[tokio::test]
+    async fn scanner_matches_the_typed_encoder_for_every_store_method() {
+        use std::collections::BTreeSet;
+        type Seen = Arc<Mutex<BTreeSet<String>>>;
+        struct Observed(MemoryStore, Seen);
+
+        #[async_trait]
+        impl Errands for Observed {
+            async fn run(&self, name: &str, arguments: &[u8]) -> Option<Bytes> {
+                let private = matches!(
+                    name,
+                    "list_records"
+                        | "keep_audit_end"
+                        | "audit_ends"
+                        | "tell_keepers"
+                        | "told_keepers"
+                        | "show_keeper"
+                        | "keepers"
+                );
+                if crate::scanner::schema(name, arguments) == private {
+                    self.1.lock().insert(format!("wrong decision for {name}"));
+                }
+                let mut extra = arguments.to_vec();
+                extra.push(b' ');
+                if crate::scanner::schema(name, &extra) {
+                    self.1.lock().insert(format!("noncanonical {name}"));
+                }
+                self.1.lock().insert(name.to_string());
+                use_store(&self.0, name, arguments).await
+            }
+        }
+
+        let seen = Seen::default();
+        // The generic store suite does not exercise this counter.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(
+            theirs,
+            Arc::new(Observed(MemoryStore::new(), seen.clone())),
+        ));
+        Client::new(ours, |_| {}).count_for_nobody(1).await.unwrap();
+        iams_core::conformance::run(|| {
+            let seen = seen.clone();
+            async move {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                tokio::spawn(serve(theirs, Arc::new(Observed(MemoryStore::new(), seen))));
+                Arc::new(Client::new(ours, |_| {})) as Arc<dyn Store>
+            }
+        })
+        .await;
+        assert_eq!(
+            *seen.lock(),
+            ALL_METHODS.iter().map(|n| n.to_string()).collect()
+        );
     }
 
     #[tokio::test]
