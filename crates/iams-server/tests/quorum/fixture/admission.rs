@@ -19,8 +19,10 @@ pub(super) struct Login {
     pub alternative: Role,
 }
 
-pub(super) async fn prepare() -> (Login, App, User, Access) {
-    let t = setup_at(SystemClock.now() - 31, |mut s| {
+pub(super) async fn prepare_on(
+    raw: std::sync::Arc<dyn iams_core::Store>,
+) -> (Login, App, User, Access) {
+    let t = setup_on(SystemClock.now() - 31, raw, |mut s| {
         s.provider.config.admin_url = Some(ORIGIN.into());
         s.provider.config.admin_requires_mfa = true;
         s.provider.config.admin_requires_dpop = true;
@@ -150,18 +152,39 @@ pub(super) async fn submit(
     r: &Request,
     client: iams_server::errands::Client,
 ) -> StatusCode {
+    post(site, r, route(site, view, r, client), true).await
+}
+
+fn route(
+    site: &Site,
+    view: &View,
+    r: &Request,
+    client: iams_server::errands::Client,
+) -> axum::Router {
+    iams_server::routes::admin::grant::router(
+        site.login.realm.state.clone(),
+        client,
+        view.clone(),
+        r.clone(),
+    )
+}
+
+pub(super) async fn trial(site: &Site, client: Option<iams_server::errands::Client>) -> StatusCode {
+    let r = &site.request;
+    let router = match client {
+        Some(client) => route(site, &site.view, r, client),
+        None => site.login.realm.admin_app.clone(),
+    };
+    post(site, r, router, false).await
+}
+
+async fn post(site: &Site, r: &Request, route: axum::Router, probes: bool) -> StatusCode {
     let Login {
         realm,
         token,
         alternative,
         ..
     } = &site.login;
-    let route = iams_server::routes::admin::grant::router(
-        realm.state.clone(),
-        client,
-        view.clone(),
-        r.clone(),
-    );
     let role = if r.proposal.grant.role == site.role.id {
         &site.role
     } else {
@@ -183,18 +206,20 @@ pub(super) async fn submit(
         );
         request
     };
-    let missing = route
-        .clone()
-        .oneshot(request(body.clone(), None))
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), StatusCode::FORBIDDEN);
-    let extra = route
-        .clone()
-        .oneshot(request(json!({"role":role.name,"hours":1}), Some(&change)))
-        .await
-        .unwrap();
-    assert_eq!(extra.status(), StatusCode::FORBIDDEN);
+    if probes {
+        let missing = route
+            .clone()
+            .oneshot(request(body.clone(), None))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+        let extra = route
+            .clone()
+            .oneshot(request(json!({"role":role.name,"hours":1}), Some(&change)))
+            .await
+            .unwrap();
+        assert_eq!(extra.status(), StatusCode::FORBIDDEN);
+    }
     route
         .oneshot(request(body, Some(&change)))
         .await

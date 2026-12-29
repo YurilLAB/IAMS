@@ -91,3 +91,105 @@ pub(in crate::fixture) async fn exercise(url: &str) {
         "PostgreSQL online grant: both screened HTTP paths held at two, committed at three excluding K1, deduplicated at five"
     );
 }
+
+pub(in crate::fixture) async fn measure(
+    url: &str,
+    pool: &PgPool,
+    case: measure::Case,
+) -> measure::Sample {
+    use measure::{Case, Start};
+    let schema = measure::schema();
+    let initial = measure::store(url, &schema).await;
+    let (auth, route) = measure::ordinary(initial.clone(), case != Case::Existing).await;
+    let mut pids = route.pids();
+    let keys = std::array::from_fn(|_| KeeperSecret::generate());
+    let key = SigningKey::generate(Algorithm::EdDSA);
+    let mut signer = case.voters().then(Signer::start);
+    let executor = signer
+        .as_ref()
+        .map_or([2; 32], |s| sha256(s.public.to_bytes()));
+    let site = Site::new_on(&keys, executor, &key, Arc::new(auth.clone())).await;
+    let observation = if let Some(mut signer) = signer.take() {
+        signer.provision(&site, &site.snapshot);
+        pids.push(signer.child.id());
+        let (order, store, _) = initialize(url, &site, signer, key).await;
+        let dir = tempfile::tempdir().unwrap();
+        let peers = std::array::from_fn(|i| {
+            let path = dir.path().join(i.to_string());
+            iams_server::keystore::write_private(&path, b"").unwrap();
+            Peer::start(&keys[i], &site, &path, None)
+        });
+        pids.extend(peers.iter().map(|p| p.child.id()));
+        let mut links = relays(None, &keys, &peers).await;
+        let endpoint = Arc::new(Endpoint {
+            order: order.clone(),
+            outcome: Default::default(),
+            alarms: Default::default(),
+        });
+        let porter = Arc::new(GrantPorter::online(
+            endpoint.clone(),
+            site.view.clone(),
+            site.request.clone(),
+            links.network.clone(),
+        ));
+        let (client, (task, mut child)) = channel(false, porter).await;
+        pids.push(child.id());
+        case.setup(&links);
+        let start = Start::new(pids);
+        if case == Case::Recovered {
+            links.reachable(2);
+            assert_eq!(
+                admission::trial(&site, Some(client.clone())).await,
+                StatusCode::FORBIDDEN
+            );
+            assert!(endpoint.outcome.lock().unwrap().is_none());
+            links.reachable(5);
+        }
+        let status = admission::trial(&site, Some(client.clone())).await;
+        let mut sample = start.finish(&client);
+        let counts = links.network.counts();
+        sample.timeouts = counts.timed_out;
+        sample.voter_peak = counts.peak;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(counts.completed, 1);
+        assert_eq!(counts.denied, u64::from(case == Case::Recovered));
+        assert_eq!(
+            endpoint.outcome.lock().unwrap().take(),
+            Some(Outcome::Committed)
+        );
+        assert!(
+            store
+                .user(site.user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .has_role(site.role.id, SystemClock.now())
+        );
+        drop(client);
+        task.await.unwrap().unwrap();
+        assert!(child.wait().unwrap().success());
+        links.servers.shutdown().await;
+        drop(peers);
+        measure::discard(pool, &order.schema).await;
+        sample
+    } else {
+        let start = Start::new(pids);
+        let status = admission::trial(&site, None).await;
+        let sample = start.finish(&auth);
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            initial
+                .user(site.user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .has_role(site.role.id, SystemClock.now())
+        );
+        sample
+    };
+    drop(site);
+    drop(auth);
+    route.stop().await;
+    measure::discard(pool, &schema).await;
+    observation
+}

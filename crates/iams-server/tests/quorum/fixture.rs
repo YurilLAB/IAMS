@@ -11,6 +11,7 @@ use iams_server::operators::quorum::{
 };
 mod admission;
 mod issuance;
+mod measure;
 mod ordering;
 mod partitions;
 mod signer;
@@ -143,6 +144,14 @@ impl Site {
         executor: [u8; 32],
         key: &iams_crypto::SigningKey,
     ) -> Self {
+        Self::new_on(keys, executor, key, crate::common::default_store().await).await
+    }
+    async fn new_on(
+        keys: &[KeeperSecret; 5],
+        executor: [u8; 32],
+        key: &iams_crypto::SigningKey,
+        raw: std::sync::Arc<dyn iams_core::Store>,
+    ) -> Self {
         let operator = OperatorSecret::generate();
         let public = keys.each_ref().map(KeeperSecret::public);
         let ops: Operators = serde_json::from_value(serde_json::json!({
@@ -150,7 +159,7 @@ impl Site {
             "keepers":public.each_ref().map(ToString::to_string)
         }))
         .unwrap();
-        let (login, app, user, access) = admission::prepare().await;
+        let (login, app, user, access) = admission::prepare_on(raw).await;
         let role = access.role.clone();
         let now = SystemClock.now();
         let (grant, _) =
@@ -569,6 +578,9 @@ async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
 }
 
 pub fn run() {
+    if std::env::args().nth(1).as_deref() == Some("--measure") {
+        return measure::benchmark(&std::env::var("IAMS_TEST_DATABASE_URL").unwrap());
+    }
     if std::env::args().nth(1).as_deref() == Some("--online") {
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()

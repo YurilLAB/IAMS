@@ -88,7 +88,7 @@ pub(super) async fn attach(
     view: &Issuance,
     prior: &T,
     keys: &KeyRing,
-) -> (Arc<dyn Store>, ordering::SessionTask) {
+) -> (errands::Client, ordering::SessionTask) {
     let public = PublicKeys::of(prior.setup.records_key(), keys);
     let checks = Checks::new(&public, SealKey::new(&[5; 32]), ISSUER, None).unwrap();
     checks.open();
@@ -101,8 +101,7 @@ pub(super) async fn attach(
         store: prior.store.clone(),
         credentials,
     });
-    let (client, task) = ordering::channel(split, porter).await;
-    (Arc::new(client), task)
+    ordering::channel(split, porter).await
 }
 pub(super) async fn confirm_code(t: &T, pool: &PgPool, schema: &str) {
     let row = query(&format!(

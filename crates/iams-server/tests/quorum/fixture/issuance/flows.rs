@@ -1,3 +1,4 @@
+use super::super::measure::{self, Case, Sample, Start};
 use super::super::ordering::SessionTask;
 use super::screened;
 use super::{
@@ -9,6 +10,7 @@ use crate::common::*;
 use axum::http::{Method, StatusCode, header};
 use iams_crypto::jwt;
 use iams_mfa::totp;
+use iams_server::errands::Client;
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -40,18 +42,21 @@ async fn enroll(t: &T) -> Zeroizing<Vec<u8>> {
     secret
 }
 
+struct Realm {
+    t: T,
+    secret: Zeroizing<Vec<u8>>,
+    worker: std::thread::JoinHandle<super::Counts>,
+    session: SessionTask,
+    client: Client,
+    pids: Vec<u32>,
+}
 async fn realm(
     url: &str,
     pool: &PgPool,
     schema: &str,
     schedule: Arc<Mutex<Schedule>>,
     split: bool,
-) -> (
-    T,
-    Zeroizing<Vec<u8>>,
-    std::thread::JoinHandle<super::Counts>,
-    SessionTask,
-) {
+) -> Realm {
     let raw = Arc::new(
         PostgresStore::connect(
             url,
@@ -106,7 +111,7 @@ async fn realm(
         .unwrap();
     let setup = authority_of(&keys, &config, &prior.clock, &log);
     let t = instance_with(
-        (store, prior.clock, keys),
+        (Arc::new(store.clone()), prior.clock, keys),
         (prior.tenant, prior.secret),
         (prior.audit, log),
         config,
@@ -117,8 +122,21 @@ async fn realm(
     assert!(t.keys.active().verification_only());
     let url = url.to_owned();
     let schema = schema.to_owned();
-    let worker = std::thread::spawn(move || runtime().block_on(install.serve(url, schema, rx)));
-    (t, secret, worker, session)
+    let (ready, ids) = std::sync::mpsc::sync_channel(1);
+    let worker =
+        std::thread::spawn(move || runtime().block_on(install.serve(url, schema, rx, ready)));
+    let mut pids = ids
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    pids.push(session.1.id());
+    Realm {
+        t,
+        secret,
+        worker,
+        session,
+        client: store,
+        pids,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,8 +209,14 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     let schedule = Arc::new(Mutex::new(Schedule::Reach(3)));
     let select = |s| *schedule.lock().unwrap() = s;
     let split = matches!(fail, Failure::Login | Failure::Revoke);
-    let (t, secret, worker, (task, mut scanner)) =
-        realm(url, pool, &schema, schedule.clone(), split).await;
+    let Realm {
+        t,
+        secret,
+        worker,
+        session: (task, mut scanner),
+        client: _,
+        pids: _,
+    } = realm(url, pool, &schema, schedule.clone(), split).await;
     let mut expected = state(pool, &schema).await;
     assert_eq!(expected.issued, 0);
     let app = App::new(Algorithm::EdDSA);
@@ -302,4 +326,94 @@ pub(super) async fn exercise(url: &str) {
     println!(
         "PostgreSQL OIDC: MFA code, DPoP exchange and rotation, independent JWT signer and blocked releases passed"
     );
+}
+
+async fn workload(t: &T, secret: &[u8], client: &Client, pids: Vec<u32>) -> (Sample, Sample) {
+    let app = App::new(Algorithm::EdDSA);
+    let proof = || app.proof("POST", &format!("{ISSUER}/token"), None, t.clock.now());
+    let start = Start::new(pids.clone());
+    let flow = start_flow(t, "openid offline_access").await;
+    assert_eq!(
+        submit_password(t, &flow, "bob", PASSWORD).await.status,
+        StatusCode::OK
+    );
+    let code = totp::code_at(secret, t.clock.now(), &Default::default());
+    let second = send(
+        t,
+        post_form(
+            "/login/mfa",
+            form(&[("pending", &flow.pending), ("code", &code)]),
+            &[(header::COOKIE, flow.cookie.clone())],
+        ),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::SEE_OTHER);
+    let mut req = exchange_request(t, &flow, second.header(header::LOCATION));
+    req.headers_mut().insert("dpop", proof().parse().unwrap());
+    let pair = send(t, req).await;
+    let login = start.finish(client);
+    let token = verify(t, &pair);
+    let start = Start::new(pids);
+    let next = try_refresh(
+        t,
+        &token,
+        &[(header::HeaderName::from_static("dpop"), proof())],
+    )
+    .await;
+    let refresh = start.finish(client);
+    assert!(token != verify(t, &next));
+    (login, refresh)
+}
+pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) -> (Sample, Sample) {
+    let schema = measure::schema();
+    let pair = if case.voters() {
+        let schedule = Arc::new(Mutex::new(Schedule::Bench(case)));
+        let Realm {
+            t,
+            secret,
+            worker,
+            session: (task, mut scanner),
+            client,
+            pids,
+        } = realm(url, pool, &schema, schedule, false).await;
+        let (mut login, mut refresh) = workload(&t, &secret, &client, pids).await;
+        assert_eq!(state(pool, &schema).await.issued, 3);
+        drop(t);
+        drop(client);
+        let counts = worker.join().unwrap();
+        assert_eq!(counts.completed, 3);
+        assert_eq!(counts.denied, if case == Case::Recovered { 3 } else { 0 });
+        assert_eq!(counts.timed_out, 0);
+        login.voter_peak = counts.peak;
+        refresh.voter_peak = counts.peak;
+        task.await.unwrap().unwrap();
+        assert!(scanner.wait().unwrap().success());
+        (login, refresh)
+    } else {
+        let raw = measure::store(url, &schema).await;
+        let prior = setup_on(SystemClock.now() - 31, raw, |s| s).await;
+        let secret = enroll(&prior).await;
+        let (client, route) = measure::ordinary(prior.store.clone(), case == Case::Screened).await;
+        let config = prior.state.provider.config.clone();
+        let log = audit_log(&prior.audit);
+        let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::EdDSA)));
+        let authority = authority_of(&keys, &config, &prior.clock, &log);
+        let setup = authority_of(&keys, &config, &prior.clock, &log);
+        let t = instance_with(
+            (Arc::new(client.clone()), prior.clock, keys),
+            (prior.tenant, prior.secret),
+            (prior.audit, log),
+            config,
+            setup,
+            authority,
+            |s| s,
+        );
+        let pair = workload(&t, &secret, &client, route.pids()).await;
+        drop(t);
+        drop(client);
+        route.stop().await;
+        pair
+    };
+    measure::discard(pool, &schema).await;
+    pair
 }

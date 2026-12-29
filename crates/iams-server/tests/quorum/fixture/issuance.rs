@@ -20,13 +20,14 @@ use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
 mod sign;
 pub(super) use sign::signer;
-mod flows;
+pub(super) mod flows;
 mod screened;
 
 #[derive(Debug, Copy, Clone)]
 enum Schedule {
     Reach(usize),
     RevokeWhileVoting,
+    Bench(measure::Case),
 }
 struct Job {
     factors: Attestation,
@@ -157,7 +158,13 @@ impl Installation {
             .unwrap();
         tx.commit().await.unwrap();
     }
-    async fn serve(self, url: String, schema: String, mut rx: mpsc::Receiver<Job>) -> Counts {
+    async fn serve(
+        self,
+        url: String,
+        schema: String,
+        mut rx: mpsc::Receiver<Job>,
+        ready: std::sync::mpsc::SyncSender<Vec<u32>>,
+    ) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = |i: usize| dir.path().join(i.to_string());
@@ -168,10 +175,14 @@ impl Installation {
         let mut connections = relays(None, &self.keys, &peers).await;
         let seal = SealKey::new(&random::bytes());
         let order = TokenOrder::new(&pool, &schema, &self.view, &self.order, &seal, &self.signer);
+        let mut ids = vec![self.signer.child.id()];
+        ids.extend(peers.iter().map(|p| p.child.id()));
+        ready.send(ids).unwrap();
         while let Some(job) = rx.recv().await {
             let reachable = match job.schedule {
                 Schedule::Reach(n) => n,
                 Schedule::RevokeWhileVoting => 3,
+                Schedule::Bench(_) => 5,
             };
             let e = order
                 .prepare(job.factors)
@@ -179,6 +190,35 @@ impl Installation {
                 .unwrap()
                 .expect("independent state attestation");
             let q = Question::Issue(Box::new(e.clone()));
+            if let Schedule::Bench(case) = job.schedule {
+                // The timed path uses every verifier and does not run the
+                // negative probes or duplicate success assertions.
+                if case == measure::Case::Recovered {
+                    connections.reachable(2);
+                    assert_eq!(
+                        connections
+                            .network
+                            .ask(Context::Issuer(&self.view), &q)
+                            .await
+                            .unwrap_err(),
+                        Stop::Insufficient
+                    );
+                }
+                case.setup(&connections);
+                let votes = connections
+                    .network
+                    .ask(Context::Issuer(&self.view), &q)
+                    .await
+                    .unwrap()
+                    .votes;
+                let done = order
+                    .release(&e, &votes, job.bodies.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                job.reply.send(Some(done)).unwrap();
+                continue;
+            }
             let mut wrong = e.clone();
             wrong.state[0] ^= 1;
             assert!(
