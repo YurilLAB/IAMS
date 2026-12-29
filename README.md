@@ -2621,6 +2621,8 @@ cargo audit
 # The same protocol, attack and HTTP suites against PostgreSQL:
 export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
 IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server
+# The whole program once more, with the experimental scanner in between
+IAMS_TEST_SCAN=1 cargo test -p iams-server --test isolation
 ```
 
 The suite has four layers:

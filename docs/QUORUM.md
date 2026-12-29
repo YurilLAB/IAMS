@@ -183,18 +183,27 @@ keeper_quorum = false
    authorization nor a successful decision. On scanner loss the service stops.
    Investigate the cause and alarms before restarting. Never connect around it.
 3. The scanner accepts the local v1 encoder only. Different field order, unusual
-   escaping, depth above 24, more than 32,768 structural tokens, long strings
-   or out-of-bounds frames can terminate a connection. Test large accounts and
+   escaping, depth above 24, more than 32,768 structural tokens, strings above
+   384 KiB or out-of-bounds frames terminate a connection. The server applies
+   the same check first, so something that the filter would refuse fails that
+   one request and not the service. A front machine that sends such a frame
+   loses its connection and raises an alarm. Test large accounts and
    provisioning jobs before evaluating compatibility. One request is in flight
    across the filter at a time. There are up to 32 pending client requests and
-   16 concurrent split relay tasks. The 30 second deadline starts with the first
-   byte at the filter. Waiting in the client queue adds latency. Socket buffers
-   and the existing response limits still matter. The scanner checks redirect
+   16 concurrent split relay tasks. Further requests wait up to 10 seconds for
+   a place and are then refused. Alerts and mail have 256 places of their own.
+   The 30 second deadline starts with the first byte at the filter and again
+   with the first byte of the answer. The store check at startup and the
+   deletion of expired records have no deadline, and draining mail at shutdown
+   has its own time in addition. Waiting in the client queue adds latency.
+   Socket buffers and the existing response limits still matter. The scanner checks redirect
    and logout URI syntax, alert addresses and alert link shape. The Porter
    still checks account ownership, exact issuer and signed records. The scanner
-   can only report a fixed code (`invalid`, `transport`, `deadline`) and the
+   can only report a fixed code (`invalid`, `transport`, `deadline`, or that
+   the Porter has ended) and the
    expected request number over a separate diagnostic socket. On connection
-   loss without a report the parent records a disconnect. A rejected frame
+   loss without a report the parent records a disconnect. A server that ends
+   while a request is under way is an ordinary end without an alarm. A rejected frame
    triggers the existing impossible-length alarm signal. No payload is logged.
    Do not rely on this process to enforce authorization.
 4. Run `cargo test --locked -p iams-server --test quorum` with a disposable

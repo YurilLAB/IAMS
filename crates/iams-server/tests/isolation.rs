@@ -156,6 +156,16 @@ impl Site {
         site
     }
 
+    /// With `IAMS_TEST_SCAN`, everything goes through the scanner, wherever there can be one.
+    fn server_section(&self) -> String {
+        let cannot = ["scan_errands", "isolation = \"off\""];
+        let scans = std::env::var_os("IAMS_TEST_SCAN").is_some() && !self.old_kernel;
+        match scans && !cannot.iter().any(|it| self.server.contains(it)) {
+            true => format!("scan_errands = true\n{}", self.server),
+            false => self.server.clone(),
+        }
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -248,7 +258,7 @@ impl Site {
             "#,
             port = self.port,
             in_front = self.in_front.unwrap_or(self.port),
-            server = self.server,
+            server = self.server_section(),
             sections = self.sections,
             more = self.more,
             hash = hash.unwrap(),
@@ -6435,6 +6445,66 @@ fn one_ends_after_an_alarm(change: impl FnOnce(&mut Site)) {
         again.log()
     );
     second.stop();
+}
+
+/// The key belongs to the user of the service, and root makes sure that everything is right.
+#[test]
+fn root_can_check_the_configuration_with_a_key_of_the_service() {
+    if !root() {
+        eprintln!("note: skipped, only root can go on as somebody else");
+        return;
+    }
+    let key = KeeperSecret::generate();
+    let sections = format!(
+        "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\n[operators]\n\
+         keys = [\"{}\"]\nkeepers = [\"{}\"]\n",
+        OperatorSecret::generate().public(),
+        key.public()
+    );
+    let mut site = Site::new("", &sections);
+    let path = site.folder("data").join("keeper.key");
+    site.server = format!("keeper_key = {path:?}");
+    site.env
+        .insert("DB".into(), "postgres://nobody@127.0.0.1/none".into());
+    keystore::write_private(&path, key.to_text().as_bytes()).unwrap();
+    Site::give_away(&path);
+    for as_root in [false, true] {
+        site.as_root = as_root;
+        let (ok, said) = site.run(&["check-config"]);
+        assert!(ok && said.contains(&key.public().to_string()), "{said}");
+    }
+    // One that the service could not read is no good, even if root can.
+    chown(&path, Some(0), Some(0)).unwrap();
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(!ok && said.contains("keeper.key"), "{said}");
+}
+
+/// The scanner ends the service if it doesn't like something. So nothing that a stranger can
+/// send may get that far.
+#[test]
+fn strangers_cannot_end_the_service_by_what_they_send() {
+    for split in [false, true] {
+        let mut site = Site::new("scan_errands = true", QUICK);
+        if split {
+            site.split();
+        }
+        let running = site.start();
+        // In JSON, each of these takes twice as much space as here.
+        let longest = "%01".repeat(21_000);
+        let query = format!("/authorize?client_id={longest}");
+        site.send("GET", &query, "", "");
+        for body in [
+            format!("grant_type=authorization_code&code=a&client_id={longest}"),
+            format!("grant_type=refresh_token&refresh_token={longest}&client_id=web"),
+            format!("token={longest}&client_id=web"),
+        ] {
+            for path in ["/token", "/revoke", "/introspect"] {
+                site.send("POST", path, FORM, &body);
+            }
+        }
+        site.sign_in(PASSWORD, None).unwrap();
+        running.stop();
+    }
 }
 
 #[test]

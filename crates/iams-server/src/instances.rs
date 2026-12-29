@@ -35,6 +35,9 @@ const SIGNS_PER_SEC: u64 = 100;
 const MOST_ADDRESSES: usize = 500;
 /// Accounts told of at once that have got mail, and what they got.
 pub(crate) const MOST_MAILS: usize = 500;
+/// What others have sent is passed on in parts. No question may be longer than the porter, or
+/// the scanner in front of it, takes, and after a start there may be a lot of it.
+const MAILS_AT_ONCE: usize = 2_000;
 /// Messages read at once. When starting, these are the latest ones.
 const MOST_MESSAGES: u32 = 1_000;
 /// Opened at once, in bytes. The key keeper takes no more than twice that.
@@ -205,7 +208,12 @@ impl Exchange {
         };
         let mails = match &self.post {
             Some(post) => {
-                let elsewhere = std::mem::take(&mut self.mails);
+                let mut elsewhere = std::mem::take(&mut self.mails);
+                while elsewhere.len() > MAILS_AT_ONCE {
+                    let rest = elsewhere.split_off(MAILS_AT_ONCE);
+                    post.swap_counts(elsewhere, 0).await;
+                    elsewhere = rest;
+                }
                 post.swap_counts(elsewhere, MOST_MAILS).await
             }
             None => Vec::new(),
@@ -287,6 +295,22 @@ mod tests {
         // From then on, the database needn't look for them.
         assert_eq!(read(&[1, 2, 3, 4, 5], 110), (String::new(), 4));
         assert_eq!(read(&[5, 6], 115), ("6".into(), 5));
+    }
+
+    /// After a start, there may be a lot to pass on. None of it is worth ending for.
+    #[test]
+    fn whatever_there_is_to_pass_on_at_once_is_short_enough() {
+        for (mails, most) in [(MAILS_AT_ONCE, 0), (MAILS_AT_ONCE, MOST_MAILS)] {
+            let question = serde_json::to_vec(&(Sent::longest(mails), most)).unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(crate::scanner::schema("swap_counts", &question));
+            assert!(question.len() < 1000 * 1000);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let message = serde_json::to_vec(&("x".repeat(LONGEST), u64::MAX)).unwrap();
+            assert!(crate::scanner::schema("tell_instances", &message));
+        }
     }
 
     /// The key keeper adds what is in its log, and seals it.
