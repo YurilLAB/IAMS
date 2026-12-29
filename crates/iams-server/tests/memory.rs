@@ -364,4 +364,5 @@ fn passwords_do_not_stay_in_memory() {
     assert!(found[4] > 0, "the search doesn't work: {found:?}");
     assert_eq!(found[..4], [0; 4], "copies of each password, keeper");
     drop(server);
+    iams_core::conformance::observed("root-memory");
 }

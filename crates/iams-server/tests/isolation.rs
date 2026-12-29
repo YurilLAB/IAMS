@@ -2078,6 +2078,7 @@ fn a_database_role_that_can_only_do_its_work() {
         }
     }
     assert!(possible.is_empty(), "{possible:?}");
+    iams_core::conformance::observed("pg-isolation");
 }
 
 #[test]
@@ -2653,6 +2654,7 @@ fn requests_that_never_end_keep_nobody_out() {
         let files = fs::read_dir(format!("/proc/{}/fd", running.child.id()));
         let files = files.unwrap().count();
         assert!((100..256).contains(&files), "{files}");
+        iams_core::conformance::observed("root-descriptor-limit");
     }
     // Nor can they keep the server from ending.
     let asked = Instant::now();
@@ -2721,6 +2723,7 @@ fn commands_of_root_leave_the_files_to_the_service() {
         assert!(!ok, "{said}");
     }
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+    iams_core::conformance::observed("root-file-ownership");
 }
 
 /// A command with the wrong configuration file, or in the wrong place, would
@@ -4086,6 +4089,7 @@ fn the_server_has_neither_keys_nor_passwords() {
     assert_eq!(keeper[4..], [0; 2]);
     assert_eq!(porter[..4], [0; 4]);
     assert!(porter[4] > 0 && porter[5] > 0, "the search doesn't work");
+    iams_core::conformance::observed("root-process-separation");
 }
 
 #[test]
@@ -6448,6 +6452,7 @@ fn scanned_local_and_split_sign_in() {
         site.sign_in(PASSWORD, None).unwrap();
         running.stop();
     }
+    iams_core::conformance::observed("scanner-both-paths");
 }
 
 #[test]
@@ -6471,6 +6476,7 @@ fn scanner_loss_stops_service_and_restart_recreates_the_filter() {
     assert_ne!(fresh.process("iams-scanner"), pid);
     site.sign_in(PASSWORD, None).unwrap();
     fresh.stop();
+    iams_core::conformance::observed("scanner-restart");
 }
 
 #[test]

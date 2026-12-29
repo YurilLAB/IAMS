@@ -559,6 +559,7 @@ pub async fn default_store() -> std::sync::Arc<dyn iams_core::Store> {
         )
         .await
         .expect("connect to test database");
+        iams_core::conformance::observed("pg-oidc");
         std::sync::Arc::new(store)
     } else {
         std::sync::Arc::new(iams_core::MemoryStore::new())

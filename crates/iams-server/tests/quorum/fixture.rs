@@ -731,6 +731,7 @@ pub fn run() {
     }
     drop(restarted);
     println!("five confined voters, two/three decisions, expiry and restart passed");
+    iams_core::conformance::observed("five-voters");
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
             tokio::time::timeout(
@@ -740,8 +741,11 @@ pub fn run() {
             .await
             .unwrap()
         });
+        iams_core::conformance::observed("pg-ordering");
         runtime.block_on(ordering::live::exercise(&url));
+        iams_core::conformance::observed("pg-live-grants");
         issuance::run(&url);
+        iams_core::conformance::observed("pg-issuer");
     } else {
         eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
     }

@@ -27,6 +27,28 @@ use crate::store::{
 
 type S = Arc<dyn Store>;
 
+/// Record a completed test condition for a caller that requires it. A
+/// normal local run needs no environment or filesystem setup. Several
+/// processes may reach the same condition. The CI runner supplies a new
+/// private directory per invocation, never a shared or cached directory.
+pub fn observed(condition: &'static str) {
+    let Some(dir) = std::env::var_os("IAMS_TEST_EVIDENCE") else {
+        return;
+    };
+    assert!(
+        !condition.is_empty()
+            && condition
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    );
+    let file = std::path::Path::new(&dir).join(condition);
+    match std::fs::File::create_new(file) {
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => panic!("cannot record {condition}: {e}"),
+    }
+}
+
 /// Run every check, each against a fresh store from `make`.
 pub async fn run<F, Fut>(make: F)
 where

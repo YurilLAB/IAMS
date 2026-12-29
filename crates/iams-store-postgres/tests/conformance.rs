@@ -37,7 +37,21 @@ async fn postgres_passes_the_store_conformance_suite() {
         eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
         return;
     };
+    if let Ok(major) = std::env::var("IAMS_TEST_POSTGRES_MAJOR") {
+        use sqlx_core::{connection::Connection, query::query, row::Row};
+        let mut db = sqlx_postgres::PgConnection::connect(&url).await.unwrap();
+        let row = query("SELECT current_setting('server_version_num')::integer AS version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.get::<i32, _>("version") / 10_000,
+            major.parse::<i32>().unwrap()
+        );
+        iams_core::conformance::observed("pg-version");
+    }
     iams_core::conformance::run(|| fresh(&url)).await;
+    iams_core::conformance::observed("pg-conformance");
 }
 
 async fn portable(url: &str) -> Arc<PostgresStore> {
@@ -205,6 +219,7 @@ async fn a_token_that_is_being_added_ends_with_its_family() {
     assert!(matches!(second, Redemption::Replayed(_)), "{second:?}");
     let drop = format!("DROP SCHEMA {schema} CASCADE");
     other.execute(drop.as_str()).await.unwrap();
+    iams_core::conformance::observed("pg-refresh-race");
 }
 
 /// The rights that `grant` gives are few, but enough for everything.
@@ -246,6 +261,7 @@ async fn a_role_with_only_the_granted_rights_passes_it_too() {
         owner.execute(sql.as_str()).await.unwrap();
     }
     result.unwrap();
+    iams_core::conformance::observed("pg-limited-role");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -278,6 +294,7 @@ async fn migrations_are_idempotent_and_safe_to_run_concurrently() {
             store.close().await;
         }
     }
+    iams_core::conformance::observed("pg-migrations");
 }
 
 #[tokio::test]

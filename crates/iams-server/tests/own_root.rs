@@ -97,6 +97,9 @@ mod linux {
         old_kernel::hide_landlock();
         try_all(CASES, "");
         assert_eq!(failed, 0, "failed");
+        if root() && users.contains(&None) {
+            iams_core::conformance::observed("root-mount-namespace");
+        }
     }
 
     fn run(name: &str, user: Option<u32>) -> bool {

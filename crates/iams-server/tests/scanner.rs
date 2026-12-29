@@ -135,6 +135,7 @@ fn supervised_filter_announces_confinement_and_stops_if_the_porter_leaves() {
     filter.porter.shutdown(Shutdown::Both).unwrap();
     assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
     assert!(filter.child.wait().unwrap().success());
+    iams_core::conformance::observed("scanner-process");
 }
 
 #[test]

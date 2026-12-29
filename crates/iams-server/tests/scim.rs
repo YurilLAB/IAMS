@@ -226,6 +226,7 @@ async fn somebody_comes_and_goes() {
         r.body.contains(&dana),
         "an administrator can go on from there"
     );
+    iams_core::conformance::observed("scim-lifecycle");
 }
 
 /// Okta sends whole accounts.

@@ -1,0 +1,60 @@
+"""Regression checks for skipped prerequisites and stale success markers."""
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import evidence
+
+
+class EvidenceTests(unittest.TestCase):
+    def exercise(self, profile, conditions, status=0, **settings):
+        script = """
+import os, sys
+from pathlib import Path
+for name in sys.argv[2:]:
+    (Path(os.environ['IAMS_TEST_EVIDENCE']) / name).touch()
+sys.exit(int(sys.argv[1]))
+"""
+        with patch.dict(os.environ, settings, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            return evidence.run(profile, [sys.executable, "-c", script, str(status), *conditions])
+
+    def test_stale_success_cannot_cover_a_skipped_root_check(self):
+        with tempfile.TemporaryDirectory() as old:
+            (Path(old) / "root-memory").touch()
+            self.assertEqual(self.exercise("root", ["root-mount-namespace"], IAMS_TEST_EVIDENCE=old), 1)
+
+    def test_a_failed_test_command_wins_over_complete_evidence(self):
+        self.assertEqual(self.exercise("root", evidence.PROFILES["root"], 101), 1)
+        self.assertEqual(self.exercise("root", evidence.PROFILES["root"]), 0)
+
+    def test_wrong_or_absent_store_fails_before_running_anything(self):
+        for settings in [{}, {"IAMS_TEST_DATABASE_URL": "unused"}, {"IAMS_TEST_STORE": "postgres"}]:
+            with self.assertRaises(ValueError):
+                self.exercise("postgres", [], **settings)
+        with self.assertRaises(ValueError):
+            self.exercise("workspace", [], IAMS_TEST_STORE="postgres")
+
+    def test_pg_and_coverage_cannot_skip_the_store(self):
+        args = {"IAMS_TEST_DATABASE_URL": "unused"}
+        for profile in ["coverage", "postgres"]:
+            if profile == "postgres":
+                args["IAMS_TEST_STORE"] = "postgres"
+            expected = evidence.PROFILES[profile]
+            self.assertEqual(self.exercise(profile, expected - {"pg-version"}, **args), 1)
+            self.assertEqual(self.exercise(profile, expected - {"pg-limited-role"}, **args), 1)
+            self.assertEqual(self.exercise(profile, expected, **args), 0)
+
+    def test_command_summary_carries_only_known_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "summary"
+            self.exercise("msrv", ["scanner-process", "private"], GITHUB_STEP_SUMMARY=str(report))
+            text = report.read_text()
+            self.assertIn("scanner-process", text)
+            self.assertIn(evidence.revision(), text)
+            self.assertNotIn("private", text)
