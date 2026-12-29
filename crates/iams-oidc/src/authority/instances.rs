@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::membership::Membership;
 use iams_audit::Record;
 use iams_core::store::MESSAGES_KEPT_SECS;
 use iams_crypto::{SealKey, random};
@@ -102,6 +103,7 @@ impl Sender {
 /// This instance among the others.
 #[derive(Debug)]
 pub(super) struct Instances {
+    pub(super) membership: Membership,
     me: String,
     number: u64,
     senders: HashMap<String, Sender>,
@@ -110,6 +112,7 @@ pub(super) struct Instances {
 impl Default for Instances {
     fn default() -> Self {
         Self {
+            membership: Membership::default(),
             me: random::token(),
             number: 0,
             senders: HashMap::new(),
@@ -135,7 +138,7 @@ impl Instances {
             reported,
         };
         let message = serde_json::to_vec(&message).ok()?;
-        let sealed = key.seal(CONTEXT, &message);
+        let sealed = self.membership.sign(CONTEXT, key.seal(CONTEXT, &message));
         (sealed.len() <= LONGEST).then_some(sealed)
     }
 
@@ -148,7 +151,10 @@ impl Instances {
     ) -> (Vec<Told>, usize) {
         let (mut heard, mut strange) = (Vec::new(), 0);
         for message in messages {
-            let opened = key.open(CONTEXT, message).ok();
+            let opened = self
+                .membership
+                .verify(CONTEXT, message)
+                .and_then(|(_, sealed)| key.open(CONTEXT, sealed).ok());
             let message = opened.and_then(|m| serde_json::from_slice::<Message>(&m).ok());
             let Some(message) = message else {
                 strange += 1;

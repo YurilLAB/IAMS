@@ -1452,6 +1452,7 @@ mod tests {
             audit_fsync: false,
             backup_within: 0,
             is_alone: true,
+            keeper_key: None,
             rules: Rules::new(&ProviderConfig::new(ISSUER), false, None),
             hashing: runtime::Hashing {
                 cost: (64, 1, 1),

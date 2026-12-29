@@ -43,16 +43,19 @@ pub enum Kind {
     RecoveryKey,
     /// Approves commands, see [`crate::operator`].
     OperatorKey,
+    /// Identifies a key keeper to its peers, see [`crate::keeper`].
+    KeeperKey,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ClientSecret,
         Self::RefreshToken,
         Self::ProvisioningToken,
         Self::RecoveryKey,
         Self::OperatorKey,
+        Self::KeeperKey,
     ];
 
     /// How such a secret begins.
@@ -63,6 +66,7 @@ impl Kind {
             Self::ProvisioningToken => "iams_pt_",
             Self::RecoveryKey => "iams_rk_",
             Self::OperatorKey => "iams_ok_",
+            Self::KeeperKey => "iams_kk_",
         }
     }
 
@@ -74,6 +78,7 @@ impl Kind {
             Self::ProvisioningToken => "IAMS provisioning token",
             Self::RecoveryKey => "IAMS recovery key",
             Self::OperatorKey => "IAMS operator key",
+            Self::KeeperKey => "IAMS keeper key",
         }
     }
 

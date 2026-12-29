@@ -650,6 +650,23 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
 
 ## Several instances
 
+With `operators.keepers`, each backend has a separate Ed25519 identity loaded in the keeper
+before confinement. The configured public keys must match the set on the local operator record.
+Each approval binds the proposed set and the digest of the previous set to the operation.
+Only the key file path goes through startup IPC. The front settings omit it.
+
+`authority/membership.rs` signs the sealed bytes of keeper messages, presence announcements
+and instance exchanges, with a distinct context for each. The database sees the public identity,
+signature and ciphertext. Verification precedes decryption, deduplication, alarm handling and
+learning any run key. Existing sequence numbers and retention windows still apply. The local
+audit records bind run keys to the verified sender. At restart the keeper reloads only run keys
+from identities still approved. Authenticated token checks under membership go back to the
+keeper on every use, adding an IPC call instead of caching a peer's key on the front.
+
+Shared storage, audit anchors, previously accepted record fingerprints, application signing
+keys and backup recovery retain their existing trust boundaries. Membership has no effect on
+the existing message format when omitted.
+
 ```text
 instance A                                 PostgreSQL                          instance B
 server ─ signs, requests, mail ─► keeper ─► sealed ─► instance_messages ─► keeper ─► server

@@ -18,6 +18,7 @@ pub mod hash;
 pub mod hpke;
 pub mod issued;
 pub mod jwt;
+pub mod keeper;
 pub mod keys;
 pub mod locked;
 pub mod operator;

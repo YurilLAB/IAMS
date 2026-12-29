@@ -183,7 +183,7 @@ impl Provider {
                     }
                     return Ok(true);
                 }
-                Ok(TokenOrigin::Older) => return Ok(true),
+                Ok(TokenOrigin::Enrolled | TokenOrigin::Older) => return Ok(true),
                 Ok(TokenOrigin::Copy) | Err(Refusal::Expired | Refusal::Forbidden(_)) => {
                     return Ok(false);
                 }

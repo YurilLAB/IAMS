@@ -415,6 +415,8 @@ pub struct ServerConfig {
     /// A program and its arguments that print it, e.g. after asking a KMS.
     #[serde(default)]
     pub master_key_command: Option<Vec<String>>,
+    /// This backend's independent identity for operator-approved membership.
+    pub keeper_key: Option<PathBuf>,
     /// The socket file of an agent (RFC 9987) that signs tokens, e.g. with an HSM.
     #[serde(default)]
     pub signing_agent: Option<PathBuf>,
@@ -1247,6 +1249,23 @@ impl Config {
         self.trusted_proxies()?;
         if let Some(problem) = self.server.keys_problem() {
             return bad(&problem);
+        }
+        let roster = self
+            .operators
+            .as_ref()
+            .is_some_and(|o| !o.keepers().is_empty());
+        if self.server.keeper_key.is_some() != roster {
+            return bad("server.keeper_key and operators.keepers must be set together");
+        }
+        if let Some(path) = &self.server.keeper_key {
+            if !path.is_absolute() {
+                return bad("server.keeper_key must be an absolute path");
+            }
+            if self.storage.is_alone() {
+                return bad(
+                    "operators.keepers requires shared PostgreSQL storage without only_instance",
+                );
+            }
         }
         if self.server.admin_bind == Some(self.server.bind) {
             return bad("server.admin_bind must differ from server.bind");

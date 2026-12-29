@@ -99,13 +99,15 @@ property ships with a test proving it.
   recovery keys and whatever the configuration file adds. If somebody gets around that, it shows.
 - **v0.3, a stolen master key gives itself away**: whatever IAMS makes has a mark that takes a key from the memory of a running
   instance. Accounts, tokens and links that were made with a copy of the keys count for nothing, and are an alarm.
+- **Keeper identities and operator approval** for shared PostgreSQL deployments. Each keeper can
+  sign messages independently. Operators approve changes to the list on each instance.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **New instances take the approval of the operators.** Until then, somebody with the keys and the password of the database can join
-   as one, which is only told.
+1. **Coordinate keeper membership across instances.** Check that the approved lists agree and
+   distribute revocations without a coordinated restart.
 2. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 

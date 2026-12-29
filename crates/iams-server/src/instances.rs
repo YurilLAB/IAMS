@@ -156,7 +156,7 @@ impl Exchange {
             self.warned_at = Some(now);
             tracing::warn!(
                 messages = strange,
-                "the database has messages that no instance with this master.key has written"
+                "instance messages failed verification. Check the master key and approved keeper identities"
             );
         }
         self.send(s, now).await?;

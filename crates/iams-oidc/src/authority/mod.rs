@@ -52,6 +52,7 @@ mod instances;
 mod keepers;
 mod local;
 mod losses;
+mod membership;
 mod newest;
 mod noted;
 mod outside;
@@ -519,6 +520,9 @@ pub enum TokenOrigin {
     /// From a key keeper that has this public key (Ed25519, base64url). Whatever has a mark
     /// that is signed with it does.
     Keeper(String),
+    /// An approved keeper signed this token. Check again on every use so a
+    /// front cannot cache trust past a membership change on the backend.
+    Enrolled,
     /// From a time or an instance without marks.
     Older,
     /// From one that nobody here has heard of, maybe because it has just started. Ask

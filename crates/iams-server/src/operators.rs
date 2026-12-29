@@ -11,6 +11,9 @@
 //! ones need the approval of those before them. Whoever has the recovery key and a
 //! backup has everything anyway, and can name others while restoring it.
 //!
+//! If operators name the keys of the keepers, changes to that list (including removing
+//! it) take their approval too. Each operator sees the whole new list before signing.
+//!
 //! That is why the recovery keys are on record with them. Whoever could add one of their
 //! own to the configuration file would be able to open every backup from then on, also
 //! those from after a new beginning, and each has the master key in it.
@@ -25,6 +28,7 @@ use std::path::Path;
 
 use iams_audit::{AuditLog, Event, Outcome, Outline, Record};
 use iams_core::{Clock, Store, SystemClock};
+use iams_crypto::keeper::KeeperKey;
 use iams_crypto::locked::PublicHalf;
 use iams_crypto::operator::{OperatorKey, OperatorSecret};
 use iams_crypto::{b64, hash, random};
@@ -56,6 +60,8 @@ const GOOD_FOR_SECS: u64 = 24 * 60 * 60;
 const LEEWAY_SECS: u64 = 5 * 60;
 /// More would be hard to keep track of.
 const MOST_OPERATORS: usize = 10;
+/// A request to change these has to show all of them.
+const MOST_KEEPERS: usize = 32;
 /// Of a list, so many bytes go into a request, with every quote as two of them. It has to
 /// fit into a line of a terminal, which ends after 4096.
 const LONGEST_LIST: usize = 2_200;
@@ -75,6 +81,8 @@ pub struct Operators {
     needed: usize,
     /// Digests of the recovery keys that backups may be made for.
     recovery: BTreeSet<String>,
+    /// Empty only if the installation doesn't use keeper identities.
+    keepers: BTreeSet<KeeperKey>,
 }
 
 /// `[operators]`
@@ -84,6 +92,7 @@ struct Settings {
     keys: Vec<String>,
     #[serde(default = "one")]
     needed: usize,
+    keepers: Option<Vec<String>>,
 }
 
 /// For the process that has the keys.
@@ -92,6 +101,17 @@ struct Sent {
     keys: Vec<String>,
     needed: usize,
     recovery: BTreeSet<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_keys"
+    )]
+    keepers: Option<Vec<String>>,
+}
+
+// Only a missing list means no restriction. A null value isn't a list.
+fn present_keys<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(from).map(Some)
 }
 
 fn one() -> usize {
@@ -100,8 +120,8 @@ fn one() -> usize {
 
 /// Read `[operators]`. Without the recovery keys, which are in another section.
 pub fn from_settings<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Operators>, D::Error> {
-    let Settings { keys, needed } = Settings::deserialize(from)?;
-    let all = Operators::read_keys(&keys, needed);
+    let settings = Settings::deserialize(from)?;
+    let all = Operators::read_keys(&settings.keys, settings.needed, settings.keepers);
     all.map(Some).map_err(serde::de::Error::custom)
 }
 
@@ -109,7 +129,7 @@ impl TryFrom<Sent> for Operators {
     type Error = String;
 
     fn try_from(from: Sent) -> Result<Self, String> {
-        let mut all = Self::read_keys(&from.keys, from.needed)?;
+        let mut all = Self::read_keys(&from.keys, from.needed, from.keepers)?;
         all.recovery = from.recovery;
         Ok(all)
     }
@@ -120,15 +140,24 @@ impl From<Operators> for Sent {
         Self {
             keys: all.keys.iter().map(ToString::to_string).collect(),
             needed: all.needed,
+            keepers: (!all.keepers.is_empty()).then(|| all.keeper_names()),
             recovery: all.recovery,
         }
     }
 }
 
 impl Operators {
-    fn read_keys(keys: &[String], needed: usize) -> Result<Self, String> {
+    fn read_keys(
+        keys: &[String],
+        needed: usize,
+        keepers: Option<Vec<String>>,
+    ) -> Result<Self, String> {
         let keys = keys.iter().map(|key| key.parse());
-        Self::new(keys.collect::<Result<_, String>>()?, needed)
+        let mut all = Self::new(keys.collect::<Result<_, String>>()?, needed)?;
+        if let Some(keepers) = keepers {
+            all.keepers = keeper_keys(keepers.iter().map(String::as_str))?;
+        }
+        Ok(all)
     }
 
     /// `needed` of these have to approve something.
@@ -150,7 +179,28 @@ impl Operators {
             keys,
             needed,
             recovery: BTreeSet::new(),
+            keepers: BTreeSet::new(),
         })
+    }
+
+    /// Which keepers the operators have named. Empty for installations without a list.
+    pub fn keepers(&self) -> &BTreeSet<KeeperKey> {
+        &self.keepers
+    }
+
+    fn keeper_names(&self) -> Vec<String> {
+        self.keepers.iter().map(ToString::to_string).collect()
+    }
+
+    /// A pending approval for one list must expire when another takes its place.
+    fn previous_keepers(&self, act: &Act) -> Option<String> {
+        if act.command != Command::Operators
+            || (self.keepers.is_empty() && !act.about.contains_key("keepers"))
+        {
+            return None;
+        }
+        let before = self.keeper_names().join(" ");
+        Some(hex(&hash::sha256(before.as_bytes())))
     }
 
     /// The same, with these recovery keys.
@@ -166,14 +216,18 @@ impl Operators {
     }
 
     /// For a record or request.
-    fn details(&self) -> [(&'static str, String); 3] {
+    fn details(&self) -> Vec<(&'static str, String)> {
         let keys: Vec<_> = self.keys.iter().map(ToString::to_string).collect();
         let recovery: Vec<_> = self.recovery.iter().map(String::as_str).collect();
-        [
+        let mut details = vec![
             ("keys", keys.join(" ")),
             ("needed", self.needed.to_string()),
             ("recovery_keys", recovery.join(" ")),
-        ]
+        ];
+        if !self.keepers.is_empty() {
+            details.push(("keepers", self.keeper_names().join(" ")));
+        }
+        details
     }
 
     /// From a record or request.
@@ -183,6 +237,9 @@ impl Operators {
         let mut all = Self::new(keys, about.get("needed")?.parse().ok()?).ok()?;
         let recovery = about.get("recovery_keys")?.split_whitespace();
         all.recovery = recovery.map(String::from).collect();
+        if let Some(keys) = about.get("keepers") {
+            all.keepers = keeper_keys(keys.split(' ')).ok()?;
+        }
         Some(all)
     }
 
@@ -196,7 +253,11 @@ impl Operators {
     /// The same as [`describe`](Self::describe), and who can open the backups.
     pub fn in_full(&self) -> String {
         let recovery = self.details()[2].1.clone();
-        format!("{}; {}", self.describe(), for_backups(&recovery))
+        let mut text = format!("{}; {}", self.describe(), for_backups(&recovery));
+        if !self.keepers.is_empty() {
+            let _ = write!(text, "; key keepers: {}", self.keeper_names().join(", "));
+        }
+        text
     }
 
     /// For people: which keys, and how many of them.
@@ -247,6 +308,24 @@ impl Operators {
         }
         Ok(())
     }
+}
+
+/// The same checks for settings, the wire, the log and approval requests.
+fn keeper_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<BTreeSet<KeeperKey>, String> {
+    let mut all = BTreeSet::new();
+    let count = || format!("operators.keepers takes 1 to {MOST_KEEPERS} keys");
+    for key in keys {
+        if all.len() == MOST_KEEPERS {
+            return Err(count());
+        }
+        if !all.insert(key.parse::<KeeperKey>()?) {
+            return Err("operators.keepers has the same key twice".into());
+        }
+    }
+    if all.is_empty() {
+        return Err(count());
+    }
+    Ok(all)
 }
 
 /// The names of these keys, from a record.
@@ -375,6 +454,10 @@ struct Request {
     at: u64,
     nonce: String,
     act: Act,
+    /// A field here makes older approval programs refuse requests they don't know
+    /// how to show. Omitting a list that was there is a change as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_keepers: Option<String>,
 }
 
 impl Request {
@@ -385,10 +468,21 @@ impl Request {
 
     fn read(text: &str) -> Result<Self, String> {
         let json = text.trim().strip_prefix(REQUEST).and_then(b64::decode);
-        json.and_then(|json| serde_json::from_slice(&json).ok())
+        let request: Self = json
+            .and_then(|json| serde_json::from_slice(&json).ok())
             .ok_or_else(|| {
                 format!("this is no request, which begins with {REQUEST}, or not all of it")
-            })
+            })?;
+        if request.act.command == Command::Operators {
+            let new = Operators::read(&request.act.about)
+                .ok_or("the request names no valid operators or key keepers")?;
+            if !new.keepers.is_empty() && request.previous_keepers.is_none() {
+                return Err("the key keepers don't fit the request".into());
+            }
+        } else if request.previous_keepers.is_some() {
+            return Err("this command can't change key keepers".into());
+        }
+        Ok(request)
     }
 
     fn is_good_at(&self, now: u64) -> Result<(), String> {
@@ -462,6 +556,7 @@ impl Standing {
                 let signatures = by.unwrap_or_default().split(' ');
                 let request = Request::read(text).ok().filter(|r| {
                     Some(&r.log) == name.as_ref()
+                        && operators.previous_keepers(&r.act) == r.previous_keepers
                         && r.is_good_at(record.ts).is_ok()
                         && operators.have_approved(text, signatures).is_ok()
                 });
@@ -478,6 +573,9 @@ impl Standing {
                     || is_of_operators && is_by_restore(log, at);
                 let act = detail("request").and_then(|id| approved.get(id));
                 let fits = match act {
+                    _ if is_of_operators && new.is_none() => {
+                        Err("invalid operators or key keepers")
+                    }
                     _ if is_free => Ok(()),
                     None => Err("nobody has approved it"),
                     Some(act) if act.command != command => Err("they have approved something else"),
@@ -652,6 +750,7 @@ impl Gate {
                 log: self.log.clone(),
                 at: now,
                 nonce: b64::encode(&random::bytes::<16>()[..]),
+                previous_keepers: operators.previous_keepers(&act),
                 act,
             };
             return Err(format!(
@@ -700,6 +799,9 @@ impl Gate {
         }
         if request.act != act {
             return Err(differs(&request.act, &act));
+        }
+        if request.previous_keepers != operators.previous_keepers(&act) {
+            return Err("the key keeper list has changed. Ask for approval again".into());
         }
         Ok(Pass(Some(Given {
             request: text,
@@ -805,7 +907,7 @@ pub fn at_start(
         (Some(there), wanted) if wanted != Some(there) => {
             let wants = wanted.map_or_else(|| "nobody".into(), Operators::in_full);
             tracing::error!(
-                "the configuration file has other operators or recovery keys ({wants}) than those \
+                "the configuration file has other operators, recovery keys or key keepers ({wants}) than those \
                  on record ({}). These still count until they approve the others: `iams operator \
                  change`",
                 there.in_full()
@@ -942,6 +1044,19 @@ pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, Stri
                 new.describe(),
                 for_backups(about("recovery_keys")),
             );
+            if request.previous_keepers.is_some() {
+                if new.keepers().is_empty() {
+                    let _ = writeln!(
+                        says,
+                        "  REMOVE the list of trusted key keepers. Keeper identities will no longer be required."
+                    );
+                } else {
+                    let _ = writeln!(says, "  Only these key keepers will be trusted:");
+                    for key in new.keepers() {
+                        let _ = writeln!(says, "    {key}");
+                    }
+                }
+            }
         }
     }
     says.push_str(
@@ -1008,8 +1123,11 @@ pub fn change(cfg: &Config, key: MasterKeyFrom, approvals: &[String]) -> Result<
                 .into(),
         );
     };
-    let opened = runtime::open_keys(KeySettings::of_a_command(cfg, key));
-    let (held, _) = opened.map_err(|e| text(&e))?;
+    if let Some(path) = &cfg.server.keeper_key {
+        keystore::keeper_secret(path, Some(new)).map_err(|e| text(&e))?;
+    }
+    let opened = runtime::open_for_change(KeySettings::of_a_command(cfg, key));
+    let held = opened.map_err(|e| text(&e))?;
     let log = iams_audit::read_jsonl(&runtime::audit_path(&cfg.server.data_dir));
     let (log, now) = (log.map_err(|e| text(&e))?.0, SystemClock.now());
     let gate = Gate::new(&log, &cfg.server.issuer);
@@ -1040,6 +1158,7 @@ mod tests {
 
     use iams_audit::MemorySink;
     use iams_crypto::issued::Kind;
+    use iams_crypto::keeper::KeeperSecret;
     use iams_crypto::locked::RecoveryKey;
     use iams_oidc::authority::held_until;
 
@@ -1666,6 +1785,110 @@ mod tests {
         // As the key keeper gets them.
         let json = serde_json::to_string(&one).unwrap();
         assert_eq!(serde_json::from_str::<Operators>(&json).unwrap(), one);
+    }
+
+    #[test]
+    fn keeper_lists_have_to_be_complete_and_unambiguous() {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(deserialize_with = "from_settings")]
+            operators: Option<Operators>,
+        }
+        let ann = key();
+        let legacy = of(&[&ann], 1);
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert!(wire.get("keepers").is_none());
+        assert!(!legacy.act().about.contains_key("keepers"));
+        assert!(!legacy.event(FIRST).details.contains_key("keepers"));
+        let read = |keepers: &[String]| {
+            let text = format!(
+                "[operators]\nkeys = [\"{}\"]\nkeepers = {keepers:?}",
+                ann.public()
+            );
+            toml::from_str::<File>(&text).map(|file| file.operators.unwrap())
+        };
+        let secret = KeeperSecret::generate();
+        let a = secret.public().to_string();
+        for bad in [
+            vec![],
+            vec!["".into()],
+            vec![a.clone(), a.clone()],
+            vec![a, "not a key".into()],
+            vec![secret.to_text().to_string()],
+            vec![ann.public().to_string()],
+        ] {
+            assert!(read(&bad).is_err());
+            let mut wrong = wire.clone();
+            wrong["keepers"] = serde_json::json!(bad);
+            assert!(serde_json::from_value::<Operators>(wrong).is_err());
+        }
+        let mut wrong = wire;
+        wrong["keepers"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Operators>(wrong).is_err());
+
+        let mut keys: Vec<_> = (0..MOST_KEEPERS)
+            .map(|_| KeeperSecret::generate().public().to_string())
+            .collect();
+        let all = read(&keys).unwrap();
+        assert_eq!(all.keepers().len(), MOST_KEEPERS);
+        keys.reverse();
+        assert_eq!(read(&keys).unwrap(), all);
+        let encoded = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Operators>(&encoded).unwrap(), all);
+        let site = Site::with(&legacy);
+        let request = site.ask(&all.act());
+        let shown = describe(&request, NOW, &TimeZone::UTC).unwrap();
+        assert!(keys.iter().all(|key| shown.contains(key)));
+        let pass = site.go(&all.act(), &[&ann]).unwrap();
+        site.add(OPERATORS_SET, |_| pass.mark(all.event(BY_OPERATORS)));
+        assert!(site.has(&all));
+        keys.push(secret.public().to_string());
+        assert!(read(&keys).is_err());
+    }
+
+    #[test]
+    fn adding_replacing_and_removing_keepers_take_approval() {
+        let ann = key();
+        let original = of(&[&ann], 1);
+        let site = Site::with(&original);
+        let mut first = original.clone();
+        first.keepers.insert(KeeperSecret::generate().public());
+        let mut second = original.clone();
+        second.keepers.insert(KeeperSecret::generate().public());
+        let previous = signed(&site.ask(&original.act()), &[&ann]);
+        assert_eq!(site.start(Some(&first)), [OPERATORS_DIFFER]);
+        assert!(site.has(&original));
+        let request = site.ask(&first.act());
+        let mut stripped = Request::read(&request).unwrap();
+        stripped.previous_keepers = None;
+        assert!(approve(&stripped.text(), &ann, NOW).is_err());
+        assert!(describe(&stripped.text(), NOW, &TimeZone::UTC).is_err());
+        let approvals = signed(&request, &[&ann]);
+        assert!(site.gate().pass(second.act(), &approvals, NOW).is_err());
+
+        let change = |to: &Operators| {
+            let pass = site.go(&to.act(), &[&ann]).unwrap();
+            site.add(OPERATORS_SET, |_| pass.mark(to.event(BY_OPERATORS)));
+            assert!(site.has(to));
+        };
+        change(&first);
+        assert!(site.gate().pass(original.act(), &previous, NOW).is_err());
+        assert_eq!(site.start(Some(&second)), [OPERATORS_DIFFER]);
+        assert!(site.has(&first));
+        let remove = site.ask(&original.act());
+        let shown = describe(&remove, NOW, &TimeZone::UTC).unwrap();
+        assert!(shown.contains("REMOVE the list"), "{shown}");
+        let pending = signed(&remove, &[&ann]);
+        change(&second);
+        assert!(site.gate().pass(original.act(), &pending, NOW).is_err());
+        change(&original);
+        assert_eq!(site.unapproved(), []);
+
+        // An approval in the log is only good for the list that the operator saw.
+        let pass = site.go(&first.act(), &[&ann]).unwrap();
+        site.add(OPERATORS_SET, |_| pass.mark(second.event(BY_OPERATORS)));
+        assert!(site.has(&original));
+        assert_eq!(site.unapproved()[0].1, "they have approved others");
     }
 
     #[test]

@@ -249,6 +249,8 @@ pub struct KeySettings {
     pub backup_within: u64,
     /// Whether no other instance uses the store.
     pub is_alone: bool,
+    /// Local file only. IPC carries no secret identity material.
+    pub keeper_key: Option<PathBuf>,
     /// What the authority goes by.
     pub rules: Rules,
     /// How it checks passwords.
@@ -276,6 +278,7 @@ impl KeySettings {
                 .as_ref()
                 .map_or(0, |b| u64::from(b.remind_after_days) * 24 * 60 * 60),
             is_alone: cfg.storage.is_alone(),
+            keeper_key: cfg.server.keeper_key.clone(),
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
             collector: cfg.audit_collector.as_ref().map(Destination::of),
@@ -295,6 +298,19 @@ impl KeySettings {
 
 /// Load the keys, creating them on first run, and check and open the audit log.
 pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
+    open_for(settings, true)
+}
+
+/// Opening just the local audit log for an operator change must work even
+/// when the proposed roster differs from the previous one.
+pub(crate) fn open_for_change(settings: KeySettings) -> Result<Held, StartupError> {
+    open_for(settings, false).map(|(held, _)| held)
+}
+
+fn open_for(
+    settings: KeySettings,
+    enforce_roster: bool,
+) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
     let half = settings.data_dir.join(RESTORING);
     if half.exists() {
         return Err(StartupError::Other(format!(
@@ -304,7 +320,7 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
         )));
     }
     let is_start = settings.may_make_keys;
-    let (held, authority) = open_restored_keys(settings)?;
+    let (held, authority) = open_authority(settings, enforce_roster)?;
     if is_start {
         let begun = authority.has_begun();
         begun.map_err(|e| StartupError::Other(e.to_string()))?;
@@ -316,11 +332,29 @@ pub fn open_keys(settings: KeySettings) -> Result<(Held, Arc<LocalAuthority>), S
 pub fn open_restored_keys(
     settings: KeySettings,
 ) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
+    // Offline restore checks operator changes separately and never joins peers.
+    open_authority(settings, false)
+}
+
+fn open_authority(
+    settings: KeySettings,
+    enforce_roster: bool,
+) -> Result<(Held, Arc<LocalAuthority>), StartupError> {
     let KeySettings {
         data_dir: data,
         audit_fsync,
         ..
     } = &settings;
+    // Validate the local identity before the first start records a roster.
+    let identity = if enforce_roster {
+        settings
+            .keeper_key
+            .as_deref()
+            .map(|path| keystore::keeper_secret(path, settings.operators.as_ref()))
+            .transpose()?
+    } else {
+        None
+    };
     let load = if settings.may_make_keys {
         keystore::load_secrets
     } else {
@@ -425,6 +459,21 @@ pub fn open_restored_keys(
     let noted = keystore::open_noted(data)?.expected_within(settings.backup_within);
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
+    let standing = Standing::of(&log).operators;
+    let allowed = standing
+        .as_ref()
+        .map(Operators::keepers)
+        .filter(|k| !k.is_empty());
+    let requested = settings
+        .operators
+        .as_ref()
+        .map(Operators::keepers)
+        .filter(|k| !k.is_empty());
+    if enforce_roster && allowed != requested {
+        return Err(StartupError::Other(
+            "operators.keepers differs from the approved list. Restore the approved settings or run iams operator change".into()
+        ));
+    }
     let authority = LocalAuthority::new(
         Keys {
             tokens: keys.clone(),
@@ -438,13 +487,23 @@ pub fn open_restored_keys(
         Arc::new(SystemClock),
         audit.clone(),
     )
-    .with_operators(Standing::of(&log).operators.is_some())
-    .with_mark(mark)
-    .with_configured(configured)
-    .with_counting(counting)
-    .with_noted(noted)
-    .with_history(&log)
-    .with_journal(journal);
+    .with_operators(standing.is_some());
+    let authority = if enforce_roster && let Some(allowed) = allowed {
+        let key =
+            identity.ok_or_else(|| StartupError::Other("missing server.keeper_key".into()))?;
+        authority
+            .with_membership(key, allowed)
+            .map_err(StartupError::Other)?
+    } else {
+        authority
+    };
+    let authority = authority
+        .with_mark(mark)
+        .with_configured(configured)
+        .with_counting(counting)
+        .with_noted(noted)
+        .with_history(&log)
+        .with_journal(journal);
     let mut authority = authority.map_err(|e| StartupError::Other(format!("guesses: {e}")))?;
     if let Some((ready, needed)) = to_collector {
         let sender = ready.begin(audit.end(), SystemClock.now())?;

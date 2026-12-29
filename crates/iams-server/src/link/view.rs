@@ -85,6 +85,7 @@ const KEPT: &[(&str, &[&str])] = &[
             "data_dir",
             "master_key",
             "master_key_command",
+            "keeper_key",
             "signing_agent",
             "signing_key",
             "signing_alg",
@@ -209,6 +210,7 @@ mod tests {
         bind = "0.0.0.0:8443"
         data_dir = "/var/lib/secret-place"
         master_key_command = ["/usr/bin/secret-kms"]
+        keeper_key = "/var/lib/secret-keeper"
         isolation = "require"
 
         [back]

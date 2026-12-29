@@ -24,10 +24,11 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
+use iams_crypto::keeper::KeeperSecret;
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, VerifyingKey, b64, random};
 use iams_oidc::authority::{Configured, Counting, Journal, Mark, Noted};
 use serde::{Deserialize, Serialize};
@@ -170,6 +171,49 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KeystoreError> {
     f.write_all(bytes).map_err(io(path))?;
     f.sync_all().map_err(io(path))?;
     Ok(())
+}
+
+/// Read the per-machine identity once, before confinement. Never generate a
+/// replacement on startup or include the file contents in an error.
+pub fn keeper_secret(
+    path: &Path,
+    operators: Option<&crate::operators::Operators>,
+) -> Result<KeeperSecret, KeystoreError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = options.open(path).map_err(io(path))?;
+    let meta = file.metadata().map_err(io(path))?;
+    if !meta.is_file() || meta.len() > 128 {
+        return Err(KeystoreError::Invalid("expected a keeper key file".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0
+            || (meta.uid() != 0 && meta.uid() != rustix::process::geteuid().as_raw())
+        {
+            return Err(KeystoreError::Invalid(
+                "server.keeper_key must be private to the service user or root (0600)".into(),
+            ));
+        }
+    }
+    let mut text = Zeroizing::new(String::with_capacity(129));
+    file.take(129).read_to_string(&mut text).map_err(io(path))?;
+    let secret = KeeperSecret::from_text(text.trim()).ok_or_else(|| {
+        KeystoreError::Invalid("expected a private key from iams keeper-key".into())
+    })?;
+    if !operators.is_some_and(|o| o.keepers().contains(&secret.public())) {
+        return Err(KeystoreError::Invalid(
+            "server.keeper_key is absent from the proposed operators.keepers".into(),
+        ));
+    }
+    Ok(secret)
 }
 
 /// Name of the systemd credential that holds the master key, in the same form
