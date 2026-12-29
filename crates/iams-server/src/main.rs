@@ -116,8 +116,18 @@ enum Command {
     },
     /// Report local quorum capability without opening any private keys.
     QuorumStatus {
-        #[arg(short, long, default_value = "iams.toml")]
-        config: PathBuf,
+        /// Local configuration, default iams.toml. Omit for offline lease verification.
+        #[arg(short, long, conflicts_with = "root")]
+        config: Option<PathBuf>,
+        /// Verify a signed membership lease on stdin with this independent bootstrap pin.
+        #[arg(long, requires_all = ["domain", "challenge"], allow_hyphen_values = true)]
+        root: Option<String>,
+        /// Independently retained pin of the expected domain, including the epoch.
+        #[arg(long, requires = "root", allow_hyphen_values = true)]
+        domain: Option<String>,
+        /// Fresh supervisor challenge used when obtaining the lease.
+        #[arg(long, requires = "root", allow_hyphen_values = true)]
+        challenge: Option<String>,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -913,7 +923,39 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::QuorumStatus { config } => {
+        Command::QuorumStatus {
+            config,
+            root: Some(root),
+            domain,
+            challenge,
+        } => {
+            use iams_server::operators::quorum::membership::lease::Lease;
+            const INVALID: &str = "membership proof rejected";
+            let pin = |value: Option<String>| {
+                value
+                    .filter(|s| s.len() == 43)
+                    .and_then(|s| iams_crypto::b64::decode(&s))
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(INVALID)
+            };
+            if config.is_some() {
+                return Err(INVALID.to_string());
+            }
+            let (epoch, until) = Lease::inspect(
+                std::io::stdin().lock(),
+                pin(Some(root))?,
+                pin(domain)?,
+                pin(challenge)?,
+                &SystemClock,
+            )
+            .ok_or(INVALID)?;
+            println!(
+                "membership_verified=true confirmed_epoch={epoch} enrolled=5 lease_until={until} quorum_enforced=false activation_available=false active_epoch=none eligible_voters=0"
+            );
+            Ok(())
+        }
+        Command::QuorumStatus { config, .. } => {
+            let config = config.unwrap_or_else(|| "iams.toml".into());
             let cfg = Config::load(&config).map_err(|_| "configuration rejected".to_string())?;
             let count = cfg.operators.as_ref().map_or(0, |ops| ops.keepers().len());
             println!(

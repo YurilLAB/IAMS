@@ -235,6 +235,23 @@ domain and operator configuration. The launch input is limited to 65,535
 bytes and eight installations. Refuse work on either limit. There is no
 automatic history truncation or reset.
 
+To check a lease offline, supply the already trusted bootstrap pin
+(`Installed::pin`), expected domain pin (`Lease::domain_pin`) and the
+challenge used for renewal as unpadded base64url. Never extract the expected
+values from the file being verified. Read one canonical JSON lease on stdin.
+No configuration, journal or private key is required.
+
+```sh
+iams quorum-status --root "$BOOTSTRAP_PIN" --domain "$DOMAIN_PIN" \
+  --challenge "$FRESH_NONCE" < current-lease.json
+```
+
+A successful result reports `membership_verified=true`, `confirmed_epoch`,
+`enrolled=5` and `lease_until` in Unix seconds. It cannot establish
+reachability or service readiness. The same result still reports
+`quorum_enforced=false`. A mismatched pin or challenge, malformed history
+or expired proof exits with an error and no status.
+
 Renewal locks the current fence, checks the history and advances the latest
 lease end in one serializable transaction. It cannot issue a lease for a
 retired or earlier installation. The voter abstains outside its window,

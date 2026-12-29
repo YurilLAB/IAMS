@@ -156,6 +156,45 @@ impl Lease {
         VerifyingKey::from_bytes(Algorithm::EdDSA, &expected.ordering)
             .is_ok_and(|key| key.verify(&message, &self.signature))
     }
+    /// A supervisor must keep this authenticated pin independently of
+    /// the returned lease. It binds the epoch as well as the roster.
+    pub fn domain_pin(domain: &Domain) -> Option<Digest> {
+        fingerprint(&("iams domain pin v1", domain))
+    }
+
+    /// Verify bounded canonical public input offline. This confirms the
+    /// register's attestation only. A valid enrollment does not prove
+    /// voter liveness, journal custody or enforcement at any service.
+    pub fn inspect(
+        input: impl std::io::Read,
+        root: Digest,
+        domain_pin: Digest,
+        challenge: Digest,
+        clock: &impl iams_core::Clock,
+    ) -> Option<(u64, u64)> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        input
+            .take(u64::from(u16::MAX) + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let proof: Self = serde_json::from_slice(bytes).ok()?;
+        let current = proof.history.last()?;
+        let domain = &current.certificate.transition.to;
+        if serde_json::to_vec(&proof).ok()? != bytes
+            || Self::domain_pin(domain)? != domain_pin
+            || !proof.active(root, domain, &current.recorded, challenge, clock.now())
+            || !(proof.issued..proof.until).contains(&clock.now())
+        {
+            return None;
+        }
+        Some((domain.epoch, proof.until))
+    }
+
     pub fn fence_until(&self) -> Option<u64> {
         self.until.checked_add(CLOCK_MARGIN)
     }

@@ -162,6 +162,56 @@ async fn after_lease(until: u64) {
     }
 }
 
+// No config, key, database or live host is consulted by the public
+// proof checker. The command must not infer enforcement or liveness.
+fn check_status(lease: &Lease, root: [u8; 32], domain: &Domain, challenge: [u8; 32]) {
+    let bytes = serde_json::to_vec(lease).unwrap();
+    let pin = Lease::domain_pin(domain).unwrap();
+    let run = |challenge: [u8; 32]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iams"))
+            .env_clear()
+            .args([
+                "quorum-status",
+                "--root",
+                &b64::encode(root),
+                "--domain",
+                &b64::encode(pin),
+                "--challenge",
+                &b64::encode(challenge),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.take().unwrap().write_all(&bytes).unwrap();
+        cmd.wait_with_output().unwrap()
+    };
+    let ok = run(challenge);
+    assert!(ok.status.success());
+    assert_eq!(ok.stdout, format!(
+        "membership_verified=true confirmed_epoch={} enrolled=5 lease_until={} quorum_enforced=false activation_available=false active_epoch=none eligible_voters=0\n",
+        domain.epoch, lease.until
+    ).as_bytes());
+    let bad = run([0; 32]);
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert_eq!(bad.stderr, b"error: membership proof rejected\n");
+    let inspect = |input: &[u8], pin| Lease::inspect(input, root, pin, challenge, &SystemClock);
+    assert!(inspect(&bytes, [1; 32]).is_none());
+    assert!(inspect(&vec![0; 65536], pin).is_none());
+    let mut trailing = bytes.clone();
+    trailing.extend_from_slice(b" {}");
+    assert!(inspect(&trailing, pin).is_none());
+    let history = &lease.history[0];
+    assert!(
+        inspect(
+            &bytes,
+            Lease::domain_pin(&history.certificate.transition.to).unwrap()
+        )
+        .is_none()
+    );
+}
+
 pub(super) async fn replace_then_retire(
     order: &Order,
     site: &Site,
@@ -279,6 +329,7 @@ pub(super) async fn replace_then_retire(
         .unwrap()
         .unwrap();
     assert_eq!(lease.history.len(), 2);
+    check_status(&lease, root, &next, challenge);
     assert!(lease.active(root, &next, &candidate, challenge, SystemClock.now()));
     let mut altered = lease.clone();
     altered.history[1].certificate.old.pop();
