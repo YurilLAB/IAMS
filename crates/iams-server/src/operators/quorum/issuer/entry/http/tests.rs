@@ -45,6 +45,7 @@ async fn start(c: &Personal) -> (Shared, JoinHandle<io::Result<()>>) {
         UnixStream::pair().unwrap().0,
         UnixStream::pair().unwrap().0,
         client,
+        || {},
     )
     .unwrap();
     (state, worker)
@@ -130,6 +131,38 @@ async fn discovery_and_key_release_are_public_only_while_the_profile_is_live() {
     iams_core::conformance::observed("issuer-http");
 }
 
+/// Neither the store nor the verifier hears anything of these: the one panics, and there is
+/// nobody at the other end.
+#[tokio::test]
+async fn what_cannot_be_answered_well_is_refused_before_anything_is_used_up() {
+    let c = Personal::new();
+    let (state, worker) = start(&c).await;
+    assert!(!state.knows_browsers);
+    let router = routes(state, c.plan.clone());
+    let post = async |path: &str, body: String| {
+        let req = Request::post(path)
+            .header("host", "id.example")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        let response = router.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 16_384).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    // Without a key.
+    let form = "grant_type=refresh_token&refresh_token=x&client_id=portal";
+    let (status, body) = post(TOKEN_PATH, form.into()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["error"], "invalid_dpop_proof");
+    // More than fits into a message to the verifier.
+    let form = format!("pending=x&password=x&username={}", "\"".repeat(33_000));
+    let (status, _) = post(LOGIN_PATH, form).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    worker.abort();
+}
+
 #[tokio::test]
 async fn launch_requires_screening_and_a_ready_enrollment() {
     let mut c = Personal::new();
@@ -140,7 +173,8 @@ async fn launch_requires_screening_and_a_ready_enrollment() {
             &c.view,
             UnixStream::pair().unwrap().0,
             UnixStream::pair().unwrap().0,
-            errands::Client::new(front, |_| {})
+            errands::Client::new(front, |_| {}),
+            || {},
         )
         .is_err()
     );

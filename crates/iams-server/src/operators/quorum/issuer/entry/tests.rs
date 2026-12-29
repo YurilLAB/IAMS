@@ -25,6 +25,7 @@ pub(super) struct Personal {
     pub(super) client: OAuthClient,
     pub(super) plan: Plan,
     pub(super) view: Issuance,
+    pub(super) ordering: SigningKey,
 }
 
 fn credential() -> String {
@@ -157,6 +158,7 @@ impl Personal {
             client,
             plan,
             view,
+            ordering,
         }
     }
 }

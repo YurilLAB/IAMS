@@ -332,7 +332,9 @@ impl Access {
             policy::LockoutPolicy,
         };
         let sql = "UPDATE users SET data=$1, version=version+1 WHERE id=$2 AND version=$3";
-        for variant in 0..6 {
+        // From the seventh on, somebody else has an attempt under way, too. Only the owner's own
+        // is over.
+        for variant in 0..10 {
             let mut tx = db.begin().await.unwrap();
             let row = query(
                 "SELECT data FROM users WHERE data#>>'{mfa,totp,last_used_step}' IS NOT NULL FOR UPDATE",
@@ -343,7 +345,11 @@ impl Access {
             let mut user = row.get::<Json<User>, _>("data").0;
             let now = SystemClock.now();
             let step = iams_mfa::totp::TotpConfig::default().step_at(now);
-            if variant != 1 {
+            for _ in 0..(if variant > 5 {
+                2
+            } else {
+                usize::from(variant != 1)
+            }) {
                 assert!(user.reserve_attempt(Browser::New, now, &LockoutPolicy::default()));
                 user.version += 1;
                 let row = query(sql)
@@ -368,7 +374,14 @@ impl Access {
                     })
                 }
                 4 => user.mfa.totp.as_mut().unwrap().last_used_step = Some(step + 10),
-                _ => user.updated_at = now + 60,
+                5 => user.updated_at = now + 60,
+                6 => assert_eq!(user.attempts.pending_attempts, 1),
+                7 => user.attempts.pending_attempts = 0,
+                8 => user.attempts.pending_since = None,
+                _ => {
+                    user.attempts.pending_attempts = 0;
+                    user.attempts.pending_since = None;
+                }
             }
             let result = query(sql)
                 .bind(Json(&user))
@@ -376,7 +389,7 @@ impl Access {
                 .bind(i64::try_from(user.version - 1).unwrap())
                 .execute(&mut *tx)
                 .await;
-            if variant == 0 {
+            if [0, 6].contains(&variant) {
                 assert_eq!(result.unwrap().rows_affected(), 1);
             } else {
                 assert_eq!(

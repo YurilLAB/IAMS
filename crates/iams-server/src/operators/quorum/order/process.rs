@@ -240,6 +240,8 @@ pub(super) fn drive(
 
 pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-order");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (signing, stop_work, stop_control) = channels()?;
     let (_lock, key) = signing::order_key(key)?;
     let file = private::journal(log)?;

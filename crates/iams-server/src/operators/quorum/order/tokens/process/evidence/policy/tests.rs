@@ -75,6 +75,12 @@ fn only_the_pinned_login_with_canonical_proofs_can_be_pending() {
             }
         }
         assert!(!policy.pending(&p, NOW), "field {field}");
+        // Only one of these is what becomes of every page that is left open.
+        assert_eq!(
+            policy.was_pending(&p),
+            matches!(field, 9 | 10),
+            "field {field}"
+        );
     }
     request.stage = LoginStage::SecondFactor {
         user_id: policy.subject,
@@ -206,10 +212,16 @@ fn a_watermark_update_can_only_finish_the_reserved_new_browser_attempt() {
         }
         assert!(!valid(&next), "field {field}");
     }
-    for outstanding in [0, 2] {
-        user.attempts.pending_attempts = outstanding;
-        assert!(!Reader::watermark(user.clone(), &saved, NOW));
-    }
+    user.attempts.pending_attempts = 0;
+    assert!(!Reader::watermark(user.clone(), &saved, NOW));
+    // Somebody else tries at the same moment. Theirs has to go on counting.
+    user.attempts.pending_attempts = 2;
+    assert!(!Reader::watermark(user.clone(), &saved, NOW));
+    let mut beside = user.clone();
+    beside.record_successful_login(Browser::New, NOW);
+    beside.mfa.totp.as_mut().unwrap().last_used_step = Some(100);
+    assert_eq!(beside.attempts.pending_attempts, 1);
+    assert!(Reader::watermark(user.clone(), &beside, NOW));
     user.attempts.pending_attempts = 1;
     for since in [None, Some(NOW - 61), Some(NOW + 1)] {
         user.attempts.pending_since = since;

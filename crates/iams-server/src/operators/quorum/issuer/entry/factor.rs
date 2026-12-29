@@ -1,6 +1,9 @@
 //! The trusted credential verifier has no network listener, PostgreSQL
 //! login or usable token key. No client can ask it to reconfigure itself.
-use super::{super::gate::Gate, *};
+use super::{
+    super::gate::{Gate, Shared},
+    *,
+};
 use crate::{
     confine::{self, Needs},
     operators::quorum::{order::tokens::process::Client, wire::channels},
@@ -76,19 +79,32 @@ fn prepare(supervisor: &mut Wire, audit: &Path, pin: &str) -> io::Result<Pending
     })
 }
 
-fn supervise(mut control: Wire, log: &AuditLog) -> io::Result<()> {
+fn supervise(control: &mut Wire, log: &AuditLog) -> io::Result<()> {
     // Only a checkpoint request is defined on this stream after launch.
     while control.accept::<()>(4)?.is_some() {
-        if !log.is_all_there()? {
-            return Err(invalid());
-        }
-        control.send(&log.end(), 128)?;
+        say_head(control, log, false)?;
     }
     Ok(())
 }
 
+/// The supervisor has to keep where the log ends, or it can't be opened again. Nothing comes
+/// after the last one.
+fn say_head(control: &mut Wire, log: &AuditLog, is_last: bool) -> io::Result<()> {
+    if !log.is_all_there()? {
+        return Err(invalid());
+    }
+    control.start();
+    let head = Head {
+        is_last,
+        end: log.end(),
+    };
+    control.send(&head, 192)
+}
+
 pub fn run(audit: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-factors");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (questions, reports, supervisor) = channels()?;
     let mut control = Wire::new(supervisor.try_clone()?)?;
     let Pending {
@@ -106,20 +122,20 @@ pub fn run(audit: &Path, pin: &str) -> io::Result<()> {
         return Err(invalid());
     }
     let [order, collector] = control.take()?;
-    let gate = Gate::new(
+    let gate = Arc::new(Gate::new(
         plan.root,
         &plan.lease,
         view.clone(),
         verification_only(&plan.signer)?,
         Arc::new(Client::new(order.into())?),
         collector.into(),
-    )?;
+    )?);
     let verifier = verifier
         .with_external_release(
             view.domain.clone(),
             view.roster.clone(),
             evidence,
-            Box::new(gate),
+            Box::new(Shared(gate.clone())),
         )
         .map_err(|_| invalid())?;
     let ask = Wire::new(questions.try_clone()?)?;
@@ -140,13 +156,15 @@ pub fn run(audit: &Path, pin: &str) -> io::Result<()> {
     // Loss of a private channel terminates all work. A caller can neither
     // recover a second authority nor switch to an ordinary signing path.
     let stop = || {
-        for line in [&questions, &reports, &supervisor] {
+        for line in [&questions, &reports] {
             let _ = line.shutdown(Shutdown::Both);
         }
+        // It still has to hear where the log ends.
+        let _ = supervisor.shutdown(Shutdown::Read);
     };
-    std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| {
         let watching = scope.spawn(|| {
-            let result = supervise(control, &log);
+            let result = supervise(&mut control, &log);
             stop();
             result
         });
@@ -155,12 +173,15 @@ pub fn run(audit: &Path, pin: &str) -> io::Result<()> {
             stop();
             result
         });
-        let served = authority::answer(ask, &plan, &view, &verifier);
+        let served = authority::answer(ask, &plan, &view, &verifier, || gate.is_open());
         stop();
         writing.join().map_err(|_| invalid())??;
         watching.join().map_err(|_| invalid())??;
         served
-    })
+    });
+    // Everybody who writes to the log has ended. The supervisor may have, too.
+    let _ = say_head(&mut control, &log, true);
+    result
 }
 
 #[cfg(test)]

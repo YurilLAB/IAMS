@@ -61,9 +61,13 @@ BEGIN
            AND (new_step = old_step OR (
                new_step BETWEEN (now_at - 5) / 30 - 1 AND (now_at + 5) / 30 + 1
                AND OLD.data ->> 'locked_until' IS NULL
-               AND (OLD.data ->> 'pending_attempts')::bigint = 1
-               AND (NEW.data ->> 'pending_attempts')::bigint = 0
-               AND NEW.data ->> 'pending_since' IS NULL
+               -- Others may be trying at the same moment. Theirs go on counting.
+               AND (OLD.data ->> 'pending_attempts')::bigint >= 1
+               AND (NEW.data ->> 'pending_attempts')::bigint
+                   = (OLD.data ->> 'pending_attempts')::bigint - 1
+               AND NEW.data ->> 'pending_since' IS NOT DISTINCT FROM
+                   CASE WHEN (NEW.data ->> 'pending_attempts')::bigint = 0 THEN NULL
+                        ELSE OLD.data ->> 'pending_since' END
                AND (NEW.data ->> 'updated_at')::bigint BETWEEN now_at - 5 AND now_at + 5
                AND (NEW.data ->> 'updated_at')::bigint
                    - (OLD.data ->> 'pending_since')::bigint BETWEEN 0 AND 60

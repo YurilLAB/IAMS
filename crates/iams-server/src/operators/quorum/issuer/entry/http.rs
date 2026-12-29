@@ -12,9 +12,9 @@ use crate::{
     sites,
 };
 use axum::{
-    Router,
-    extract::State,
-    http::StatusCode,
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -36,6 +36,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+/// For a form. Whatever is in it goes to the verifier in one message, where a character can
+/// take six bytes.
+const LONGEST_FORM: usize = 8 * 1024;
 
 async fn discovery(State(state): State<Shared>) -> Response {
     let issuer = &state.provider.config.issuer;
@@ -72,6 +76,7 @@ fn routes(state: Shared, plan: Plan) -> Router {
         .route_layer(middleware::from_fn(sites::pages));
     let applications = Router::new()
         .route(TOKEN_PATH, post(oidc::token))
+        .route_layer(middleware::from_fn(with_key))
         .route_layer(limited)
         .route_layer(middleware::from_fn(sites::applications))
         .route_layer(middleware::from_fn_with_state(
@@ -82,8 +87,22 @@ fn routes(state: Shared, plan: Plan) -> Router {
         .route(DISCOVERY_PATH, get(discovery))
         .route(JWKS_PATH, get(oidc::jwks))
         .merge(pages)
-        .merge(applications);
+        .merge(applications)
+        .layer(DefaultBodyLimit::max(LONGEST_FORM));
     app::finish(routes, state).layer(middleware::from_fn_with_state(Arc::new(plan), live))
+}
+
+/// Tokens of this profile are only for whoever has the key. An application that has none hears
+/// of it before its code or refresh token is used up.
+async fn with_key(req: axum::extract::Request, next: middleware::Next) -> Response {
+    if req.method() != Method::POST || req.headers().contains_key("dpop") {
+        return next.run(req).await;
+    }
+    let error = json!({
+        "error": "invalid_dpop_proof",
+        "error_description": "a DPoP proof is required",
+    });
+    (StatusCode::BAD_REQUEST, Json(error)).into_response()
 }
 
 async fn live(
@@ -106,19 +125,21 @@ fn application(
     questions: UnixStream,
     reports: UnixStream,
     client: errands::Client,
+    lost: impl Fn() + Clone + Send + Sync + 'static,
 ) -> io::Result<Shared> {
     if !client.screened() {
         return Err(invalid());
     }
     let audit = Arc::new(AuditLog::held_elsewhere(Box::new(authority::Channel::new(
         reports,
+        lost.clone(),
     )?)));
     let clock = Arc::new(SystemClock);
     let provider = Provider {
         keys: Arc::new(KeyRing::new(SigningKey::held_elsewhere(verification_only(
             &plan.signer,
         )?))),
-        authority: Arc::new(authority::Channel::new(questions)?),
+        authority: Arc::new(authority::Channel::new(questions, lost)?),
         store: Arc::new(GuardedStore::new(
             Arc::new(client),
             view.records.clone(),
@@ -136,7 +157,9 @@ fn application(
         key_keepers: Arc::default(),
         alerts: None,
     };
-    let state = AppState::new(provider).with_rate_limit(60, 20);
+    let mut state = AppState::new(provider).with_rate_limit(60, 20);
+    // There is nobody here who could sign that an account knows a browser.
+    state.knows_browsers = false;
     Ok(Arc::new(state))
 }
 
@@ -173,6 +196,8 @@ async fn preflight(provider: &Provider, view: &Issuance) -> io::Result<()> {
 
 pub fn run(path: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-http");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (questions, reports, supervisor) = channels()?;
     let profile = Profile::load(path)?;
     let mut control = Wire::new(supervisor.try_clone()?)?;
@@ -204,7 +229,7 @@ pub fn run(path: &Path, pin: &str) -> io::Result<()> {
     let enter = runtime.enter();
     let listener = tokio::net::TcpListener::from_std(socket)?;
     let (stop, mut stopped) = tokio::sync::mpsc::channel(1);
-    let loss = stop.clone();
+    let (loss, lost) = (stop.clone(), stop.clone());
     let client = errands::Client::with_screening(
         tokio::net::UnixStream::from_std(evidence)?,
         true,
@@ -212,7 +237,9 @@ pub fn run(path: &Path, pin: &str) -> io::Result<()> {
             let _ = loss.try_send(());
         },
     );
-    let state = application(&plan, &view, questions, reports, client)?;
+    let state = application(&plan, &view, questions, reports, client, move || {
+        let _ = lost.try_send(());
+    })?;
     let connections = Connections::new(listener, Limits::few());
     drop(enter);
     let confinement = confine::confine(&Needs::of_server()).map_err(|_| invalid())?;

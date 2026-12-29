@@ -166,6 +166,11 @@ impl<'a> TokenOrder<'a> {
         };
         state::current(self.pool, self.view, a, permit).await
     }
+    /// Whether the database still answers.
+    #[cfg(target_os = "linux")]
+    async fn is_connected(&self) -> bool {
+        self.pool.acquire().await.is_ok()
+    }
     pub async fn renew(
         &self,
         root: Digest,

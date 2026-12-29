@@ -135,6 +135,8 @@ pub fn run_evidence(pin: &str) -> io::Result<()> {
 }
 
 fn serve(pin: &str, evidence: bool) -> io::Result<()> {
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let peer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     peer.peer_addr()?;
     peer.set_nonblocking(true)?;

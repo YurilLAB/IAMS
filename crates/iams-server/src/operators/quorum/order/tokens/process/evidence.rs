@@ -156,12 +156,16 @@ impl Reader {
                 } else {
                     self.store.take_pending(&id).await
                 };
-                if let Ok(Some(pending)) = &value
-                    && !self.view.policy.pending(pending, SystemClock.now())
-                {
-                    return None;
+                let now = SystemClock.now();
+                match value {
+                    // People leave the page open for longer. That is over, and no reason for
+                    // an alarm.
+                    Ok(Some(p)) if p.expires_at <= now && self.view.policy.was_pending(&p) => {
+                        return result(&Ok::<Option<PendingAuthorization>, StoreError>(None));
+                    }
+                    Ok(Some(p)) if !self.view.policy.pending(&p, now) => return None,
+                    value => return result(&value),
                 }
-                return result(&value);
             }
             "create_pending" | "update_pending" => {
                 let (p,) = arguments::<(PendingAuthorization,)>(json)?;

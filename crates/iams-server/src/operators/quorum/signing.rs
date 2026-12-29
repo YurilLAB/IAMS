@@ -58,6 +58,8 @@ pub(super) fn order_key(path: &Path) -> io::Result<(std::fs::File, SigningKey)> 
 
 pub fn run(path: &Path, root: &str, domain_pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-signer");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (_lock, purpose, key) = key::open(path)?;
     let mut supervisor = Wire::new(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))?;
     let line = Wire::new(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?))?;

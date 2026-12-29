@@ -70,6 +70,9 @@ fn flow_cookie(s: &Shared, value: &str, max_age: u64) -> HeaderValue {
 /// people here, and the cookie has to come along. 400 days is the most that
 /// browsers allow; it is renewed at every sign-in.
 fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
+    if !s.knows_browsers {
+        return None;
+    }
     let value = current
         .filter(|c| {
             c.len() == 43

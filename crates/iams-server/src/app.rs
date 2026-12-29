@@ -57,6 +57,9 @@ pub struct AppState {
     pub console: Option<String>,
     /// Hand decoys to whoever looks for forgotten configuration files.
     pub bait: bool,
+    /// Give browsers a cookie by which they are known at the next sign-in, and heed the
+    /// cookies that they have from before.
+    pub knows_browsers: bool,
     /// Time zone for times shown to people.
     pub time_zone: TimeZone,
     /// Administrators don't know of these yet.
@@ -90,6 +93,7 @@ impl AppState {
             separate_admin: false,
             console: None,
             bait: false,
+            knows_browsers: true,
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
             sources: Vec::new(),

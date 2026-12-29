@@ -8,7 +8,7 @@ mod http;
 mod supervisor;
 pub use factor::run as verifier;
 pub use http::run as serve;
-pub use supervisor::{Links, Prepared, Service};
+pub use supervisor::{Links, Prepared, Service, Stopped};
 
 use super::{Digest, Issuance, Policy};
 use crate::operators::{
@@ -118,6 +118,15 @@ impl Enrollment {
             && self.ordering == view.domain.ordering
             && self.operators == view.operators
     }
+}
+
+/// Where the audit log of the verifier ends.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Head {
+    /// It has ended, and writes nothing any more.
+    is_last: bool,
+    end: Option<iams_audit::End>,
 }
 
 /// Public plan only. A current proof is required in addition to its pin.

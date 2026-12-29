@@ -30,6 +30,10 @@ enum Schedule {
     Reach(usize),
     Direct(usize),
     RevokeWhileVoting,
+    /// Somebody else tries a password for the same account.
+    GuessWhileVoting,
+    /// Somebody else has the account locked for longer than anybody waits.
+    Busy,
     EndFamily,
     HoldBeforeSign,
     HoldBeforeWrite,
@@ -67,6 +71,8 @@ impl Service for Bridge {
             }
             Schedule::Reach(_)
             | Schedule::RevokeWhileVoting
+            | Schedule::GuessWhileVoting
+            | Schedule::Busy
             | Schedule::HoldBeforeSign
             | Schedule::EndFamily
             | Schedule::HoldBeforeWrite => {
@@ -287,6 +293,8 @@ impl Installation {
             let reachable = match job.schedule {
                 Schedule::Reach(n) => n,
                 Schedule::RevokeWhileVoting
+                | Schedule::GuessWhileVoting
+                | Schedule::Busy
                 | Schedule::HoldBeforeSign
                 | Schedule::EndFamily
                 | Schedule::HoldBeforeWrite => 3,
@@ -294,6 +302,19 @@ impl Installation {
                     panic!("online path used the probe channel")
                 }
             };
+            if matches!(job.schedule, Schedule::Busy) {
+                let mut other = pool.begin().await.unwrap();
+                query(&format!("SELECT id FROM {schema}.users FOR UPDATE"))
+                    .fetch_all(&mut *other)
+                    .await
+                    .unwrap();
+                // This one is refused, and that is not the end of the orderer.
+                assert!(order.prepare(job.factors).unwrap().is_none());
+                assert!(order.is_open());
+                other.rollback().await.unwrap();
+                job.reply.send(None).unwrap();
+                continue;
+            }
             let e = order
                 .prepare(job.factors)
                 .unwrap()
@@ -408,6 +429,15 @@ impl Installation {
                 assert!(order.release(&e, &votes, b).unwrap().is_none());
                 job.reply.send(None).unwrap();
                 continue;
+            }
+            if matches!(job.schedule, Schedule::GuessWhileVoting) {
+                let sql = format!(
+                    "UPDATE {schema}.users SET version=version+1, data=jsonb_set(
+                    jsonb_set(data,'{{version}}',to_jsonb(version+1)),'{{failed_logins}}',
+                    to_jsonb((data->>'failed_logins')::bigint+1)) WHERE id=$1"
+                );
+                let guess = query(&sql).bind(e.statement().subject.0);
+                assert_eq!(guess.execute(&pool).await.unwrap().rows_affected(), 1);
             }
             let done = order
                 .release(&e, &votes, b)

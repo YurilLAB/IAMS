@@ -1,7 +1,10 @@
 //! An inherited Unix stream, exactly one bounded exchange at a time.
 //! The first byte starts the absolute deadline for the entire exchange.
 //! Framing or timeout errors are fatal. Never resynchronize mid-stream.
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{self, Read, Write},
@@ -51,6 +54,21 @@ fn reset_stdio() -> io::Result<()> {
     Ok(())
 }
 
+/// A message that is known to fit. Whoever makes it before touching a channel can't
+/// lose the channel because of its length.
+pub(crate) struct Frame(u16, Zeroizing<Vec<u8>>);
+
+impl Frame {
+    pub(crate) fn new(value: &impl Serialize, max: usize) -> io::Result<Self> {
+        let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| invalid())?);
+        if bytes.len() > max {
+            return Err(invalid());
+        }
+        let size = u16::try_from(bytes.len()).map_err(|_| invalid())?;
+        Ok(Self(size, bytes))
+    }
+}
+
 pub(crate) struct Wire {
     socket: UnixStream,
     until: Instant,
@@ -97,19 +115,24 @@ impl Wire {
 
     fn ready(&self, event: PollFlags, waiting: bool) -> io::Result<()> {
         let mut fds = [PollFd::new(&self.socket, event)];
-        let left = if waiting {
-            None
-        } else {
-            let remaining = self
-                .until
-                .checked_duration_since(Instant::now())
-                .ok_or(io::ErrorKind::TimedOut)?;
-            Some(Timespec::try_from(remaining).map_err(|_| invalid())?)
-        };
-        if poll(&mut fds, left.as_ref())? == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
+        loop {
+            let left = if waiting {
+                None
+            } else {
+                let remaining = self
+                    .until
+                    .checked_duration_since(Instant::now())
+                    .ok_or(io::ErrorKind::TimedOut)?;
+                Some(Timespec::try_from(remaining).map_err(|_| invalid())?)
+            };
+            match poll(&mut fds, left.as_ref()) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) => return Ok(()),
+                // Workers take no notice of signals. This is only the end of the waiting.
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(())
     }
 
     fn read(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
@@ -137,16 +160,12 @@ impl Wire {
     }
 
     pub(crate) fn send(&mut self, value: &impl Serialize, max: usize) -> io::Result<()> {
-        let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| invalid())?);
-        if bytes.len() > max {
-            return Err(invalid());
-        }
-        self.write(
-            &u16::try_from(bytes.len())
-                .map_err(|_| invalid())?
-                .to_be_bytes(),
-        )?;
-        self.write(&bytes)
+        self.pass_on(&Frame::new(value, max)?)
+    }
+
+    pub(crate) fn pass_on(&mut self, frame: &Frame) -> io::Result<()> {
+        self.write(&frame.0.to_be_bytes())?;
+        self.write(&frame.1)
     }
 
     fn body<T: DeserializeOwned + Serialize>(
@@ -194,6 +213,45 @@ impl Wire {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The answer takes a while, and somebody stops the service meanwhile.
+    #[test]
+    fn a_signal_is_not_the_end_of_a_channel() {
+        use rustix::process::{Signal, kill_process};
+        // In a process of its own. The other tests have nothing to do with this.
+        const HERE: &str = "IAMS_TEST_SIGNALS";
+        if std::env::var_os(HERE).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            alone.args([&name, "--exact"]);
+            let alone = alone.env(HERE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&alone.stdout);
+            assert!(
+                alone.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
+        crate::keeper::ignore_signals().unwrap();
+        let (other, line) = UnixStream::pair().unwrap();
+        let (mut other, mut wire) = (Wire::new(other).unwrap(), Wire::new(line).unwrap());
+        // Whoever is named gets it, if they can. That is this thread, which waits.
+        let me = rustix::thread::gettid();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for n in [12, 13] {
+                    for _ in 0..100 {
+                        kill_process(me, Signal::HUP).unwrap();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    other.start();
+                    other.send(&n, 2).unwrap();
+                }
+            });
+            assert_eq!(wire.accept::<u32>(2).unwrap(), Some(12));
+            assert_eq!(wire.receive::<u32>(2).unwrap(), 13);
+        });
+    }
 
     #[test]
     fn finite_frames_with_a_single_deadline() {

@@ -112,6 +112,20 @@ accounting. Unsupported operations cannot fall through to a general
 router. The test verifies that administration, SCIM, account operations,
 passkeys, user info, token inspection and session endpoints are absent.
 
+A form can have at most 8 KiB here. That is far more than a sign-in or a
+token request needs and always fits into one question to the verifier. A
+token request without a DPoP proof is refused before the code or refresh
+token is used up. Unknown clients, wrong secrets and requests at the same
+moment are ordinary refusals. They wait for their turn for up to 10
+seconds, raise no alarm and do not end the service. The connection between
+the two processes ends only after an actual error on it. The service then
+stops as a whole instead of going on without its verifier.
+
+No browser is remembered. Cookies of another IAMS service on the same host
+are ignored, and none that lasts is set. All sign-ins therefore share the
+attempts that the lockout policy has for new browsers. Whoever knows the
+user name can use them up and delay the owner until the lockout is over.
+
 #### Trusted launch sequence
 
 1. Prepare a **separate** synthetic realm and a private, existing audit
@@ -142,10 +156,15 @@ passkeys, user info, token inspection and session endpoints are absent.
    JWT signer independently before accepting requests. The HTTP side also
    checks the current signed account, client and database fence.
 5. Keep the launcher's supervisory socket open. Record `Service::checkpoint`
-   off-host after changes. On shutdown, stop admission, drain outstanding
-   requests, retain the final verified head, then use `Service::stop`.
-   If the file advanced after the last recorded head, preserve the suffix
-   for independent review. Never silently adopt the restored file's end.
+   off-host after changes. On shutdown, stop admission in front of the
+   listener and drain outstanding requests, because `Service::stop` cuts off
+   what is still under way. It returns `audit_head`, the end of the log after
+   the last request. Record this one, not an earlier checkpoint. With
+   `is_clean=false` a worker reported an error or had to be ended after 30
+   seconds. TERM, INT and HUP to the workers have no effect, so that a signal
+   to the whole group cannot cut off a request half way. Ending the launcher
+   ends them. If the file advanced after the last recorded head, preserve the
+   suffix for independent review. Never silently adopt the restored file's end.
 
 The launcher has to be trusted for descriptor routing and key custody.
 The example uses a local HTTP origin on the exact bound port. HTTPS
@@ -252,9 +271,10 @@ The verifier opens the sealed request and ticket before release.
 
 The reader accepts the default lockout policy and a new browser. It
 reconstructs the advancing TOTP replay watermark and the completion
-of one reserved attempt. The PostgreSQL trigger also requires that
-reservation, a current time step and unchanged signed account card and
-last-use record. The two checks assume the default 30-second TOTP period
+of one reserved attempt. Attempts by others for the same account may be
+under way at that moment and keep counting. The PostgreSQL trigger also
+requires that reservation, ends exactly one, and requires a current time
+step and unchanged signed account card and last-use record. The two checks assume the default 30-second TOTP period
 with one adjacent step on either side. Allow at most five seconds between
 the attempt timestamp and the checking clock. Stop admission on clock
 disagreement. The 60-second reservation timeout still applies. Test the
@@ -264,7 +284,8 @@ refresh writes go to a second scanner, never to the evidence login.
 The reader can see sealed internal records. Its channel must stay inside
 the trusted authentication service. It cannot be exposed as a public
 account lookup endpoint. Its status counts dispatched and refused requests
-and alarms. A failure can be investigated without exposing the account,
+and alarms. A sign-in page that was left open for too long is refused
+without an alarm. A failure can be investigated without exposing the account,
 arguments or a session identifier. The tests reject reading a second user,
 role lookup, a signed no-op account write and a caller-supplied lockout
 rule. They then run a wrong password followed by successful MFA and check
@@ -331,7 +352,9 @@ The HTTP worker has neither the supervision channel nor the operator keys.
 
 1. Read `Supervisor::checkpoint` on its private socket. Retain the head and
    incident separately after each change. `first` names one pending family
-   by fingerprint. Recheck after reconciling each one until `pending` is zero.
+   by fingerprint. `Supervisor::incident_after` with that fingerprint names
+   the next one, so that a family which cannot be reconciled now does not
+   hide the others. Recheck after reconciling each one until `pending` is zero.
    Older entries without a family fingerprint require the supervisor's
    restricted incident records. An uncheckpointed append stops ordinary
    startup. Preserve the log and independently verify it before recovery.

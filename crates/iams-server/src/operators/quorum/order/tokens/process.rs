@@ -284,15 +284,24 @@ fn serve(
     online: &Online<'_>,
 ) -> io::Result<()> {
     while let Some(message) = work.accept::<Work>(MAX)? {
-        let _guard = online
+        // Behind somebody who asks how it is going. If that takes long, this one is refused, and
+        // the next one may have more luck.
+        let Some(_guard) = online
             .serial
             .try_lock_for(std::time::Duration::from_secs(1))
-            .ok_or_else(invalid)?;
+        else {
+            work.send(&None::<()>, MAX)?;
+            counts.denied.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let mut is_unavailable = false;
+        let mut unless_unavailable = |_| is_unavailable = true;
         let (sent, success) = match message {
             Work::Prepare(factors) => {
                 let proof = rt
                     .block_on(order.prepare(*factors))
-                    .map_err(|_| invalid())?;
+                    .map_err(&mut unless_unavailable)
+                    .unwrap_or_default();
                 work.send(&proof, MAX)?;
                 (proof.is_some(), &counts.prepared)
             }
@@ -302,13 +311,19 @@ fn serve(
                 }
                 let authorized = rt
                     .block_on(order.release(&e, &votes, bodies.as_ref()))
-                    .map_err(|_| invalid())?;
+                    .map_err(&mut unless_unavailable)
+                    .unwrap_or_default();
                 work.send(&authorized, MAX)?;
                 (authorized.is_some(), &counts.released)
             }
         };
         let counter = if sent { success } else { &counts.denied };
         counter.fetch_add(1, Ordering::Relaxed);
+        // Many who change the same rows, or a moment without an answer, cost one request. But
+        // there is no second connection from in here.
+        if is_unavailable && !rt.block_on(order.is_connected()) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
     }
     Ok(())
 }
@@ -318,6 +333,8 @@ fn serve(
 /// has no issuance, JWT, voter or credential port.
 pub fn recover(key: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-recover");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let mut line = Wire::new(crate::operators::quorum::wire::supervision()?)?;
     let (_lock, key) = signing::order_key(key)?;
     let (plan, password): (Plan, String) = line.receive(MAX)?;
@@ -345,6 +362,8 @@ pub fn recover(key: &Path, pin: &str) -> io::Result<()> {
 
 pub fn run(key: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-tokens");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (signing, stop_work, stop_control) = channels()?;
     let (_lock, key) = signing::order_key(key)?;
     let work = Wire::new(stop_work.try_clone()?)?;

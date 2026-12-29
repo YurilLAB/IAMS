@@ -92,6 +92,10 @@ impl Client {
     pub fn new(socket: UnixStream) -> io::Result<Self> {
         Ok(Self(Mutex::new(Some(Wire::new(socket)?))))
     }
+    /// Not after the first error. The orderer has to be started again then.
+    pub fn is_open(&self) -> bool {
+        self.0.lock().is_ok_and(|line| line.is_some())
+    }
     fn exchange<T: serde::de::DeserializeOwned + Serialize>(&self, command: Work) -> io::Result<T> {
         let mut slot = self.0.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         let mut line = slot.take().ok_or_else(invalid)?;

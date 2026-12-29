@@ -325,6 +325,18 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     assert_eq!(expected.issued, 0);
     let direct = matches!(fail, Failure::DirectLocal | Failure::DirectSplit);
     if direct {
+        // Somebody has left the page open for too long. They begin again, and nobody is told
+        // about an attack.
+        let old = start_flow(&t, "openid offline_access").await;
+        let sql = format!(
+            "UPDATE {schema}.pending_authorizations SET data=jsonb_set(data,'{{expires_at}}',
+            to_jsonb((data->>'expires_at')::bigint-900)) WHERE id=$1"
+        );
+        let done = query(&sql).bind(&old.pending).execute(pool).await;
+        assert_eq!(done.unwrap().rows_affected(), 1);
+        let late = submit_password(&t, &old, "bob", PASSWORD).await;
+        assert!(late.status.is_client_error(), "{}", late.body);
+        assert_eq!(reader.status().unwrap().alarms, 0);
         screened::verify_scope(&t).await;
         let status = reader.status().unwrap();
         assert_eq!((status.refused, status.alarms), (4, 4));
@@ -345,6 +357,16 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
     if fail == Failure::DirectLocal {
         // Reproduce a user taking longer than the five-second evidence window.
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    }
+    let lockout = iams_core::policy::LockoutPolicy::default();
+    let somebody = iams_core::model::Browser::New;
+    let bob = t.store.user_by_username(t.tenant, "bob").await;
+    let bob = bob.unwrap().unwrap().id;
+    if direct {
+        // Somebody else is trying a password at this very moment.
+        let now = t.state.provider.clock.now();
+        let gate = t.store.reserve_login_attempt(bob, somebody, now, &lockout);
+        assert_eq!(gate.await.unwrap(), iams_core::LoginGate::Reserved);
     }
     let code = totp::code_at(&secret, t.state.provider.clock.now(), &Default::default());
     if fail == Failure::Login {
@@ -385,7 +407,10 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
                 .unwrap()
                 .unwrap();
             assert_eq!(user.attempts.failed_logins, 0);
-            assert_eq!(user.attempts.pending_attempts, 0);
+            // That of somebody else goes on counting until it is over.
+            assert_eq!(user.attempts.pending_attempts, 1);
+            let over = t.store.release_login_attempt(bob, somebody).await;
+            assert!(over.is_ok());
             if fail == Failure::DirectLocal {
                 iams_core::conformance::observed("pg-delayed-mfa");
             }
@@ -448,6 +473,10 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
                     Schedule::EndFamily
                 } else if n == 2 && fail == Failure::Revoke {
                     Schedule::RevokeWhileVoting
+                } else if n == 2 && fail == Failure::Refresh {
+                    Schedule::Busy
+                } else if n == 4 {
+                    Schedule::GuessWhileVoting
                 } else {
                     path(n)
                 });
@@ -553,7 +582,8 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         fail,
         Failure::Revoke | Failure::HoldBeforeSign | Failure::HoldBeforeWrite
     ));
-    assert_eq!(counts.denied, 1 - revoked - u64::from(replay));
+    let never_asked = u64::from(replay || fail == Failure::Refresh);
+    assert_eq!(counts.denied, 1 - revoked - never_asked);
     let endings = u64::from(matches!(fail, Failure::EndCode | Failure::EndRefresh));
     assert_eq!(
         counts.completed,
@@ -633,6 +663,10 @@ pub(super) async fn exercise(url: &str) {
         println!("PostgreSQL OIDC direct verifier passed on the local entry point");
         return;
     }
+    // One of these takes half a minute. Several can run at the same time, each on its own.
+    let only = std::env::args().nth(2);
+    let only = only.as_deref().and_then(|a| a.strip_prefix("--only="));
+    let wanted = |name: String| only.is_none_or(|o| o == name);
     for fail in [
         Failure::Refresh,
         Failure::Login,
@@ -649,12 +683,19 @@ pub(super) async fn exercise(url: &str) {
         Failure::LostClient,
         Failure::Reconcile,
     ] {
+        if !wanted(format!("{fail:?}")) {
+            continue;
+        }
         tokio::time::timeout(
             std::time::Duration::from_secs(75),
             scenario(url, &pool, fail),
         )
         .await
         .unwrap();
+    }
+    if let Some(only) = only {
+        println!("only {only}");
+        return pool.close().await;
     }
     super::supervised::exercise(url, &pool).await;
     pool.close().await;

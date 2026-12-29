@@ -5,6 +5,10 @@ use super::super::tests::{CALLBACK, Personal};
 use super::*;
 use iams_core::{RoleId, model::UserStatus};
 use iams_oidc::authority::{Possession, Sender, Shown, Typed, Wish};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 fn sender() -> Sender {
     Sender {
@@ -99,6 +103,8 @@ fn only_scoped_questions_reach_the_factor_verifier() {
     assert!(admits(request(CALLBACK)));
     assert!(!admits(request("https://other.example")));
     assert!(admits(Ask::Challenge {}));
+    // Somebody has asked for an application that doesn't exist.
+    assert!(admits(Ask::DecoyClient {}));
     let decoy = |secret| Ask::Decoy {
         secret,
         from: None,
@@ -106,7 +112,8 @@ fn only_scoped_questions_reach_the_factor_verifier() {
     };
     use iams_crypto::issued::Kind;
     assert!(admits(decoy(Kind::RefreshToken.generate())));
-    assert!(!admits(decoy(Kind::ClientSecret.generate())));
+    assert!(admits(decoy(Kind::ClientSecret.generate())));
+    assert!(!admits(decoy(Kind::ProvisioningToken.generate())));
     assert!(!admits(decoy("untyped".into())));
     assert!(admits(Ask::TypingKey {
         challenge: "challenge".into()
@@ -191,7 +198,7 @@ fn audit_reports_retain_only_a_fixed_action_and_outcome() {
     let log = AuditLog::new([7; 32], Box::<iams_audit::MemorySink>::default(), None);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| record(Wire::new(server).unwrap(), &c.plan, &log));
-        let channel = Channel::new(http).unwrap();
+        let channel = Channel::new(http, || panic!("it is not lost")).unwrap();
         for action in [
             "auth.password",
             "auth.mfa",
@@ -244,11 +251,18 @@ fn audit_reports_retain_only_a_fixed_action_and_outcome() {
 #[test]
 fn a_broken_verifier_channel_stays_closed_and_has_no_local_fallback() {
     let (http, server) = UnixStream::pair().unwrap();
-    let channel = Channel::new(http).unwrap();
+    let lost = Arc::new(AtomicUsize::new(0));
+    let count = lost.clone();
+    let channel = Channel::new(http, move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
     let mut remote = Wire::new(server).unwrap();
-    let busy = channel.0.lock().unwrap();
+    // Nobody waits for ever.
+    let busy = channel.line.lock();
     assert!(channel.ask(Ask::Challenge {}).is_err());
     drop(busy);
+    assert_eq!(lost.load(Ordering::Relaxed), 0);
     std::thread::scope(|scope| {
         let task = scope.spawn(move || {
             assert!(matches!(
@@ -265,6 +279,64 @@ fn a_broken_verifier_channel_stays_closed_and_has_no_local_fallback() {
         assert!(channel.ask(Ask::Challenge {}).is_err());
         task.join().unwrap();
     });
-    assert!(channel.0.lock().unwrap().is_none());
+    assert!(channel.line.lock().is_none());
     assert!(channel.ask(Ask::Challenge {}).is_err());
+    assert_eq!(lost.load(Ordering::Relaxed), 1);
+}
+
+fn typed(length: usize) -> Ask {
+    Ask::Stranger {
+        typed: "\"".repeat(length),
+    }
+}
+
+/// Everybody can type as much as they like.
+#[test]
+fn a_question_that_is_too_long_costs_nobody_the_line() {
+    let (http, server) = UnixStream::pair().unwrap();
+    let channel = Channel::new(http, || panic!("it is not lost")).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut remote = Wire::new(server).unwrap();
+            while let Some(asked) = remote.accept::<Ask>(MAX).unwrap() {
+                assert!(matches!(asked, Ask::Stranger { typed } if typed.len() == 30_000));
+                let reply = Ok::<_, Refusal>(Reply::Stranger("somebody".into()));
+                remote.send(&reply, MAX).unwrap();
+            }
+        });
+        for length in [33_000, 30_000, 1 << 20, 30_000] {
+            assert_eq!(channel.ask(typed(length)).is_ok(), length == 30_000);
+        }
+        drop(channel);
+    });
+}
+
+/// Two people sign in, or two tabs renew their tokens, at the same moment.
+#[test]
+fn whoever_asks_second_waits_for_the_answer_to_the_first() {
+    let (http, server) = UnixStream::pair().unwrap();
+    let channel = Channel::new(http, || panic!("it is not lost")).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut remote = Wire::new(server).unwrap();
+            while let Some(Ask::Stranger { typed }) = remote.accept(MAX).unwrap() {
+                std::thread::sleep(Duration::from_millis(50));
+                let reply = Ok::<_, Refusal>(Reply::Stranger(typed.len().to_string()));
+                remote.send(&reply, MAX).unwrap();
+            }
+        });
+        std::thread::scope(|all| {
+            for length in 1..=4 {
+                let channel = &channel;
+                all.spawn(move || {
+                    let answer = channel.ask(typed(length));
+                    let Ok(Reply::Stranger(name)) = answer else {
+                        panic!("{answer:?}")
+                    };
+                    assert_eq!(name, length.to_string());
+                });
+            }
+        });
+        drop(channel);
+    });
 }

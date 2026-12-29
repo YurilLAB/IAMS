@@ -60,6 +60,8 @@ impl FromRequestParts<Shared> for Who {
 
     async fn from_request_parts(parts: &mut Parts, s: &Shared) -> Result<Self, Self::Rejection> {
         let ClientIp(ip) = ClientIp::from_request_parts(parts, s).await?;
+        // They may be from another service on the same computer: cookies don't tell ports apart.
+        let from_before = |name| cookie(&parts.headers, name).filter(|_| s.knows_browsers);
         Ok(Self(Visitor {
             ip,
             user_agent: parts
@@ -67,9 +69,9 @@ impl FromRequestParts<Shared> for Who {
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.chars().take(512).collect()),
-            device: cookie(&parts.headers, s.device_cookie_name()),
-            session: cookie(&parts.headers, s.session_cookie_name()),
-            here: cookie(&parts.headers, s.here_cookie_name()),
+            device: from_before(s.device_cookie_name()),
+            session: from_before(s.session_cookie_name()),
+            here: from_before(s.here_cookie_name()),
             managed: parts.extensions.get::<IsManaged>().is_some(),
         }))
     }

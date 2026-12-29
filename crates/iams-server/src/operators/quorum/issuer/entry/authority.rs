@@ -1,12 +1,23 @@
 //! Two independent streams. One accepts only the login questions below.
 //! The other can append a small set of observations from the HTTP side.
 use super::*;
+use crate::operators::quorum::wire::Frame;
 use iams_audit::{AuditError, AuditLog, Event, Outcome, Record, Recorder};
 use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Which};
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
-use std::sync::Mutex;
+use std::time::Duration;
 
-pub(super) struct Channel(Mutex<Option<Wire>>);
+/// Others may be asking at the same moment. With the time for an answer, this is less than a
+/// request may take.
+const TURN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+pub(super) struct Channel {
+    line: Mutex<Option<Wire>>,
+    /// To be told when the line is of no use any more. Whoever went on without it would use up
+    /// codes and refresh tokens for nothing.
+    lost: Box<dyn Fn() + Send + Sync>,
+}
 
 impl std::fmt::Debug for Channel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -15,8 +26,14 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
-    pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
-        Ok(Self(Mutex::new(Some(Wire::new(socket)?))))
+    pub(super) fn new(
+        socket: UnixStream,
+        lost: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            line: Mutex::new(Some(Wire::new(socket)?)),
+            lost: Box::new(lost),
+        })
     }
 
     fn exchange<T: Serialize + DeserializeOwned>(
@@ -24,13 +41,21 @@ impl Channel {
         question: &impl Serialize,
         limit: usize,
     ) -> io::Result<T> {
+        // Anybody can type something that is too long. That costs them their own request, and
+        // nobody else the line.
+        let question = Frame::new(question, limit)?;
         // At most one in flight per socket. A timed-out answer can never
         // be mistaken for the next reply, even if the first task exits.
-        let mut slot = self.0.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut slot = self
+            .line
+            .try_lock_for(TURN)
+            .ok_or(io::ErrorKind::WouldBlock)?;
         let mut line = slot.take().ok_or_else(invalid)?;
         line.execution();
-        line.send(question, limit)?;
-        let result = line.receive(MAX)?;
+        let result = line
+            .pass_on(&question)
+            .and_then(|()| line.receive(MAX))
+            .inspect_err(|_| (self.lost)())?;
         *slot = Some(line);
         Ok(result)
     }
@@ -84,6 +109,9 @@ fn allowed(view: &Issuance, q: &Ask) -> bool {
                     .policy
                     .request(redirect_uri, requested, code_challenge, flow)
         }
+        // Whether somebody has asked for the application that is a decoy. That is for every
+        // name that doesn't exist.
+        Ask::DecoyClient {} => true,
         Ask::Challenge { .. } | Ask::TypingKey { .. } | Ask::Stranger { .. } => true,
         Ask::Password {
             user,
@@ -105,7 +133,10 @@ fn allowed(view: &Issuance, q: &Ask) -> bool {
         Ask::ClientSecret { client, .. } => view.client(client),
         Ask::Decoy { secret, .. } => matches!(
             iams_crypto::issued::carried(secret),
-            Some((iams_crypto::issued::Kind::RefreshToken, _))
+            Some((
+                iams_crypto::issued::Kind::RefreshToken | iams_crypto::issued::Kind::ClientSecret,
+                _
+            ))
         ),
         Ask::Redeem {
             user,
@@ -140,6 +171,7 @@ pub(super) fn answer(
     plan: &Plan,
     view: &Issuance,
     verifier: &LocalAuthority,
+    can_go_on: impl Fn() -> bool,
 ) -> io::Result<()> {
     while let Some(question) = line.accept::<Ask>(MAX)? {
         if !plan.live() {
@@ -159,6 +191,11 @@ pub(super) fn answer(
             return Err(invalid());
         }
         line.send(&reply, MAX)?;
+        // Without the orderer or the voters, all that is left is to refuse, and every refusal
+        // uses up a code or a refresh token.
+        if !can_go_on() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
     }
     Ok(())
 }

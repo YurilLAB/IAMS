@@ -46,7 +46,11 @@ impl Browser {
             }
             req.send(form.as_bytes())
         } else {
-            self.http.get(&url).call()
+            let mut req = self.http.get(&url);
+            if let Some(cookie) = cookie {
+                req = req.header("Cookie", cookie);
+            }
+            req.call()
         }
         .unwrap();
         let (parts, body) = response.into_parts();
@@ -136,10 +140,17 @@ impl Browser {
             ("code_challenge", &pkce_s256(&verifier)),
             ("code_challenge_method", "S256"),
         ]);
-        let first = self.request(&format!("/authorize?{query}"), None, None);
+        // A browser sends all that it has, also from another service on the same computer.
+        let old = ["device", "session", "here"].map(|name| {
+            let value = random::token();
+            format!("iams_{name}={value}")
+        });
+        let old = old.join("; ");
+        let first = self.request(&format!("/authorize?{query}"), None, Some(&old));
         assert_eq!(first.status, StatusCode::OK, "authorize");
         assert!(!first.header(header::CONTENT_SECURITY_POLICY).is_empty());
-        let cookie = flow_cookie(&first);
+        assert_eq!(first.headers.get_all(header::SET_COOKIE).iter().count(), 1);
+        let cookie = format!("{old}; {}", flow_cookie(&first));
         let pending = hidden_pending(&first.body);
         let form_post =
             |path, pairs: &[(&str, &str)]| self.request(path, Some(form(pairs)), Some(&cookie));
@@ -158,6 +169,57 @@ impl Browser {
             verifier,
         )
     }
+    /// What anybody can send who has found the address. None of it is a reason for an alarm,
+    /// and everybody else can go on.
+    fn strangers(&self) {
+        let other = self.request("/authorize?client_id=unknown", None, None);
+        assert_eq!(other.status, StatusCode::BAD_REQUEST, "{}", other.body);
+        assert!(other.body.contains("Unknown application."));
+        let long = |n: usize| {
+            let form = form(&[
+                ("pending", "x"),
+                ("username", &"\"".repeat(n)),
+                ("password", "x"),
+            ]);
+            // It may hang up before it has read all of that.
+            let url = format!("{}/login", self.issuer);
+            let sent = self
+                .http
+                .post(&url)
+                .content_type("application/x-www-form-urlencoded");
+            sent.send(form.as_bytes()).map(|r| r.status())
+        };
+        let refused = long(33_000);
+        assert!(refused.is_err() || refused.is_ok_and(|s| s == StatusCode::PAYLOAD_TOO_LARGE));
+        assert!(long(2_000).unwrap().is_client_error());
+        // The secret of another application, by mistake.
+        let secret = iams_crypto::issued::Kind::ClientSecret.generate();
+        let url = format!("{}/token", self.issuer);
+        let proof = self.device.proof("POST", &url, None, SystemClock.now());
+        for (proof, error) in [
+            (Some(proof), "invalid_client"),
+            (None, "invalid_dpop_proof"),
+        ] {
+            let mut req = self
+                .http
+                .post(&url)
+                .header("Content-Type", "application/x-www-form-urlencoded");
+            if let Some(proof) = proof {
+                req = req.header("DPoP", proof);
+            }
+            let form = form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "x"),
+                ("client_id", "portal"),
+                ("client_secret", &secret),
+            ]);
+            let answer = req.send(form.as_bytes()).unwrap();
+            assert!(answer.status().is_client_error());
+            let body = answer.into_body().read_to_string().unwrap();
+            assert!(body.contains(error), "{body}");
+        }
+    }
+
     fn token(&self, body: &[(&str, &str)]) -> Resp {
         self.request("/token", Some(form(body)), None)
     }
@@ -253,7 +315,19 @@ impl Browser {
         let refresh = self.verified(&pair);
         let change =
             |token: &str| self.token(&[("grant_type", "refresh_token"), ("refresh_token", token)]);
-        let rotated = change(&refresh);
+        // Others want something at the same moment.
+        let rotated = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let unknown = self.token(&[
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", "unknown-refresh"),
+                    ]);
+                    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+                });
+            }
+            change(&refresh)
+        });
         let next = self.verified(&rotated);
         assert!(refresh != next);
         voters.reachable(2);
@@ -271,6 +345,14 @@ impl Browser {
         let replay = change(&same_series);
         assert!(!replay.status.is_success());
         assert!(!replay.body.contains("access_token") && !replay.body.contains("refresh_token"));
+        // The code once more.
+        let replay = self.token(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", &verifier),
+        ]);
+        assert!(!replay.status.is_success() && !replay.body.contains("access_token"));
         let mut protected = vec![code, refresh, next, unknown, same_series];
         for p in [pair, rotated] {
             for name in ["access_token", "id_token"] {
@@ -430,23 +512,41 @@ async fn scenario(url: &str, pool: &PgPool, split: bool, approve: bool) {
         subject: account.id,
     };
     drop(prior);
+    let mut workers = vec![holds.pid(), child.id()];
+    workers.extend(reader.processes());
+    workers.extend(writer.processes());
     let (end, protected, mut writer) = tokio::task::spawn_blocking(move || {
         let mut service = verifier
             .start(binary, &config, &plan, &mut monitor, links)
             .unwrap();
         let [a, b] = service.processes();
         assert_ne!(a, b);
+        // Whoever stops the service this way stops everything at once. What has begun has to be
+        // finished first, in order.
+        let everybody = [workers.as_slice(), &[a, b]].concat();
+        for pid in everybody {
+            use rustix::process::{Pid, Signal, kill_process};
+            let pid = Pid::from_raw(pid.cast_signed()).unwrap();
+            for signal in [Signal::TERM, Signal::INT, Signal::HUP] {
+                kill_process(pid, signal).unwrap();
+            }
+        }
+        browser.strangers();
         let protected = browser.exercise(&secret, &voters, approve);
         let status = monitor.status().unwrap();
         assert_eq!(status.prepared, if approve { 4 } else { 1 });
         assert_eq!(status.released, if approve { 3 } else { 0 });
-        let end = service.checkpoint().unwrap();
+        let before = service.checkpoint().unwrap();
+        // Something else happens after that.
+        browser.strangers();
         assert_eq!(
             writer.status().unwrap().accepted,
             if approve { 3 } else { 0 }
         );
-        service.stop().unwrap();
-        (end, protected, writer)
+        let stopped = service.stop().unwrap();
+        assert!(stopped.is_clean);
+        assert_ne!(stopped.audit_head, before);
+        (stopped.audit_head, protected, writer)
     })
     .await
     .unwrap();
@@ -469,6 +569,10 @@ async fn scenario(url: &str, pool: &PgPool, split: bool, approve: bool) {
     assert_eq!(verified.unfinished, 0);
     assert_eq!(Outline::of(&log).end(), end);
     assert!(log.len() > history.len());
+    let new = &log[history.len()..];
+    assert!(!new.iter().any(|r| r.details.contains_key("tried_to")));
+    let replays = new.iter().filter(|r| r.action == "http.oauth.code_replay");
+    assert_eq!(replays.count(), usize::from(approve));
     assert!(Prepared::new(binary, &audit, enrollment, &keys).is_err());
     let text = std::fs::read_to_string(&audit).unwrap();
     assert!(!text.contains(PASSWORD) && protected.iter().all(|secret| !text.contains(secret)));
@@ -482,8 +586,15 @@ async fn scenario(url: &str, pool: &PgPool, split: bool, approve: bool) {
 }
 
 pub(super) async fn exercise(url: &str, pool: &PgPool) {
+    // All of them, or only some, to have several running at the same time.
+    let only = |i, name: &str| std::env::args().nth(i).is_none_or(|a| a == name);
     for split in [false, true] {
         for approve in [false, true] {
+            if !only(3, if split { "split" } else { "local" })
+                || !only(4, if approve { "yes" } else { "no" })
+            {
+                continue;
+            }
             tokio::time::timeout(Duration::from_secs(90), scenario(url, pool, split, approve))
                 .await
                 .unwrap();

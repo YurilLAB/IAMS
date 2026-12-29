@@ -23,7 +23,8 @@ impl Reader {
         let last = cfg.step_at(now.saturating_add(5)) + cfg.skew_steps;
         if !(first..=last).contains(&step)
             || new.last_used_step <= old.last_used_step
-            || before.attempts.pending_attempts != 1
+            // Others may be trying at the same moment, which must not keep the owner out.
+            || before.attempts.pending_attempts == 0
             || before.attempts.pending_since.is_none_or(|since| {
                 since > after.updated_at
                     || after.updated_at - since > iams_core::model::PENDING_ATTEMPT_TTL
@@ -102,6 +103,10 @@ impl Policy {
                 }
                 _ => false,
             }
+    }
+    /// The same, a moment before it was over.
+    pub(super) fn was_pending(&self, p: &PendingAuthorization) -> bool {
+        self.pending(p, p.expires_at.saturating_sub(1))
     }
     pub(super) fn attempt(&self, name: &str, json: &[u8], now: u64) -> bool {
         let fresh = |at: u64| at.abs_diff(now) <= 5;
