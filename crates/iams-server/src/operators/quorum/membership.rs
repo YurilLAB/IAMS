@@ -38,6 +38,7 @@ impl Transition {
             bytes.extend(d.roster);
             bytes.extend(d.policy);
             bytes.extend(d.executor);
+            bytes.extend(d.ordering);
         }
         bytes
     }
@@ -106,6 +107,7 @@ impl Certificate {
                     && old.cluster == t.to.cluster
                     && old.policy == t.to.policy
                     && old.executor == t.to.executor
+                    && old.ordering == t.to.ordering
                     && old.roster != t.to.roster
                     && roster(recorded).is_some_and(|before| {
                         before.digest() == old.roster && before.approves(ballot, &self.old, now)
@@ -139,6 +141,7 @@ mod tests {
             roster: roster(&old).unwrap().digest(),
             policy: [2; 32],
             executor: [3; 32],
+            ordering: [4; 32],
         };
         let two = Domain {
             epoch: 2,

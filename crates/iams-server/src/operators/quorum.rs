@@ -3,6 +3,7 @@
 pub mod collect;
 mod evidence;
 pub mod membership;
+pub mod receipt;
 pub use evidence::Access;
 
 use super::{MOST_OPERATORS, Operators};
@@ -92,6 +93,8 @@ pub struct Domain {
     pub roster: Digest,
     pub policy: Digest,
     pub executor: Digest,
+    /// The independently pinned orderer’s Ed25519 verification key.
+    pub ordering: [u8; 32],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -128,6 +131,7 @@ impl Proposal {
             &g.evidence,
             &self.issued.to_be_bytes(),
             &self.expires.to_be_bytes(),
+            &d.ordering,
         ]
         .concat()
     }
@@ -213,6 +217,23 @@ impl View {
     pub fn permits(&self, r: &Request, votes: &[Vote], now: u64) -> bool {
         self.accepts(r, now) && self.roster.approves(r.proposal.ballot(), votes, now)
     }
+    /// Recheck the orderer's committed selection as well as the proposal at
+    /// the signing boundary. Never use the coordinator's view as trusted state.
+    pub fn release(
+        &self,
+        r: &Request,
+        votes: &[Vote],
+        now: u64,
+        user: &User,
+        role: &Role,
+        reservation: &receipt::Receipt,
+    ) -> Option<User> {
+        if !reservation.reserved(&self.domain, &r.proposal, now) {
+            return None;
+        }
+        self.apply(r, votes, now, user, role)
+    }
+
     /// Called separately at ordering and at release against freshly read state.
     pub fn apply(
         &self,
@@ -329,6 +350,7 @@ mod tests {
                 roster: [3; 32],
                 policy: [4; 32],
                 executor: [5; 32],
+                ordering: [18; 32],
             },
             id: [6; 16],
             grant: Grant {
@@ -353,7 +375,7 @@ mod tests {
         // Independently construct the wire vector without a struct serializer.
         let mut expected = b"iams role grant v1\0".to_vec();
         for (i, n) in [
-            16, 8, 32, 32, 32, 16, 16, 16, 16, 16, 32, 8, 32, 32, 32, 8, 8,
+            16, 8, 32, 32, 32, 16, 16, 16, 16, 16, 32, 8, 32, 32, 32, 8, 8, 32,
         ]
         .into_iter()
         .enumerate()
@@ -368,7 +390,7 @@ mod tests {
         assert_eq!(p.bytes(), expected);
         let key = KeeperSecret::generate();
         let vote = p.ballot().sign(&key, true);
-        let mutations: [fn(&mut Proposal); 17] = [
+        let mutations: [fn(&mut Proposal); 18] = [
             |p| p.domain.cluster[0] ^= 1,
             |p| p.domain.epoch += 1,
             |p| p.domain.roster[0] ^= 1,
@@ -386,6 +408,7 @@ mod tests {
             |p| p.grant.evidence[0] ^= 1,
             |p| p.issued -= 1,
             |p| p.expires += 1,
+            |p| p.domain.ordering[0] ^= 1,
         ];
         for mutate in mutations {
             let mut altered = p.clone();
@@ -394,6 +417,34 @@ mod tests {
             copy.ballot = altered.ballot();
             assert!(!copy.authentic(&key.public()));
         }
+    }
+
+    #[test]
+    fn the_orderer_binds_reservation_and_outcome_separately() {
+        use super::receipt::Receipt;
+        use iams_core::model::Card;
+        use iams_crypto::{Algorithm, SigningKey};
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let mut p = vector();
+        p.domain.ordering = key.verifying_key().to_bytes().try_into().unwrap();
+        let reservation = Receipt::attest(&key, &p, 16, None).unwrap();
+        assert!(reservation.reserved(&p.domain, &p, 16));
+        assert!(!reservation.reserved(&p.domain, &p, 17));
+        assert!(!reservation.reserved(&p.domain, &p, 15));
+        let mut card = Card::default();
+        let outcome = Receipt::attest(&key, &p, 16, Some(&card)).unwrap();
+        assert!(outcome.completed(&p.domain, &p, &card));
+        assert!(!outcome.reserved(&p.domain, &p, 16));
+        assert!(!reservation.completed(&p.domain, &p, &card));
+        card.serial += 1;
+        assert!(!outcome.completed(&p.domain, &p, &card));
+        let mut forged = outcome;
+        forged.card = None;
+        assert!(!forged.reserved(&p.domain, &p, 16));
+        p.id[0] ^= 1;
+        assert!(!reservation.reserved(&p.domain, &p, 16));
+        p.domain.ordering = [0; 32];
+        assert!(Receipt::attest(&key, &p, 16, None).is_none());
     }
 
     #[test]

@@ -1,57 +1,34 @@
 //! Disposable PostgreSQL ordering and signer fixture. Never migrate a live
 //! IAMS database here. Only the test schema has this receipt table.
+use super::signer::Signer;
 use super::*;
-use iams_core::{
-    Store,
-    model::{Card, Tenant},
-};
-use iams_crypto::SigningKey;
-use iams_oidc::authority::records::{Record, is_genuine};
+use iams_core::{Store, model::Tenant};
+use iams_oidc::authority::records::is_genuine;
 use iams_server::errands;
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use sqlx_core::{error::Error, query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
 use std::sync::Arc;
 
-struct Signer(SigningKey);
-impl Signer {
-    fn issue(
-        &self,
-        view: &View,
-        r: &Request,
-        votes: &[Vote],
-        user: &User,
-        role: &Role,
-    ) -> Option<User> {
-        let now = SystemClock.now();
-        let mut next = view.apply(r, votes, now, user, role)?;
-        let serial = user.card.serial.checked_add(1)?.max(now);
-        let signature = b64::encode(self.0.try_sign(&next.message(serial)).ok()?);
-        next.card = Card {
-            serial,
-            signature,
-            mark: None,
-        };
-        Some(next)
-    }
-}
-
 struct Order {
     pool: PgPool,
     schema: String,
     signer: Signer,
+    key: iams_crypto::SigningKey,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
+    Reserved,
     Denied,
     Committed,
     Recorded,
 }
 impl Order {
     async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
-        for _ in 0..4 {
+        for _ in 0..6 {
             match self.attempt(view, r, votes).await {
+                Ok(Outcome::Reserved) => continue,
                 Ok(outcome) => return outcome,
                 Err(e)
                     if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001") =>
@@ -83,16 +60,23 @@ impl Order {
         }
         let id = p.id.as_slice();
         let digest = p.ballot().digest;
-        if let Some(row) = query("SELECT digest FROM receipts WHERE id=$1")
+        let stored = query("SELECT digest,completion FROM receipts WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await?
-        {
-            return Ok(if row.try_get::<Vec<u8>, _>("digest")? == digest {
-                Outcome::Recorded
-            } else {
-                Outcome::Denied
-            });
+            .await?;
+        if let Some(row) = &stored {
+            if row.try_get::<Vec<u8>, _>("digest")? != digest {
+                return Ok(Outcome::Denied);
+            }
+            if let Some(completion) = row.try_get::<Option<Json<Receipt>>, _>("completion")? {
+                return Ok(
+                    if completion.0.card.is_some() && completion.0.authentic(&p.domain, p) {
+                        Outcome::Recorded
+                    } else {
+                        Outcome::Denied
+                    },
+                );
+            }
         }
         let target = p.grant.target.0;
         let row = query("SELECT data,version FROM users WHERE id=$1 AND tenant_id=$2 FOR UPDATE")
@@ -110,26 +94,54 @@ impl Order {
             .await?
             .try_get::<Json<Role>, _>("data")?
             .0;
-        if view
-            .apply(r, votes, SystemClock.now(), &user, &role)
-            .is_none()
-        {
-            return Ok(Outcome::Denied);
-        }
-        let reserved=query("INSERT INTO receipts(id,digest,target,revision,votes) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-            .bind(id).bind(digest.as_slice()).bind(target).bind(revision).bind(Json(votes)).execute(&mut *tx).await?;
-        if reserved.rows_affected() != 1 {
-            return Ok(Outcome::Denied);
-        }
-        // No bytes leave this transaction before COMMIT succeeds.
-        let Some(next) = self.signer.issue(view, r, votes, &user, &role) else {
+        let Some(mut next) = view.apply(r, votes, SystemClock.now(), &user, &role) else {
             return Ok(Outcome::Denied);
         };
+        if stored.is_none() {
+            let reserved = query(
+                "INSERT INTO receipts(id,digest,target,revision,votes)
+                 VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(digest.as_slice())
+            .bind(target)
+            .bind(revision)
+            .bind(Json(votes))
+            .execute(&mut *tx)
+            .await?;
+            if reserved.rows_affected() != 1 {
+                return Ok(Outcome::Denied);
+            }
+            tx.commit().await?;
+            return Ok(Outcome::Reserved);
+        }
+        // The trusted orderer sends only a committed, still-current work
+        // item. The separate signer independently derives the same record.
+        let Some(reservation) = Receipt::attest(&self.key, p, SystemClock.now(), None) else {
+            return Ok(Outcome::Denied);
+        };
+        let Some(card) = self.signer.issue(r, votes, &reservation) else {
+            return Ok(Outcome::Denied);
+        };
+        next.card = card;
+        if !is_genuine(&self.signer.public, &next) {
+            return Ok(Outcome::Denied);
+        }
         let result=query("UPDATE users SET data=$1,version=version+1 WHERE id=$2 AND version=$3 AND clock_timestamp()<to_timestamp($4)")
             .bind(Json(&next)).bind(target).bind(revision).bind(p.expires as f64).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Ok(Outcome::Denied);
         }
+        let Some(completion) = Receipt::attest(&self.key, p, SystemClock.now(), Some(&next.card))
+        else {
+            return Ok(Outcome::Denied);
+        };
+        query("UPDATE receipts SET reservation=$2,completion=$3 WHERE id=$1")
+            .bind(id)
+            .bind(Json(reservation))
+            .bind(Json(completion))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(Outcome::Committed)
     }
@@ -251,7 +263,15 @@ async fn screened(
     outcome
 }
 
-pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[KeeperSecret; 5]) {
+pub(super) async fn exercise(
+    url: &str,
+    site: &Site,
+    votes: &[Vote],
+    keys: &[KeeperSecret; 5],
+    signer: Signer,
+    access: Access,
+    key: iams_crypto::SigningKey,
+) {
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
     let opts = PostgresOptions {
         schema: Some(schema.clone()),
@@ -271,7 +291,7 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
     store.create_tenant(tenant).await.unwrap();
     store.create_user(site.user.clone()).await.unwrap();
     store.create_role(site.role.clone()).await.unwrap();
-    query(&format!("CREATE TABLE {schema}.receipts(id bytea PRIMARY KEY,digest bytea NOT NULL,target uuid NOT NULL,revision bigint NOT NULL,votes jsonb NOT NULL,UNIQUE(target,revision))")).execute(&pool).await.unwrap();
+    query(&format!("CREATE TABLE {schema}.receipts(id bytea PRIMARY KEY,digest bytea NOT NULL,target uuid NOT NULL,revision bigint NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,UNIQUE(target,revision))")).execute(&pool).await.unwrap();
     query(&format!(
         "CREATE TABLE {schema}.fence(active boolean PRIMARY KEY,domain jsonb NOT NULL)"
     ))
@@ -286,7 +306,8 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
     let order = Arc::new(Order {
         pool,
         schema: schema.clone(),
-        signer: Signer(SigningKey::generate(Algorithm::EdDSA)),
+        signer,
+        key,
     });
     let count = || async {
         query(&format!("SELECT count(*) AS n FROM {schema}.receipts"))
@@ -295,12 +316,6 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
             .unwrap()
             .get::<i64, _>("n")
     };
-    assert!(
-        order
-            .signer
-            .issue(view, r, &votes[..2], &site.user, &site.role)
-            .is_none()
-    );
     for split in [false, true] {
         assert_eq!(
             screened(split, &order, view, r, &votes[..2], &site.user).await,
@@ -311,12 +326,8 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
     assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), site.user);
     // Simulate a double-voting intersection. Both bundles are valid.
     let mut rival = r.clone();
-    let mut second = site.role.clone();
-    second.id = RoleId::generate();
-    second.name = "auditor".into();
+    let second = access.role.clone();
     store.create_role(second.clone()).await.unwrap();
-    let mut access = site.access.clone();
-    access.role = second.clone();
     rival.proposal.grant =
         Grant::derive(p.grant.actor, &site.user, &second, access.digest().unwrap())
             .unwrap()
@@ -359,7 +370,22 @@ pub(super) async fn exercise(url: &str, site: &Site, votes: &[Vote], keys: &[Kee
         current.has_role(second.id, SystemClock.now())
     );
     assert_eq!(current.roles.len(), 1);
-    assert!(is_genuine(order.signer.0.verifying_key(), &current));
+    let receipt = query(&format!(
+        "SELECT reservation,completion FROM {schema}.receipts"
+    ))
+    .fetch_one(&order.pool)
+    .await
+    .unwrap();
+    let selected = receipt.get::<Json<Receipt>, _>("reservation").0;
+    let confirmed = receipt.get::<Json<Receipt>, _>("completion").0;
+    let first = order.signer.issue(r, &votes[2..], &selected);
+    let competing = order.signer.issue(&rival, &other, &selected);
+    let winner = if first.is_some() { p } else { &rival.proposal };
+    assert!(confirmed.completed(&p.domain, winner, &current.card));
+    assert!(order.signer.issue(r, votes, &confirmed).is_none());
+    assert_ne!(first.is_some(), competing.is_some());
+    assert_eq!(first.or(competing).unwrap(), current.card);
+    assert!(is_genuine(&order.signer.public, &current));
     query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&order.pool)
         .await

@@ -1,0 +1,113 @@
+//! Disposable signing process. Only the verification key leaves this process.
+//! It pins one before-state and a fixed set of authorized alternatives at
+//! startup. The runtime protocol cannot provide keys, messages or user records.
+use super::*;
+use iams_core::model::Card;
+use iams_crypto::{SigningKey, VerifyingKey};
+use iams_oidc::authority::records::Record;
+use std::sync::Mutex;
+
+pub(super) fn run() {
+    let _protection = iams_server::harden::protect_memory();
+    let mut line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
+    assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
+    let key = SigningKey::generate(Algorithm::EdDSA);
+    send(&mut line, &key.verifying_key().to_bytes()).unwrap();
+    let (domain, user, ops, accesses, until): (Domain, User, Operators, Vec<Access>, u64) =
+        receive(&mut io::stdin()).unwrap();
+    assert_eq!(domain.executor, sha256(key.verifying_key().to_bytes()));
+    let views = accesses
+        .into_iter()
+        .map(|access| {
+            let role = access.role.clone();
+            let (grant, _) =
+                Grant::derive(access.actor, &user, &role, access.digest().unwrap()).unwrap();
+            (
+                View::new(domain.clone(), grant, ops.clone(), access, until).unwrap(),
+                role,
+            )
+        })
+        .collect::<Vec<_>>();
+    // PostgreSQL owns the durable resource-version reservation. Refuse
+    // even a second valid bundle for this one snapshot in this process.
+    let mut issued: Option<([u8; 32], Card)> = None;
+    while let Ok((request, votes, receipt)) = receive::<(Request, Vec<Vote>, Receipt)>(&mut line) {
+        let now = SystemClock.now();
+        let next = views
+            .iter()
+            .find_map(|(view, role)| view.release(&request, &votes, now, &user, role, &receipt));
+        let card = next.and_then(|next| {
+            let digest = request.proposal.ballot().digest;
+            if let Some((previous, card)) = &issued {
+                return (*previous == digest).then(|| card.clone());
+            }
+            let serial = user.card.serial.checked_add(1)?.max(now);
+            let signature = b64::encode(key.try_sign(&next.message(serial)).ok()?);
+            let signed = Card {
+                serial,
+                signature,
+                mark: None,
+            };
+            issued = Some((digest, signed.clone()));
+            Some(signed)
+        });
+        send(&mut line, &card).unwrap();
+    }
+}
+
+pub(super) struct Signer {
+    child: Child,
+    line: Mutex<UnixStream>,
+    pub public: VerifyingKey,
+}
+impl Signer {
+    pub fn start() -> Self {
+        let (mut line, other) = UnixStream::pair().unwrap();
+        line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        line.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--signer")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(OwnedFd::from(other))
+            .spawn()
+            .unwrap();
+        let bytes: Vec<u8> = receive(&mut line).unwrap();
+        let public = VerifyingKey::from_bytes(Algorithm::EdDSA, &bytes).unwrap();
+        Self {
+            child,
+            line: Mutex::new(line),
+            public,
+        }
+    }
+    pub fn provision(&mut self, site: &Site, other: &Access) {
+        send(
+            &mut self.child.stdin.take().unwrap(),
+            &(
+                &site.request.proposal.domain,
+                &site.user,
+                &site.ops,
+                [&site.access, other],
+                site.until,
+            ),
+        )
+        .unwrap();
+    }
+    pub fn issue(&self, r: &Request, votes: &[Vote], receipt: &Receipt) -> Option<Card> {
+        let mut line = self.line.lock().unwrap();
+        send(&mut *line, &(r, votes, receipt)).unwrap();
+        receive(&mut *line).unwrap()
+    }
+}
+impl Drop for Signer {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self
+            .line
+            .get_mut()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both);
+        let _ = self.child.wait();
+    }
+}

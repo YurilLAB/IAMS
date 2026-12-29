@@ -159,8 +159,8 @@ independently administered hosts, for example in zones of two, two and one.
 Use per-host protected provisioning, a bounded mutually authenticated pinned
 relay and no network on the private process. Keep the master key, signing keys,
 raw factors and database credentials off voting-only hosts. The fixture uses
-local voter sockets, holds all disposable secrets in the parent and trusts the
-parent for the MFA, session, role and delegation snapshot. Each voter checks
+local voter sockets. The test parent generates disposable voter, orderer and
+operator keys. It is trusted for the MFA, session, role and delegation snapshot. Each voter checks
 the projected tenant, scope and permissions, and verifies a separate device
 proof with an exact `iams_change` and a proposal digest as its identifier.
 This test convention is not a new requirement for OIDC clients. Production
@@ -168,6 +168,18 @@ still needs authenticated current snapshot and revocation sources. The role
 fixture uses the real scanner and TLS relay after admission, with an isolated
 test endpoint and signer. The normal HTTP administrator route does not consult
 the fixture. The isolated sign-in tests separately cover real session startup.
+
+The PostgreSQL test orders one revision in a disposable schema. A serializable
+transaction first commits a unique reservation. A second transaction rechecks
+the fence, user, role, evidence and votes. The test orderer signs a reservation
+for the selected proposal. A confined child generates its own Ed25519 record
+key, verifies that reservation, independently repeats the checks against its
+pinned snapshot and signs only the derived record. Its verification key is
+public. A separate signed completion receipt binds the resulting card and is
+committed with the conditional update. Replaying that receipt as a reservation
+fails. The fixture has no production migration, crash-safe signer restoration,
+abandoned reservation recovery or independently operated checkpoint service.
+The disposable orderer is a trusted component inside the test harness.
 
 Before enabling, enforce a single authority for the current epoch and deny
 old binaries and direct database writers. Require the external signer to check
@@ -181,7 +193,7 @@ approval plus quorum. There is no implemented production transition command.
 ### Recovery rules for the intended deployment
 
 - For replacement, drain proposals and verify one statement binding both sets,
-  the next consecutive epoch, cluster and unchanged policy and executor. Require
+  the next consecutive epoch, cluster and unchanged policy, orderer and executor. Require
   the recorded operator threshold plus three old and three new signatures.
   Commit the new epoch atomically and fence previous signers, writers and stale
   proposals before resuming. The certificate checker alone cannot do this.

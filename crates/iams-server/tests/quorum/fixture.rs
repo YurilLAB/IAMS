@@ -1,6 +1,7 @@
 use iams_crypto::{Algorithm, b64, dpop::testing::App};
-use iams_server::operators::quorum::Access;
+use iams_server::operators::quorum::{Access, receipt::Receipt};
 mod ordering;
+mod signer;
 use iams_core::{
     Clock, RoleId, SystemClock, TenantId, UserId,
     model::{Role, User},
@@ -136,7 +137,7 @@ struct Site {
     until: u64,
 }
 impl Site {
-    fn new(keys: &[KeeperSecret; 5]) -> Self {
+    fn new(keys: &[KeeperSecret; 5], executor: [u8; 32], ordering: [u8; 32]) -> Self {
         let operator = OperatorSecret::generate();
         let public = keys.each_ref().map(KeeperSecret::public);
         let ops: Operators = serde_json::from_value(serde_json::json!({
@@ -178,7 +179,8 @@ impl Site {
             epoch: 1,
             roster: Roster::new(public).unwrap().digest(),
             policy: sha256(b"synthetic single grant"),
-            executor: sha256(b"isolated test executor"),
+            executor,
+            ordering,
         };
         let until = now + 60;
         let view = View::new(
@@ -286,12 +288,25 @@ async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
 }
 
 pub fn run() {
+    if std::env::args().nth(1).as_deref() == Some("--signer") {
+        return signer::run();
+    }
     if std::env::args().nth(1).as_deref() == Some("--voter") {
         return worker(Path::new(&std::env::args_os().nth(2).unwrap()));
     }
     let dir = tempfile::tempdir().unwrap();
     let keys = std::array::from_fn(|_| KeeperSecret::generate());
-    let site = Site::new(&keys);
+    let mut signer = signer::Signer::start();
+    let order_key = iams_crypto::SigningKey::generate(Algorithm::EdDSA);
+    let site = Site::new(
+        &keys,
+        sha256(signer.public.to_bytes()),
+        order_key.verifying_key().to_bytes().try_into().unwrap(),
+    );
+    let mut second = site.access.clone();
+    second.role.id = RoleId::generate();
+    second.role.name = "auditor".into();
+    signer.provision(&site, &second);
     let path = |i: usize| dir.path().join(i.to_string());
     let mut peers: [Peer; 5] = std::array::from_fn(|i| {
         File::create_new(path(i)).unwrap().sync_all().unwrap();
@@ -319,6 +334,12 @@ pub fn run() {
     let now = SystemClock.now();
     let apply = |votes: &[Vote]| site.view.apply(r, votes, now, &site.user, &site.role);
     assert!(apply(&votes[..2]).is_none());
+    // A valid reservation cannot make up a missing vote. Conversely, even
+    // all five votes cannot stand in for the orderer's signature.
+    let mut invalid = Receipt::attest(&order_key, &r.proposal, now, None).unwrap();
+    assert!(signer.issue(r, &votes[..2], &invalid).is_none());
+    invalid.signature[0] ^= 1;
+    assert!(signer.issue(r, &votes, &invalid).is_none());
     assert!(apply(&votes[2..]).unwrap().has_role(site.role.id, now));
     assert!(!site.view.permits(r, &votes, r.proposal.expires));
     assert!(!site.view.permits(r, &votes, r.proposal.issued - 1));
@@ -351,7 +372,7 @@ pub fn run() {
         runtime.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(15),
-                ordering::exercise(&url, &site, &votes, &keys),
+                ordering::exercise(&url, &site, &votes, &keys, signer, second, order_key),
             )
             .await
             .unwrap()
