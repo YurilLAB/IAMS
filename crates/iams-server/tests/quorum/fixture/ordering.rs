@@ -6,13 +6,17 @@ use super::signer::Signer;
 use super::*;
 use iams_core::{Store, model::Tenant};
 use iams_oidc::authority::records::is_genuine;
-use iams_server::errands;
+use iams_server::{
+    errands,
+    operators::quorum::{Notice, order as approval},
+};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use sqlx_core::{error::Error, query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
 use std::sync::Arc;
 
 struct Order {
+    cluster: [u8; 16],
     pool: PgPool,
     schema: String,
     signer: Signer,
@@ -21,161 +25,47 @@ struct Order {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    Reserved,
     Denied,
     Committed,
     Recorded,
 }
-fn serialization_failure(e: &Error) -> bool {
-    e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001")
+impl approval::RecordSigner for Signer {
+    fn public(&self) -> &iams_crypto::VerifyingKey {
+        &self.public
+    }
+    fn issue(
+        &self,
+        r: &Request,
+        votes: &[Vote],
+        reserve: approval::Challenge<'_>,
+    ) -> Option<(iams_core::model::Card, Receipt)> {
+        Signer::issue(self, r, votes, reserve)
+    }
 }
 
 impl Order {
-    async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
-        for _ in 0..6 {
-            match self.attempt(view, r, votes).await {
-                Ok(Outcome::Reserved) => continue,
-                Ok(outcome) => return outcome,
-                Err(e) if serialization_failure(&e) => {
-                    continue;
-                }
-                Err(e) => panic!("unexpected transaction error: {e}"),
-            }
-        }
-        Outcome::Denied
+    fn service(&self) -> approval::Orderer<'_> {
+        approval::Orderer::new(
+            &self.pool,
+            &self.schema,
+            self.cluster,
+            &self.key,
+            &self.signer,
+        )
     }
-    async fn attempt(&self, view: &View, r: &Request, votes: &[Vote]) -> Result<Outcome, Error> {
-        let p = &r.proposal;
-        if !view.permits(r, votes, SystemClock.now()) {
-            return Ok(Outcome::Denied);
-        }
-        let Some(mut tx) = epoch::locked(self, view, p).await? else {
-            return Ok(Outcome::Denied);
-        };
-        let id = p.id.as_slice();
-        let digest = p.ballot().digest;
-        let stored = query(
-            "SELECT digest,completion,cancelled,dispatched FROM receipts WHERE id=$1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(row) = &stored {
-            if row.try_get::<bool, _>("cancelled")?
-                || row.try_get::<Vec<u8>, _>("digest")? != digest
-            {
-                return Ok(Outcome::Denied);
+    async fn commit(&self, view: &View, r: &Request, votes: &[Vote]) -> Outcome {
+        use approval::ResultOfGrant::*;
+        match self.service().commit(view, r, votes).await.unwrap() {
+            Denied => Outcome::Denied,
+            Committed(receipt) => {
+                assert!(receipt.authentic(&r.proposal.domain, &r.proposal));
+                Outcome::Committed
             }
-            if let Some(completion) = row.try_get::<Option<Json<Receipt>>, _>("completion")? {
-                return Ok(
-                    if completion.0.card.is_some() && completion.0.authentic(&p.domain, p) {
-                        Outcome::Recorded
-                    } else {
-                        Outcome::Denied
-                    },
-                );
+            Recorded(receipt) => {
+                assert!(receipt.authentic(&r.proposal.domain, &r.proposal));
+                Outcome::Recorded
             }
         }
-        let target = p.grant.target.0;
-        let row = query("SELECT data,version FROM users WHERE id=$1 AND tenant_id=$2 FOR UPDATE")
-            .bind(target)
-            .bind(p.grant.tenant.0)
-            .fetch_one(&mut *tx)
-            .await?;
-        let mut user = row.try_get::<Json<User>, _>("data")?.0;
-        let revision = row.try_get::<i64, _>("version")?;
-        user.version = revision as u64;
-        let role = query("SELECT data FROM roles WHERE id=$1 AND tenant_id=$2 FOR SHARE")
-            .bind(p.grant.role.0)
-            .bind(p.grant.tenant.0)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get::<Json<Role>, _>("data")?
-            .0;
-        let Some(mut next) = view.apply(r, votes, SystemClock.now(), &user, &role) else {
-            return Ok(Outcome::Denied);
-        };
-        if stored.is_none() {
-            if !epoch::consume(&mut tx, id).await? {
-                return Ok(Outcome::Denied);
-            }
-            // An expired, never dispatched reservation can be abandoned
-            // without reusing the ID or deleting its audit evidence.
-            query(
-                "UPDATE receipts SET cancelled=true WHERE target=$1 AND revision=$2
-                AND NOT dispatched AND NOT cancelled AND expires <= clock_timestamp()",
-            )
-            .bind(target)
-            .bind(revision)
-            .execute(&mut *tx)
-            .await?;
-            let reserved = query(
-                "INSERT INTO receipts(id,digest,target,revision,votes,expires)
-                 VALUES($1,$2,$3,$4,$5,to_timestamp($6)) ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(digest.as_slice())
-            .bind(target)
-            .bind(revision)
-            .bind(Json(votes))
-            .bind(p.expires as f64)
-            .execute(&mut *tx)
-            .await?;
-            if reserved.rows_affected() != 1 {
-                return Ok(Outcome::Denied);
-            }
-            tx.commit().await?;
-            return Ok(Outcome::Reserved);
-        }
-        // Once a release may have been attempted, do not recycle its
-        // reservation automatically. An uncertain result requires recovery.
-        if let Some(row) = stored
-            && !row.try_get::<bool, _>("dispatched")?
-        {
-            query("UPDATE receipts SET dispatched=true WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            return Ok(Outcome::Reserved);
-        }
-        // The trusted orderer sends only a committed, still-current work
-        // item. The separate signer independently derives the same record.
-        let Some((card, reservation)) = self.signer.issue(r, votes, |nonce| {
-            Receipt::reserve(&self.key, p, SystemClock.now(), nonce)
-        }) else {
-            return Ok(Outcome::Denied);
-        };
-        next.card = card;
-        if !is_genuine(&self.signer.public, &next) {
-            return Ok(Outcome::Denied);
-        }
-        let result = query(
-            "UPDATE users SET data=$1, version=version+1
-             WHERE id=$2 AND version=$3 AND clock_timestamp()<to_timestamp($4)",
-        )
-        .bind(Json(&next))
-        .bind(target)
-        .bind(revision)
-        .bind(p.expires as f64)
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() != 1 {
-            return Ok(Outcome::Denied);
-        }
-        let Some(completion) = Receipt::complete(&self.key, p, SystemClock.now(), &next.card)
-        else {
-            return Ok(Outcome::Denied);
-        };
-        query("UPDATE receipts SET reservation=$2,completion=$3 WHERE id=$1")
-            .bind(id)
-            .bind(Json(reservation))
-            .bind(Json(completion))
-            .execute(&mut *tx)
-            .await?;
-        outbox::enqueue(&mut tx, p).await?;
-        tx.commit().await?;
-        Ok(Outcome::Committed)
     }
 }
 
@@ -349,6 +239,7 @@ pub(super) async fn exercise(
     .await
     .unwrap();
     let order = Arc::new(Order {
+        cluster: p.domain.cluster,
         pool,
         schema: schema.clone(),
         signer,

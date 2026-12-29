@@ -5,7 +5,7 @@ use iams_server::operators::quorum::membership::Retirement;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::Postgres;
 
-const CURRENT: &str = "SELECT domain, recorded FROM fence JOIN epochs USING(epoch) WHERE enabled";
+use approval::Change;
 
 async fn begin(order: &Order) -> Result<Transaction<'static, Postgres>, Error> {
     let mut tx = order.pool.begin().await?;
@@ -151,109 +151,6 @@ pub(super) async fn bootstrap(order: &Order, site: &Site) {
     println!("PostgreSQL legacy writer fenced before publishing epoch 1");
 }
 
-pub(super) async fn locked(
-    order: &Order,
-    view: &View,
-    p: &Proposal,
-) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-    let mut tx = begin(order).await?;
-    let row = query(&format!(
-        "{CURRENT} AND clock_timestamp()>=to_timestamp($1)
-        AND clock_timestamp()<to_timestamp($2) FOR SHARE OF fence"
-    ))
-    .bind(p.issued as f64)
-    .bind(p.expires as f64)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else { return Ok(None) };
-    let domain = row.try_get::<Json<Domain>, _>("domain")?.0;
-    let recorded = row.try_get::<Json<Operators>, _>("recorded")?.0;
-    Ok(view.current(&domain, &recorded).then_some(tx))
-}
-
-#[derive(Clone, Copy)]
-enum Change<'a> {
-    Replace(&'a Certificate, &'a Operators),
-    Retire(&'a Retirement),
-}
-impl Change<'_> {
-    async fn attempt(self, order: &Order) -> Result<bool, Error> {
-        let mut tx = begin(order).await?;
-        let row = query(&format!("{CURRENT} FOR UPDATE OF fence"))
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(row) = row else { return Ok(false) };
-        let current = row.try_get::<Json<Domain>, _>("domain")?.0;
-        let ops = row.try_get::<Json<Operators>, _>("recorded")?.0;
-        let Some(epoch) = current.epoch.checked_add(1) else {
-            return Ok(false);
-        };
-        query("UPDATE receipts SET cancelled=true WHERE NOT dispatched AND NOT cancelled AND expires<=clock_timestamp()")
-            .execute(&mut *tx).await?;
-        if query(
-            "SELECT 1 FROM receipts WHERE completion IS NULL AND NOT cancelled
-            UNION ALL SELECT 1 FROM outbox WHERE NOT confirmed LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some()
-        {
-            return Ok(false);
-        }
-        let now = SystemClock.now();
-        let (inserted, expires) = match self {
-            Self::Replace(certificate, candidate) => {
-                let t = &certificate.transition;
-                if !certificate.verifies(Some(&current), &ops, candidate, now) {
-                    return Ok(false);
-                }
-                (
-                    record(&mut tx, &t.to, candidate, &t.id, certificate, true).await?,
-                    t.expires,
-                )
-            }
-            Self::Retire(proof) => {
-                if !proof.verifies(&current, &ops, now) {
-                    return Ok(false);
-                }
-                let retired = Domain {
-                    epoch,
-                    ..current.clone()
-                };
-                (
-                    record(&mut tx, &retired, &ops, &proof.id, proof, false).await?,
-                    proof.expires,
-                )
-            }
-        };
-        if !inserted {
-            return Ok(false);
-        }
-        let advanced = query(
-            "UPDATE fence SET epoch=epoch+1 WHERE epoch=$1 AND clock_timestamp()<to_timestamp($2)",
-        )
-        .bind(current.epoch as i64)
-        .bind(expires as f64)
-        .execute(&mut *tx)
-        .await?;
-        if advanced.rows_affected() != 1 {
-            return Ok(false);
-        }
-        tx.commit().await?;
-        Ok(true)
-    }
-    async fn install(self, order: &Order) -> bool {
-        for _ in 0..6 {
-            match self.attempt(order).await {
-                Ok(ok) => return ok,
-                Err(e) if serialization_failure(&e) => continue,
-                Err(e) => panic!("epoch transaction failed: {e}"),
-            }
-        }
-        false
-    }
-}
-
 pub(super) async fn replace_then_retire(
     order: &Order,
     site: &Site,
@@ -291,19 +188,30 @@ pub(super) async fn replace_then_retire(
             transition,
         }
     };
+    let service = order.service();
     let a = make();
     let b = make();
     let mut bad = make();
     bad.old.pop();
-    assert!(!Change::Replace(&bad, &candidate).install(order).await);
+    assert!(
+        !Change::Replace(&bad, &candidate)
+            .install(&service)
+            .await
+            .unwrap()
+    );
     let mut bad = make();
     bad.new.pop();
-    assert!(!Change::Replace(&bad, &candidate).install(order).await);
+    assert!(
+        !Change::Replace(&bad, &candidate)
+            .install(&service)
+            .await
+            .unwrap()
+    );
     let changed = Change::Replace(&a, &candidate);
     let other = Change::Replace(&b, &candidate);
-    let (left, right) = tokio::join!(changed.install(order), other.install(order));
-    assert_ne!(left, right);
-    assert!(!changed.install(order).await);
+    let (left, right) = tokio::join!(changed.install(&service), other.install(&service));
+    assert_ne!(left.unwrap(), right.unwrap());
+    assert!(!changed.install(&service).await.unwrap());
     assert!(view.permits(winner, bundle, SystemClock.now()));
     // The old view is still internally consistent, even for a recorded
     // success. Current trusted state wins over that stale local copy.
@@ -320,11 +228,11 @@ pub(super) async fn replace_then_retire(
         .iter()
         .map(|k| proof.ballot().sign(k, true))
         .collect();
-    assert!(!Change::Retire(&proof).install(order).await);
+    assert!(!Change::Retire(&proof).install(&service).await.unwrap());
     proof.operators.push(site.operator.sign(&proof.bytes()));
-    assert!(Change::Retire(&proof).install(order).await);
-    assert!(!Change::Retire(&proof).install(order).await);
-    assert!(!other.install(order).await);
+    assert!(Change::Retire(&proof).install(&service).await.unwrap());
+    assert!(!Change::Retire(&proof).install(&service).await.unwrap());
+    assert!(!other.install(&service).await.unwrap());
     assert_eq!(order.commit(view, winner, bundle).await, Outcome::Denied);
     let mut tx = begin(order).await.unwrap();
     let history = query("SELECT epoch,enabled FROM epochs ORDER BY epoch")

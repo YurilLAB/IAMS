@@ -3,6 +3,7 @@
 pub mod collect;
 mod evidence;
 pub mod membership;
+pub mod order;
 #[cfg(target_os = "linux")]
 pub mod private;
 pub mod receipt;
