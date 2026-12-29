@@ -200,7 +200,13 @@ struct Guest {
     waiting_since: Arc<AtomicU64>,
     /// Taken when it has been asked to leave.
     leave: Option<oneshot::Sender<()>>,
+    /// When that was.
+    asked: Option<Instant>,
 }
+
+/// Whoever can leave has left by then. The others are in the middle of something, and
+/// nobody else should have to wait for them.
+const LEAVES_WITHIN: Duration = Duration::from_millis(5);
 
 impl Here {
     /// Ask one in 32 of those to leave that have been waiting longest: a few at
@@ -208,13 +214,14 @@ impl Here {
     fn make_room(&mut self, from: Option<IpAddr>, stalled: bool) {
         // One notification can wake the listener while the other members
         // of the same batch are still leaving. Do not ask for another batch
-        // on every such wakeup. A busy connection cannot block new arrivals
-        // indefinitely, and another address may need its own space.
+        // on every such wakeup. Those that have not left soon do not count,
+        // or one slow request would hold up everybody who wants to get in.
+        let is_leaving = |g: &Guest| g.asked.is_some_and(|at| at.elapsed() < LEAVES_WITHIN);
         if !stalled
             && self
                 .all
                 .values()
-                .any(|g| g.leave.is_none() && from.is_none_or(|ip| g.from == ip))
+                .any(|g| is_leaving(g) && from.is_none_or(|ip| g.from == ip))
         {
             return;
         }
@@ -227,6 +234,7 @@ impl Here {
         let some = guests.len().div_ceil(32);
         for (_, _, guest) in guests.into_iter().take(some) {
             guest.leave.take().map(|leave| leave.send(()));
+            guest.asked = Some(Instant::now());
         }
     }
 }
@@ -238,7 +246,7 @@ impl Room {
         let is_proxy = proxies.iter().any(|p| p.contains(peer));
         let (leave, asked_to_leave) = oneshot::channel();
         let waiting_since = Arc::new(AtomicU64::new(self.now()));
-        let wait = Duration::from_millis(100);
+        let wait = LEAVES_WITHIN;
         let mut next_batch = Instant::now() + wait;
         let id = loop {
             // An unrelated departure may wake this listener. It must not
@@ -261,6 +269,7 @@ impl Room {
                         from,
                         waiting_since: waiting_since.clone(),
                         leave: Some(leave),
+                        asked: None,
                     };
                     here.all.insert(id, guest);
                     *here.from.entry(from).or_default() += 1;
@@ -541,6 +550,50 @@ mod tests {
         matches!(read, Ok(Err(_)))
     }
 
+    /// Somebody has two requests there that take long, and goes on connecting. That is no
+    /// reason for everybody else to wait.
+    #[tokio::test]
+    async fn slow_requests_at_one_address_hold_up_nobody_else() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let slow = async || {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            "done"
+        };
+        let app = Router::new()
+            .route("/", get(|| async { "hello" }))
+            .route("/slow", get(slow));
+        let connections = Connections::new(listener, Limits::of(168, vec![]));
+        tokio::spawn(async move { axum::serve(connections, app).await });
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut busy = connect(to, "127.0.0.1").await;
+            // With the next request there already, nobody looks at the line meanwhile.
+            let two = [b"GET /slow HTTP/1.1\r\nhost: x\r\n\r\n", HEAD, b"\r\n"].concat();
+            busy.write_all(&two).await.unwrap();
+            held.push(busy);
+        }
+        tokio::time::sleep(HALF).await;
+        for _ in 0..42 {
+            held.push(connect(to, "127.0.0.1").await);
+        }
+        tokio::time::sleep(HALF).await;
+        for _ in 0..300 {
+            held.push(connect(to, "127.0.0.1").await);
+        }
+        let began = Instant::now();
+        let mut other = connect(to, "127.0.0.2").await;
+        other.write_all(HEAD).await.unwrap();
+        assert!(answers(&mut other, b"\r\n").await);
+        // It takes a few milliseconds. If everybody had to wait for the two, it would be many
+        // seconds.
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn a_request_has_to_arrive_in_time() {
         let (to, _) = server(limits(100)).await;
@@ -665,6 +718,7 @@ mod tests {
                     from: source,
                     waiting_since: Arc::new(AtomicU64::new(id)),
                     leave: Some(leave),
+                    asked: None,
                 },
             );
         };
@@ -697,6 +751,7 @@ mod tests {
                     from,
                     waiting_since: Arc::new(AtomicU64::new(id as u64)),
                     leave: Some(leave),
+                    asked: None,
                 },
             );
         }
