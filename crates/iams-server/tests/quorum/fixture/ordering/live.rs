@@ -1,5 +1,5 @@
-//! Cold decisions. No process has seen this proposal before the HTTP
-//! request enters the filter. The orderer is contacted only on quorum.
+//! Cold decisions. The independent worker is provisioned with one exact
+//! proposal. No vote is collected until the HTTP request crosses the filter.
 use super::*;
 use axum::http::StatusCode;
 use iams_crypto::SigningKey;
@@ -9,7 +9,6 @@ async fn fresh(url: &str, split: bool) {
     let key = SigningKey::generate(Algorithm::EdDSA);
     let signer = Signer::start();
     let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key).await;
-    signer.provision(&site, &site.snapshot, &key);
     let dir = tempfile::tempdir().unwrap();
     let peers = std::array::from_fn(|i| {
         let path = dir.path().join(i.to_string());
@@ -17,17 +16,12 @@ async fn fresh(url: &str, split: bool) {
         Peer::start(&keys[i], &site, &path, None)
     });
     let started = peers.each_ref().map(|p| p.ready.clone());
-    let (mut order, store, _) = initialize(url, &site, signer, key, &started).await;
+    let (order, store, _) = initialize(url, &site, signer, key, &started).await;
     let writer = rights::Login::provision(&order).await;
     writer.checks(&order, url).await;
-    Arc::get_mut(&mut order).unwrap().restricted =
-        Some((writer.pool(url).await, writer.writer.clone()));
+    let mut worker = worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
+    let endpoint = worker.remote.clone();
     let mut links = relays(None, &keys, &peers).await;
-    let endpoint = Arc::new(Endpoint {
-        order: order.clone(),
-        outcome: Default::default(),
-        alarms: Default::default(),
-    });
     let porter = Arc::new(GrantPorter::online(
         endpoint.clone(),
         site.view.clone(),
@@ -76,6 +70,49 @@ async fn fresh(url: &str, split: bool) {
     }
     assert_eq!(links.network.counts().completed, 2);
     assert_eq!(links.network.counts().timed_out, 0);
+    let status = worker.control.status().unwrap();
+    assert_eq!((status.commits, status.recorded, status.denied), (1, 1, 0));
+    // Even the exact previously successful bundle cannot release a
+    // recorded result after an emergency hold, including across restart.
+    let votes = query(&format!("SELECT votes FROM {}.receipts", order.schema))
+        .fetch_one(&order.pool)
+        .await
+        .unwrap()
+        .get::<Json<Vec<Vote>>, _>("votes")
+        .0;
+    let digest = site.request.proposal.ballot().digest;
+    let denied = |r| assert!(matches!(r, approval::ResultOfGrant::Denied));
+    denied(endpoint.submit.submit(digest, &votes[..2]).await.unwrap());
+    denied(endpoint.submit.submit([0; 32], &votes).await.unwrap());
+    // Newly broadened rights must stop even an already ordered result.
+    let privilege = format!("UPDATE(epoch) ON {}.fence", order.schema);
+    let login = &writer.writer.login;
+    query(&format!("GRANT {privilege} TO {login}"))
+        .execute(&order.pool)
+        .await
+        .unwrap();
+    denied(endpoint.submit.submit(digest, &votes).await.unwrap());
+    query(&format!("REVOKE {privilege} FROM {login}"))
+        .execute(&order.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        endpoint.submit.submit(digest, &votes).await.unwrap(),
+        approval::ResultOfGrant::Recorded(_)
+    ));
+    assert_eq!(worker.control.status().unwrap().denied, 3);
+    let head = worker.control.hold().unwrap();
+    assert!(worker.control.status().unwrap().held);
+    denied(endpoint.submit.submit(digest, &votes).await.unwrap());
+    let stopped = worker.control.status().unwrap();
+    assert_eq!(
+        (stopped.denied, stopped.commits, stopped.recorded),
+        (4, 1, 2)
+    );
+    worker.stop();
+    let again = worker::Worker::launch(&order, &site, url, &writer, dir.path(), head).await;
+    denied(again.remote.submit.submit(digest, &votes).await.unwrap());
+    again.stop();
     drop(client);
     task.await.unwrap().unwrap();
     assert!(child.wait().unwrap().success());
@@ -85,7 +122,6 @@ async fn fresh(url: &str, split: bool) {
         .execute(&order.pool)
         .await
         .unwrap();
-    order.restricted.as_ref().unwrap().0.close().await;
     writer.retire(&order.pool).await;
 }
 pub(in crate::fixture) async fn exercise(url: &str) {
@@ -94,6 +130,9 @@ pub(in crate::fixture) async fn exercise(url: &str) {
             .await
             .unwrap();
     }
+    println!(
+        "PostgreSQL confined orderer, separate signer, live ACL fence and held restart passed"
+    );
     println!(
         "PostgreSQL online grant: both screened HTTP paths held at two, committed at three excluding K1, deduplicated at five"
     );

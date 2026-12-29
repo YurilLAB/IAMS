@@ -412,6 +412,17 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Restricted grant worker for the independent ordering host.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    GrantOrderer {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        holds: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Single-purpose signing service, requires a trusted launch channel.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -790,6 +801,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|_| "signer key creation failed".to_string())?;
             println!("{key}");
             Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::GrantOrderer { key, holds, pin } => {
+            operators::quorum::order::process::run(&key, &holds, &pin)
+                .map_err(|_| "ordering service stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::QuorumSigner { key, root, domain } => {

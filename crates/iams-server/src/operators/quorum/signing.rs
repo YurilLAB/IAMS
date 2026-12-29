@@ -47,6 +47,14 @@ impl std::fmt::Debug for Material {
     }
 }
 
+pub(super) fn order_key(path: &Path) -> io::Result<(std::fs::File, SigningKey)> {
+    let (lock, purpose, key) = key::open(path)?;
+    if purpose != Purpose::Ordering {
+        return Err(invalid());
+    }
+    Ok((lock, key))
+}
+
 pub fn run(path: &Path, root: &str, domain_pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-signer");
     let (_lock, purpose, key) = key::open(path)?;

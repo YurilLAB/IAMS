@@ -8,6 +8,8 @@ pub mod activation;
 mod enrollment;
 mod epoch;
 mod outbox;
+#[cfg(target_os = "linux")]
+pub mod process;
 mod revoke;
 pub mod rights;
 pub mod tokens;
@@ -60,7 +62,8 @@ impl std::fmt::Debug for Orderer<'_> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResultOfGrant {
     Denied,
     Committed(Receipt),

@@ -5,7 +5,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsFd, unix::net::UnixStream},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -15,6 +15,27 @@ pub(crate) const MAX: usize = u16::MAX as usize;
 
 pub(crate) fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+/// Take ownership of three connected channels before processing any
+/// secrets. Do not let panic messages, diagnostics or library output
+/// become protocol frames or reach a less privileged process.
+pub(crate) fn channels() -> io::Result<(UnixStream, UnixStream, UnixStream)> {
+    use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
+    let input = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let output = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let control = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+    let null = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    dup2_stderr(&null)?;
+    dup2_stdout(&null)?;
+    dup2_stdin(&null)?;
+    for socket in [&input, &output, &control] {
+        socket.peer_addr()?;
+    }
+    Ok((input, output, control))
 }
 
 pub(crate) struct Wire {

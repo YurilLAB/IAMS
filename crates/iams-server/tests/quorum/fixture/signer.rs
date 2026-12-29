@@ -89,6 +89,21 @@ impl Signer {
         launch.install(&proof, &material).unwrap();
         *active = Some((child, Channel::new(line, self.public.clone()).unwrap()));
     }
+    pub fn remote(&self, site: &Site, key: &SigningKey) -> (Child, UnixStream) {
+        let lease = &site.lease;
+        let (child, launch, line) = self.start_child(lease, lease.history[0].pin().unwrap());
+        let proof = Self::current(lease, key, &launch);
+        launch
+            .install(
+                &proof,
+                &Material::Records {
+                    before: Box::new(site.user.clone()),
+                    options: vec![site.snapshot.clone()],
+                },
+            )
+            .unwrap();
+        (child, line)
+    }
     pub fn provision(&self, site: &Site, other: &Snapshot, key: &SigningKey) {
         self.install(
             &site.lease,

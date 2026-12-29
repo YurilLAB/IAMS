@@ -27,6 +27,11 @@ pub struct LaunchRecord {
     pub replies: Vec<Ready>,
 }
 impl LaunchRecord {
+    /// Retain independently of a database backup. Ordinary services do
+    /// not accept an unpinned replacement of the initial publication.
+    pub fn anchor(&self, at: u64) -> Option<[u8; 32]> {
+        super::super::fingerprint(&("iams startup record v1", self, at))
+    }
     pub fn verifies(&self, expected: &Expected, at: u64) -> bool {
         let Some(first) = self.proof.history.first() else {
             return false;

@@ -1,0 +1,254 @@
+//! A single-action PostgreSQL worker on the independent ordering host.
+//! No IAMS server configuration, bearer credentials or JWT signing key.
+//! stdin is a dedicated socket to the confined record signer. stdout only
+//! carries submissions. The supervisor owns a separate control socket.
+mod client;
+mod database;
+pub use client::{Control, Submit};
+pub use database::Database;
+
+use super::{
+    Orderer, ResultOfGrant,
+    activation::{Expected, LaunchRecord},
+    epoch,
+};
+use crate::{
+    confine::{self, Needs},
+    operators::quorum::{
+        Digest, Request, Snapshot, View, fingerprint,
+        holds::{Holds, Session},
+        membership::lease::Lease,
+        private, signing,
+        wire::{MAX, Wire, channels, invalid},
+    },
+};
+use iams_core::{Clock, SystemClock};
+use iams_crypto::{Algorithm, SigningKey, VerifyingKey, b64, hash::sha256, keeper::vote::Vote};
+use serde::{Deserialize, Serialize};
+use sqlx_core::{query::query, row::Row, types::Json};
+use sqlx_postgres::PgPool;
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use zeroize::Zeroizing;
+
+/// Supplied once by the independent supervisor. Only the digest is
+/// supplied as a command-line pin. Do not put passwords in this object.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub database: Database,
+    pub signer: Vec<u8>,
+    pub root: Digest,
+    pub startup: Digest,
+    pub lease: Lease,
+    pub snapshot: Snapshot,
+    pub request: Request,
+    pub holds: Digest,
+}
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan").finish_non_exhaustive()
+    }
+}
+impl Plan {
+    pub fn pin(&self) -> Option<String> {
+        Some(b64::encode(fingerprint(&("iams grant orderer v1", self))?))
+    }
+    fn view(&self, key: &SigningKey, now: u64) -> Option<View> {
+        let entry = self.lease.history.last()?;
+        let domain = &self.request.proposal.domain;
+        if key.verifying_key().to_bytes() != domain.ordering
+            || sha256(&self.signer) != domain.executor
+            || !self.lease.active(
+                self.root,
+                domain,
+                &entry.recorded,
+                self.lease.challenge,
+                now,
+            )
+        {
+            return None;
+        }
+        let view = self.snapshot.verify(domain, &entry.recorded, now)?;
+        view.accepts(&self.request, now).then_some(view)
+    }
+    async fn check(&self, order: &Orderer<'_>, view: &View) -> Option<()> {
+        let mut tx = epoch::fenced(order, view, self.lease.issued, self.lease.until)
+            .await
+            .ok()??;
+        let row = query("SELECT proof,published FROM startup WHERE singleton")
+            .fetch_one(&mut *tx)
+            .await
+            .ok()?;
+        let record = row.try_get::<Json<LaunchRecord>, _>("proof").ok()?.0;
+        let published = u64::try_from(row.try_get::<i64, _>("published").ok()?).ok()?;
+        let expected = Expected {
+            domain: self
+                .lease
+                .history
+                .first()?
+                .certificate
+                .transition
+                .to
+                .clone(),
+            root: self.root,
+            challenge: record.proof.challenge,
+        };
+        if record.anchor(published)? != self.startup || !record.verifies(&expected, published) {
+            return None;
+        }
+        tx.commit().await.ok()
+    }
+}
+
+/// Deliberately excludes user data, proposal IDs, paths and key material.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+    pub epoch: u64,
+    pub lease_current: bool,
+    pub held: bool,
+    pub commits: u64,
+    pub recorded: u64,
+    pub denied: u64,
+}
+#[derive(Default)]
+struct Counts {
+    commits: AtomicU64,
+    recorded: AtomicU64,
+    denied: AtomicU64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Command {
+    Status,
+    Hold,
+}
+
+fn control(
+    mut line: Wire,
+    counts: &Counts,
+    holds: &Holds,
+    plan: &Plan,
+    session: Session,
+) -> io::Result<()> {
+    while let Some(command) = line.accept::<Command>(32)? {
+        match command {
+            Command::Status => {
+                let now = SystemClock.now();
+                line.send(
+                    &Status {
+                        epoch: plan.request.proposal.domain.epoch,
+                        lease_current: (plan.lease.issued..plan.lease.until).contains(&now),
+                        held: holds.refuses(session),
+                        commits: counts.commits.load(Ordering::Relaxed),
+                        recorded: counts.recorded.load(Ordering::Relaxed),
+                        denied: counts.denied.load(Ordering::Relaxed),
+                    },
+                    512,
+                )?;
+            }
+            Command::Hold => line.send(&holds.deny(session)?, 160)?,
+        }
+    }
+    Ok(())
+}
+
+struct Service<'a> {
+    plan: &'a Plan,
+    view: &'a View,
+    order: Orderer<'a>,
+    counts: Counts,
+}
+impl Service<'_> {
+    fn process(&self, rt: &tokio::runtime::Runtime, mut work: Wire) -> io::Result<()> {
+        let request = &self.plan.request;
+        let lease = &self.plan.lease;
+        let expected = request.proposal.ballot().digest;
+        while let Some((digest, votes)) = work.accept::<(Digest, Vec<Vote>)>(8192)? {
+            let now = SystemClock.now();
+            let result = if digest == expected
+                && (lease.issued..lease.until).contains(&now)
+                && self.view.permits(request, &votes, now)
+            {
+                // No collection or untrusted transport under a database lock.
+                rt.block_on(self.order.commit(self.view, request, &votes))
+                    .map_err(|_| invalid())?
+            } else {
+                ResultOfGrant::Denied
+            };
+            let counter = match &result {
+                ResultOfGrant::Denied => &self.counts.denied,
+                ResultOfGrant::Committed(_) => &self.counts.commits,
+                ResultOfGrant::Recorded(_) => &self.counts.recorded,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            work.send(&result, 2048)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
+    let _ = rustix::thread::set_name(c"iams-q-order");
+    let (signing, stop_work, stop_control) = channels()?;
+    let (_lock, key) = signing::order_key(key)?;
+    let file = private::journal(log)?;
+    let work = Wire::new(stop_work.try_clone()?)?;
+    let mut supervisor = Wire::new(stop_control.try_clone()?)?;
+    let (plan, secret): (Plan, String) = supervisor.receive(MAX)?;
+    let password = Zeroizing::new(secret);
+    if plan.pin().as_deref() != Some(pin) {
+        return Err(invalid());
+    }
+    let holds = Holds::open(file, plan.holds)?;
+    let public = VerifyingKey::from_bytes(Algorithm::EdDSA, &plan.signer).map_err(|_| invalid())?;
+    let signer = signing::Channel::new(signing, public)?;
+    let view = plan.view(&key, SystemClock.now()).ok_or_else(invalid)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = runtime.block_on(plan.database.open(&password))?;
+    drop(password);
+    // No new connections or files after confinement. Losing the trusted
+    // session requires a fresh launch, never an administrator fallback.
+    let protected = confine::confine(&Needs::of_server()).map_err(|_| invalid())?;
+    if !protected.gaps().is_empty() {
+        return Err(invalid());
+    }
+    let order = Orderer::new(
+        &pool,
+        &plan.database.schema,
+        plan.request.proposal.domain.cluster,
+        &key,
+        &signer,
+        &holds,
+    )
+    .restricted(&plan.database.writer);
+    runtime
+        .block_on(plan.check(&order, &view))
+        .ok_or_else(invalid)?;
+    let service = Service {
+        plan: &plan,
+        view: &view,
+        order,
+        counts: Counts::default(),
+    };
+    supervisor.send(&true, 5)?;
+    let session = Session::of(&view);
+    std::thread::scope(|scope| {
+        let control = scope.spawn(|| {
+            let result = control(supervisor, &service.counts, &holds, &plan, session);
+            let _ = stop_work.shutdown(std::net::Shutdown::Both);
+            result
+        });
+        let result = service.process(&runtime, work);
+        let _ = stop_control.shutdown(std::net::Shutdown::Both);
+        control.join().map_err(|_| invalid())??;
+        result
+    })
+}

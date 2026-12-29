@@ -81,7 +81,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -284,6 +284,7 @@ private directory. Each command prints just the unpadded base64url public key.
 ```sh
 iams quorum-key --purpose records /private/grants.key
 iams quorum-key --purpose tokens /private/issuer.key
+iams quorum-key --purpose ordering /private/ordering.key
 ```
 
 Never use the server master key, keeper identities or an existing JWT
@@ -293,7 +294,11 @@ an existing, exclusively locked, single-link file. The format includes its
 purpose. Creating a key enrolls nothing. The executor fingerprint must be
 bound into the initial certified domain by the operators and keepers.
 
-A trusted supervisor supplies the bootstrap and current domain pins,
+The ordering key is held only by the independent state service. Its
+public key is pinned separately in the same domain. Do not use any of
+these three keys for another purpose.
+
+A trusted signing supervisor supplies the bootstrap and current domain pins,
 a private bidirectional control socket on stdin and a distinct inherited
 orderer socket on stdout. After confinement the signer generates a fresh
 challenge. The supervisor uses `signing::Launch` to verify the expected
@@ -311,6 +316,35 @@ These processes test key custody within an honest host. On this machine
 the fixture controls both the supervisor and disposable key directory.
 Anyone able to read a signing key can still use it outside this protocol.
 Independent administration and protected provisioning remain necessary.
+
+### Independent grant worker
+
+The online grant fixture uses `iams grant-orderer`. Its supervisor pins
+one `order::process::Plan` including the exact proposal, snapshot, signer,
+domain, lease, database role and address, startup checkpoint and hold
+journal head. The grant worker locks an existing ordering key and hold file.
+The control socket supplies a disposable restricted database password
+separately from the public pin. This profile requires a trusted loopback
+PostgreSQL service on the ordering host. It opens one connection before
+confinement and permits no reconnect or remote database address. Protect
+the local network namespace and the database listener. The protocol does
+not authenticate a remote database host.
+
+The record signing socket is on stdin. The submission socket on stdout
+accepts only a proposal digest and at most five votes. The supervisor
+socket on stderr has only two commands after startup. It can query the
+epoch, lease window, local block and aggregate results, or durably deny
+the installed session. Retain the returned journal head independently.
+Losing a control or submission channel requires fresh provisioning.
+A hold always blocks retry, including a previously authorized result.
+Neither the password, user row nor key material is returned by the worker.
+
+The grant worker cannot renew membership or create the database schema.
+Only the independent installation authority may do that. The test owner
+supplies the startup checkpoint to the supervisor. Operators must retain it
+outside the database before enabling any real writer. The concurrent
+conflict tests use the same ordering code within a trusted fixture to
+control the schedule. The timed revision predates these process changes.
 
 ### Requirements before a future activation
 
@@ -427,7 +461,7 @@ and records only one of two competing transitions. An independently signed
 retirement creates a terminal, disabled epoch. Legacy access stays closed.
 The fixture has no production migration, crash-safe signer restoration,
 reconciliation for uncertain outcomes or independently operated checkpoint
-service. The disposable orderer is a trusted component in the test harness.
+service. The test harness controls the disposable ordering host.
 
 Before enabling, enforce a single authority for the current epoch and deny
 old binaries and direct database writers. Require the external signer to check

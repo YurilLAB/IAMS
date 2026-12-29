@@ -87,7 +87,7 @@ impl Provision {
     }
 }
 
-fn journal(path: &Path) -> io::Result<File> {
+pub(super) fn journal(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
         .append(true)

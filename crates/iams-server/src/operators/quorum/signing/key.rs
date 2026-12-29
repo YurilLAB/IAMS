@@ -14,12 +14,14 @@ use zeroize::Zeroizing;
 pub enum Purpose {
     Records,
     Tokens,
+    Ordering,
 }
 impl Purpose {
     fn tag(self) -> &'static [u8] {
         match self {
             Self::Records => b"iams quorum record signer v1\0",
             Self::Tokens => b"iams quorum oidc signer v1\0",
+            Self::Ordering => b"iams quorum decision service v1\0",
         }
     }
 }
@@ -52,7 +54,7 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Purpose, SigningKey)> {
     file.try_lock().map_err(io::Error::from)?;
     let mut data = Zeroizing::new(Vec::with_capacity(97));
     (&mut file).take(97).read_to_end(&mut data)?;
-    for purpose in [Purpose::Records, Purpose::Tokens] {
+    for purpose in [Purpose::Records, Purpose::Tokens, Purpose::Ordering] {
         if let Some(seed) = data.strip_prefix(purpose.tag()) {
             let secret =
                 SigningKey::from_secret_bytes(Algorithm::EdDSA, seed).map_err(|_| invalid())?;
