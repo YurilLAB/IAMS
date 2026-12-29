@@ -54,6 +54,8 @@ mod frames;
 pub mod front;
 #[cfg(target_os = "linux")]
 pub mod view;
+#[cfg(target_os = "linux")]
+pub mod votes;
 
 /// Both sides have to speak the same language, and take the same questions for the
 /// same thing. Goes up with every change to either.

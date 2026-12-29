@@ -159,7 +159,14 @@ independently administered hosts, for example in zones of two, two and one.
 Use per-host protected provisioning, a bounded mutually authenticated pinned
 relay and no network on the private process. Keep the master key, signing keys,
 raw factors and database credentials off voting-only hosts. The fixture uses
-local voter sockets. The test parent generates disposable voter, orderer and
+five loopback TLS 1.3 relays and five private Unix sockets. Each relay accepts
+one typed request per connection under the `iams-keeper-vote/1` protocol.
+Both sides pin separate transport keys using the existing link implementation.
+The limit is eight connections, four queued calls and one private exchange per
+relay. Questions are capped at 16 KiB, answers at 1 KiB. A four-second deadline
+covers the network exchange. An incomplete exchange on the private socket
+stops that relay. Disconnecting the caller cannot reassign its reply.
+The test parent generates disposable voter, orderer and
 operator keys. It is trusted for the MFA, session, role and delegation snapshot. Each voter checks
 the projected tenant, scope and permissions, and verifies a separate device
 proof with an exact `iams_change` and a proposal digest as its identifier.

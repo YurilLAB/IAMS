@@ -65,15 +65,12 @@ fn worker(path: &Path) {
     drop(secret);
     let view = View::new(domain, grant, ops, access, until).unwrap();
     let journal = File::options().read(true).append(true).open(path).unwrap();
-    let mut voter = Voter::open(key, journal).unwrap();
-    let mut line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
+    let voter = Voter::open(key, journal).unwrap();
+    let line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
     assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
     assert!(File::open("/etc/hosts").is_err());
     assert!(UnixStream::pair().is_err());
-    while let Ok(r) = receive::<Request>(&mut line) {
-        let decision = voter.decide(&view, &r, SystemClock.now()).unwrap();
-        send(&mut line, &decision).unwrap();
-    }
+    iams_server::link::votes::private(line, voter, &view).unwrap();
 }
 
 struct Peer {
@@ -217,6 +214,86 @@ impl Site {
         }
     }
 }
+async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Vec<Vote> {
+    use iams_server::link::{
+        LinkKey,
+        votes::{Remote, relay},
+    };
+    use iams_server::operators::quorum::collect::{Collector, Stop};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinSet;
+    let coordinator = LinkKey::generate();
+    let mut servers = JoinSet::new();
+    let mut remotes = Vec::new();
+    for (i, peer) in peers.iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = LinkKey::generate();
+        let pinned = server.public();
+        let line = peer.line.try_clone().unwrap();
+        line.set_nonblocking(true).unwrap();
+        let line = tokio::net::UnixStream::from_std(line).unwrap();
+        let client = coordinator.public();
+        servers.spawn(async move { relay(listener, &server, client, line).await });
+        let remote = Remote::new(&coordinator, address, pinned, keys[i].public()).unwrap();
+        if i == 0 {
+            let other = LinkKey::generate();
+            // Independent checks of both directions of the TLS handshake
+            // and of the vote identity behind an authenticated relay.
+            for wrong in [
+                Remote::new(&other, address, pinned, keys[0].public()),
+                Remote::new(&coordinator, address, other.public(), keys[0].public()),
+                Remote::new(&coordinator, address, pinned, keys[1].public()),
+            ] {
+                assert!(wrong.unwrap().ask(&site.request).await.is_none());
+            }
+        }
+        remotes.push(remote);
+    }
+    let mut calls = JoinSet::new();
+    for (i, remote) in remotes.iter().cloned().enumerate() {
+        let r = site.request.clone();
+        calls.spawn(async move { (i, remote.ask(&r).await.unwrap()) });
+    }
+    let mut all = Vec::new();
+    while let Some(result) = calls.join_next().await {
+        all.push(result.unwrap());
+    }
+    all.sort_by_key(|(i, _)| *i);
+
+    let collector = Collector::default();
+    for reachable in [5, 4, 3, 2, 1, 3] {
+        let set = std::array::from_fn(|i| {
+            let r = site.request.clone();
+            let remote = remotes[i].clone();
+            (keys[i].public(), async move {
+                if i < 5 - reachable {
+                    None
+                } else {
+                    remote.ask(&r).await
+                }
+            })
+        });
+        let responses = collector
+            .collect(&site.view, &site.request, set, Duration::from_secs(4))
+            .await;
+        if reachable < 3 {
+            assert_eq!(responses.unwrap_err(), Stop::Insufficient);
+        } else {
+            let responses = responses.unwrap();
+            assert!(
+                site.view
+                    .permits(&site.request, &responses.votes, SystemClock.now())
+            );
+        }
+    }
+    servers.shutdown().await;
+    for peer in peers {
+        peer.line.set_nonblocking(false).unwrap();
+    }
+    all.into_iter().map(|(_, v)| v).collect()
+}
+
 async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
     use iams_server::operators::quorum::collect::{Collector, Stop};
     let collector = Collector::default();
@@ -313,23 +390,14 @@ pub fn run() {
         Peer::start(&keys[i], &site, &path(i))
     });
     let r = &site.request;
-    let votes = std::thread::scope(|s| {
-        let calls = peers
-            .iter_mut()
-            .map(|peer| s.spawn(|| peer.vote(r)))
-            .collect::<Vec<_>>();
-        calls
-            .into_iter()
-            .map(|c| c.join().unwrap().unwrap())
-            .collect::<Vec<_>>()
-    });
-    for (v, k) in votes.iter().zip(&keys) {
-        assert!(v.yes && v.authentic(&k.public()))
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let votes = runtime.block_on(over_tls(&site, &keys, &peers));
+    for (v, k) in votes.iter().zip(&keys) {
+        assert!(v.yes && v.authentic(&k.public()))
+    }
     runtime.block_on(collect(&site, &keys, &votes));
     let now = SystemClock.now();
     let apply = |votes: &[Vote]| site.view.apply(r, votes, now, &site.user, &site.role);

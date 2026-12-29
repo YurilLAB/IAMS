@@ -1,5 +1,5 @@
 digraph IAMS {
-    graph [bgcolor="white",pad=0.24,nodesep=0.20,ranksep=0.38,fontname="DejaVu Sans",fontsize=13,compound=true]
+    graph [bgcolor="white",pad=0.24,nodesep=0.20,ranksep=0.38,fontname="DejaVu Sans",fontsize=13,compound=true,remincross=false]
     node [shape=box,style="rounded,filled",fontname="DejaVu Sans",fontsize=11,margin="0.14,0.09",color="#3f6979",fillcolor="#eef5f7",fontcolor="#123543"]
     edge [color="#56707d",arrowsize=0.62,fontname="DejaVu Sans",fontsize=10,fontcolor="#304b59"]
     subgraph cluster_path {
@@ -21,18 +21,25 @@ digraph IAMS {
     subgraph cluster_lab {
         label="Isolated role-grant fixture   /   no production connection"
         color="#78b4a5"
-        proposal [label="One role change\nOperator evidence and pinned state"]
+        proposal [label="One role change\nOperator evidence and pinned state\nPinned vote relays"]
         node [fillcolor="#e3f5ed",color="#348269"]
-        {rank=same; K1 -> K2 -> K3 -> K4 -> K5 [style=invis,weight=100]}
-        proposal -> {K1 K2 K3 K4 K5}
+        {rank=same; K1; K2; K3; K4; K5}
+        proposal [ordering=out]
+        proposal -> K1
+        proposal -> K2
+        proposal -> K3
+        proposal -> K4
+        proposal -> K5
         {K1 K2 K3 K4 K5} -> verify
         verify [label="Verify 3 distinct signatures\nRecheck epoch and expiry"]
         order [label="PostgreSQL 16\nReserve ID and revision"]
-        signer [label="Test signer verifies bundle\nCommit record and receipt"]
+        signer [label="Confined signer checks votes\nand signed reservation"]
         reject [label="No change",color="#b05f42",fillcolor="#ffede2"]
         verify -> order
         verify -> reject [label="insufficient"]
         order -> signer
+        signer -> saved
+        saved [label="Conditional update\nSigned completion receipt"]
         order -> reject [label="conflict"]
         {rank=same; order;reject}
     }
