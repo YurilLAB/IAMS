@@ -83,6 +83,15 @@ pub(super) async fn exercise(order: &Order, view: &View, request: &Request, befo
         lose_ack: false,
     };
     assert_eq!(counts(order).await, (1, 0, 0));
+    access::revoked(order, true).await;
+    assert_eq!(
+        service
+            .deliver(view, request, before, &inbox)
+            .await
+            .unwrap(),
+        Denied
+    );
+    access::revoked(order, false).await;
     let mut changed = request.clone();
     changed.proposal.grant.notice.inbox[0] ^= 1;
     assert_eq!(
@@ -103,7 +112,7 @@ pub(super) async fn exercise(order: &Order, view: &View, request: &Request, befo
     );
     let p = &request.proposal;
     // Simulate an expired delivery at the independent receiver's clock.
-    assert!(!inbox.accept(p.id, &p.grant.notice, p.issued).await);
+    assert!(!inbox.accept(p.id, &p.grant.notice, 0).await);
     assert_eq!(counts(order).await, (1, 0, 0));
     assert_eq!(
         service

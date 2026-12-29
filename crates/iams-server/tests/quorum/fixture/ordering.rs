@@ -1,5 +1,6 @@
 //! Disposable PostgreSQL ordering and signer fixture. Never migrate a live
 //! IAMS database here. Only the test schema has this receipt table.
+mod access;
 mod epoch;
 mod outbox;
 use super::signer::Signer;
@@ -245,6 +246,7 @@ pub(super) async fn exercise(
         signer,
         key,
     });
+    let delegator = access::install(&order, site, &store).await;
     outbox::create(&order).await;
     epoch::bootstrap(&order, site).await;
     let count = || async {
@@ -254,6 +256,7 @@ pub(super) async fn exercise(
             .unwrap()
             .get::<i64, _>("n")
     };
+    access::exercise(&order, site, &delegator, votes).await;
     for split in [false, true] {
         assert_eq!(
             screened(split, &order, view, r, &votes[..2], &site.user).await,

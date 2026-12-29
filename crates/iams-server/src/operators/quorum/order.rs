@@ -2,6 +2,7 @@
 //! grant. The HTTP process must not hold this role, key or database access.
 //! There is no production wiring or migration, and no automatic bootstrap.
 //! All session, device and permission facts require a pinned current view.
+mod access;
 mod epoch;
 mod outbox;
 use super::{

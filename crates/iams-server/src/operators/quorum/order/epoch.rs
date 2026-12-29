@@ -81,7 +81,13 @@ pub(super) async fn locked(
     let Some(row) = row else { return Ok(None) };
     let domain = row.try_get::<Json<Domain>, _>("domain")?.0;
     let recorded = row.try_get::<Json<Operators>, _>("recorded")?.0;
-    Ok((order.owns(&domain) && view.current(&domain, &recorded)).then_some(tx))
+    if !order.owns(&domain)
+        || !view.current(&domain, &recorded)
+        || !access::current(&mut tx, view, p).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(tx))
 }
 
 #[derive(Debug, Clone, Copy)]
