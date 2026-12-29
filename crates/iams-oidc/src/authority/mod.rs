@@ -587,6 +587,10 @@ pub struct PasskeyAccepted {
 /// Somebody is signed in, and an application will get a code for it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finished {
+    /// In an external release, preserve the exact authorized expiry even
+    /// when the vote round crossed a wall-clock second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_expiry: Option<u64>,
     /// What the code is good for.
     pub grant: String,
     /// Where to send it.
@@ -624,6 +628,9 @@ pub struct Tokens {
 /// A new refresh token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FreshRefreshToken {
+    /// Exact issuance time selected by the verifier for a voted rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_issue: Option<u64>,
     /// For the application. Nobody keeps a copy.
     pub token: String,
     /// What it is good for.

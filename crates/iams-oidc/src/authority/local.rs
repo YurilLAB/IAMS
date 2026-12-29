@@ -305,6 +305,9 @@ struct Grant {
     exp: u64,
     /// Fingerprint of the code or refresh token.
     secret: String,
+    /// Fingerprint of the authorization code that opened a voted family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<[u8; 32]>,
     /// For codes only.
     code: Option<CodeGrant>,
     /// Fingerprint of the application's key, if it has one.
@@ -3119,6 +3122,7 @@ impl LocalAuthority {
             amr: Vec::new(),
             exp: now + self.rules.read().code_ttl,
             secret: code_hash,
+            family: None,
             code: Some(CodeGrant {
                 redirect_uri: request.redirect_uri.clone(),
                 code_challenge: request.code_challenge.clone(),
@@ -3145,6 +3149,7 @@ impl LocalAuthority {
         session: Option<NewSession>,
     ) -> Finished {
         Finished {
+            approved_expiry: self.release.is_some().then_some(grant.exp),
             grant: self.seal(CODE, grant),
             redirect_uri: request.redirect_uri,
             auth_time: grant.auth_time,
@@ -3389,7 +3394,13 @@ impl LocalAuthority {
         // With an external key, first require a committed result. The token
         // still cannot leave the authority until the audit append succeeds.
         let external = if let Some(gate) = &self.release {
-            Some((gate, external::credential(&grant.secret)?, event))
+            let input = external::credential(&grant.secret)?;
+            let family = if before.is_some() {
+                grant.family.ok_or_else(super::release::denied)?
+            } else {
+                input
+            };
+            Some((gate, input, family, event))
         } else {
             self.record(event)?;
             None
@@ -3403,21 +3414,23 @@ impl LocalAuthority {
             let idle = rules.admin_idle_max.max(rules.access_token_ttl + 60);
             let grant = Grant {
                 exp: grant.exp.min(due_at),
+                family: external.as_ref().map(|e| e.2),
                 secret: hash::fingerprint(&token),
                 idle_until: grant.is_for_admins().then_some(now + idle),
                 ..grant
             };
             FreshRefreshToken {
+                approved_issue: external.is_some().then_some(now),
                 expires_at: grant.exp.min(grant.idle_until.unwrap_or(u64::MAX)),
                 grant: self.seal(REFRESH, &grant),
                 token,
             }
         });
-        if let Some((gate, input, event)) = external {
+        if let Some((gate, input, family, event)) = external {
             let signed = self.check_tokens(
                 gate,
                 user,
-                (input, before.is_some()),
+                (input, family, before.is_some()),
                 &access,
                 id.as_ref(),
                 refresh.as_ref(),

@@ -121,6 +121,8 @@ async fn previous(
                     .fetch_optional(&mut **tx)
                     .await?;
             Ok(ended.is_none()
+                && pair.nonce == nonce
+                && pair.family == p.input
                 && code.code_hash == source
                 && code.user_id == p.subject
                 && code.tenant_id == p.tenant
@@ -148,6 +150,10 @@ async fn previous(
             let Some(row) = row else { return Ok(false) };
             let token = row.try_get::<Json<RefreshToken>, _>("data")?.0;
             Ok(prior.device == pair.device
+                && prior.family == pair.family
+                && prior.series == pair.series
+                && token.family_id == b64::encode(pair.family)
+                && token.mark == b64::encode(pair.series)
                 && token.token_hash == source
                 && token.user_id == p.subject
                 && token.tenant_id == p.tenant

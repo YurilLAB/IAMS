@@ -104,12 +104,12 @@ impl LocalAuthority {
         &self,
         gate: &Boundary,
         user: &User,
-        source: (Digest, bool),
+        source: (Digest, Digest, bool),
         access: &AccessClaims,
         id: Option<&IdClaims>,
         next: Option<&FreshRefreshToken>,
     ) -> Result<Signed, Refusal> {
-        let (input, refresh) = source;
+        let (input, family, refresh) = source;
         let id = id.ok_or_else(denied)?;
         let next = next.ok_or_else(denied)?;
         let key = access.cnf.as_ref().ok_or_else(denied)?;
@@ -125,6 +125,9 @@ impl LocalAuthority {
             identity: serde_json::to_vec(id).map_err(|_| denied())?,
         };
         let pair = Pair {
+            family,
+            series: credential(&iams_crypto::issued::series_of(&next.token).ok_or_else(denied)?)?,
+            nonce: id.nonce.as_ref().map(|n| sha256(n.as_bytes())),
             device: sha256(key.jkt.as_bytes()),
             access: sha256(&bodies.access),
             identity: sha256(&bodies.identity),

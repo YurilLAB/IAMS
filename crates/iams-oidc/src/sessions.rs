@@ -188,7 +188,9 @@ impl Provider {
                 code_challenge: flow.code_challenge,
                 auth_time: done.auth_time,
                 amr: done.amr,
-                expires_at: self.now() + self.config.code_ttl,
+                expires_at: done
+                    .approved_expiry
+                    .unwrap_or_else(|| self.now() + self.config.code_ttl),
                 used: false,
                 grant: done.grant,
             })

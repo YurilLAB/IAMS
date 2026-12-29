@@ -36,6 +36,10 @@ pub enum Flow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pair {
+    /// Code fingerprint and independent identifier of the refresh series.
+    pub family: Digest,
+    pub series: Digest,
+    pub nonce: Option<Digest>,
     pub device: Digest,
     pub access: Digest,
     pub identity: Digest,
@@ -381,6 +385,9 @@ mod tests {
             sealed: [18; 32],
             valid_until: 600,
             flow: Flow::Redeem(Pair {
+                family: [16; 32],
+                series: [22; 32],
+                nonce: Some([23; 32]),
                 device: [19; 32],
                 access: [20; 32],
                 identity: [21; 32],
@@ -396,7 +403,7 @@ mod tests {
         // Python json.dumps(...,separators=(',',':')) with lowercase UUIDs.
         assert_eq!(
             b64::encode(s.ballot().digest),
-            "2GIg6TlYuOvE0LDPsAB5d2sr9MTX4_ecb7uU3EiGtsY"
+            "LEn_UHHHGtNZXb5Ah9eJoIu3DHkgX38X7H5qInyHPYI"
         );
         assert!(!s.current(14) && s.current(15) && s.current(44) && !s.current(45));
         s.methods.pop();
@@ -450,6 +457,21 @@ mod tests {
             |s| {
                 if let Flow::Redeem(f) = s.flow {
                     s.flow = Flow::Refresh(f)
+                }
+            },
+            |s| {
+                if let Flow::Redeem(f) = &mut s.flow {
+                    f.family[0] ^= 1
+                }
+            },
+            |s| {
+                if let Flow::Redeem(f) = &mut s.flow {
+                    f.series[0] ^= 1
+                }
+            },
+            |s| {
+                if let Flow::Redeem(f) = &mut s.flow {
+                    f.nonce = None
                 }
             },
             |s| {

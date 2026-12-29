@@ -145,7 +145,14 @@ impl Issuance {
                     && p.valid_until - p.issued <= 60
             }
             Flow::Redeem(pair) | Flow::Refresh(pair) => {
-                pair.device != [0; 32]
+                pair.family != [0; 32]
+                    && pair.series != [0; 32]
+                    && match p.flow {
+                        Flow::Redeem(_) => pair.family == p.input,
+                        Flow::Refresh(_) => pair.nonce.is_none(),
+                        Flow::Login { .. } => false,
+                    }
+                    && pair.device != [0; 32]
                     && pair.access != [0; 32]
                     && pair.identity != [0; 32]
                     && p.expires <= pair.access_until
@@ -209,6 +216,7 @@ impl Issuance {
             && i.name.is_none()
             && i.preferred_username.is_none()
             && i.email.is_none()
+            && i.nonce.as_ref().map(|n| sha256(n.as_bytes())) == pair.nonce
             && (!matches!(p.flow, Flow::Refresh(_)) || i.nonce.is_none())
     }
 }
