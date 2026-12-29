@@ -1,6 +1,8 @@
 //! Exercise the actual filter executable with only inherited Unix sockets.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used)]
+#[path = "common/worker.rs"]
+mod worker;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::{
@@ -34,7 +36,7 @@ impl Filter {
         client.set_read_timeout(limit).unwrap();
         porter.set_read_timeout(limit).unwrap();
         report.set_read_timeout(limit).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(worker::IAMS)
             .arg("scanner")
             .args(supervised.then_some("--supervised"))
             .env_clear()

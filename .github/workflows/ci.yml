@@ -17,6 +17,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 4
   IAMS_CI_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  IAMS_CI_CHECKOUT: ${{ github.sha }}
+  IAMS_CI_BASE: ${{ github.event.pull_request.base.sha }}
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   RUSTFLAGS: -D warnings
@@ -43,7 +45,7 @@ jobs:
           "$RUNNER_TEMP/actionlint"
       - run: python3 -B -m unittest discover -s scripts/ci -v
       - run: python3 scripts/check-quorum-inventory.py
-      - run: shellcheck deploy/test-scanner.sh scripts/ci/measure.sh
+      - run: shellcheck deploy/test-scanner.sh
       - name: Check deployment script syntax
         run: for script in deploy/*.sh; do bash -n "$script"; done
 
@@ -148,12 +150,8 @@ jobs:
           tool: cargo-llvm-cov@0.9.4
           fallback: none
       - *cache
-      - name: Measure libraries and integration suites with normal confined workers
-        run: bash scripts/ci/measure.sh "$RUNNER_TEMP/iams.lcov"
-      - name: Report measured lines per crate and changes relative to the base
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 -B scripts/ci/coverage_report.py "$RUNNER_TEMP/iams.lcov" "$BASE"
+      - name: Measure the workspace and verify changed lines against the base
+        run: python3 -B scripts/ci/measure.py --base "$IAMS_CI_BASE"
 
   service:
     name: systemd service

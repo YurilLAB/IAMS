@@ -78,3 +78,22 @@ diff --git a/foreign b/foreign
         for raw in [["SF:a", "DA:2,1"], ["DA:1,1"], ["SF:a", "DA:3,-1", "end_of_record"]]:
             with self.assertRaises(ValueError):
                 report.measured(raw, Path("/work"), {"a"})
+
+    def test_changed_line_gaps_keep_zero_hits_separate_from_unmapped_positions(self):
+        name = "crates/server/src/parser.rs"
+        hits = {name: (1, 5, {1: False, 2: False, 3: True, 4: False, 5: False})}
+        text = report.gaps(hits, {name: {1, 2, 3, 5, 6, 9}, "crates/other/unmapped.rs": {3}})
+        self.assertIn(f"`{name}` | 3 | 1–2, 5 |", text)
+        self.assertNotIn("unmapped.rs", text)
+        self.assertEqual(report.gaps(hits, {}), "")
+
+    def test_changed_line_report_is_bounded_and_escapes_filenames(self):
+        bad = "crates/a/src/|<arbitrary>.rs"
+        good = "crates/b/src/a.rs"
+        hits = {bad: (0, 3, {1: False, 2: False, 3: False}), good: (0, 1, {1: False})}
+        text = report.gaps(hits, {bad: {1, 2, 3}, good: {1}}, limit=1)
+        self.assertNotIn(bad, text)
+        self.assertNotIn(good, text)
+        self.assertIn("other source", text)
+        self.assertIn("1–3", text)
+        self.assertEqual(report.intervals([1, 2, 4, 5, 8], limit=2), "1–2, 4–5, …")

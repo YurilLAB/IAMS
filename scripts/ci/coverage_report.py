@@ -4,9 +4,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import sys
 
-from evidence import attribution, checkout, summary
+from evidence import attribution, summary
 
 
 def git(*args):
@@ -21,7 +20,8 @@ def sources():
 def changed(base, files):
     if not re.fullmatch("[0-9a-f]{40}", base):
         raise ValueError("expected the full pull request base revision")
-    patch = git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0",
+    patch = git("-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff",
+                "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0",
                 "--find-renames", base, "HEAD", "--", "crates")
     return additions(patch, files)
 
@@ -135,19 +135,53 @@ def table(files, hits, diff):
     return "\n".join(rows)
 
 
-if __name__ == "__main__":
-    start = checkout()
+def intervals(numbers, limit=8):
+    """Summarize a sorted sequence without printing source content."""
+    ranges = []
+    for n in numbers:
+        if ranges and n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    labels = [str(lo) if lo == hi else f"{lo}–{hi}" for lo, hi in ranges[:limit]]
+    if len(ranges) > limit:
+        labels.append("…")
+    return ", ".join(labels)
+
+
+def gaps(hits, diff, limit=15):
+    if not diff:
+        return ""
+    missed = []
+    for name, added in diff.items():
+        positions = hits.get(name, (0, 0, {}))[2]
+        missing = sorted(n for n in added if positions.get(n) is False)
+        if missing:
+            missed.append((len(missing), name, intervals(missing)))
+    if not missed:
+        return "No mapped changed lines had zero hits."
+    rows = [f"### Changed lines with zero hits in {len(missed)} files",
+            "", f"Showing up to {limit} files, ordered by number of missed lines. "
+            "Unmapped additions are excluded. A hit records execution, not a tested assertion.",
+            "", "| File | Missed | First ranges |", "|---|---:|---|"]
+    for count, name, ranges in sorted(missed, key=lambda row: (-row[0], row[1]))[:limit]:
+        # Keep arbitrary filenames out of Markdown and workflow commands.
+        label = name if re.fullmatch(r"crates/[a-zA-Z0-9_./-]{1,240}", name) else "other source"
+        rows.append(f"| `{label}` | {count} | {ranges} |")
+    return "\n".join(rows)
+
+
+def publish(start, lcov, native_path, base):
     files = sources()
-    base = sys.argv[2] if len(sys.argv) > 2 else ""
     diff = changed(base, files) if base else {}
-    with open(sys.argv[1], encoding="utf-8") as report:
+    with lcov.open(encoding="utf-8") as report:
         hits = measured(report, Path.cwd(), files)
-    with open(sys.argv[1] + ".json", encoding="utf-8") as native:
+    with native_path.open(encoding="utf-8") as native:
         cross_check(hits, json.load(native), Path.cwd(), files)
     note = f"Changes relative to `{base}`." if base else "No pull request base for comparison."
     label, error = attribution(start)
     if error:
-        sys.exit(error)
+        raise ValueError(error)
     summary(f"""### Rust line coverage
 
 {label}. {note}
@@ -160,6 +194,8 @@ The changes column counts distinct added or modified lines with a DA mapping.
 LLVM computes these measures separately. A dash means no mapped changes.
 Unmapped lines include comments, blank lines and code with no line counter.
 This includes unit tests in source files and selected integration suites.
-The quorum test driver is measured. Its confined child processes are not
-instrumented. Root and systemd checks run in other jobs.
+The scanner and quorum test drivers are measured. Their confined child
+processes run without instrumentation. Root and systemd checks run in other jobs.
+
+{gaps(hits, diff)}
 """)

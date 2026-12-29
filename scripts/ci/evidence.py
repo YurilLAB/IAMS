@@ -18,6 +18,7 @@ STORE = {"pg-version", "pg-conformance", "pg-limited-role", "pg-refresh-race", "
 LANDLOCK = {"landlock-files", "landlock-tcp"}
 OPTIONAL = {
     "workspace": LANDLOCK | {"landlock-services"},
+    "coverage": LANDLOCK | {"landlock-services"},
     "postgres": {"landlock-services"},
     "root": {"unprivileged-mount-namespace"},
 }
@@ -29,7 +30,7 @@ PROFILES = {
     "root-postgres": SCANNER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "pg-isolation"
     },
-    "coverage": STORE | QUORUM | {"pg-backup", "pg-backup-peer", "scim-lifecycle", "password-js"},
+    "coverage": STORE | QUORUM | {"pg-backup", "pg-backup-peer", "scim-lifecycle", "password-js", "scanner-process"},
     "msrv": {"scanner-process"},
 }
 
@@ -52,6 +53,14 @@ def checkout():
     return revision(), bool(status)
 
 
+def parents():
+    # Read the actual commit headers. A shallow checkout can omit the two
+    # parent objects even though their IDs are recorded in the commit.
+    commit = subprocess.check_output(["git", "cat-file", "commit", "HEAD"])
+    header = commit.partition(b"\n\n")[0]
+    return [p.decode("ascii") for p in re.findall(rb"^parent ([0-9a-f]{40})$", header, re.M)]
+
+
 def attribution(start):
     tested, dirty_before = start
     final, dirty_after = checkout()
@@ -63,6 +72,17 @@ def attribution(start):
         label += f" from proposed head `{head}`"
     if final != tested:
         return label, "The checkout changed during this command."
+    expected = os.getenv("IAMS_CI_CHECKOUT", "")
+    base = os.getenv("IAMS_CI_BASE", "")
+    if expected:
+        if not head or expected != tested:
+            return label, "The checkout differs from the workflow revision."
+        if base:
+            if not re.fullmatch("[0-9a-f]{40}", base) or parents() != [base, head]:
+                return label, "The merge parents differ from the event base and proposed head."
+            label += f" against base `{base}`"
+        elif head != tested:
+            return label, "The push revision differs from the checkout."
     if dirty_before or dirty_after:
         if head:
             return label, "The CI checkout has uncommitted files."

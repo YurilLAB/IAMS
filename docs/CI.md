@@ -3,9 +3,10 @@
 [CI](../.github/workflows/ci.yml) runs for pull requests and each push to
 `main`. Superseded runs of the same PR can be cancelled. Check the job
 summary for the **tested checkout**. On a PR, GitHub usually tests a merge
-of the proposed head and the target branch. The summary includes both
-revisions. Test, coverage and release reports fail on a changed revision
-or uncommitted files in CI. Local reports identify worktrees with edits.
+of the proposed head and the target branch. Test, coverage and release
+reports compare the checkout to the workflow revision. On a PR they check
+both parent IDs against the event's base and proposed head, including in
+a shallow checkout. A mismatch or uncommitted files fail the job. Local reports identify worktrees with edits.
 A green run on an earlier head says nothing about a later one.
 
 | Check | What it runs |
@@ -14,7 +15,7 @@ A green run on an earlier head says nothing about a later one.
 | fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
 | minimum supported Rust | Compile all targets on Rust 1.89, run library tests for every crate and exercise the scanner process |
 | tests on PostgreSQL | Run the five-process fixture, the store, OIDC and server suites, and a privileged isolation run against PostgreSQL 16 |
-| Rust line coverage | Measure the libraries, selected integration suites and quorum driver with an independent PostgreSQL 16 service |
+| Rust line coverage | Measure library and binary tests, discovered integration suites and the quorum driver with an independent PostgreSQL 16 service |
 | systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss and test encrypted credentials |
 | static build | Test the workspace natively on x86-64 and ARM64 under musl, verify the release, check hardware and exercise it in older distribution containers |
 | fuzzing | Check the separate lockfile, enumerate all registered targets and use their seed corpora |
@@ -74,12 +75,20 @@ totals. Each file must agree with LLVM's native JSON summary. The
 changed-line column uses the PR base and distinct new or modified lines
 with a position counter. Those counters and LLVM file totals can differ
 in either direction. Added lines with no mapping, including comments,
-are reported separately. Removed lines have no coverage value. A missing
+are reported separately. The report lists up to 15 files with the most
+mapped changes that saw zero hits and the first eight ranges per file.
+It excludes source text, untracked files and unmapped additions from that
+list. Removed lines have no coverage value. A missing
 crate, mismatched export or corrupt report fails the job. The percentages are measurements, with no arbitrary pass
-threshold. The [measurement script](../scripts/ci/measure.sh) builds a
-normal worker first. Profiling hooks would try to write files when a
-confined process exits. The driver is measured and exercises those
-workers without relaxing confinement. Systemd, root and separate
+threshold. The [measurement script](../scripts/ci/measure.py)
+uses locked Cargo metadata to discover integration targets. The isolation,
+memory and own_root targets run separately with uninstrumented executables.
+An obsolete exclusion, conflicting target name or suite requiring an
+unselected feature fails the inventory. The job cleans raw counters and
+uses fresh, private report files. Only verified reports can be copied
+to the optional output path. It builds a normal worker first. Profiling hooks would try to write files when a
+confined process exits. The scanner and quorum drivers are measured.
+They exercise those workers without relaxing confinement. Systemd, root and separate
 process behavior need their own checks even when a coverage figure is high.
 
 ## Reproduce
@@ -125,8 +134,7 @@ backup and the quorum fixture exercise PostgreSQL. Use Rust stable.
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov --version 0.9.4 --locked
 report="$(mktemp -d)/iams.lcov"
-bash scripts/ci/measure.sh "$report"
-python3 -B scripts/ci/coverage_report.py "$report" "$(git merge-base HEAD origin/main)"
+python3 -B scripts/ci/measure.py --base "$(git merge-base HEAD origin/main)" --output "$report"
 ```
 
 For stacked work, use the merge base with the target branch of the PR.

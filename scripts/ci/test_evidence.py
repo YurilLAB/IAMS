@@ -86,6 +86,29 @@ sys.exit(int(sys.argv[1]))
             with patch.dict(os.environ, {"IAMS_CI_HEAD": "invalid"}, clear=True):
                 self.assertIsNotNone(evidence.attribution(tested)[1])
 
+    def test_workflow_revision_and_both_merge_parents_have_to_match(self):
+        tested, base, head = ("0" * 40, False), "a" * 40, "b" * 40
+        environment = {"IAMS_CI_CHECKOUT": tested[0], "IAMS_CI_HEAD": head, "IAMS_CI_BASE": base}
+        with patch.object(evidence, "checkout", return_value=tested):
+            with patch.dict(os.environ, environment, clear=True):
+                with patch.object(evidence, "parents", return_value=[base, head]):
+                    self.assertIsNone(evidence.attribution(tested)[1])
+                for wrong in [[head, base], [head], [base, head, base], [base, "c" * 40]]:
+                    with patch.object(evidence, "parents", return_value=wrong):
+                        self.assertIsNotNone(evidence.attribution(tested)[1])
+                os.environ["IAMS_CI_BASE"] = ""
+                self.assertIsNotNone(evidence.attribution(tested)[1])
+                os.environ["IAMS_CI_HEAD"] = tested[0]
+                self.assertIsNone(evidence.attribution(tested)[1])
+                os.environ["IAMS_CI_CHECKOUT"] = head
+                self.assertIsNotNone(evidence.attribution(tested)[1])
+
+    def test_shallow_parent_reader_ignores_signature_and_message(self):
+        a, b, c = (n * 40 for n in "abc")
+        commit = f"tree {c}\nparent {a}\nparent {b}\ngpgsig data\n parent {b}\n\nparent {c}\n"
+        with patch.object(evidence.subprocess, "check_output", return_value=commit.encode()):
+            self.assertEqual(evidence.parents(), [a, b])
+
     def test_command_summary_carries_only_known_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "summary"
