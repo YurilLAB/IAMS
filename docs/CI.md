@@ -60,7 +60,8 @@ SCRAM authentication for local connections. It waits for the TCP listener
 to avoid the initialization server. The store test verifies a local
 connection in PostgreSQL's session view from a TCP connection and checks
 that both transports see the same committed data. The isolation suite also
-requires a successful socket query and a real sign-in. If the kernel
+requires a successful socket query as the harness and the ordinary
+application user, followed by a real sign-in. If the kernel
 permits unprivileged user namespaces, the additional `pg-socket-isolation`
 condition tests private mounts with and without Landlock.
 

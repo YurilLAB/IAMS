@@ -1913,7 +1913,16 @@ fn with_postgres_and_a_local_list(change: impl FnOnce(&mut Site)) {
 
 /// Run a statement with `psql`, or say why not.
 fn sql(url: &str, statement: &str) -> Result<String, String> {
+    sql_as(url, statement, None)
+}
+
+fn sql_as(url: &str, statement: &str, user: Option<u32>) -> Result<String, String> {
     let mut psql = Command::new("psql");
+    if let Some(id) = user {
+        // Same account as Site::command. The test harness itself can walk
+        // directories the server may not be able to traverse.
+        psql.uid(id).gid(id).current_dir("/");
+    }
     let out = psql
         .args(["-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c"])
         .args([statement, url])
@@ -1960,6 +1969,18 @@ fn a_database_on_this_machine_is_reached_through_its_socket() {
         return;
     }
     iams_core::conformance::observed("pg-socket-psql");
+    if root() {
+        let local_user = sql_as(
+            local.as_str(),
+            "SELECT inet_client_addr() IS NULL",
+            Some(ORDINARY_USER),
+        );
+        assert!(
+            local_user.as_deref() == Ok("t"),
+            "the ordinary application user must also reach PostgreSQL over the socket"
+        );
+        iams_core::conformance::observed("pg-socket-application-user");
+    }
     // Always exercise the real application connection. The additional
     // mount restrictions require unprivileged user namespaces.
     let private_mount = have_own_root();

@@ -51,7 +51,8 @@ PROFILES = {
     },
     "root-postgres": SCANNER | PG_CLUSTER | {
         "root-file-ownership", "root-descriptor-limit", "root-process-separation", "root-split-separation",
-        "openssh-agent", "admin-js", "pg-isolation", "pg-socket-psql", "pg-socket-sign-in",
+        "openssh-agent", "admin-js", "pg-isolation", "pg-socket-psql", "pg-socket-application-user",
+        "pg-socket-sign-in",
     },
     "coverage": STORE | QUORUM | BASIC | {"pg-backup", "pg-backup-peer", "git-history"},
     "msrv": BASIC,
