@@ -65,18 +65,31 @@ impl Plan {
         self.snapshot
             .leased(&self.request, &self.lease, self.root, now)
     }
-    async fn check(&self, order: &Orderer<'_>, view: &View) -> Option<()> {
+    async fn check(&self, order: &Orderer<'_>, view: &View) -> Option<activation::Publication> {
         let mut tx = epoch::fenced(order, view, self.lease.issued, self.lease.until)
             .await
             .ok()??;
-        activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
+        // Before installing the restriction, verify this session's rights
+        // explicitly. Every subsequent transaction checks both in fenced().
+        if order.writer.is_none()
+            && !self
+                .database
+                .writer
+                .check(&mut tx, &self.database.schema)
+                .await
+                .ok()?
+        {
+            return None;
+        }
+        let publication = activation::pinned(&mut tx, &self.lease, self.root, self.startup).await?;
         if !super::access::current(&mut tx, view, &self.request.proposal)
             .await
             .ok()?
         {
             return None;
         }
-        tx.commit().await.ok()
+        tx.commit().await.ok()?;
+        Some(publication)
     }
 }
 
@@ -259,11 +272,11 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
         &key,
         &signer,
         &holds,
-    )
-    .restricted(&plan.database.writer);
-    runtime
+    );
+    let publication = runtime
         .block_on(plan.check(&order, &view))
         .ok_or_else(invalid)?;
+    let order = order.restricted(&plan.database.writer, publication);
     let service = Service {
         plan: &plan,
         view: &view,

@@ -428,6 +428,11 @@ The online grant fixture uses `iams grant-orderer`. Its supervisor pins
 one `order::process::Plan` including the exact proposal, snapshot, signer,
 domain, lease, database role and address, startup checkpoint and hold
 journal head. The grant worker locks an existing ordering key and hold file.
+Every grant transaction and recorded retry checks the externally pinned
+publication and minimum lease fence under the live epoch lock. Restoring
+a different startup record or shortening this lease stops even a running
+worker. This check depends on a trusted database and the supervisor's
+independent checkpoint.
 The control socket supplies a disposable restricted database password
 separately from the public pin. This profile requires a trusted loopback
 PostgreSQL service on the ordering host. It opens one connection before

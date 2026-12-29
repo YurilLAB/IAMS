@@ -52,7 +52,7 @@ pub struct Orderer<'a> {
     signer: &'a dyn RecordSigner,
     holds: &'a Holds,
     key: &'a SigningKey,
-    writer: Option<&'a rights::Writer>,
+    writer: Option<(&'a rights::Writer, activation::Publication)>,
 }
 
 impl std::fmt::Debug for Orderer<'_> {
@@ -101,8 +101,13 @@ impl<'a> Orderer<'a> {
 
     /// This credential may only execute grants. Keep the administrative
     /// epoch transition, lease renewal and recovery paths separate.
-    pub fn restricted(mut self, writer: &'a rights::Writer) -> Self {
-        self.writer = Some(writer);
+    #[cfg(target_os = "linux")]
+    fn restricted(
+        mut self,
+        writer: &'a rights::Writer,
+        publication: activation::Publication,
+    ) -> Self {
+        self.writer = Some((writer, publication));
         self
     }
 

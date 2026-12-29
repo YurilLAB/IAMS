@@ -35,7 +35,10 @@ The PostgreSQL suite checks the connected server's major version,
 store conformance with owner and limited logins, concurrent migration,
 refresh ordering, actual HTTP and OIDC database connections, backup,
 recovery with an independent instance’s audit log, file and TCP
-restrictions, the isolated role, grants and issuance.
+restrictions, the isolated role, grants and issuance. A separate cold
+grant exercise changes the startup record and shortens the lease fence
+in the disposable owner session. The already running worker must reject
+both a new grant and return of a recorded result in each state.
 The evidence connection test verifies the restricted login, backend
 process, schema path and statement, lock and idle timeouts. It rejects
 pools that can return more than one session or recycle it on a timer.

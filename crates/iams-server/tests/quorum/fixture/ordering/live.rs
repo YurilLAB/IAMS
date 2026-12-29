@@ -367,7 +367,93 @@ async fn fresh(url: &str, split: bool) {
         .unwrap();
     writer.retire(&order.pool).await;
 }
+/// Simulate a database restore in the trusted administrative session.
+/// The live worker must see both the retained publication and the lease
+/// floor for an initial grant and for returning a recorded result.
+async fn restored(url: &str) {
+    let keys = std::array::from_fn(|_| KeeperSecret::generate());
+    let key = SigningKey::generate(Algorithm::EdDSA);
+    let signer = Signer::start();
+    let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key, 30).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut peers: [_; 5] = std::array::from_fn(|i| {
+        let path = dir.path().join(i.to_string());
+        iams_server::keystore::write_private(&path, b"").unwrap();
+        Peer::start(&keys[i], &site, &path, None)
+    });
+    let started = peers.each_ref().map(|p| p.ready.clone());
+    let (order, store, _) = initialize(url, &site, signer, key, &started).await;
+    let writer = rights::Login::provision(&order).await;
+    let mut worker = worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
+    let votes: Vec<_> = peers[2..]
+        .iter_mut()
+        .map(|p| p.vote(&site.request).unwrap())
+        .collect();
+    assert!(site.view.permits(&site.request, &votes, SystemClock.now()));
+    let digest = site.request.proposal.ballot().digest;
+    let endpoint = Submit::new(worker.app.try_clone().unwrap()).unwrap();
+    for committed in [false, true] {
+        let expected = store.user(site.user.id).await.unwrap().unwrap();
+        let previous = outbox::counts(&order).await;
+        for (table, field, delta) in [
+            ("startup", "published", 1_i64),
+            ("fence", "leased_until", -1),
+        ] {
+            let sql = format!(
+                "UPDATE {}.{table} SET {field}={field}+$1 WHERE singleton",
+                order.schema
+            );
+            for offset in [delta, -delta] {
+                assert_eq!(
+                    query(&sql)
+                        .bind(offset)
+                        .execute(&order.pool)
+                        .await
+                        .unwrap()
+                        .rows_affected(),
+                    1
+                );
+                if offset == delta {
+                    assert!(endpoint.observe(*random::bytes()).unwrap().is_none());
+                    assert!(
+                        matches!(
+                            endpoint.submit(digest, &votes).await.unwrap(),
+                            approval::ResultOfGrant::Denied
+                        ),
+                        "grant requires the current {table} even on retry"
+                    );
+                    assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), expected);
+                    assert_eq!(outbox::counts(&order).await, previous);
+                }
+            }
+        }
+        let result = endpoint.submit(digest, &votes).await.unwrap();
+        assert!(matches!(
+            (committed, result),
+            (false, approval::ResultOfGrant::Committed(_))
+                | (true, approval::ResultOfGrant::Recorded(_))
+        ));
+    }
+    let status = worker.control.status().unwrap();
+    assert_eq!((status.commits, status.recorded, status.denied), (1, 1, 4));
+    let user = store.user(site.user.id).await.unwrap().unwrap();
+    assert!(user.has_role(site.role.id, SystemClock.now()));
+    assert!(is_genuine(&order.signer.public, &user));
+    assert_eq!(user.version, site.user.version + 1);
+    assert_eq!(outbox::counts(&order).await, (1, 0, 0));
+    worker.stop();
+    drop(peers);
+    query(&format!("DROP SCHEMA {} CASCADE", order.schema))
+        .execute(&order.pool)
+        .await
+        .unwrap();
+    writer.retire(&order.pool).await;
+    iams_core::conformance::observed("pg-grant-publication");
+}
 pub(in crate::fixture) async fn exercise(url: &str) {
+    tokio::time::timeout(Duration::from_secs(35), restored(url))
+        .await
+        .unwrap();
     for split in [false, true] {
         tokio::time::timeout(Duration::from_secs(35), fresh(url, split))
             .await
