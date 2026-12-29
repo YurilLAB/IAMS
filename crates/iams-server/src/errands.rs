@@ -12,7 +12,10 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use std::time::Duration;
 
@@ -114,6 +117,8 @@ struct Inner {
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Bytes>>>>,
     next: Mutex<u64>,
     screened: bool,
+    peak: AtomicUsize,
+    full: AtomicU64,
 }
 
 impl Client {
@@ -163,6 +168,8 @@ impl Client {
             waiting,
             next: Mutex::new(0),
             screened,
+            peak: AtomicUsize::new(0),
+            full: AtomicU64::new(0),
         }))
     }
 
@@ -187,6 +194,7 @@ impl Client {
         let (answer, rx) = oneshot::channel();
         let mut waiting = self.0.waiting.lock();
         if self.0.screened && waiting.len() >= 32 {
+            self.0.full.fetch_add(1, Ordering::Relaxed);
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.0
@@ -194,8 +202,23 @@ impl Client {
             .send(question)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         waiting.insert(number, answer);
+        if self.0.screened {
+            self.0.peak.fetch_max(waiting.len(), Ordering::Relaxed);
+        }
         *next = following;
         Ok((number, rx))
+    }
+
+    /// Outstanding frames, high water mark and refusals on this process's
+    /// own connection. A remote front cannot attest to the back's condition.
+    pub fn scan_pressure(&self) -> Option<(usize, usize, u64)> {
+        self.0.screened.then(|| {
+            (
+                self.0.waiting.lock().len(),
+                self.0.peak.load(Ordering::Relaxed),
+                self.0.full.load(Ordering::Relaxed),
+            )
+        })
     }
 
     pub(crate) fn screened(&self) -> bool {
@@ -656,5 +679,6 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert_eq!(*client.0.next.lock(), 32);
+        assert_eq!(client.scan_pressure(), Some((32, 32, 1)));
     }
 }

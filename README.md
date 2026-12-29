@@ -1243,6 +1243,8 @@ collector, and **an audit log with fewer records than before**. To use it, call 
 | `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](#when-somebody-attacks) right now |
 | `iams_alarm_open` | 1 if there was an [alarm of the key keeper](#after-an-alarm-nobody-new-gets-in), here or at another instance, that nobody has looked into |
 | `iams_store_up` | Whether the store answers |
+| `iams_keeper_quorum_enforced` | Whether this running service enforces keeper approvals. Always 0 in this build |
+| `iams_scanner_pending`, `iams_scanner_peak`, `iams_scanner_busy_total` | Current and maximum outstanding requests and overload refusals on a local screened connection. Absent on a remote front |
 | `iams_instances` | How many instances with the same database this one hears of, with itself |
 | `iams_connections`, `iams_connections_max` | Open connections, by listener |
 | `iams_http_requests_total{route,status}`, `iams_http_request_duration_seconds` | Requests, and how long they took |

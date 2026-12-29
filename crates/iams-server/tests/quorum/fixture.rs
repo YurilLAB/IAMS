@@ -404,6 +404,18 @@ async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
             .unwrap_err(),
         Stop::Deadline
     );
+    let stale = std::array::from_fn(|i| {
+        let mut vote = votes[i].clone();
+        vote.ballot.epoch += 1;
+        (keys[i].public(), async move { Some(vote) })
+    });
+    assert_eq!(
+        collector
+            .collect(&site.view, request, stale, within)
+            .await
+            .unwrap_err(),
+        Stop::Insufficient
+    );
     let mut duplicates = ask(5, false);
     duplicates[0].0 = keys[1].public();
     assert_eq!(
@@ -423,6 +435,36 @@ async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
             .unwrap_err(),
         Stop::Deadline
     );
+    // Hold every permit with a pending collection and cancel them all.
+    // No sleeps or races with a timer are required to reproduce overload.
+    let mut in_flight: Vec<_> = (0..16)
+        .map(|_| Box::pin(collector.collect(&site.view, request, ask(0, true), within)))
+        .collect();
+    std::future::poll_fn(|cx| {
+        for call in &mut in_flight {
+            assert!(call.as_mut().poll(cx).is_pending());
+        }
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(collector.counts().in_flight, 16);
+    assert_eq!(
+        collector
+            .collect(&site.view, request, ask(5, false), within)
+            .await
+            .unwrap_err(),
+        Stop::Busy
+    );
+    drop(in_flight);
+    let counts = collector.counts();
+    assert_eq!(counts.peak, 16);
+    assert_eq!(counts.in_flight, 0);
+    assert_eq!(counts.busy, 1);
+    assert_eq!(counts.completed, 3);
+    assert_eq!(counts.timed_out, 2);
+    assert_eq!(counts.denied, 3);
+    assert!(counts.stale_replies >= 3);
+    assert!(counts.total_latency > Duration::ZERO);
 }
 
 pub fn run() {

@@ -73,6 +73,8 @@ async fn they_say_what_has_happened() {
     assert_eq!(before[&event("decoy.used", "denied")], 0.0);
     assert_eq!(before[&event("auth.login", "success")], 0.0);
     assert_eq!(before["iams_store_up"], 1.0);
+    assert_eq!(before["iams_keeper_quorum_enforced"], 0.);
+    assert!(!before.contains_key("iams_scanner_pending"));
     assert_eq!(before["iams_instances"], 1.0);
     assert_eq!(before["iams_under_attack"], 0.0);
     assert_eq!(before["iams_paused_networks"], 0.0);
@@ -169,6 +171,27 @@ async fn they_say_so_if_the_store_is_gone() {
     })
     .await;
     assert_eq!(numbers(&t).await["iams_store_up"], 0.0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn screened_connections_expose_only_queue_counts() {
+    let (line, _other) = tokio::net::UnixStream::pair().unwrap();
+    let screened = iams_server::errands::Client::with_screening(line, true, |_| {});
+    let t = setup_with(|mut s: AppState| {
+        s.porter = Some(screened);
+        s
+    })
+    .await;
+    let status = numbers(&t).await;
+    for name in [
+        "iams_scanner_pending",
+        "iams_scanner_peak",
+        "iams_scanner_busy_total",
+        "iams_keeper_quorum_enforced",
+    ] {
+        assert_eq!(status[name], 0.0);
+    }
 }
 
 const OUTSIDE: &str = "iams_audit_log_outside_timestamp_seconds";

@@ -125,6 +125,13 @@ keeper_quorum = false
    This command reports local configuration, not a running cluster. Expect
    `scanner_configured=true`, `quorum_enforced=false`, `active_epoch=none` and
    zero eligible voters. It never counts configured keys as active approvals.
+   On the metrics listener, `iams_keeper_quorum_enforced` is always 0. A process
+   with a local screened connection also reports `iams_scanner_pending`,
+   `iams_scanner_peak` and `iams_scanner_busy_total`. Count fatal scan failures
+   from the bounded service diagnostics across restarts. The experimental
+   collector reports only aggregate latency, completions, denials, stale
+   replies, deadlines, in-flight calls, peak and overload. Its in-process
+   counters do not describe a live deployment.
 2. Run `iams serve -c iams.toml` in the test environment. Check the process
    tree for `iams-scanner` and the existing keeper and Porter. Verify sign-in
    through the intended entry point. A live process proves neither operator

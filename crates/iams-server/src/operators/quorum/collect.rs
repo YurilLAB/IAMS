@@ -3,6 +3,7 @@
 use super::{Request, View};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
+use parking_lot::Mutex;
 use std::{collections::BTreeSet, time::Duration};
 use tokio::{
     sync::Semaphore,
@@ -26,18 +27,44 @@ pub struct Responses {
     pub votes: Vec<Vote>,
 }
 
+const CAPACITY: usize = 16;
+
+/// Process-local collection statistics. No peer names, proposal IDs, user
+/// identifiers, or payloads. An eligible voter need not be reachable.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub in_flight: usize,
+    pub peak: usize,
+    pub completed: u64,
+    pub denied: u64,
+    pub timed_out: u64,
+    pub busy: u64,
+    pub stale_replies: u64,
+    pub total_latency: Duration,
+}
+
 #[derive(Debug)]
-pub struct Collector(Semaphore);
+pub struct Collector {
+    room: Semaphore,
+    counts: Mutex<Counts>,
+}
 impl Default for Collector {
     fn default() -> Self {
-        Self(Semaphore::new(16))
+        Self {
+            room: Semaphore::new(CAPACITY),
+            counts: Mutex::default(),
+        }
     }
 }
 
 impl Collector {
-    /// Each future covers exactly one pinned peer and is cancelled on return.
-    /// Peers must use cancellation-safe, bounded transports. Do not reuse a
-    /// partially consumed stream after cancellation.
+    pub fn counts(&self) -> Counts {
+        Counts {
+            in_flight: CAPACITY - self.room.available_permits(),
+            ..*self.counts.lock()
+        }
+    }
+
     pub async fn collect<F>(
         &self,
         view: &View,
@@ -48,7 +75,37 @@ impl Collector {
     where
         F: Future<Output = Option<Vote>> + Send + 'static,
     {
-        let _slot = self.0.try_acquire().map_err(|_| Stop::Busy)?;
+        let start = Instant::now();
+        let result = self.gather(view, r, peers, within).await;
+        let mut c = self.counts.lock();
+        c.total_latency = c.total_latency.saturating_add(start.elapsed());
+        match result {
+            Ok(_) => c.completed = c.completed.saturating_add(1),
+            Err(Stop::Deadline) => c.timed_out = c.timed_out.saturating_add(1),
+            Err(Stop::Busy) => c.busy = c.busy.saturating_add(1),
+            Err(Stop::Invalid | Stop::Insufficient) => c.denied = c.denied.saturating_add(1),
+        }
+        result
+    }
+
+    /// Each future covers exactly one pinned peer and is cancelled on return.
+    /// Peers must use cancellation-safe, bounded transports. Do not reuse a
+    /// partially consumed stream after cancellation.
+    async fn gather<F>(
+        &self,
+        view: &View,
+        r: &Request,
+        peers: [(KeeperKey, F); 5],
+        within: Duration,
+    ) -> Result<Responses, Stop>
+    where
+        F: Future<Output = Option<Vote>> + Send + 'static,
+    {
+        let _slot = self.room.try_acquire().map_err(|_| Stop::Busy)?;
+        {
+            let mut c = self.counts.lock();
+            c.peak = c.peak.max(CAPACITY - self.room.available_permits());
+        }
         let start = Instant::now();
         let deadline = start + within.min(Duration::from_secs(5));
         let mut identities = BTreeSet::new();
@@ -77,7 +134,12 @@ impl Collector {
                 continue;
             };
             replies += 1;
-            if vote.yes && vote.ballot == ballot && vote.authentic(&key) {
+            if vote.ballot != ballot {
+                let mut c = self.counts.lock();
+                c.stale_replies = c.stale_replies.saturating_add(1);
+                continue;
+            }
+            if vote.yes && vote.authentic(&key) {
                 votes.push(vote);
                 if votes.len() == 3 {
                     if Instant::now() >= deadline || !view.accepts(r, SystemClock.now()) {
