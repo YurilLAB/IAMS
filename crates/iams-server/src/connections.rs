@@ -205,7 +205,19 @@ struct Guest {
 impl Here {
     /// Ask one in 32 of those to leave that have been waiting longest: a few at
     /// a time, or a flood would mean looking through all of them each time.
-    fn make_room(&mut self, from: Option<IpAddr>) {
+    fn make_room(&mut self, from: Option<IpAddr>, stalled: bool) {
+        // One notification can wake the listener while the other members
+        // of the same batch are still leaving. Do not ask for another batch
+        // on every such wakeup. A busy connection cannot block new arrivals
+        // indefinitely, and another address may need its own space.
+        if !stalled
+            && self
+                .all
+                .values()
+                .any(|g| g.leave.is_none() && from.is_none_or(|ip| g.from == ip))
+        {
+            return;
+        }
         let guests = self.all.iter_mut().filter(|(_, g)| g.leave.is_some());
         let mut guests: Vec<_> = guests
             .filter(|(_, g)| from.is_none_or(|ip| g.from == ip))
@@ -226,14 +238,22 @@ impl Room {
         let is_proxy = proxies.iter().any(|p| p.contains(peer));
         let (leave, asked_to_leave) = oneshot::channel();
         let waiting_since = Arc::new(AtomicU64::new(self.now()));
+        let wait = Duration::from_millis(100);
+        let mut next_batch = Instant::now() + wait;
         let id = loop {
+            // An unrelated departure may wake this listener. It must not
+            // restart the wait for a slow guest on the constrained address.
+            let stalled = Instant::now() >= next_batch;
+            if stalled {
+                next_batch = Instant::now() + wait;
+            }
             {
                 let mut here = self.here.lock();
                 let same = here.from.get(&from).copied().unwrap_or_default();
                 if here.all.len() >= self.limits.most {
-                    here.make_room(None);
+                    here.make_room(None, stalled);
                 } else if same >= self.limits.from_one && !is_proxy {
-                    here.make_room(Some(from));
+                    here.make_room(Some(from), stalled);
                 } else {
                     let id = here.next;
                     here.next += 1;
@@ -249,7 +269,7 @@ impl Room {
             }
             // They go at once, unless they are in the middle of something.
             let left = self.one_left.notified();
-            let _ = tokio::time::timeout(Duration::from_millis(100), left).await;
+            let _ = tokio::time::timeout_at(next_batch, left).await;
         };
         let idle_for = (!is_proxy).then_some(self.limits.idle_for);
         let mut connection = Connection {
@@ -627,6 +647,70 @@ mod tests {
         let here = room.here.lock();
         assert!(here.all.len() <= 64 && here.from.len() <= 64);
         assert_eq!(here.from.values().sum::<usize>(), here.all.len());
+    }
+
+    /// A departure notifies the listener before the rest of that batch
+    /// has necessarily been dropped. Model that schedule without sleeps.
+    #[test]
+    fn an_incomplete_departure_batch_does_not_evict_the_whole_room() {
+        let mut here = Here::default();
+        let source = IpAddr::from([127, 0, 0, 1]);
+        let mut listeners = Vec::new();
+        let mut add = |here: &mut Here, id: u64| {
+            let (leave, answer) = oneshot::channel();
+            listeners.push(answer);
+            here.all.insert(
+                id,
+                Guest {
+                    from: source,
+                    waiting_since: Arc::new(AtomicU64::new(id)),
+                    leave: Some(leave),
+                },
+            );
+        };
+        for id in 0..168 {
+            add(&mut here, id);
+        }
+        // Only one of the connections asked to leave gets its turn.
+        // The listener immediately fills that place with the next guest.
+        for id in 0..30 {
+            here.make_room(None, false);
+            assert!(here.all.remove(&id).unwrap().leave.is_none());
+            add(&mut here, id + 168);
+            let pending = here.all.values().filter(|g| g.leave.is_none()).count();
+            assert!(pending < 168_usize.div_ceil(32), "{pending} still leaving");
+        }
+    }
+
+    #[test]
+    fn a_busy_departure_cannot_stall_other_addresses_or_the_listener() {
+        let mut here = Here::default();
+        let first = IpAddr::from([127, 0, 0, 1]);
+        let second = IpAddr::from([127, 0, 0, 2]);
+        let mut receivers = Vec::new();
+        for (id, from) in [first, first, second, second].into_iter().enumerate() {
+            let (leave, rx) = oneshot::channel();
+            receivers.push(rx);
+            here.all.insert(
+                id as u64,
+                Guest {
+                    from,
+                    waiting_since: Arc::new(AtomicU64::new(id as u64)),
+                    leave: Some(leave),
+                },
+            );
+        }
+        here.make_room(Some(first), false);
+        here.make_room(Some(first), false);
+        here.make_room(Some(second), false);
+        assert!(receivers[0].try_recv().is_ok());
+        assert!(receivers[2].try_recv().is_ok());
+        assert!(receivers[1].try_recv().is_err());
+        assert!(receivers[3].try_recv().is_err());
+        // Neither of the first two has left. The time budget ran out.
+        here.make_room(None, true);
+        assert!(receivers[1].try_recv().is_ok());
+        assert!(receivers[3].try_recv().is_err());
     }
 
     /// Somebody who has just begun is not the one who has to go.
