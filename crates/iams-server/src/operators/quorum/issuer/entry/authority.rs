@@ -69,10 +69,6 @@ impl Recorder for Channel {
     }
 }
 
-fn scopes(scopes: &[String]) -> bool {
-    scopes == ["openid", "offline_access"] || scopes == ["offline_access", "openid"]
-}
-
 fn allowed(view: &Issuance, q: &Ask) -> bool {
     match q {
         Ask::Request {
@@ -80,12 +76,13 @@ fn allowed(view: &Issuance, q: &Ask) -> bool {
             redirect_uri,
             scopes: requested,
             code_challenge,
+            flow,
             ..
         } => {
             view.client(client)
-                && sha256(redirect_uri.as_bytes()) == view.policy.redirect
-                && scopes(requested)
-                && code_challenge.len() == 43
+                && view
+                    .policy
+                    .request(redirect_uri, requested, code_challenge, flow)
         }
         Ask::Challenge { .. } | Ask::TypingKey { .. } | Ask::Stranger { .. } => true,
         Ask::Password {
@@ -127,7 +124,7 @@ fn allowed(view: &Issuance, q: &Ask) -> bool {
         } => {
             view.account(user)
                 && view.client(client)
-                && (requested.is_empty() || scopes(requested))
+                && (requested.is_empty() || Policy::scopes(requested))
                 && sender.possession.is_some()
         }
         _ => false,

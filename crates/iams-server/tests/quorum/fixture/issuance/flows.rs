@@ -172,6 +172,10 @@ async fn realm(
         |s| s,
     );
     assert!(t.keys.active().verification_only());
+    // Enrollment uses a manual clock in an earlier TOTP step. Real
+    // provisioning and ACL checks above may outlast the Porter's entire
+    // freshness window. Begin the interactive requests at wall time.
+    t.clock.set(SystemClock.now());
     Realm {
         t,
         secret,

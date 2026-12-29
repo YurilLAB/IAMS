@@ -139,7 +139,7 @@ impl Reader {
             }
             "update_user" => {
                 let (user,) = arguments::<(User,)>(json)?;
-                if !Self::watermark(self.account().await?, &user) {
+                if !Self::watermark(self.account().await?, &user, SystemClock.now()) {
                     return None;
                 }
                 return result(&self.store.update_user(user).await);
@@ -152,7 +152,7 @@ impl Reader {
                     self.store.take_pending(&id).await
                 };
                 if let Ok(Some(pending)) = &value
-                    && !self.pending(pending)
+                    && !self.view.policy.pending(pending, SystemClock.now())
                 {
                     return None;
                 }
@@ -160,7 +160,7 @@ impl Reader {
             }
             "create_pending" | "update_pending" => {
                 let (p,) = arguments::<(PendingAuthorization,)>(json)?;
-                if !self.pending(&p) {
+                if !self.view.policy.pending(&p, SystemClock.now()) {
                     return None;
                 }
             }
@@ -202,7 +202,7 @@ impl Reader {
                 // Only the independently confined writer has insert rights.
                 return errands::use_store(&self.writer, name, json).await;
             }
-            _ if self.attempt(name, json) => {}
+            _ if self.view.policy.attempt(name, json, SystemClock.now()) => {}
             _ => return None,
         }
         errands::use_store(&self.store, name, json).await

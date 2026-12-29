@@ -44,6 +44,12 @@ the authentication channel. Exposing it would disclose internal records
 and permit denial of service. Signed records, the role checks, invoker
 triggers and lease fence all depend on trusted database administration.
 The test supervisor controls that administration and worker startup.
+The reader reconstructs a TOTP update from one live attempt. PostgreSQL
+requires an advancing step inside the default time window and preserves
+the signed card and last-use record. Clock disagreement can stop sign-in.
+The authentication service remains trusted for attempt accounting and
+replay protection. Neither a counter change nor a watermark can authorize
+a code or a token.
 The dedicated loopback listener handles live credentials. It and the
 TLS termination point are trusted for their confidentiality. The
 separate verifier owns the record key, the sealing and password entry

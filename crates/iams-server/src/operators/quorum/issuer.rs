@@ -57,6 +57,33 @@ impl Policy {
         ))
     }
 }
+
+#[cfg(target_os = "linux")]
+impl Policy {
+    // The authority and the evidence Porter interpret the request
+    // independently. Accept only canonical S256 and flow fingerprints.
+    pub(super) fn token(value: &str) -> bool {
+        value.len() == 43 && iams_crypto::b64::decode(value).is_some_and(|b| b.len() == 32)
+    }
+
+    pub(super) fn scopes(requested: &[String]) -> bool {
+        requested == ["openid", "offline_access"] || requested == ["offline_access", "openid"]
+    }
+
+    pub(super) fn request(
+        &self,
+        redirect: &str,
+        scopes: &[String],
+        challenge: &str,
+        flow: &str,
+    ) -> bool {
+        sha256(redirect.as_bytes()) == self.redirect
+            && Self::scopes(scopes)
+            && Self::token(challenge)
+            && Self::token(flow)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {

@@ -2,7 +2,7 @@ DECLARE
     -- Authentication state is operational. Preserve every other field,
     -- including new fields, by comparing the complete remaining object.
     counters CONSTANT text[] := ARRAY[
-        'version', 'updated_at', 'last_use', 'card', 'pending_attempts',
+        'version', 'updated_at', 'pending_attempts',
         'pending_since', 'failed_logins', 'wrong_codes', 'code_lockouts',
         'locked_until', 'held_back'
     ];
@@ -55,10 +55,18 @@ BEGIN
            AND (OLD.data ->> 'held_back' IS NULL
                 OR OLD.data -> 'held_back' = NEW.data -> 'held_back')
            AND (NEW.data ->> 'updated_at')::bigint >= (OLD.data ->> 'updated_at')::bigint
-           AND (NEW.data #>> '{card,serial}')::bigint >= (OLD.data #>> '{card,serial}')::bigint
-           AND (new_step > old_step OR (
-               NEW.data -> 'card' = OLD.data -> 'card'
-               AND NEW.data -> 'last_use' IS NOT DISTINCT FROM OLD.data -> 'last_use'
+           -- Personal TOTP uses 30-second steps and one adjacent step.
+           -- As in the Porter, allow five seconds of clock and IPC delay.
+           -- Counter updates cannot install a different card or last_use.
+           AND (new_step = old_step OR (
+               new_step BETWEEN (now_at - 5) / 30 - 1 AND (now_at + 5) / 30 + 1
+               AND OLD.data ->> 'locked_until' IS NULL
+               AND (OLD.data ->> 'pending_attempts')::bigint = 1
+               AND (NEW.data ->> 'pending_attempts')::bigint = 0
+               AND NEW.data ->> 'pending_since' IS NULL
+               AND (NEW.data ->> 'updated_at')::bigint BETWEEN now_at - 5 AND now_at + 5
+               AND (NEW.data ->> 'updated_at')::bigint
+                   - (OLD.data ->> 'pending_since')::bigint BETWEEN 0 AND 60
            )) THEN
             RETURN NEW;
         END IF;

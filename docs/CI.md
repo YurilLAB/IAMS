@@ -52,6 +52,9 @@ both a new grant and return of a recorded result in each state.
 The evidence connection test verifies the restricted login, backend
 process, schema path and statement, lock and idle timeouts. It rejects
 pools that can return more than one session or recycle it on a timer.
+The same database login must complete one valid TOTP update and reject
+attempts to skip the reservation, change the signed card or last-use
+record, or move outside the allowed time window. Each check rolls back.
 The quorum fixture also runs on its own. Both executions have to succeed.
 Each requires independent evidence for authorization code replay, refresh
 reuse via the split relay and a client that never asks for revocation.

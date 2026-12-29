@@ -239,11 +239,22 @@ password and TOTP flow. The private Linux `evidence-porter` starts a
 scanner before connecting under the authentication login. It uses a
 preconfigured single connection. The HTTP or split-relay test has only
 the scanner front. The reader checks the signed active account, exact
-client, tenant, redirect, scopes and permitted pending stages. The test
-uses the default lockout policy and a new browser. The only direct account
-update it reconstructs is an advancing TOTP replay watermark with the
-matching pending attempt and signed login bookkeeping. Its code and refresh
-writes go to a second scanner, never to its own login.
+client, tenant, redirect, scopes and permitted pending stages. Both the
+authority and the reader require a canonical S256 challenge and browser
+fingerprint. Pending work expires within 15 minutes. A second-factor
+ticket must name the subject and carry a password time within that flow.
+The verifier opens the sealed request and ticket before release.
+
+The reader accepts the default lockout policy and a new browser. It
+reconstructs the advancing TOTP replay watermark and the completion
+of one reserved attempt. The PostgreSQL trigger also requires that
+reservation, a current time step and unchanged signed account card and
+last-use record. The two checks assume the default 30-second TOTP period
+with one adjacent step on either side. Allow at most five seconds between
+the attempt timestamp and the checking clock. Stop admission on clock
+disagreement. The 60-second reservation timeout still applies. Test the
+trigger and the verifier together when changing these defaults. Code and
+refresh writes go to a second scanner, never to the evidence login.
 
 The reader can see sealed internal records. Its channel must stay inside
 the trusted authentication service. It cannot be exposed as a public

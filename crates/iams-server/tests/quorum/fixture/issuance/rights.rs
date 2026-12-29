@@ -315,10 +315,80 @@ impl Access {
         for (name, value) in [("statement", "4s"), ("idle", "8s"), ("lock", "2s")] {
             assert_eq!(session.get::<String, _>(name), value);
         }
+        Self::watermark(&db).await;
         drop(store);
         db.close().await;
         assert!(PostgresStore::for_evidence(db, schema).await.is_err());
         iams_core::conformance::observed("pg-evidence-session");
+    }
+
+    // Exercise the last boundary directly with only the evidence login.
+    // The valid control and every rejected change roll back independently.
+    async fn watermark(db: &PgPool) {
+        use iams_core::{
+            model::{Browser, LastUse, User},
+            policy::LockoutPolicy,
+        };
+        let sql = "UPDATE users SET data=$1, version=version+1 WHERE id=$2 AND version=$3";
+        for variant in 0..6 {
+            let mut tx = db.begin().await.unwrap();
+            let row = query(
+                "SELECT data FROM users WHERE data#>>'{mfa,totp,last_used_step}' IS NOT NULL FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            let mut user = row.get::<Json<User>, _>("data").0;
+            let now = SystemClock.now();
+            let step = iams_mfa::totp::TotpConfig::default().step_at(now);
+            if variant != 1 {
+                assert!(user.reserve_attempt(Browser::New, now, &LockoutPolicy::default()));
+                user.version += 1;
+                let row = query(sql)
+                    .bind(Json(&user))
+                    .bind(user.id.0)
+                    .bind(i64::try_from(user.version - 1).unwrap())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                assert_eq!(row.rows_affected(), 1);
+            }
+            user.mfa.totp.as_mut().unwrap().last_used_step = Some(step);
+            user.record_successful_login(Browser::New, now);
+            user.version += 1;
+            match variant {
+                0 | 1 => {}
+                2 => user.card.serial += 1,
+                3 => {
+                    user.last_use = Some(LastUse {
+                        at: now,
+                        signature: "changed".into(),
+                    })
+                }
+                4 => user.mfa.totp.as_mut().unwrap().last_used_step = Some(step + 10),
+                _ => user.updated_at = now + 60,
+            }
+            let result = query(sql)
+                .bind(Json(&user))
+                .bind(user.id.0)
+                .bind(i64::try_from(user.version - 1).unwrap())
+                .execute(&mut *tx)
+                .await;
+            if variant == 0 {
+                assert_eq!(result.unwrap().rows_affected(), 1);
+            } else {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .as_database_error()
+                        .and_then(|e| e.code())
+                        .as_deref(),
+                    Some("42501"),
+                    "variant {variant}"
+                );
+            }
+            tx.rollback().await.unwrap();
+        }
     }
 
     pub async fn retire(pool: &PgPool, schema: &str) {
