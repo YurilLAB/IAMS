@@ -320,6 +320,9 @@ impl LocalAuthority {
         ip: Option<String>,
         managed: bool,
     ) -> Result<Finished, Refusal> {
+        if self.release.is_some() {
+            return Err(crate::authority::release::denied());
+        }
         let user = self.current(&user)?;
         let request = self.opened_request(&request)?;
         let mut session = self.session(&session)?;
@@ -439,6 +442,9 @@ impl LocalAuthority {
         proof: String,
         ip: Option<String>,
     ) -> Result<BoundSession, Refusal> {
+        if self.release.is_some() {
+            return Err(crate::authority::release::denied());
+        }
         let mut session = self.session(&session)?;
         if !self.is_alive(&session) {
             return Err(Refusal::Expired);
@@ -474,6 +480,9 @@ impl LocalAuthority {
         name: String,
         proof: Option<String>,
     ) -> Result<Here, Refusal> {
+        if self.release.is_some() {
+            return Err(crate::authority::release::denied());
+        }
         let bound = self.open::<Bound>(BOUND, &name);
         let bound = bound.filter(|b| !self.is_over(b.at, b.ends));
         let bound = bound.and_then(|b| Some((key_of(&b.key)?, b)));

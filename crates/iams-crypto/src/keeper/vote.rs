@@ -6,6 +6,19 @@ use crate::hash::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// The deployment context pinned separately by every voter and executor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Domain {
+    pub cluster: [u8; 16],
+    pub epoch: u64,
+    pub roster: [u8; 32],
+    pub policy: [u8; 32],
+    pub executor: [u8; 32],
+    /// The independently pinned orderer’s Ed25519 verification key.
+    pub ordering: [u8; 32],
+}
+
 /// The inputs shared by all five voters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

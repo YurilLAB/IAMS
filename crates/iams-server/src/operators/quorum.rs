@@ -128,17 +128,7 @@ impl Grant {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Domain {
-    pub cluster: [u8; 16],
-    pub epoch: u64,
-    pub roster: Digest,
-    pub policy: Digest,
-    pub executor: Digest,
-    /// The independently pinned orderer’s Ed25519 verification key.
-    pub ordering: [u8; 32],
-}
+pub use iams_crypto::keeper::vote::Domain;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
