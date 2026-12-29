@@ -2030,8 +2030,10 @@ async fn run_server(
         tokio::spawn(sending::carry(way, authority));
     }
 
+    let (stop, stopped) = tokio::sync::watch::channel(false);
     if state.provider.watch.has_others() {
         let (state, mailer) = (state.clone(), running.mailer.clone());
+        let stopped = stopped.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(instances::EVERY);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -2041,6 +2043,8 @@ async fn run_server(
                 let done = exchange.go(&state).await;
                 match &done {
                     Ok(()) if !works => tracing::info!("other instances can be heard again"),
+                    // In the end, the other side hangs up in the middle of a question.
+                    Err(_) if *stopped.borrow() => {}
                     // Once, and not every second.
                     Err(e) if works => {
                         tracing::error!(error = %e, "cannot hear or tell other instances");
@@ -2103,7 +2107,6 @@ async fn run_server(
         console = ?cfg.console.as_ref().map(|c| &c.url),
         "IAMS listening"
     );
-    let (stop, stopped) = tokio::sync::watch::channel(false);
     let run = |listener: Connections, app: axum::Router| {
         let mut stopped = stopped.clone();
         axum::serve(
