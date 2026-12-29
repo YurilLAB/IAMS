@@ -59,9 +59,10 @@ The process job mounts the disposable server's socket directory and uses
 SCRAM authentication for local connections. It waits for the TCP listener
 to avoid the initialization server. The store test verifies a local
 connection in PostgreSQL's session view from a TCP connection and checks
-that both transports see the same committed data. The isolation suite also
-requires a successful socket query as the harness and the ordinary
-application user, followed by a real sign-in. If the kernel
+that both transports see the same committed data. CI checks a socket query
+and a real sign-in as the runner, then repeats under the privileged harness
+with IAMS running as a different ordinary account. Before launching the
+confined workers the harness verifies a query as that account too. If the kernel
 permits unprivileged user namespaces, the additional `pg-socket-isolation`
 condition tests private mounts with and without Landlock.
 

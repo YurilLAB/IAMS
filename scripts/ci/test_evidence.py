@@ -118,6 +118,7 @@ sys.exit(int(sys.argv[1]))
         settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
         for profile, socket_checks in [
             ("postgres-socket", {"pg-unix-socket"}),
+            ("postgres-login", {"pg-socket-psql", "pg-socket-sign-in"}),
             ("root-postgres", {"pg-socket-psql", "pg-socket-application-user", "pg-socket-sign-in"}),
         ]:
             expected = evidence.PROFILES[profile]
