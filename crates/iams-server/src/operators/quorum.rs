@@ -1,5 +1,6 @@
 //! Experimental authorization for a single, independently provisioned role
 //! grant. There is deliberately no production activation path yet.
+pub mod collect;
 mod evidence;
 pub mod membership;
 pub use evidence::Access;

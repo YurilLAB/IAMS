@@ -215,6 +215,76 @@ impl Site {
         }
     }
 }
+async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
+    use iams_server::operators::quorum::collect::{Collector, Stop};
+    let collector = Collector::default();
+    let ask = |yes: usize, slow: bool| {
+        std::array::from_fn(|i| {
+            let response = votes[i].clone();
+            (keys[i].public(), async move {
+                if i < yes {
+                    Some(response)
+                } else if slow {
+                    std::future::pending().await
+                } else {
+                    None
+                }
+            })
+        })
+    };
+    let request = &site.request;
+    let within = Duration::from_secs(3);
+    for reachable in [5, 4, 3] {
+        let responses = collector
+            .collect(&site.view, request, ask(reachable, true), within)
+            .await
+            .unwrap();
+        assert!(
+            site.view
+                .permits(request, &responses.votes, SystemClock.now())
+        );
+        assert_eq!(responses.votes.len(), 3);
+    }
+    assert_eq!(
+        collector
+            .collect(&site.view, request, ask(2, false), within)
+            .await
+            .unwrap_err(),
+        Stop::Insufficient
+    );
+    assert_eq!(
+        collector
+            .collect(
+                &site.view,
+                request,
+                ask(2, true),
+                Duration::from_millis(250)
+            )
+            .await
+            .unwrap_err(),
+        Stop::Deadline
+    );
+    let mut duplicates = ask(5, false);
+    duplicates[0].0 = keys[1].public();
+    assert_eq!(
+        collector
+            .collect(&site.view, request, duplicates, within)
+            .await
+            .unwrap_err(),
+        Stop::Invalid
+    );
+    let mut late = ask(2, true);
+    late[0].0 = keys[2].public();
+    late[2].0 = keys[0].public();
+    assert_eq!(
+        collector
+            .collect(&site.view, request, late, Duration::ZERO)
+            .await
+            .unwrap_err(),
+        Stop::Deadline
+    );
+}
+
 pub fn run() {
     if std::env::args().nth(1).as_deref() == Some("--voter") {
         return worker(Path::new(&std::env::args_os().nth(2).unwrap()));
@@ -241,6 +311,11 @@ pub fn run() {
     for (v, k) in votes.iter().zip(&keys) {
         assert!(v.yes && v.authentic(&k.public()))
     }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(collect(&site, &keys, &votes));
     let now = SystemClock.now();
     let apply = |votes: &[Vote]| site.view.apply(r, votes, now, &site.user, &site.role);
     assert!(apply(&votes[..2]).is_none());
@@ -273,11 +348,14 @@ pub fn run() {
     }
     println!("five confined voters, two/three decisions, expiry and restart passed");
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                ordering::exercise(&url, &site, &votes, &keys),
+            )
+            .await
             .unwrap()
-            .block_on(ordering::exercise(&url, &site, &votes, &keys));
+        });
     } else {
         eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
     }
