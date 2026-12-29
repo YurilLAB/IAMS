@@ -25,6 +25,12 @@ data_dir = "./data"
 # which can keep it encrypted with a TPM chip. See deploy/iams.service.
 # master_key = "credential"
 
+# Optional experimental Linux filter on the local or back service.
+# Requires process isolation. See docs/QUORUM.md before testing.
+# scan_errands = true
+# Production quorum enforcement is unavailable. Setting true rejects startup.
+# keeper_quorum = false
+
 # For several PostgreSQL backends, generate a different key on each with
 # iams keeper-key FILE. Set operators.keepers below at the same time.
 # keeper_key = "/var/lib/iams/keeper.key"

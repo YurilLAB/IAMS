@@ -54,3 +54,190 @@ Porter calls enter via errands::Client locally and link/back::for_porter remotel
 The direct keeper channel, CLI, workers and recovery can act outside that path.
 Change::opens_a_door covers only some account changes. Scanner acceptance conveys
 no authority. Keep keeper reporting and audit descriptors separate.
+
+## Operation index
+
+These are proposed boundaries. The executable configuration rejects enforcement
+even for an operation exercised by a fixture. Each row inherits the evidence,
+effect, enforcement point and acceptance test above. Where several effects occur,
+all corresponding checks are mandatory. An internal lookup becomes a protected
+read at any release boundary. A local counter cannot confer a grant. The CI
+inventory check requires explicit review when a dispatch name changes.
+
+| Source | Operations | Required check |
+|---|---|---|
+| Authority | Request SessionOf CanGoOn ShowHere Challenge TypingKey Password Leaked Stranger NetworkMark ClientSecret ClientAssertion MailCodeTyped IsKnownBrowser Totp RecoveryCode Passkey WhoWaits | Only internal evidence within the exact flow. Protect any secret or session release and shared mutation |
+| Authority | GoOn BindSession KnowBrowser Finish Redeem ConfirmBrowser Refresh | Sign-in, sessions and redemption at the authority and signer |
+| Authority | NewPassword Invitation OpenInvitation FirstPassword NewTotp ChangeUser AskForChange Saved Unsaved NewRole ChangeClient SealTotp AlertLink OpenAlertLink | Account, invitation, factor, change approval, client and role writes or capability release |
+| Authority | Decoy Bait DecoyClient DecoyAccount TokenOrigin AddSource AddPolicy WatchKey OpenAlarm NothingToSign WasCreated NoteCreated Open | Operator policy, initialization, alarms and key use. Only immediate local refusals are exempt |
+| Authority | SourceOf Notices ListStore LookAt OutsideLog Instances CountedSince SwitchedOffAt WhichChanged AsItIs | Privileged read, or strictly internal evidence with no release |
+| Authority | Exchange Tally AuditEnd CheckAuditEnds TellKeepers HearKeepers | Authenticated bounded control, receipts or evidence only |
+| Authority | Parcel ParcelAnswered SayGoodbye LogoutToken MailCode | Outbound delivery, logout signing and protected messaging |
+| Store | create_tenant create_user update_user create_role update_role create_client update_client create_change_request delete_change_request | Tenant and account changes including CLI, bootstrap, SCIM and admin |
+| Store | tenant tenant_by_slug list_tenants user user_by_username list_users find_users idle_users role_by_name list_roles client list_clients change_request list_change_requests list_records | Privileged reads including backup, reports and provisioning |
+| Store | create_pending pending update_pending take_pending put_code redeem_code put_refresh refresh consume_refresh family_marked | Pending flow, code and refresh state including one-use consumption |
+| Store | revoke_family revoke_user_tokens purge_expired | Immediate local block, protected shared mutation |
+| Store | reserve_login_attempt fail_login_attempt release_login_attempt count_for_nobody hold_back record_login_success first_time spend | Local restrictions immediately. Shared writes and any release require exact authorization |
+| Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
+| Porter | ready open show near edition | Startup, evidence and private checks only |
+| Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
+| Command | Serve Console Front Cable Keeper Scanner Porter | Startup fence and all downstream checks |
+| Command | KeeperKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
+| Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
+| Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
+| Command | QuorumStatus CheckConfig CheckIsolation CheckHardware Attempt FindSecrets | Only fixed public status is exempt. Protect diagnostics that reveal configuration or records |
+| Command | Keys Decoy Audit Backup Operator | Subcommands below |
+| OperatorCommand | NewKey Approve List Change | Human authorization, roster replacement and policy |
+| BackupCommand | NewKey Create Check Restore | Protected exports and offline recovery |
+| KeysCommand | Rotate | Trusted signing key change |
+| DecoyCommand | Secret Accounts | Protected secret release and seeded records |
+| AuditCommand | Verify | Protected audit read. An independent checkpoint remains mandatory |
+
+The HTTP surfaces in `routes/` include OIDC authorize/login/token/revoke/logout,
+userinfo and session binding, account self-service, invitation and recovery,
+administrator users, roles, clients and approvals, SCIM Users, security and
+decoy handlers. Apply the row for the *effect*, including code issued from a
+previous browser session. Public discovery, JWKS and static SCIM schemas are
+fixed projections only. Background paths include Porter remind/look_around/
+take_stock, notices, mail, logout delivery, audit shipping, peer exchange,
+purge and unused-account handling. Restrictive local behavior stays available
+even when the shared mutation or notification must wait.
+
+## Runbook
+
+### What can run today
+
+Nobody can enable three-vote enforcement in this build. Configuration validation
+rejects `server.keeper_quorum = true`. A five-key list still performs the existing
+operator-approved peer admission only. The scanner can be tried independently by
+the service administrator in a disposable Linux environment. Add these keys to
+the existing server section on the local service or the back machine.
+
+```toml
+[server]
+issuer = "http://localhost:8080"
+isolation = "require"
+scan_errands = true
+keeper_quorum = false
+```
+
+1. Run `iams check-config -c iams.toml`, then `iams quorum-status -c iams.toml`.
+   This command reports local configuration, not a running cluster. Expect
+   `scanner_configured=true`, `quorum_enforced=false`, `active_epoch=none` and
+   zero eligible voters. It never counts configured keys as active approvals.
+2. Run `iams serve -c iams.toml` in the test environment. Check the process
+   tree for `iams-scanner` and the existing keeper and Porter. Verify sign-in
+   through the intended entry point. A live process proves neither operator
+   authorization nor a successful decision. On scanner loss the service stops.
+   Investigate the cause and alarms before restarting. Never connect around it.
+3. The scanner accepts the local v1 encoder only. Different field order, unusual
+   escaping, depth above 24, more than 32,768 structural tokens, long strings
+   or out-of-bounds frames can terminate a connection. Test large accounts and
+   provisioning jobs before evaluating compatibility. One request is in flight
+   across the filter at a time. There are up to 32 pending client requests and
+   16 concurrent split relay tasks. The 30 second deadline starts with the first
+   byte at the filter. Waiting in the client queue adds latency. Socket buffers
+   and the existing response limits still matter. Destination policy remains
+   with the Porter. Do not rely on this process to enforce authorization.
+4. Run `cargo test --locked -p iams-server --test quorum` with a disposable
+   `IAMS_TEST_DATABASE_URL`. Require the PostgreSQL success line. Without that
+   variable the fixture reports a skip. Never point tests at a live store.
+   The five children receive one key each, a time-limited snapshot and public
+   verification material. They sign a fixed-width big-endian v1 statement
+   after checking individual operator signatures. Each exclusively locks an
+   existing journal, syncs before answering, and refuses corrupted records.
+   A request can last at most 30 seconds. A negative decision stays negative
+   on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
+   No compaction or rollback-resistant checkpoint service is provided.
+
+### Requirements before a future activation
+
+Only the recorded operator threshold may request bootstrap. Require a pinned
+initial configuration and fresh proof of possession from **all five**. Check
+the issuer, cluster, policy and executor independently. Deploy voters on five
+independently administered hosts, for example in zones of two, two and one.
+Use per-host protected provisioning, a bounded mutually authenticated pinned
+relay and no network on the private process. Keep the master key, signing keys,
+raw factors and database credentials off voting-only hosts. The fixture uses
+local voter sockets, holds all disposable secrets in the parent and trusts the
+parent for the MFA, session, role and delegation snapshot. Each voter checks
+the projected tenant, scope and permissions, and verifies a separate device
+proof with an exact `iams_change` and a proposal digest as its identifier.
+This test convention is not a new requirement for OIDC clients. Production
+still needs authenticated current snapshot and revocation sources. The role
+fixture uses the real scanner and TLS relay after admission, with an isolated
+test endpoint and signer. The normal HTTP administrator route does not consult
+the fixture. The isolated sign-in tests separately cover real session startup.
+
+Before enabling, enforce a single authority for the current epoch and deny
+old binaries and direct database writers. Require the external signer to check
+the complete certificate at use, including ordinary JWT issuance. Confirm
+enforcement with an independently verified three-signature receipt, an observed
+conditional commit, and a rejected two-vote probe with no signed output or
+queued delivery. Never infer readiness from the process count or a local file.
+Activation, disabling, policy changes and key rotation need recorded operator
+approval plus quorum. There is no implemented production transition command.
+
+### Recovery rules for the intended deployment
+
+- For replacement, drain proposals and verify one statement binding both sets,
+  the next consecutive epoch, cluster and unchanged policy and executor. Require
+  the recorded operator threshold plus three old and three new signatures.
+  Commit the new epoch atomically and fence previous signers, writers and stale
+  proposals before resuming. The certificate checker alone cannot do this.
+- On unexplained clock movement or a stale snapshot, isolate the node. Restore
+  the journal, audit chain, receipts, outstanding holds and outbox together.
+  Compare with an independent current checkpoint. Rejoin only after verifying
+  membership and revocation state. Never restore a retired key to regain votes.
+- With three lost, stop protected effects. Continue local denial and preserve
+  pending holds. Recover the original quorum under verified custody or perform
+  a separately authorized offline rebuild using a new cluster and new trust
+  roots. Retire the old issuer credentials, writers, sessions and signing trust.
+  No emergency threshold change is safe.
+- Two unavailable voters leave a possible majority. Service may still depend
+  on K1, the issuer, network, provisioning, PostgreSQL, time and external signing.
+  Failover and malicious-host resistance have not been established.
+
+### Design references
+
+[OWASP input validation](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html)
+and [Envoy external authorization](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter)
+inform the fail-stop filter. [OWASP transaction authorization](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html)
+and [RFC 9449 §11.7](https://www.rfc-editor.org/rfc/rfc9449#section-11.7)
+inform exact action binding. Compare [Fabric endorsement](https://hyperledger-fabric.readthedocs.io/en/latest/txflow.html)
+and [ordering](https://hyperledger-fabric.readthedocs.io/en/latest/orderer/ordering_service.html).
+See [PostgreSQL serialization retries](https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html)
+and [transactional outbox](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html).
+CloudHSM quorum controls are a design reference only. No provider or key-use
+operation is certified for IAMS here.
+
+## Local timing sample
+
+Revision `60af8c1ab71e8b691812f881395466c3c21e877a`, Rust 1.101.0 test
+profile with debug symbols disabled, x86-64 Linux 6.18.64, 4 CPU cores and
+16 GiB available. Run alone with the file store, loopback HTTP and disposable
+accounts. Each mode ran 24 sequential cycles. Each cycle performed PKCE sign-in,
+one refresh, one administrator grant and an untimed removal. The scanner was
+measured second. The test uses fast synthetic password hashes. Rates are counts
+divided by time in the named operation. No timeout was observed.
+
+| Mode | Operation | Operations/s | p50 ms | p95 ms | p99 ms |
+|---|---|---:|---:|---:|---:|
+| Existing | Sign-in | 3.72 | 204.8 | 520.6 | 777.5 |
+| Screened | Sign-in | 4.86 | 189.3 | 290.2 | 325.2 |
+| Existing | Refresh | 14.89 | 54.1 | 131.8 | 219.6 |
+| Screened | Refresh | 18.24 | 52.5 | 71.0 | 80.4 |
+| Existing | Role grant | 4.64 | 195.6 | 334.4 | 396.9 |
+| Screened | Role grant | 4.90 | 195.2 | 268.5 | 361.0 |
+
+Summed CPU time for all service processes over the cycles was 17.89 s and
+15.25 s respectively. Highest sampled summed resident memory was 133,236 and
+161,140 KiB, including shared pages. This small sample cannot establish a
+speedup. p99 is the largest observed latency. The single client does not
+measure saturation, concurrent queue depth or tail behavior under load.
+Production quorum throughput and failover are unmeasured.
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p iams-server --test isolation \
+  measure_scanned_errands -- --ignored --test-threads=1 --nocapture
+```

@@ -1,5 +1,16 @@
 # Architecture
 
+## Experimental request screening and keeper decisions
+
+![Separate service screening and five-voter test paths](quorum.svg)
+
+The server finishes the existing keeper and Porter introduction before handing
+its sole application socket to the scanner. The split relay uses the same
+connection. The scanner receives no operator settings, credentials or audit
+descriptors. The independent keeper channel remains unchanged. Both sides
+check the typed request. The role-grant experiment runs separately.
+See the [decision record](QUORUM.md) and [diagram source](quorum.dot).
+
 ## Crates
 
 ```mermaid

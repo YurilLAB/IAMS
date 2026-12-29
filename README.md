@@ -13,6 +13,15 @@ another kitchen-sink IdP with every legacy protocol switched on.
 > store. There is no admin web UI yet and it has not had an external security
 > review. See [the roadmap](docs/ROADMAP.md) before running it for anything important.
 
+### Experimental keeper approvals
+
+Linux administrators can test a separate request scanner with
+`server.scan_errands = true`. It screens the local and split back paths to the
+Porter. Existing installations keep their current behavior by default.
+**Three-of-five approval is limited to an isolated test fixture.** The service
+rejects `server.keeper_quorum = true`. Check the local configuration with
+`iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md).
+
 ## What you get
 
 | Area | Included |
