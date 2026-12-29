@@ -380,7 +380,7 @@ enum Command {
         key: PathBuf,
         #[arg(long)]
         journal: PathBuf,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         pin: String,
     },
     /// The process that makes connections, started by `serve`.

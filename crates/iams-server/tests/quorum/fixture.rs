@@ -80,8 +80,7 @@ impl Peer {
             .arg(path)
             .arg("--key")
             .arg(key_path)
-            .arg("--pin")
-            .arg(provision.pin().unwrap())
+            .arg(format!("--pin={}", provision.pin().unwrap()))
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(OwnedFd::from(other))
@@ -243,6 +242,7 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
     let mut changed = site.provision(None);
     changed.facts.grant.revision += 1;
     for (pin, provision) in [
+        ("-".repeat(43), site.provision(None)),
         (original, bad_pin),
         (missing.pin().unwrap(), missing),
         (changed.pin().unwrap(), changed),
