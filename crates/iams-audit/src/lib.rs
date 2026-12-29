@@ -269,7 +269,53 @@ impl JsonlFileSink {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(path)?;
+        Self::appending(opts.open(path)?, fsync)
+    }
+
+    /// Resume a pre-existing, private Linux log at an independent checkpoint.
+    /// Fail closed if exclusive locking is unavailable, or if any record is
+    /// unfinished. Verify and append through the same file description.
+    /// This stricter policy is for isolated supervised services.
+    #[cfg(target_os = "linux")]
+    pub fn resume_strict(
+        path: &Path,
+        key: &[u8; 32],
+        expected: Option<End>,
+        max_bytes: u64,
+    ) -> Result<(Self, Vec<Record>), AuditError> {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "unavailable audit checkpoint");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
+            .open(path)?;
+        file.try_lock().map_err(|_| invalid())?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+            || meta.len() > max_bytes
+            || is_cut_off(&mut file)?
+        {
+            return Err(invalid().into());
+        }
+        file.rewind()?;
+        let (log, broken) = parse_jsonl(BufReader::new(Read::by_ref(&mut file).take(meta.len())))?;
+        let verified = verify(key, &log)?;
+        if broken != 0
+            || verified.unfinished != 0
+            || expected != Outline::of(&log).end()
+            || log.is_empty() && meta.len() != 0
+            || look_at(&file)? != (meta.len(), true)
+        {
+            return Err(invalid().into());
+        }
+        Ok((Self::appending(file, true)?, log))
+    }
+
+    fn appending(mut file: File, fsync: bool) -> io::Result<Self> {
         let cut_off = is_cut_off(&mut file)?;
         let (len, _) = look_at(&file)?;
         Ok(Self {
@@ -744,6 +790,49 @@ mod tests {
     use std::sync::Arc;
 
     const KEY: [u8; 32] = [42; 32];
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_resume_requires_the_named_private_complete_log_and_exact_end() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private");
+        let alias = dir.path().join("link");
+        let open = |mac| JsonlFileSink::resume_strict(&path, &KEY, mac, 2048);
+        assert!(open(None).is_err());
+        let log = AuditLog::new(
+            KEY,
+            Box::new(JsonlFileSink::open(&path, true).unwrap()),
+            None,
+        );
+        let record = log
+            .record(30, Event::new("issuer", "start", Outcome::Success))
+            .unwrap();
+        let first = log.end();
+        drop(log);
+        assert!(open(None).is_err());
+        assert!(JsonlFileSink::resume_strict(&path, &KEY, first, 4).is_err());
+        let (sink, verified) = open(first).unwrap();
+        assert_eq!(verified, std::slice::from_ref(&record));
+        assert!(open(first).is_err());
+        let log = AuditLog::new(KEY, Box::new(sink), verified.last());
+        log.record(31, Event::new("issuer", "stop", Outcome::Success))
+            .unwrap();
+        let end = log.end();
+        drop(log);
+        assert!(open(first).is_err());
+        assert_eq!(open(end).unwrap().1.len(), 2);
+        symlink(&path, &alias).unwrap();
+        assert!(JsonlFileSink::resume_strict(&alias, &KEY, end, 2048).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open(end).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut partial = OpenOptions::new().append(true).open(&path).unwrap();
+        partial.write_all(b"{").unwrap();
+        assert!(open(end).is_err());
+        partial.write_all(b"\n").unwrap();
+        assert!(open(end).is_err());
+    }
 
     fn sample_log(n: u64) -> Vec<Record> {
         let sink = Arc::new(MemorySink::default());
