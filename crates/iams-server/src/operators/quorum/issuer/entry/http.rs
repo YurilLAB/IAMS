@@ -257,3 +257,6 @@ pub fn run(path: &Path, pin: &str) -> io::Result<()> {
         result
     })
 }
+
+#[cfg(test)]
+mod tests;

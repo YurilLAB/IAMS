@@ -140,7 +140,11 @@ unselected feature fails the inventory. The job cleans raw counters and
 uses fresh, private report files. Only verified reports can be copied
 to the optional output path. It builds a normal worker first. Profiling hooks would try to write files when a
 confined process exits. The scanner and quorum drivers are measured.
-They exercise those workers without relaxing confinement. Systemd, root and separate
+They exercise those workers without relaxing confinement. Required library
+tests also exercise the issuer's launch, signed enrollment, authority filter,
+discovery, key publication, lease expiry and private audit protocol directly.
+These use synthetic records, ephemeral keys and in-memory exchanges. They
+cannot replace the separate end-to-end process tests. Systemd, root and separate
 process behavior need their own checks even when a coverage figure is high.
 
 ## Reproduce

@@ -162,3 +162,6 @@ pub fn run(audit: &Path, pin: &str) -> io::Result<()> {
         served
     })
 }
+
+#[cfg(test)]
+mod tests;

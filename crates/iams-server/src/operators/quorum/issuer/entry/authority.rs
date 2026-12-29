@@ -176,3 +176,6 @@ pub(super) fn record(mut line: Wire, plan: &Plan, log: &AuditLog) -> io::Result<
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -57,7 +57,10 @@ sys.exit(int(sys.argv[1]))
             self.assertNotIn(unexpected, path.read_text())
 
     def test_minimum_rust_and_independent_database_require_their_real_suites(self):
-        expected = {"password-js", "scim-lifecycle", "scanner-process", "scanner-service-stop", "five-voters", "http-methods"}
+        expected = {
+            "password-js", "scim-lifecycle", "scanner-process", "scanner-service-stop", "five-voters",
+            "http-methods", "issuer-authority", "issuer-http", "issuer-audit",
+        }
         self.assertEqual(self.exercise("msrv", expected), 0)
         for marker in expected:
             self.assertEqual(self.exercise("msrv", expected - {marker}), 1)

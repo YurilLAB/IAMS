@@ -10,7 +10,10 @@ import tempfile
 import time
 
 SCANNER = {"scanner-both-paths", "scanner-restart"}
-BASIC = {"scanner-process", "scanner-service-stop", "password-js", "scim-lifecycle", "five-voters", "http-methods"}
+BASIC = {
+    "scanner-process", "scanner-service-stop", "password-js", "scim-lifecycle", "five-voters", "http-methods",
+    "issuer-authority", "issuer-http", "issuer-audit",
+}
 LOCAL = SCANNER | BASIC | {"git-history", "openssh-agent", "admin-js"}
 QUORUM = {
     "five-voters", "pg-ordering", "pg-live-grants", "pg-grant-routes", "pg-issuer",

@@ -207,3 +207,6 @@ macro_rules! redacted {
     )+};
 }
 redacted!(Material, Enrollment, Plan, Prepared, Links, Service);
+
+#[cfg(test)]
+mod tests;
