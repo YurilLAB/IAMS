@@ -1,5 +1,6 @@
 //! A serial, fail-stop filter for the v1 local errand encoding.
 //! The caller and Porter retain their own independent security checks.
+pub(crate) mod supervised;
 use crate::{
     confine,
     errands::{self, HEAD, LONGEST_QUESTION},

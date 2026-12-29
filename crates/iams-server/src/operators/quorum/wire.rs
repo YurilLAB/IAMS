@@ -21,10 +21,26 @@ pub(crate) fn invalid() -> io::Error {
 /// secrets. Do not let panic messages, diagnostics or library output
 /// become protocol frames or reach a less privileged process.
 pub(crate) fn channels() -> io::Result<(UnixStream, UnixStream, UnixStream)> {
-    use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
     let input = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let output = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
     let control = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+    reset_stdio()?;
+    for socket in [&input, &output, &control] {
+        socket.peer_addr()?;
+    }
+    Ok((input, output, control))
+}
+
+/// Supervision is the only inherited socket for a credential Porter.
+/// The application receives a new scanner endpoint after confinement.
+pub(crate) fn supervision() -> io::Result<UnixStream> {
+    let control = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+    reset_stdio()?;
+    control.peer_addr()?;
+    Ok(control)
+}
+fn reset_stdio() -> io::Result<()> {
+    use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
     let null = std::fs::File::options()
         .read(true)
         .write(true)
@@ -32,10 +48,7 @@ pub(crate) fn channels() -> io::Result<(UnixStream, UnixStream, UnixStream)> {
     dup2_stderr(&null)?;
     dup2_stdout(&null)?;
     dup2_stdin(&null)?;
-    for socket in [&input, &output, &control] {
-        socket.peer_addr()?;
-    }
-    Ok((input, output, control))
+    Ok(())
 }
 
 pub(crate) struct Wire {

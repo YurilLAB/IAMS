@@ -1,0 +1,133 @@
+//! Dedicated writer for authorized login codes and refresh tokens.
+//! No private key or unrestricted store. Only the scanner-facing socket
+//! carries application errands. Readiness follows the PostgreSQL checks.
+use super::*;
+use crate::{
+    errands,
+    operators::quorum::{order::tokens::Storage, wire::supervision},
+    porter::credentials::CredentialPorter,
+    scanner::supervised::{Worker, screen},
+};
+use std::{process::Stdio, sync::Arc};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Health {
+    pub epoch: u64,
+    pub lease_current: bool,
+    pub accepted: u64,
+    pub refused: u64,
+    pub alarms: u64,
+}
+
+pub struct Supervisor(Worker);
+impl std::fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Supervisor").finish_non_exhaustive()
+    }
+}
+impl Supervisor {
+    /// Return only the scanner's application side. Keep the supervisor
+    /// and the PostgreSQL password outside the HTTP and back-relay hosts.
+    pub fn launch(binary: &Path, plan: &Plan, password: &str) -> io::Result<(Self, UnixStream)> {
+        if plan.retry.is_some() || plan.view(SystemClock.now()).is_none() {
+            return Err(invalid());
+        }
+        let pin = plan.pin().ok_or_else(invalid)?;
+        let mut command = std::process::Command::new(binary);
+        command
+            .arg("credential-porter")
+            .arg(format!("--pin={pin}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let (worker, app) = Worker::launch(command, plan, |line| {
+            // Do not transmit the restricted secret until after the
+            // scanner has replaced its process image and reported ready.
+            line.send(&password, 4096)?;
+            line.receive(16)
+        })?;
+        Ok((Self(worker), app))
+    }
+    pub fn processes(&self) -> [u32; 2] {
+        self.0.processes()
+    }
+    pub fn status(&mut self) -> io::Result<Health> {
+        self.0.query(&Command::Status, 512)
+    }
+    pub fn scan_failure(&self) -> Option<(&'static str, u64)> {
+        self.0.scan_failure()
+    }
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.0.stop()
+    }
+}
+
+pub fn run(pin: &str) -> io::Result<()> {
+    let _ = rustix::thread::set_name(c"iams-q-creds");
+    let control = supervision()?;
+    let mut line = Wire::new(control.try_clone()?)?;
+    let plan: Plan = line.receive(MAX)?;
+    if plan.retry.is_some() || plan.pin().as_deref() != Some(pin) {
+        return Err(invalid());
+    }
+    let view = plan.view(SystemClock.now()).ok_or_else(invalid)?;
+    let epoch = view.domain.epoch;
+    let (mut scanner, private) = screen(&line)?;
+    let password = Zeroizing::new(line.receive::<String>(4096)?);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = rt.block_on(plan.database.open(&password))?;
+    drop(password);
+    private.set_nonblocking(true)?;
+    let exit = private.try_clone()?;
+    let protected = confine::confine(&Needs::of_server()).map_err(|_| invalid())?;
+    if !protected.gaps().is_empty() {
+        return Err(invalid());
+    }
+    rt.block_on(plan.check(&pool, &view)).ok_or_else(invalid)?;
+    let mut writer = Storage::new(pool, plan.database.schema, view.clone()).restricted(plan.roles);
+    let window = plan.lease.issued..plan.lease.until;
+    writer.window = window.clone();
+    let alarms = Arc::new(AtomicU64::new(0));
+    let alarm = alarms.clone();
+    let porter = CredentialPorter::new(view, writer, move |_| {
+        alarm.fetch_add(1, Ordering::Relaxed);
+    });
+    let private = {
+        let _enter = rt.enter();
+        tokio::net::UnixStream::from_std(private)?
+    };
+    line.send(&scanner.0.id(), 16)?;
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut monitor = || -> io::Result<()> {
+                while let Some(Command::Status) = line.accept(32)? {
+                    let (accepted, refused) = porter.counts();
+                    line.send(
+                        &Health {
+                            epoch,
+                            lease_current: window.contains(&SystemClock.now()),
+                            accepted,
+                            refused,
+                            alarms: alarms.load(Ordering::Relaxed),
+                        },
+                        512,
+                    )?;
+                }
+                Ok(())
+            };
+            let result = monitor();
+            let _ = exit.shutdown(std::net::Shutdown::Both);
+            result
+        });
+        let result = rt.block_on(errands::serve_restricted(private, &porter));
+        let _ = control.shutdown(std::net::Shutdown::Both);
+        watcher.join().map_err(|_| invalid())??;
+        result
+    })?;
+    if !scanner.0.wait()?.success() {
+        return Err(invalid());
+    }
+    Ok(())
+}

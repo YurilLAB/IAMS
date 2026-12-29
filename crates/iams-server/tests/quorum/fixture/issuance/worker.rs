@@ -113,3 +113,55 @@ impl Installation {
         (child, monitor, Client::new(app).unwrap())
     }
 }
+
+use iams_server::operators::quorum::order::tokens::process::credentials::Supervisor;
+
+pub(super) fn credential_porter(
+    plan: &Plan,
+    access: &rights::Access,
+    probes: bool,
+) -> (Supervisor, iams_server::errands::Client) {
+    let launch = |p: &Plan| {
+        Supervisor::launch(
+            Path::new(env!("CARGO_BIN_EXE_iams")),
+            p,
+            &access.store.password,
+        )
+    };
+    if probes {
+        let mut wrong = plan.clone();
+        wrong.startup[0] ^= 1;
+        assert!(launch(&wrong).is_err());
+        let mut wrong = plan.clone();
+        wrong.database.writer = access.order.writer.clone();
+        assert!(launch(&wrong).is_err());
+        for malformed in [true, false] {
+            let (mut monitor, mut app) = launch(plan).unwrap();
+            assert_eq!(monitor.status().unwrap().accepted, 0);
+            app.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            if malformed {
+                app.write_all(&[255; 4]).unwrap();
+            } else {
+                app.write_all(&17u32.to_le_bytes()).unwrap();
+                app.write_all(&0u64.to_le_bytes()).unwrap();
+                app.write_all(b"\x04pingnull").unwrap();
+            }
+            assert_eq!(app.read(&mut [0; 1]).unwrap(), 0);
+            assert!(monitor.stop().is_err());
+            assert_eq!(
+                monitor.scan_failure(),
+                Some((if malformed { "invalid" } else { "transport" }, 0))
+            );
+        }
+    }
+    let (mut monitor, app) = launch(plan).unwrap();
+    let health = monitor.status().unwrap();
+    assert!(health.lease_current && health.epoch == 1);
+    assert_eq!((health.accepted, health.refused, health.alarms), (0, 0, 0));
+    app.set_nonblocking(true).unwrap();
+    let line = tokio::net::UnixStream::from_std(app).unwrap();
+    (
+        monitor,
+        iams_server::errands::Client::with_screening(line, true, |_| {}),
+    )
+}

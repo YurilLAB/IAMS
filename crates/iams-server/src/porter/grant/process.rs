@@ -18,6 +18,7 @@ use crate::{
         readiness::Proof,
         wire::{MAX, Wire, channels, invalid},
     },
+    scanner::supervised::screen,
 };
 use iams_core::{Clock, SystemClock};
 use iams_crypto::b64;
@@ -25,16 +26,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     net::Shutdown,
-    os::{
-        fd::OwnedFd,
-        unix::net::{UnixDatagram, UnixStream},
-    },
-    process::{Child, Command},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 /// One provisioned action. No switch, optional scanner, user-supplied
@@ -153,42 +150,6 @@ fn monitor(
         )?;
     }
     Ok(())
-}
-
-// On any return, including a launch failure, drop the private side before
-// waiting. A supervised scanner observes closure even while the front is idle.
-struct Scanner(Child);
-impl Drop for Scanner {
-    fn drop(&mut self) {
-        let _ = self.0.wait();
-    }
-}
-fn screen(line: &Wire) -> io::Result<(Scanner, UnixStream)> {
-    let (front, input) = UnixStream::pair()?;
-    let (output, private) = UnixStream::pair()?;
-    let (report, status) = UnixDatagram::pair()?;
-    report.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .env_clear()
-        .args(["scanner", "--supervised"])
-        .stdin(OwnedFd::from(input))
-        .stdout(OwnedFd::from(output))
-        .stderr(OwnedFd::from(status))
-        .spawn()?;
-    let mut ready = [0; 10];
-    let give = || -> io::Result<()> {
-        if report.recv(&mut ready)? != 1 || ready[0] != 1 {
-            return Err(invalid());
-        }
-        report.set_read_timeout(None)?;
-        line.pass(&[OwnedFd::from(front), OwnedFd::from(report)])
-    };
-    if let Err(e) = give() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    Ok((Scanner(child), private))
 }
 
 pub fn run(profile: &std::path::Path, pin: &str) -> io::Result<()> {

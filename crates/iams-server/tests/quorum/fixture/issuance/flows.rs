@@ -11,7 +11,7 @@ use axum::http::{Method, StatusCode, header};
 use iams_crypto::jwt;
 use iams_mfa::totp;
 use iams_server::errands::Client;
-use iams_server::operators::quorum::order::tokens::Storage;
+use iams_server::operators::quorum::order::tokens::process::credentials::Supervisor;
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -48,6 +48,7 @@ struct Realm {
     secret: Zeroizing<Vec<u8>>,
     worker: std::thread::JoinHandle<super::Counts>,
     session: SessionTask,
+    writer: Supervisor,
     client: Client,
     pids: Vec<u32>,
 }
@@ -97,10 +98,10 @@ async fn realm(
     if !matches!(*schedule.lock().unwrap(), Schedule::Bench(_)) {
         access.check(pool, url, schema).await;
     }
-    let credentials = access.store.pool(url).await;
-    let storage = Storage::new(credentials, schema.into(), install.view.clone())
-        .restricted(access.policy.clone());
-    let (store, session) = screened::attach(split, storage, &install.view, &prior, &keys).await;
+    let plan = install.plan(pool, url, schema, &access, None).await;
+    let probes = !matches!(*schedule.lock().unwrap(), Schedule::Bench(_));
+    let (writer, credentials) = super::worker::credential_porter(&plan, &access, probes);
+    let (store, session) = screened::attach(split, credentials, &prior, &keys).await;
     let (tx, rx) = mpsc::channel(8);
     let bridge = Bridge {
         clock: prior.clock.clone(),
@@ -137,11 +138,13 @@ async fn realm(
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     pids.push(session.1.id());
+    pids.extend(writer.processes());
     Realm {
         t,
         secret,
         worker,
         session,
+        writer,
         client: store,
         pids,
     }
@@ -222,6 +225,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         secret,
         worker,
         session: (task, mut scanner),
+        mut writer,
         client: _,
         pids: _,
     } = realm(url, pool, &schema, schedule.clone(), split).await;
@@ -294,6 +298,16 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         }
     }
     assert_eq!(state(pool, &schema).await, expected);
+    let health = writer.status().unwrap();
+    assert!(health.lease_current && health.epoch == 1);
+    if expected.issued == 0 {
+        assert_eq!((health.accepted, health.refused, health.alarms), (0, 0, 0));
+    } else {
+        assert!(
+            health.accepted >= expected.issued as u64 && health.refused >= 3 && health.alarms >= 3
+        );
+    }
+    assert_eq!(writer.scan_failure(), None);
     drop(t);
     let counts = worker.join().unwrap();
     let revoked = u64::from(fail == Failure::Revoke);
@@ -310,6 +324,7 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
         .unwrap()
         .unwrap();
     assert!(scanner.wait().unwrap().success());
+    writer.stop().unwrap();
     query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(pool)
         .await
@@ -332,6 +347,9 @@ pub(super) async fn exercise(url: &str) {
         .unwrap();
     }
     pool.close().await;
+    println!(
+        "PostgreSQL OIDC confined orderer and screened credential Porter rejected stale plans and unrelated work"
+    );
     println!("PostgreSQL OIDC ordering and credential roles cannot replace each other");
     println!(
         "PostgreSQL OIDC: MFA code, DPoP exchange and rotation, independent JWT signer and blocked releases passed"
@@ -383,6 +401,7 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
             secret,
             worker,
             session: (task, mut scanner),
+            mut writer,
             client,
             pids,
         } = realm(url, pool, &schema, schedule, false).await;
@@ -398,6 +417,7 @@ pub(in crate::fixture) async fn measure(url: &str, pool: &PgPool, case: Case) ->
         refresh.voter_peak = counts.peak;
         task.await.unwrap().unwrap();
         assert!(scanner.wait().unwrap().success());
+        writer.stop().unwrap();
         (login, refresh)
     } else {
         let raw = measure::store(url, &schema).await;

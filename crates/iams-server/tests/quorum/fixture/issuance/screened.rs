@@ -10,14 +10,12 @@ use iams_core::{
 use iams_server::{
     checks::{Checks, PublicKeys},
     errands::{self, Errands},
-    operators::quorum::order::tokens::Storage,
-    porter::credentials::CredentialPorter,
 };
 
 struct Porter {
     checks: Checks,
     store: Arc<dyn Store>,
-    credentials: CredentialPorter,
+    credentials: errands::Client,
 }
 
 #[async_trait::async_trait]
@@ -25,7 +23,7 @@ impl Errands for Porter {
     async fn run(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {
         self.checks.allow(name, json).unwrap();
         match name {
-            "put_code" | "put_refresh" => self.credentials.run(name, json).await,
+            "put_code" | "put_refresh" => errands::use_store(&self.credentials, name, json).await,
             "user"
             | "tenant"
             | "user_by_username"
@@ -83,17 +81,13 @@ impl Errands for Porter {
 }
 pub(super) async fn attach(
     split: bool,
-    writer: Storage,
-    view: &Issuance,
+    credentials: errands::Client,
     prior: &T,
     keys: &KeyRing,
 ) -> (errands::Client, ordering::SessionTask) {
     let public = PublicKeys::of(prior.setup.records_key(), keys);
     let checks = Checks::new(&public, SealKey::new(&[5; 32]), ISSUER, None).unwrap();
     checks.open();
-    let credentials = CredentialPorter::new(view.clone(), writer, |why| {
-        assert_eq!(why, "different credential")
-    });
     let porter = Arc::new(Porter {
         checks,
         store: prior.store.clone(),

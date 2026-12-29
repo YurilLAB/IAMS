@@ -34,7 +34,14 @@ The [OIDC fixture](QUORUM-OIDC.md) uses one PostgreSQL schema across
 independent connections. It trusts the original credential verifier for
 factors, device possession and user intent. Voters rely on a second
 attestation for live account, client and credential state. The application
-has a verification-only JWT key. Its access tokens still depend on one
+has a verification-only JWT key. The token orderer holds its own signing
+key and the key for encrypted retries. The credential Porter has neither. Each
+receives its restricted database password on a private control socket and
+connects before confinement. The credential scanner starts before that
+password arrives. Each transaction verifies the database grants, signed
+state and lease window. The test supervisor can administer the database and
+the evidence adapter. Independent custody and safe restoration still need
+deployment controls. Access tokens still depend on one
 issuer, one signer, a correct enrollment and trustworthy serialization.
 An intercepted JWT remains subject to the existing DPoP checks. Session
 state, token revocation and key exposure outside this narrow fixture remain

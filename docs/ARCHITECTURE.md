@@ -14,11 +14,15 @@ It requires three public pins and fresh signatures from the ordering
 and signing services. Its grant-only Porter creates a private scanner socket pair.
 Only the scanner's front socket leaves that process pair. A separate
 collector sees a proposal digest, the confined orderer has a restricted
-PostgreSQL login, and the record signer has a separate key. Its only shared revocation applies to the test session
-projection. A separate [OIDC fixture](QUORUM-OIDC.md) checks the complete
-bundle at code release, external JWT signing and credential insertion. Both
-fixtures use real confined processes on one host. Production HTTP routes
-remain disconnected from the experiment.
+PostgreSQL login, and the record signer has a separate key. Its only
+shared revocation applies to the test session projection.
+
+The [OIDC fixture](QUORUM-OIDC.md) checks the complete bundle at code
+release, external JWT signing and credential insertion. Its confined token
+orderer connects to the signer and a PostgreSQL decision register. A separate
+Porter has its own scanner and a different PostgreSQL login for storing only
+the authorized credentials. Both fixtures use real confined processes on one
+host. Production HTTP routes remain disconnected from the experiment.
 See the [decision record](QUORUM.md) and [diagram source](quorum.dot).
 
 ## Crates

@@ -3,6 +3,7 @@
 //! respectively. The separate credential writer never gets the signing
 //! channel, the decision key or the key for encrypted retry results.
 mod client;
+pub mod credentials;
 use super::{Attestation, Authorized, Bodies, Digest, Evidence, Issuance, SealKey, TokenOrder};
 use crate::{
     confine::{self, Needs},

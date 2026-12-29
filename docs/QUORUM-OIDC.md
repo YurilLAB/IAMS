@@ -88,6 +88,18 @@ network round. A release requires a second independent check of the stored
 statement, input, output, digest, votes and current state, including on retry.
 Expiry or loss of a channel requires a new supervised launch.
 
+### Credential Porter
+
+`credential-porter` has only a supervisor socket at startup. It creates
+its own scanner, passes the scanner front and alarm channel to supervision
+and then receives its own password. Its plan pins the storage role and
+contains no retry key. The supervisor releases the scanner front to its
+caller only after the worker verifies the installation and enters confinement.
+The Porter accepts only `put_code` and `put_refresh`. Other errands end the
+connection. Its fixed management response reports the epoch, lease status
+and counts of accepted writes (including retries), refusals and alarms.
+The application cannot submit its own receipt or vote count.
+
 ### Separate PostgreSQL privileges
 
 The test owner provisions two temporary, non-inheriting logins. The

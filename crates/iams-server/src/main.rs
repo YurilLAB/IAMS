@@ -425,6 +425,13 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Restricted OIDC credential writer behind an inherited scanner.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    CredentialPorter {
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Private OIDC ordering worker with a dedicated JWT signer channel.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -833,6 +840,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .map_err(|_| "signer key creation failed".to_string())?;
             println!("{key}");
             Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::CredentialPorter { pin } => {
+            operators::quorum::order::tokens::process::credentials::run(&pin)
+                .map_err(|_| "credential Porter stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::TokenOrderer { key, pin } => {

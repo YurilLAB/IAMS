@@ -11,7 +11,11 @@ use iams_core::{
     model::{AuthCode, RefreshToken},
 };
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub struct CredentialPorter {
+    accepted: AtomicU64,
+    refused: AtomicU64,
     view: Issuance,
     writer: Storage,
     alarm: Box<dyn Fn(&'static str) + Send + Sync>,
@@ -28,10 +32,18 @@ impl CredentialPorter {
         alarm: impl Fn(&'static str) + Send + Sync + 'static,
     ) -> Self {
         Self {
+            accepted: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             view,
             writer,
             alarm: Box::new(alarm),
         }
+    }
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (
+            self.accepted.load(Ordering::Relaxed),
+            self.refused.load(Ordering::Relaxed),
+        )
     }
     async fn apply(&self, entry: Entry<'_>) -> Result<(), StoreError> {
         let denied = || StoreError::Invalid("no current credential authorization".into());
@@ -71,6 +83,12 @@ impl Errands for CredentialPorter {
                 return None;
             }
         };
+        let counter = if outcome.is_ok() {
+            &self.accepted
+        } else {
+            &self.refused
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
         result(&outcome)
     }
 }
