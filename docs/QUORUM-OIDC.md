@@ -214,6 +214,9 @@ trusted monitor chooses 32 fresh random bytes, sends them once with
 encoding. Supply the canonical JSON of the returned proof immediately.
 Reject an absent proof and never cache the response or reuse a challenge.
 Transport this evidence on the private management channel only.
+For [redacted Prometheus output](QUORUM.md#monitor-a-supervised-service),
+add `--metrics` to the challenged command and use a fresh proof.
+Voter response gauges require a verified survey.
 
 A live proof lasts at most five seconds. The signing service covers the
 challenge, scope, enrollment, policy, membership and validity interval.

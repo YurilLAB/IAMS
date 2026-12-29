@@ -442,6 +442,35 @@ Silence includes delay, an expired lease, refusal or a disconnected host.
 Even five responses attest only to the challenged round. A factor verifier,
 database, orderer, signer or other service dependency can still be down.
 
+#### Monitor a supervised service
+
+The management client can request Prometheus text instead of the one-line
+report. Use the same proof procedure with a fresh challenge for each check.
+
+```sh
+iams quorum-status -c grants.toml --metrics --challenge="$CHALLENGE" <survey.json
+```
+
+A valid response has the label `scope="role_grant"` or `scope="oidc_issuer"`
+and the following gauges. All numbers use independently checked public
+evidence. The separate `iams_keeper_quorum_enforced` gauge remains zero
+because neither service enforces quorum for all IAMS operations.
+
+| Gauge under `iams_quorum_` | Meaning |
+|---|---|
+| `active_epoch` | Verified epoch for the pinned service |
+| `eligible_voters` and `required_approvals` | Five enrolled voters and the fixed threshold of three |
+| `observation_expires_seconds` | Unix time of the earliest proof expiry |
+| `voters_surveyed` | One when a voter survey was supplied, zero for a worker proof alone |
+| `responding_voters` and `threshold_observed` | Verified responses and whether at least three answered. Both samples are absent for a worker proof alone |
+
+Reject empty output or a nonzero exit status. Discard previous observations
+on any failure or expiry. Alert on a missing or expired observation before
+interpreting voter counts. A valid survey with zero responses still yields
+a successful status check. Never attach proof bytes, identities or a nonce
+to a metric, log or URL. Keep the exporter on a private management channel.
+This command creates no listener and makes no decision.
+
 Verify actual enforcement on disposable accounts by observing
 a two-voter refusal, an empty outbox and unchanged target, followed by one
 signed completion and a matching target revision with three voters.

@@ -218,3 +218,58 @@ async fn a_stalled_survey_holds_one_slot_and_never_authorizes_work() {
         (0, 0, 0, 0)
     );
 }
+
+#[test]
+fn metrics_distinguish_no_survey_from_no_responses_and_never_reveal_the_proof() {
+    let c = Case::new();
+    let challenge = b64::encode(c.nonce);
+    let metrics = |bytes: &[u8], challenge: &str, now| {
+        c.profile.metrics(bytes, challenge, &ManualClock::new(now))
+    };
+    let proof = serde_json::to_vec(&c.proof).unwrap();
+    let plain = metrics(&proof, &challenge, 101).unwrap();
+    assert!(plain.contains("iams_quorum_voters_surveyed{scope=\"oidc_issuer\"} 0\n"));
+    assert!(!plain.contains("responding_voters") && !plain.contains("threshold_observed"));
+    for n in 0..=5 {
+        let mut replies = c.replies();
+        for (_, vote) in &mut replies[n..] {
+            *vote = None;
+        }
+        let survey = Survey::collect(&c.proof, replies, 101).unwrap();
+        let bytes = serde_json::to_vec(&survey).unwrap();
+        let text = metrics(&bytes, &challenge, 101).unwrap();
+        let observed: Vec<_> = text.lines().filter(|s| !s.starts_with('#')).collect();
+        let expiry = if n == 0 { 105 } else { 104 };
+        assert_eq!(observed.len(), 8);
+        for (name, value) in [
+            ("active_epoch", 9),
+            ("eligible_voters", 5),
+            ("required_approvals", 3),
+            ("observation_expires_seconds", expiry),
+            ("voters_surveyed", 1),
+            ("responding_voters", n as u64),
+            ("threshold_observed", u64::from(n >= 3)),
+        ] {
+            assert!(observed.contains(
+                &format!("iams_quorum_{name}{{scope=\"oidc_issuer\"}} {value}").as_str()
+            ));
+        }
+        assert!(observed.contains(&"iams_keeper_quorum_enforced 0"));
+        assert!(text.len() < 2048);
+        for pin in [
+            c.nonce,
+            c.profile.root,
+            c.profile.domain,
+            c.profile.startup,
+            c.service,
+        ] {
+            assert!(!text.contains(&b64::encode(pin)));
+        }
+        for key in &c.keys {
+            assert!(!text.contains(&key.public().to_string()));
+        }
+        assert!(metrics(&bytes, &challenge, expiry).is_none());
+        assert!(metrics(&bytes, &b64::encode([7; 32]), 101).is_none());
+    }
+    assert!(metrics(br#"{"responding_voters":5}"#, &challenge, 101).is_none());
+}

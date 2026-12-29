@@ -86,10 +86,12 @@ impl Gateway {
         responding: Option<usize>,
     ) {
         let bytes = serde_json::to_vec(proof).unwrap();
-        let check = |nonce: [u8; 32], input: &[u8]| {
+        let check = |nonce: [u8; 32], input: &[u8], metrics: bool| {
             let mut child = Command::new(Self::binary())
                 .env_clear()
-                .args(["quorum-status", "--config"])
+                .arg("quorum-status")
+                .args(metrics.then_some("--metrics"))
+                .arg("--config")
                 .arg(&worker.profile)
                 .arg(format!("--challenge={}", b64::encode(nonce)))
                 .stdin(Stdio::piped())
@@ -100,7 +102,7 @@ impl Gateway {
             child.stdin.take().unwrap().write_all(input).unwrap();
             child.wait_with_output().unwrap()
         };
-        let verified = check(nonce, &bytes);
+        let verified = check(nonce, &bytes, false);
         assert!(verified.status.success() && verified.stderr.is_empty());
         let text = String::from_utf8(verified.stdout).unwrap();
         assert!(text.contains(
@@ -118,10 +120,19 @@ impl Gateway {
             assert!(text.contains("reachability=unknown service_wide_enforcement=false"));
         }
         assert!(!text.contains(&b64::encode(nonce)) && text.len() < 240);
+        let metrics = check(nonce, &bytes, true);
+        assert!(metrics.status.success() && metrics.stderr.is_empty());
+        let samples = String::from_utf8(metrics.stdout).unwrap();
+        assert!(samples.contains("iams_quorum_active_epoch{scope=\"role_grant\"} 1\n"));
+        assert!(samples.contains("iams_keeper_quorum_enforced 0\n"));
+        assert_eq!(samples.contains("responding_voters"), responding.is_some());
+        assert!(!samples.contains(&b64::encode(nonce)) && samples.len() < 2048);
         for rejected in [
-            check([2; 32], &bytes),
-            check(nonce, b"{\"secret\":false}"),
-            check(nonce, &[b'x'; 4097]),
+            check([2; 32], &bytes, false),
+            check(nonce, b"{\"secret\":false}", false),
+            check(nonce, &[b'x'; 4097], false),
+            check([2; 32], &bytes, true),
+            check(nonce, b"{\"secret\":false}", true),
         ] {
             assert!(!rejected.status.success());
             assert!(rejected.stdout.is_empty());

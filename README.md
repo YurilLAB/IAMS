@@ -31,6 +31,8 @@ supervised loopback listener with one pre-enrolled TOTP account and one
 confidential client. It needs a live orderer and signer, two screened
 Porters and a private credential verifier. [Test with disposable keys](docs/QUORUM-OIDC.md#supervised-http-listener).
 A configuration check alone cannot establish that the workers are online.
+A trusted monitor can [verify fresh status and export redacted Prometheus
+samples](docs/QUORUM.md#monitor-a-supervised-service) for either profile.
 
 ## What you get
 

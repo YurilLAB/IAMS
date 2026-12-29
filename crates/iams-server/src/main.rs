@@ -142,6 +142,9 @@ enum Command {
         /// readiness proof on stdin with a grant or issuer profile (-c).
         #[arg(long, allow_hyphen_values = true)]
         challenge: Option<String>,
+        /// Emit redacted Prometheus samples from a verified service proof.
+        #[arg(long, requires_all = ["config", "challenge"])]
+        metrics: bool,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -1111,6 +1114,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             root: Some(root),
             domain,
             challenge,
+            ..
         } => {
             use iams_server::operators::quorum::membership::lease::Lease;
             const INVALID: &str = "membership proof rejected";
@@ -1140,6 +1144,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::QuorumStatus {
             config,
             challenge: Some(_challenge),
+            metrics: _metrics,
             ..
         } => {
             #[cfg(target_os = "linux")]
@@ -1153,6 +1158,13 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 } else {
                     INVALID
                 };
+                if _metrics {
+                    let samples = profile
+                        .metrics(std::io::stdin().lock(), &_challenge, &SystemClock)
+                        .ok_or(rejected)?;
+                    print!("{samples}");
+                    return Ok(());
+                }
                 let report = profile
                     .report(std::io::stdin().lock(), &_challenge, &SystemClock)
                     .ok_or(rejected)?;

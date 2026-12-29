@@ -8,9 +8,15 @@ use std::{
 };
 
 fn verify(config: &Path, challenge: [u8; 32], proof: &[u8]) -> Output {
+    observe(config, challenge, proof, false)
+}
+
+fn observe(config: &Path, challenge: [u8; 32], proof: &[u8], metrics: bool) -> Output {
     let mut child = Command::new(crate::IAMS)
         .env_clear()
-        .args(["quorum-status", "-c"])
+        .arg("quorum-status")
+        .args(metrics.then_some("--metrics"))
+        .arg("-c")
         .arg(config)
         .arg(format!("--challenge={}", b64::encode(challenge)))
         .stdin(Stdio::piped())
@@ -138,7 +144,16 @@ pub(super) async fn exercise(
             "{text}"
         );
         assert!(text.len() < 240 && !text.contains(&b64::encode(fresh)));
+        let metrics = observe(&config, fresh, &input, true);
+        assert!(metrics.status.success() && metrics.stderr.is_empty());
+        let samples = String::from_utf8(metrics.stdout).unwrap();
+        assert!(samples.contains(&format!(
+            "iams_quorum_responding_voters{{scope=\"oidc_issuer\"}} {n}\n"
+        )));
+        assert!(!samples.contains(&b64::encode(fresh)) && samples.len() < 2048);
         assert!(!verify(&config, nonce, &input).status.success());
+        let stale = observe(&config, nonce, &input, true);
+        assert!(!stale.status.success() && stale.stdout.is_empty());
     }
     let counts = links.network.counts();
     assert_eq!(
