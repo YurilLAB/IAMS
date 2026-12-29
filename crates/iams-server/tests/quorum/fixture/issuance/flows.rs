@@ -301,6 +301,8 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
                 assert_eq!(state(pool, &schema).await, expected);
                 select(if n == 2 && fail == Failure::Revoke {
                     Schedule::RevokeWhileVoting
+                } else if n == 4 {
+                    Schedule::GuessWhileVoting
                 } else {
                     path(n)
                 });
