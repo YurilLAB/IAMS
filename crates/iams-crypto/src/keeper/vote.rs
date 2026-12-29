@@ -60,6 +60,68 @@ impl Vote {
     }
 }
 
+/// Signed, hash-linked head of one keeper's decision journal. Keep a copy
+/// independently. A completely intact old prefix cannot reveal its own age.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    pub count: u64,
+    pub at: u64,
+    pub digest: [u8; 32],
+    pub signature: Vec<u8>,
+}
+
+impl Checkpoint {
+    fn message(&self) -> Vec<u8> {
+        [
+            b"iams keeper journal v1\0".as_slice(),
+            &self.count.to_be_bytes(),
+            &self.at.to_be_bytes(),
+            &self.digest,
+        ]
+        .concat()
+    }
+
+    fn entry(previous: Option<&Self>, vote: &Vote, at: u64) -> Option<Self> {
+        if previous.is_some_and(|p| at < p.at) || at >= vote.ballot.expires {
+            return None;
+        }
+        let count = previous.map_or(0, |p| p.count).checked_add(1)?;
+        let prior = previous.map_or([0; 32], |p| sha256(&p.signature));
+        Some(Self {
+            count,
+            at,
+            digest: sha256([prior.as_slice(), &vote.signature].concat()),
+            signature: Vec::new(),
+        })
+    }
+
+    pub fn next(key: &KeeperSecret, previous: Option<&Self>, vote: &Vote, at: u64) -> Option<Self> {
+        let mut entry = Self::entry(previous, vote, at)?;
+        if !vote.authentic(&key.public()) {
+            return None;
+        }
+        entry.signature = key.0.sign(&entry.message()).to_bytes().to_vec();
+        Some(entry)
+    }
+
+    pub fn authentic(&self, key: &KeeperKey) -> bool {
+        VerifyingKey::from_bytes(&key.0).is_ok_and(|pk| {
+            Signature::from_slice(&self.signature)
+                .is_ok_and(|sig| pk.verify_strict(&self.message(), &sig).is_ok())
+        })
+    }
+
+    pub fn follows(&self, key: &KeeperKey, previous: Option<&Self>, vote: &Vote) -> bool {
+        Self::entry(previous, vote, self.at).is_some_and(|e| {
+            e.count == self.count
+                && e.digest == self.digest
+                && vote.authentic(key)
+                && self.authentic(key)
+        })
+    }
+}
+
 /// Supplied from independently pinned state, never taken from the bundle.
 #[derive(Clone, Debug)]
 pub struct Roster(BTreeSet<KeeperKey>);
@@ -101,6 +163,32 @@ impl Roster {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn every_checkpoint_binds_one_vote_and_its_predecessor() {
+        let key = KeeperSecret::generate();
+        let public = key.public();
+        let b = Ballot {
+            digest: [1; 32],
+            epoch: 1,
+            expires: 30,
+        };
+        let yes = b.sign(&key, true);
+        let no = b.sign(&key, false);
+        let a = Checkpoint::next(&key, None, &yes, 10).unwrap();
+        let b = Checkpoint::next(&key, Some(&a), &no, 11).unwrap();
+        assert!(a.follows(&public, None, &yes));
+        assert!(b.follows(&public, Some(&a), &no));
+        assert!(!b.follows(&public, None, &no));
+        assert!(!b.follows(&public, Some(&a), &yes));
+        assert!(!a.authentic(&KeeperSecret::generate().public()));
+        assert!(Checkpoint::next(&key, Some(&a), &no, 9).is_none());
+        assert!(Checkpoint::next(&key, Some(&a), &no, 30).is_none());
+        let mut changed = b.clone();
+        changed.at += 1;
+        assert!(!changed.authentic(&public));
+        assert!(!public.has_signed(&b.message(), &b.signature));
+    }
+
     #[test]
     fn all_subsets_and_domain_separation() {
         let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());

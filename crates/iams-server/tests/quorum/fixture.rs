@@ -10,7 +10,7 @@ use iams_crypto::{
     hash::sha256,
     keeper::{
         KeeperSecret,
-        vote::{Roster, Vote},
+        vote::{Checkpoint, Roster, Vote},
     },
     operator::OperatorSecret,
     random,
@@ -52,20 +52,21 @@ fn receive<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
 
 fn worker(path: &Path) {
     let _protection = iams_server::harden::protect_memory();
-    let (secret, domain, grant, ops, access, until): (
+    let (secret, domain, grant, ops, access, until, head): (
         String,
         Domain,
         Grant,
         Operators,
         Access,
         u64,
+        Option<Checkpoint>,
     ) = receive(&mut io::stdin()).unwrap();
     let secret = Zeroizing::new(secret);
     let key = KeeperSecret::from_text(&secret).unwrap();
     drop(secret);
     let view = View::new(domain, grant, ops, access, until).unwrap();
     let journal = File::options().read(true).append(true).open(path).unwrap();
-    let voter = Voter::open(key, journal).unwrap();
+    let voter = Voter::open(key, journal, head.as_ref()).unwrap();
     let line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
     assert!(confine(&Needs::of_keeper()).unwrap().gaps().is_empty());
     assert!(File::open("/etc/hosts").is_err());
@@ -78,7 +79,12 @@ struct Peer {
     line: UnixStream,
 }
 impl Peer {
-    fn start(key: &KeeperSecret, site: &Site, path: &Path) -> Self {
+    fn start(
+        key: &KeeperSecret,
+        site: &Site,
+        path: &Path,
+        checkpoint: Option<&Checkpoint>,
+    ) -> Self {
         let (line, other) = UnixStream::pair().unwrap();
         line.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         line.set_write_timeout(Some(Duration::from_secs(5)))
@@ -101,6 +107,7 @@ impl Peer {
                 &site.ops,
                 &site.access,
                 site.until,
+                checkpoint,
             ),
         )
         .unwrap();
@@ -387,7 +394,7 @@ pub fn run() {
     let path = |i: usize| dir.path().join(i.to_string());
     let mut peers: [Peer; 5] = std::array::from_fn(|i| {
         File::create_new(path(i)).unwrap().sync_all().unwrap();
-        Peer::start(&keys[i], &site, &path(i))
+        Peer::start(&keys[i], &site, &path(i), None)
     });
     let r = &site.request;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -421,8 +428,12 @@ pub fn run() {
         .proof("POST", &site.access.url(&r.proposal.grant), None, now);
     assert!(peers[1].vote(&unbound).is_none());
     assert!(!site.view.permits(&unbound, &votes, now));
+    // A separate observer retains a signed checkpoint before shutdown.
+    let (_, _, checkpoint): (Proposal, Vote, Checkpoint) =
+        serde_json::from_slice(&std::fs::read(path(0)).unwrap()).unwrap();
+    assert!(checkpoint.follows(&keys[0].public(), None, &votes[0]));
     drop(peers);
-    let mut restarted = Peer::start(&keys[0], &site, &path(0));
+    let mut restarted = Peer::start(&keys[0], &site, &path(0), Some(&checkpoint));
     assert_eq!(restarted.vote(r).unwrap(), votes[0]);
     let mut other = r.clone();
     other.proposal.id = *random::bytes();

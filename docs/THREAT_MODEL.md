@@ -15,9 +15,12 @@ CLI access and background jobs are outside the filter.
 The [quorum experiment](QUORUM.md) assumes an honest provisioner and trusted
 ordering and signing. Independent Ed25519 approvals do not split the deployment
 master key. Existing backends with shared secrets or unrestricted write or
-signing access remain individually trusted. A restored journal can omit recent
-votes. Independent checkpoints, fencing, externally enforced signing and
-authenticated current evidence remain necessary. Production activation is blocked.
+signing access remain individually trusted. Signed journal heads catch stale
+restores only when independently retained. Restoring the entire local host can
+also roll back a local checkpoint. The test relay has pinned transport keys
+and carries only bounded vote traffic. Compromise of a relay can prevent
+progress. Independent fencing, externally enforced signing and authenticated
+current evidence remain necessary. Production activation is blocked.
 
 ## Assets
 

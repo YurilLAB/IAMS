@@ -148,7 +148,11 @@ keeper_quorum = false
    existing journal, syncs before answering, and refuses corrupted records.
    A request can last at most 30 seconds. A negative decision stays negative
    on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
-   No compaction or rollback-resistant checkpoint service is provided.
+   Signed journal checkpoints chain each vote to the previous entry. Restart
+   requires the exact trusted head. A missing head permits only an empty journal.
+   A clock earlier than the last persisted decision causes abstention. The test
+   observer retains a checkpoint outside the child. Independent custody of
+   checkpoints and log compaction still need operational implementations.
 
 ### Requirements before a future activation
 

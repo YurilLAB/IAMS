@@ -15,7 +15,7 @@ use iams_crypto::{
     hash::sha256,
     keeper::{
         KeeperSecret,
-        vote::{Ballot, Roster, Vote},
+        vote::{Ballot, Checkpoint, Roster, Vote},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -257,6 +257,7 @@ pub struct Voter {
     key: KeeperSecret,
     file: File,
     records: Vec<(Proposal, Vote)>,
+    head: Option<Checkpoint>,
     healthy: bool,
 }
 impl std::fmt::Debug for Voter {
@@ -265,7 +266,13 @@ impl std::fmt::Debug for Voter {
     }
 }
 impl Voter {
-    pub fn open(key: KeeperSecret, mut file: File) -> io::Result<Self> {
+    /// Require the independently retained head on restart. None authorizes
+    /// only an empty, newly provisioned journal.
+    pub fn open(
+        key: KeeperSecret,
+        mut file: File,
+        expected: Option<&Checkpoint>,
+    ) -> io::Result<Self> {
         file.try_lock().map_err(io::Error::from)?;
         file.rewind()?;
         let mut data = Vec::new();
@@ -274,15 +281,24 @@ impl Voter {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut records = Vec::new();
-        for bytes in data.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
-            let (p, v): (Proposal, Vote) =
+        let mut head = None;
+        for bytes in data.split_inclusive(|&b| b == b'\n') {
+            let (p, v, checkpoint): (Proposal, Vote, Checkpoint) =
                 serde_json::from_slice(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-            if p.ballot() != v.ballot || !v.authentic(&key.public()) {
+            if p.ballot() != v.ballot
+                || p.issued > checkpoint.at
+                || !checkpoint.follows(&key.public(), head.as_ref(), &v)
+            {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            head = Some(checkpoint);
             records.push((p, v));
         }
+        if head.as_ref() != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Ok(Self {
+            head,
             key,
             file,
             records,
@@ -290,10 +306,18 @@ impl Voter {
         })
     }
 
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.head.as_ref()
+    }
+
     /// A failed durable write poisons this instance. Expired locks do not
     /// block new proposals, but their IDs remain consumed.
     pub fn decide(&mut self, view: &View, r: &Request, now: u64) -> io::Result<Option<Vote>> {
-        if !self.healthy || !view.roster.contains(&self.key.public()) || !view.accepts(r, now) {
+        if !self.healthy
+            || self.head.as_ref().is_some_and(|c| c.at > now)
+            || !view.roster.contains(&self.key.public())
+            || !view.accepts(r, now)
+        {
             return Ok(None);
         }
         let p = &r.proposal;
@@ -322,7 +346,9 @@ impl Voter {
             }
         }
         let v = p.ballot().sign(&self.key, yes);
-        let mut line = serde_json::to_vec(&(p, &v))?;
+        let checkpoint = Checkpoint::next(&self.key, self.head.as_ref(), &v, now)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut line = serde_json::to_vec(&(p, &v, &checkpoint))?;
         line.push(b'\n');
         self.healthy = false;
         if self.file.stream_position()? + line.len() as u64 > MAX_LOG {
@@ -330,6 +356,7 @@ impl Voter {
         }
         self.file.write_all(&line)?;
         self.file.sync_all()?;
+        self.head = Some(checkpoint);
         self.records.push((p.clone(), v.clone()));
         self.healthy = true;
         Ok(Some(v))
@@ -500,16 +527,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
         File::create_new(&path).unwrap();
-        let open = || {
+        let open = |head| {
             Voter::open(
                 KeeperSecret::from_text(&keys[0].to_text()).unwrap(),
                 File::options().read(true).append(true).open(&path).unwrap(),
+                head,
             )
         };
-        let mut keeper = open().unwrap();
-        assert!(open().is_err());
+        let mut keeper = open(None).unwrap();
+        assert!(open(None).is_err());
         let old = request(&p);
         assert!(keeper.decide(&view(&p), &old, 16).unwrap().unwrap().yes);
+        let prefix = std::fs::read(&path).unwrap();
+        let first = keeper.checkpoint().unwrap().clone();
         let mut next = p.clone();
         next.id[0] += 1;
         next.expires = 20;
@@ -534,16 +564,31 @@ mod tests {
                 .unwrap()
                 .yes
         );
+        let head = keeper.checkpoint().unwrap().clone();
         drop(keeper);
-        let mut recovered = open().unwrap();
+        assert!(open(None).is_err());
+        assert!(open(Some(&first)).is_err());
+        let mut recovered = open(Some(&head)).unwrap();
+        assert!(
+            recovered
+                .decide(&view(&next), &request(&next), 16)
+                .unwrap()
+                .is_none()
+        );
         assert!(recovered.decide(&view(&p), &old, 16).unwrap().is_none());
         drop(recovered);
+        let complete = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &prefix).unwrap();
+        assert!(open(Some(&head)).is_err());
+        std::fs::write(&path, &complete[prefix.len()..]).unwrap();
+        assert!(open(Some(&head)).is_err());
+        std::fs::write(&path, complete).unwrap();
         File::options()
             .append(true)
             .open(path.as_path())
             .unwrap()
             .write_all(b"{")
             .unwrap();
-        assert!(open().is_err());
+        assert!(open(Some(&head)).is_err());
     }
 }

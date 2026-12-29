@@ -108,10 +108,11 @@ What protects the most people for the least risk comes first.
 
 1. **Coordinate keeper membership across instances.** Check that the approved lists agree and
    distribute revocations without a coordinated restart. The [five-keeper
-   experiment](QUORUM.md) tests joint certificates and PostgreSQL ordering for
-   one grant. Still required are a pinned relay, authenticated evidence for each
-   flow, a durable epoch fence, external signing enforcement, writer exclusion,
-   durable local holds, outbox delivery, independent checkpoints and failover tests.
+   experiment](QUORUM.md) tests joint certificates, pinned loopback relays,
+   signed checkpoints, PostgreSQL ordering and a confined signer for one grant.
+   Still required are live evidence for each flow, a durable epoch fence, external
+   signing enforcement, writer exclusion, durable local holds, outbox delivery,
+   independent checkpoint custody and multi-host failover tests.
 2. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
    products to anybody, so it gets a process of its own.
 
