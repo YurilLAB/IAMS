@@ -210,6 +210,23 @@ impl Roster {
         }
         sha256(data)
     }
+    /// Bootstrap requires a possession proof from every enrolled process.
+    /// No subset, duplicate or proof from a previous launch qualifies.
+    pub fn all_ready(
+        &self,
+        pin: [u8; 32],
+        challenge: [u8; 32],
+        sent: u64,
+        now: u64,
+        replies: &[Ready],
+    ) -> bool {
+        replies.len() == 5
+            && self.0.iter().all(|key| {
+                replies
+                    .iter()
+                    .any(|r| r.verifies(key, pin, challenge, sent, now))
+            })
+    }
     /// Bound both signature work and bundle size. An invalid entry cannot
     /// suppress a later valid vote from the same identity within this bound.
     pub fn approves(&self, ballot: Ballot, votes: &[Vote], now: u64) -> bool {
@@ -253,6 +270,29 @@ mod tests {
         v.signature = r.signature;
         assert!(!v.authentic(&key.public()));
     }
+    #[test]
+    fn only_five_distinct_startups_on_the_same_provision() {
+        let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
+        let roster = Roster::new(keys.each_ref().map(KeeperSecret::public)).unwrap();
+        let replies = keys
+            .each_ref()
+            .map(|k| Ready::confirm(k, [1; 32], [2; 32], 10).unwrap());
+        let all = |proofs: &[Ready]| roster.all_ready([1; 32], [2; 32], 9, 11, proofs);
+        for mask in 0..32 {
+            let subset: Vec<_> = (0..5)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| replies[i].clone())
+                .collect();
+            assert_eq!(all(&subset), mask == 31);
+        }
+        let mut wrong = replies.clone();
+        wrong[1] = wrong[2].clone();
+        assert!(!all(&wrong));
+        wrong[1] = Ready::confirm(&keys[1], [1; 32], [3; 32], 10).unwrap();
+        assert!(!all(&wrong));
+        assert!(!roster.all_ready([1; 32], [2; 32], 9, 20, &replies));
+    }
+
     #[test]
     fn every_checkpoint_binds_one_vote_and_its_predecessor() {
         let key = KeeperSecret::generate();

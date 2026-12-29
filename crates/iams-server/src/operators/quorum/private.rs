@@ -60,8 +60,15 @@ fn refused() -> io::Error {
 impl Provision {
     /// The launch supervisor must obtain this pin independently of the relay.
     pub fn pin(&self) -> io::Result<String> {
+        self.digest().map(b64::encode)
+    }
+
+    pub(super) fn digest(&self) -> io::Result<[u8; 32]> {
         let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|_| refused())?);
-        Ok(b64::encode(sha256(&*bytes)))
+        if bytes.len() > usize::from(u16::MAX) {
+            return Err(refused());
+        }
+        Ok(sha256(&*bytes))
     }
 
     fn read(mut input: impl Read, pin: &str) -> io::Result<Self> {

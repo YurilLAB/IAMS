@@ -10,13 +10,14 @@ async fn fresh(url: &str, split: bool) {
     let signer = Signer::start();
     let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key).await;
     signer.provision(&site, &site.snapshot, &key);
-    let (order, store, _) = initialize(url, &site, signer, key).await;
     let dir = tempfile::tempdir().unwrap();
     let peers = std::array::from_fn(|i| {
         let path = dir.path().join(i.to_string());
         iams_server::keystore::write_private(&path, b"").unwrap();
         Peer::start(&keys[i], &site, &path, None)
     });
+    let started = peers.each_ref().map(|p| p.ready.clone());
+    let (order, store, _) = initialize(url, &site, signer, key, &started).await;
     let mut links = relays(None, &keys, &peers).await;
     let endpoint = Arc::new(Endpoint {
         order: order.clone(),
@@ -112,7 +113,6 @@ pub(in crate::fixture) async fn measure(
     let observation = if let Some(signer) = signer.take() {
         signer.provision(&site, &site.snapshot, &key);
         pids.push(signer.pid());
-        let (order, store, _) = initialize(url, &site, signer, key).await;
         let dir = tempfile::tempdir().unwrap();
         let peers = std::array::from_fn(|i| {
             let path = dir.path().join(i.to_string());
@@ -120,6 +120,8 @@ pub(in crate::fixture) async fn measure(
             Peer::start(&keys[i], &site, &path, None)
         });
         pids.extend(peers.iter().map(|p| p.child.id()));
+        let started = peers.each_ref().map(|p| p.ready.clone());
+        let (order, store, _) = initialize(url, &site, signer, key, &started).await;
         let mut links = relays(None, &keys, &peers).await;
         let endpoint = Arc::new(Endpoint {
             order: order.clone(),

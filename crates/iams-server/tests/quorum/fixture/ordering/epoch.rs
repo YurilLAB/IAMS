@@ -18,57 +18,11 @@ async fn begin(order: &Order) -> Result<Transaction<'static, Postgres>, Error> {
     Ok(tx)
 }
 
-pub(super) async fn consume(tx: &mut Transaction<'_, Postgres>, id: &[u8]) -> Result<bool, Error> {
-    let result = query("INSERT INTO identifiers(id) VALUES($1) ON CONFLICT DO NOTHING")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(result.rows_affected() == 1)
-}
-
-async fn record(
-    tx: &mut Transaction<'_, Postgres>,
-    domain: &Domain,
-    ops: &Operators,
-    id: &[u8],
-    proof: &impl Serialize,
-    enabled: bool,
-) -> Result<bool, Error> {
-    let Some(epoch) = i64::try_from(domain.epoch).ok() else {
-        return Ok(false);
-    };
-    if !consume(tx, id).await? {
-        return Ok(false);
-    }
-    let row = query(
-        "INSERT INTO epochs(epoch,id,domain,recorded,proof,enabled)
-                   VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-    )
-    .bind(epoch)
-    .bind(id)
-    .bind(Json(domain))
-    .bind(Json(ops))
-    .bind(Json(serde_json::to_value(proof).unwrap()))
-    .bind(enabled)
-    .execute(&mut **tx)
-    .await?;
-    Ok(row.rows_affected() == 1)
-}
-
-pub(super) async fn bootstrap(order: &Order, site: &Site) {
-    let certificate = &site.certificate;
-    let domain = &site.request.proposal.domain;
+pub(super) async fn bootstrap(order: &Order, site: &Site, started: &[Ready; 5]) {
+    use approval::activation::{self, Expected, LaunchRecord};
     let mut tx = begin(order).await.unwrap();
     let legacy = format!("{}_legacy", order.schema);
-    for sql in [
-        "CREATE TABLE identifiers(id bytea PRIMARY KEY CHECK(octet_length(id)=16))",
-        "CREATE TABLE epochs(epoch bigint PRIMARY KEY CHECK(epoch > 0), id bytea UNIQUE NOT NULL,
-         domain jsonb NOT NULL, recorded jsonb NOT NULL, proof jsonb NOT NULL, enabled boolean NOT NULL,installed bigint NOT NULL DEFAULT floor(extract(epoch from clock_timestamp()))::bigint)",
-        "CREATE TABLE fence(singleton boolean PRIMARY KEY CHECK(singleton),
-         epoch bigint NOT NULL REFERENCES epochs(epoch),leased_until bigint NOT NULL DEFAULT 0)",
-    ] {
-        query(sql).execute(&mut *tx).await.unwrap();
-    }
+    activation::create(&mut tx).await.unwrap();
     // Only in the disposable integration database. Show that a former
     // writer really did have this right, then fence it before publishing
     // the first epoch. No login credential is created.
@@ -94,31 +48,58 @@ pub(super) async fn bootstrap(order: &Order, site: &Site) {
     .execute(&mut *tx)
     .await
     .unwrap();
-    assert_eq!(certificate.transition.to, *domain);
-    assert!(certificate.verifies(None, &site.ops, &site.ops, SystemClock.now()));
+    let provision = site.provision(None);
+    let expected = Expected {
+        domain: site.request.proposal.domain.clone(),
+        root: site.lease.history[0].pin().unwrap(),
+        challenge: site.lease.challenge,
+    };
     assert!(
-        record(
-            &mut tx,
-            domain,
-            &site.ops,
-            &certificate.transition.id,
-            certificate,
-            true
-        )
-        .await
-        .unwrap()
+        !activation::publish(&mut tx, &expected, &provision, &started[..4])
+            .await
+            .unwrap()
     );
-    query("INSERT INTO fence VALUES(true,1,$1)")
-        .bind(site.lease.fence_until().unwrap() as i64)
-        .execute(&mut *tx)
+    let mut duplicate = started.clone();
+    duplicate[0] = duplicate[1].clone();
+    assert!(
+        !activation::publish(&mut tx, &expected, &provision, &duplicate)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        query("SELECT count(*) AS n FROM identifiers")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+            .get::<i64, _>("n"),
+        0
+    );
+    assert!(
+        activation::publish(&mut tx, &expected, &provision, started)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !activation::publish(&mut tx, &expected, &provision, started)
+            .await
+            .unwrap()
+    );
+    let row = query("SELECT proof,published FROM startup")
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
+    let mut audit = row.get::<Json<LaunchRecord>, _>("proof").0;
+    let at = row.get::<i64, _>("published") as u64;
+    assert!(audit.verifies(&expected, at));
+    audit.pin[0] ^= 1;
+    assert!(!audit.verifies(&expected, at));
     tx.commit().await.unwrap();
     for cmd in [
         "UPDATE users SET version=version+1",
         "UPDATE fence SET epoch=1",
         "DELETE FROM receipts",
         "DELETE FROM identifiers",
+        "DELETE FROM startup",
         "DELETE FROM outbox",
     ] {
         let mut tx = begin(order).await.unwrap();

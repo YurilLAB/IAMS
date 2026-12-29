@@ -221,6 +221,7 @@ async fn initialize(
     site: &Site,
     signer: Signer,
     key: iams_crypto::SigningKey,
+    started: &[Ready; 5],
 ) -> (Arc<Order>, PostgresStore, Role) {
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
     let opts = PostgresOptions {
@@ -266,7 +267,7 @@ async fn initialize(
     });
     let delegator = access::install(&order, site, &store).await;
     outbox::create(&order).await;
-    epoch::bootstrap(&order, site).await;
+    epoch::bootstrap(&order, site, started).await;
     (order, store, delegator)
 }
 
@@ -281,7 +282,7 @@ pub(super) async fn exercise(
 ) {
     let votes = &decisions.grants;
     refuse_an_unauthenticated_result(site, votes).await;
-    let (order, store, delegator) = initialize(url, site, signer, key).await;
+    let (order, store, delegator) = initialize(url, site, signer, key, &decisions.started).await;
     let schema = &order.schema;
     let r = &site.request;
     let p = &r.proposal;

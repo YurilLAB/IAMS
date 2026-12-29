@@ -60,6 +60,7 @@ fn receive<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
 }
 
 struct Peer {
+    ready: Ready,
     child: Child,
     line: UnixStream,
 }
@@ -88,7 +89,11 @@ impl Peer {
         supervisor
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let challenge: [u8; 32] = *random::bytes();
+        let challenge: [u8; 32] = if provision.checkpoint.is_none() {
+            provision.challenge
+        } else {
+            *random::bytes()
+        };
         let sent = SystemClock.now();
         let child = Command::new(env!("CARGO_BIN_EXE_iams"))
             .arg("voter")
@@ -110,7 +115,7 @@ impl Peer {
             .try_into()
             .unwrap();
         assert!(ready.verifies(&key.public(), pin, challenge, sent, SystemClock.now()));
-        Self { line, child }
+        Self { line, child, ready }
     }
     fn vote(&mut self, r: &Request) -> Option<Vote> {
         send(&mut self.line, &Question::Grant(Box::new(r.clone()))).ok()?;
@@ -320,6 +325,7 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
 }
 
 struct Decisions {
+    started: [Ready; 5],
     grants: Vec<Vote>,
     end: EndSession,
     revoked: Vec<Vote>,
@@ -497,6 +503,7 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> D
         peer.line.set_nonblocking(false).unwrap();
     }
     Decisions {
+        started: peers.each_ref().map(|p| p.ready.clone()),
         grants: all.into_iter().map(|(_, v)| v).collect(),
         end,
         revoked,

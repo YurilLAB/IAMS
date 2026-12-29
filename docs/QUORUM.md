@@ -226,6 +226,15 @@ keeper_quorum = false
 The supervisor independently retains the first operator configuration and
 certificate fingerprint, the current deployment domain and each journal head.
 It sends a fresh random 32-byte challenge to the trusted ordering service.
+The first serializable publication checks fresh readiness proofs from all
+five distinct voters over the same challenge and canonical provision.
+It stores the five signatures, lease and provision digest in the `startup`
+table with the unique transition ID and epoch fence in the same transaction.
+No account snapshot or credential goes in the readiness row. Recheck with
+the retained pins and `LaunchRecord::verifies` at publication time, then
+compare the digest with the separately retained provision. This is historical
+startup evidence. It cannot authorize an action or prove current availability.
+
 A signed lease covers this challenge, the full installation history, issuance
 time and an exclusive end at most 60 seconds later. The voter verifies the
 history at the recorded installation times, including all five signatures

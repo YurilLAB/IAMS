@@ -55,6 +55,8 @@ impl Service for Bridge {
 }
 
 struct Installation {
+    dir: tempfile::TempDir,
+    peers: [Peer; 5],
     keys: [KeeperSecret; 5],
     order: SigningKey,
     signer: Signer,
@@ -124,7 +126,15 @@ impl Installation {
             facts: Facts::Issuer(Box::new(policy)),
             checkpoint: None,
         };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |i: usize| dir.path().join(i.to_string());
+        let peers: [_; 5] = std::array::from_fn(|i| {
+            iams_server::keystore::write_private(&path(i), b"").unwrap();
+            Peer::provisioned(&keys[i], &path(i), &provision)
+        });
         Self {
+            peers,
+            dir,
             keys,
             order,
             signer,
@@ -133,40 +143,34 @@ impl Installation {
         }
     }
     async fn register(&self, pool: &PgPool, schema: &str) {
+        use iams_server::operators::quorum::order::activation::{self, Expected};
         let mut tx = pool.begin().await.unwrap();
+        query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         query(&format!("SET LOCAL search_path TO {schema}"))
             .execute(&mut *tx)
             .await
             .unwrap();
-        for sql in [
-            "CREATE TABLE identifiers(id bytea PRIMARY KEY CHECK(octet_length(id)=16))",
-            "CREATE TABLE epochs(epoch bigint PRIMARY KEY CHECK(epoch>0),id bytea UNIQUE NOT NULL,domain jsonb NOT NULL,recorded jsonb NOT NULL,proof jsonb NOT NULL,enabled boolean NOT NULL,installed bigint NOT NULL DEFAULT floor(extract(epoch from clock_timestamp()))::bigint)",
-            "CREATE TABLE fence(singleton boolean PRIMARY KEY CHECK(singleton), epoch bigint NOT NULL REFERENCES epochs(epoch),leased_until bigint NOT NULL DEFAULT 0)",
+        activation::create(&mut tx).await.unwrap();
+        query(
             "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
             input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
             evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,encrypted text,applied boolean NOT NULL DEFAULT false)",
-        ]{query(sql).execute(&mut *tx).await.unwrap();}
+        ).execute(&mut *tx).await.unwrap();
         let p = &self.provision;
-        let initial = &p.lease.history[0].certificate;
-        let id = initial.transition.id.as_slice();
-        query("INSERT INTO identifiers(id) VALUES($1)")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        query("INSERT INTO epochs VALUES(1,$1,$2,$3,$4,true)")
-            .bind(id)
-            .bind(Json(&p.domain))
-            .bind(Json(&p.recorded))
-            .bind(Json(initial))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        query("INSERT INTO fence VALUES(true,1,$1)")
-            .bind(p.lease.fence_until().unwrap() as i64)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        let expected = Expected {
+            root: p.root,
+            challenge: p.challenge,
+            domain: p.domain.clone(),
+        };
+        let started = self.peers.each_ref().map(|p| p.ready.clone());
+        assert!(
+            activation::publish(&mut tx, &expected, p, &started)
+                .await
+                .unwrap()
+        );
         tx.commit().await.unwrap();
     }
     async fn serve(
@@ -177,12 +181,8 @@ impl Installation {
         ready: std::sync::mpsc::SyncSender<Vec<u32>>,
     ) -> Counts {
         let pool = PgPool::connect(&url).await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = |i: usize| dir.path().join(i.to_string());
-        let peers: [_; 5] = std::array::from_fn(|i| {
-            iams_server::keystore::write_private(&path(i), b"").unwrap();
-            Peer::provisioned(&self.keys[i], &path(i), &self.provision)
-        });
+        let peers = self.peers;
+        let path = |i: usize| self.dir.path().join(i.to_string());
         let mut connections = relays(None, &self.keys, &peers).await;
         let seal = SealKey::new(&random::bytes());
         let order = TokenOrder::new(&pool, &schema, &self.view, &self.order, &seal, &self.signer);
