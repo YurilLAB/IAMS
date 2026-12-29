@@ -117,10 +117,9 @@ impl Order {
         }
         // The trusted orderer sends only a committed, still-current work
         // item. The separate signer independently derives the same record.
-        let Some(reservation) = Receipt::attest(&self.key, p, SystemClock.now(), None) else {
-            return Ok(Outcome::Denied);
-        };
-        let Some(card) = self.signer.issue(r, votes, &reservation) else {
+        let Some((card, reservation)) = self.signer.issue(r, votes, |nonce| {
+            Receipt::reserve(&self.key, p, SystemClock.now(), nonce)
+        }) else {
             return Ok(Outcome::Denied);
         };
         next.card = card;
@@ -132,7 +131,7 @@ impl Order {
         if result.rows_affected() != 1 {
             return Ok(Outcome::Denied);
         }
-        let Some(completion) = Receipt::attest(&self.key, p, SystemClock.now(), Some(&next.card))
+        let Some(completion) = Receipt::complete(&self.key, p, SystemClock.now(), &next.card)
         else {
             return Ok(Outcome::Denied);
         };
@@ -379,13 +378,31 @@ pub(super) async fn exercise(
     .unwrap();
     let selected = receipt.get::<Json<Receipt>, _>("reservation").0;
     let confirmed = receipt.get::<Json<Receipt>, _>("completion").0;
-    let first = order.signer.issue(r, &votes[2..], &selected);
-    let competing = order.signer.issue(&rival, &other, &selected);
-    let winner = if first.is_some() { p } else { &rival.proposal };
-    assert!(confirmed.completed(&p.domain, winner, &current.card));
-    assert!(order.signer.issue(r, votes, &confirmed).is_none());
-    assert_ne!(first.is_some(), competing.is_some());
-    assert_eq!(first.or(competing).unwrap(), current.card);
+    let (winner, bundle, loser, rival_bundle) = if current.has_role(site.role.id, SystemClock.now())
+    {
+        (r, &votes[2..], &rival, &other[..])
+    } else {
+        (&rival, &other[..], r, &votes[2..])
+    };
+    assert!(confirmed.completed(&p.domain, &winner.proposal, &current.card));
+    assert!(selected.authentic(&p.domain, &winner.proposal));
+    // Neither a genuine previous reservation nor a completion is a fresh
+    // answer to the signer's challenge.
+    for receipt in [selected, confirmed] {
+        assert!(
+            order
+                .signer
+                .issue(winner, bundle, |_| Some(receipt))
+                .is_none()
+        );
+    }
+    let sign_again = |request: &Request, votes: &[Vote]| {
+        order.signer.issue(request, votes, |nonce| {
+            Receipt::reserve(&order.key, &request.proposal, SystemClock.now(), nonce)
+        })
+    };
+    assert_eq!(sign_again(winner, bundle).unwrap().0, current.card);
+    assert!(sign_again(loser, rival_bundle).is_none());
     assert!(is_genuine(&order.signer.public, &current));
     query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&order.pool)

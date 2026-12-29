@@ -207,8 +207,10 @@ the fixture. The isolated sign-in tests separately cover real session startup.
 
 The PostgreSQL test orders one revision in a disposable schema. A serializable
 transaction first commits a unique reservation. A second transaction rechecks
-the fence, user, role, evidence and votes. The test orderer signs a reservation
-for the selected proposal. A confined child generates its own Ed25519 record
+the fence, user, role, evidence and votes. While holding the current epoch
+and revision locks, the test orderer returns a signed reservation bound to a
+fresh, one-use challenge from the signer. A previous reservation cannot be
+used to obtain another signature. A confined child generates its own Ed25519 record
 key, verifies that reservation, independently repeats the checks against its
 pinned snapshot and signs only the derived record. Its verification key is
 public. A separate signed completion receipt binds the resulting card and is

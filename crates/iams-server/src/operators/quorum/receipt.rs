@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub struct Receipt {
     pub digest: Digest,
     pub at: u64,
+    pub challenge: Digest,
     pub card: Option<Digest>,
     pub signature: Vec<u8>,
 }
@@ -21,6 +22,7 @@ impl Receipt {
         let mut b = b"iams ordered role grant v1\0".to_vec();
         b.extend(self.digest);
         b.extend(self.at.to_be_bytes());
+        b.extend(self.challenge);
         b.push(u8::from(self.card.is_some()));
         if let Some(card) = self.card {
             b.extend(card);
@@ -30,7 +32,24 @@ impl Receipt {
 
     /// For a separately controlled orderer. A completion must be stored
     /// atomically with the mutation and only exposed after commit.
-    pub fn attest(key: &SigningKey, p: &Proposal, at: u64, result: Option<&Card>) -> Option<Self> {
+    pub fn reserve(key: &SigningKey, p: &Proposal, at: u64, challenge: Digest) -> Option<Self> {
+        if challenge == [0; 32] {
+            return None;
+        }
+        Self::attest(key, p, at, challenge, None)
+    }
+
+    pub fn complete(key: &SigningKey, p: &Proposal, at: u64, card: &Card) -> Option<Self> {
+        Self::attest(key, p, at, [0; 32], Some(card))
+    }
+
+    fn attest(
+        key: &SigningKey,
+        p: &Proposal,
+        at: u64,
+        challenge: Digest,
+        result: Option<&Card>,
+    ) -> Option<Self> {
         if key.verifying_key().to_bytes() != p.domain.ordering
             || !(p.issued..p.expires).contains(&at)
         {
@@ -39,6 +58,7 @@ impl Receipt {
         let mut receipt = Self {
             digest: p.ballot().digest,
             at,
+            challenge,
             card: match result {
                 Some(card) => Some(fingerprint(card)?),
                 None => None,
@@ -59,11 +79,19 @@ impl Receipt {
                 .is_ok_and(|key| key.verify(&self.bytes(), &self.signature))
     }
 
-    pub fn reserved(&self, trusted: &Domain, p: &Proposal, now: u64) -> bool {
-        self.at <= now && now < p.expires && self.card.is_none() && self.authentic(trusted, p)
+    pub fn reserved(&self, trusted: &Domain, p: &Proposal, now: u64, challenge: &Digest) -> bool {
+        self.challenge == *challenge
+            && self.challenge != [0; 32]
+            && self.at <= now
+            && now < p.expires
+            && self.card.is_none()
+            && self.authentic(trusted, p)
     }
 
     pub fn completed(&self, trusted: &Domain, p: &Proposal, card: &Card) -> bool {
-        self.card.is_some() && self.card == fingerprint(card) && self.authentic(trusted, p)
+        self.challenge == [0; 32]
+            && self.card.is_some()
+            && self.card == fingerprint(card)
+            && self.authentic(trusted, p)
     }
 }

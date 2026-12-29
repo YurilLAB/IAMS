@@ -509,10 +509,17 @@ pub fn run() {
     assert!(apply(&votes[..2]).is_none());
     // A valid reservation cannot make up a missing vote. Conversely, even
     // all five votes cannot stand in for the orderer's signature.
-    let mut invalid = Receipt::attest(&order_key, &r.proposal, now, None).unwrap();
-    assert!(signer.issue(r, &votes[..2], &invalid).is_none());
-    invalid.signature[0] ^= 1;
-    assert!(signer.issue(r, &votes, &invalid).is_none());
+    let reserve = |nonce| Receipt::reserve(&order_key, &r.proposal, now, nonce);
+    assert!(signer.issue(r, &votes[..2], reserve).is_none());
+    assert!(
+        signer
+            .issue(r, &votes, |nonce| {
+                let mut altered = reserve(nonce)?;
+                altered.signature[0] ^= 1;
+                Some(altered)
+            })
+            .is_none()
+    );
     assert!(apply(&votes[2..]).unwrap().has_role(site.role.id, now));
     assert!(!site.view.permits(r, &votes, r.proposal.expires));
     assert!(!site.view.permits(r, &votes, r.proposal.issued - 1));

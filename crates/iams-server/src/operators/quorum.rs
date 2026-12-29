@@ -249,9 +249,9 @@ impl View {
         now: u64,
         user: &User,
         role: &Role,
-        reservation: &receipt::Receipt,
+        (reservation, challenge): (&receipt::Receipt, &Digest),
     ) -> Option<User> {
-        if !reservation.reserved(&self.domain, &r.proposal, now) {
+        if !reservation.reserved(&self.domain, &r.proposal, now, challenge) {
             return None;
         }
         self.apply(r, votes, now, user, role)
@@ -481,24 +481,25 @@ mod tests {
         let key = SigningKey::generate(Algorithm::EdDSA);
         let mut p = vector();
         p.domain.ordering = key.verifying_key().to_bytes().try_into().unwrap();
-        let reservation = Receipt::attest(&key, &p, 16, None).unwrap();
-        assert!(reservation.reserved(&p.domain, &p, 16));
-        assert!(!reservation.reserved(&p.domain, &p, 17));
-        assert!(!reservation.reserved(&p.domain, &p, 15));
+        let reservation = Receipt::reserve(&key, &p, 16, [1; 32]).unwrap();
+        assert!(reservation.reserved(&p.domain, &p, 16, &[1; 32]));
+        assert!(!reservation.reserved(&p.domain, &p, 17, &[1; 32]));
+        assert!(!reservation.reserved(&p.domain, &p, 15, &[1; 32]));
+        assert!(!reservation.reserved(&p.domain, &p, 16, &[2; 32]));
         let mut card = Card::default();
-        let outcome = Receipt::attest(&key, &p, 16, Some(&card)).unwrap();
+        let outcome = Receipt::complete(&key, &p, 16, &card).unwrap();
         assert!(outcome.completed(&p.domain, &p, &card));
-        assert!(!outcome.reserved(&p.domain, &p, 16));
+        assert!(!outcome.reserved(&p.domain, &p, 16, &[1; 32]));
         assert!(!reservation.completed(&p.domain, &p, &card));
         card.serial += 1;
         assert!(!outcome.completed(&p.domain, &p, &card));
         let mut forged = outcome;
         forged.card = None;
-        assert!(!forged.reserved(&p.domain, &p, 16));
+        assert!(!forged.reserved(&p.domain, &p, 16, &[1; 32]));
         p.id[0] ^= 1;
-        assert!(!reservation.reserved(&p.domain, &p, 16));
+        assert!(!reservation.reserved(&p.domain, &p, 16, &[1; 32]));
         p.domain.ordering = [0; 32];
-        assert!(Receipt::attest(&key, &p, 16, None).is_none());
+        assert!(Receipt::reserve(&key, &p, 16, [1; 32]).is_none());
     }
 
     #[test]

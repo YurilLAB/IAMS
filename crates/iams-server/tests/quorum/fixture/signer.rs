@@ -33,11 +33,20 @@ pub(super) fn run() {
     // PostgreSQL owns the durable resource-version reservation. Refuse
     // even a second valid bundle for this one snapshot in this process.
     let mut issued: Option<([u8; 32], Card)> = None;
-    while let Ok((request, votes, receipt)) = receive::<(Request, Vec<Vote>, Receipt)>(&mut line) {
+    while let Ok((request, votes)) = receive::<(Request, Vec<Vote>)>(&mut line) {
+        let challenge: [u8; 32] = *random::bytes();
+        send(&mut line, &challenge).unwrap();
+        let Ok(receipt) = receive::<Option<Receipt>>(&mut line) else {
+            break;
+        };
+        let Some(receipt) = receipt else {
+            send(&mut line, &None::<Card>).unwrap();
+            continue;
+        };
         let now = SystemClock.now();
-        let next = views
-            .iter()
-            .find_map(|(view, role)| view.release(&request, &votes, now, &user, role, &receipt));
+        let next = views.iter().find_map(|(view, role)| {
+            view.release(&request, &votes, now, &user, role, (&receipt, &challenge))
+        });
         let card = next.and_then(|next| {
             let digest = request.proposal.ballot().digest;
             if let Some((previous, card)) = &issued {
@@ -96,10 +105,19 @@ impl Signer {
         )
         .unwrap();
     }
-    pub fn issue(&self, r: &Request, votes: &[Vote], receipt: &Receipt) -> Option<Card> {
+    pub fn issue(
+        &self,
+        r: &Request,
+        votes: &[Vote],
+        reserve: impl FnOnce([u8; 32]) -> Option<Receipt>,
+    ) -> Option<(Card, Receipt)> {
         let mut line = self.line.lock().unwrap();
-        send(&mut *line, &(r, votes, receipt)).unwrap();
-        receive(&mut *line).unwrap()
+        send(&mut *line, &(r, votes)).unwrap();
+        let challenge = receive(&mut *line).unwrap();
+        let receipt = reserve(challenge);
+        send(&mut *line, &receipt).unwrap();
+        let card: Option<Card> = receive(&mut *line).unwrap();
+        card.zip(receipt)
     }
 }
 impl Drop for Signer {
