@@ -2,7 +2,7 @@
 //! transport keys and carries exactly one typed request. No shared application
 //! sockets, file access or keeper secret are required by the relay.
 use super::{LinkKey, Peer, accepts, connects, name};
-use crate::operators::quorum::{Request, View, Voter};
+use crate::operators::quorum::{Question, Request, View, Voter};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
 use serde::{Serialize, de::DeserializeOwned};
@@ -86,8 +86,8 @@ pub fn private(
         }
         let mut buf = Zeroizing::new(vec![0; n]);
         line.read_exact(&mut buf)?;
-        let request: Request = decode(&buf)?;
-        let vote = voter.decide(view, &request, SystemClock.now())?;
+        let request: Question = decode(&buf)?;
+        let vote = voter.answer(view, &request, SystemClock.now())?;
         let result = encode(&vote, ANSWER)?;
         line.write_all(
             &u16::try_from(result.len())
@@ -127,10 +127,14 @@ impl Remote {
         })
     }
     pub async fn ask(&self, request: &Request) -> Option<Vote> {
+        self.question(&Question::Grant(Box::new(request.clone())))
+            .await
+    }
+    pub async fn question(&self, request: &Question) -> Option<Vote> {
         timeout(LIMIT, self.exchange(request)).await.ok()?.ok()?
     }
 
-    async fn exchange(&self, request: &Request) -> io::Result<Option<Vote>> {
+    async fn exchange(&self, request: &Question) -> io::Result<Option<Vote>> {
         let socket = TcpStream::connect(self.address).await?;
         socket.set_nodelay(true)?;
         let mut line = self.connector.connect(name()?, socket).await?;
@@ -139,11 +143,11 @@ impl Remote {
         }
         put(&mut line, request, QUESTION).await?;
         let reply: Option<Vote> = get(&mut line, ANSWER).await?;
-        Ok(reply.filter(|v| v.ballot == request.proposal.ballot() && v.authentic(&self.identity)))
+        Ok(reply.filter(|v| v.ballot == request.ballot() && v.authentic(&self.identity)))
     }
 }
 
-type Call = (Request, oneshot::Sender<Option<Vote>>);
+type Call = (Question, oneshot::Sender<Option<Vote>>);
 
 async fn one(
     socket: TcpStream,
@@ -155,7 +159,7 @@ async fn one(
     if line.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
         return Err(invalid());
     }
-    let request = get::<Request>(&mut line, QUESTION).await?;
+    let request = get::<Question>(&mut line, QUESTION).await?;
     let (send, receive) = oneshot::channel();
     queue
         .try_send((request, send))
@@ -224,7 +228,7 @@ mod tests {
             b"\xff\xff",
             b"\x00\x00",
         ] {
-            assert!(get::<Request>(&mut &bytes[..], QUESTION).await.is_err());
+            assert!(get::<Question>(&mut &bytes[..], QUESTION).await.is_err());
         }
         assert!(decode::<Option<Vote>>(b"null ").is_err());
         assert!(decode::<Option<Vote>>(b"null").unwrap().is_none());

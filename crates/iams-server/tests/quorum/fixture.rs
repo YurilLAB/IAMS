@@ -1,5 +1,9 @@
 use iams_crypto::{Algorithm, b64, dpop::testing::App};
-use iams_server::operators::quorum::{Access, receipt::Receipt};
+use iams_server::operators::quorum::{
+    Access,
+    receipt::Receipt,
+    revoke::{EndSession, Revocation},
+};
 use iams_server::operators::quorum::{
     Snapshot, grant_policy,
     membership::{Certificate, Transition},
@@ -24,7 +28,7 @@ use iams_server::{
     confine::{Needs, confine},
     operators::{
         Operators,
-        quorum::{Domain, Grant, Proposal, Request, View},
+        quorum::{Domain, Grant, Proposal, Question, Request, View},
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -90,7 +94,7 @@ impl Peer {
         Self { line, child }
     }
     fn vote(&mut self, r: &Request) -> Option<Vote> {
-        send(&mut self.line, r).ok()?;
+        send(&mut self.line, &Question::Grant(Box::new(r.clone()))).ok()?;
         receive(&mut self.line).ok()?
     }
 }
@@ -275,7 +279,13 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
     }
 }
 
-async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Vec<Vote> {
+struct Decisions {
+    grants: Vec<Vote>,
+    end: EndSession,
+    revoked: Vec<Vote>,
+}
+
+async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> Decisions {
     use iams_server::link::{
         LinkKey,
         votes::{Remote, relay},
@@ -348,11 +358,62 @@ async fn over_tls(site: &Site, keys: &[KeeperSecret; 5], peers: &[Peer; 5]) -> V
             );
         }
     }
+    // A session end can never consume a grant approval, even under the same
+    // authorization snapshot. An operator must approve the separate operation.
+    let end = |id| {
+        let change = Revocation::new(&site.view, id, SystemClock.now()).unwrap();
+        EndSession {
+            approvals: vec![site.operator.sign(&change.bytes())],
+            change,
+        }
+    };
+    let duplicate = Question::Revoke(Box::new(end(site.request.proposal.id)));
+    assert!(remotes[4].question(&duplicate).await.is_none());
+    let end = end(*random::bytes());
+    let mut unsigned = end.clone();
+    unsigned.approvals.clear();
+    assert!(
+        remotes[4]
+            .question(&Question::Revoke(Box::new(unsigned)))
+            .await
+            .is_none()
+    );
+    let q = Question::Revoke(Box::new(end.clone()));
+    let set = std::array::from_fn(|i| {
+        let remote = remotes[i].clone();
+        let q = q.clone();
+        (keys[i].public(), async move {
+            if i < 2 {
+                None
+            } else {
+                remote.question(&q).await
+            }
+        })
+    });
+    let revoked = collector
+        .ask(&site.view, &q, set, Duration::from_secs(4))
+        .await
+        .unwrap()
+        .votes;
+    assert!(
+        !site
+            .view
+            .permits(&site.request, &revoked, SystemClock.now())
+    );
+    assert!(end.permits(&site.view, &revoked, SystemClock.now()));
+    assert!(revoked.contains(&remotes[4].question(&q).await.unwrap()));
+    let mut altered = end.clone();
+    altered.change.revision += 1;
+    assert!(!altered.permits(&site.view, &revoked, SystemClock.now()));
     servers.shutdown().await;
     for peer in peers {
         peer.line.set_nonblocking(false).unwrap();
     }
-    all.into_iter().map(|(_, v)| v).collect()
+    Decisions {
+        grants: all.into_iter().map(|(_, v)| v).collect(),
+        end,
+        revoked,
+    }
 }
 
 async fn collect(site: &Site, keys: &[KeeperSecret; 5], votes: &[Vote]) {
@@ -499,7 +560,8 @@ pub fn run() {
         .enable_all()
         .build()
         .unwrap();
-    let votes = runtime.block_on(over_tls(&site, &keys, &peers));
+    let decisions = runtime.block_on(over_tls(&site, &keys, &peers));
+    let votes = decisions.grants.clone();
     for (v, k) in votes.iter().zip(&keys) {
         assert!(v.yes && v.authentic(&k.public()))
     }
@@ -556,7 +618,7 @@ pub fn run() {
         runtime.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(15),
-                ordering::exercise(&url, &site, &votes, &keys, signer, second, order_key),
+                ordering::exercise(&url, &site, &decisions, &keys, signer, second, order_key),
             )
             .await
             .unwrap()

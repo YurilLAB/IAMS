@@ -10,7 +10,7 @@ const CONFIRM: u8 = 2;
 const ENTRY: usize = 1 + 32 + 32;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
-pub struct Session(Digest);
+pub struct Session(pub(super) Digest);
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").finish_non_exhaustive()
@@ -133,6 +133,23 @@ impl Holds {
     pub fn refuses(&self, session: Session) -> bool {
         let log = self.0.lock();
         !log.healthy || log.sessions.contains_key(&session)
+    }
+
+    /// Only a separately verifiable committed revocation can retire pending
+    /// work. A stale or replayed receipt can never release a local refusal.
+    pub fn reconcile(
+        &self,
+        view: &View,
+        r: &super::revoke::EndSession,
+        votes: &[super::Vote],
+        receipt: &super::revoke::Revoked,
+    ) -> io::Result<Digest> {
+        if !receipt.authentic(view, r, votes) {
+            return Err(invalid());
+        }
+        self.0
+            .lock()
+            .append(Session::of(view), Some(receipt.digest))
     }
 
     pub fn pending(&self) -> Vec<Session> {

@@ -7,7 +7,11 @@ pub mod membership;
 pub mod order;
 #[cfg(target_os = "linux")]
 pub mod private;
+mod question;
+use question::Action;
+pub use question::Question;
 pub mod receipt;
+pub mod revoke;
 pub use evidence::{Access, Snapshot};
 
 use super::{MOST_OPERATORS, Operators};
@@ -324,7 +328,7 @@ impl View {
 pub struct Voter {
     key: KeeperSecret,
     file: File,
-    records: Vec<(Proposal, Vote)>,
+    records: Vec<(Action, Vote)>,
     head: Option<Checkpoint>,
     healthy: bool,
 }
@@ -355,10 +359,10 @@ impl Voter {
         let mut records = Vec::new();
         let mut head = None;
         for bytes in data.split_inclusive(|&b| b == b'\n') {
-            let (p, v, checkpoint): (Proposal, Vote, Checkpoint) =
+            let (p, v, checkpoint): (Action, Vote, Checkpoint) =
                 serde_json::from_slice(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
             if p.ballot() != v.ballot
-                || p.issued > checkpoint.at
+                || p.issued() > checkpoint.at
                 || !checkpoint.follows(&key.public(), head.as_ref(), &v)
             {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -385,42 +389,41 @@ impl Voter {
     /// A failed durable write poisons this instance. Expired locks do not
     /// block new proposals, but their IDs remain consumed.
     pub fn decide(&mut self, view: &View, r: &Request, now: u64) -> io::Result<Option<Vote>> {
+        self.answer(view, &Question::Grant(Box::new(r.clone())), now)
+    }
+
+    pub fn answer(&mut self, view: &View, r: &Question, now: u64) -> io::Result<Option<Vote>> {
         if !self.healthy
             || self.head.as_ref().is_some_and(|c| c.at > now)
             || !view.roster.contains(&self.key.public())
-            || !view.accepts(r, now)
+            || !r.accepts(view, now)
         {
             return Ok(None);
         }
-        let p = &r.proposal;
+        let p = r.action();
         // Consult the most recent epoch before looking up a retry. Never
         // revive a signed vote from an earlier epoch after restart.
+        let domain = p.domain();
         if self.records.last().is_some_and(|(last, _)| {
-            last.domain.cluster != p.domain.cluster
-                || last.domain.epoch > p.domain.epoch
-                || (last.domain.epoch == p.domain.epoch && last.domain != p.domain)
+            last.domain().cluster != domain.cluster
+                || last.domain().epoch > domain.epoch
+                || (last.domain().epoch == domain.epoch && last.domain() != domain)
         }) {
             return Ok(None);
         }
         let mut yes = true;
         for (old, v) in &self.records {
-            if old.id == p.id {
-                return Ok((old == p).then(|| v.clone()));
+            if old.id() == p.id() {
+                return Ok((*old == p).then(|| v.clone()));
             }
-            if v.yes
-                && old.expires > now
-                && old.domain.cluster == p.domain.cluster
-                && old.grant.tenant == p.grant.tenant
-                && old.grant.target == p.grant.target
-                && old.grant.revision == p.grant.revision
-            {
+            if v.yes && v.ballot.expires > now && old.excludes(&p, view) {
                 yes = false;
             }
         }
         let v = p.ballot().sign(&self.key, yes);
         let checkpoint = Checkpoint::next(&self.key, self.head.as_ref(), &v, now)
             .ok_or(io::ErrorKind::InvalidData)?;
-        let mut line = serde_json::to_vec(&(p, &v, &checkpoint))?;
+        let mut line = serde_json::to_vec(&(&p, &v, &checkpoint))?;
         line.push(b'\n');
         self.healthy = false;
         if self.file.stream_position()? + line.len() as u64 > MAX_LOG {
@@ -429,7 +432,7 @@ impl Voter {
         self.file.write_all(&line)?;
         self.file.sync_all()?;
         self.head = Some(checkpoint);
-        self.records.push((p.clone(), v.clone()));
+        self.records.push((p, v.clone()));
         self.healthy = true;
         Ok(Some(v))
     }

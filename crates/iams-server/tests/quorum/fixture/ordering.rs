@@ -195,12 +195,13 @@ async fn screened(
 pub(super) async fn exercise(
     url: &str,
     site: &Site,
-    votes: &[Vote],
+    decisions: &Decisions,
     keys: &[KeeperSecret; 5],
     signer: Signer,
     snapshot: Snapshot,
     key: iams_crypto::SigningKey,
 ) {
+    let votes = &decisions.grants;
     let schema = format!("q_{}", UserId::generate().to_string().replace('-', ""));
     let opts = PostgresOptions {
         schema: Some(schema.clone()),
@@ -364,7 +365,37 @@ pub(super) async fn exercise(
         &alternative
     };
     outbox::exercise(&order, winning_view, winner, &site.user).await;
+    // A fresh reader with its own pool and no local hold must still stop
+    // returning even a recorded result when the shared revocation commits.
+    let pool = PgPool::connect(url).await.unwrap();
+    let reader = approval::Orderer::new(
+        &pool,
+        &schema,
+        p.domain.cluster,
+        &order.key,
+        &order.signer,
+        &order.holds,
+    );
+    assert!(matches!(
+        reader.commit(winning_view, winner, bundle).await.unwrap(),
+        approval::ResultOfGrant::Recorded(_)
+    ));
+    access::reconcile(&order, site, decisions, &hold).await;
+    assert!(!order.holds.refuses(session));
+    assert_eq!(
+        reader.commit(winning_view, winner, bundle).await.unwrap(),
+        approval::ResultOfGrant::Denied
+    );
+    pool.close().await;
     epoch::replace_then_retire(&order, site, keys, winner, bundle, winning_view).await;
+    assert!(
+        order
+            .service()
+            .revoke(&site.view, &decisions.end, &decisions.revoked)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), current);
     println!("PostgreSQL joint replacement, stale retry refusal and terminal retirement passed");
     query(&format!("DROP SCHEMA {schema} CASCADE"))

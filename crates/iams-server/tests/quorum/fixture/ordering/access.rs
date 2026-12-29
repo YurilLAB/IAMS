@@ -102,3 +102,49 @@ pub(super) async fn exercise(order: &Order, site: &Site, delegator: &Role, votes
         .unwrap();
     println!("PostgreSQL rechecked administrator revision, delegation and session revocation");
 }
+
+pub(super) async fn reconcile(order: &Order, site: &Site, decisions: &Decisions, holds: &Holds) {
+    let schema = &order.schema;
+    query(&format!(
+        "CREATE TABLE {schema}.revocations(
+        id bytea PRIMARY KEY REFERENCES {schema}.identifiers(id),request jsonb NOT NULL,
+        votes jsonb NOT NULL, completion jsonb NOT NULL)"
+    ))
+    .execute(&order.pool)
+    .await
+    .unwrap();
+    let view = &site.view;
+    let service = order.at(holds);
+    let r = &decisions.end;
+    let votes = &decisions.revoked;
+    let session = Session::of(view);
+    let state = || async {
+        query(&format!("SELECT revoked,(SELECT count(*) FROM {schema}.revocations) AS n FROM {schema}.authorizations"))
+            .fetch_one(&order.pool).await.map(|row|(row.get::<bool,_>("revoked"),row.get::<i64,_>("n"))).unwrap()
+    };
+    for invalid in [&decisions.grants[..], &votes[..2]] {
+        assert!(service.revoke(view, r, invalid).await.unwrap().is_none());
+        assert!(holds.refuses(session) && holds.pending() == [session]);
+        assert_eq!(state().await, (false, 0));
+    }
+    let (first, second) = tokio::join!(
+        service.revoke(view, r, votes),
+        service.revoke(view, r, votes)
+    );
+    let done = first.unwrap().unwrap();
+    assert_eq!(second.unwrap().unwrap(), done);
+    assert_eq!(state().await, (true, 1));
+    let mut wrong = done.clone();
+    wrong.signature[0] ^= 1;
+    assert!(holds.reconcile(view, r, votes, &wrong).is_err());
+    assert!(holds.reconcile(view, r, &votes[..2], &done).is_err());
+    assert!(holds.pending() == [session]);
+    let head = holds.reconcile(view, r, votes, &done).unwrap();
+    assert_eq!(holds.reconcile(view, r, votes, &done).unwrap(), head);
+    assert!(holds.refuses(session) && holds.pending().is_empty());
+    assert_eq!(
+        order.commit(view, &site.request, &decisions.grants).await,
+        Outcome::Denied
+    );
+    println!("PostgreSQL offline session hold, quorum revocation and signed reconciliation passed");
+}

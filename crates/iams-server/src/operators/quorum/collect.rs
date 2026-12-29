@@ -1,6 +1,6 @@
 //! Bounded parallel fan-out. The relay owns transport authentication, framing
 //! and per-peer quotas. No relay status can replace an executor's verification.
-use super::{Request, View};
+use super::{Question, Request, View};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
 use parking_lot::Mutex;
@@ -75,6 +75,20 @@ impl Collector {
     where
         F: Future<Output = Option<Vote>> + Send + 'static,
     {
+        self.ask(view, &Question::Grant(Box::new(r.clone())), peers, within)
+            .await
+    }
+
+    pub async fn ask<F>(
+        &self,
+        view: &View,
+        r: &Question,
+        peers: [(KeeperKey, F); 5],
+        within: Duration,
+    ) -> Result<Responses, Stop>
+    where
+        F: Future<Output = Option<Vote>> + Send + 'static,
+    {
         let start = Instant::now();
         let result = self.gather(view, r, peers, within).await;
         let mut c = self.counts.lock();
@@ -94,7 +108,7 @@ impl Collector {
     async fn gather<F>(
         &self,
         view: &View,
-        r: &Request,
+        r: &Question,
         peers: [(KeeperKey, F); 5],
         within: Duration,
     ) -> Result<Responses, Stop>
@@ -109,7 +123,7 @@ impl Collector {
         let start = Instant::now();
         let deadline = start + within.min(Duration::from_secs(5));
         let mut identities = BTreeSet::new();
-        if !view.accepts(r, SystemClock.now())
+        if !r.accepts(view, SystemClock.now())
             || !peers
                 .iter()
                 .all(|(key, _)| view.roster.contains(key) && identities.insert(key.clone()))
@@ -120,7 +134,7 @@ impl Collector {
         for (key, work) in peers {
             pending.spawn(async move { (key, work.await) });
         }
-        let ballot = r.proposal.ballot();
+        let ballot = r.ballot();
         let mut votes = Vec::with_capacity(3);
         let mut replies = 0;
         while votes.len() + pending.len() >= 3 {
@@ -142,7 +156,7 @@ impl Collector {
             if vote.yes && vote.authentic(&key) {
                 votes.push(vote);
                 if votes.len() == 3 {
-                    if Instant::now() >= deadline || !view.accepts(r, SystemClock.now()) {
+                    if Instant::now() >= deadline || !r.accepts(view, SystemClock.now()) {
                         return Err(Stop::Deadline);
                     }
                     return Ok(Responses {

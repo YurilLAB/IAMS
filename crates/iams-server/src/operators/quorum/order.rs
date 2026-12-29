@@ -5,6 +5,7 @@
 mod access;
 mod epoch;
 mod outbox;
+mod revoke;
 use super::{
     Domain, Notice, Operators, Proposal, Request, View,
     holds::{Holds, Session},

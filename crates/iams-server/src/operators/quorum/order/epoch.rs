@@ -69,22 +69,34 @@ pub(super) async fn locked(
     view: &View,
     p: &Proposal,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
+    let Some(mut tx) = fenced(order, view, p.issued, p.expires).await? else {
+        return Ok(None);
+    };
+    if !access::current(&mut tx, view, p).await? {
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
+
+pub(super) async fn fenced(
+    order: &Orderer<'_>,
+    view: &View,
+    issued: u64,
+    expires: u64,
+) -> Result<Option<Transaction<'static, Postgres>>, Error> {
     let mut tx = begin(order).await?;
     let row = query(&format!(
         "{CURRENT} AND clock_timestamp()>=to_timestamp($1)
         AND clock_timestamp()<to_timestamp($2) FOR SHARE OF fence"
     ))
-    .bind(p.issued as f64)
-    .bind(p.expires as f64)
+    .bind(issued as f64)
+    .bind(expires as f64)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else { return Ok(None) };
     let domain = row.try_get::<Json<Domain>, _>("domain")?.0;
     let recorded = row.try_get::<Json<Operators>, _>("recorded")?.0;
-    if !order.owns(&domain)
-        || !view.current(&domain, &recorded)
-        || !access::current(&mut tx, view, p).await?
-    {
+    if !order.owns(&domain) || !view.current(&domain, &recorded) {
         return Ok(None);
     }
     Ok(Some(tx))
