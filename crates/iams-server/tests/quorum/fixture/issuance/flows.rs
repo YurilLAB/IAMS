@@ -97,6 +97,9 @@ async fn realm(
     let access = Access::provision(pool, schema).await;
     if !matches!(*schedule.lock().unwrap(), Schedule::Bench(_)) {
         access.check(pool, url, schema).await;
+        if matches!(*schedule.lock().unwrap(), Schedule::Direct(_)) {
+            access.evidence_connection(url, schema).await;
+        }
     }
     let plan = install.plan(pool, url, schema, &access, None).await;
     let probes = !matches!(*schedule.lock().unwrap(), Schedule::Bench(_));

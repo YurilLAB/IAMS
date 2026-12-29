@@ -243,6 +243,84 @@ impl Access {
         order.close().await;
         writer.close().await;
     }
+    /// Check the live PostgreSQL session itself. An ordinary pooled
+    /// connection may be replaced and must never back an evidence Porter.
+    pub async fn evidence_connection(&self, url: &str, schema: &str) {
+        use iams_core::Store;
+        use iams_store_postgres::PostgresStore;
+        use sqlx_postgres::PgPoolOptions;
+
+        let single = || PgPoolOptions::new().max_connections(1);
+        let fixed = || single().idle_timeout(None).max_lifetime(None);
+        for settings in [
+            single().idle_timeout(None),
+            single().max_lifetime(None),
+            fixed().max_connections(2),
+        ] {
+            let db = self.auth.connect(url, settings).await;
+            assert!(
+                PostgresStore::for_evidence(db.clone(), schema)
+                    .await
+                    .is_err()
+            );
+            db.close().await;
+        }
+        let db = self.auth.connect(url, fixed()).await;
+        let role = self.policy.evidence();
+        assert!(
+            self.policy
+                .isolated(&db, schema, role.clone())
+                .await
+                .unwrap()
+        );
+        for invalid in ["public", "", "two,schemas", "bad.name"] {
+            assert!(
+                PostgresStore::for_evidence(db.clone(), invalid)
+                    .await
+                    .is_err()
+            );
+        }
+        let before = query("SELECT pg_backend_pid() AS pid")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let store = PostgresStore::for_evidence(db.clone(), schema)
+            .await
+            .unwrap();
+        let client = store.client("portal").await.unwrap().unwrap();
+        assert_eq!(client.client_id, "portal");
+        assert!(store.list_tenants().await.is_err());
+        let session = query(
+            "SELECT pg_backend_pid() AS pid, current_user::text AS role,
+                current_setting('search_path') AS path,
+                current_setting('application_name') AS name,
+                current_setting('statement_timeout') AS statement,
+                current_setting('idle_in_transaction_session_timeout') AS idle,
+                current_setting('lock_timeout') AS lock",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(session.get::<i32, _>("pid"), before.get::<i32, _>("pid"));
+        assert_eq!(session.get::<String, _>("role"), role.login);
+        assert_eq!(
+            session.get::<String, _>("path"),
+            format!("pg_catalog,{schema},pg_temp")
+        );
+        assert!(
+            session
+                .get::<String, _>("name")
+                .starts_with(&format!("iams/{schema}/"))
+        );
+        for (name, value) in [("statement", "4s"), ("idle", "8s"), ("lock", "2s")] {
+            assert_eq!(session.get::<String, _>(name), value);
+        }
+        drop(store);
+        db.close().await;
+        assert!(PostgresStore::for_evidence(db, schema).await.is_err());
+        iams_core::conformance::observed("pg-evidence-session");
+    }
+
     pub async fn retire(pool: &PgPool, schema: &str) {
         query(&format!(
             "DROP ROLE {schema}_issuer, {schema}_credentials, {schema}_evidence"

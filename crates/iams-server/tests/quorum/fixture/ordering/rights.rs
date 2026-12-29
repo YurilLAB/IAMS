@@ -56,16 +56,17 @@ impl Login {
         }
     }
     pub async fn pool(&self, url: &str) -> PgPool {
+        self.connect(url, PgPoolOptions::new().max_connections(1))
+            .await
+    }
+
+    pub async fn connect(&self, url: &str, settings: PgPoolOptions) -> PgPool {
         let options = url
             .parse::<PgConnectOptions>()
             .unwrap()
             .username(&self.writer.login)
             .password(&self.password);
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .unwrap()
+        settings.connect_with(options).await.unwrap()
     }
     pub(super) async fn checks(&self, order: &Order, url: &str) {
         let schema = &order.schema;

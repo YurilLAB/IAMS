@@ -35,6 +35,9 @@ The PostgreSQL suite checks the connected server's major version,
 store conformance with owner and limited logins, concurrent migration,
 refresh ordering, actual HTTP and OIDC database connections, backup,
 file and TCP restrictions, the isolated role, grants and issuance.
+The evidence connection test verifies the restricted login, backend
+process, schema path and statement, lock and idle timeouts. It rejects
+pools that can return more than one session or recycle it on a timer.
 The quorum fixture also runs on its own. Both executions have to succeed.
 Each requires independent evidence for authorization code replay, refresh
 reuse via the split relay and a client that never asks for revocation.
