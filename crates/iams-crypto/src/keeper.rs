@@ -1,6 +1,8 @@
 //! The identity of one key keeper. It is generated on its own machine,
 //! independently of the master key that the whole installation shares.
 
+pub mod vote;
+
 use std::fmt;
 use std::str::FromStr;
 
