@@ -1254,6 +1254,17 @@ pub const MASTER_KEY_REPLACED: &str = "system.master_key_replaced";
 /// Somebody at the machine has let the owner of an account in who couldn't get in any more,
 /// with `iams let-in`.
 pub const LET_IN: &str = "system.let_in";
+/// Enough operators have approved a command, which comes next.
+pub const APPROVED: &str = "system.approved";
+/// Such a command was used, and they haven't. The key keeper writes this and the next two.
+pub const NOT_APPROVED: &str = "system.not_approved";
+/// Whose approval it takes from now on.
+pub const OPERATORS_SET: &str = "system.operators_set";
+/// The configuration file names others.
+pub const OPERATORS_DIFFER: &str = "system.operators_differ";
+/// IAMS has started with another configuration file than the last time, and there are
+/// operators. The key keeper writes this, too.
+pub const SETTINGS_CHANGED: &str = "system.settings_changed";
 /// Nobody has made a backup for longer than the settings say.
 pub const BACKUP_OVERDUE: &str = "system.backup_overdue";
 /// Accounts, roles or applications have been taken out of the store.
@@ -1326,6 +1337,11 @@ pub const NOTABLE: &[&str] = &[
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
     LET_IN,
+    NOT_APPROVED,
+    OPERATORS_DIFFER,
+    OPERATORS_SET,
+    SETTINGS_CHANGED,
+    TAKEN_BACK,
     LONG_SILENCE,
     COLLECTOR_CHANGED,
     MESSAGES_MISSING,
@@ -1402,6 +1418,7 @@ pub fn kind_of(record: &Record) -> String {
             and(record.target.as_deref());
         }
         SOURCE_ELSEWHERE | TOO_MANY_LEFT => and(record.target.as_deref()),
+        NOT_APPROVED => and(detail("command")),
         SOURCE_ENDS => {
             and(record.target.as_deref());
             and(detail("is_over"));
@@ -2412,6 +2429,7 @@ mod tests {
             ("logout.failed", "client_id"),
             (RECORDS_GONE, "kind"),
             (SOURCE_ENDS, "is_over"),
+            (NOT_APPROVED, "command"),
         ] {
             let [one, two] = ["one", "two"].map(|value| kind(action, Some("x"), &[(name, value)]));
             assert_ne!(one, two, "{action} {name}");

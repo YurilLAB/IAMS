@@ -144,6 +144,8 @@ pub fn connection(url: &str) -> Result<Connection, StoreError> {
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    /// See [`name_of_connections`].
+    own_name: String,
     most_pending: usize,
     /// Sign-ins begun since the last look at how many there are.
     begun: Arc<AtomicUsize>,
@@ -220,6 +222,16 @@ fn valid_schema(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// What the connections of one program are called in the database, so that a command can see
+/// whether another instance is still at work there. The end is new every time.
+fn name_of_connections(schema: Option<&str>) -> String {
+    // No name is longer than 63 bytes.
+    let schema: String = schema.unwrap_or_default().chars().take(40).collect();
+    let own = UserId::generate().to_string();
+    let own: String = own.chars().filter(|c| *c != '-').rev().take(12).collect();
+    format!("iams/{schema}/{own}")
+}
+
 impl PostgresStore {
     /// Connect and apply pending migrations.
     pub async fn connect(url: &str, opts: PostgresOptions) -> Result<Self, StoreError> {
@@ -256,12 +268,16 @@ impl PostgresStore {
             bootstrap.close().await;
         }
         let schema = opts.schema.clone();
+        let name = name_of_connections(opts.schema.as_deref());
+        let own_name = name.clone();
         let pool = PgPoolOptions::new()
             .max_connections(opts.max_connections)
             .acquire_timeout(opts.acquire_timeout)
             .after_connect(move |conn, _| {
-                let schema = schema.clone();
+                let (schema, name) = (schema.clone(), name.clone());
                 Box::pin(async move {
+                    let set = "SELECT set_config('application_name', $1, false)";
+                    query(set).bind(name).execute(&mut *conn).await?;
                     if let Some(s) = schema {
                         let set = format!("SET search_path TO {s}");
                         query(&set).execute(&mut *conn).await?;
@@ -274,6 +290,7 @@ impl PostgresStore {
             .map_err(db)?;
         let store = Self {
             pool,
+            own_name,
             most_pending: opts.most_pending,
             begun: Arc::default(),
         };
@@ -1524,6 +1541,20 @@ impl Store for PostgresStore {
     async fn ping(&self) -> Result<(), StoreError> {
         query("SELECT 1").execute(&self.pool).await.map_err(db)?;
         Ok(())
+    }
+
+    async fn others_here(&self) -> Result<Vec<String>, StoreError> {
+        let same = self.own_name.rsplit_once('/').map_or("", |(same, _)| same);
+        let sql =
+            "SELECT DISTINCT coalesce(host(client_addr), 'this machine') FROM pg_stat_activity
+                   WHERE datname = current_database() AND starts_with(application_name, $1)
+                   AND application_name <> $2 ORDER BY 1";
+        query_scalar(sql)
+            .bind(format!("{same}/"))
+            .bind(&self.own_name)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)
     }
 }
 

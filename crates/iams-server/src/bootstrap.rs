@@ -13,6 +13,7 @@ use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
 use iams_core::password::is_weak;
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
 use iams_crypto::client_key::ClientKey;
+use iams_crypto::hash;
 use iams_oidc::authority::{Authority, Proof, Refusal, Source};
 
 use crate::config::{Config, RoleSeed, TenantSeed, UserSeed};
@@ -47,6 +48,9 @@ impl From<AuditError> for BootstrapError {
     }
 }
 
+/// Something is new in the configuration file, and nobody has approved it.
+pub const NOT_ADDED: &str = "system.not_added";
+
 /// Where records go, and who signs them.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
@@ -61,13 +65,19 @@ pub struct Target<'a> {
     pub audit: &'a AuditLog,
     /// Create what is missing even if it was there before.
     pub again: bool,
+    /// Whether there are operators, who approve whatever gives power away. What is new in
+    /// the configuration file does.
+    pub has_operators: bool,
 }
 
 impl Target<'_> {
     /// Whether to create this entry, which isn't in the store.
     fn may_create(&self, entry: &str, now: u64) -> Result<bool, BootstrapError> {
-        if self.again || !self.authority.was_created(entry.into())? {
+        if self.again {
             return Ok(true);
+        }
+        if !self.authority.was_created(entry.into())? {
+            return self.may_add(entry, now);
         }
         let event = Event::new("system", "system.record_missing", Outcome::Failure);
         self.audit.record(now, event.detail("entry", entry))?;
@@ -75,6 +85,22 @@ impl Target<'_> {
             entry,
             "the configuration file has created this before, but it isn't in the store any more; \
              it is not created again unless you run `iams sign-records --accept`"
+        );
+        Ok(false)
+    }
+
+    /// Whether something in the configuration file that wasn't there before counts. Whoever
+    /// can change the file could otherwise add an administrator.
+    fn may_add(&self, entry: &str, now: u64) -> Result<bool, BootstrapError> {
+        if self.again || !self.has_operators {
+            return Ok(true);
+        }
+        let event = Event::new("system", NOT_ADDED, Outcome::Denied);
+        self.audit.record(now, event.detail("entry", entry))?;
+        tracing::error!(
+            entry,
+            "this is new in the configuration file, and the operators haven't approved it: run \
+             `iams sign-records --accept`"
         );
         Ok(false)
     }
@@ -102,6 +128,30 @@ pub(crate) fn account(slug: &str, name: &str) -> String {
 
 pub(crate) fn application(slug: &str, id: &str) -> String {
     format!("application {slug}/{id}")
+}
+
+/// Where the console of an organisation is, which gets codes to sign in with.
+fn console_at(slug: &str, uris: &[String]) -> String {
+    format!("console of {slug} at {}", uris.join(" "))
+}
+
+/// A system that says who works there, with everything that it may.
+fn source_entry(slug: &str, source: &Source) -> String {
+    let Source {
+        name,
+        tenant: _,
+        token_hash,
+        expires,
+        networks,
+        email_domains,
+        most_disabled,
+        changes_addresses,
+    } = source;
+    let networks: Vec<_> = networks.iter().map(ToString::to_string).collect();
+    let all = format!(
+        "{token_hash} {expires} {networks:?} {email_domains:?} {most_disabled:?} {changes_addresses}"
+    );
+    format!("system {slug}/{name} ({})", hash::fingerprint(&all))
 }
 
 /// Everything in the configuration file, and whether the store has it, genuine
@@ -136,6 +186,29 @@ pub async fn entries(raw: &dyn Store, cfg: &Config) -> Result<Vec<(String, bool)
     Ok(all)
 }
 
+/// What is new in the configuration file, apart from [`entries`], and doesn't count until
+/// the operators have approved it: where consoles are, and systems that say who works
+/// there.
+pub async fn waiting(to: Target<'_>, cfg: &Config) -> Result<Vec<String>, BootstrapError> {
+    let mut all = Vec::new();
+    if !to.has_operators {
+        return Ok(all);
+    }
+    for seed in &cfg.tenants {
+        if let Some((_, uris)) = moved_console(to, seed).await?
+            && !uris.is_empty()
+        {
+            all.push(console_at(&seed.slug, &uris));
+        }
+    }
+    for (entry, _) in configured_sources(to.store, cfg).await? {
+        if !to.authority.was_created(entry.clone())? {
+            all.push(entry);
+        }
+    }
+    Ok(all)
+}
+
 /// Apply every `[[tenants]]` entry.
 pub async fn apply(to: Target<'_>, cfg: &Config, now: u64) -> Result<(), BootstrapError> {
     for (entry, is_there) in entries(to.raw, cfg).await? {
@@ -153,13 +226,13 @@ pub async fn apply(to: Target<'_>, cfg: &Config, now: u64) -> Result<(), Bootstr
 /// Send people to the console where it is now, and nowhere if there is none any
 /// more. Somebody else may have the old address by then.
 async fn move_console(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(), BootstrapError> {
-    let id = console::client_id(&seed.slug);
-    let Some(before) = to.store.client(&id).await? else {
+    let Some((before, redirect_uris)) = moved_console(to, seed).await? else {
         return Ok(());
     };
-    let wanted = seed.clients.iter().find(|c| c.client_id == id);
-    let redirect_uris = wanted.map_or_else(Vec::new, |c| c.redirect_uris.clone());
-    if before.redirect_uris == redirect_uris {
+    let id = before.client_id.clone();
+    let entry = console_at(&seed.slug, &redirect_uris);
+    // Nowhere is always safe.
+    if !redirect_uris.is_empty() && !to.may_add(&entry, now)? {
         return Ok(());
     }
     let at = redirect_uris.join(" ");
@@ -178,12 +251,44 @@ async fn move_console(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
     Ok(())
 }
 
+/// The console of this organisation, and where it is now, if that is somewhere else.
+async fn moved_console(
+    to: Target<'_>,
+    seed: &TenantSeed,
+) -> Result<Option<(OAuthClient, Vec<String>)>, BootstrapError> {
+    let id = console::client_id(&seed.slug);
+    let Some(before) = to.store.client(&id).await? else {
+        return Ok(None);
+    };
+    let wanted = seed.clients.iter().find(|c| c.client_id == id);
+    let redirect_uris = wanted.map_or_else(Vec::new, |c| c.redirect_uris.clone());
+    Ok((before.redirect_uris != redirect_uris).then_some((before, redirect_uris)))
+}
+
 /// The systems that say who works there. The authority learns of them now or never.
 pub async fn sources(
-    store: &dyn Store,
-    authority: &dyn Authority,
+    to: Target<'_>,
     cfg: &Config,
+    now: u64,
 ) -> Result<Vec<Source>, BootstrapError> {
+    let mut all = Vec::new();
+    for (entry, source) in configured_sources(to.store, cfg).await? {
+        if !to.authority.was_created(entry.clone())? {
+            if !to.may_add(&entry, now)? {
+                continue;
+            }
+            to.authority.note_created(entry)?;
+        }
+        to.authority.add_source(source.clone())?;
+        all.push(source);
+    }
+    Ok(all)
+}
+
+async fn configured_sources(
+    store: &dyn Store,
+    cfg: &Config,
+) -> Result<Vec<(String, Source)>, BootstrapError> {
     let mut all = Vec::new();
     for seed in &cfg.tenants {
         let slug = validate::slug(&seed.slug)?;
@@ -205,8 +310,7 @@ pub async fn sources(
                 most_disabled: p.most_disabled_per_hour,
                 changes_addresses: p.change_addresses,
             };
-            authority.add_source(source.clone())?;
-            all.push(source);
+            all.push((source_entry(&slug, &source), source));
         }
     }
     Ok(all)

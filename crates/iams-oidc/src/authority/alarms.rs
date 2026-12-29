@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use iams_audit::{Event, Outcome, Record};
 use serde::{Deserialize, Serialize};
 
-use crate::defence::{ALARM, ALARM_ELSEWHERE, ALARM_OPEN};
+use crate::defence::{ALARM, ALARM_ELSEWHERE, ALARM_OPEN, NOT_APPROVED};
 
 /// Alarms of the same kind are recorded this often at most, so that nobody can fill
 /// the disk with them, or hide one behind another. In the same way, others hear of
@@ -83,7 +83,8 @@ impl Alarm {
     /// One that others should hear of, from the audit log.
     pub(super) fn of(record: &Record) -> Option<Self> {
         let tried_to = record.details.get("tried_to")?;
-        let is_ours = record.action == ALARM && record.outcome == Outcome::Denied;
+        let is_one = [ALARM, NOT_APPROVED].contains(&&*record.action);
+        let is_ours = is_one && record.outcome == Outcome::Denied;
         (is_ours && holds(tried_to)).then(|| Self::new(record.ts, tried_to))
     }
 

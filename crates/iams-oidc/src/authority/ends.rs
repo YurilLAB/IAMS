@@ -25,6 +25,8 @@ pub struct KeptEnd {
     pub sealed: String,
     /// When the security contacts got mail for the last time before this start.
     pub mailed_at: Option<u64>,
+    /// The digest of the last backup. For anybody, as well.
+    pub backup: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

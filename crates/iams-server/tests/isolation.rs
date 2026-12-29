@@ -20,17 +20,20 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use iams_audit::{AuditLog, Event, Outcome};
+use iams_audit::{AuditLog, Event, MemorySink, Outcome};
 use iams_core::model::User;
 use iams_core::password::PasswordHasher;
 use iams_crypto::agent::testing::{fingerprint_of, serve};
 use iams_crypto::b64;
 use iams_crypto::hpke::testing::seal;
+use iams_crypto::locked::RecoveryKey;
+use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{Algorithm, SigningKey, VerifyingKey};
 use iams_mfa::{TotpConfig, totp};
 use iams_oidc::authority::TYPED_PASSWORD;
 use iams_oidc::authority::records::Record;
 use iams_server::keystore::{self, MasterKeyFrom};
+use iams_server::operators;
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 
@@ -901,7 +904,8 @@ fn nobody_cuts_off_the_audit_log_unnoticed() {
     // All of it goes.
     fs::remove_file(&path).unwrap();
     let running = site.start();
-    let mail = told("there is another audit log");
+    let mail = told("the audit log has lost records");
+    assert!(mail.contains("has started without an audit log"), "{mail}");
     assert!(mail.contains("The store knows of 1 other"), "{mail}");
     assert_eq!(site.count("system.audit_log_begun", "success"), 1);
     running.stop();
@@ -1331,7 +1335,13 @@ fn a_restored_instance_does_not_go_on_without_a_word() {
     let to = to.to_str().unwrap();
     let (ok, said) = site.run(&["backup", "create", to]);
     assert!(ok, "{said}");
+    let digest = said.split("digest:").nth(1).unwrap();
+    let digest = digest.split_whitespace().next().unwrap().to_string();
     site.guess(1);
+    // The log vouches for it.
+    wait_for("the backup on record", || {
+        (site.count("system.backup_made", "success") == 1).then_some(())
+    });
     running.stop();
     let log = |site: &Site| fs::read_to_string(site.data().join("audit.jsonl")).unwrap();
     let before = log(&site);
@@ -1366,6 +1376,8 @@ fn a_restored_instance_does_not_go_on_without_a_word() {
     let before = collector.read("one").1;
     fs::rename(site.data(), site.path("lost too")).unwrap();
     let (ok, said) = site.run(&args);
+    assert!(!ok && said.contains("--digest"), "{said}");
+    let (ok, said) = site.run(&[&args[..], &["--digest", &digest]].concat());
     assert!(ok, "{said}");
     collector.config.truncate(nobody);
     collector.config += &Collector::entry_of(&site);
@@ -2017,7 +2029,7 @@ fn a_database_role_that_can_only_do_its_work() {
     // That is enough to upgrade from a version that didn't sign anything.
     let old = |table| format!("UPDATE {name}.{table} SET data = data - 'card'");
     sql(&owner, &["users", "roles", "clients"].map(old).join(";")).unwrap();
-    fs::remove_file(site.path("data/records.signed")).unwrap();
+    as_an_older_version_left_it(&site, None);
     site.server = String::new();
     let running = site.start();
     assert!(running.log().contains("signing 1 account(s), 1 role(s)"));
@@ -2475,6 +2487,37 @@ fn tamper(site: &Site, change: impl FnOnce(&mut Value)) {
     fs::write(&path, store.to_string()).unwrap();
 }
 
+/// Makes the folder look as if a version of IAMS had left it that signed nothing, or had
+/// only begun to: with this in the file that says how far it got.
+fn as_an_older_version_left_it(site: &Site, mark: Option<&str>) {
+    let (data, path) = (site.data(), site.data().join("audit.jsonl"));
+    let key = keystore::existing_master_key(&data, &MasterKeyFrom::Folder).unwrap();
+    let key = keystore::Secrets::derive(&key).unwrap().audit_key;
+    let sink = Arc::new(MemorySink::default());
+    let log = AuditLog::new(key, Box::new(sink.clone()), None);
+    for record in iams_audit::read_jsonl(&path).unwrap().0 {
+        if ["record.signed", "system.records_signed"].contains(&&*record.action) {
+            continue;
+        }
+        let mut event = Event::new(record.actor, record.action, record.outcome);
+        (event.tenant, event.target) = (record.tenant, record.target);
+        event.details = record.details;
+        event.details.remove("signed");
+        log.record(record.ts, event).unwrap();
+    }
+    let lines = sink
+        .records()
+        .into_iter()
+        .map(|r| json!(r).to_string() + "\n");
+    // Keeps its owner.
+    fs::write(&path, lines.collect::<String>()).unwrap();
+    let file = data.join("records.signed");
+    match mark {
+        Some(mark) => fs::write(&file, mark).unwrap(),
+        None => fs::remove_file(&file).unwrap(),
+    }
+}
+
 /// The only one of its kind.
 fn the<'a>(store: &'a mut Value, kind: &str) -> &'a mut serde_json::Map<String, Value> {
     let all = store[kind].as_object_mut().unwrap();
@@ -2505,8 +2548,14 @@ fn what_an_older_version_left_is_signed_once() {
         the(store, "users")["password_hash"] = plain_hash(PASSWORD);
     };
     tamper(&site, unsigned);
-    fs::remove_file(&mark).unwrap();
+    as_an_older_version_left_it(&site, None);
     fs::remove_file(site.path("data/config.created")).unwrap();
+
+    // Nobody knows yet what is genuine, so no command opens a door.
+    for command in [&["let-in", "--no-email"][..], &["enable-account"]] {
+        let (ok, said) = site.run(&[command, &["alice"]].concat());
+        assert!(!ok && said.contains("start the server first"), "{said}");
+    }
 
     let running = site.start();
     let said = "signing 1 account(s), 1 role(s) and 1 application(s)";
@@ -2525,25 +2574,31 @@ fn what_an_older_version_left_is_signed_once() {
         // As if the first start had been interrupted.
         the(store, "clients").remove("card").unwrap();
     });
-    fs::write(&mark, "Signing the records in the store.\n").unwrap();
+    let begun = "Signing the records in the store.\n";
+    as_an_older_version_left_it(&site, Some(begun));
     let running = site.start();
     site.sign_in(PASSWORD, None).unwrap();
     running.stop();
-    assert_eq!(site.count("system.records_signed", "success"), 2);
+    assert_eq!(site.count("system.records_signed", "success"), 1);
 
-    // Never again. Without the file, genuine records show that it was done.
-    for forget in [false, true] {
+    // Never again, whatever somebody does to the file. The audit log says that it was done.
+    for forget in [
+        None,
+        Some(""),
+        Some(begun),
+        Some("The records in the store are signed.\n"),
+    ] {
         tamper(&site, |store| {
             the(store, "users").insert("password_hash".into(), plain_hash(NEW));
         });
-        if forget {
-            fs::remove_file(&mark).unwrap();
+        if let Some(text) = forget {
+            fs::write(&mark, text).unwrap();
         }
         let running = site.start();
         assert!(!running.log().contains("signing"), "{}", running.log());
         site.sign_in(NEW, None).unwrap_err();
         running.stop();
-        assert_eq!(site.count("system.records_signed", "success"), 2);
+        assert_eq!(site.count("system.records_signed", "success"), 1);
     }
 }
 
@@ -2755,7 +2810,7 @@ fn known_browsers_stay_known_after_an_update() {
         });
     };
     put(&["mine", "my-phone"]);
-    fs::write(&mark, signed).unwrap();
+    as_an_older_version_left_it(&site, Some(signed));
     let running = site.start();
     assert!(
         running.log().contains("signed 2 browser(s)"),
@@ -2768,24 +2823,21 @@ fn known_browsers_stay_known_after_an_update() {
 
     // An interrupted start goes on.
     put(&["mine"]);
-    fs::write(
-        &mark,
-        format!("{signed}Signing which browsers the accounts know.\n"),
-    )
-    .unwrap();
+    let begun = format!("{signed}Signing which browsers the accounts know.\n");
+    as_an_older_version_left_it(&site, Some(&begun));
     let running = site.start();
     assert!(is_known("mine"));
     running.stop();
     assert_eq!(site.count("system.browsers_signed", "success"), 2);
 
-    // Never again. Without the file, signed ones show that it was done.
-    for forget in [false, true] {
+    // Never again, whatever somebody does to the file.
+    for forget in [None, Some(signed), Some(&*begun)] {
         tamper(&site, |store| {
             let known = the(store, "users")["known_devices"].as_array_mut().unwrap();
             known.push(before("planted"));
         });
-        if forget {
-            fs::write(&mark, signed).unwrap();
+        if let Some(text) = forget {
+            fs::write(&mark, text).unwrap();
         }
         let running = site.start();
         assert!(!is_known("planted") && is_known("mine"));
@@ -2793,6 +2845,7 @@ fn known_browsers_stay_known_after_an_update() {
     }
     // Not even if hers are gone.
     put(&["planted"]);
+    fs::write(&mark, &begun).unwrap();
     let running = site.start();
     assert!(!is_known("planted"));
     running.stop();
@@ -2967,6 +3020,89 @@ fn what_is_new_in_the_configuration_is_created() {
     assert_eq!(site.count("system.record_missing", "failure"), 1);
 }
 
+/// With all processes as they are in use: who the operators are gets from the configuration
+/// file to the one that has the audit log, and nobody is stopped who has their approval.
+#[test]
+fn operators_count_in_the_running_program() {
+    let (smtp, inbox) = mail_server();
+    let contacts = "security_contacts = [\"it@acme.example\"]\n";
+    let mut site = Site::new("", &format!("{QUICK}\n{}{contacts}", email(smtp)));
+    let is_told = |site: &Site| {
+        let running = site.start();
+        let mail = next_mail(&inbox, "there are other operators or recovery keys");
+        running.stop();
+        mail.replace("=\n", "")
+    };
+    recovery_key(&mut site);
+    let (own, others) = (OperatorSecret::generate(), OperatorSecret::generate());
+    let section = |key: &OperatorSecret| format!("\n[operators]\nkeys = [\"{}\"]\n", key.public());
+    site.sections += &section(&own);
+    let to = site.folder("backups").to_str().unwrap().to_string();
+    let backup = |site: &Site| site.run(&["backup", "create", &to]);
+    let let_in = |site: &Site, more: &[&str]| {
+        site.run(&[&["let-in", "--no-email"][..], more, &["alice"]].concat())
+    };
+    assert!(is_told(&site).contains(&own.public().name()));
+    assert_eq!(site.count("system.operators_set", "success"), 1);
+    let (ok, said) = backup(&site);
+    assert!(ok, "{said}");
+    let (ok, refused) = let_in(&site, &[]);
+    assert!(!ok && refused.contains("nothing was changed"), "{refused}");
+
+    // Somebody changes the file, and gets nowhere with it.
+    let before = site.sections.clone();
+    let theirs = RecoveryKey::generate().public();
+    site.sections = before.replace(&section(&own), &section(&others)).replace(
+        "recovery_keys = [",
+        &format!("recovery_keys = [\"{theirs}\", "),
+    );
+    let (ok, said) = backup(&site);
+    assert!(!ok && said.contains(&theirs.name()), "{said}");
+    let words = |text: &str, start: &str| {
+        let mut words = text.split_whitespace();
+        words.find(|w| w.starts_with(start)).unwrap().to_string()
+    };
+    let request = words(&refused, "iams_request_");
+    let approve = |key| operators::approve(&request, key, now()).unwrap();
+    let (ok, said) = let_in(&site, &["--approval", &approve(&others)]);
+    assert!(!ok && said.contains("is no operator here"), "{said}");
+    site.start().stop();
+    for action in ["operators_differ", "settings_changed"] {
+        let action = format!("system.{action}");
+        assert!(
+            fs::read_to_string(site.data().join("audit.jsonl"))
+                .unwrap()
+                .contains(&action)
+        );
+    }
+    site.sections = before;
+    site.start().stop();
+    assert_eq!(site.count("system.operators_set", "success"), 1);
+
+    let (ok, said) = let_in(&site, &["--approval", &approve(&own)]);
+    assert!(ok, "{said}");
+    let running = site.start();
+    running.stop();
+    assert_eq!(site.count("system.not_approved", "denied"), 0);
+
+    // Other ones, as it should be. That is something to know of as well.
+    let mut both = format!("[operators]\nkeys = [\"{}\", ", own.public());
+    both += &format!("\"{}\"]\n", others.public());
+    site.sections = site.sections.replace(section(&own).trim_start(), &both);
+    let change =
+        |site: &Site, more: &[&str]| site.run(&[&["operator", "change"][..], more].concat());
+    let (ok, refused) = change(&site, &[]);
+    assert!(!ok, "{refused}");
+    let request = words(&refused, "iams_request_");
+    let approval = operators::approve(&request, &own, now()).unwrap();
+    let (ok, said) = change(&site, &["--approval", &approval]);
+    assert!(ok, "{said}");
+    inbox.lock().unwrap().clear();
+    assert!(is_told(&site).contains(&others.public().name()));
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
 /// An update signs everything, and that is worth a look.
 #[test]
 fn whoever_looks_after_it_hears_what_happens_to_the_store() {
@@ -2980,7 +3116,7 @@ fn whoever_looks_after_it_hears_what_happens_to_the_store() {
             the(store, kind).remove("card").unwrap();
         }
     });
-    fs::remove_file(site.path("data/records.signed")).unwrap();
+    as_an_older_version_left_it(&site, None);
     let mail = |words: &str| {
         wait_for("mail", || {
             let all = inbox.lock().unwrap();
@@ -3581,8 +3717,9 @@ fn an_older_store_is_brought_up_to_date() {
 
     let running = site.start();
     running.says("the store had an older version of an account");
-    // Nobody is locked out by that.
-    site.sign_in(PASSWORD, None).unwrap();
+    // Nobody is locked out by that. Whoever signs in at that very moment is asked to start
+    // again.
+    wait_for("sign-in", || site.sign_in(PASSWORD, None).ok());
     running.stop();
     tamper(&site, |store| {
         assert!(signed_out_at(store) > Some(0));
@@ -4296,7 +4433,9 @@ fn an_older_database_is_one_mail() {
     running.stop();
     // From then on, the older versions count, and everybody knows it.
     let running = site.start();
-    enter("bob", PASSWORD).unwrap();
+    // Just then, IAMS brings the accounts up to date. Whoever signs in while that happens to
+    // theirs is asked to start again.
+    wait_for("sign-in", || enter("bob", PASSWORD).ok());
     running.stop();
     assert_eq!(about().len(), 1);
     assert_eq!(site.count("system.record_outdated", "denied"), 1);
@@ -5138,7 +5277,7 @@ fn an_alarm_at_one_server_counts_at_the_other() {
     let mail = wait_for("mail", || {
         let inbox = inbox.lock().unwrap();
         let mail = inbox.iter().map(|m| m.replace("=\n", ""));
-        let mut about = mail.filter(|m| m.contains("the server of another instance"));
+        let mut about = mail.filter(|m| m.contains("at another instance"));
         about.next()
     });
     assert!(mail.contains("read the keys"), "{mail}");

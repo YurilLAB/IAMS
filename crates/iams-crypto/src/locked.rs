@@ -43,8 +43,13 @@ impl PublicHalf {
 
     /// Short enough to compare by eye.
     pub fn name(&self) -> String {
+        self.digest()[..12].into()
+    }
+
+    /// Nobody can make another key with the same one. Begins with the name.
+    pub fn digest(&self) -> String {
         let digest = hash::sha256(&self.0);
-        digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -182,6 +187,18 @@ pub fn lock(purpose: &str, to: &[PublicHalf], contents: &[u8]) -> Option<Vec<u8>
     Some(locked)
 }
 
+/// The names of the keys that it was locked for. Whoever can change the file can change
+/// that as well, but then nobody can open it any more.
+pub fn made_for(locked: &[u8]) -> Vec<String> {
+    let start = &locked[..locked.len().min(LONGEST_HEADER)];
+    let header = start.split(|b| *b == b'\n').nth(1).unwrap_or_default();
+    let header = serde_json::from_slice::<Header>(header);
+    header.map_or_else(
+        |_| Vec::new(),
+        |h| h.keys.into_iter().map(|k| k.of).collect(),
+    )
+}
+
 /// Open what [`lock`] has made for the same purpose.
 pub fn unlock(
     purpose: &str,
@@ -224,6 +241,16 @@ mod tests {
 
     fn halves(keys: &[&RecoveryKey]) -> Vec<PublicHalf> {
         keys.iter().map(|k| k.public()).collect()
+    }
+
+    #[test]
+    fn it_says_for_whom_it_was_locked() {
+        let (one, two) = (RecoveryKey::generate(), RecoveryKey::generate());
+        let locked = lock("backup", &halves(&[&one, &two]), b"all").unwrap();
+        assert_eq!(made_for(&locked), [&one, &two].map(|k| k.public().name()));
+        for nonsense in [&b""[..], b"\n", b"x\ny\nz", &locked[..40]] {
+            assert!(made_for(nonsense).is_empty());
+        }
     }
 
     #[test]

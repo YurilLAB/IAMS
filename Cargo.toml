@@ -65,7 +65,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rand_core = { version = "0.6", features = ["getrandom"] }
 # Safe wrappers around the system calls that keep memory out of crash dumps and
 # swap space, give up capabilities, and arrange a file system for a process.
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "mm", "mount", "net", "process", "stdio", "thread"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "mm", "mount", "net", "process", "stdio", "termios", "thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Tests only: sockets of every kind.
@@ -109,3 +109,10 @@ todo = "warn"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# What it takes to open a key with a passphrase is meant to be slow, but not that slow.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

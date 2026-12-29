@@ -8,10 +8,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use iams_audit::{Event, Outcome};
+use iams_audit::{Event, Outcome, Record};
 use iams_core::model::User;
 use iams_core::{Clock, Contents, Portable, SystemClock};
 use iams_crypto::VerifyingKey;
+use iams_crypto::locked::PublicHalf;
 use iams_oidc::authority::compared::{self, Kind};
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{LocalAuthority, held_until};
@@ -22,6 +23,7 @@ use super::{AUDIT_LOG, Backup, MASTER_KEY, SIGNING, hex, portable_store, sync_fo
 use crate::config::{Backend, Config};
 use crate::confine::store_dir;
 use crate::keystore::{self, MasterKeyFrom};
+use crate::operators::{Operators, Standing, set_by_restore};
 use crate::runtime::{self, KeySettings, RESTORING};
 use crate::when;
 
@@ -38,6 +40,9 @@ pub struct How {
     pub new_master_key: Option<NewKey>,
     /// Then they may know every password, too. Nobody can go on with theirs.
     pub forget_passwords: bool,
+    /// From now on, the operators in the configuration file approve commands, whoever did
+    /// before.
+    pub operators_anew: bool,
 }
 
 /// Go on from this backup. The settings have the master key in `configured`. Says what
@@ -56,6 +61,7 @@ pub async fn restore(
             (configured, is_same)
         }
     };
+    let operators = whose_approval(backup, cfg, how)?;
     let begun = Begun::here(backup, data, how)?;
     if let Some(new) = &how.new_master_key {
         new.check(begun.is_there)?;
@@ -145,8 +151,15 @@ pub async fn restore(
     }
     let recorded = held.audit.record(SystemClock.now(), event);
     recorded.map_err(|e| e.to_string())?;
+    if let Some(operators) = operators {
+        // Right after that. Nowhere else it would count without an approval.
+        let event = set_by_restore(&operators);
+        let recorded = held.audit.record(SystemClock.now(), event);
+        recorded.map_err(|e| e.to_string())?;
+    }
     sync_log()?;
     let mut says = says(backup, cfg, &sifted, &there, how);
+    says.push_str(&who_else_can_open(backup, cfg, how));
     if let Some(new) = &how.new_master_key {
         rekey::tidy_up(backup, data)?;
         says.push_str(&rekey::says(backup, cfg, new, &there, how));
@@ -154,6 +167,41 @@ pub async fn restore(
     fs::remove_file(&begun.mark).map_err(failed(&begun.mark))?;
     sync_folder(data)?;
     Ok(says)
+}
+
+/// Who approves commands from now on, if that has to go on record. An intruder who could
+/// write to the log may have named themselves, and somebody who can only change the
+/// configuration file must not get any further with a backup.
+fn whose_approval(backup: &Backup, cfg: &Config, how: &How) -> Result<Option<Operators>, String> {
+    let log = backup.newest_log();
+    let before = |r: &&Record| how.intruder_since.is_none_or(|since| r.ts < since);
+    let until: Vec<_> = log.iter().take_while(before).cloned().collect();
+    let (then, now) = (Standing::of(&until).operators, Standing::of(log).operators);
+    let wanted = cfg.operators();
+    let of = |all: Option<&Operators>| all.map_or_else(|| "none".into(), Operators::in_full);
+    if wanted != then && !how.operators_anew {
+        return Err(format!(
+            "nothing was restored: the operators of this installation were {}{}. The configuration \
+             file here has {}. If those are the right ones from now on, run this again with \
+             --operators-anew",
+            of(then.as_ref()),
+            match how.intruder_since {
+                Some(_) => ", going by what the log said before somebody else may have been in",
+                None => "",
+            },
+            of(wanted.as_ref())
+        ));
+    }
+    // With a new master key there is a new log, which knows of nobody.
+    let now = now.filter(|_| how.new_master_key.is_none());
+    if wanted.is_none() && (then.is_some() || now.is_some()) {
+        return Err(
+            "nothing was restored: there were operators, and without any, whoever is at the \
+             machine could use every command. Name some under [operators]"
+                .into(),
+        );
+    }
+    Ok(wanted.filter(|wanted| now.as_ref() != Some(wanted)))
 }
 
 pub(super) fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + use<> {
@@ -341,6 +389,36 @@ pub(super) fn without_what_was_taken(
 async fn fill(store: &dyn Portable, contents: Contents) -> Result<(), String> {
     let filled = store.fill(contents).await;
     filled.map_err(|e| format!("cannot fill the store: {e}"))
+}
+
+/// Who else can open what is backed up from now on. An intruder may have added themselves,
+/// and would get every master key that there ever is.
+fn who_else_can_open(backup: &Backup, cfg: &Config, how: &How) -> String {
+    let keys = cfg.backup.iter().flat_map(|b| &b.recovery_keys);
+    let before = |at| how.intruder_since.is_none_or(|since| at < since);
+    let made = backup.made().filter(|r| before(r.ts));
+    let mut known: BTreeSet<_> = made
+        .filter_map(|r| r.details.get("to"))
+        .flat_map(|to| to.split(", "))
+        .collect();
+    if before(backup.about.made_at) {
+        known.extend(backup.made_for.iter().map(String::as_str));
+    }
+    let new = keys.map(PublicHalf::name);
+    let new: Vec<_> = new.filter(|key| !known.contains(key.as_str())).collect();
+    if new.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Nothing here shows that backups were made for the recovery key(s) {} {}. Whoever has \
+         one of them can open every backup from now on, and has everything then. If it isn't \
+         yours, take it out of the configuration file before you make another one.\n",
+        new.join(", "),
+        match how.intruder_since {
+            Some(_) => "before somebody was in",
+            None => "until now",
+        }
+    )
 }
 
 fn says(backup: &Backup, cfg: &Config, sifted: &Sifted, there: &Contents, how: &How) -> String {

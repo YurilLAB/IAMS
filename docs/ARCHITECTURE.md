@@ -337,6 +337,7 @@ moment. The folder can, because only the key keeper writes to it:
 | no audit log | is in use | Another instance, a new machine, or a container without a volume. Nothing is signed or created |
 | an audit log, but no `records.signed` | has no signatures | Update from a version before 0.3. Everything is signed as it is, once |
 | an audit log, but no `records.signed` | has some | Another instance has done the update. Nothing is signed |
+| an audit log that says it was done, whatever `records.signed` says | | Somebody has removed or changed the file. Nothing is signed |
 | `records.signed` says that it was done | | Nothing is signed any more |
 | `records.signed` says so, but nothing about browsers | has browsers without signatures | Update from an earlier build. Those that genuine accounts know are signed, once |
 
@@ -346,6 +347,20 @@ moment. The folder can, because only the key keeper writes to it:
   that finds a store in use puts everything on the list that the file has.
 - **`iams sign-records --accept`** is for people who know better. It signs what is there and
   creates what is missing.
+- **Operators** (`operators.rs`) approve the commands that give power away, with an Ed25519 key that isn't on the
+  machine (`iams-crypto/src/operator.rs`). A command describes what it is about to do (`Act`) and asks `Gate::pass`. Without
+  approvals, the answer is a request: the act, the issuer, the first line of the audit log, the time and a
+  random number. An approval has the request and a signature over all of it. `Gate::pass` compares the act in there
+  with what the command is about to do now, so nothing has to be stored in between. The `Pass` goes on record as
+  `system.approved`, with the request and the signatures, *before* anything is done, and what is done names it.
+  Everybody who can check the audit log can check them again: `Standing::of` goes through it from the start, and says
+  who the operators are and what had no approval. The key keeper does that at every start, `iams audit verify` whenever
+  somebody likes. It holds as well for records that a program with the master key has written.
+- **A key with a passphrase** (`passphrase.rs`) is sealed with what Argon2id makes of that. The file says how that was done,
+  so later versions can take more memory for new ones.
+- **Who the operators are** is in the last `system.operators_set` that counts: the first one, one that those before have
+  approved, or one right after `system.backup_restored`. It has the digests of the recovery keys, too. The
+  configuration file is only a proposal.
 - **`iams take-back --intruder-since`** (`authority/aftermath.rs`) asks `History::signed_since`, as
   `iams backup restore` does, so there is one rule for what counts. For each change in the answer, it
   either knows how to undo just that, or switches the whole thing off. Who has signed a version comes from
@@ -887,7 +902,8 @@ It says nothing about what is in the log, so anybody may have it.
 - At the start, the porter gives the keeper everything the store has, before it writes anything there. The keeper
   compares that with the log as it was when it opened it, once, and records what it finds
   (`system.audit_log_cut`, `system.audit_log_begun`). It goes on nevertheless: the records are gone, and an
-  attacker who can stop IAMS that way would have won something.
+  attacker who can stop IAMS that way would have won something. If there is no log at all, but `records.signed` says that
+  the folder was in use, it needs no store to know that.
 - Every five seconds it looks whether the file still has the length that it has written, and a name
   (`system.audit_log_touched`). It asks with `fstat`, which only works for a file that is open. The keeper may not
   use `statx`, which can look at any other.
@@ -942,6 +958,8 @@ their way. Inside is a line that says which parts there are, and then the parts:
 - **The key keeper records it.** Only one process writes the audit log. The command adds a sealed line to
   `data/backups.made`, and the keeper, which has that file open from the start, looks there every five
   seconds.
+- **`Backup::is_what`** decides whether it is the one that somebody means: by its digest, or by a later log that has it. If
+  somebody was in, the log isn't enough. This comes before anything is written.
 - **`iams backup restore`** writes a mark (`data/restoring`) first and removes it last, and nothing starts while
   that is there. It writes the files, opens the log like a start does, and passes every account through
   the authority (`LocalAuthority::restored`), which takes away what the log says was taken
@@ -963,6 +981,9 @@ their way. Inside is a line that says which parts there are, and then the parts:
   knows which versions there were of every record, by whom, and what was different. The number is never
   smaller than the time of the authority at that moment, which is what `--intruder-since` goes by. Whoever has
   the master key can choose the number, but then the log doesn't have the fingerprint.
+- **Whether others are using the store** (`Store::others_here`) is known for PostgreSQL only: each connection has the name
+  `iams/<schema>/<random>`, and `pg_stat_activity` lists them. `take-back` and `sign-records` look there before they
+  change anything.
 
 ## The audit log on another machine
 

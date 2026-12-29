@@ -372,7 +372,7 @@ impl Porter {
         passed_on.await;
         let ask = || self.keeper.notices();
         let new = stock::notices(ask, store.as_ref(), &self.keeper).await;
-        if self.notices.lock().pass_on(new, mailer, anchor.end()) {
+        if self.notices.lock().pass_on(new, mailer, anchor.known()) {
             anchor.was_mailed(now);
         }
         if let Some(mailer) = mailer {

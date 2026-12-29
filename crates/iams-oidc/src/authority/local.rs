@@ -678,6 +678,12 @@ impl Mark {
         self
     }
 
+    /// Everything was signed once, and somebody has removed this file.
+    pub fn was_there(mut self) -> Result<Self, Refusal> {
+        self.advance(Signed::Completely)?;
+        Ok(self)
+    }
+
     /// What it says.
     pub fn signed(&self) -> Signed {
         self.signed
@@ -1796,6 +1802,7 @@ impl LocalAuthority {
             end,
             sealed,
             mailed_at: self.mailed_at.get().copied(),
+            backup: self.noted.lock().last(),
         }))
     }
 

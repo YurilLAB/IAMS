@@ -531,7 +531,8 @@ IAMS undoes the rest:
 People who have changed their own password since then are in the list, too: nobody can tell them from
 an intruder. Ask them, and name them with `--keep`. So run this before you ask everybody to choose a new
 one. Nothing is deleted, so you can also enable an account
-again later (`iams enable-account`). The list also says who should choose a new password because it was typed
+again later (`iams enable-account`). If there are [operators](#commands-that-need-the-approval-of-somebody-elsewhere), one of
+them has to approve the list. The list also says who should choose a new password because it was typed
 in that time, which applications need a new secret because the server has seen it, and what this doesn't
 undo because it lets nobody in: an account that was disabled, a role that was taken away, or another display
 name, which may be there to look like somebody else. What you have changed with commands is
@@ -540,6 +541,8 @@ not in it. At the end, it gives you two lines for the configuration file.
 - With several instances, give it copies of the audit logs of the others with `--log`. It says so if the
   store knows of one that is missing.
 - If you run it a second time, it leaves out what it has already undone.
+- It refuses while another instance is using the same database: that one could put everything back. If the
+  command is wrong about that, use `--while-others-run`.
 
 #### After an alarm, nobody new gets in
 
@@ -556,8 +559,9 @@ until when, and the audit log has `authz.on_hold`. The next alarm begins the 4 h
   themselves wait for a day in every browser, also in those that the account knows.
 - **Not held up**: signing in, disabling an account, signing somebody out, taking a role away, asking
   another administrator for an approval, what people change about their own accounts, what
-  another system says by SCIM, what the configuration file creates at the next start, and
-  `iams enable-account`.
+  another system says by SCIM, and, unless there are
+  [operators](#commands-that-need-the-approval-of-somebody-elsewhere), what the configuration file creates at the next
+  start and `iams enable-account`.
 
 Once you know what it was and the server is clean, end it with the time from which alarms count again, and
 restart IAMS at every instance. Those that come later count:
@@ -825,6 +829,62 @@ Don't lock yourself out: if the second administrator is gone, switch the setting
 the configuration file and restart IAMS. That takes access to the server, and so
 can't be done over the phone.
 
+### Commands that need the approval of somebody elsewhere
+
+Some commands give power away: `iams let-in` hands out an account, `take-back --accept` undoes what others have
+done, `sign-records --accept` makes everything count that is in the store, `enable-account` lets somebody back in.
+They are for the day on which nothing else helps, so they work for whoever can start programs as IAMS on its machine.
+Name some people on other computers, and that isn't enough any more:
+
+```sh
+# Each operator, on their own computer. It asks for a passphrase.
+iams operator new-key operator.key
+```
+
+The passphrase is for whoever gets a copy of the file: each guess costs them a second and 256 MiB of memory. If the key goes
+into a password manager, `--no-passphrase` leaves it out.
+
+```toml
+# iams.toml, with the public halves
+[operators]
+keys = ["iams_operator_...", "iams_operator_..."]
+needed = 1        # how many of them have to approve something
+```
+
+From the next start on, each of these commands changes nothing at first. It prints a request, which you send to an operator.
+Tell them on the phone why. They see in plain words what it is about, and approve it:
+
+```sh
+iams operator approve --key operator.key       # paste the request, read it, type yes and the passphrase
+```
+
+Run the same command again with `--approval` and what they send back.
+
+- **An approval is good for exactly that**: this command with these options, about this account, on this
+  installation, once, for a day. If anything has changed since, the command says what, and asks again.
+- **Who the operators are is in the audit log**, and not up to the configuration file. If somebody changes the file, those
+  before count until they approve the others with `iams operator change`. So name them while you are sure that nobody
+  else is on the machine. `iams operator list` shows both.
+- **The same goes for the [recovery keys](#back-up-and-go-on-after-losing-everything).** Whoever could add one to the
+  configuration file would be able to open every backup from then on, with the master key in it. So `iams backup create`
+  makes none for a key that the operators haven't approved.
+- **What is new in the configuration file waits for them, too**: accounts, roles, applications, organisations, systems
+  that say who works there, and the address of the console. IAMS names them at the start and goes on without them, until
+  you run `iams sign-records --accept` with an approval. The rest of the file counts at once: limits, policies, who gets
+  mail. If it isn't the file of the last start, the `security_contacts` hear of it, with its SHA-256.
+- **If somebody gets around the commands**, with the master key and a program of their own, they can't make a signature. IAMS
+  notices that at its next start: `system.not_approved` in the audit log, a mail, and [nobody new gets
+  in](#after-an-alarm-nobody-new-gets-in). `iams audit verify` names each of these for good.
+- **With several instances**, each has an audit log of its own. So change the operators at each of them, and use the other
+  commands where the request came from.
+- **Has everybody lost their key?** Whoever has a recovery key can restore a backup and name others there, with
+  `--operators-anew`. There is no way back to having none.
+
+Two operators with `needed = 1` are a good beginning, so that you aren't stuck if one is on holiday. With
+`needed = 2`, a stolen key alone approves nothing. The commands only work while IAMS is stopped. For `let-in` and
+`enable-account`, it can run again until the approval is there. For `take-back` and `sign-records`, leave it off:
+whatever changes in the meantime takes another approval.
+
 ### Administrators for some hours
 
 Rights that somebody has all year round are there for a thief all year round, too, and AI agents try
@@ -1003,8 +1063,8 @@ systemctl start iams
 - `--role admin` makes them an administrator as well. **`--nobody-else`** takes every role from all others in that
   organisation with which they could change something in IAMS. Together they are for the day on which you can't tell any more which of the
   administrators are yours.
-- It is in the audit log (`system.let_in`), and the `security_contacts` get mail. It takes access to the master key, and
-  whoever has that could do more. So this gives nobody anything that they don't have.
+- It is in the audit log (`system.let_in`), and the `security_contacts` get mail. It takes access to the master key.
+  If that shouldn't be enough, name [operators](#commands-that-need-the-approval-of-somebody-elsewhere).
 
 Good to know:
 
@@ -1092,7 +1152,8 @@ take that back:
 
 - **The database** gets it every five seconds, sealed. At each start, IAMS compares. If records are
   missing, or there is a new log although the database knows of others, the `security_contacts` get
-  mail. Its [own role](#a-database-role-with-few-rights) can't remove what is there. With the file store there is no such place.
+  mail. Its [own role](#a-database-role-with-few-rights) can't remove what is there. With the file store there is no such
+  place: there, IAMS only notices if the whole log is gone.
 - **Mail to the `security_contacts`** has it at the end. If there has been nothing to tell
   for a week, there is mail with just that, which also shows that IAMS can still reach you.
 - **The log of the system** has it once an hour. If you collect logs in one place, it is there as well.
@@ -1580,6 +1641,9 @@ it over can't open any of them, neither those of today nor those of last year.
    iams backup new-key recovery-1.key
    ```
 
+   With `--passphrase`, it takes one to use the key, so that finding it isn't enough. Do that if it isn't in a safe, and
+   only if the passphrase is certain to be there on the worst day: without it, the key is worth nothing.
+
 2. It prints the public half, for the configuration file. That one is no secret.
 
    ```toml
@@ -1625,9 +1689,14 @@ empty database if you use PostgreSQL (with a [role with few rights](#a-database-
 
 ```sh
 iams backup restore iams-20261228-020000.backup --key recovery-1.key \
-  --log audit-copy.jsonl -c /etc/iams/iams.toml
+  --digest 5f1c... --log audit-copy.jsonl -c /etc/iams/iams.toml
 ```
 
+- **`--digest` says that it is the real one.** Anybody who knows the public half of a recovery key can make a file that
+  looks like a backup of yours, with an account of their own in it. So compare it with what
+  `iams backup create` printed that day; the mail with the [end of the audit
+  log](#notice-when-somebody-cuts-off-the-audit-log) has it as well. A later log that knows of the backup is good enough,
+  too. If you have neither, and know where the file was all the time, say `--not-on-record`.
 - **It takes only what is exactly as it was made.** It says how old the backup is, who can administrate, and which
   accounts, roles and applications IAMS hasn't written: those are left out.
 - **`--log` takes a later copy of the audit log**, if there is one anywhere, and that of each other
@@ -1651,13 +1720,19 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
 - **If there was an alarm** in the last hours before the end, [nobody new gets in](#after-an-alarm-nobody-new-gets-in)
   at the new place either, and the command says until when. `iams enable-account` works all the same.
 - **If it is interrupted**, run the same command again. IAMS doesn't start with half of a backup.
+- **It says whose recovery keys open the backups from now on**, and which of them are new. Somebody may have added
+  one of their own to the configuration file.
+- **If there were [operators](#commands-that-need-the-approval-of-somebody-elsewhere)**, the configuration file has to name
+  the same ones, with the same recovery keys. If others are right from now on, add `--operators-anew`.
 - It is on record as `system.backup_restored`, and the `security_contacts` get mail: whoever has the machine could
   otherwise go back to a day on which they still knew a password.
 
 **How to know that it is a real one.** Nobody can change a backup. But whoever has taken over the machine can
 make a false one, and say that it is from last week. Each backup is in the audit log
 (`system.backup_made`) with its SHA-256 digest, so a copy of the log that has left the machine in time
-tells them apart. If you give one to `restore` that goes on after the backup and doesn't have it, it refuses.
+tells them apart. If you give one to `restore` that goes on after the backup and doesn't have it, it refuses. If somebody
+may have the master key, they can write such a log, too. So with `--intruder-since` or `--new-master-key`, only the
+digest counts, from a mail or a note that is older than the break-in.
 
 #### A new master key, if somebody was root
 
@@ -1666,9 +1741,12 @@ that they can sign an account of their own and open what is sealed, wherever IAM
 from the backup with a new one:
 
 ```sh
-iams backup restore iams-20261228-020000.backup --key recovery-1.key --log audit-copy.jsonl \
+iams backup restore iams-20261228-020000.backup --key recovery-1.key --digest 5f1c... --log audit-copy.jsonl \
   --intruder-since 2026-12-26T14:30:00+11:00 --new-master-key -c /etc/iams/iams.toml
 ```
+
+It takes the digest, and a time: a new key alone would give everything that the intruder has added a new
+signature. If nobody was on the machine and the key was only seen by somebody, say `--nobody-was-in` instead.
 
 Everything above applies here, too. The old keys only say what is genuine and what was taken away.
 Then IAMS seals and signs everything with the new key, and what comes from the old one counts for nothing any
@@ -2025,6 +2103,16 @@ off people who were there only yesterday.
     it on, IAMS also refuses to start if there was one in the past that you haven't looked into, with `alarms_since`.
 72. **An alarm of the key keeper that nobody has looked into comes back as a mail once a day**, seven times. That goes for
     an old one from before the update, too. Look into it, and set `alarms_since`.
+73. **`iams backup restore` wants to know that a backup is real**: with `--digest`, a later log that knows of it, or
+    `--not-on-record`. With `--intruder-since` or `--new-master-key`, the log isn't enough. A new master key also takes
+    `--intruder-since` or `--nobody-was-in`. If you have written these commands down for an emergency, add that, and keep the
+    digest that `iams backup create` prints. The mail with the end of the audit log has it from now on.
+74. [Operators](#commands-that-need-the-approval-of-somebody-elsewhere) can approve the commands that give power away.
+    Nothing changes until there is an `[operators]` section, which earlier versions don't know.
+75. `iams take-back --accept` and `iams sign-records --accept` refuse while another instance is using the same database.
+    They go by the name that each connection has (`iams/...` as `application_name`), so update all instances first.
+76. If somebody has removed `data/records.signed` or changed it, IAMS doesn't sign what is in the store any more: the audit
+    log says that it was done. If you want that, use `iams sign-records --accept`.
 
 ### Connect an application
 
@@ -2351,11 +2439,14 @@ iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm 
 iams decoy accounts   -c iams.toml   which accounts are decoys
 iams enable-account   -c iams.toml USERNAME   enable an account when no administrator can (IAMS must be stopped)
 iams let-in           -c iams.toml USERNAME   a link for a new password, when the owner can't get in (IAMS must be stopped)
-iams backup new-key   FILE           generate a recovery key, which opens backups
+iams backup new-key   FILE           generate a recovery key, which opens backups (--passphrase: and takes one)
 iams backup create    -c iams.toml TO   make a backup: a new file, or in a folder (IAMS can go on)
 iams backup check     FILE --key KEY    open a backup, and say what is in it and what isn't
-iams backup restore   -c iams.toml FILE --key KEY   go on from a backup, on an empty machine
+iams backup restore   -c iams.toml FILE --key KEY --digest SHA256   go on from a backup, on an empty machine
                       --new-master-key          and nothing that comes from the old key counts any more
+iams operator new-key FILE           a key for somebody who approves commands, on their own computer
+iams operator approve --key KEY      read what somebody wants to do on the server, and approve it
+iams operator list | change          -c iams.toml   who approves commands, and go by others from now on
 iams take-back        -c iams.toml --intruder-since TIME   after a break-in: list what was changed since, and undo it with --accept (IAMS must be stopped)
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit

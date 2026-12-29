@@ -1,9 +1,8 @@
 //! Let the owner of an account in who can't get in any more: `iams let-in`.
 //!
-//! Whoever can do this can read the master key, so it gives them nothing that they don't
-//! have already. That is why it only works at the machine, and while IAMS isn't running.
-//! What it must not be is quiet: it is in the audit log, and the next start tells the
-//! security contacts.
+//! It only works at the machine, with the master key and while IAMS isn't running. If there
+//! are operators, it takes their approval as well ([`crate::operators`]). And it is never
+//! quiet: it is in the audit log, and the next start tells the security contacts.
 //!
 //! The account keeps its name and its roles, and loses everything that somebody could sign
 //! in with, whoever has put it there. What comes out is a link for one new password.
@@ -21,6 +20,7 @@ use jiff::tz::TimeZone;
 
 use crate::config::Config;
 use crate::keystore::MasterKeyFrom;
+use crate::operators::{Act, Command, Gate};
 use crate::policies;
 use crate::runtime::{self, KeySettings};
 use crate::when;
@@ -46,6 +46,8 @@ pub struct Whom {
     pub role: Option<String>,
     /// Nobody else can administrate IAMS any more.
     pub nobody_else: bool,
+    /// What the operators have sent back, if there are any.
+    pub approvals: Vec<String>,
 }
 
 /// What came of it.
@@ -132,10 +134,7 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
             after.give_role(role.id, None);
         }
     }
-    let is_admin = |u: &User| {
-        let mut of_admins = roles.iter().filter(|r| rbac::is_for_admins(r));
-        of_admins.any(|r| u.has_role(r.id, now))
-    };
+    let is_admin = |u: &User| is_admin(u, &roles, now);
     if whom.nobody_else && !is_admin(&after) {
         return Err(format!(
             "nothing was changed: {slug}/{username} is no administrator, so there would be none at \
@@ -143,6 +142,15 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
             names_of(roles.iter().filter(|r| rbac::is_for_admins(r)))
         ));
     }
+
+    let act = Act::new(Command::LetIn)
+        .about("account", format!("{slug}/{username}"))
+        .about("id", user.id)
+        .about("email", after.email.as_deref().unwrap_or_default())
+        .about("role", whom.role.as_deref().unwrap_or_default())
+        .about("nobody_else", whom.nobody_else);
+    let pass = Gate::new(&log, &cfg.server.issuer).pass(act, &whom.approvals, now)?;
+    pass.record(&held.audit, now)?;
 
     let change = |before: &User, after: User| {
         let (before, after) = (Box::new(before.clone()), Box::new(after));
@@ -164,13 +172,20 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
             others.push(change(&other, without_admin_roles(&other, &roles, now))?);
         }
     }
+    let mail_goes = match (&user.email, &after.email) {
+        (before, after) if before == after => "where it did",
+        (_, Some(_)) => "to another address",
+        (_, None) => "nowhere",
+    };
     let user = change(&user, after)?;
     let event = Event::new("system", LET_IN, Outcome::Success)
         .tenant(user.tenant_id)
         .target(user.id)
         .detail("username", &username)
         .detail("administrator", is_admin(&user))
+        .detail("email", mail_goes)
         .detail("others", others.len());
+    let event = pass.mark(event);
     held.audit.record(now, event).map_err(|e| text(&e))?;
     let lost: Vec<_> = others.iter().map(|u| u.username.clone()).collect();
     for user in others.into_iter().chain([user.clone()]) {
@@ -254,6 +269,13 @@ fn without_admin_roles(user: &User, roles: &[Role], now: u64) -> User {
     }
     after.revoke_access_tokens(now);
     after
+}
+
+/// Whether one of `roles`, which are those of the organisation, makes `user` an
+/// administrator.
+pub(crate) fn is_admin(user: &User, roles: &[Role], now: u64) -> bool {
+    let mut of_admins = roles.iter().filter(|r| rbac::is_for_admins(r));
+    of_admins.any(|r| user.has_role(r.id, now))
 }
 
 /// What the operator has to know besides the link.

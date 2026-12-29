@@ -440,4 +440,7 @@ impl Store for GuardedStore {
     async fn ping(&self) -> Result<(), StoreError> {
         self.inner.ping().await
     }
+    async fn others_here(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.others_here().await
+    }
 }

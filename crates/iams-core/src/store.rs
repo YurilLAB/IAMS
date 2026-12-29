@@ -404,4 +404,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError>;
     /// Cheap liveness check of the backend (for readiness probes).
     async fn ping(&self) -> Result<(), StoreError>;
+    /// Where other instances are that use this store at the moment, as far as it knows.
+    /// Only commands ask that.
+    async fn others_here(&self) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
 }

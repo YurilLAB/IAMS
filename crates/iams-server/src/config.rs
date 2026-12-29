@@ -10,6 +10,7 @@ use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
 use iams_crypto::agent::is_fingerprint;
 use iams_crypto::client_key::ClientKey;
+use iams_crypto::hash::sha256;
 use iams_crypto::locked::{MOST_KEYS, PublicHalf};
 use iams_oidc::authority::LONGEST_HOLD_SECS;
 use iams_oidc::defence::NewBrowserCode;
@@ -17,8 +18,10 @@ use iams_oidc::{LocalhostCodes, PasskeyPolicy, SignInAlerts};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::backup::hex;
 use crate::link::Peer;
 use crate::logout::at_known_port;
+use crate::operators::{self, Operators};
 use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::signing::SigningAgent;
 
@@ -46,6 +49,10 @@ pub struct Config {
     /// Backups. Without this section there are none.
     #[serde(default)]
     pub backup: Option<BackupConfig>,
+    /// Whose approval it takes to use commands that give power away. Without this section,
+    /// whoever is at the machine can use them.
+    #[serde(default, deserialize_with = "operators::from_settings")]
+    pub operators: Option<Operators>,
     /// Somebody who keeps a copy of the audit log on another machine. Without this section
     /// there is only the one here.
     #[serde(default)]
@@ -59,6 +66,9 @@ pub struct Config {
     /// What to tell the administrator about where the data is.
     #[serde(skip)]
     pub advice: Option<String>,
+    /// Of the whole file, as `sha256sum` prints it, to see whether it has changed.
+    #[serde(skip)]
+    pub fingerprint: String,
 }
 
 /// How to talk to the mail server.
@@ -919,7 +929,9 @@ impl Config {
             path: path.to_path_buf(),
             source,
         };
-        let mut cfg = Self::parse(&std::fs::read_to_string(path).map_err(failed)?)?;
+        let text = std::fs::read_to_string(path).map_err(failed)?;
+        let mut cfg = Self::parse(&text)?;
+        cfg.fingerprint = hex(&sha256(&text));
         cfg.find_data(path).map_err(failed)?;
         Ok(cfg)
     }
@@ -990,6 +1002,12 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+
+    /// Who approves commands, and whose recovery keys open the backups.
+    pub fn operators(&self) -> Option<Operators> {
+        let keys = self.backup.iter().flat_map(|b| &b.recovery_keys);
+        self.operators.clone().map(|all| all.with_recovery(keys))
     }
 
     /// Parsed `server.trusted_proxies`.

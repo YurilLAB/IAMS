@@ -1,9 +1,8 @@
 //! `iams` command-line entry point.
 
 use std::alloc::System;
-use std::collections::BTreeMap;
 use std::future::IntoFuture;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -14,21 +13,21 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::serve::ListenerExt;
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
-use iams_audit::{End, Event, Fit, Outcome, Outline};
+use iams_audit::{End, Fit, Outline};
 use iams_core::breached::{self, BreachedPasswords};
-use iams_core::model::Opening;
 use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
-use iams_core::{Clock, Store, SystemClock, validate};
+use iams_core::{Clock, SystemClock, validate};
 use iams_crypto::issued::Kind;
+use iams_crypto::locked::PublicHalf;
 use iams_crypto::{client_key, hash};
-use iams_oidc::authority::compared::{self, Difference, Finding, History};
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
-use iams_oidc::authority::{GuardedStore, Proof, Signed};
-use iams_oidc::defence::{ACCOUNT_ENABLED, NewBrowserCode};
+use iams_oidc::defence::NewBrowserCode;
 use iams_oidc::queue::NETWORKS;
+use iams_server::accept::{self, Accepted};
 use iams_server::anchor::Anchor;
-use iams_server::backup::{self, Backup, How, NewKey};
+use iams_server::ask;
+use iams_server::backup::{self, Backup, How, NewKey, Said};
 use iams_server::config::{
     Backend, BreachedPasswordsMode, Config, Isolation, SecurityConfig, parse_moment,
 };
@@ -42,19 +41,19 @@ use iams_server::hibp::{self, DownloadOptions};
 use iams_server::instances::{self, Exchange};
 use iams_server::isolation::{self, Outside};
 use iams_server::keystore::MasterKeyFrom;
-use iams_server::let_in::{self, Whom, find_account};
+use iams_server::let_in::{self, Whom};
 use iams_server::link::LinkKey;
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
 use iams_server::metrics::{self, Token};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
+use iams_server::operators::{self, Operators, Standing};
 use iams_server::others::Others;
-use iams_server::records::{self, Unsigned};
-use iams_server::runtime::{Found, Held, KeySettings, OF_ANOTHER_KEY, StartupError};
+use iams_server::plain::plain;
+use iams_server::runtime::{Found, Held, StartupError};
 use iams_server::sending::{self, Way};
 use iams_server::{
-    admin_router, bootstrap, collector, files, find, keystore, policies, router, runtime, stock,
-    takeback, when,
+    admin_router, collector, files, find, keystore, router, runtime, stock, takeback,
 };
 use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
@@ -223,6 +222,13 @@ enum Command {
         /// missing.
         #[arg(long)]
         accept: bool,
+        /// What an operator has sent back, if the command asks for their approval. Can be
+        /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+        /// Do it although other instances are using the same database.
+        #[arg(long)]
+        while_others_run: bool,
     },
     /// Let somebody sign in again whose account is disabled, or switched off
     /// because nobody used it. For the day when there is no administrator left
@@ -236,6 +242,10 @@ enum Command {
         tenant: Option<String>,
         /// Whose account.
         username: String,
+        /// What an operator has sent back, if the command asks for their approval. Can be
+        /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
     },
     /// Let somebody into their account who can't get in any more, for example the last
     /// administrator. Takes every password, passkey, app and recovery code from the account,
@@ -262,6 +272,10 @@ enum Command {
         nobody_else: bool,
         /// Whose account.
         username: String,
+        /// What an operator has sent back, if the command asks for their approval. Can be
+        /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
     },
     /// After a break-in: list what was done since then, and undo what may have been the
     /// intruder's. New roles, passkeys and other ways to sign in are taken away, accounts
@@ -291,6 +305,19 @@ enum Command {
         /// A copy of the audit log of another instance. Can be given several times.
         #[arg(long, value_name = "FILE")]
         log: Vec<PathBuf>,
+        /// What an operator has sent back, if the command asks for their approval. Can be
+        /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+        /// Do it although other instances are using the same database.
+        #[arg(long)]
+        while_others_run: bool,
+    },
+    /// People whose approval it takes to use commands that give power away, on computers of
+    /// their own.
+    Operator {
+        #[command(subcommand)]
+        command: OperatorCommand,
     },
     /// Look for secrets where they don't belong: in logs, backups, scripts,
     /// source code. Finds those of IAMS, API keys and tokens of well-known
@@ -337,12 +364,60 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum OperatorCommand {
+    /// Make a key for an operator, on their own computer: never on the machine that IAMS
+    /// runs on, which only needs the public half. That is printed. Asks for a passphrase,
+    /// which it takes from then on to use the key.
+    NewKey {
+        /// File to create for the key.
+        output: PathBuf,
+        /// Whoever has the file can use it. For one that goes into a password manager.
+        #[arg(long)]
+        no_passphrase: bool,
+    },
+    /// Show what somebody at the machine of IAMS wants to do, in plain words, and approve it
+    /// if you say yes. Run this on the operator's own computer.
+    Approve {
+        /// File with the operator's key, or - to type it in or pipe it from a password
+        /// manager.
+        #[arg(long)]
+        key: PathBuf,
+        /// What the command has printed there. Without it, it is read from stdin.
+        request: Option<String>,
+        /// Don't ask. Only for a program that shows somebody the request itself.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Whose approval it takes now, and what the configuration file says.
+    List {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+    },
+    /// Go by the operators in the configuration file from now on. Takes the approval of
+    /// those before them. Stop IAMS first.
+    Change {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// What an operator has sent back, if the command asks for their approval. Can be
+        /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum BackupCommand {
     /// Make a recovery key, which opens backups. Best on another machine than the one
     /// that IAMS runs on: that one needs only the public half, which is printed.
     NewKey {
         /// File to create for the key. Keep it away from IAMS and from the backups.
         output: PathBuf,
+        /// Ask for a passphrase, which it takes from then on to use the key. If all who know
+        /// it have forgotten it, the backups for this key are worth nothing.
+        #[arg(long)]
+        passphrase: bool,
     },
     /// Make a backup for the keys in `backup.recovery_keys`: accounts, roles,
     /// applications, keys, the audit log and the settings. The server can go on in the
@@ -372,7 +447,12 @@ enum BackupCommand {
         config: PathBuf,
         #[command(flatten)]
         backup: WhichBackup,
-        /// Go on although a later log says nothing about this backup.
+        /// The digest of the backup, from somewhere else: what `iams backup create` said, or
+        /// a mail from IAMS. Nobody can make a false backup that has it.
+        #[arg(long, value_name = "SHA256")]
+        digest: Option<String>,
+        /// Go on although nothing shows that this backup is a real one: a later log says
+        /// nothing about it, or there is no digest to compare it with.
         #[arg(long)]
         not_on_record: bool,
         /// Keep what is signed with the master key, although the log doesn't say that IAMS
@@ -391,6 +471,13 @@ enum BackupCommand {
         /// do; everybody else is to be invited.
         #[arg(long, requires = "new_master_key")]
         forget_passwords: bool,
+        /// Nobody was in the old machine, and only the key may have been seen by somebody.
+        #[arg(long, requires = "new_master_key", conflicts_with = "intruder_since")]
+        nobody_was_in: bool,
+        /// Go by the operators in the configuration file from now on, whoever they were
+        /// before.
+        #[arg(long)]
+        operators_anew: bool,
     },
 }
 
@@ -420,16 +507,8 @@ impl WhichBackup {
             let path = path.display().to_string();
             move |e: std::io::Error| format!("{path}: {e}")
         };
-        let mut key = Zeroizing::new(String::new());
-        if self.key == Path::new("-") {
-            eprintln!("Enter the recovery key and press Enter (input is read from stdin):");
-            let line = std::io::stdin().lock().read_line(&mut key);
-            line.map_err(|e| e.to_string())?;
-        } else {
-            let text = std::fs::read_to_string(&self.key).map_err(failed(&self.key))?;
-            key = Zeroizing::new(text);
-        }
-        let key = backup::read_key(&key)?;
+        let key = read_key_file(&self.key, "the recovery key")?;
+        let key = backup::read_key(&key, passphrase)?;
         let locked = std::fs::read(&self.file).map_err(failed(&self.file))?;
         let opened = Backup::open(&locked, &key);
         let mut opened = opened.map_err(|e| format!("{}: {e}", self.file.display()))?;
@@ -494,206 +573,6 @@ enum AuditCommand {
     },
 }
 
-/// `iams sign-records`
-async fn sign_records(cfg: &Config, accept: bool) -> Result<(), String> {
-    let settings = KeySettings::of_a_command(cfg, master_key(cfg)?);
-    let (held, _) = runtime::open_keys(settings).map_err(|e| e.to_string())?;
-    let store = runtime::open_store(cfg, None).await;
-    let store = store.map_err(|e| e.to_string())?;
-    let (unsigned, genuine) = Unsigned::find(store.as_ref(), &held.records)
-        .await
-        .map_err(|e| e.to_string())?;
-    let entries = bootstrap::entries(store.as_ref(), cfg).await;
-    let mut missing = entries.map_err(|e| e.to_string())?;
-    missing.retain(|(_, is_there)| !is_there);
-    let lost = lost(cfg, store.as_ref()).await?;
-    if unsigned.is_empty() && missing.is_empty() && lost.is_empty() {
-        println!("ok: IAMS has written every record in the store ({genuine})");
-        return if accept {
-            accept_policies(&held, store, cfg).await
-        } else {
-            Ok(())
-        };
-    }
-    let other_key = records::is_of_another_key(store.as_ref(), &held.records).await;
-    if other_key.map_err(|e| e.to_string())? {
-        eprintln!("note: {OF_ANOTHER_KEY}\n");
-    }
-    let zone = &runtime::time_zone(cfg);
-    for role in &unsigned.roles {
-        let permissions: Vec<_> = role.permissions.iter().map(ToString::to_string).collect();
-        println!("role         {:?}: {}", role.name, permissions.join(", "));
-    }
-    let names: BTreeMap<_, _> = {
-        let mut all = BTreeMap::new();
-        for tenant in store.list_tenants().await.map_err(|e| e.to_string())? {
-            let roles = store.list_roles(tenant.id).await;
-            for role in roles.map_err(|e| e.to_string())? {
-                all.insert(role.id, role.name);
-            }
-        }
-        all
-    };
-    for user in &unsigned.users {
-        let roles: Vec<_> = user.roles.iter().filter_map(|r| names.get(r)).collect();
-        println!(
-            "account      {:?}: e-mail {:?}, roles {roles:?}, {} passkey(s), created {}",
-            user.username,
-            user.email.as_deref().unwrap_or("-"),
-            user.mfa.passkeys.len(),
-            when::describe(user.created_at, zone),
-        );
-    }
-    for client in &unsigned.clients {
-        println!(
-            "application  {:?}: {:?}, sends people to {:?}",
-            client.client_id, client.name, client.redirect_uris
-        );
-    }
-    for (entry, _) in &missing {
-        println!("missing      {entry}");
-    }
-    for finding in lost.iter().take(MOST_LOST) {
-        let name = finding.name.as_deref().unwrap_or("?");
-        let last = finding.versions.last();
-        let last = last.map_or_else(|| "?".into(), |v| when::describe(v.at, zone));
-        let what = match finding.what {
-            Difference::Older => "older",
-            _ => "gone",
-        };
-        println!(
-            "{what:<12} {} {name:?} ({}), last changed {last}",
-            finding.kind,
-            finding.id.escape_debug()
-        );
-    }
-    if lost.len() > MOST_LOST {
-        println!("... and {} more", lost.len() - MOST_LOST);
-    }
-    if !accept {
-        if !unsigned.is_empty() {
-            println!(
-                "\nIAMS has not written {unsigned}, and ignores them. Nothing was changed. If \
-                 you know every one of them, run this again with --accept."
-            );
-        }
-        if !missing.is_empty() {
-            println!(
-                "\nThe configuration file has {} that the store doesn't have. With --accept, \
-                 they are created as they are in the file, with the passwords from there.",
-                missing.len()
-            );
-        }
-        if !lost.is_empty() {
-            println!(
-                "\nThe audit log has {} that the store doesn't have, or only an older version. If \
-                 you have taken them out yourself, or put back an older copy of the store, say so \
-                 with --accept. If not, somebody else can write to the store.",
-                lost.len(),
-            );
-            if lost.iter().any(|f| f.what == Difference::Older) {
-                println!(
-                    "The older versions count from the next start on, also without --accept: \
-                     passwords that were replaced and passkeys that were removed since then work \
-                     again. If somebody has broken in, they may know the old ones. What was \
-                     disabled, signed out or taken away stays so."
-                );
-            }
-            if cfg.storage.backend == Backend::Postgres {
-                println!(
-                    "Stop all instances that use this database first, not only the one on this \
-                     machine: the others still remember the later versions."
-                );
-            }
-        }
-        return Ok(());
-    }
-    // If this is interrupted, a start must not go on with it: by then, there may
-    // be more in the store.
-    let authority = held.authority.as_ref();
-    authority.nothing_to_sign().map_err(|e| e.to_string())?;
-    let (count, now) = (unsigned.to_string(), SystemClock.now());
-    if !unsigned.is_empty() {
-        let signed = runtime::sign_records(store.as_ref(), &held, unsigned, now).await;
-        signed.map_err(|e| e.to_string())?;
-    }
-    println!("\nok: signed {count}");
-    for event in compared::accepted(&lost) {
-        held.audit.record(now, event).map_err(|e| e.to_string())?;
-    }
-    if !missing.is_empty() {
-        let to = bootstrap::Target {
-            raw: store.as_ref(),
-            store: store.as_ref(),
-            authority,
-            audit: &held.audit,
-            again: true,
-        };
-        let created = bootstrap::apply(to, cfg, now).await;
-        created.map_err(|e| e.to_string())?;
-        println!("ok: created {}", missing.len());
-    }
-    accept_policies(&held, store, cfg).await?;
-    authority.open_for_business().map_err(|e| e.to_string())
-}
-
-/// The organisations in the store are those that the policies are meant for.
-async fn accept_policies(held: &Held, raw: Arc<dyn Store>, cfg: &Config) -> Result<(), String> {
-    let (records, audit) = (held.records.clone(), held.audit.clone());
-    let store = GuardedStore::new(raw, records, audit, Arc::new(SystemClock));
-    let done = policies::apply(&store, held.authority.as_ref(), cfg, true).await;
-    done.map(drop).map_err(|e| e.to_string())
-}
-
-/// Names that `iams sign-records` prints.
-const MOST_LOST: usize = 100;
-
-/// What the store should have, going by the audit log. That has been verified a moment
-/// ago, and nobody else can write to it.
-async fn lost(cfg: &Config, store: &dyn Store) -> Result<Vec<Finding>, String> {
-    let path = runtime::audit_path(&cfg.server.data_dir);
-    let (log, _) = iams_audit::read_jsonl(&path).map_err(|e| e.to_string())?;
-    let mut history = History::default();
-    history.add(&log);
-    let contents = records::everything(store).await;
-    let mut lost = history.compare(&contents.map_err(|e| e.to_string())?);
-    lost.retain(|f| f.what != Difference::NeverSeen);
-    Ok(lost)
-}
-
-/// `iams enable-account`
-async fn enable_account(cfg: &Config, tenant: Option<&str>, name: &str) -> Result<(), String> {
-    let text = |e: &dyn std::fmt::Display| e.to_string();
-    let username = validate::username(name).map_err(|e| text(&e))?;
-    let settings = KeySettings::of_a_command(cfg, master_key(cfg)?);
-    let (held, _) = runtime::open_keys(settings).map_err(|e| text(&e))?;
-    if held.signed != Signed::Completely {
-        return Err("start the server first: it still has to prepare the store".into());
-    }
-    let raw = runtime::open_store(cfg, None).await;
-    let (raw, clock) = (raw.map_err(|e| text(&e))?, Arc::new(SystemClock));
-    let store = GuardedStore::new(raw, held.records.clone(), held.audit.clone(), clock);
-    let (slug, user) = find_account(&store, tenant, &username).await?;
-    let (now, authority) = (SystemClock.now(), &held.authority);
-    let off_at = authority.switched_off_at(Box::new(user.clone()));
-    if user.is_active() && off_at.map_err(|e| text(&e))?.is_none_or(|at| now < at) {
-        println!("ok: {slug}/{username} is enabled already; nothing was changed");
-        return Ok(());
-    }
-    let mut enabled = user.clone();
-    Opening::Enable.apply(&mut enabled, now);
-    let signed = authority.change_user(Some(Box::new(user)), Box::new(enabled), Proof::Setup);
-    let user = signed.map_err(|e| text(&e))?;
-    let event = Event::new("system", ACCOUNT_ENABLED, Outcome::Success)
-        .tenant(user.tenant_id)
-        .target(user.id)
-        .detail("username", &username);
-    held.audit.record(now, event).map_err(|e| text(&e))?;
-    store.update_user(*user).await.map_err(|e| text(&e))?;
-    println!("ok: enabled {slug}/{username}");
-    Ok(())
-}
-
 /// `iams decoy accounts`
 async fn decoy_accounts(cfg: &Config) -> Result<(), String> {
     let decoys = Decoys::new(load_secrets(cfg)?.decoys);
@@ -705,7 +584,7 @@ async fn decoy_accounts(cfg: &Config) -> Result<(), String> {
         for user in users.map_err(|e| e.to_string())? {
             if decoys.is_account(user.id) {
                 found += 1;
-                println!("{}/{}  {}", tenant.slug, user.username, user.id);
+                show(&format!("{}/{}  {}", tenant.slug, user.username, user.id));
             }
         }
     }
@@ -733,7 +612,7 @@ fn main() -> ExitCode {
         .init();
     let result = run(Cli::parse(), protection);
     if let Err(e) = &result {
-        let _ = writeln!(std::io::stderr(), "error: {e}");
+        let _ = writeln!(std::io::stderr(), "error: {}", plain(e));
     }
     #[cfg(target_os = "linux")]
     iams_server::output::finish();
@@ -742,6 +621,11 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Something with names in it, which are other people's input.
+fn show(text: &str) {
+    println!("{}", plain(text));
 }
 
 fn load(config: &Path) -> Result<Config, String> {
@@ -851,25 +735,47 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::SignRecords { config, accept } => {
-            let cfg = load_for_data(&config)?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(sign_records(&cfg, accept))
-        }
-        Command::EnableAccount {
+        Command::SignRecords {
             config,
-            tenant,
-            username,
+            accept,
+            approval,
+            while_others_run,
         } => {
             let cfg = load_for_data(&config)?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
-                .block_on(enable_account(&cfg, tenant.as_deref(), &username))
+                .block_on(accept::sign_records(
+                    &cfg,
+                    master_key(&cfg)?,
+                    &Accepted {
+                        accept,
+                        approvals: approval,
+                        while_others_run,
+                    },
+                    &mut |line| show(&line),
+                ))
+        }
+        Command::EnableAccount {
+            config,
+            tenant,
+            username,
+            approval,
+        } => {
+            let cfg = load_for_data(&config)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(accept::enable_account(
+                    &cfg,
+                    master_key(&cfg)?,
+                    tenant.as_deref(),
+                    &username,
+                    &approval,
+                ))
+                .map(|said| show(&format!("ok: {said}")))
         }
         Command::LetIn {
             config,
@@ -879,6 +785,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             role,
             nobody_else,
             username,
+            approval,
         } => {
             let cfg = load_for_data(&config)?;
             let whom = Whom {
@@ -887,9 +794,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 email: no_email.then_some(None).or(email.map(Some)),
                 role,
                 nobody_else,
+                approvals: approval,
             };
             let let_in = block_on(let_in::let_in(&cfg, master_key(&cfg)?, &whom))?;
-            println!("ok: {}\n\n{}", let_in.link, let_in.says.trim_end());
+            show(&format!(
+                "ok: {}\n\n{}",
+                let_in.link,
+                let_in.says.trim_end()
+            ));
             Ok(())
         }
         Command::TakeBack {
@@ -899,23 +811,29 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             keep,
             keep_by,
             log,
+            approval,
+            while_others_run,
         } => {
             let cfg = load_for_data(&config)?;
             let wanted = takeback::Wanted {
                 since: intruder_since,
                 accept,
+                approvals: approval,
+                while_others_run,
                 keep: keep.into_iter().collect(),
                 keep_by: keep_by.into_iter().collect(),
                 logs: log,
             };
             let master_key = master_key(&cfg)?;
-            let mut say = |line: String| println!("{line}");
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
-                .block_on(takeback::run(&cfg, master_key, &wanted, &mut say))
+                .block_on(takeback::run(&cfg, master_key, &wanted, &mut |line| {
+                    show(&line);
+                }))
         }
+        Command::Operator { command } => run_operator(command),
         Command::FindSecrets { paths } => find_secrets(&paths),
         Command::CheckIsolation { config } => check_isolation(&config),
         Command::CheckHardware { config } => {
@@ -1004,6 +922,16 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 Some(e) => println!("attacks: reported to {}", e.security_contacts.join(", ")),
                 None => {}
             }
+            match cfg.operators() {
+                Some(operators) => println!(
+                    "commands that give power away: with the approval of {}",
+                    operators.describe()
+                ),
+                None => println!(
+                    "note: no [operators]; whoever can run commands as IAMS needs nobody's \
+                     approval to let somebody in or take changes back (see `iams operator --help`)"
+                ),
+            }
             if let Some(command) = &cfg.server.master_key_command {
                 println!("master key: printed by {}", command[0]);
             }
@@ -1074,7 +1002,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         Command::HashPassword => {
-            let password = read_secret_line()?;
+            let password =
+                ask::secret("Enter the password and press Enter (input is read from stdin)")?;
+            if password.is_empty() {
+                return Err("empty password".into());
+            }
             if let Err(problem) = PasswordPolicy::default().check(&password, "") {
                 eprintln!("warning: {problem}");
             }
@@ -1280,16 +1212,106 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             if let Some(note) = runtime::unfinished_records(&v) {
                 println!("{note}");
             }
+            let standing = Standing::of(&log);
+            if let Some(operators) = &standing.operators {
+                println!("operators: {}", operators.in_full());
+            }
+            let zone = runtime::time_zone(&cfg);
+            match standing.report(&log, &zone) {
+                Some(report) => Err(report),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn run_operator(command: OperatorCommand) -> Result<(), String> {
+    let (now, zone) = (SystemClock.now(), TimeZone::system());
+    match command {
+        OperatorCommand::NewKey {
+            output,
+            no_passphrase,
+        } => {
+            let passphrase = (!no_passphrase).then(ask::new_passphrase).transpose()?;
+            let passphrase = passphrase.as_ref().map(|p| p.as_str());
+            let public = operators::new_key(&output, passphrase)?;
+            println!(
+                "The operator key {} is in {}. Whoever has it{} can approve commands that give \
+                 power away: keep it on your own computer, or in a password manager, and never on \
+                 the machine that IAMS runs on.\n",
+                public.name(),
+                output.display(),
+                passphrase.map_or("", |_| " and the passphrase"),
+            );
+            println!(
+                "Put this in iams.toml, with the keys of the other operators:\n\n[operators]\n\
+                 keys = [\"{public}\"]\nneeded = 1"
+            );
+            Ok(())
+        }
+        OperatorCommand::Approve { key, request, yes } => {
+            let secret = read_key_file(&key, "your operator key")?;
+            let request = match request {
+                Some(request) => request,
+                None => ask::line("Paste the request and press Enter")?,
+            };
+            eprintln!("{}", operators::describe(&request, now, &zone)?);
+            if !yes {
+                let says = ask::line("Do you approve this? Type yes, and nothing else")?;
+                if says.trim() != "yes" {
+                    return Err("not approved".into());
+                }
+            }
+            // Until here, nobody could have done anything with the key.
+            let secret = operators::read_key(&secret, passphrase)?;
+            println!("{}", operators::approve(&request, &secret, now)?);
+            Ok(())
+        }
+        OperatorCommand::List { config } => {
+            let cfg = load_for_data(&config)?;
+            let secrets = load_secrets(&cfg)?;
+            let path = runtime::audit_path(&cfg.server.data_dir);
+            let (log, _) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let of =
+                |all: Option<&Operators>| all.map_or_else(|| "none".into(), Operators::in_full);
+            let standing = Standing::of(&log);
+            println!("on record:     {}", of(standing.operators.as_ref()));
+            println!("in the file:   {}", of(cfg.operators().as_ref()));
+            Ok(())
+        }
+        OperatorCommand::Change { config, approval } => {
+            let cfg = load_for_data(&config)?;
+            let said = operators::change(&cfg, master_key(&cfg)?, &approval)?;
+            show(&format!("ok: {said}"));
             Ok(())
         }
     }
 }
 
+/// The text of `file`, or what somebody types in if that is `-`.
+fn read_key_file(file: &Path, what: &str) -> Result<Zeroizing<String>, String> {
+    if file == Path::new("-") {
+        return ask::secret(&format!(
+            "Enter {what} and press Enter (it is read from stdin)"
+        ));
+    }
+    let text = std::fs::read_to_string(file);
+    text.map(Zeroizing::new)
+        .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// For a key that takes one.
+fn passphrase() -> Result<Zeroizing<String>, String> {
+    ask::secret("Enter the passphrase of the key and press Enter")
+}
+
 fn run_backup(command: BackupCommand) -> Result<(), String> {
     let now = SystemClock.now();
     match command {
-        BackupCommand::NewKey { output } => {
-            let public = backup::new_key(&output)?;
+        BackupCommand::NewKey { output, passphrase } => {
+            let passphrase = passphrase.then(ask::new_passphrase).transpose()?;
+            let public = backup::new_key(&output, passphrase.as_ref().map(|p| p.as_str()))?;
             println!(
                 "The recovery key {} is in {}. It opens every backup that is made for it: keep it \
                  away from the machine that IAMS runs on and from the backups, and keep a second \
@@ -1306,7 +1328,7 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
             let cfg = load_for_data(&config)?;
             let master_key = master_key(&cfg)?;
             let made = block_on(backup::make(&cfg, &master_key, settings, &to))?;
-            print!("{}", made.says);
+            show(made.says.trim_end());
             println!("made for:     {}", made.noted.to.join(", "));
             println!("digest:       {}", made.noted.digest);
             println!(
@@ -1322,10 +1344,8 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
             settings_to,
         } => {
             let opened = backup.open()?;
-            print!(
-                "{}",
-                opened.describe(backup.intruder_since, now, &TimeZone::system())
-            );
+            let says = opened.describe(backup.intruder_since, now, &TimeZone::system());
+            show(says.trim_end());
             if let Some(path) = settings_to {
                 let written = keystore::write_private(&path, opened.settings());
                 written.map_err(|e| e.to_string())?;
@@ -1337,25 +1357,27 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
         BackupCommand::Restore {
             config,
             backup,
+            digest,
             not_on_record,
             keep_unexplained,
             new_master_key,
             new_key_to,
             forget_passwords,
+            nobody_was_in,
+            operators_anew,
         } => {
             // Only the caller may be able to read these, not whom the data belongs to.
             let opened = backup.open()?;
             let cfg = load_for_data(&config)?;
             let zone = runtime::time_zone(&cfg);
-            println!("{}", opened.describe(backup.intruder_since, now, &zone));
-            if opened.is_unknown() && !not_on_record {
-                return Err(
-                    "nothing was restored: the log goes on after this backup, and says nothing \
-                     about it. Whoever was on the machine could have made a false one. If you \
-                     know where it comes from, run this again with --not-on-record"
-                        .into(),
-                );
-            }
+            show(&opened.describe(backup.intruder_since, now, &zone));
+            opened.is_what(&Said {
+                digest,
+                not_on_record,
+                new_master_key,
+                intruder_since: backup.intruder_since,
+                nobody_was_in,
+            })?;
             let since = backup.intruder_since;
             let kept = opened.unexplained_but_kept(since);
             if !kept.is_empty() && !keep_unexplained {
@@ -1378,10 +1400,20 @@ fn run_backup(command: BackupCommand) -> Result<(), String> {
                 intruder_since: since,
                 new_master_key: new,
                 forget_passwords,
+                operators_anew,
             };
             let said = block_on(backup::restore(&opened, &cfg, from, &how))?;
             println!("ok: restored. Nobody is signed in any more.");
-            print!("{said}");
+            show(said.trim_end());
+            let keys = cfg.backup.iter().flat_map(|b| &b.recovery_keys);
+            let keys: Vec<_> = keys.map(PublicHalf::name).collect();
+            if !keys.is_empty() {
+                println!(
+                    "Backups from now on can be opened with the recovery key(s) {}. Make sure that \
+                     each of them is yours.",
+                    keys.join(", ")
+                );
+            }
             Ok(())
         }
     }
@@ -1425,20 +1457,6 @@ fn download_list(output: &Path, opts: &DownloadOptions) -> Result<(), String> {
     })?;
     println!("ok: {passwords} passwords; set security.breached_passwords_file = {output:?}");
     Ok(())
-}
-
-fn read_secret_line() -> Result<String, String> {
-    eprintln!("Enter the password and press Enter (input is read from stdin):");
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    let line = line.trim_end_matches(['\r', '\n']).to_string();
-    if line.is_empty() {
-        return Err("empty password".into());
-    }
-    Ok(line)
 }
 
 /// Ctrl-C, or the signal service managers and containers send. Listens from the
@@ -1983,7 +2001,7 @@ async fn run_server(
                 anchor.pass_on(end, store, mailer, mail_every, now).await;
                 let ask = || p.authority.notices();
                 let new = stock::notices(ask, store, &&*p.authority).await;
-                if notices.pass_on(new, mailer, anchor.end()) {
+                if notices.pass_on(new, mailer, anchor.known()) {
                     anchor.was_mailed(now);
                 }
                 if p.watch.has_others() {

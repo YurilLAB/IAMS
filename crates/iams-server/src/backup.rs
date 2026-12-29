@@ -34,7 +34,8 @@ use zeroize::Zeroizing;
 
 use crate::config::{Backend, Config};
 use crate::keystore::{self, MasterKeyFrom, Secrets};
-use crate::{runtime, when};
+use crate::operators::Standing;
+use crate::{passphrase, runtime, when};
 
 mod rekey;
 mod restore;
@@ -146,7 +147,21 @@ pub async fn make(
     let read = read_log(&log, &secrets).map_err(|e| {
         format!("the audit log is broken ({e}); find out who has done that before you go on")
     });
-    let log_end = read?.1.end();
+    let (records, outline) = read?;
+    let log_end = outline.end();
+    if let Some(there) = Standing::of(&records).operators {
+        let others = keys.iter().filter(|key| !there.may_open_backups(key));
+        let others: Vec<_> = others.map(PublicHalf::name).collect();
+        if !others.is_empty() {
+            return Err(format!(
+                "no backup was made: the operators haven't approved the recovery key(s) {}, and \
+                 whoever has one of them could open it and would have everything, the master key as \
+                 well. If they are yours, use `iams operator change`. If not, somebody has got at \
+                 the configuration file",
+                others.join(", ")
+            ));
+        }
+    }
 
     let store = serde_json::to_vec(&contents).map_err(|e| e.to_string())?;
     let mut parts = vec![
@@ -337,6 +352,8 @@ pub struct Backup {
     longer: Vec<Record>,
     /// Logs of other instances.
     others: Vec<Vec<Record>>,
+    /// Names of the recovery keys that open it.
+    made_for: Vec<String>,
 }
 
 impl Backup {
@@ -399,6 +416,7 @@ impl Backup {
             files,
             settings,
             longer: Vec::new(),
+            made_for: locked::made_for(locked),
             others: Vec::new(),
         })
     }
@@ -485,6 +503,68 @@ impl Backup {
     /// Whether a log that goes on after this backup says nothing about it.
     pub fn is_unknown(&self) -> bool {
         self.longer.len() > self.log.len() && !self.is_on_record()
+    }
+
+    /// Whether it is what whoever restores it thinks it is, and they have thought of
+    /// everything. The error says what is missing.
+    pub fn is_what(&self, said: &Said) -> Result<(), String> {
+        let digest = said.digest.as_deref().map(|digest| {
+            let digest = digest.trim().to_ascii_lowercase();
+            digest
+                .strip_prefix("sha256:")
+                .unwrap_or(&digest)
+                .to_string()
+        });
+        if let Some(digest) = digest {
+            if digest != self.digest {
+                return Err(format!(
+                    "nothing was restored: this backup has another digest, {}. Somebody may have \
+                     put it in the place of the real one",
+                    self.digest
+                ));
+            }
+        } else if !said.not_on_record {
+            if self.is_unknown() {
+                return Err(
+                    "nothing was restored: the log goes on after this backup, and says nothing \
+                     about it. Whoever was on the machine could have made a false one. If you \
+                     know where it comes from, run this again with --not-on-record"
+                        .into(),
+                );
+            }
+            // Whoever has got hold of the master key can write a log that says anything.
+            let was_in = said.new_master_key || said.intruder_since.is_some();
+            if was_in || !self.is_on_record() {
+                return Err(format!(
+                    "nothing was restored: nothing here shows that this is the real backup. The \
+                     public half of a recovery key is enough to make one that looks like yours, \
+                     with an account of somebody else in it{}. This one has the digest\n\n    \
+                     {}\n\nCompare it with what `iams backup create` said when you made it, or with \
+                     a mail from IAMS{}. If it is the same, run this again with --digest and what \
+                     you have found there. If there is nothing to compare it with, and you know \
+                     where the file was all the time, use --not-on-record instead",
+                    match was_in {
+                        true => ", and the master key for a log that vouches for it",
+                        false => "",
+                    },
+                    self.digest,
+                    match was_in {
+                        true => " from before the break-in",
+                        false => "",
+                    },
+                ));
+            }
+        }
+        if said.new_master_key && said.intruder_since.is_none() && !said.nobody_was_in {
+            return Err(
+                "nothing was restored: a new master key alone doesn't take back what an intruder \
+                 has done. Say with --intruder-since from when on somebody else may have been in, \
+                 earlier rather than later. If nobody was, and the key was only seen by somebody, \
+                 say --nobody-was-in"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// What is signed with the master key, although the log doesn't say that IAMS has done
@@ -866,15 +946,33 @@ fn age(secs: u64) -> String {
     format!("{n} {unit}")
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What whoever restores a backup says about it.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    /// Its digest, from somewhere else.
+    pub digest: Option<String>,
+    /// They know where it comes from, although nothing here says so.
+    pub not_on_record: bool,
+    /// It gets a new master key.
+    pub new_master_key: bool,
+    /// Since when somebody else may have been in.
+    pub intruder_since: Option<u64>,
+    /// Never.
+    pub nobody_was_in: bool,
+}
+
 /// Make a recovery key. The secret half goes into a new file, and the public half is
-/// for the configuration.
-pub fn new_key(output: &Path) -> Result<PublicHalf, String> {
+/// for the configuration. The file takes the passphrase to be read, if there is one.
+pub fn new_key(output: &Path, passphrase: Option<&str>) -> Result<PublicHalf, String> {
     let key = RecoveryKey::generate();
-    let public = key.public();
+    let (public, mut secret) = (key.public(), key.to_text());
+    if let Some(passphrase) = passphrase {
+        secret = Zeroizing::new(passphrase::lock(&secret, passphrase)?);
+    }
     let text = Zeroizing::new(format!(
         "# A recovery key of IAMS: opens every backup that was made for it, and whoever has\n\
          # both has everything. Keep it away from the machine that IAMS runs on, and away\n\
@@ -884,16 +982,18 @@ pub fn new_key(output: &Path) -> Result<PublicHalf, String> {
          # Public half: {public}\n\
          {}\n",
         public.name(),
-        *key.to_text(),
+        *secret,
     ));
     keystore::write_private(output, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(public)
 }
 
-/// Read such a file. The secret half alone is enough, if somebody has typed it in.
-pub fn read_key(text: &str) -> Result<RecoveryKey, String> {
-    let mut lines = text.lines().map(str::trim);
-    let line = lines.find(|l| !l.is_empty() && !l.starts_with('#'));
-    line.and_then(RecoveryKey::from_text)
+/// Read such a file. The secret half alone is enough, if somebody has typed it in. `ask`
+/// for the passphrase if it takes one.
+pub fn read_key(
+    text: &str,
+    ask: impl FnOnce() -> Result<Zeroizing<String>, String>,
+) -> Result<RecoveryKey, String> {
+    RecoveryKey::from_text(&passphrase::read(text, ask)?)
         .ok_or_else(|| "this is not a recovery key, or it has a mistake in it".into())
 }

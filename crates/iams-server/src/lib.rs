@@ -3,8 +3,10 @@
 //! The binary (`iams`) lives in `main.rs`; everything here is a library so it
 //! can be embedded and tested without a network socket.
 
+pub mod accept;
 pub mod anchor;
 pub mod app;
+pub mod ask;
 pub mod backup;
 pub mod bootstrap;
 pub mod checks;
@@ -34,8 +36,11 @@ pub mod logout;
 pub mod mail;
 pub mod metrics;
 pub mod notices;
+pub mod operators;
 pub mod others;
 pub mod output;
+pub mod passphrase;
+pub mod plain;
 pub mod policies;
 pub mod porter;
 pub mod records;

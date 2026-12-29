@@ -9,7 +9,7 @@
 //!
 //! The process that sends the mail does this. The server has no part in it.
 
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::time::Duration;
 
 use iams_audit::End;
@@ -22,20 +22,38 @@ const LOG_EVERY_SECS: u64 = 60 * 60;
 /// Nobody waits any longer for a store that doesn't answer.
 const KEPT_WITHIN: Duration = Duration::from_secs(5);
 
+/// What an intruder can't change any more once somebody else has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    /// Where the audit log ended.
+    pub end: End,
+    /// The digest of the last backup.
+    pub backup: Option<String>,
+}
+
 /// How somebody can check it.
-pub fn how_to_check(end: &End) -> String {
-    format!(
+pub fn how_to_check(known: &Known) -> String {
+    let Known { end, backup } = known;
+    let mut says = format!(
         "The audit log had {} records when this was written. If you ever want to know whether \
          somebody has cut it off since, run this on the server:\n\
          iams audit verify --end {end}\n",
         end.records()
-    )
+    );
+    if let Some(digest) = backup {
+        let _ = write!(
+            says,
+            "\nIf you ever have to restore the last backup, this shows that it is the real one:\n\
+             iams backup restore --digest {digest}\n"
+        );
+    }
+    says
 }
 
 /// What the others know.
 #[derive(Debug, Default)]
 pub struct Anchor {
-    now: Option<End>,
+    now: Option<Known>,
     kept: Option<End>,
     logged: Option<(End, u64)>,
     /// When there was mail with it.
@@ -45,9 +63,9 @@ pub struct Anchor {
 }
 
 impl Anchor {
-    /// Where the log ended a moment ago.
-    pub fn end(&self) -> Option<End> {
-        self.now
+    /// Where the log ended a moment ago, and the last backup.
+    pub fn known(&self) -> Option<Known> {
+        self.now.clone()
     }
 
     /// The security contacts have just been told.
@@ -69,6 +87,7 @@ impl Anchor {
             end,
             sealed,
             mailed_at,
+            backup,
         } = match end {
             Ok(Some(end)) => end,
             Ok(None) => return,
@@ -77,7 +96,8 @@ impl Anchor {
                 return;
             }
         };
-        self.now = Some(end);
+        let known = Known { end, backup };
+        self.now = Some(known.clone());
         if self.kept != Some(end) {
             let log = end.log();
             let keep = store.keep_audit_end(&log, &sealed, now);
@@ -111,9 +131,32 @@ impl Anchor {
                  reach you, and where its audit log ended. Whoever takes over the server could \
                  remove what they did from the log, but not from your mail.\n\n{}",
                 mailer.issuer(),
-                how_to_check(&end),
+                how_to_check(&known),
             );
             mailer.tell_contacts(&subject, &text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever restores a backup needs something to compare it with that has left the
+    /// machine before anybody was in.
+    #[test]
+    fn the_digest_of_the_last_backup_goes_with_it() {
+        let end: End = "4e7f7ba943fa1c45:20:69817cd8ad3e57c04eee21f5384caae4"
+            .parse()
+            .unwrap();
+        let says = |backup: Option<&str>| {
+            let backup = backup.map(String::from);
+            how_to_check(&Known { end, backup })
+        };
+        let end = format!("iams audit verify --end {end}\n");
+        assert!(says(None).contains(&end) && !says(None).contains("--digest"));
+        let both = says(Some("58f148b3"));
+        assert!(both.contains(&end), "{both}");
+        assert!(both.contains("iams backup restore --digest 58f148b3\n"));
     }
 }

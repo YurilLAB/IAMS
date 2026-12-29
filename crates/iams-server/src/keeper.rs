@@ -45,11 +45,12 @@ use iams_oidc::authority::{
 };
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, ALARM_OPEN,
-    APPLICATION_ACCESS, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
-    AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED,
-    BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, LET_IN,
-    LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_AS_SHOWN, POLICY_REFUSED,
-    RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
+    APPLICATION_ACCESS, APPROVED, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS,
+    AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE,
+    BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED,
+    FRONT_GONE, FRONT_REFUSED, LET_IN, LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING,
+    NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED,
+    RECORDS_GONE, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
     TAKEN_BACK,
 };
 use parking_lot::{Condvar, Mutex};
@@ -102,7 +103,7 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 38] = [
+const NOT_FOR_THE_SERVER: [&str; 43] = [
     ACCOUNT_ENABLED,
     "system.stop",
     FRONT_CONNECTED,
@@ -114,6 +115,11 @@ const NOT_FOR_THE_SERVER: [&str; 38] = [
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
     LET_IN,
+    APPROVED,
+    NOT_APPROVED,
+    OPERATORS_DIFFER,
+    OPERATORS_SET,
+    SETTINGS_CHANGED,
     LONG_SILENCE,
     MASTER_KEY_REPLACED,
     RECORDS_FOUND,
@@ -229,6 +235,7 @@ pub(crate) struct Started {
     retired: Vec<Value>,
     records: Value,
     signed: Signed,
+    has_operators: bool,
     gaps: Vec<String>,
 }
 
@@ -241,6 +248,7 @@ impl Started {
             retired: held.keys.retired().iter().map(jwk).collect(),
             records: jwk(&held.records),
             signed: held.signed,
+            has_operators: held.has_operators,
             gaps: Vec::new(),
         }
     }
@@ -624,6 +632,7 @@ impl Client {
             authority: Arc::new(self.clone()),
             audit: Arc::new(AuditLog::held_elsewhere(Box::new(self.clone()))),
             signed: started.signed,
+            has_operators: started.has_operators,
         })
     }
 
@@ -1396,6 +1405,7 @@ pub(crate) fn beside_a_porter(settings: KeySettings) -> (Reporter, Arc<LocalAuth
         keys: keeper.held.keys.clone(),
         records: keeper.held.records.clone(),
         signed: keeper.held.signed,
+        has_operators: keeper.held.has_operators,
         audit: keeper.held.audit.clone(),
         authority: authority.clone(),
     };
@@ -1444,6 +1454,8 @@ mod tests {
                 at_once: NonZeroUsize::MIN,
             },
             collector: None,
+            operators: None,
+            fingerprint: String::new(),
         }
     }
 
@@ -1488,10 +1500,13 @@ mod tests {
             let failed = k.answer(Question::Record(event(Outcome::Failure)));
             assert!(matches!(failed, Answer::Recorded(_)), "{action}");
         }
-        for action in [
+        let nobody_elses = [
             "account.browser_confirmed",
             "account.browser_swapped",
             "decoy.used",
+            "front.connected",
+            "front.gone",
+            "front.refused",
             "policy.refused",
             "provisioning.administrator_left",
             "provisioning.elsewhere",
@@ -1499,10 +1514,9 @@ mod tests {
             "record.signed_elsewhere",
             "request.not_as_shown",
             "session.overused",
-            "system.account_enabled",
-            "system.backup_made",
-            "system.backup_restored",
             "session.refused",
+            "system.account_enabled",
+            "system.approved",
             "system.audit_log_cut",
             "system.audit_log_differs",
             "system.audit_log_not_outside",
@@ -1513,23 +1527,27 @@ mod tests {
             "system.backup_restored",
             "system.collector_changed",
             "system.keeper_alarm_elsewhere",
+            "system.keeper_alarm_open",
             "system.let_in",
             "system.long_silence",
             "system.master_key_replaced",
-            "system.keeper_alarm_open",
             "system.messages_missing",
+            "system.not_approved",
+            "system.operators_differ",
+            "system.operators_set",
             "system.record_outdated",
             "system.records_found",
             "system.records_gone",
+            "system.settings_changed",
             "system.signing_agent_lost",
+            "system.stop",
             "system.store_accepted",
             "system.store_older",
-            "system.stop",
-            "front.connected",
-            "front.gone",
-            "front.refused",
             "system.taken_back",
-        ] {
+        ];
+        let is_tried = |action: &&str| nobody_elses.contains(action);
+        assert!(NOT_FOR_THE_SERVER.iter().all(is_tried));
+        for action in nobody_elses {
             for outcome in [Outcome::Success, Outcome::Denied, Outcome::Failure] {
                 let (k, dir) = keeper();
                 let made_up = Event::new("system", action, outcome);

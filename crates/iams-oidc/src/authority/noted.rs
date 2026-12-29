@@ -68,6 +68,8 @@ pub struct Noted {
     begun: Vec<u8>,
     /// Those that are in the log.
     on_record: HashSet<String>,
+    /// The last one of them.
+    last: Option<String>,
     reminder: Reminder,
 }
 
@@ -105,6 +107,7 @@ impl Noted {
             match &*record.action {
                 BACKUP_MADE => {
                     self.on_record.extend(record.target.clone());
+                    self.last.clone_from(&record.target);
                     self.reminder.last = self.reminder.last.max(Some(record.ts));
                 }
                 BACKUP_OVERDUE => self.reminder.since = record.ts,
@@ -156,8 +159,14 @@ impl Noted {
 
     /// The log has it now.
     pub(super) fn is_on_record(&mut self, digest: String, now: u64) {
+        self.last = Some(digest.clone());
         self.on_record.insert(digest);
         self.reminder.last = Some(now);
+    }
+
+    /// The digest of the last one that is in the log.
+    pub(super) fn last(&self) -> Option<String> {
+        self.last.clone()
     }
 }
 
@@ -234,6 +243,8 @@ mod tests {
             .collect();
         let mut noted = Noted::new(File::open(&path).unwrap());
         noted.learn_from(&recorded);
+        // People get to hear the digest of the latest one.
+        assert_eq!(noted.last(), Some(made(5).digest));
         let mut found = Vec::new();
         for _ in 0..10 {
             for (digest, _) in noted.new_ones(&key).unwrap() {
@@ -242,6 +253,7 @@ mod tests {
             }
         }
         assert_eq!(found, [made(3).digest]);
+        assert_eq!(noted.last(), Some(made(3).digest));
     }
 
     #[test]

@@ -185,6 +185,13 @@ argon2_parallelism = 1
 # Say so if there was none for this many days. 0 means never.
 # remind_after_days = 8
 
+# People on other computers who have to approve commands that give power away, such as
+# `iams let-in`, and every change of the recovery keys above. See "Commands that need the
+# approval of somebody elsewhere" in the README. `iams operator new-key FILE` prints this.
+# [operators]
+# keys = ["iams_operator_...", "iams_operator_..."]
+# needed = 1
+
 # Sends every record of the audit log to another machine, where nobody can change it who
 # takes over this one. See "Keep the audit log where an intruder can't reach it" in the README.
 # [audit_collector]

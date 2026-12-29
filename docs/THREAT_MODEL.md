@@ -76,6 +76,14 @@ This document lists what IAMS defends against, how, and what it currently does
 | Making a false backup with a copied master key, where everything fits together | Every backup is in the audit log with its digest. A copy of the log that has left the machine shows that this one isn't, and `iams backup restore` then refuses it | yes |
 | Having an old backup restored, to bring back an account or a role that was taken away | With a later log, all of that is taken away again. The command says how old the backup is, and the `security_contacts` get mail | yes (also with the real program) |
 | Signing an account, a role or an application with a copied master key, with a date from long ago | The log has a fingerprint of everything that was signed. `iams backup check` names what isn't in there, `restore` only brings it back if it is told to, and `--intruder-since` switches it off or leaves it out. The log also says when the store had it for the first time | yes (with a copied key) |
+| Using `iams let-in`, `take-back`, `sign-records` or `enable-account` on the machine, or getting somebody there to do it | With `[operators]`, each of them takes the signature of people on other computers, for exactly this command, account, installation and day, and once. The request says in plain words what it is about. A server that was taken over can't start any of them, with or without operators | yes (every option changed, too few, the wrong ones, used twice, for something else, too old) |
+| Copying the key of an operator from their computer, or finding a recovery key | The key of an operator takes a passphrase, unless they don't want one, and a recovery key can: Argon2id with 256 MiB, four times. The terminal doesn't show it | yes (also with a real terminal) |
+| Getting around these commands with the master key and a program of one's own | Nobody can make the signature. The next start finds that it is missing: an alarm, mail, no new rights for four hours, and `iams audit verify` names it from then on | yes (with the real keys) |
+| Naming oneself an operator in the configuration file, or taking the operators out of it | Those in the audit log count until they have approved others. The `security_contacts` get mail | yes |
+| Adding a recovery key of one's own to the configuration file, to read every backup from then on, also after a new beginning | `iams backup create` makes none for a key that the operators haven't approved. `restore` says who can open the next backups, and which keys are new | yes |
+| Adding an account, a role, an application or a system that says who works there to the configuration file | With operators, it waits for their approval. Any other change of the file is told to the `security_contacts` | yes |
+| Getting somebody to restore a backup that isn't theirs: anybody can make one who knows a public key | `restore` takes the digest from elsewhere, or a later log that knows of the backup. If somebody was in, such a log isn't enough, because it takes only the master key to write one | yes |
+| Removing the file that says that the store is signed, so that planted records get a signature at the next start | The audit log says it as well, and counts | yes (also with the real program) |
 | Coming back with a backup that was made after they had broken in | With `--intruder-since`, accounts that were signed since are switched off, and roles and applications left out, also those that the log can't explain | yes |
 | Keeping a copy of the master key for later, when the machine is long replaced | `iams backup restore --new-master-key` seals and signs everything anew. Accounts, tokens, cookies, links and decoys that are made with the old key count for nothing. Passwords that were typed while they were there go as well | yes (with a copied key, also with the real program) |
 | Changing an account at one instance in the very moment in which it is disabled at another, so that one of the two changes gets lost | The store takes one of them. The key keeper of the other instance knows which version its own change was made from, and adds that change to the version in the store instead of putting its own version over it | yes (also with two real servers) |
@@ -578,6 +586,22 @@ Tracked in the roadmap:
   the administrators at work could do as well is not noticed by the key keeper. What it signs for them is in the
   audit log and goes to the `security_contacts` if it makes somebody an administrator.
   `admin_require_approval` and applications with a key (DPoP) are what helps against that.
+- **Operators don't stop somebody who is root and has the master key.** That person doesn't need our commands, and can do with a
+  program of their own what these do. The operators are there so that it doesn't stay hidden, and so that everybody else
+  gets nowhere: somebody with a shell but without the key, a colleague with `sudo` for one command, a caller who talks an
+  administrator into something. An intruder with everything can also stop IAMS from starting again, or cut off
+  its mail; then the [collector](../README.md#keep-the-audit-log-where-an-intruder-cant-reach-it) shows it. Whoever can
+  choose which configuration file a command reads can have it start any program (`master_key_command`), so don't give
+  anybody `sudo` for `iams` with options of their choice.
+- **Operators see what the machine shows them.** If somebody has taken it over, the request is true, but the reason that
+  they are told may not be. Long lists are cut off in a request, and the approval counts for all of it.
+  Limits, policies and mail addresses in the configuration file take no approval: there is only a mail that the
+  file has changed. The first operators are believed as they are found in the file.
+- **Without operators, whoever can start commands as IAMS can use all of them.** The `security_contacts` hear of it at
+  the next start.
+- **A recovery key opens everything.** Whoever has one and gets a backup has the master key, all accounts, and can
+  name other operators where they restore it. Keep it offline, and away from the backups. A passphrase
+  (`iams backup new-key --passphrase`) helps against somebody who finds it, and not against somebody who sees it typed.
 - **Taking back goes by the audit log.** `iams take-back` is no help if the key keeper itself was taken over,
   or somebody was root there. It can't bring back what was there before, such as an old
   address or a password, and says nothing about what somebody has only read. An account that
@@ -661,8 +685,8 @@ Tracked in the roadmap:
   somebody else knew it. The command lists them. Without a later log, disabled accounts come back as well.
   Copy the log away more often than the store.
 - **A backup has the same master key** as the machine that it is from, so if somebody was root there, it takes
-  `--new-master-key`. IAMS can't know that. Nor does it notice false backups without a copy of the log from
-  elsewhere.
+  `--new-master-key`. IAMS can't know that. Whether a backup is a real one shows only in its digest or a copy of the log
+  from elsewhere; with `--not-on-record`, IAMS takes your word for it.
 - **A new master key doesn't make anybody forget.** Whoever had the old one and the store can still guess
   passwords, as fast as their computers can, and knows the seeds of authenticator apps. `--forget-passwords` helps
   against that, and costs everybody without a passkey an invitation. Which passwords were typed in front of an

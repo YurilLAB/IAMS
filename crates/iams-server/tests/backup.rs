@@ -4,11 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
-use iams_audit::{Event, Outcome, Record};
+use iams_audit::{AuditLog, Event, MemorySink, Outcome, Record};
 use iams_core::model::{
     Card, ClientKind, KnownDevice, LastUse, Passkey, PreviousPassword, Role, Tenant,
     TotpEnrollment, User, UserStatus,
@@ -17,6 +19,7 @@ use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::{Clock, Contents, RoleId, SystemClock, TenantId};
 use iams_crypto::issued::{self, Kind};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
+use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{SigningKey, b64, hash, jwt, random};
 use iams_oidc::alert::Visitor;
 use iams_oidc::authority::compared::{self, History};
@@ -25,13 +28,16 @@ use iams_oidc::authority::records::{self, is_genuine};
 use iams_oidc::authority::{Caller, Passwords, Proof, Refusal, Shown, Typed, Which};
 use iams_oidc::invite::Accepted;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
+use iams_server::accept;
 use iams_server::backup::{self, Backup, How, Made, NewKey, portable_store};
-use iams_server::config::Config;
+use iams_server::config::{Config, ProvisioningSeed};
 use iams_server::isolation::Outside;
 use iams_server::keystore::{self, MasterKeyFrom, Secrets};
 use iams_server::let_in::{self, LINK_TTL_SECS, LetIn, SETTLES_WITHIN_SECS, Whom};
+use iams_server::operators::{self, Operators, Standing};
 use iams_server::runtime::{self, Held, KeySettings, RESTORING};
 use iams_server::stock;
+use iams_server::takeback::{self, Wanted};
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
@@ -61,8 +67,15 @@ impl Drop for Machine {
             return;
         };
         let url = std::env::var("IAMS_TEST_DATABASE_URL").unwrap();
+        // If a test fails in the middle of something, its connection still holds a lock, and
+        // nothing closes that connection while this waits.
+        let close = format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE application_name LIKE 'iams/{schema}/%'"
+        );
         let drop = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
-        let psql = Command::new("psql").args(["-Xqc", &drop, &url]).output();
+        let both = ["-Xqc", &close, "-c", &drop, &url];
+        let psql = Command::new("psql").args(both).output();
         assert!(psql.is_ok_and(|p| p.status.success()));
     }
 }
@@ -252,6 +265,27 @@ impl Machine {
 
     fn store_file(&self) -> PathBuf {
         self.data().join("store/store.json")
+    }
+
+    /// As if an earlier version had written everything, or somebody else.
+    fn take_the_signatures(&self) {
+        let text = fs::read(self.store_file()).unwrap();
+        let mut store: Value = serde_json::from_slice(&text).unwrap();
+        for part in ["users", "roles", "clients"] {
+            for record in store[part].as_object_mut().unwrap().values_mut() {
+                record["card"] = json!({"serial": 0, "signature": ""});
+            }
+        }
+        fs::write(self.store_file(), store.to_string()).unwrap();
+    }
+
+    /// Whether accounts have one: all of them, or none.
+    async fn has_signatures(&self) -> bool {
+        let users = self.contents().await.users;
+        let signed = users.iter().filter(|u| !u.card.signature.is_empty());
+        let signed = signed.count();
+        assert!([0, users.len()].contains(&signed), "{signed}");
+        signed > 0
     }
 
     /// Somebody who can write to the store takes an account out of it.
@@ -780,7 +814,10 @@ async fn an_intruder_does_not_come_back_with_it() {
             assert!(!found, "{name} in {says}");
         }
         let new = site.machine();
-        assert_eq!(new.restore_since(&backup, since).await.unwrap(), "");
+        let says = new.restore_since(&backup, since).await.unwrap();
+        // This is the first backup, so the recovery keys may be the intruder's as well.
+        assert!(says.starts_with("Nothing here shows"), "{says}");
+        assert_eq!(says.lines().count(), 1, "{says}");
         new.start().await;
         let now = new.contents().await;
         assert_eq!(
@@ -915,7 +952,7 @@ async fn what_nobody_can_explain_only_comes_back_on_request() {
     let forged = old.backup_to(&old.path("forged")).await.unwrap();
     let key = old.path("key");
     fs::write(&key, &*site.keys[0].to_text()).unwrap();
-    let restore = |made: &Made, args: &[&str]| {
+    let run = |made: &Made, args: &[&str]| {
         let new = site.machine();
         let settings = new.path("iams.toml");
         fs::write(&settings, &new.settings).unwrap();
@@ -927,6 +964,10 @@ async fn what_nobody_can_explain_only_comes_back_on_request() {
         assert_eq!(done.status.success(), new.data().exists(), "{says}");
         (done.status.success(), says)
     };
+    let restore =
+        |made: &Made, args: &[&str]| run(made, &[args, &["--digest", &made.noted.digest]].concat());
+    let (is_done, says) = run(&first, &[]);
+    assert!(!is_done && says.contains("--digest"), "{says}");
     let (is_done, says) = restore(&first, &[]);
     assert!(is_done, "{says}");
     let (is_done, says) = restore(&forged, &[]);
@@ -942,7 +983,8 @@ async fn what_nobody_can_explain_only_comes_back_on_request() {
     let (is_done, says) = restore(&forged, &["--intruder-since", since]);
     assert!(is_done, "{says}");
     // A new master key doesn't make it any better.
-    let (is_done, says) = restore(&forged, &["--new-master-key"]);
+    let args = ["--new-master-key", "--nobody-was-in"];
+    let (is_done, says) = restore(&forged, &args);
     assert!(!is_done && says.contains("--keep-unexplained"), "{says}");
 
     // The same with a backup that a later log doesn't have.
@@ -954,13 +996,30 @@ async fn what_nobody_can_explain_only_comes_back_on_request() {
         packed.about["made_at"] = json!(5);
         let path = old.path("false.backup");
         fs::write(&path, packed.lock(&site.keys[0].public())).unwrap();
-        Made { path, ..first }
+        Made {
+            path,
+            says: String::new(),
+            noted: first.noted.clone(),
+        }
     };
     let log = ["--log", log.to_str().unwrap()];
-    let (is_done, says) = restore(&other, &log);
+    let (is_done, says) = run(&other, &log);
     assert!(!is_done && says.contains("says nothing about it"), "{says}");
-    let (is_done, says) = restore(&other, &[&log[..], &["--not-on-record"]].concat());
+    let (is_done, says) = run(&other, &[&log[..], &["--not-on-record"]].concat());
     assert!(is_done, "{says}");
+    // The log vouches for this one. If somebody was in, they may have written it.
+    let (is_done, says) = run(&first, &log);
+    assert!(is_done, "{says}");
+    for was_in in [
+        ["--new-master-key", "--nobody-was-in"],
+        ["--intruder-since", since],
+    ] {
+        let (is_done, says) = run(&first, &[&log[..], &was_in].concat());
+        assert!(!is_done && says.contains("before the break-in"), "{says}");
+    }
+    // Whatever else somebody says, this isn't the one that they have written down.
+    let (is_done, says) = restore(&other, &[&log[..], &["--not-on-record"]].concat());
+    assert!(!is_done && says.contains("has another digest"), "{says}");
 }
 
 /// The command does what its options say.
@@ -979,6 +1038,7 @@ async fn the_command_makes_a_new_master_key() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
         command.args(["backup", "restore", "-c"]).arg(settings);
         command.arg(&made.path).arg("--key").arg(&key).args(args);
+        command.args(["--digest", &made.noted.digest]);
         let done = command.output().unwrap();
         let says = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
         (done.status.success(), says, new)
@@ -989,12 +1049,22 @@ async fn the_command_makes_a_new_master_key() {
         assert!(!new.data().exists());
     }
     let (is_done, says, new) = restore(&["--new-master-key"]);
+    assert!(!is_done && says.contains("--intruder-since"), "{says}");
+    assert!(!new.data().exists());
+    let (is_done, says, new) = restore(&["--new-master-key", "--nobody-was-in"]);
     assert!(is_done && says.contains("Passwords are the same"), "{says}");
     assert_ne!(new.secrets().0, old.secrets().0);
     let alice = of(&new.contents().await, "alice").clone();
     assert!(alice.password_hash.is_some());
 
-    let to = ["--new-master-key", "--new-key-to", new_key];
+    let since = ["--intruder-since", "2100-01-01T00:00:00Z"];
+    let to = [
+        "--new-master-key",
+        "--new-key-to",
+        new_key,
+        since[0],
+        since[1],
+    ];
     let (is_done, says, new) = restore(&[&to[..], &["--forget-passwords"]].concat());
     assert!(is_done && says.contains(new_key), "{says}");
     assert!(!says.contains(fs::read_to_string(new_key).unwrap().trim()));
@@ -1415,22 +1485,26 @@ async fn it_goes_on_after_an_interruption() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let new = site.machine();
-            let stuck = new.data().join("signing");
-            fs::create_dir_all(&stuck).unwrap();
-            fs::write(stuck.join("old.json"), "{}").unwrap();
-            fs::write(new.data().join(RESTORING), &text).unwrap();
-            let allow = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode));
-            allow(0o500).unwrap();
-            if fs::write(stuck.join("x"), "").is_ok() {
-                eprintln!("note: skipped in part, nothing can be in the way of root");
-            } else {
+            // What is in the backup as well, and what isn't.
+            for name in ["signing", "left"] {
+                let new = site.machine();
+                let stuck = new.data().join(name);
+                fs::create_dir_all(&stuck).unwrap();
+                fs::write(stuck.join("old.json"), "{}").unwrap();
+                fs::write(new.data().join(RESTORING), &text).unwrap();
+                let allow = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode));
+                allow(0o500).unwrap();
+                if fs::write(stuck.join("x"), "").is_ok() {
+                    eprintln!("note: skipped in part, nothing can be in the way of root");
+                    break;
+                }
                 let error = new.restore(&backup).await.unwrap_err();
-                assert!(error.contains("signing"), "{error}");
+                assert!(error.contains(name), "{error}");
                 half(&new);
                 assert!(new.contents().await.is_empty());
                 allow(0o700).unwrap();
                 new.restore(&backup).await.unwrap();
+                assert!(!stuck.join("old.json").exists());
                 assert_eq!(new.start().await, ["system.backup_restored"]);
             }
         }
@@ -1563,30 +1637,143 @@ async fn a_backup_is_private_and_whole() {
     assert_eq!(files(), 1);
 }
 
+/// Somebody may be looking over their shoulder, and terminals keep what was on them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_does_not_show_the_passphrase() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{LocalModes, tcgetattr};
+    use std::fs::File;
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let words = "three words that nobody guesses";
+    for (name, again) in [
+        ("ann.key", words),
+        ("ben.key", "three words that nobody knows"),
+    ] {
+        let theirs = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&theirs).unwrap();
+        unlockpt(&theirs).unwrap();
+        let path = ptsname(&theirs, Vec::new()).unwrap();
+        let mut end = File::options();
+        let end = end.read(true).write(true);
+        let end = end.open(path.to_str().unwrap()).unwrap();
+        let shows = || tcgetattr(&end).unwrap().local_modes;
+        let shows = || shows().contains(LocalModes::ECHO);
+        assert!(shows());
+        let key = dir.path().join(name);
+        let mut running = Command::new(env!("CARGO_BIN_EXE_iams"));
+        running.args(["operator", "new-key"]).arg(&key);
+        running.stdin(end.try_clone().unwrap());
+        running.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut running = running.spawn().unwrap();
+        let (mut theirs, mut asks) = (File::from(theirs), running.stderr.take().unwrap());
+        let mut until = |text: &str| {
+            let mut said = Vec::new();
+            while !said.ends_with(text.as_bytes()) {
+                let mut byte = [0];
+                asks.read_exact(&mut byte).unwrap();
+                said.push(byte[0]);
+            }
+        };
+        until("press Enter:\n");
+        assert!(!shows());
+        theirs.write_all(format!("{words}\n").as_bytes()).unwrap();
+        until("again:\n");
+        theirs.write_all(format!("{again}\n").as_bytes()).unwrap();
+        assert_eq!(running.wait().unwrap().success(), again == words);
+        assert_eq!(key.exists(), again == words, "a mistake in typing it");
+        assert!(shows(), "it is as it was");
+        // Something to end with, as nothing else may come.
+        (&end).write_all(b"end").unwrap();
+        let mut shown = Vec::new();
+        while !shown.ends_with(b"end") {
+            let mut some = [0; 100];
+            let count = theirs.read(&mut some).unwrap();
+            shown.extend(&some[..count]);
+        }
+        assert_eq!(String::from_utf8(shown).unwrap().trim(), "end");
+    }
+}
+
+/// A recovery key can take a passphrase as well, and then the commands ask for it.
+#[tokio::test]
+async fn a_recovery_key_with_a_passphrase() {
+    let mut site = Site::new();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let iams = |args: &[&str], stdin: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        command.args(args).stdin(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut running = command.spawn().unwrap();
+        // It may have ended already.
+        let _ = running.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let done = running.wait_with_output().unwrap();
+        let says = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
+        (done.status.success(), says)
+    };
+    let words = "three words that nobody guesses\n";
+    let path = key.to_str().unwrap();
+    let (ok, says) = iams(&["backup", "new-key", "--passphrase", path], words);
+    assert!(ok && !says.contains("three words"), "{says}");
+    let text = fs::read_to_string(&key).unwrap();
+    let opened = backup::read_key(&text, || Ok(words.trim().to_string().into()));
+    site.keys[0] = opened.unwrap();
+
+    let old = site.running().await;
+    let made = old.backup().await;
+    let check = [
+        "backup",
+        "check",
+        "--key",
+        path,
+        made.path.to_str().unwrap(),
+    ];
+    for wrong in ["", "something else\n"] {
+        let (ok, says) = iams(&check, wrong);
+        assert!(!ok && says.contains("passphrase is wrong"), "{says}");
+    }
+    let (ok, says) = iams(&check, words);
+    assert!(ok && says.contains("ok: the backup is whole"), "{says}");
+}
+
 /// People write recovery keys down and type them in.
 #[test]
 fn recovery_keys_are_read_from_files_and_from_paper() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key");
-    let public = backup::new_key(&path).unwrap();
+    let public = backup::new_key(&path, None).unwrap();
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains(&public.to_string()) && text.contains(&public.name()));
-    assert_eq!(backup::read_key(&text).unwrap().public(), public);
+    let nobody = || panic!("asked for nothing");
+    let read = |text: &str| backup::read_key(text, nobody).map(|key| key.public());
+    assert_eq!(read(&text).unwrap(), public);
     let secret = text
         .lines()
         .find(|l| l.starts_with(Kind::RecoveryKey.prefix()));
     let secret = secret.unwrap();
     assert!(issued::carried(secret).is_some());
     let typed = format!("  {secret}\r\n");
-    assert_eq!(backup::read_key(&typed).unwrap().public(), public);
+    assert_eq!(read(&typed).unwrap(), public);
     let mut wrong = secret.to_string();
     let last = wrong.pop().unwrap();
     wrong.push(if last == 'a' { 'b' } else { 'a' });
     for text in ["", "# nothing", &public.to_string(), &wrong] {
-        backup::read_key(text).unwrap_err();
+        read(text).unwrap_err();
     }
-    backup::new_key(&path).unwrap_err();
+    backup::new_key(&path, None).unwrap_err();
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+    // Whoever finds this one has nothing yet.
+    let (path, words) = (dir.path().join("locked"), "three words that nobody guesses");
+    let public = backup::new_key(&path, Some(words)).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(Kind::RecoveryKey.prefix()), "{text}");
+    let with = |words: &str| backup::read_key(&text, || Ok(words.to_string().into()));
+    assert_eq!(with(words).unwrap().public(), public);
+    with("something else").unwrap_err();
 
     // Only public halves belong into the settings.
     let parse = |keys: &str| {
@@ -1669,6 +1856,27 @@ async fn an_account_that_is_gone_is_missed() {
             assert_eq!(new.start().await, ["system.records_gone"]);
         }
     }
+}
+
+/// With a new master key there is a new audit log, which knows nothing of an account that
+/// was gone before. It doesn't come back from the settings, with the password from there.
+#[tokio::test]
+async fn an_account_that_was_gone_does_not_come_back_with_a_new_key() {
+    let site = Site::new();
+    let old = site.running().await;
+    old.take_out("bob");
+    let backup = site.open(&old.backup().await);
+    let new = site.machine();
+    new.restore_anew(&backup, How::default()).await.unwrap();
+    let records = new.records();
+    let mut restored = records
+        .iter()
+        .filter(|r| r.action == "system.backup_restored");
+    assert_eq!(restored.next().unwrap().details["master_key"], "new");
+    new.start().await;
+    let there = new.contents().await;
+    assert!(there.users.iter().any(|u| u.username == "alice"));
+    assert!(!there.users.iter().any(|u| u.username == "bob"));
 }
 
 /// What was made or changed after a backup isn't in the store when it is restored. The
@@ -2622,4 +2830,809 @@ async fn nobody_is_let_in_to_a_decoy() {
             .find(|u| u.id == user.id),
         Some(&user)
     );
+}
+
+/// Two people whose approval it takes, and somebody who would like to be one of them.
+struct People {
+    keys: [OperatorSecret; 3],
+}
+
+impl People {
+    fn new() -> Self {
+        Self {
+            keys: [(); 3].map(|()| OperatorSecret::generate()),
+        }
+    }
+
+    /// The first two, of whom one is enough.
+    fn operators(&self) -> Operators {
+        self.these(&[0, 1])
+    }
+
+    fn these(&self, which: &[usize]) -> Operators {
+        let keys = which.iter().map(|n| self.keys[*n].public()).collect();
+        Operators::new(keys, 1).unwrap()
+    }
+
+    /// What this one sends back to whoever has got this answer from a command.
+    fn approve(&self, who: usize, refused: &str) -> Vec<String> {
+        assert!(refused.contains("nothing was changed"), "{refused}");
+        let (request, now) = (the_request(refused), SystemClock.now());
+        vec![operators::approve(request, &self.keys[who], now).unwrap()]
+    }
+}
+
+/// What a command asks the operators to approve.
+fn the_request(refused: &str) -> &str {
+    let mut words = refused.split_whitespace();
+    let request = words.find(|w| w.starts_with("iams_request_"));
+    request.unwrap_or_else(|| panic!("no request: {refused}"))
+}
+
+/// How they see it.
+fn as_shown(refused: &str) -> String {
+    operators::describe(the_request(refused), SystemClock.now(), &TimeZone::UTC).unwrap()
+}
+
+impl Machine {
+    /// One that has run with these operators. Nobody has done anything without them yet.
+    async fn ruled_by(site: &Site, people: &People) -> Self {
+        let mut machine = site.running().await;
+        machine.cfg.operators = Some(people.operators());
+        let heard = machine.start().await;
+        assert!(heard.contains(&"system.operators_set".into()), "{heard:?}");
+        machine
+    }
+
+    async fn sign_records(&self, approvals: Vec<String>) -> Result<String, String> {
+        let mut says = String::new();
+        let said = accept::Accepted {
+            accept: true,
+            approvals,
+            while_others_run: false,
+        };
+        let mut say = |line: String| says += &(line + "\n");
+        accept::sign_records(&self.cfg, FOLDER, &said, &mut say).await?;
+        Ok(says)
+    }
+
+    async fn take_back(&self, since: u64, approvals: Vec<String>) -> Result<(), String> {
+        let wanted = Wanted {
+            since,
+            accept: true,
+            approvals,
+            ..Wanted::default()
+        };
+        takeback::run(&self.cfg, FOLDER, &wanted, &mut drop).await
+    }
+
+    async fn enable(&self, name: &str, approvals: &[String]) -> Result<String, String> {
+        accept::enable_account(&self.cfg, FOLDER, None, name, approvals).await
+    }
+
+    /// What was done without the operators, going by the audit log.
+    fn unapproved(&self) -> usize {
+        Standing::of(&self.records()).unapproved.len()
+    }
+}
+
+/// Somebody has got at the machine, with everything on it. The commands are of no use to
+/// them.
+#[tokio::test]
+async fn whoever_is_at_the_machine_needs_the_operators() {
+    for site in Site::each() {
+        let people = People::new();
+        let there = Machine::ruled_by(&site, &people).await;
+        there
+            .change("carol", |u| u.status = UserStatus::Disabled)
+            .await;
+        there
+            .change("alice", |u| u.status = UserStatus::Disabled)
+            .await;
+        let of_alice = there.enable("alice", &[]).await.unwrap_err();
+        assert!(as_shown(&of_alice).contains("It is an administrator"));
+        let approved = people.approve(0, &of_alice);
+        there.enable("alice", &approved).await.unwrap();
+        there.hire("eve").await;
+        let (before, records) = (there.contents().await, there.records());
+        let email = || Whom {
+            email: Some(None),
+            ..Whom::default()
+        };
+        let with = |approvals: &[String]| Whom {
+            approvals: approvals.to_vec(),
+            ..email()
+        };
+
+        // Not without an approval, and not with one of their own.
+        let let_in = there.let_in("alice", email()).await.unwrap_err();
+        let enable = there.enable("carol", &[]).await.unwrap_err();
+        let take_back = there.take_back(1, vec![]).await.unwrap_err();
+        let sign = there.sign_records(vec![]).await.unwrap_err();
+        for refused in [&let_in, &enable, &take_back, &sign] {
+            assert!(refused.contains("takes the approval of 1 of"), "{refused}");
+        }
+        let own = |refused| people.approve(2, refused);
+        let refused = [
+            there.let_in("alice", with(&own(&let_in))).await.map(drop),
+            there.enable("carol", &own(&enable)).await.map(drop),
+            there.take_back(1, own(&take_back)).await,
+            there.sign_records(own(&sign)).await.map(drop),
+        ];
+        for refused in refused {
+            assert!(refused.unwrap_err().contains("is no operator here"));
+        }
+        // Nor with one for something else.
+        let for_enable = people.approve(0, &enable);
+        let refused = there.let_in("alice", with(&for_enable)).await;
+        assert!(refused.unwrap_err().contains("`iams enable-account`"));
+        // Nor with more than they have seen.
+        let for_this = || with(&people.approve(0, &let_in));
+        let role = Some("reader".to_string());
+        let email = Some(Some("eve@evil.example".to_string()));
+        for (whom, what) in [
+            (Whom { role, ..for_this() }, "(role)"),
+            (
+                Whom {
+                    nobody_else: true,
+                    ..for_this()
+                },
+                "(nobody_else)",
+            ),
+            (
+                Whom {
+                    email,
+                    ..for_this()
+                },
+                "(email)",
+            ),
+        ] {
+            let refused = there.let_in("alice", whom).await.unwrap_err();
+            assert!(refused.contains(what), "{refused}");
+        }
+        assert_eq!(there.contents().await.users, before.users);
+        assert_eq!(there.records(), records);
+
+        // With the approval of either of them, but only once.
+        let approved = people.approve(0, &let_in);
+        there.let_in("alice", with(&approved)).await.unwrap();
+        let again = there.let_in("alice", with(&approved)).await.unwrap_err();
+        assert!(again.contains("used already"), "{again}");
+        there
+            .enable("carol", &people.approve(1, &enable))
+            .await
+            .unwrap();
+        let approved = people.approve(1, &sign);
+        there.sign_records(approved.clone()).await.unwrap();
+        let again = there.sign_records(approved).await.unwrap_err();
+        assert!(again.contains("used already"), "{again}");
+        // They see who is an administrator, and what somebody wants to leave as it is.
+        assert!(as_shown(&enable).contains("It is no administrator"));
+        assert!(!as_shown(&take_back).contains("kept  "));
+        for (keep, keep_by, line) in [
+            (vec!["eve"], vec![], "kept         eve"),
+            (vec![], vec!["alice"], "kept, by     alice"),
+        ] {
+            let but = Wanted {
+                since: 1,
+                accept: true,
+                keep: keep.into_iter().map(String::from).collect(),
+                keep_by: keep_by.into_iter().map(String::from).collect(),
+                ..Wanted::default()
+            };
+            let refused = takeback::run(&there.cfg, FOLDER, &but, &mut drop).await;
+            let seen = as_shown(&refused.unwrap_err());
+            assert!(seen.contains(line), "{seen}");
+        }
+        // Something has happened since, so that isn't what they have seen.
+        let refused = there.take_back(1, people.approve(0, &take_back)).await;
+        assert!(refused.unwrap_err().contains("something has changed"));
+        // Also if the list looks the same.
+        let ask = there.take_back(1, vec![]).await.unwrap_err();
+        let address = Some("eve@evil.example".to_string());
+        there.change("eve", |u| u.email = address).await;
+        let again = there.take_back(1, vec![]).await.unwrap_err();
+        // The first line has the time.
+        let list =
+            |refused: &str| as_shown(refused).split_off(as_shown(refused).find('\n').unwrap());
+        assert_eq!(list(&ask), list(&again));
+        let refused = there.take_back(1, people.approve(0, &ask)).await;
+        assert!(refused.unwrap_err().contains("something has changed"));
+        let ask = there.take_back(1, vec![]).await.unwrap_err();
+        there.take_back(1, people.approve(0, &ask)).await.unwrap();
+        assert_eq!(there.unapproved(), 0);
+        let heard = there.start().await;
+        for action in [
+            "system.let_in",
+            "system.account_enabled",
+            "system.taken_back",
+        ] {
+            assert!(heard.contains(&action.into()), "{action}: {heard:?}");
+        }
+        assert!(!heard.contains(&"system.not_approved".into()), "{heard:?}");
+    }
+}
+
+/// The audit log says who the operators are. Without it, nobody would have to be asked.
+#[tokio::test]
+async fn nobody_gets_around_the_operators_by_removing_the_log() {
+    for site in Site::each() {
+        let people = People::new();
+        let mut there = Machine::ruled_by(&site, &people).await;
+        there
+            .change("carol", |u| u.status = UserStatus::Disabled)
+            .await;
+        let before = there.contents().await;
+        fs::remove_file(there.data().join("audit.jsonl")).unwrap();
+        let whom = Whom {
+            email: Some(None),
+            ..Whom::default()
+        };
+        let refused = [
+            there.let_in("alice", whom).await.map(drop),
+            there.enable("carol", &[]).await.map(drop),
+            there.take_back(1, vec![]).await,
+            there.sign_records(vec![]).await.map(drop),
+        ];
+        for refused in refused {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("there is no audit log here"), "{refused}");
+        }
+        assert_eq!(there.contents().await.users, before.users);
+        // Whoever has a log of their own begin instead is noticed.
+        there.cfg.operators = None;
+        let heard = there.start().await;
+        assert!(heard.contains(&"system.audit_log_cut".into()), "{heard:?}");
+        assert!(!there.start().await.contains(&"system.audit_log_cut".into()));
+    }
+}
+
+/// With a copy of the master key and a program of their own, they can do what the command
+/// does. But everybody hears of it.
+#[tokio::test]
+async fn whoever_goes_around_the_operators_sets_off_an_alarm() {
+    let site = Site::new();
+    let people = People::new();
+    let mut there = Machine::ruled_by(&site, &people).await;
+    let operators = there.cfg.operators.take();
+    {
+        let held = there.open();
+        let event = Event::new("system", "system.let_in", Outcome::Success);
+        held.audit.record(SystemClock.now(), event).unwrap();
+    }
+    there.cfg.operators = operators;
+    let heard = there.start().await;
+    assert!(heard.contains(&"system.not_approved".into()), "{heard:?}");
+    let out = there.command(&["audit", "verify"]);
+    assert!(out.contains("used without the operators"), "{out}");
+    assert!(out.contains("iams let-in"), "{out}");
+    // Told once, but it stays in the log.
+    let heard = there.start().await;
+    assert!(!heard.contains(&"system.not_approved".into()), "{heard:?}");
+    assert_eq!(there.unapproved(), 1);
+}
+
+/// Whoever can change the configuration file and wait for the next start is no
+/// administrator either.
+#[tokio::test]
+async fn what_is_new_in_the_configuration_file_waits_for_the_operators() {
+    // They have named themselves, or taken the operators out.
+    let both = |is_named| Site::each().into_iter().map(move |site| (site, is_named));
+    for (site, is_named) in [true, false].into_iter().flat_map(both) {
+        let people = People::new();
+        let mut there = Machine::ruled_by(&site, &people).await;
+        let mut eve = there.cfg.tenants[0].users[0].clone();
+        eve.username = "eve".into();
+        let source = ProvisioningSeed {
+            name: "evil-hr".into(),
+            token_hash: hash::fingerprint("x"),
+            expires: "2100-01-01".into(),
+            email_domains: vec!["*".into()],
+            networks: vec![],
+            most_disabled_per_hour: 1000,
+            change_addresses: true,
+        };
+        let own = Operators::new(vec![people.keys[2].public()], 1).unwrap();
+        there.cfg.tenants[0].users.push(eve);
+        there.cfg.tenants[0].provisioning.push(source);
+        there.cfg.operators = is_named.then_some(own);
+        let heard = there.start().await;
+        assert!(
+            heard.contains(&"system.operators_differ".into()),
+            "{heard:?}"
+        );
+        assert_eq!(names(&there.contents().await), EVERYBODY);
+        assert_eq!(there.count("system.not_added"), 2);
+
+        // It is all in the list that the operators get to see.
+        let ask = there.sign_records(vec![]).await.unwrap_err();
+        let shown = as_shown(&ask);
+        for part in [
+            "missing      account acme/eve",
+            "new          system acme/evil-hr",
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
+        assert!(there.sign_records(people.approve(2, &ask)).await.is_err());
+        assert_eq!(names(&there.contents().await), EVERYBODY);
+        let says = there.sign_records(people.approve(1, &ask)).await.unwrap();
+        assert!(says.contains("ok: created 2"), "{says}");
+        assert!(names(&there.contents().await).contains(&"eve"));
+        there.start().await;
+        assert_eq!(there.count("system.not_added"), 2);
+        assert_eq!(there.unapproved(), 0);
+        // The same system, but somebody else has the token.
+        there.cfg.tenants[0].provisioning[0].token_hash = hash::fingerprint("y");
+        there.start().await;
+        assert_eq!(there.count("system.not_added"), 3);
+    }
+}
+
+/// The console gets a code for whoever signs in there. So nobody can say that it is on
+/// their own machine now.
+#[tokio::test]
+async fn the_console_stays_where_the_operators_have_seen_it() {
+    let site = Site::new();
+    let people = People::new();
+    let mut there = site.machine();
+    let mut console = there.cfg.tenants[0].clients[0].clone();
+    console.client_id = iams_server::console::client_id("acme");
+    let id = console.client_id.clone();
+    let of_console = async |there: &Machine| {
+        let all = there.contents().await.clients;
+        let console = all.into_iter().find(|c| c.client_id == id);
+        console.unwrap().redirect_uris
+    };
+    there.cfg.tenants[0].clients.push(console);
+    there.cfg.operators = Some(people.operators());
+    there.start().await;
+    let before = of_console(&there).await;
+    assert_eq!(before.len(), 1);
+
+    let evil = vec!["https://evil.example/cb".to_string()];
+    there.cfg.tenants[0].clients[1].redirect_uris = evil.clone();
+    there.start().await;
+    assert_eq!(there.count("system.not_added"), 1);
+    assert_eq!(of_console(&there).await, before);
+    let ask = there.sign_records(vec![]).await.unwrap_err();
+    let shown = as_shown(&ask);
+    let line = "new          console of acme at https://evil.example/cb";
+    assert!(shown.contains(line), "{shown}");
+    there.sign_records(people.approve(0, &ask)).await.unwrap();
+    assert_eq!(of_console(&there).await, evil);
+    // Nowhere is always safe.
+    there.cfg.tenants[0].clients.pop();
+    there.start().await;
+    assert_eq!(there.count("system.not_added"), 1);
+    assert!(of_console(&there).await.is_empty());
+}
+
+/// Not everything about a record fits into the list, such as the password. It counts all
+/// the same.
+#[tokio::test]
+async fn nobody_changes_a_record_after_the_operators_have_seen_it() {
+    let site = Site::new();
+    let people = People::new();
+    let there = Machine::ruled_by(&site, &people).await;
+    let change = |what: &str, to: Value| {
+        let text = fs::read(there.store_file()).unwrap();
+        let mut store: Value = serde_json::from_slice(&text).unwrap();
+        let mut users = store["users"].as_object_mut().unwrap().values_mut();
+        let carol = users.find(|u| u["username"] == "carol").unwrap();
+        let before = std::mem::replace(&mut carol[what], to);
+        fs::write(there.store_file(), store.to_string()).unwrap();
+        before
+    };
+    change("card", json!({"serial": 0, "signature": ""}));
+    let ask = there.sign_records(vec![]).await.unwrap_err();
+    assert!(as_shown(&ask).contains("account      \"carol\""));
+    let approved = people.approve(0, &ask);
+    let before = change("password_hash", json!(hasher().hash("evil").unwrap()));
+    let refused = there.sign_records(approved.clone()).await.unwrap_err();
+    assert!(refused.contains("something has changed"), "{refused}");
+    change("password_hash", before);
+    let says = there.sign_records(approved).await.unwrap();
+    assert!(says.contains("ok: signed 1 account"), "{says}");
+    assert_eq!(there.unapproved(), 0);
+}
+
+/// A file says that everything in the store is signed. Without it, IAMS would take what is
+/// there for the work of an earlier version, and sign it.
+#[tokio::test]
+async fn nobody_gets_records_signed_by_removing_a_file() {
+    for (has_operators, is_cut) in [(false, false), (true, false), (false, true), (true, true)] {
+        let site = Site::new();
+        let mut there = site.machine();
+        there.cfg.operators = has_operators.then(|| People::new().operators());
+        there.start().await;
+        fs::remove_file(there.data().join("records.signed")).unwrap();
+        if is_cut {
+            // The log says so as well, but not from before the first start.
+            let log = there.records();
+            let start = log.iter().position(|r| r.action == "system.start");
+            let log = fs::read_to_string(there.data().join("audit.jsonl")).unwrap();
+            let left = log.split_inclusive('\n').take(start.unwrap());
+            let left = left.collect::<String>();
+            assert!(!left.is_empty());
+            fs::write(there.data().join("audit.jsonl"), left).unwrap();
+        }
+        there.take_the_signatures();
+        let _ = there.try_start().await;
+        assert_eq!(there.count("system.records_signed"), 0);
+        assert!(!there.has_signatures().await, "{has_operators} {is_cut}");
+    }
+}
+
+/// The first start of this version signs what an earlier one has left. If it is interrupted
+/// and there are operators by then, it is for them to say what the rest is.
+#[tokio::test]
+async fn an_interrupted_update_waits_for_the_operators() {
+    for has_operators in [false, true] {
+        let site = Site::new();
+        let mut there = site.running().await;
+        let operators = People::new().operators();
+        let sink = Arc::new(MemorySink::default());
+        let log = AuditLog::new(there.secrets().1.audit_key, Box::new(sink.clone()), None);
+        log.record(1, Event::new("system", "system.start", Outcome::Success))
+            .unwrap();
+        if has_operators {
+            log.record(2, operators.event("the configuration file"))
+                .unwrap();
+            there.cfg.operators = Some(operators);
+        }
+        let lines = sink.records().into_iter();
+        let lines = lines.map(|r| serde_json::to_string(&r).unwrap() + "\n");
+        let lines = lines.collect::<String>();
+        fs::write(there.data().join("audit.jsonl"), lines).unwrap();
+        fs::remove_file(there.data().join("records.signed")).unwrap();
+        there.take_the_signatures();
+        there.start().await;
+        assert_eq!(there.has_signatures().await, !has_operators);
+    }
+}
+
+/// Somebody restores a backup on a machine whose settings an intruder has written, or
+/// from a machine where one has named themselves.
+#[tokio::test]
+async fn a_backup_doesnt_bring_other_operators() {
+    let site = Site::new();
+    let people = People::new();
+    let old = Machine::ruled_by(&site, &people).await;
+    let made = old.backup().await;
+    let backup = site.open(&made);
+    let since = SystemClock.now() + 100;
+    // Later, the intruder has written to the log.
+    {
+        let held = old.open();
+        let restored = Event::new("system", "system.backup_restored", Outcome::Success);
+        held.audit.record(since, restored).unwrap();
+        let theirs = operators::set_by_restore(&people.these(&[2]));
+        held.audit.record(since, theirs).unwrap();
+    }
+    let mut later = site.open(&made);
+    later.add_log(&old.log()).unwrap();
+    let standing = |m: &Machine| Standing::of(&m.records()).operators;
+    assert_eq!(standing(&old), Some(people.these(&[2])));
+    let mut other_key = site.machine().cfg.clone();
+    let theirs = other_key.backup.as_mut().unwrap();
+    theirs.recovery_keys.push(RecoveryKey::generate().public());
+    other_key.operators = Some(people.operators());
+
+    for new_master_key in [false, true] {
+        let how = How {
+            intruder_since: Some(since),
+            new_master_key: new_master_key.then_some(NewKey::InDataFolder),
+            ..How::default()
+        };
+        for (backup, theirs) in [(&backup, None), (&later, Some(people.these(&[2])))] {
+            let ours = site.machine().cfg.backup.clone();
+            for (operators, keys) in [
+                (None, &ours),
+                (Some(people.these(&[2])), &ours),
+                // They could open every backup from now on.
+                (other_key.operators.clone(), &other_key.backup),
+            ] {
+                let mut new = site.machine();
+                (new.cfg.operators, new.cfg.backup) = (operators, keys.clone());
+                let refused = backup::restore(backup, &new.cfg, FOLDER, &how).await;
+                let refused = refused.unwrap_err();
+                assert!(
+                    refused.contains("the operators of this installation"),
+                    "{refused}"
+                );
+                assert!(!new.data().exists());
+            }
+            let mut new = site.machine();
+            new.cfg.operators = Some(people.operators());
+            backup::restore(backup, &new.cfg, FOLDER, &how)
+                .await
+                .unwrap();
+            assert_eq!(standing(&new), new.cfg.operators(), "{theirs:?}");
+            new.start().await;
+            assert_eq!(standing(&new), new.cfg.operators());
+            assert!(new.let_in("alice", Whom::default()).await.is_err());
+
+            // All of them have lost their keys. Whoever has the recovery key can say so,
+            // but not that nobody is needed any more.
+            let anew = How {
+                operators_anew: true,
+                ..how.clone()
+            };
+            let mut new = site.machine();
+            let refused = backup::restore(backup, &new.cfg, FOLDER, &anew).await;
+            assert!(refused.unwrap_err().contains("Name some under [operators]"));
+            new.cfg.operators = Some(people.these(&[2]));
+            backup::restore(backup, &new.cfg, FOLDER, &anew)
+                .await
+                .unwrap();
+            assert_eq!(standing(&new), new.cfg.operators());
+            assert_eq!(new.unapproved(), 0);
+        }
+    }
+}
+
+/// Whoever adds a recovery key of their own to the configuration file would be able to open
+/// every backup from then on, and the master key is in there.
+#[tokio::test]
+async fn whoever_adds_a_recovery_key_needs_the_operators() {
+    let site = Site::new();
+    let people = People::new();
+    let mut there = Machine::ruled_by(&site, &people).await;
+    there.backup().await;
+    let theirs = RecoveryKey::generate();
+    let names = |cfg: &Config| {
+        let keys = cfg.backup.as_ref().unwrap().recovery_keys.iter();
+        keys.map(|key| key.name()).collect::<Vec<_>>()
+    };
+    let own = names(&there.cfg);
+    let mut cfg = there.cfg.clone();
+    let keys = &mut cfg.backup.as_mut().unwrap().recovery_keys;
+    keys.push(theirs.public());
+    let make = async |cfg: &Config| {
+        // They are called after the second in which they were made.
+        let to = tempfile::tempdir().unwrap();
+        let text = there.settings.clone();
+        let made = backup::make(cfg, &FOLDER, text, to.path()).await;
+        let count = fs::read_dir(to.path()).unwrap().count();
+        assert_eq!(count, usize::from(made.is_ok()));
+        made.map(|made| (made.noted.to, fs::read(made.path).unwrap()))
+    };
+    let refused = make(&cfg).await.map(drop).unwrap_err();
+    assert!(refused.contains("haven't approved"), "{refused}");
+    assert!(refused.contains(&theirs.public().name()), "{refused}");
+    assert!(!refused.contains(&own[0]), "{refused}");
+    // Instead of the others is no better, but it takes nobody to use fewer.
+    cfg.backup.as_mut().unwrap().recovery_keys = vec![theirs.public()];
+    assert!(make(&cfg).await.is_err());
+    cfg.backup.as_mut().unwrap().recovery_keys = vec![site.keys[0].public()];
+    make(&cfg).await.unwrap();
+
+    // They hear of it at the next start, and that changes nothing.
+    cfg.backup.as_mut().unwrap().recovery_keys = vec![site.keys[0].public(), theirs.public()];
+    there.cfg = cfg;
+    let heard = there.start().await;
+    assert!(
+        heard.contains(&"system.operators_differ".into()),
+        "{heard:?}"
+    );
+    assert!(make(&there.cfg).await.is_err());
+
+    // It was one of them after all.
+    let refused = operators::change(&there.cfg, FOLDER, &[]).unwrap_err();
+    let approved = people.approve(0, &refused);
+    operators::change(&there.cfg, FOLDER, &approved).unwrap();
+    let (to, made) = make(&there.cfg).await.unwrap();
+    assert_eq!(to, names(&there.cfg));
+    Backup::open(&made, &theirs).unwrap();
+    assert_eq!(there.unapproved(), 0);
+}
+
+/// An intruder may have added a recovery key of their own to the configuration file, which
+/// could open every backup from then on.
+#[tokio::test]
+async fn whoever_restores_a_backup_sees_who_else_can_open_the_next() {
+    let site = Site::new();
+    let old = site.running().await;
+    old.backup().await;
+    old.start().await;
+    let since = SystemClock.now() + 100;
+    let own = |cfg: &Config| cfg.backup.as_ref().unwrap().recovery_keys.clone();
+    let theirs = RecoveryKey::generate();
+    let name = theirs.public().name();
+    let made_with = async |cfg: &Config| {
+        let to = tempfile::tempdir().unwrap();
+        let made = backup::make(cfg, &FOLDER, old.settings.clone(), to.path()).await;
+        site.open(&made.unwrap())
+    };
+    let before = made_with(&old.cfg).await;
+    let mut both = old.cfg.clone();
+    let keys = &mut both.backup.as_mut().unwrap().recovery_keys;
+    keys.push(theirs.public());
+    let with_theirs = made_with(&both).await;
+    let says = async |backup: &Backup, keys: Vec<_>, since| {
+        let mut new = site.machine();
+        new.cfg.backup.as_mut().unwrap().recovery_keys = keys;
+        let how = How {
+            intruder_since: since,
+            ..How::default()
+        };
+        backup::restore(backup, &new.cfg, FOLDER, &how)
+            .await
+            .unwrap()
+    };
+    let warning = |says: &str| {
+        let warning = says.lines().find(|l| l.contains("Nothing here shows"));
+        warning.unwrap_or_default().to_string()
+    };
+    let is_named = |says: &str| warning(says).contains(&name);
+    let is_ours = |says: &str| warning(says).contains(&own(&old.cfg)[0].name());
+    assert!(!is_named(&says(&before, own(&old.cfg), None).await));
+    let added = says(&before, own(&both), None).await;
+    assert!(is_named(&added) && !is_ours(&added), "{added}");
+    // If it was one of them then, it is known.
+    assert!(!is_named(&says(&with_theirs, own(&both), None).await));
+    assert!(!is_named(
+        &says(&with_theirs, own(&both), Some(since)).await
+    ));
+    // But not if the intruder was in by then.
+    let nobody_knows = says(&with_theirs, own(&both), Some(1)).await;
+    assert!(is_named(&nobody_knows) && is_ours(&nobody_knows));
+}
+
+/// Another instance could do again whatever somebody undoes here.
+#[tokio::test]
+async fn nobody_takes_back_anything_while_others_run() {
+    let mut sites = Site::each();
+    let site = sites.pop().unwrap();
+    if !site.pg {
+        return;
+    }
+    let there = site.running().await;
+    there.hire("eve").await;
+    there.take_out("carol");
+    let refused = {
+        let _other = runtime::open_store(&there.cfg, None).await.unwrap();
+        let elsewhere = site.running().await;
+        let _unrelated = runtime::open_store(&elsewhere.cfg, None).await.unwrap();
+        [
+            there.take_back(1, vec![]).await.unwrap_err(),
+            there.sign_records(vec![]).await.unwrap_err(),
+        ]
+    };
+    for refused in refused {
+        assert!(refused.contains("another instance of IAMS"), "{refused}");
+    }
+    assert_eq!(there.count("system.taken_back"), 0);
+    let elsewhere = site.running().await;
+    let _unrelated = runtime::open_store(&elsewhere.cfg, None).await.unwrap();
+    there.sign_records(vec![]).await.unwrap();
+    there.take_back(1, vec![]).await.unwrap();
+    assert!(there.count("system.taken_back") > 0);
+}
+
+/// From the first key to the link, as people type it.
+#[tokio::test]
+async fn an_operator_approves_on_their_own_computer() {
+    let site = Site::new();
+    let mut there = site.running().await;
+    let iams = |args: &[&str], stdin: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iams"));
+        let command = command.args(args).stdin(Stdio::piped());
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let done = child.wait_with_output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (done.status.success(), text(done.stdout), text(done.stderr))
+    };
+    let key = there.path("ann.key");
+    let key = key.to_str().unwrap();
+    let words = "three words that nobody guesses\n";
+    let (ok, _, says) = iams(&["operator", "new-key", key], "short\n");
+    assert!(!ok && !Path::new(key).exists(), "{says}");
+    let (ok, out, _) = iams(&["operator", "new-key", key], words);
+    assert!(ok);
+    let section = &out[out.find("[operators]").unwrap()..];
+    there.settings = there
+        .settings
+        .replacen("[[tenants]]", &format!("{section}\n[[tenants]]"), 1);
+    there.cfg.operators = Config::parse(&there.settings).unwrap().operators;
+    there.start().await;
+    assert!(
+        !out.contains("iams_ok_"),
+        "the secret half is on the screen"
+    );
+
+    let refused = there.command(&["let-in", "alice"]);
+    let request = the_request(&refused);
+    // Whoever says anything but yes doesn't approve it.
+    for no in ["", "no\n", "y\n", "yes please\n"] {
+        let (ok, out, says) = iams(&["operator", "approve", "--key", key, request], no);
+        assert!(
+            !ok && out.is_empty() && says.contains("not approved"),
+            "{says}"
+        );
+    }
+    // Whoever has only copied the file doesn't get any further with it.
+    for wrong in ["", "\n", "three words that nobody knows\n"] {
+        let stdin = format!("{request}\nyes\n{wrong}");
+        let (ok, out, says) = iams(&["operator", "approve", "--key", key], &stdin);
+        assert!(
+            !ok && out.is_empty() && says.contains("passphrase is wrong"),
+            "{says}"
+        );
+    }
+    let stdin = format!("{request}\nyes\n{words}");
+    let (ok, approval, says) = iams(&["operator", "approve", "--key", key], &stdin);
+    assert!(
+        ok && says.contains("\"acme/alice\" loses its password"),
+        "{says}"
+    );
+    assert!(says.contains("on the phone or in person"), "{says}");
+    let out = there.command(&["let-in", "alice", "--approval", approval.trim()]);
+    assert!(out.starts_with("ok: http://localhost:1/"), "{out}");
+    let out = there.command(&["let-in", "alice", "--approval", approval.trim()]);
+    assert!(out.contains("used already"), "{out}");
+    let out = there.command(&["operator", "list"]);
+    let name = there.cfg.operators.as_ref().unwrap().describe();
+    assert_eq!(out.matches(&name).count(), 2, "{out}");
+
+    // Another person, whom the first one approves.
+    let two = there.path("ben.key");
+    let args = ["operator", "new-key", two.to_str().unwrap()];
+    let (_, out, _) = iams(&[&args[..], &["--no-passphrase"]].concat(), "");
+    let new = &out[out.find("[operators]").unwrap()..];
+    there.settings = there.settings.replace(section, new);
+    let refused = there.command(&["operator", "change"]);
+    let stdin = fs::read_to_string(key).unwrap();
+    let stdin = format!("{}\nyes\n{words}", stdin.lines().last().unwrap());
+    let args = ["operator", "approve", "--key", "-", the_request(&refused)];
+    let (ok, approval, says) = iams(&args, &stdin);
+    assert!(ok && says.contains("From then on, it takes 1 of"), "{says}");
+    let out = there.command(&["operator", "change", "--approval", approval.trim()]);
+    assert!(out.contains("ok: from now on"), "{out}");
+    let out = there.command(&["operator", "change"]);
+    assert!(out.contains("on record already"), "{out}");
+    assert_eq!(there.unapproved(), 0);
+}
+
+/// Whoever was on the machine of one instance has seen what was typed there. The backup is
+/// from another one, which knows nothing of it.
+#[tokio::test]
+async fn passwords_that_were_typed_at_another_instance_do_not_count() {
+    let site = Site::new();
+    let old = site.running().await;
+    let mut backup = site.open(&old.backup().await);
+    let now = SystemClock.now();
+    let alice = of(&old.contents().await, "alice").id.to_string();
+    let there = {
+        let sink = Arc::new(MemorySink::default());
+        let log = AuditLog::new(old.secrets().1.audit_key, Box::new(sink.clone()), None);
+        let started = Event::new("system", "system.start", Outcome::Success);
+        log.record(now, started).unwrap();
+        let typed = Event::new(alice, "auth.password", Outcome::Success);
+        log.record(now + 5, typed).unwrap();
+        let lines = sink
+            .records()
+            .into_iter()
+            .map(|r| json!(r).to_string() + "\n");
+        lines.collect::<String>()
+    };
+    let says = backup.add_log(there.as_bytes()).unwrap();
+    assert!(says.contains("the log of another instance"), "{says}");
+    for (since, counts) in [(now + 6, true), (now + 5, false)] {
+        let new = site.machine();
+        let how = How {
+            intruder_since: Some(since),
+            ..How::default()
+        };
+        new.restore_anew(&backup, how).await.unwrap();
+        let there = new.contents().await;
+        assert_eq!(of(&there, "alice").password_hash.is_some(), counts);
+    }
 }

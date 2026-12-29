@@ -78,7 +78,7 @@ const SEEN: &[(&str, &[&str])] = &[
 /// What stays here. Whoever adds a setting has to decide where it belongs.
 #[cfg(test)]
 const KEPT: &[(&str, &[&str])] = &[
-    ("", &["backup", "back", "audit_collector"]),
+    ("", &["backup", "back", "audit_collector", "operators"]),
     (
         "server",
         &[

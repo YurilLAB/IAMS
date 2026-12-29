@@ -7,7 +7,7 @@
 //! again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ use jiff::tz::TimeZone;
 
 use crate::config::Config;
 use crate::keystore::MasterKeyFrom;
+use crate::operators::{Act, Command, Gate, Pass};
 use crate::runtime::{self, Hashing, Held, KeySettings};
 use crate::{bootstrap, keystore, when};
 
@@ -34,6 +35,10 @@ pub struct Wanted {
     pub since: u64,
     /// Do it, and don't only say so.
     pub accept: bool,
+    /// What the operators have sent back, if there are any.
+    pub approvals: Vec<String>,
+    /// Other instances may go on in the meantime.
+    pub while_others_run: bool,
     /// Accounts, roles and applications that are in order, as they are listed.
     pub keep: BTreeSet<String>,
     /// Administrators and systems whose changes were their own.
@@ -101,7 +106,12 @@ pub async fn run(
     let hasher = Hashing::new(cfg, std::num::NonZeroUsize::MIN).hasher();
     let hasher = hasher.map_err(|e| text(&e))?;
     let plan = plan(&store, cfg, &aftermath, wanted, &hasher, now).await?;
-    list(&store, &aftermath, &plan, say).await?;
+    let mut lines = Vec::new();
+    list(&store, &aftermath, &plan, &mut |line| {
+        lines.push(line.clone());
+        say(line);
+    })
+    .await?;
     let systems = cfg.tenants.iter().flat_map(|t| &t.provisioning);
     let systems: Vec<_> = systems.map(|p| p.name.as_str()).collect();
     if !systems.is_empty() {
@@ -120,7 +130,20 @@ pub async fn run(
         );
         return Ok(());
     }
-    let count = plan.carry_out(&store, &held, now).await?;
+    // Somebody could leave their own accounts out.
+    let kept = wanted.keep.iter().map(|name| ("kept", name));
+    let kept = kept.chain(wanted.keep_by.iter().map(|name| ("kept, by", name)));
+    lines.splice(0..0, kept.map(|(what, name)| format!("{what:<12} {name}")));
+    let act = Act::new(Command::TakeBack)
+        .about("since", wanted.since)
+        .list(&lines, plan.ids().as_bytes());
+    let own = logs.first().map_or(&[][..], Vec::as_slice);
+    if !wanted.while_others_run {
+        runtime::nobody_else_runs(&store).await?;
+    }
+    let pass = Gate::new(own, &cfg.server.issuer).pass(act, &wanted.approvals, now)?;
+    pass.record(&held.audit, now)?;
+    let count = plan.carry_out(&store, &held, &pass, now).await?;
     say(String::new());
     say(format!("ok: took back {count}"));
     say(format!(
@@ -313,7 +336,7 @@ async fn list(
 ) -> Result<(), String> {
     for (attempt, times) in aftermath.alarms() {
         say(format!(
-            "alarm        the server tried to {attempt} ({} times)",
+            "alarm        somebody tried to {attempt} ({} times)",
             times.len()
         ));
     }
@@ -410,13 +433,36 @@ fn describe(uses: &Uses, user: &User) -> String {
 }
 
 impl Plan {
+    /// Everything that this is about, and in which version.
+    fn ids(&self) -> String {
+        let mut all = String::new();
+        let mut add = |id: &dyn fmt::Display, version: u64| {
+            let _ = writeln!(all, "{id} {version}");
+        };
+        let roles = self.roles.iter().map(|r| &r.before);
+        roles.for_each(|r| add(&r.id, r.card.serial));
+        let accounts = self.accounts.iter().map(|a| &a.before);
+        let used = self.used.iter().map(|(_, user)| user);
+        accounts.chain(used).for_each(|u| add(&u.id, u.card.serial));
+        let applications = self.applications.iter().map(|a| &a.before);
+        applications.for_each(|c| add(&c.client_id, c.card.serial));
+        self.requests.iter().for_each(|(id, _)| add(id, 0));
+        all
+    }
+
     /// Do all of it. If it is interrupted, the next time does what is left.
-    async fn carry_out(self, store: &dyn Store, held: &Held, now: u64) -> Result<String, String> {
+    async fn carry_out(
+        self,
+        store: &dyn Store,
+        held: &Held,
+        pass: &Pass,
+        now: u64,
+    ) -> Result<String, String> {
         let authority = held.authority.as_ref();
         let record = |tenant, target: String, name: &str, what: &str| {
             let event = Event::new("system", TAKEN_BACK, Outcome::Success);
             let event = event.tenant(tenant).target(target);
-            let event = event.detail("name", name).detail("what", what);
+            let event = pass.mark(event.detail("name", name).detail("what", what));
             held.audit
                 .record(now, event)
                 .map(drop)

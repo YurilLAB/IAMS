@@ -16,7 +16,8 @@ use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
 };
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, BACKUP_RESTORED, LET_IN, NOTABLE, NewBrowserCode, SHARED, Watch, kind_of,
+    ACCOUNT_ENABLED, AUDIT_LOG_CUT, BACKUP_RESTORED, LET_IN, NOTABLE, NewBrowserCode,
+    OPERATORS_SET, SHARED, TAKEN_BACK, Watch, kind_of,
 };
 use iams_oidc::logout::SignOuts;
 use iams_oidc::queue::Queues;
@@ -33,6 +34,7 @@ use crate::isolation::Outside;
 use crate::keystore::{MasterKeyFrom, Signs};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
+use crate::operators::{self, Operators, Pass, Standing};
 use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::records::{self, Unsigned};
 use crate::sending::Destination;
@@ -44,7 +46,14 @@ pub const RESTORING: &str = "restoring";
 
 /// Records of commands that administrators should hear of. A command tells nobody
 /// itself, so the next start does.
-const BY_COMMANDS: [&str; 4] = [ACCOUNT_ENABLED, BACKUP_RESTORED, LET_IN, RECORDS_SIGNED];
+const BY_COMMANDS: [&str; 6] = [
+    ACCOUNT_ENABLED,
+    BACKUP_RESTORED,
+    LET_IN,
+    OPERATORS_SET,
+    RECORDS_SIGNED,
+    TAKEN_BACK,
+];
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
@@ -183,6 +192,8 @@ pub struct Held {
     pub audit: Arc<AuditLog>,
     /// How many records in the store had been signed when this began.
     pub signed: Signed,
+    /// Whether there were operators then, who approve whatever gives power away.
+    pub has_operators: bool,
 }
 
 /// How passwords are hashed.
@@ -241,6 +252,10 @@ pub struct KeySettings {
     pub hashing: Hashing,
     /// Who gets the audit log as well.
     pub collector: Option<Destination>,
+    /// Who approves the commands that give power away, going by the configuration file.
+    pub operators: Option<Operators>,
+    /// Of the configuration file.
+    pub fingerprint: String,
 }
 
 impl KeySettings {
@@ -260,6 +275,8 @@ impl KeySettings {
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
             collector: cfg.audit_collector.as_ref().map(Destination::of),
+            operators: cfg.operators(),
+            fingerprint: cfg.fingerprint.clone(),
         }
     }
 
@@ -321,7 +338,7 @@ pub fn open_restored_keys(
             path: path.clone(),
             source,
         })?;
-    let (log, verified) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
+    let (mut log, verified) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
         .map_err(|source| StartupError::AuditTampered { path, source })?;
     tracing::info!(records = verified.count, "audit log verified");
     if let Some(note) = unfinished_records(&verified) {
@@ -345,6 +362,17 @@ pub fn open_restored_keys(
     let by_commands = log[since..].iter();
     let by_commands = by_commands.filter(|r| BY_COMMANDS.contains(&&*r.action));
     audit.catch_up(&by_commands.cloned().collect::<Vec<_>>());
+    let has_operators = match settings.may_make_keys {
+        true => {
+            let wanted = (settings.operators.as_ref(), &*settings.fingerprint);
+            let now = SystemClock.now();
+            let before = operators::at_start(&audit, &mut log, wanted, now);
+            before.map_err(|e| StartupError::Other(e.to_string()))?
+        }
+        // Commands ask when they need somebody.
+        false => Standing::of(&log).operators,
+    }
+    .is_some();
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
     if let Some(agent) = agent {
@@ -358,9 +386,26 @@ pub fn open_restored_keys(
         });
     }
     let mut mark = keystore::open_mark(data)?;
+    if log.is_empty() && settings.may_make_keys && mark.signed() > Signed::NotYet {
+        tracing::error!(
+            "the audit log is gone, or empty, but this data folder has been in use: somebody has \
+             removed it"
+        );
+        let gone = Event::new("system", AUDIT_LOG_CUT, Outcome::Failure).detail("how", "gone");
+        let recorded = audit.record(SystemClock.now(), gone);
+        recorded.map_err(|e| StartupError::Other(e.to_string()))?;
+    }
     // Every earlier version has recorded at least its start.
-    if log.is_empty() {
+    if !log.iter().any(|r| r.action == "system.start") {
         mark = mark.in_new_folder();
+    } else if mark.signed() < Signed::Completely && was_signed(&log, mark.signed()) {
+        tracing::error!(
+            "the file that says that everything in the store is signed is gone, or somebody has \
+             changed it, but the audit log says so as well; whatever isn't signed stays ignored"
+        );
+        mark = mark
+            .was_there()
+            .map_err(|e| StartupError::Other(e.to_string()))?;
     }
     let configured = keystore::open_configured(data)?;
     // The end of the audit log is the last sign of life.
@@ -400,7 +445,7 @@ pub fn open_restored_keys(
         && let Some((at, tried_to)) = authority.must_stop()
     {
         return Err(StartupError::Other(format!(
-            "there was an alarm on {}: the server tried to {tried_to}. IAMS doesn't start until you \
+            "there was an alarm on {}: somebody tried to {tried_to}. IAMS doesn't start until you \
              have looked into it and set security.alarms_since to a later time (see \"After a \
              break-in\" in the README)",
             when::describe(at, &TimeZone::UTC)
@@ -412,8 +457,26 @@ pub fn open_restored_keys(
         authority: authority.clone(),
         audit,
         signed,
+        has_operators,
     };
     Ok((held, authority))
+}
+
+/// In the record of a start: that everything in the store was signed by then.
+const SIGNED: &str = "signed";
+
+/// Whether everything in the store was signed at an earlier start, going by the log. The
+/// file with the mark says something else, and whoever can write to the folder can change
+/// that, but not the log.
+fn was_signed(log: &[Record], mark: Signed) -> bool {
+    let is_start = |r: &Record| r.action == "system.start";
+    let Some(last) = log.iter().rposition(is_start) else {
+        return false;
+    };
+    // Up to some version, a start didn't say so. It came after all signatures.
+    let has_signed = |r: &Record| [RECORDS_SIGNED, "record.signed"].contains(&&*r.action);
+    log[last].details.contains_key(SIGNED)
+        || mark < Signed::ButBrowsers && log[..last].iter().any(has_signed)
 }
 
 /// The file store, if that is what the settings ask for.
@@ -606,6 +669,15 @@ async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<bool, S
         );
         return Ok(false);
     }
+    if held.has_operators {
+        tracing::error!(
+            "{unsigned} in the store were not written by IAMS, and the operators haven't approved \
+             them, so they are ignored; `iams sign-records` shows them"
+        );
+        let settled = held.authority.nothing_to_sign();
+        settled.map_err(|e| StartupError::Other(e.to_string()))?;
+        return Ok(false);
+    }
     // Someone has signed records with this key, but this folder knows nothing
     // about it: another instance has done the update, or this is a restored
     // backup. What is left over then is not from an older version.
@@ -622,7 +694,7 @@ async fn sign_existing(raw: &dyn Store, held: &Held, now: u64) -> Result<bool, S
         "signing {unsigned} as they are, because no earlier version did; from now on, anything \
          in the store that IAMS has not written is ignored"
     );
-    sign_records(raw, held, unsigned, now).await?;
+    sign_records(raw, held, unsigned, None, now).await?;
     Ok(true)
 }
 
@@ -645,11 +717,12 @@ async fn sign_browsers(raw: &dyn Store, held: &Held, now: u64) -> Result<(), Sta
     Ok(())
 }
 
-/// Sign all of them, and record that.
+/// Sign all of them, and record that, and who has approved it.
 pub async fn sign_records(
     raw: &dyn Store,
     held: &Held,
     unsigned: Unsigned,
+    pass: Option<&Pass>,
     now: u64,
 ) -> Result<(), StartupError> {
     let failed = |e: &dyn std::fmt::Display| StartupError::Other(e.to_string());
@@ -657,10 +730,28 @@ pub async fn sign_records(
         .detail("users", unsigned.users.len())
         .detail("roles", unsigned.roles.len())
         .detail("clients", unsigned.clients.len());
+    let event = match pass {
+        Some(pass) => pass.mark(event),
+        None => event,
+    };
     let signed = unsigned.sign(raw, held.authority.as_ref(), now).await;
     signed.map_err(|e| failed(&e))?;
     held.audit.record(now, event).map_err(|e| failed(&e))?;
     Ok(())
+}
+
+/// Fails if another instance uses the same store. Whatever somebody undoes here, an
+/// intruder could do again there.
+pub async fn nobody_else_runs(raw: &dyn Store) -> Result<(), String> {
+    let others = raw.others_here().await.map_err(|e| e.to_string())?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was changed: another instance of IAMS is still using the same database, from {}. \
+         Stop all of them first. If that one has to go on, say --while-others-run",
+        others.join(", ")
+    ))
 }
 
 /// Open the configured store. `file_store` is only used if that is one.
@@ -765,15 +856,17 @@ async fn set_up(
         authority,
         audit: held.audit.as_ref(),
         again: false,
+        has_operators: held.has_operators,
     };
     bootstrap::apply(target, cfg, now).await?;
     let found = Found {
-        sources: bootstrap::sources(store, authority, cfg).await?,
+        sources: bootstrap::sources(target, cfg, now).await?,
         policies: policies::apply(store, authority, cfg, false).await?,
     };
     let start = Event::new("system", "system.start", Outcome::Success)
         .detail("version", env!("CARGO_PKG_VERSION"))
-        .detail("kid", held.keys.active().kid());
+        .detail("kid", held.keys.active().kid())
+        .detail(SIGNED, "everything");
     let recorded = held.audit.record(SystemClock.now(), start);
     recorded.map_err(|e| failed(&e))?;
     // Nobody can reach the server yet. This is the last moment for anything
@@ -948,6 +1041,44 @@ mod tests {
             "[server]\nissuer = \"http://localhost:1\"\ndata_dir = {dir:?}\n[security]\n{security}"
         ))
         .unwrap()
+    }
+
+    /// Whoever takes away the file that says so must not get everything signed again.
+    #[test]
+    fn the_log_knows_whether_the_store_was_signed() {
+        let log = |actions: &[&str]| {
+            let audit = AuditLog::new([1; 32], Box::new(iams_audit::MemorySink::default()), None);
+            let record = |action: &&str| {
+                let (action, is_signed) = match action.strip_suffix('!') {
+                    Some(action) => (action, true),
+                    None => (*action, false),
+                };
+                let event = Event::new("system", action, Outcome::Success);
+                let event = match is_signed {
+                    true => event.detail(SIGNED, true),
+                    false => event,
+                };
+                audit.record(1, event).unwrap()
+            };
+            actions.iter().map(record).collect::<Vec<_>>()
+        };
+        let (start, signed, one) = ("system.start", RECORDS_SIGNED, "record.signed");
+        for (actions, mark, was) in [
+            (&[][..], Signed::NotYet, false),
+            (&[start], Signed::NotYet, false),
+            (&["system.start!"], Signed::NotYet, true),
+            (&["system.start!"], Signed::Browsers, true),
+            // Earlier versions, which didn't say so when they started.
+            (&[signed, start], Signed::NotYet, true),
+            (&[one, start], Signed::Partly, true),
+            // It was interrupted, and nothing has started since.
+            (&[signed], Signed::NotYet, false),
+            (&[start, signed], Signed::Partly, false),
+            // An earlier version has signed all but the browsers.
+            (&[signed, start], Signed::ButBrowsers, false),
+        ] {
+            assert_eq!(was_signed(&log(actions), mark), was, "{actions:?} {mark:?}");
+        }
     }
 
     #[test]

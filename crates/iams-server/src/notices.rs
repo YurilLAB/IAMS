@@ -13,23 +13,25 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::time::Duration;
 
-use iams_audit::{Bundle, End, Happened, MOST_ADDRESSES, Record};
+use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
     ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN,
     AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN,
     AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS,
-    FRONT_REFUSED, LET_IN, LONG_SILENCE, MESSAGES_MISSING, NOT_AS_SHOWN, RECORD_OUTDATED,
-    RECORDS_GONE, SESSION_OVERUSED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TOO_MANY_LEFT,
+    FRONT_REFUSED, LET_IN, LONG_SILENCE, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN,
+    OPERATORS_DIFFER, OPERATORS_SET, RECORD_OUTDATED, RECORDS_GONE, SESSION_OVERUSED,
+    SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT,
     is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
-use crate::anchor::how_to_check;
+use crate::anchor::{Known, how_to_check};
 use crate::mail::Mailer;
+use crate::operators;
 use crate::when;
 
 /// How long it takes at most until somebody hears of an attack.
@@ -75,7 +77,7 @@ impl Notices {
         &mut self,
         new: Result<Vec<Bundle>, impl fmt::Display>,
         mailer: Option<&Mailer>,
-        end: Option<End>,
+        known: Option<Known>,
     ) -> bool {
         let new = match new {
             Ok(new) => new,
@@ -101,8 +103,8 @@ impl Notices {
             return false;
         };
         let (subject, mut text) = message(bundles, mailer.issuer(), mailer.zone());
-        if let Some(end) = end {
-            let _ = write!(text, "\n{}", how_to_check(&end));
+        if let Some(known) = known {
+            let _ = write!(text, "\n{}", how_to_check(&known));
         }
         mailer.tell_contacts(&subject, &text);
         true
@@ -110,7 +112,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 45] = [
+const BY_WEIGHT: [&str; 50] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -139,7 +141,11 @@ const BY_WEIGHT: [&str; 45] = [
     "system.records_signed",
     AUDIT_LOG_BEGUN,
     BACKUP_RESTORED,
+    TAKEN_BACK,
     LET_IN,
+    SETTINGS_CHANGED,
+    OPERATORS_SET,
+    OPERATORS_DIFFER,
     "system.record_missing",
     "system.record_refused",
     RECORDS_GONE,
@@ -155,6 +161,7 @@ const BY_WEIGHT: [&str; 45] = [
     AUDIT_LOG_CUT,
     ALARM_OPEN,
     ALARM_ELSEWHERE,
+    NOT_APPROVED,
     ALARM,
 ];
 
@@ -171,7 +178,7 @@ fn weight(record: &Record) -> usize {
 fn subject(worst: &Record) -> String {
     let what = match worst.action.as_str() {
         ALARM => "the server may have been taken over",
-        ALARM_ELSEWHERE => "the server of another instance may have been taken over",
+        ALARM_ELSEWHERE => "another instance may have been taken over",
         ALARM_OPEN => "nobody has looked into an alarm yet",
         "system.record_refused" | "system.record_missing" => "somebody has changed the store",
         "system.records_signed" => "everything in the store was signed",
@@ -180,6 +187,11 @@ fn subject(worst: &Record) -> String {
         BACKUP_OVERDUE => "it is time for a backup",
         BACKUP_RESTORED => "a backup was restored",
         LET_IN => "somebody was let in without a password",
+        TAKEN_BACK => "changes were taken back at the machine",
+        NOT_APPROVED => "somebody has got around the operators",
+        OPERATORS_DIFFER => "the configuration file names other operators or recovery keys",
+        OPERATORS_SET => "there are other operators or recovery keys",
+        SETTINGS_CHANGED => "the configuration file has changed",
         LONG_SILENCE => "IAMS is back after a long time",
         RECORDS_GONE => "something is missing in the store",
         STORE_OLDER => "the store is older than the audit log",
@@ -226,11 +238,14 @@ fn subject(worst: &Record) -> String {
 /// What happened, in words. Names in it are other people's input.
 fn describe(thing: &Happened, zone: &TimeZone) -> String {
     let record = &thing.record;
-    let detail = |name: &str| {
+    let up_to = |most: usize, name: &str| {
         let value = record.details.get(name).map(String::as_str);
         let printable = value.unwrap_or("?").chars().filter(|c| !c.is_control());
-        printable.take(100).collect::<String>()
+        printable.take(most).collect::<String>()
     };
+    let detail = |name: &str| up_to(100, name);
+    // Nobody else writes these, and what is missing could be the one that matters.
+    let whole = |name: &str| up_to(5_000, name);
     let date = |name: &str| {
         let at = record.details.get(name).and_then(|at| at.parse().ok());
         at.map_or_else(|| "?".into(), |at| when::describe(at, zone))
@@ -512,12 +527,16 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
         LET_IN => format!(
             "Somebody has used `iams let-in` at the machine that IAMS runs on, for the account {:?} \
              ({account}){}. It has lost its password, passkeys and apps, and whoever got the link \
-             has chosen a new password, or can do so for an hour.{} If nobody of yours has done \
+             has chosen a new password, or can do so for an hour.{}{} If nobody of yours has done \
              that, somebody is at the machine: treat it as a break-in.",
             detail("username"),
             match detail("administrator").as_str() {
                 "true" => ", which can administrate IAMS",
                 _ => "",
+            },
+            match detail("email").as_str() {
+                "" => String::new(),
+                goes => format!(" From now on, e-mail about it goes {goes}."),
             },
             match detail("others").as_str() {
                 "0" | "" => String::new(),
@@ -526,6 +545,49 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                      so."
                 ),
             },
+        ),
+        TAKEN_BACK => format!(
+            "Somebody has used `iams take-back` at the machine that IAMS runs on, to undo what may \
+             have been the work of an intruder. It has changed {:?}: {}. The audit log \
+             (system.taken_back) has all that it was about. If nobody of yours has done that, \
+             somebody is at the machine: treat it as a break-in.",
+            detail("name"),
+            detail("what"),
+        ),
+        NOT_APPROVED => format!(
+            "Going by the audit log, `{}` was used at the machine that IAMS runs on, and the \
+             operators haven't approved that: {} (record {}). The command itself refuses to go on \
+             without them, so somebody has the master key, and a program of their own. Treat the \
+             machine as theirs: see \"After a break-in\" in the README, and go on elsewhere with a \
+             new master key.",
+            detail("command"),
+            detail("why"),
+            detail("record"),
+        ),
+        OPERATORS_SET => format!(
+            "From now on, commands that give power away take the approval of {} of these operators: \
+             {}. And {}. Whose they are is on record because of {}. Compare the names with the \
+             keys that your people have. If one is not theirs, somebody is at the machine.",
+            detail("needed"),
+            operators::names(&whole("keys")),
+            operators::for_backups(&whole("recovery_keys")),
+            detail("by"),
+        ),
+        OPERATORS_DIFFER => format!(
+            "The configuration file names other operators or recovery keys ({}) than those on \
+             record ({}). The ones on record count until the operators approve the others, with \
+             `iams operator change`, and no backup is made for another key until then. If nobody \
+             of yours has changed the file, somebody is at the machine.",
+            whole("wanted"),
+            whole("count"),
+        ),
+        SETTINGS_CHANGED => format!(
+            "IAMS has started with a configuration file that is not the one of the last start. \
+             Operators approve who can do what, but not everything in that file: how strict IAMS \
+             is, for example, or who gets this e-mail. Compare it with a copy that is somewhere \
+             else. `sha256sum` says this about it: {}. If nobody of yours has changed the file, \
+             somebody is at the machine.",
+            detail(operators::FILE),
         ),
         BACKUP_OVERDUE => format!(
             "{} If this machine is lost, or somebody deletes what is on it, IAMS can't go on \
@@ -587,6 +649,13 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             detail("changes"),
             date("since"),
         ),
+        AUDIT_LOG_CUT if detail("how") == "gone" => "IAMS has started without an audit log, \
+             although its data folder has been in use. If you have moved the log away yourself, \
+             because the master key was lost, that is why. If not, somebody has got at the \
+             machine that IAMS runs on, and hides what they did, or whose approval it takes to \
+             use commands. Look at what else has a log of that time: the reverse proxy, the \
+             database, the system."
+            .into(),
         AUDIT_LOG_CUT => format!(
             "The audit log has lost records: it had {} ({}), and at the start of IAMS {}. If you \
              have restored a backup, or the power has failed, that may be why. If not, somebody \
@@ -686,21 +755,21 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             text
         }
         ALARM_ELSEWHERE => format!(
-            "The server of another instance tried to {} ({}), which it never does by itself. \
-             Somebody may have taken it over: disconnect that one from the network. This one \
-             has heard of it by way of the database.",
+            "Somebody tried to {} at another instance ({}), which IAMS never does by itself. \
+             They may have taken over its server or its machine: disconnect that one from the \
+             network. This one has heard of it by way of the database.",
             detail("tried_to"),
             date("at"),
         ),
         ALARM_OPEN => format!(
-            "On {}, the server{} tried to {}, which it never does by itself. Nobody has said since \
-             then that they have looked into it, so somebody may still be in there. Disconnect it \
+            "On {}, somebody{} tried to {}, which IAMS never does by itself. Nobody has said since \
+             then that they have looked into it, so they may still be in there. Disconnect it \
              from the network until you know, and see \"After a break-in\" in the README. Then set \
              alarms_since in the configuration file to a later time, also if it was nothing: that \
              ends these messages.",
             date("at"),
             match detail("elsewhere").as_str() {
-                "true" => " of another instance",
+                "true" => " at another instance",
                 _ => "",
             },
             detail("tried_to"),
@@ -938,6 +1007,8 @@ impl UnusedReport {
 
 #[cfg(test)]
 mod tests {
+    use iams_crypto::operator::{OperatorKey, OperatorSecret};
+
     use super::*;
     use iams_audit::{AuditLog, Event, MemorySink, Outcome};
     use iams_oidc::defence::{NOTABLE, kind_of};
@@ -1217,7 +1288,64 @@ mod tests {
         }
         assert!(!text.contains("another instance"), "{text}");
         let (_, text) = in_words(after([open.detail("elsewhere", true)]));
-        assert!(text.contains("the server of another instance"), "{text}");
+        assert!(
+            text.contains("somebody at another instance tried"),
+            "{text}"
+        );
+    }
+
+    /// Whoever gets these compares names, and has to know whose.
+    #[test]
+    fn they_hear_what_happens_to_the_operators() {
+        // As many as there can be: whoever is missing could be the one who doesn't belong.
+        let recovery = (0..10).map(|n| format!("{n}{:063}", 0));
+        let recovery = recovery.collect::<Vec<_>>().join(" ");
+        let keys = [(); 10].map(|()| OperatorSecret::generate().public());
+        let names = keys.each_ref().map(OperatorKey::name);
+        let set = event(OPERATORS_SET)
+            .detail("by", "the configuration file")
+            .detail("keys", keys.map(|key| key.to_string()).join(" "))
+            .detail("needed", 2)
+            .detail("recovery_keys", &recovery);
+        let differ = event(OPERATORS_DIFFER)
+            .detail("wanted", names.join(", "))
+            .detail("count", "those");
+        let all: Vec<_> = names.iter().map(String::as_str).collect();
+        let around = event(NOT_APPROVED)
+            .detail("command", "iams let-in")
+            .detail("tried_to", "use `iams let-in`")
+            .detail("why", "nobody has approved it")
+            .detail("record", 77);
+        let changed = event(SETTINGS_CHANGED).detail(operators::FILE, "0f1e2d");
+        for (event, subject, words) in [
+            (
+                set,
+                "there are other operators or recovery keys",
+                &[
+                    &all[..],
+                    &[
+                        "the approval of 2 of",
+                        "recovery keys 000000000000, 100000000000, 200000000000",
+                        "900000000000. ",
+                        "because of the configuration file",
+                    ],
+                ]
+                .concat()[..],
+            ),
+            (
+                differ,
+                "the configuration file names",
+                &[&all[..], &["(those)"]].concat(),
+            ),
+            (around, "got around the operators", &["iams let-in", "77"]),
+            (changed, "configuration file has changed", &["0f1e2d"]),
+        ] {
+            let (said, text) = in_words(after([event]));
+            assert!(said.contains(subject), "{said}");
+            for word in words {
+                assert!(text.contains(word), "{word}: {text}");
+            }
+        }
     }
 
     #[test]

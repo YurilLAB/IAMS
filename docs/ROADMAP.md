@@ -95,6 +95,8 @@ property ships with a test proving it.
   connected to the rest by one key at each end.
 - **v0.3, after a break-in**: a command lists what was changed since then, and undoes it. An
   instance that has had an alarm can take itself out of service.
+- **v0.3, operators**: commands that give power away take the signature of people on other computers, and so do new
+  recovery keys and whatever the configuration file adds. If somebody gets around that, it shows.
 
 ## Next, in this order
 
