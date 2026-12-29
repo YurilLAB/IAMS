@@ -1,5 +1,7 @@
 # Verification pins for an experimental supervised OIDC issuer on Linux.
-# Use with check-config and quorum-status. See docs/QUORUM-OIDC.md.
+# Use with check-config, quorum-status and the independent Linux launcher
+# for serve --quorum-issuer. See docs/QUORUM-OIDC.md. The launcher must
+# supply the enrolled policy, proof and private channels at startup.
 # This file cannot enable or start a general-purpose OIDC server.
 # The placeholders are deliberately invalid. Each pin must be a distinct
 # 32-byte digest encoded as unpadded base64url, independently authenticated.

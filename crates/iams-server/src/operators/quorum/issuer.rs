@@ -4,6 +4,8 @@
 //! authorizes release. No claims, sealed grants or credentials go to voters.
 pub mod end;
 #[cfg(target_os = "linux")]
+pub mod entry;
+#[cfg(target_os = "linux")]
 pub mod gate;
 #[cfg(test)]
 mod tests;
@@ -155,6 +157,7 @@ impl Issuance {
             && !user.for_emergencies
             && user.roles.is_empty()
             && user.mfa.totp.is_some()
+            && user.mfa.passkeys.is_empty()
             && is_genuine(&self.records, user)
     }
 

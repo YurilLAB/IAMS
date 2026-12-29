@@ -22,11 +22,10 @@ fn verify(config: &Path, challenge: [u8; 32], proof: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-pub(super) async fn exercise(plan: &Plan, channel: &mut Control, pool: &PgPool, dir: &Path) {
-    let domain = &plan.lease.history.last().unwrap().certificate.transition.to;
-    let current = Lease::domain_pin(domain).unwrap();
-    let config = dir.join("issuer.toml");
-    let document = format!(
+pub(super) fn profile(plan: &Plan) -> String {
+    let current =
+        Lease::domain_pin(&plan.lease.history.last().unwrap().certificate.transition.to).unwrap();
+    format!(
         r#"[server]
 keeper_quorum = true
 scan_errands = true
@@ -40,7 +39,14 @@ startup = "{}"
         b64::encode(plan.root),
         b64::encode(current),
         b64::encode(plan.startup)
-    );
+    )
+}
+
+pub(super) async fn exercise(plan: &Plan, channel: &mut Control, pool: &PgPool, dir: &Path) {
+    let domain = &plan.lease.history.last().unwrap().certificate.transition.to;
+    let current = Lease::domain_pin(domain).unwrap();
+    let config = dir.join("issuer.toml");
+    let document = profile(plan);
     std::fs::write(&config, &document).unwrap();
     let local = |command: &str| {
         Command::new(crate::IAMS)

@@ -84,7 +84,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter EvidencePorter FamilyHolds Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter EvidencePorter IssuerVerifier FamilyHolds Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -115,9 +115,10 @@ only grant endpoint in the role experiment is `routes/admin/grant`. A separate
 [OIDC experiment](QUORUM-OIDC.md) exercises code release, redemption and
 refresh under one restricted policy. Its private supervisor can hold a
 family offline and [reconcile an approved termination](QUORUM-OIDC.md#reconcile-a-family-after-quorum-loss).
-Its HTTP test harness is a synthetic
-realm, with ordinary enrollment before the experiment. Existing installations
-still use the normal routers.
+A supervised loopback listener serves a synthetic realm, with ordinary
+enrollment before the experiment. Only its separate private verifier may
+submit an approved factor result. Existing installations still use the
+normal routers.
 
 | Module | Method and handler | Evidence, enforcement and regression |
 |---|---|---|
@@ -135,6 +136,8 @@ still use the normal routers.
 | routes/admin | POST/create_user POST/enable_user PUT/keep_for_emergencies PUT/hand_over DELETE/take_back POST/unlock_user PUT/set_email POST/invite_user POST/reset_mfa | Admin intent, human approval and exact user revision before signing, recovery or persistence. Test unchanged account and no mail |
 | routes/admin | POST/disable_user DELETE/remove_role | Block locally immediately. Check actor, revision and authorization before shared mutation. Test pending holds |
 | routes/admin | POST/assign_role POST/create_role | Administrator, delegation limits, approval and role revision before signing and storage. Test no second-admin bypass |
+| operators/quorum/issuer/entry/http | GET/oidc::authorize POST/oidc::login POST/oidc::login_second_factor POST/oidc::token | Personal policy, exact grant, PKCE, DPoP and independent voter evidence at the verifier, writer and signer. Exercise the supervised listener |
+| operators/quorum/issuer/entry/http | GET/discovery GET/oidc::jwks | Scoped public metadata and the single public token key. Test discovery against the mounted routes |
 | routes/admin/grant | POST/assign | Signed snapshot, operator threshold, MFA, device proof and exact votes at grant-only Porter, signer and PostgreSQL. Covered by the quorum fixture |
 | routes/admin | POST/create_client POST/rotate_client_secret PUT/change_client_keys PUT/change_logout_uri PUT/change_networks PUT/change_ways_back PUT/change_own_sign_in | Administrator, client, keys and destinations before signing, storing or returning a secret. Test altered destinations |
 | routes/approvals | GET/list POST/approve POST/refuse | Enforce reads and each human decision separately from the resulting mutation. Test conflicting approvers |

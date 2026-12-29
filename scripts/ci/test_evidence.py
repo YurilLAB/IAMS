@@ -55,7 +55,7 @@ sys.exit(int(sys.argv[1]))
         settings = {"IAMS_TEST_DATABASE_URL": "unused", "IAMS_TEST_STORE": "postgres"}
         for missing in [
             "pg-evidence-session", "pg-grant-publication", "pg-replay-code", "pg-replay-refresh",
-            "pg-replay-client", "pg-replay-reconcile", "pg-issuer-readiness",
+            "pg-replay-client", "pg-replay-reconcile", "pg-issuer-readiness", "pg-issuer-local", "pg-issuer-split",
         ]:
             self.assertEqual(self.exercise("quorum", evidence.QUORUM - {missing}, **settings), 1)
         self.assertEqual(self.exercise("quorum", evidence.QUORUM, **settings), 0)

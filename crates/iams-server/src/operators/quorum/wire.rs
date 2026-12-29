@@ -89,6 +89,12 @@ impl Wire {
     pub(crate) fn vote_round(&mut self) {
         self.until = Instant::now() + crate::link::votes::submission::ROUND;
     }
+    // A factor result may need preparation, collection and final release,
+    // each separately bounded. Stay below the HTTP request deadline.
+    pub(crate) fn execution(&mut self) {
+        self.until = Instant::now() + Duration::from_secs(15);
+    }
+
     fn ready(&self, event: PollFlags, waiting: bool) -> io::Result<()> {
         let mut fds = [PollFd::new(&self.socket, event)];
         let left = if waiting {

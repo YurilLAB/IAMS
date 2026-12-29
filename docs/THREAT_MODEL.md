@@ -44,6 +44,17 @@ the authentication channel. Exposing it would disclose internal records
 and permit denial of service. Signed records, the role checks, invoker
 triggers and lease fence all depend on trusted database administration.
 The test supervisor controls that administration and worker startup.
+The dedicated loopback listener handles live credentials. It and the
+TLS termination point are trusted for their confidentiality. The
+separate verifier owns the record key, the sealing and password entry
+keys, the factor attestation key and its audit file. It can misrepresent
+a factor if compromised. Its two narrow application channels convey
+login questions and bounded HTTP event codes. The verifier has no
+database password, JWT signing key or voter identities. Its private
+audit checkpoint is trusted independently of PostgreSQL. The supervisor
+must preserve each new end before restarting. A per-run policy change
+can invalidate outstanding credentials. This issuer cannot offer
+transparent failover.
 The local family journal requires a trusted supervisor, independent
 checkpoint retention and correct descriptor handoff. The evidence Porter
 can cause denial of service through its refusal-only incident channel. It

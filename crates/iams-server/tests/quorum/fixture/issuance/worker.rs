@@ -67,7 +67,7 @@ impl Installation {
         schema: &str,
         access: &rights::Access,
         journal: &UnixStream,
-    ) -> (Child, Control, Client, Plan) {
+    ) -> (Child, Control, UnixStream, Plan) {
         let key = self.dir.path().join("ordering");
         let mut bytes = Zeroizing::new(b"iams quorum decision service v1\0".to_vec());
         bytes.extend_from_slice(&self.order.secret_bytes().unwrap());
@@ -114,7 +114,7 @@ impl Installation {
                 && status.prepared == 0
                 && status.released == 0
         );
-        (child, monitor, Client::new(app).unwrap(), plan)
+        (child, monitor, app, plan)
     }
 }
 

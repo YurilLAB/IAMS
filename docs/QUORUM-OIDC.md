@@ -1,7 +1,7 @@
 # Experimental OIDC release
 
-This test exercises a narrowly scoped grant. It does not turn on distributed
-mode in `iams serve`. See the [decision record and runbook](QUORUM.md) for the
+This experiment supports one narrowly scoped grant on a separate Linux
+listener. The ordinary server cannot turn on distributed mode. See the [decision record and runbook](QUORUM.md) for the
 other paths and activation requirements.
 
 ## What the client sees
@@ -74,6 +74,88 @@ personal-client policies into one deployed cluster.
    The provider requires that write to succeed before replying to the client.
    A duplicate checks the existing live row. It cannot recreate a deleted,
    used, consumed or revoked credential.
+
+### Supervised HTTP listener
+
+The [test launcher](../crates/iams-server/tests/quorum/fixture/issuance/supervised.rs)
+starts a real loopback HTTP service using the public Linux supervisor API.
+Its command line alone cannot start it. The HTTP process has no local
+authentication, record or JWT signing key. Its two connections to the
+private verifier are for login questions and bounded audit observations.
+It can read sensitive evidence through the scanner, so access to this
+component and its host must be restricted.
+
+Use this command with the disposable PostgreSQL 16 setup below.
+
+```sh
+cargo test -p iams-server --locked --test quorum -- --oidc --supervised
+```
+
+For each of the local and pinned TLS back-relay paths the test starts
+separate installations. Two voters cannot release a code or add a row.
+Three voters excluding K1 release a code, redeem it and rotate the refresh
+token. Two cannot rotate the next one. The test checks token signatures,
+preparation, approval, storage and release counts. The test owner can
+administer every worker. The TLS hop connects the HTTP worker to the back
+relay. The test uses plain HTTP on loopback for the browser.
+
+| Mounted interface | Behavior |
+|---|---|
+| GET `/authorize`, POST `/login`, POST `/login/mfa` | One signed confidential client and a pre-enrolled TOTP account. No permanent browser session |
+| POST `/token` | Code redemption and refresh only. Each requires a separate decision |
+| GET `/.well-known/openid-configuration` and `/jwks.json` | Public capabilities of this listener and the current public key |
+| GET `/healthz` and `/readyz` | Local liveness and screened, fenced database readiness. Neither reports a number of reachable voters |
+
+The listener reuses the ordinary site's request limits, IP handling,
+security headers, rate limits, origin checks, deadlines and connection
+accounting. Unsupported operations cannot fall through to a general
+router. The test verifies that administration, SCIM, account operations,
+passkeys, user info, token inspection and session endpoints are absent.
+
+#### Trusted launch sequence
+
+1. Prepare a **separate** synthetic realm and a private, existing audit
+   file. Provision the signed tenant, subject, active TOTP enrollment,
+   single-redirect client, operator set, public JWT key, ordering key and
+   five keeper identities independently. Pin the approved cluster. Use the
+   recommended IAMS Argon2id parameters for the account and client. This
+   service cannot authorize a password upgrade or replace a passkey.
+2. Call `entry::Prepared::new` with the public enrollment and independent
+   random verifier material through the trusted local launcher. Never place
+   this material in command arguments, the profile or any voter process.
+   The verifier uses a factor attestation key, a record signing
+   key, sealing, typing, decoy and audit keys. All six must be distinct.
+   Before opening to requests it exclusively locks and authenticates the
+   private audit file against the supplied `iams_audit::End`. A missing
+   checkpoint is valid only for an empty file. A missing file, partial
+   record, wrong end, second owner or log over 8 MiB blocks this launch.
+3. Fetch `Prepared::policy`. The run public key was generated inside the
+   verifier. Authenticate and approve the complete policy, carry out the
+   initial installation and publish all five readiness proofs. Start
+   the journal, two screened Porters, orderer, signer and pinned vote
+   relays. Keep enrollment, domain and startup pins independently.
+   Do not derive them from the restore being tested.
+4. Use `Prepared::start` with the pinned profile, lease and private links.
+   The launcher invokes `iams serve --quorum-issuer=<plan-pin> -c issuer.toml`
+   with an inherited loopback listener, a scanner front and private
+   channels. The verifier and HTTP worker each challenge the orderer and
+   JWT signer independently before accepting requests. The HTTP side also
+   checks the current signed account, client and database fence.
+5. Keep the launcher's supervisory socket open. Record `Service::checkpoint`
+   off-host after changes. On shutdown, stop admission, drain outstanding
+   requests, retain the final verified head, then use `Service::stop`.
+   If the file advanced after the last recorded head, preserve the suffix
+   for independent review. Never silently adopt the restored file's end.
+
+The launcher has to be trusted for descriptor routing and key custody.
+The example uses a local HTTP origin on the exact bound port. HTTPS
+origins require a dedicated trusted TLS terminator on the same host.
+The listener binds only to loopback and accepts no forwarded IP assertions.
+Calls through a terminator share its network limits. A lease can last at
+most 60 seconds. The service closes on expiry or loss of supervision.
+Restarting the verifier changes the run key, so publication must be
+approved again. There is no automatic renewal, production credential
+provisioner or application failover in this experiment.
 
 ### Verifier and collector
 

@@ -23,6 +23,7 @@ mod readiness;
 mod recovery;
 mod rights;
 mod screened;
+mod supervised;
 mod worker;
 
 #[derive(Debug, Copy, Clone)]
@@ -108,8 +109,17 @@ struct Installation {
     view: Issuance,
     provision: Provision,
 }
-impl Installation {
-    fn new(signer: Signer, policy: Policy) -> Self {
+/// Select the original trust anchors before the factor verifier
+/// generates its ephemeral run key. Approve the completed policy afterwards.
+struct Founders {
+    keys: [KeeperSecret; 5],
+    operator: OperatorSecret,
+    order: SigningKey,
+    cluster: [u8; 16],
+    ops: Operators,
+}
+impl Founders {
+    fn new() -> Self {
         let order = SigningKey::generate(Algorithm::EdDSA);
         let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
         let operator = OperatorSecret::generate();
@@ -119,8 +129,31 @@ impl Installation {
             "keepers":public.each_ref().map(ToString::to_string)
         }))
         .unwrap();
-        let domain = Domain {
+        Self {
+            keys,
+            operator,
+            order,
             cluster: *random::bytes(),
+            ops,
+        }
+    }
+}
+
+impl Installation {
+    fn new(signer: Signer, policy: Policy) -> Self {
+        Self::enrolled(signer, policy, Founders::new())
+    }
+    fn enrolled(signer: Signer, policy: Policy, founders: Founders) -> Self {
+        let Founders {
+            keys,
+            operator,
+            order,
+            ops,
+            cluster,
+        } = founders;
+        let public = keys.each_ref().map(KeeperSecret::public);
+        let domain = Domain {
+            cluster,
             epoch: 1,
             roster: Roster::new(public).unwrap().digest(),
             policy: policy.digest(&ops).unwrap(),
@@ -236,7 +269,9 @@ impl Installation {
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
         let (gate, remote) = tokio::net::UnixStream::pair().unwrap();
-        let order = Arc::new(order);
+        let order = Arc::new(
+            iams_server::operators::quorum::order::tokens::process::Client::new(order).unwrap(),
+        );
         let collector = connections.network.clone();
         let issuer = self.view.clone();
         let task = tokio::spawn(async move { collector.collect_issuer(remote, &issuer).await });

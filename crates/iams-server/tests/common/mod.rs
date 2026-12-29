@@ -104,6 +104,24 @@ pub async fn setup_on(
     raw: Arc<dyn Store>,
     customise: impl FnOnce(AppState) -> AppState,
 ) -> T {
+    setup_with_cost(
+        start,
+        raw,
+        PasswordHasher::insecure_fast_for_tests,
+        customise,
+    )
+    .await
+}
+
+/// A separate process uses the deployed Argon2id policy. Pre-enroll
+/// with those parameters there so sign-in need not upgrade a test hash.
+pub(crate) async fn setup_with_cost(
+    start: u64,
+    raw: Arc<dyn Store>,
+    make_hasher: fn() -> PasswordHasher,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
+    let hasher = make_hasher();
     let clock = Arc::new(ManualClock::new(start));
     let audit = Arc::new(MemorySink::default());
     let config = ProviderConfig {
@@ -119,9 +137,8 @@ pub async fn setup_on(
         ..ProviderConfig::new(ISSUER)
     };
     let keys = Arc::new(KeyRing::new(SigningKey::generate(Algorithm::ES256)));
-    let hasher = PasswordHasher::insecure_fast_for_tests();
     let log = audit_log(&audit);
-    let setup = authority_of(&keys, &config, &clock, &log);
+    let setup = authority_with_cost(&keys, &config, &clock, &log, make_hasher());
     let store = guarded(&raw, &setup, &clock, &log);
     let tenant = Tenant {
         id: TenantId::generate(),
@@ -208,9 +225,21 @@ pub async fn setup_on(
     );
     store.create_client(portal.unwrap()).await.unwrap();
 
+    let authority = authority_with_cost(&keys, &config, &clock, &log, make_hasher());
     let shared = (raw, clock, keys);
     let known = (tenant.id, secret);
-    instance(shared, known, (audit, log), config, setup, customise)
+    instance_with(
+        shared,
+        known,
+        (audit, log),
+        config,
+        setup,
+        authority,
+        |mut s| {
+            s.provider.hasher = make_hasher();
+            customise(s)
+        },
+    )
 }
 
 /// Another instance with the same keys and the same database. It has a clock and
@@ -263,6 +292,22 @@ pub(crate) fn authority_of(
     clock: &Arc<ManualClock>,
     log: &Arc<AuditLog>,
 ) -> LocalAuthority {
+    authority_with_cost(
+        keys,
+        config,
+        clock,
+        log,
+        PasswordHasher::insecure_fast_for_tests(),
+    )
+}
+
+fn authority_with_cost(
+    keys: &Arc<KeyRing>,
+    config: &ProviderConfig,
+    clock: &Arc<ManualClock>,
+    log: &Arc<AuditLog>,
+    hasher: PasswordHasher,
+) -> LocalAuthority {
     LocalAuthority::new(
         Keys {
             tokens: keys.clone(),
@@ -271,7 +316,7 @@ pub(crate) fn authority_of(
             typing: [4; 32].into(),
             decoys: DECOYS.into(),
         },
-        PasswordHasher::insecure_fast_for_tests(),
+        hasher,
         Rules::new(config, false, None),
         clock.clone(),
         log.clone(),

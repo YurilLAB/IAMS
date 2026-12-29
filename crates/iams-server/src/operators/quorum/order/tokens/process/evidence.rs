@@ -113,6 +113,9 @@ impl Reader {
             return None;
         }
         match name {
+            // The fenced transaction above already checked PostgreSQL
+            // and all three logins. Do not read any account for health.
+            "ping" => return result(&Ok::<_, StoreError>(())),
             "user" => {
                 let (id,) = arguments::<(UserId,)>(json)?;
                 if id != self.subject {

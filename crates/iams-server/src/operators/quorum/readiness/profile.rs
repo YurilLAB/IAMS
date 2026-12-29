@@ -112,6 +112,13 @@ impl Profile {
         self.scope == Scope::Issuer
     }
 
+    pub(crate) fn issuer_matches(&self, root: Digest, startup: Digest, domain: &Domain) -> bool {
+        self.scope == Scope::Issuer
+            && self.root == root
+            && self.startup == startup
+            && Lease::domain_pin(domain) == Some(self.domain)
+    }
+
     pub(crate) fn grants(&self, root: Digest, startup: Digest, domain: &Domain) -> bool {
         self.scope == Scope::Grant
             && self.root == root

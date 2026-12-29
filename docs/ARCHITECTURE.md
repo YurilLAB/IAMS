@@ -17,7 +17,11 @@ collector sees a proposal digest, the confined orderer has a restricted
 PostgreSQL login, and the record signer has a separate key. Its only
 shared revocation applies to the test session projection.
 
-The [OIDC fixture](QUORUM-OIDC.md) checks the complete bundle at code
+The [supervised OIDC listener](QUORUM-OIDC.md#supervised-http-listener)
+runs separately from its credential verifier. The listener has a public
+JWT key and distinct sockets for login questions, audit observations
+and screened storage. The verifier has no network or database connection.
+The OIDC workers check the complete bundle at code
 release, external JWT signing and credential insertion. Its confined token
 orderer connects to the signer and a PostgreSQL decision register. A private
 evidence Porter handles internal reads, attempts and one-way consumption.

@@ -25,7 +25,7 @@ use crate::when;
 /// When to come back if there are too many.
 const RETRY_SECS: &str = "5";
 
-fn cacheable_json(value: serde_json::Value) -> Response {
+pub(crate) fn cacheable_json(value: serde_json::Value) -> Response {
     let mut res = Json(value).into_response();
     res.headers_mut().insert(
         header::CACHE_CONTROL,

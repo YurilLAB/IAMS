@@ -92,6 +92,10 @@ enum Command {
             value_name = "PLAN_PIN"
         )]
         quorum_grants: Option<String>,
+        /// Supervised experimental personal OIDC listener. Requires
+        /// independent enrollment and inherited Linux service channels.
+        #[arg(long, conflicts_with_all=["with_porter","quorum_grants"],allow_hyphen_values=true,value_name="PLAN_PIN")]
+        quorum_issuer: Option<String>,
     },
     /// The process that has the administrator console. The server starts it.
     #[command(hide = true)]
@@ -431,6 +435,15 @@ enum Command {
     FamilyHolds {
         #[arg(long)]
         journal: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Private credential verifier. No local token key or network.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    IssuerVerifier {
+        #[arg(long)]
+        audit: PathBuf,
         #[arg(long, allow_hyphen_values = true)]
         pin: String,
     },
@@ -785,7 +798,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             config,
             with_porter,
             quorum_grants,
+            quorum_issuer,
         } => {
+            if let Some(_pin) = quorum_issuer {
+                #[cfg(target_os = "linux")]
+                return operators::quorum::issuer::entry::serve(&config, &_pin)
+                    .map_err(|_| "supervised issuer stopped".into());
+                #[cfg(not(target_os = "linux"))]
+                return Err("supervised issuer requires Linux".into());
+            }
             if let Some(_pin) = quorum_grants {
                 #[cfg(target_os = "linux")]
                 return iams_server::porter::grant::process::run(&config, &_pin)
@@ -864,6 +885,11 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::FamilyHolds { journal, pin } => {
             operators::quorum::holds::family::run(&journal, &pin)
                 .map_err(|_| "family journal stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::IssuerVerifier { audit, pin } => {
+            operators::quorum::issuer::entry::verifier(&audit, &pin)
+                .map_err(|_| "issuer verifier stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::EvidencePorter { pin } => {

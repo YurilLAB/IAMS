@@ -16,7 +16,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 /// Enrollment is prior to the fixture's initial, independently verified epoch.
-async fn enroll(t: &T) -> Zeroizing<Vec<u8>> {
+pub(super) async fn enroll(t: &T) -> Zeroizing<Vec<u8>> {
     let own = access(&sign_in(t, "bob", "openid iams:account").await);
     let begin = send(
         t,
@@ -185,13 +185,23 @@ async fn realm(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     issued: i64,
     codes: i64,
     refresh: i64,
     results: i64,
 }
-async fn state(pool: &PgPool, schema: &str) -> State {
+impl State {
+    pub(super) fn after(self, codes: i64, refresh: i64) -> Self {
+        Self {
+            issued: self.issued + codes + refresh,
+            codes: self.codes + codes,
+            refresh: self.refresh + refresh,
+            results: self.results + refresh,
+        }
+    }
+}
+pub(super) async fn state(pool: &PgPool, schema: &str) -> State {
     let row=query(&format!("SELECT (SELECT count(*) FROM {schema}.releases) AS issued, (SELECT count(*) FROM {schema}.releases WHERE applied) AS applied,
       (SELECT count(*) FROM {schema}.auth_codes) AS codes,
       (SELECT count(*) FROM {schema}.refresh_tokens) AS refresh,
@@ -537,6 +547,11 @@ async fn scenario(url: &str, pool: &PgPool, fail: Failure) {
 }
 pub(super) async fn exercise(url: &str) {
     let pool = PgPool::connect(url).await.unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--supervised") {
+        super::supervised::exercise(url, &pool).await;
+        pool.close().await;
+        return;
+    }
     if std::env::args().nth(2).as_deref() == Some("--reconcile") {
         scenario(url, &pool, Failure::Reconcile).await;
         pool.close().await;
@@ -606,6 +621,7 @@ pub(super) async fn exercise(url: &str) {
         .await
         .unwrap();
     }
+    super::supervised::exercise(url, &pool).await;
     pool.close().await;
     println!(
         "PostgreSQL OIDC confined orderer and screened credential Porter rejected stale plans and unrelated work"

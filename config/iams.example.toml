@@ -30,8 +30,8 @@ data_dir = "./data"
 # scan_errands = true
 # This general server refuses keeper_quorum = true. The supervised Linux
 # grant service has its own strict profile in iams.grants.example.toml and
-# requires independent provisioning. The isolated issuer's verification
-# pins are illustrated in iams.issuer.example.toml. Never put private
+# requires independent provisioning. The separate supervised issuer uses
+# iams.issuer.example.toml and a pre-enrolled account. Never put private
 # ordering, keeper or signing keys in this file.
 # keeper_quorum = false
 
