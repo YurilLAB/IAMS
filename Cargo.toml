@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -22,13 +22,13 @@ keywords = ["iam", "oidc", "oauth2", "rbac", "security"]
 categories = ["authentication", "web-programming"]
 
 [workspace.dependencies]
-iams-core = { path = "crates/iams-core", version = "0.2.0" }
-iams-crypto = { path = "crates/iams-crypto", version = "0.2.0" }
-iams-mfa = { path = "crates/iams-mfa", version = "0.2.0" }
-iams-audit = { path = "crates/iams-audit", version = "0.2.0" }
-iams-webauthn = { path = "crates/iams-webauthn", version = "0.2.0" }
-iams-oidc = { path = "crates/iams-oidc", version = "0.2.0" }
-iams-store-postgres = { path = "crates/iams-store-postgres", version = "0.2.0" }
+iams-core = { path = "crates/iams-core", version = "0.3.0" }
+iams-crypto = { path = "crates/iams-crypto", version = "0.3.0" }
+iams-mfa = { path = "crates/iams-mfa", version = "0.3.0" }
+iams-audit = { path = "crates/iams-audit", version = "0.3.0" }
+iams-webauthn = { path = "crates/iams-webauthn", version = "0.3.0" }
+iams-oidc = { path = "crates/iams-oidc", version = "0.3.0" }
+iams-store-postgres = { path = "crates/iams-store-postgres", version = "0.3.0" }
 
 argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"
