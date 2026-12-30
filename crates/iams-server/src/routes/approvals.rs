@@ -1,5 +1,5 @@
 //! Changes that open a door, and those that take two administrators for it
-//! (`security.admin_require_approval`).
+//! (`security.admin_require_approval`), or operators (`operators.administrators`).
 //!
 //! Whoever wants to get into an organisation calls its help desk, with a voice
 //! that sounds like a colleague's, or takes over the account of one
@@ -14,7 +14,15 @@
 //!
 //! The authority goes by the same rules. It seals what was asked for, and only
 //! signs the change if somebody else approves exactly that.
+//!
+//! With `operators.administrators`, no number of administrators is enough for a role that
+//! makes another one, or for getting into the account of one. The first two steps are the
+//! same, but the answer has a text in it that operators sign on computers of their own. Any
+//! administrator who could make the change hands in what they send back, all at once. The
+//! authority checks the signatures, and they stay with the account
+//! (see [`appointed`](iams_oidc::authority::appointed)).
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -26,18 +34,22 @@ use iams_core::permission::builtin;
 use iams_core::{Permission, rbac};
 use iams_oidc::alert::AlertKind;
 use iams_oidc::authority::Proof;
+use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::bearer::BearerError;
 use iams_oidc::{SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::admin::Admin;
+use super::admin::{Admin, approved};
 use crate::app::Shared;
 use crate::http::{ApiError, Credentials, Who};
+use crate::operators;
 
 /// So many administrators get mail about a request. The others see it in the
 /// list.
 const MOST_TOLD: usize = 20;
+/// There are never more operators than ten. Some may have sent theirs twice.
+const MOST_APPROVALS: usize = 20;
 
 pub fn router() -> Router<Shared> {
     Router::new()
@@ -132,10 +144,33 @@ struct RequestView {
     expires_at: u64,
     /// Somebody else has to approve it.
     yours: bool,
+    /// Or operators, if this is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    for_operators: Option<ForOperators>,
+}
+
+/// What operators have to do about it.
+#[derive(Debug, Serialize)]
+struct ForOperators {
+    /// What they approve with `iams operator approve`.
+    request: String,
+    /// So many of them.
+    needed: usize,
+    /// The names of their keys.
+    operators: Vec<String>,
 }
 
 impl RequestView {
-    fn new(request: &ChangeRequest, user: &User, asked_by: &User, admin: &Admin, now: u64) -> Self {
+    fn new(
+        s: &Shared,
+        request: &ChangeRequest,
+        user: &User,
+        asked_by: &User,
+        admin: &Admin,
+    ) -> Self {
+        let now = s.provider.now();
+        let text = request.for_operators.clone();
+        let appointers = s.provider.config.appointers.as_ref();
         Self {
             id: request.id.clone(),
             change: request.change.clone(),
@@ -146,6 +181,11 @@ impl RequestView {
             asked_at: request.asked_at,
             expires_at: request.expires_at,
             yours: asked_by.id == admin.auth.user.id,
+            for_operators: text.map(|request| ForOperators {
+                request,
+                needed: appointers.map_or(0, Appointers::needed),
+                operators: appointers.map(Appointers::names).unwrap_or_default(),
+            }),
         }
     }
 }
@@ -158,12 +198,42 @@ impl Admin {
         user: &User,
         change: Opening,
     ) -> Result<Response, ApiError> {
-        if s.provider.config.admin_requires_approval && change.matters_to(user) {
+        let config = &s.provider.config;
+        if !change.matters_to(user) {
+            // There is nothing to approve.
+        } else if config.appointers.is_some()
+            && self.is_about_admin(user, &change, s.provider.now())
+        {
+            if matches!(change, Opening::Role { .. }) && user.has_no_owner_yet() {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "no_owner_yet",
+                    "nobody has signed in to this account yet, and whoever gets hold of the \
+                     invitation would be an administrator; invite its owner, and ask again when \
+                     they have chosen a password",
+                ));
+            }
+            return self.ask_operators(s, user, change).await;
+        } else if config.admin_requires_approval {
             return self.ask(s, user, change).await;
         }
         let proof = self.proof(Some(user), given(&change, &self.roles).map(|r| r.id));
         let user = self.make(s, user, &change, proof, None).await?;
         Ok(Json(self.view(s, &user)).into_response())
+    }
+
+    /// Whether this makes an administrator, or lets somebody into the account of one.
+    fn is_about_admin(&self, user: &User, change: &Opening, now: u64) -> bool {
+        match change {
+            Opening::Role { .. } => given(change, &self.roles).is_some_and(rbac::is_for_admins),
+            _ => {
+                let mut theirs = user.roles_at(now);
+                theirs.any(|id| {
+                    let known = self.roles.iter().find(|r| r.id == *id);
+                    known.is_none_or(rbac::is_for_admins)
+                })
+            }
+        }
     }
 
     async fn make(
@@ -177,6 +247,10 @@ impl Admin {
         let p = &s.provider;
         let mut after = before.clone();
         change.apply(&mut after, p.now());
+        let by_operators = match &proof {
+            Proof::Approval { signatures, .. } => signatures.len(),
+            _ => 0,
+        };
         let user = p.save_user(before, after, proof).await?;
         let action = match change {
             Opening::MfaReset => "admin.mfa_reset",
@@ -201,6 +275,9 @@ impl Admin {
         if let Some(first) = asked_by {
             event = event.detail("asked_by", first.id);
         }
+        if by_operators > 0 {
+            event = event.detail("operators", by_operators);
+        }
         p.record(event)?;
         match change {
             Opening::MfaReset => p.alert(&user, AlertKind::MfaReset, &self.visitor).await,
@@ -211,7 +288,10 @@ impl Admin {
             _ => {}
         }
         let (what, mut done) = words(change, before, &self.roles, p.now());
-        if let Some(first) = asked_by {
+        if by_operators > 0 {
+            done = format!("{done}, which {by_operators} operators have approved");
+        }
+        if let Some(first) = asked_by.filter(|first| first.id != self.auth.user.id) {
             done = format!("{done}, which {} had asked for", first.username);
             let approved = &self.auth.user.username;
             let what = format!("asked to {what}, which {approved} has approved");
@@ -222,12 +302,35 @@ impl Admin {
         Ok(user)
     }
 
-    /// Leave it to another administrator.
-    async fn ask(&self, s: &Shared, user: &User, change: Opening) -> Result<Response, ApiError> {
+    /// Leave it to the operators.
+    async fn ask_operators(
+        &self,
+        s: &Shared,
+        user: &User,
+        change: Opening,
+    ) -> Result<Response, ApiError> {
+        let (request, _) = self.put_down(s, user, change).await?;
+        let answer = json!({
+            "approval_required": true,
+            "request": RequestView::new(s, &request, user, &self.auth.user, self),
+            "note": "nothing has changed yet; send for_operators.request to the operators, who \
+                     approve it on their own computers with `iams operator approve`, and hand in \
+                     what enough of them send back, all at once",
+        });
+        Ok((StatusCode::ACCEPTED, Json(answer)).into_response())
+    }
+
+    /// Put down what has to be approved, and tell the owner of the account and whoever has
+    /// asked. Returns what it is about in words, too.
+    async fn put_down(
+        &self,
+        s: &Shared,
+        user: &User,
+        change: Opening,
+    ) -> Result<(ChangeRequest, String), ApiError> {
         let p = &s.provider;
         let proof = self.proof(Some(user), given(&change, &self.roles).map(|r| r.id));
         let request = p.ask_for_change(user, change, proof).await?;
-        let me = &self.auth.user;
         let (what, _) = words(&request.change, user, &self.roles, p.now());
         p.record(
             self.event("admin.approval_asked", Outcome::Success)
@@ -246,11 +349,20 @@ impl Admin {
             p.alert(user, kind, &self.visitor).await;
         }
         self.report(s, format!("asked to {what}")).await;
+        Ok((request, what))
+    }
 
+    /// Leave it to another administrator.
+    async fn ask(&self, s: &Shared, user: &User, change: Opening) -> Result<Response, ApiError> {
+        let (request, what) = self.put_down(s, user, change).await?;
+        let (p, me) = (&s.provider, &self.auth.user);
         let all = p.store.list_users(self.tenant()).await?;
         let others: Vec<&User> = all
             .iter()
-            .filter(|u| u.id != me.id && is_up_to(u, &self.roles, &request.change, user, p.now()))
+            .filter(|u| {
+                let acting = approved(s, u, &self.roles);
+                u.id != me.id && is_up_to(&acting, &self.roles, &request.change, user, p.now())
+            })
             .collect();
         for other in others.iter().take(MOST_TOLD) {
             let wanted = AlertKind::ApprovalWanted {
@@ -262,7 +374,7 @@ impl Admin {
         }
         let answer = json!({
             "approval_required": true,
-            "request": RequestView::new(&request, user, me, self, p.now()),
+            "request": RequestView::new(s, &request, user, me, self),
             "approvers": others.len(),
             "note": if others.is_empty() {
                 "nobody else is able to approve this; another administrator needs the same permissions"
@@ -363,16 +475,62 @@ async fn list(
     {
         admin.require(&s, area(&request.change).1)?;
         if let Some((user, asked_by)) = admin.accounts(&s, request).await? {
-            views.push(RequestView::new(
-                request,
-                &user,
-                &asked_by,
-                &admin,
-                s.provider.now(),
-            ));
+            views.push(RequestView::new(&s, request, &user, &asked_by, &admin));
         }
     }
     Ok(Json(views).into_response())
+}
+
+/// What comes with an approval. Another administrator has nothing to say but yes.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approve {
+    /// What the operators have sent back.
+    #[serde(default)]
+    approvals: Vec<String>,
+}
+
+/// The signatures of the operators, if `request` takes them and there are enough.
+fn signatures(
+    s: &Shared,
+    request: &ChangeRequest,
+    approvals: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let wrong = |why: String| ApiError::new(StatusCode::BAD_REQUEST, "operators_required", why);
+    let Some(text) = &request.for_operators else {
+        return match approvals {
+            [] => Ok(Vec::new()),
+            _ => Err(ApiError::bad_request(
+                "this takes another administrator, and no operators",
+            )),
+        };
+    };
+    let Some(appointers) = &s.provider.config.appointers else {
+        return Err(outdated());
+    };
+    if approvals.len() > MOST_APPROVALS {
+        return Err(wrong("there aren't so many operators".into()));
+    }
+    let mut signed = operators::by_request(approvals).map_err(wrong)?;
+    let signatures = signed.remove(text).unwrap_or_default();
+    if !signed.is_empty() {
+        return Err(wrong(
+            "some of these are approvals of another request; send the operators the text of this \
+             one"
+            .into(),
+        ));
+    }
+    let approved = appointers.have_approved(text, &signatures);
+    approved.map_err(|why| wrong(format!("{why}; hand in all approvals at once")))?;
+    Ok(signatures)
+}
+
+fn outdated() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "outdated",
+        "this was asked for when other people had to approve it; ask again if it is still wanted",
+    )
 }
 
 async fn approve(
@@ -380,11 +538,14 @@ async fn approve(
     Who(visitor): Who,
     credentials: Credentials,
     Path(id): Path<String>,
+    sent: Result<Option<Json<Approve>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let (admin, scope) = Admin::load_any(&s, &credentials, visitor).await?;
     let (request, user, asked_by) = admin.request(&s, scope, &id).await?;
     let change = &request.change;
-    if asked_by.id == admin.auth.user.id {
+    let sent = sent.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let signatures = signatures(&s, &request, &sent.unwrap_or_default().0.approvals)?;
+    if asked_by.id == admin.auth.user.id && signatures.is_empty() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "another_administrator_required",
@@ -399,13 +560,7 @@ async fn approve(
         }
         _ => admin.require_authority_over(&s, &user, true)?,
     }
-    if !is_up_to(
-        &admin.auth.user,
-        &admin.roles,
-        change,
-        &user,
-        s.provider.now(),
-    ) {
+    if !is_up_to(&admin.acting, &admin.roles, change, &user, s.provider.now()) {
         return Err(ApiError::bad_request(
             "use the account API to change your own MFA",
         ));
@@ -418,6 +573,7 @@ async fn approve(
         request: request.sealed.clone(),
         asked_by: Box::new(asked_by.clone()),
         approved_by: caller,
+        signatures,
     };
     let user = admin
         .make(&s, &user, change, proof, Some(&asked_by))

@@ -42,6 +42,14 @@ enabling an account answer `202` with `{"approval_required": true, "request": {"
 "description", "expires_at", ...}, "approvers": 2}`. `approvers` is how many others
 could approve it.
 
+If [operators approve administrators](ADMINISTRATION.md#three-of-five-people-say-who-is-an-administrator), whatever makes one,
+or opens the account of one, answers `202` as well, and `request` has `"for_operators": {"request": "iams_request_…", "needed": 3,
+"operators": [...]}`, with the names of their keys. Send them `request`, and `POST /approvals/{id}/approve` with all that they
+send back: `{"approvals": ["iams_approval_…", ...]}`. Whoever has asked may do that. If there are too few or wrong ones, the
+answer is `400` with `operators_required`, and says what is missing; nothing is lost, and the request is still there. The same
+word with `403` means that the caller has a role for administrators that the operators haven't approved. `no_owner_yet`: the person
+has to choose a password first.
+
 Refusals say what to do: `mfa_required`, `passkey_required` and `login_required`
 mean sign in again, `too_many_changes` means wait, `on_hold` that there was
 [an alarm](RECOVERY.md#after-an-alarm-nobody-new-gets-in), and `invalid_dpop_proof` that

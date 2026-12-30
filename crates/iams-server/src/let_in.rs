@@ -14,6 +14,7 @@ use iams_audit::{Event, Outcome};
 use iams_core::model::{Role, User};
 use iams_core::{Clock, Store, SystemClock, rbac, validate};
 use iams_oidc::authority::aftermath::take_ways_in;
+use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::authority::{GuardedStore, Proof, Signed, held_until};
 use iams_oidc::defence::LET_IN;
 use iams_oidc::discovery::INVITATION_PATH;
@@ -215,6 +216,10 @@ pub async fn let_in(cfg: &Config, key: MasterKeyFrom, whom: &Whom) -> Result<Let
         user: &user,
         policies,
         is_admin: is_admin(&user),
+        waits_for: match keeper.not_approved(&user, &roles).is_empty() {
+            true => None,
+            false => keeper.appointers().map(Appointers::needed),
+        },
         others: whom.nobody_else.then_some(&*lost),
         strange,
         held_until,
@@ -291,6 +296,8 @@ pub(crate) fn is_admin(user: &User, roles: &[Role], now: u64) -> bool {
 struct Told<'a> {
     user: &'a User,
     is_admin: bool,
+    /// They only are if so many operators have approved it, and they haven't.
+    waits_for: Option<usize>,
     /// Those that keep them out for now.
     policies: Option<String>,
     /// Those who were administrators, if they were to go.
@@ -326,6 +333,14 @@ impl Told<'_> {
         if !self.is_admin {
             says.push(format!(
                 "{:?} is no administrator. If they should be one, run this again with --role.",
+                self.user.username
+            ));
+        }
+        if let Some(needed) = self.waits_for {
+            says.push(format!(
+                "It takes the approval of {needed} operators to be an administrator, and {:?} doesn't \
+                 have it. Once they have chosen a password, stop IAMS and run `iams administrators \
+                 --accept`.",
                 self.user.username
             ));
         }

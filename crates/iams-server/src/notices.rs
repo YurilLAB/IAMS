@@ -17,14 +17,15 @@ use iams_audit::{Bundle, Happened, MOST_ADDRESSES, Record};
 use iams_core::UserId;
 use iams_oidc::authority::COPIED_KEYS;
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, AFTER_A_RESTART, ALARM,
-    ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE, AUDIT_LOG_BEGUN,
-    AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN,
-    AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED, COLLECTOR_CHANGED, COUNTS,
-    FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN, LONG_SILENCE, MESSAGES_MISSING,
-    NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, RECORD_OUTDATED, RECORDS_FORGED,
-    RECORDS_GONE, RECORDS_UNCLEAR, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE,
-    SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT, is_bait, sign,
+    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ADMINISTRATOR_NOT_APPROVED,
+    AFTER_A_RESTART, ALARM, ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
+    AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
+    AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED,
+    COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN,
+    LONG_SILENCE, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET,
+    RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, SESSION_OVERUSED,
+    SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT,
+    is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -113,7 +114,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 54] = [
+const BY_WEIGHT: [&str; 55] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -126,6 +127,7 @@ const BY_WEIGHT: [&str; 54] = [
     SOURCE_ENDS,
     TOO_MANY_LEFT,
     ADMINISTRATOR_LEFT,
+    ADMINISTRATOR_NOT_APPROVED,
     "authz.escalation_blocked",
     SESSION_OVERUSED,
     NOT_AS_SHOWN,
@@ -248,6 +250,7 @@ fn subject(worst: &Record) -> String {
         SOURCE_ENDS => "soon, nobody will say who has left",
         TOO_MANY_LEFT => "very many people leave at once",
         ADMINISTRATOR_LEFT => "the account of an administrator was switched off",
+        ADMINISTRATOR_NOT_APPROVED => "somebody is an administrator without the operators",
         _ => "somebody is trying passwords",
     };
     format!("IAMS: {what}")
@@ -296,7 +299,7 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
         ),
         ADMINISTRATOR_ADDED => format!(
             "Administrator {:?} has given {:?} (account {account}) the role {:?}, which makes an \
-             administrator of them{}{}. If nobody planned that, somebody else may be using the \
+             administrator of them{}{}{}. If nobody planned that, somebody else may be using the \
              sign-in of {:?} and wants to keep a way in: take the role away and disable both \
              accounts until you know.",
             detail("by"),
@@ -310,7 +313,21 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 true => format!(", as {:?} had asked for", detail("asked_by")),
                 false => String::new(),
             },
+            match record.details.contains_key("operators") {
+                true => format!(", and {} operators have approved it", detail("operators")),
+                false => String::new(),
+            },
             detail("by"),
+        ),
+        ADMINISTRATOR_NOT_APPROVED => format!(
+            "{:?} (account {account}) wanted to use the admin API with the role {:?}, but the \
+             operators haven't approved that they are an administrator, so nothing came of it. If \
+             it is right that they are one, run `iams administrators` on the machine that IAMS runs \
+             on and have the operators approve it. If nobody knows why they have the role, somebody \
+             may have written it into the store with a copy of the master key: see \"After a \
+             break-in\" in docs/RECOVERY.md.",
+            detail("username"),
+            detail("roles"),
         ),
         APPLICATION_ACCESS if detail("what") == "networks" => format!(
             "Administrator {:?} has changed the networks that the secret or key of the application \
@@ -1307,9 +1324,29 @@ mod tests {
             .detail("role", "helpdesk");
         let text = described(new.clone());
         assert!(text.contains("an administrator of them. If"), "{text}");
-        let text = described(new.detail("hours", 8).detail("asked_by", "root"));
+        let text = described(new.clone().detail("hours", 8).detail("asked_by", "root"));
         let words = "an administrator of them for up to 8 h, as \"root\" had asked for. If";
         assert!(text.contains(words), "{text}");
+        let text = described(new.clone().detail("operators", 3));
+        let words = "an administrator of them, and 3 operators have approved it. If";
+        assert!(text.contains(words), "{text}");
+    }
+
+    #[test]
+    fn it_says_who_is_no_administrator_without_the_operators() {
+        let used = event(ADMINISTRATOR_NOT_APPROVED)
+            .detail("username", "eve")
+            .detail("roles", "admin");
+        let (subject, text) = in_words(after([used]));
+        assert!(subject.contains("without the operators"), "{subject}");
+        for expected in [
+            "\"eve\"",
+            "\"admin\"",
+            "nothing came of it",
+            "After a break-in",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
     }
 
     #[test]

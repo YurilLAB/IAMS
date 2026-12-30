@@ -53,7 +53,8 @@ use iams_server::plain::plain;
 use iams_server::runtime::{Found, Held, StartupError};
 use iams_server::sending::{self, Way};
 use iams_server::{
-    admin_router, collector, files, find, keystore, router, runtime, stock, takeback,
+    admin_router, administrators, collector, files, find, keystore, router, runtime, stock,
+    takeback,
 };
 use jiff::tz::TimeZone;
 use tokio::time::MissedTickBehavior;
@@ -285,6 +286,23 @@ enum Command {
         username: String,
         /// What an operator has sent back, if the command asks for their approval. Can be
         /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+    },
+    /// Who is an administrator, and which operators have approved it. With `administrators =
+    /// true` in `[operators]`, such a role counts for nothing without them. This asks them about
+    /// everybody who has one without: whoever was an administrator before, comes from the
+    /// configuration file, or was approved by operators who aren't any more. Stop the server
+    /// first.
+    Administrators {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// They are to stay administrators: print what the operators have to approve.
+        #[arg(long)]
+        accept: bool,
+        /// What an operator has sent back. Can be given more than once: it takes enough of
+        /// them at the same time.
         #[arg(long)]
         approval: Vec<String>,
     },
@@ -1060,6 +1078,26 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 ))
                 .map(|said| show(&format!("ok: {said}")))
         }
+        Command::Administrators {
+            config,
+            accept,
+            approval,
+        } => {
+            let cfg = load_for_data(&config)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(administrators::administrators(
+                    &cfg,
+                    master_key(&cfg)?,
+                    &administrators::Accepted {
+                        accept,
+                        approvals: approval,
+                    },
+                    &mut |line| show(&line),
+                ))
+        }
         Command::LetIn {
             config,
             tenant,
@@ -1270,6 +1308,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 cfg.server.issuer,
                 cfg.tenants.len()
             );
+            if let Some(to_do) = cfg.operators().and_then(|o| administrators::what_to_do(&o)) {
+                println!("note: {to_do}");
+            }
             for role in elsewhere {
                 println!(
                     "note: an account has the role {role}, which isn't in this file; IAMS only \

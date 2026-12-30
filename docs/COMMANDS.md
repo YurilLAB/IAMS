@@ -22,6 +22,7 @@ iams collector read | verify | prove | check-proof | witness   read and check wh
 iams decoy secret     -c iams.toml --place NAME   a secret that raises an alarm when somebody tries it
 iams decoy accounts   -c iams.toml   which accounts are decoys
 iams enable-account   -c iams.toml USERNAME   enable an account when no administrator can (IAMS must be stopped)
+iams administrators   -c iams.toml   who is an administrator, and which operators have approved it (--accept: ask them; IAMS must be stopped)
 iams let-in           -c iams.toml USERNAME   a link for a new password, when the owner can't get in (IAMS must be stopped)
 iams backup new-key   FILE           generate a recovery key, which opens backups (--passphrase: and takes one)
 iams backup create    -c iams.toml TO   make a backup: a new file, or in a folder (IAMS can go on)

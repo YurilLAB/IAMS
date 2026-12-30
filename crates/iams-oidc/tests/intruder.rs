@@ -15,18 +15,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iams_audit::{AuditLog, MemorySink, Record, Sink};
 use iams_core::model::{
-    Card, ClientKind, KnownDevice, OAuthClient, Opening, Passkey, PreviousPassword, Provisioned,
-    Role, Tenant, TotpEnrollment, User, UserStatus,
+    Card, ChangeRequest, ClientKind, KnownDevice, OAuthClient, Opening, Passkey, PreviousPassword,
+    Provisioned, Role, Tenant, TotpEnrollment, User, UserStatus,
 };
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, Permission, RoleId, StoreError, TenantId, UserId};
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::dpop::testing::App;
 use iams_crypto::issued::Kind;
+use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{Algorithm, SealKey, Secret, SigningKey, b64, hash, random};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_oidc::ProviderError;
 use iams_oidc::alert::Visitor;
+use iams_oidc::authority::appointed::{Appointers, Appointing, Appointment, Matter, to_keep};
 use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{
@@ -1458,6 +1460,7 @@ async fn doors_take_two_administrators() {
             request: request.into(),
             asked_by: Box::new(asked_by.clone()),
             approved_by: Box::new(by),
+            signatures: Vec::new(),
         };
         let now = s.clock.now();
         s.change(user, proof, |u| change.apply(u, now))
@@ -1608,6 +1611,7 @@ async fn a_request_is_approved_once() {
         request: request.sealed.clone(),
         asked_by: Box::new(s.admin.clone()),
         approved_by: Box::new(s.caller(&s.helpdesk, "iams:admin:recovery", &[&s.helpdesk_role])),
+        signatures: Vec::new(),
     };
     let now = s.clock.now();
     let first = s.change(&alice, approval(), |u| Opening::MfaReset.apply(u, now));
@@ -1640,6 +1644,7 @@ async fn a_request_does_not_survive_a_change() {
             request: request.into(),
             asked_by: Box::new(asked_by.clone()),
             approved_by: Box::new(s.caller(&s.helpdesk, "iams:admin:recovery", &roles)),
+            signatures: Vec::new(),
         };
         let now = s.clock.now();
         s.change(user, proof, |u| Opening::MfaReset.apply(u, now))
@@ -1934,6 +1939,7 @@ async fn what_an_administrator_has_seen_is_what_happens() {
             request: request.sealed.clone(),
             asked_by: Box::new(s.admin.clone()),
             approved_by: Box::new(caller(&s.helpdesk, &second, &path, seen)),
+            signatures: Vec::new(),
         };
         outcome(s.change(&alice, by, |u| {
             Opening::MfaReset.apply(u, s.clock.now());
@@ -2021,6 +2027,7 @@ async fn a_signed_approval_is_good_for_one_request() {
                 ticket: None,
                 possession: sent(path, Some(&token)),
             }),
+            signatures: Vec::new(),
         };
         let now = s.clock.now();
         s.change(&alice, proof, |u| Opening::MfaReset.apply(u, now))
@@ -2422,6 +2429,7 @@ async fn an_alarm_holds_up_what_two_administrators_agree_on() {
             request: request.sealed.clone(),
             asked_by: Box::new(s.admin.clone()),
             approved_by: Box::new(by(&s.helpdesk)),
+            signatures: Vec::new(),
         };
         let now = s.clock.now();
         s.change(&s.mallory, proof, |u| change.apply(u, now))
@@ -4574,6 +4582,7 @@ async fn who_is_an_administrator_until_tonight_is_none_tomorrow() {
             request: request.sealed.clone(),
             asked_by: Box::new(temp.clone()),
             approved_by: Box::new(s.caller(&s.admin, "iams:admin:users", &all)),
+            signatures: Vec::new(),
         };
         s.change(&s.mallory, proof, own_mail)
     };
@@ -4880,4 +4889,525 @@ async fn whoever_carries_the_audit_log_cannot_say_that_it_is_there() {
         .rfind(|r| r.action == "system.audit_log_not_outside");
     let why = &last.unwrap().details["why"];
     assert!(why.starts_with("[31mxxx") && why.len() == 200, "{why}");
+}
+
+/// Where it takes three of five people with keys of their own to make an administrator. None
+/// of these keys is on any machine that an intruder could get into.
+struct Guarded {
+    s: Site,
+    five: Vec<OperatorSecret>,
+    appointers: Appointers,
+}
+
+impl std::ops::Deref for Guarded {
+    type Target = Site;
+    fn deref(&self) -> &Site {
+        &self.s
+    }
+}
+
+fn signed_by(who: &[OperatorSecret], text: &str) -> Vec<String> {
+    let each = who.iter().map(|one| one.sign_by_name(text.as_bytes()));
+    each.collect()
+}
+
+/// With the approval of these for the two administrators that there are.
+async fn guarded() -> Guarded {
+    let s = site().await;
+    let five: Vec<_> = (0..5).map(|_| OperatorSecret::generate()).collect();
+    let keys = five.iter().map(OperatorSecret::public).collect();
+    let appointers = Appointers::new(keys, 3, ISSUER);
+    let mut g = Guarded {
+        s,
+        five,
+        appointers,
+    };
+    let next = g.starting_again();
+    let approve = |user: &User, role: &Role| {
+        let kept = g.approved(&g.five[..3], user, role);
+        let mut parts = kept.split(' ').map(String::from);
+        let (text, signatures) = (parts.next().unwrap(), parts.collect::<Vec<_>>());
+        next.appoint(user, role, (&text, &signatures), &g.appointers)
+            .unwrap()
+    };
+    let admin = approve(&g.admin, &g.admin_role);
+    let helpdesk = approve(&g.helpdesk, &g.helpdesk_role);
+    ask(&next).open_for_business().unwrap();
+    g.goes_on_with(next);
+    for user in [&admin, &helpdesk] {
+        g.p.store.update_user(user.clone()).await.unwrap();
+    }
+    (g.s.admin, g.s.helpdesk) = (admin, helpdesk);
+    g
+}
+
+impl Guarded {
+    /// The next start, before anybody can reach the server.
+    fn starting_again(&self) -> LocalAuthority {
+        let next = self
+            .starting()
+            .with_appointers(Some(self.appointers.clone()));
+        let tenant = self.user.tenant_id;
+        ask(&next)
+            .name_organisation(tenant, "acme".into(), false)
+            .unwrap();
+        next
+    }
+
+    fn goes_on_with(&mut self, next: LocalAuthority) {
+        self.s.h.authority = Arc::new(next);
+        self.s.h.p.authority = self.s.h.authority.clone();
+    }
+
+    /// What an account keeps if these have approved that `user` has `role`.
+    fn approved(&self, by: &[OperatorSecret], user: &User, role: &Role) -> String {
+        let matter = Matter::Administrators(vec![Appointment::of(user, role, "acme")]);
+        let text = Appointing::new(ISSUER, self.clock.now(), None, matter).text();
+        to_keep(&text, &signed_by(by, &text))
+    }
+
+    fn by_admin(&self, area: &str) -> Caller {
+        let roles = [&self.admin_role, &self.helpdesk_role];
+        self.caller(&self.admin, &format!("iams:admin:{area}"), &roles)
+    }
+
+    /// Somebody asks for this in the console, and gets a text for the operators.
+    fn ask_for(&self, user: &User, area: &str, change: &Opening) -> (ChangeRequest, String) {
+        let by = proof(self.by_admin(area));
+        let asked = self
+            .asks()
+            .ask_for_change(Box::new(user.clone()), change.clone(), by);
+        let request = asked.unwrap();
+        let text = request.for_operators.clone().expect("it takes them");
+        (request, text)
+    }
+
+    /// Whoever has asked hands in what they have got.
+    fn hand_in(
+        &self,
+        (request, change): (&ChangeRequest, &Opening),
+        area: &str,
+        user: &User,
+        signatures: Vec<String>,
+    ) -> Result<Box<User>, Refusal> {
+        let proof = Proof::Approval {
+            request: request.sealed.clone(),
+            asked_by: Box::new(self.admin.clone()),
+            approved_by: Box::new(self.by_admin(area)),
+            signatures,
+        };
+        let now = self.clock.now();
+        self.change(user, proof, |u| change.apply(u, now))
+    }
+
+    /// `user` uses the console: switches off the account of Alice.
+    fn uses_the_console(&self, user: &User, roles: &[&Role]) -> Result<Box<User>, Refusal> {
+        let caller = self.caller(user, "iams:admin:users", roles);
+        self.change(&self.user, proof(caller), |u| {
+            u.status = UserStatus::Disabled;
+        })
+    }
+}
+
+/// Three of the five have to have signed exactly this, and one of them twice is one.
+#[tokio::test]
+async fn an_administrator_takes_the_operators() {
+    let g = guarded().await;
+    let role = Opening::Role {
+        role: g.helpdesk_role.id,
+        until: None,
+    };
+    // Two administrators can't do it any more, let alone one.
+    let make = |u: &mut User| u.give_role(g.helpdesk_role.id, None);
+    let alone = g.change(&g.mallory, proof(g.by_admin("roles")), make);
+    assert_eq!(forbidden(alone), "do without the operators");
+
+    let (request, text) = g.ask_for(&g.mallory, "roles", &role);
+    let asked = Appointing::read(&text).unwrap();
+    assert_eq!((&*asked.issuer, asked.at), (ISSUER, g.clock.now()));
+    assert_eq!(asked.asked_by.as_deref(), Some("root"));
+    let [one] = asked.appointments() else {
+        panic!("{asked:?}");
+    };
+    let expected = Appointment {
+        organisation: "acme".into(),
+        tenant: g.mallory.tenant_id,
+        user: g.mallory.id,
+        username: "mallory".into(),
+        email: Some("mallory@acme.example".into()),
+        role: g.helpdesk_role.id,
+        role_name: "helpdesk".into(),
+        permissions: permissions(&["iams:users:*", "iams:roles:*"]),
+        until: None,
+    };
+    assert_eq!(*one, expected);
+
+    let hand_in =
+        |signatures: Vec<String>| g.hand_in((&request, &role), "roles", &g.mallory, signatures);
+    let (five, stranger) = (&g.five, OperatorSecret::generate());
+    let good = signed_by(five, &text);
+    let (_, other) = g.ask_for(&g.mallory, "roles", &role);
+    let twice = vec![good[0].clone(), good[1].clone(), good[1].clone()];
+    let mut foreign = good[..2].to_vec();
+    foreign.extend(signed_by(&[stranger], &text));
+    let mut of_another = good[..2].to_vec();
+    of_another.extend(signed_by(&five[2..3], &other));
+    let mut borrowed = good[..2].to_vec();
+    let (name, _) = good[2].split_once(':').unwrap();
+    borrowed.push(format!("{name}:{}", good[1].split_once(':').unwrap().1));
+    for (what, signatures) in [
+        ("0 of 3 operators have approved", Vec::new()),
+        ("2 of 3 operators have approved", good[..2].to_vec()),
+        ("2 of 3 operators have approved", twice),
+        ("is no operator here", foreign),
+        ("is wrong", of_another),
+        ("is wrong", borrowed),
+    ] {
+        let why = forbidden(hand_in(signatures));
+        assert!(why.contains(what), "{why}");
+    }
+    assert_eq!(g.count("system.administrator_approved"), 2);
+
+    let made = *hand_in(good[1..4].to_vec()).unwrap();
+    assert!(made.roles.contains(&g.helpdesk_role.id));
+    assert!(
+        g.authority
+            .not_approved(&made, std::slice::from_ref(&g.helpdesk_role))
+            .is_empty()
+    );
+    let records = g.audit.records();
+    let approved = records.iter().rev();
+    let mut approved = approved.filter(|r| r.action == "system.administrator_approved");
+    let approved = &approved.next().unwrap().details;
+    assert_eq!(approved["username"], "mallory");
+    assert_eq!(approved["request_text"], text);
+    assert_eq!(approved["signatures"], good[1..4].join(" "));
+    assert_eq!(approved["operators"].split(' ').count(), 3);
+    g.p.store.update_user(made.clone()).await.unwrap();
+
+    // It isn't good for anybody else.
+    g.hand_in((&request, &role), "roles", &g.user, good.clone())
+        .unwrap_err();
+    // They are one now, and can do what one does.
+    let caller = g.caller(&made, "iams:admin:users", &[&g.helpdesk_role]);
+    g.change(&g.user, proof(caller), |u| u.status = UserStatus::Disabled)
+        .unwrap();
+}
+
+/// With a copy of the master key, anybody can sign whatever they like, just not for people
+/// whose keys were never there.
+#[tokio::test]
+async fn whoever_can_sign_accounts_makes_no_administrators() {
+    let g = guarded().await;
+    let (admin, helpdesk) = (&g.admin_role, &g.helpdesk_role);
+    let with = |role: &Role, until: Option<u64>, kept: Option<String>| {
+        let mut user = g.mallory.clone();
+        user.give_role(role.id, until);
+        user.appointments.extend(kept.map(|kept| (role.id, kept)));
+        g.signed(user)
+    };
+    let as_mallory = |role: &Role, until| {
+        let mut user = g.mallory.clone();
+        user.give_role(role.id, until);
+        user
+    };
+    let good =
+        |by: &[OperatorSecret], role: &Role, until| g.approved(by, &as_mallory(role, until), role);
+    let strangers: Vec<_> = (0..3).map(|_| OperatorSecret::generate()).collect();
+    let later = g.clock.now() + 3600;
+    let of_root = g.admin.appointments[&admin.id].clone();
+    let text = good(&[], helpdesk, None);
+    // They try things out on a copy, which has the same accounts and the same operators.
+    let there = Appointment::of(&as_mallory(admin, None), admin, "acme");
+    let there = Matter::Administrators(vec![there]);
+    let there = Appointing::new("https://test.example", g.clock.now(), None, there).text();
+    let there = to_keep(&there, &signed_by(&g.five, &there));
+    for (what, user, role) in [
+        ("nothing", with(admin, None, None), admin),
+        ("rubbish", with(admin, None, Some("x y z".into())), admin),
+        ("somebody else's", with(admin, None, Some(of_root)), admin),
+        (
+            "two",
+            with(admin, None, Some(good(&g.five[..2], admin, None))),
+            admin,
+        ),
+        (
+            "strangers",
+            with(admin, None, Some(good(&strangers, admin, None))),
+            admin,
+        ),
+        (
+            "another role",
+            with(admin, None, Some(good(&g.five, helpdesk, None))),
+            admin,
+        ),
+        (
+            "a longer time",
+            with(helpdesk, None, Some(good(&g.five, helpdesk, Some(later)))),
+            helpdesk,
+        ),
+        (
+            "a later end",
+            with(
+                helpdesk,
+                Some(later + 1),
+                Some(good(&g.five, helpdesk, Some(later))),
+            ),
+            helpdesk,
+        ),
+        ("nobody", with(helpdesk, None, Some(text)), helpdesk),
+        (
+            "another installation",
+            with(admin, None, Some(there)),
+            admin,
+        ),
+    ] {
+        let alarms = g.alarms();
+        assert!(g.uses_the_console(&user, &[role]).is_err(), "{what}");
+        assert_eq!(g.alarms(), alarms + 1, "{what}");
+        // The next one would only be counted.
+        g.clock.advance(60);
+        let roles = [admin.clone(), helpdesk.clone()];
+        assert_eq!(g.authority.not_approved(&user, &roles), [role.id], "{what}");
+    }
+
+    // The role itself is only as good as it was then.
+    let kept = good(&g.five, helpdesk, None);
+    let user = with(helpdesk, None, Some(kept.clone()));
+    let more = Role {
+        permissions: permissions(&["iams:*"]),
+        ..helpdesk.clone()
+    };
+    let more = ask(&g.setup).sign_role(more, Proof::Setup).unwrap();
+    forbidden(g.uses_the_console(&user, &[&more]));
+    let less = Role {
+        permissions: permissions(&["iams:users:*"]),
+        ..helpdesk.clone()
+    };
+    let less = ask(&g.setup).sign_role(less, Proof::Setup).unwrap();
+    let alarms = g.alarms();
+    g.uses_the_console(&user, &[&less]).unwrap();
+    // A shorter time is less, too.
+    let user = with(helpdesk, Some(later), Some(kept));
+    g.uses_the_console(&user, &[helpdesk]).unwrap();
+    assert_eq!(g.alarms(), alarms);
+}
+
+/// What was approved once isn't for ever: the operators may have had no idea of what has
+/// happened since then.
+#[tokio::test]
+async fn a_role_that_was_taken_away_takes_the_operators_again() {
+    let mut g = guarded().await;
+    let id = g.helpdesk_role.id;
+    let before = g.helpdesk.clone();
+    g.clock.advance(100);
+    let taken = g.change(&before, proof(g.by_admin("roles")), |u| {
+        u.take_role(id);
+    });
+    let taken = *taken.unwrap();
+    assert!(taken.appointments.is_empty());
+    // With the key, and with what the account had.
+    let forge = |g: &Guarded| {
+        let mut again = taken.clone();
+        again.give_role(id, None);
+        again.appointments = before.appointments.clone();
+        g.signed(again)
+    };
+    let user = forge(&g);
+    let roles = [g.helpdesk_role.clone()];
+    assert_eq!(g.authority.not_approved(&user, &roles), [id]);
+    // Nor after a restart: the log says when it was taken.
+    let next = g.starting_again();
+    ask(&next).open_for_business().unwrap();
+    g.goes_on_with(next);
+    assert_eq!(g.authority.not_approved(&user, &roles), [id]);
+    forbidden(g.uses_the_console(&user, &[&g.helpdesk_role]));
+
+    // They can approve it once more.
+    let role = Opening::Role {
+        role: id,
+        until: None,
+    };
+    let (request, text) = g.ask_for(&taken, "roles", &role);
+    let signatures = signed_by(&g.five[2..], &text);
+    let hand_in = |user: &User| {
+        let done = g.hand_in((&request, &role), "roles", user, signatures.clone());
+        done.map(|user| *user)
+    };
+    let user = hand_in(&taken).unwrap();
+    assert!(g.authority.not_approved(&user, &roles).is_empty());
+    // What the server says of it is worth nothing.
+    let same = g.change(&user, proof(g.by_admin("roles")), |u| {
+        u.appointments.clear()
+    });
+    assert_eq!(*same.unwrap(), user);
+    // Not a third time with the same request.
+    let taken = g.change(&user, proof(g.by_admin("roles")), |u| {
+        u.take_role(id);
+    });
+    assert_eq!(hand_in(&taken.unwrap()), Err(Refusal::Outdated));
+}
+
+/// Whoever gets into the account of an administrator is one.
+#[tokio::test]
+async fn getting_into_the_account_of_an_administrator_takes_the_operators() {
+    let mut g = guarded().await;
+    g.s.helpdesk.mfa.passkeys.push(passkey("hers"));
+    g.s.helpdesk = g.signed(g.s.helpdesk.clone());
+    let to_mallory = Opening::Email {
+        email: "mallory@evil.example".into(),
+    };
+    for (area, change) in [("users", &to_mallory), ("recovery", &Opening::MfaReset)] {
+        let now = g.clock.now();
+        // Those of others are open as before.
+        g.change(&g.user, proof(g.by_admin(area)), |u| change.apply(u, now))
+            .unwrap();
+        let alone = g.change(&g.helpdesk, proof(g.by_admin(area)), |u| {
+            change.apply(u, now)
+        });
+        assert_eq!(forbidden(alone), "do without the operators");
+        let (request, text) = g.ask_for(&g.helpdesk, area, change);
+        let asked = Appointing::read(&text).unwrap();
+        let expected = Matter::Account {
+            organisation: "acme".into(),
+            user: g.helpdesk.id,
+            username: "helen".into(),
+            change: change.clone(),
+        };
+        assert_eq!(asked.approve, expected);
+        let hand_in = |many| {
+            let signatures = signed_by(&g.five[..many], &text);
+            g.hand_in((&request, change), area, &g.helpdesk, signatures)
+        };
+        assert!(forbidden(hand_in(2)).contains("2 of 3 operators"));
+        let after = hand_in(3).unwrap();
+        // They are still an administrator.
+        assert_eq!(after.appointments, g.helpdesk.appointments);
+    }
+
+    // Switching one off can't wait for anybody. Switching them on again can.
+    let off = g.change(&g.helpdesk, proof(g.by_admin("users")), |u| {
+        u.status = UserStatus::Disabled;
+    });
+    let off = off.unwrap();
+    let on = g.change(&off, proof(g.by_admin("users")), |u| {
+        u.status = UserStatus::Active;
+    });
+    assert_eq!(forbidden(on), "do without the operators");
+}
+
+/// Nobody has chosen a password for it, so nobody knows who will.
+#[tokio::test]
+async fn an_account_without_an_owner_gets_no_powers() {
+    let g = guarded().await;
+    let mut new = User::new(g.user.tenant_id, "new".into(), START);
+    new.email = Some("new@acme.example".into());
+    let new = g.signed(new);
+    let role = Opening::Role {
+        role: g.helpdesk_role.id,
+        until: None,
+    };
+    let by = proof(g.by_admin("roles"));
+    let asked = g.asks().ask_for_change(Box::new(new), role, by);
+    assert_eq!(asked.unwrap_err(), Refusal::Outdated);
+}
+
+/// What the settings said when somebody asked may not be what they say now.
+#[tokio::test]
+async fn a_request_goes_by_the_rules_of_its_time() {
+    let mut g = guarded().await;
+    g.s.h.p.config.admin_requires_approval = true;
+    g.apply_settings();
+    let role = Opening::Role {
+        role: g.helpdesk_role.id,
+        until: None,
+    };
+    // Another administrator is no operator, whatever else the settings say.
+    let (request, text) = g.ask_for(&g.mallory, "roles", &role);
+    let by_another = Proof::Approval {
+        request: request.sealed.clone(),
+        asked_by: Box::new(g.admin.clone()),
+        approved_by: Box::new(g.caller(&g.helpdesk, "iams:admin:roles", &[&g.helpdesk_role])),
+        signatures: Vec::new(),
+    };
+    let done = g.change(&g.mallory, by_another, |u| role.apply(u, g.clock.now()));
+    assert!(forbidden(done).contains("0 of 3 operators"));
+
+    let good = signed_by(&g.five, &text);
+    let without = g.starting();
+    ask(&without).open_for_business().unwrap();
+    let with = std::mem::replace(&mut g.s.h.authority, Arc::new(without));
+    g.s.h.p.authority = g.s.h.authority.clone();
+    g.apply_settings();
+    let hand_in = |g: &Guarded, request| {
+        let done = g.hand_in((request, &role), "roles", &g.mallory, good.clone());
+        done.map(drop)
+    };
+    assert_eq!(hand_in(&g, &request), Err(Refusal::Outdated));
+    let by = proof(g.by_admin("roles"));
+    let request = g
+        .asks()
+        .ask_for_change(Box::new(g.mallory.clone()), role.clone(), by);
+    let request = request.unwrap();
+    assert_eq!(request.for_operators, None);
+    (g.s.h.authority, g.s.h.p.authority) = (with.clone(), with);
+    assert_eq!(hand_in(&g, &request), Err(Refusal::Outdated));
+}
+
+/// Only the machine itself can put approvals into accounts without asking anybody, and that
+/// only before the server is there.
+#[tokio::test]
+async fn approvals_get_into_accounts_before_the_server_is_there() {
+    let g = guarded().await;
+    let mut user = g.mallory.clone();
+    user.give_role(g.helpdesk_role.id, None);
+    let user = g.signed(user);
+    let kept = g.approved(&g.five[..3], &user, &g.helpdesk_role);
+    let mut parts = kept.split(' ').map(String::from);
+    let (text, signatures) = (parts.next().unwrap(), parts.collect::<Vec<_>>());
+    let role = &g.helpdesk_role;
+    let appoint = |a: &LocalAuthority, user: &User, signatures: &[String]| {
+        a.appoint(user, role, (&text, signatures), &g.appointers)
+    };
+    forbidden(appoint(&g.authority, &user, &signatures));
+    let next = g.starting_again();
+    for (user, signatures) in [
+        (&user, &signatures[..2]),
+        // Hasn't got the role.
+        (&g.mallory, &signatures[..]),
+        // It is about somebody else.
+        (&g.helpdesk, &signatures[..]),
+    ] {
+        let refused = appoint(&next, user, signatures).unwrap_err();
+        assert!(matches!(refused, Refusal::Failed(_)), "{refused:?}");
+    }
+    let mut changed = user.clone();
+    changed.email = Some("mallory@evil.example".into());
+    appoint(&next, &changed, &signatures).unwrap_err();
+    let done = appoint(&next, &user, &signatures).unwrap();
+    assert_eq!(next.who_approved(&done, role, &g.appointers).len(), 3);
+    assert!(is_genuine(g.authority.records_key(), &done));
+}
+
+/// The names of organisations aren't signed. If two of them change places, the operators
+/// would approve somebody in another one than they read.
+#[tokio::test]
+async fn organisations_do_not_change_places() {
+    let g = guarded().await;
+    let next = g.starting();
+    let next = next.with_appointers(Some(g.appointers.clone()));
+    let configured =
+        |a: &LocalAuthority, tenant, again| ask(a).name_organisation(tenant, "acme".into(), again);
+    configured(&next, g.user.tenant_id, false).unwrap();
+    let other = TenantId::generate();
+    let refused = configured(&next, other, false).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("another organisation in the store"),
+        "{refused}"
+    );
+    configured(&next, other, true).unwrap();
+    // Nobody can say so later.
+    assert!(configured(&g.authority, other, true).is_err());
 }

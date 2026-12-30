@@ -1258,6 +1258,12 @@ pub const LET_IN: &str = "system.let_in";
 pub const APPROVED: &str = "system.approved";
 /// Such a command was used, and they haven't. The key keeper writes this and the next two.
 pub const NOT_APPROVED: &str = "system.not_approved";
+/// Enough operators have approved that somebody is an administrator, or a change by which
+/// others can get into the account of one. The key keeper writes this and the next one.
+pub const ADMINISTRATOR_APPROVED: &str = "system.administrator_approved";
+/// Somebody has a role for administrators that operators haven't approved, and wanted to use
+/// it.
+pub const ADMINISTRATOR_NOT_APPROVED: &str = "access.administrator_not_approved";
 /// Whose approval it takes from now on.
 pub const OPERATORS_SET: &str = "system.operators_set";
 /// The configuration file names others.
@@ -1367,6 +1373,7 @@ pub const NOTABLE: &[&str] = &[
     RECORDS_GONE,
     STORE_OLDER,
     ADMINISTRATOR_ADDED,
+    ADMINISTRATOR_NOT_APPROVED,
     APPLICATION_ACCESS,
     APPLICATION_ELSEWHERE,
     ADMINISTRATOR_LEFT,
@@ -1438,9 +1445,11 @@ pub fn kind_of(record: &Record) -> String {
         INSTANCE_JOINED | INSTANCE_TWICE => and(detail("instance")),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
-        ACCOUNT_ENABLED | ADMINISTRATOR_ADDED | ADMINISTRATOR_LEFT | LET_IN => {
-            and(record.target.as_deref());
-        }
+        ACCOUNT_ENABLED
+        | ADMINISTRATOR_ADDED
+        | ADMINISTRATOR_LEFT
+        | ADMINISTRATOR_NOT_APPROVED
+        | LET_IN => and(record.target.as_deref()),
         SOURCE_ELSEWHERE | TOO_MANY_LEFT => and(record.target.as_deref()),
         NOT_APPROVED => and(detail("command")),
         SOURCE_ENDS => {

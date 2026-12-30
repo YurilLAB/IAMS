@@ -264,8 +264,17 @@ pub fn another(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
 
 /// The same instance after a restart. It has its audit log, and nothing else.
 pub fn restarted(t: &T, customise: impl FnOnce(AppState) -> AppState) -> T {
+    restarted_as(t, t.state.provider.config.clone(), customise)
+}
+
+/// The same with other settings, also for whatever the authority hears before the server is
+/// there.
+pub fn restarted_as(
+    t: &T,
+    config: ProviderConfig,
+    customise: impl FnOnce(AppState) -> AppState,
+) -> T {
     let clock = Arc::new(ManualClock::new(t.clock.now()));
-    let config = t.state.provider.config.clone();
     let audit = t.audit.clone();
     let log = audit_log(&audit);
     let setup = authority_of(&t.keys, &config, &clock, &log);
@@ -320,6 +329,7 @@ fn authority_with_cost(
         clock.clone(),
         log.clone(),
     )
+    .with_appointers(config.appointers.clone())
 }
 
 fn guarded(
@@ -390,6 +400,8 @@ pub(crate) fn instance_with(
     let recheck = state.provider.breached.is_some();
     let changes = state.admin_budget;
     authority.set_rules(Rules::new(&state.provider.config, recheck, changes));
+    let named = ask(&authority).name_organisation(tenant, "acme".into(), false);
+    named.unwrap();
     ask(&authority).open_for_business().unwrap();
     T {
         app: router(state.clone()),

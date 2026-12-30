@@ -24,7 +24,8 @@
 //! 6. authority: nobody hands out permissions they don't hold, or touches an
 //!    account that holds more than they do;
 //! 7. if so configured, the **approval** of a second administrator for changes
-//!    that grant access (see `security.admin_require_approval`).
+//!    that grant access (see `security.admin_require_approval`), or of operators on other
+//!    computers for whatever makes an administrator (see `operators.administrators`).
 //!
 //! Changes that could be a foothold are also reported to the administrator
 //! whose account made them.
@@ -52,6 +53,7 @@ use iams_crypto::issued::Kind;
 use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::Proof;
 use iams_oidc::bearer::Authenticated;
+use iams_oidc::defence::ADMINISTRATOR_NOT_APPROVED;
 use iams_oidc::{
     ProviderError, SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS,
 };
@@ -101,6 +103,9 @@ pub fn router() -> Router<Shared> {
 
 pub(super) struct Admin {
     pub(super) auth: Authenticated,
+    /// Their account with the roles that count: without those for administrators that
+    /// operators should have approved, and haven't.
+    pub(super) acting: User,
     pub(super) roles: Vec<Role>,
     pub(super) visitor: Visitor,
 }
@@ -160,10 +165,14 @@ impl Admin {
         let is_at_work = s.show_at_work(&auth.token).await;
         let roles = s.provider.store.list_roles(auth.user.tenant_id).await?;
         let admin = Self {
+            acting: approved(s, &auth.user, &roles),
             auth,
             roles,
             visitor,
         };
+        if admin.acting.roles != admin.auth.user.roles && !admin.has_any(s.provider.now()) {
+            return Err(admin.not_approved(s)?);
+        }
         if !is_at_work && admin.has_any(s.provider.now()) {
             // They have just lost their role, or the database is in trouble. The
             // porter would take what comes next for something else.
@@ -174,13 +183,34 @@ impl Admin {
 
     /// Whether they may do anything here.
     fn has_any(&self, now: u64) -> bool {
-        let (user, roles) = (&self.auth.user, &self.roles);
+        let (user, roles) = (&self.acting, &self.roles);
         let is_allowed = |permission: &&str| {
             let permission = Permission::parse(permission).ok();
             permission
                 .is_some_and(|p| rbac::authorize(user, roles, self.tenant(), &p, now).is_allowed())
         };
         builtin::ALL.iter().any(is_allowed)
+    }
+
+    /// They have a role for administrators, and nobody has approved it who has to.
+    fn not_approved(&self, s: &Shared) -> Result<ApiError, ApiError> {
+        let missing = self
+            .roles
+            .iter()
+            .filter(|r| self.auth.user.roles.contains(&r.id) && !self.acting.roles.contains(&r.id));
+        let missing: Vec<_> = missing.map(|r| r.name.as_str()).collect();
+        s.provider.record(
+            self.event(ADMINISTRATOR_NOT_APPROVED, Outcome::Denied)
+                .target(self.auth.user.id)
+                .detail("username", &self.auth.user.username)
+                .detail("roles", missing.join(" ")),
+        )?;
+        Ok(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "operators_required",
+            "the operators haven't approved that you are an administrator; `iams administrators` \
+             on the machine that IAMS runs on says what is missing",
+        ))
     }
 
     /// What they get to see of an account.
@@ -203,7 +233,7 @@ impl Admin {
     pub(super) fn require(&self, s: &Shared, permission: &str) -> Result<(), ApiError> {
         let p = Permission::parse(permission).map_err(|e| ApiError::internal(&e))?;
         let now = s.provider.now();
-        match rbac::authorize(&self.auth.user, &self.roles, self.tenant(), &p, now) {
+        match rbac::authorize(&self.acting, &self.roles, self.tenant(), &p, now) {
             rbac::Decision::Allow(_) => Ok(()),
             rbac::Decision::Deny(reason) => {
                 s.provider.record(
@@ -278,7 +308,7 @@ impl Admin {
         wanted: impl IntoIterator<Item = &'a Permission>,
         at: u64,
     ) -> Result<(), ApiError> {
-        let (user, roles, tenant) = (&self.auth.user, &self.roles, self.tenant());
+        let (user, roles, tenant) = (&self.acting, &self.roles, self.tenant());
         let wanted: Vec<_> = wanted.into_iter().collect();
         let missing = |at| rbac::first_uncovered(user, roles, tenant, wanted.clone(), at);
         if let Some(p) = missing(at) {
@@ -306,7 +336,7 @@ impl Admin {
         target: &User,
         opens_a_door: bool,
     ) -> Result<(), ApiError> {
-        let (me, now) = (&self.auth.user, s.provider.now());
+        let (me, now) = (&self.acting, s.provider.now());
         let is_known = |id: &&RoleId| self.roles.iter().any(|r| r.id == **id);
         if !target.roles.iter().all(|id| is_known(&id)) {
             // It may be a second old. The key keeper would ask what is being hidden.
@@ -373,6 +403,19 @@ impl Admin {
             .filter(|u| u.tenant_id == self.tenant())
             .ok_or_else(|| ApiError::not_found("user"))
     }
+}
+
+/// `user` without the roles for administrators that take the approval of operators and don't
+/// have it. Nobody has signed this one: it is only good for seeing what they may do.
+pub(super) fn approved(s: &Shared, user: &User, roles: &[Role]) -> User {
+    let mut acting = user.clone();
+    if let Some(appointers) = &s.provider.config.appointers {
+        // Since when they count is something that only the key keeper knows.
+        for role in appointers.not_approved(user, roles, |_| 0) {
+            acting.take_role(role.id);
+        }
+    }
+    acting
 }
 
 fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {

@@ -12,6 +12,7 @@ use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, Shielded, SigningKey, VerifyingKey, random};
+use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
@@ -41,7 +42,7 @@ use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::records::{self, Unsigned};
 use crate::sending::Destination;
 use crate::signing::SigningAgent;
-use crate::{bootstrap, keystore, signing, when};
+use crate::{administrators, bootstrap, keystore, signing, when};
 
 /// In the data folder while a backup is being restored into it.
 pub const RESTORING: &str = "restoring";
@@ -196,6 +197,8 @@ pub struct Held {
     pub signed: Signed,
     /// Whether there were operators then, who approve whatever gives power away.
     pub has_operators: bool,
+    /// Whose approval it takes to be an administrator, if it takes anybody's.
+    pub appointers: Option<Appointers>,
 }
 
 /// How passwords are hashed.
@@ -463,6 +466,9 @@ fn open_authority(
     let signed = mark.signed();
     let records = secrets.records.verifying_key().clone();
     let standing = Standing::of(&log).operators;
+    let appointers = standing
+        .as_ref()
+        .and_then(|operators| operators.appointers(settings.rules.issuer()));
     let allowed = standing
         .as_ref()
         .map(Operators::keepers)
@@ -491,6 +497,7 @@ fn open_authority(
         audit.clone(),
     )
     .with_operators(standing.is_some());
+    let authority = authority.with_appointers(appointers.clone());
     let authority = if enforce_roster && let Some(allowed) = allowed {
         let key =
             identity.ok_or_else(|| StartupError::Other("missing server.keeper_key".into()))?;
@@ -531,6 +538,7 @@ fn open_authority(
         audit,
         signed,
         has_operators,
+        appointers,
     };
     Ok((held, authority))
 }
@@ -941,6 +949,9 @@ async fn set_up(
         sources: bootstrap::sources(target, cfg, now).await?,
         policies: policies::apply(store, authority, cfg, false).await?,
     };
+    if let Some(approvers) = &held.appointers {
+        administrators::say_who_waits(raw, approvers, now).await?;
+    }
     let start = Event::new("system", "system.start", Outcome::Success)
         .detail("version", env!("CARGO_PKG_VERSION"))
         .detail("kid", held.keys.active().kid())
@@ -1082,6 +1093,7 @@ pub async fn build(
         keys,
         authority,
         audit,
+        appointers,
         ..
     } = held;
 
@@ -1092,7 +1104,8 @@ pub async fn build(
     let secrets_at_once = secrets_at_once.unwrap_or(NonZeroUsize::MIN);
     let hasher = Hashing::new(cfg, secrets_at_once).hasher()?;
 
-    let pc = provider_config(cfg);
+    let mut pc = provider_config(cfg);
+    pc.appointers = appointers;
     if sec.passkeys != PasskeyPolicy::Off && !cfg.supports_passkeys() {
         tracing::warn!(
             "passkeys are unavailable: the issuer needs a domain name, not an IP address"

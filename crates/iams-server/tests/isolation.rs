@@ -32,6 +32,7 @@ use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{Algorithm, SigningKey, VerifyingKey};
 use iams_mfa::{TotpConfig, totp};
 use iams_oidc::authority::TYPED_PASSWORD;
+use iams_oidc::authority::appointed::{Appointing, Matter};
 use iams_oidc::authority::records::Record;
 use iams_server::keystore::{self, MasterKeyFrom};
 use iams_server::operators;
@@ -5587,6 +5588,231 @@ fn everybody_can_be_signed_out_with_a_setting() {
     running.stop();
 }
 
+/// What `administrators.js` does there, and what it says afterwards. Nothing without Node.js.
+fn in_the_console(site: &Site, console: &str, operators: &Value) -> Option<Value> {
+    let node = Command::new("node")
+        .args(["-e", include_str!("common/administrators.js")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut node = match node {
+        Err(e) if e.kind() == ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("note: skipped, this takes Node.js");
+            return None;
+        }
+        started => started.unwrap(),
+    };
+    let input = json!({
+        "console": console,
+        "issuer": format!("http://localhost:{}", site.port),
+        "password": PASSWORD,
+        "operators": operators,
+    });
+    let mut stdin = node.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let done = node.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{said}");
+    Some(serde_json::from_slice(&done.stdout).unwrap())
+}
+
+/// Three of five people say who is an administrator, with all processes and commands as they
+/// are in use, and from the first start to the day when it doesn't take them any more.
+#[test]
+fn three_of_five_say_who_is_an_administrator() {
+    let (smtp, _) = mail_server();
+    let port = free_port();
+    let console = format!("http://localhost:{port}");
+    let settings = format!(
+        "{QUICK}\nadmin_require_mfa = false\nnew_browser_code = \"never\"\n\
+         rate_limit_per_minute = 0\n{}[console]\nbind = \"127.0.0.1:{port}\"\nurl = \"{console}\"\n",
+        email(smtp)
+    );
+    let mut site = Site::new("", &settings);
+    let hash = PasswordHasher::insecure_fast_for_tests().hash(PASSWORD);
+    site.more = format!(
+        "[[tenants.roles]]\nname = \"iam-admin\"\npermissions = [\"*\"]\n\
+         [[tenants.users]]\nusername = \"helen\"\nemail = \"helen@acme.example\"\n\
+         password_hash = \"{}\"\nroles = [\"iam-admin\"]\n",
+        hash.unwrap()
+    );
+    let words = |text: &str, start: &str| {
+        let words = text.split_whitespace();
+        let words = words.map(|w| w.trim_matches(['"', ',', '[', ']']).to_string());
+        words.filter(|w| w.starts_with(start)).collect::<Vec<_>>()
+    };
+    // What operators do on computers of their own.
+    let elsewhere = |site: &Site, args: &[&str]| {
+        let out = site.program(args).output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        assert!(out.status.success(), "{said}");
+        said
+    };
+    let keys: Vec<_> = (0..5).map(|i| site.path(&format!("{i}.key"))).collect();
+    let keys: Vec<_> = keys.iter().map(|key| key.to_str().unwrap()).collect();
+    let public = keys.iter().map(|key| {
+        let said = elsewhere(&site, &["operator", "new-key", "--no-passphrase", key]);
+        format!("{:?}", words(&said, "iams_operator_")[0])
+    });
+    let public = public.collect::<Vec<_>>().join(", ");
+    let section = format!("[operators]\nkeys = [{public}]\nneeded = 3\nadministrators = ");
+    site.sections += &format!("{section}true\n");
+    let approved = |site: &Site, request: &str, by: &[&str]| {
+        let each = by.iter().flat_map(|key| {
+            let said = elsewhere(
+                site,
+                &["operator", "approve", "--yes", "--key", key, request],
+            );
+            [
+                "--approval".to_string(),
+                words(&said, "iams_approval_").remove(0),
+            ]
+        });
+        each.collect::<Vec<_>>()
+    };
+    let run = |site: &Site, command: &[&str], more: &[String]| {
+        let more = more.iter().map(String::as_str);
+        site.run(&command.iter().copied().chain(more).collect::<Vec<_>>())
+    };
+
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(
+        ok && said.contains("without the approval of 3 operators"),
+        "{said}"
+    );
+    let running = site.start();
+    running.says("1 of 1 administrators don't have the approval of 3 operators");
+    let there = |is_approved: bool| json!({ "program": env!("CARGO_BIN_EXE_iams"), "keys": &keys[1..], "approved": is_approved });
+    if in_the_console(&site, &console, &there(false)).is_none() {
+        return;
+    }
+    running.stop();
+    let refused = |site: &Site| site.count("access.administrator_not_approved", "denied");
+    assert!(refused(&site) > 0);
+    // A server on a machine of its own hears of it, too.
+    let (before, sections) = (refused(&site), site.sections.clone());
+    site.split();
+    let running = site.start();
+    in_the_console(&site, &console, &there(false)).unwrap();
+    running.stop();
+    assert!(refused(&site) > before);
+    (site.sections, site.back) = (sections, None);
+
+    // The one that there is.
+    let (ok, said) = site.run(&["administrators"]);
+    assert!(
+        ok && said.contains("acme/helen: role \"iam-admin\", for good: NOT APPROVED"),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 of these don't have the approval of 3 operators"),
+        "{said}"
+    );
+    let (ok, said) = site.run(&["administrators", "--accept"]);
+    let request = words(&said, "iams_request_");
+    assert!(!ok && request.len() == 1, "{said}");
+    let two = approved(&site, &request[0], &keys[..2]);
+    let (ok, said) = run(&site, &["administrators"], &two);
+    assert!(
+        !ok && said.contains("nothing was changed: 2 of 3 operators"),
+        "{said}"
+    );
+    let three = approved(&site, &request[0], &keys[..3]);
+    let (ok, said) = run(&site, &["administrators"], &three);
+    assert!(ok && said.contains("have approved 1 account(s)"), "{said}");
+    // Not for somewhere else, for another day or for something else.
+    let approve = |request: &str, by: &[&str], at: u64| {
+        let each = by.iter().flat_map(|key| {
+            let key = fs::read_to_string(key).unwrap();
+            let key = operators::read_key(&key, || unreachable!()).unwrap();
+            let text = operators::approve(request, &key, at).unwrap();
+            ["--approval".to_string(), text]
+        });
+        each.collect::<Vec<_>>()
+    };
+    let genuine = Appointing::read(&request[0]).unwrap();
+    let (issuer, two_days_ago) = (genuine.issuer.as_str(), now() - 2 * 24 * 3600);
+    let nobody = Matter::Administrators(Vec::new());
+    let wanted = || genuine.approve.clone();
+    for (issuer, at, matter, why) in [
+        (
+            "http://localhost:1",
+            now(),
+            wanted(),
+            "for another installation",
+        ),
+        (issuer, two_days_ago, wanted(), "more than a day old"),
+        (issuer, now(), nobody, "approved something else"),
+    ] {
+        let text = Appointing::new(issuer, at, None, matter).text();
+        let approvals = approve(&text, &keys[..3], at);
+        let (ok, said) = run(&site, &["administrators"], &approvals);
+        assert!(
+            !ok && said.contains("nothing was changed") && said.contains(why),
+            "{said}"
+        );
+    }
+    let (ok, said) = site.run(&["administrators", "--accept"]);
+    assert!(ok && said.contains("for good: approved by"), "{said}");
+
+    // Another one, in the console.
+    let running = site.start();
+    let told = in_the_console(&site, &console, &there(true)).unwrap();
+    running.stop();
+    let (ok, says) = site.run(&["administrators"]);
+    assert!(
+        ok && says.contains("acme/alice: role \"iam-admin\", until"),
+        "{says}"
+    );
+    assert!(!says.contains("NOT APPROVED"), "{says}");
+    assert_eq!(site.count("system.administrator_approved", "success"), 2);
+    assert_eq!(site.count("access.administrator_added", "success"), 1);
+    // The first request again: Helen has it already, and nothing is wrong with that. That of
+    // Alice is about one more role than there is on the machine of somebody else.
+    let request = told["request"].as_str().unwrap();
+    let again = approved(&site, request, &keys[..3]);
+    let (ok, said) = run(&site, &["administrators"], &again);
+    assert!(ok, "{said}");
+
+    // They can say that it doesn't take them any more, and nobody else can.
+    let sections = site
+        .sections
+        .replace("administrators = true", "administrators = false");
+    let before = std::mem::replace(&mut site.sections, sections);
+    let change = ["operator", "change"];
+    let (ok, said) = site.run(&change);
+    let request = words(&said, "iams_request_").remove(0);
+    assert!(!ok, "{said}");
+    let says = operators::describe(&request, now(), &jiff::tz::TimeZone::UTC).unwrap();
+    assert!(
+        says.contains("NOBODY has to approve who is an administrator"),
+        "{says}"
+    );
+    let running = site.start();
+    running.says("has other operators");
+    running.stop();
+    let (ok, said) = run(&site, &change, &approve(&request, &keys[..2], now()));
+    assert!(!ok, "{said}");
+    let (ok, said) = run(&site, &change, &approve(&request, &keys[..3], now()));
+    assert!(ok && !said.contains("iams administrators"), "{said}");
+    let (ok, said) = site.run(&["administrators"]);
+    assert!(
+        ok && said.contains("nobody has to approve administrators here yet"),
+        "{said}"
+    );
+    // And that it does again.
+    site.sections = before;
+    let (_, said) = site.run(&change);
+    let request = words(&said, "iams_request_").remove(0);
+    let (ok, said) = run(&site, &change, &approve(&request, &keys[2..], now()));
+    assert!(ok && said.contains("iams administrators"), "{said}");
+    let (ok, said) = site.run(&["audit", "verify"]);
+    assert!(ok, "{said}");
+}
+
 /// Everything that administrators do in the console, with its real page and the real
 /// program: each time, the page signs what it has shown, and the key keeper compares.
 #[test]
@@ -5614,28 +5840,9 @@ fn administrators_do_everything_in_the_console() {
         );
     }
     let running = site.start();
-    let node = Command::new("node")
-        .args(["-e", include_str!("common/administrators.js")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut node = match node {
-        Err(e) if e.kind() == ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
-            eprintln!("note: skipped, this takes Node.js");
-            return;
-        }
-        started => started.unwrap(),
+    let Some(told) = in_the_console(&site, &console, &Value::Null) else {
+        return;
     };
-    let issuer = format!("http://localhost:{}", site.port);
-    let input = json!({ "console": console, "issuer": issuer, "password": PASSWORD });
-    let mut stdin = node.stdin.take().unwrap();
-    stdin.write_all(input.to_string().as_bytes()).unwrap();
-    drop(stdin);
-    let done = node.wait_with_output().unwrap();
-    let said = String::from_utf8_lossy(&done.stderr);
-    assert!(done.status.success(), "{said}");
-    let told: Value = serde_json::from_slice(&done.stdout).unwrap();
     assert_eq!(told["areas"].as_array().unwrap().len(), 4);
     assert_eq!(told["changes"], 28);
     // `stop` looks for alarms.

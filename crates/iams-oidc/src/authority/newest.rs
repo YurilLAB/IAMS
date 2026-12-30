@@ -216,6 +216,9 @@ struct Taken {
     browsers_since: u64,
     /// Whether each was taken at last, and by which version.
     roles: BTreeMap<RoleId, (u64, bool)>,
+    /// When that was for the last time, as Unix time. What operators had approved until
+    /// then is over.
+    roles_taken_at: BTreeMap<RoleId, u64>,
 }
 
 impl Taken {
@@ -354,6 +357,8 @@ impl Newest {
                 taken.browsers_since = taken.browsers_since.max(serial);
             } else if let Some(role) = role(Change::ROLE_TAKEN) {
                 set(taken.roles.entry(role).or_default(), true);
+                let last = taken.roles_taken_at.entry(role).or_default();
+                *last = at.max(*last);
             } else if let Some(role) = role(Change::ROLE_GIVEN) {
                 // Not if it was only lent: in a version from before it was taken,
                 // the account may have it for good.
@@ -364,6 +369,15 @@ impl Newest {
             }
             taken.serial = taken.serial.max(serial);
         }
+    }
+
+    /// When this role was taken from the account for the last time, as Unix time. 0 if it
+    /// never was, as far as anybody knows.
+    pub(super) fn role_taken_at(&self, id: UserId, role: RoleId) -> u64 {
+        let account = self.accounts.get(&id);
+        let taken = account.and_then(|a| a.on_record.as_ref());
+        let at = taken.and_then(|t| t.roles_taken_at.get(&role));
+        at.copied().unwrap_or_default()
     }
 
     /// The account that the server shows, as it is now. Nothing if this version
@@ -598,13 +612,18 @@ pub(super) fn on_top_of(newer: &User, before: &User, after: User) -> User {
     for r in before.roles.union(&new.roles) {
         match (role(before, r), role(&new, r)) {
             (had, has) if had == has => {}
-            (_, Some(until)) => roles.give_role(*r, until),
+            (_, Some(until)) => {
+                roles.give_role(*r, until);
+                let approved = new.appointments.get(r);
+                roles.appointments.extend(approved.map(|a| (*r, a.clone())));
+            }
             (_, None) => {
                 roles.take_role(*r);
             }
         }
     }
     (new.roles, new.role_ends) = (roles.roles, roles.role_ends);
+    new.appointments = roles.appointments;
     new.tokens_valid_after = new.tokens_valid_after.max(newer.tokens_valid_after);
     // In the order of `newer`: if there is nothing more, its signature is good for this.
     let more = std::mem::replace(&mut new.ended_sessions, newer.ended_sessions.clone());
@@ -1260,6 +1279,22 @@ mod tests {
         newest.give_role(old, Some(40));
         let again = on_top_of(&newest, &ended, again);
         assert_eq!(again.role_ends, [(given, 70), (old, 80)].into());
+        // And with what operators have signed for it, but only for as long as it is there.
+        let approved = |user: &User, role, text: &str| {
+            let mut user = user.clone();
+            user.give_role(role, None);
+            user.appointments.insert(role, text.into());
+            user
+        };
+        let (mine, theirs) = (approved(&before, given, "a"), approved(&before, given, "b"));
+        let made = on_top_of(&newer, &before, mine.clone());
+        assert_eq!(made.appointments, [(given, "a".to_string())].into());
+        let kept = on_top_of(&theirs, &before, before.clone());
+        assert_eq!(kept.appointments, [(given, "b".to_string())].into());
+        let mut without = mine.clone();
+        without.take_role(given);
+        let gone = on_top_of(&theirs, &mine, without);
+        assert!(gone.appointments.is_empty() && !gone.roles.contains(&given));
 
         // Browsers that both, one or none of them had forgotten.
         let with = |user: &User, since: u64, browser: &str| {

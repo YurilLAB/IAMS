@@ -294,6 +294,7 @@ pub(super) fn may_let_in(changes: &str) -> bool {
     let is_harmless = |change: &str| {
         closes.iter().any(|c| c == change)
             || change.starts_with(Change::ROLE_TAKEN)
+            || change.starts_with(records::ROLE_APPROVED)
             || [records::CODE_USED, records::TAKEN_BEFORE].contains(&change)
     };
     !changes.split(", ").all(is_harmless)

@@ -209,6 +209,9 @@ argon2_parallelism = 1
 # [operators]
 # keys = ["iams_operator_...", "iams_operator_..."]
 # needed = 1
+# Whether it takes them to be an administrator as well, with 3 of 5 for example. See "Three of five
+# people say who is an administrator" in docs/ADMINISTRATION.md before you turn it on.
+# administrators = false
 # All approved keeper public keys, including this machine's. Coordinate the change
 # across all instances. See "Approve the key keepers that share a database" in docs/DEPLOYMENT.md.
 # keepers = ["iams_keeper_...", "iams_keeper_..."]

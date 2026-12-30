@@ -174,6 +174,7 @@ deployment risks. Production activation is blocked.
 | Copying the key of an operator from their computer, or finding a recovery key | The key of an operator takes a passphrase, unless they don't want one, and a recovery key can: Argon2id with 256 MiB, four times. The terminal doesn't show it | yes (also with a real terminal) |
 | Getting around these commands with the master key and a program of one's own | Nobody can make the signature. The next start finds that it is missing: an alarm, mail, no new rights for four hours, and `iams audit verify` names it from then on. If the audit log doesn't have it at all, what was signed counts for nothing | yes (with the real keys) |
 | Using these commands with a data folder of one's own and a copy of the keys, where the configuration file has no operators | They change nothing if another instance with the same database has some. If the thief's program doesn't ask, see above | yes (also with the real program) |
+| Making oneself or somebody else an administrator with a copied master key, or with the sign-ins of all administrators that there are | With `administrators = true` in `[operators]`, the role counts for nothing without the signatures of as many operators as it takes, for this account, role, power and end. They stay with the account and are checked at every use. They can't be used for somebody else, for more, or again after the role was taken away | yes (with the real keys: none, too few, strangers, those of somebody else, from a copy of the installation, for another role, a later end, a role with more power, put back later) |
 | Naming oneself an operator in the configuration file, or taking the operators out of it | Those in the audit log count until they have approved others. The `security_contacts` get mail | yes |
 | Adding a recovery key of one's own to the configuration file, to read every backup from then on, also after a new beginning | `iams backup create` makes none for a key that the operators haven't approved. `restore` says who can open the next backups, and which keys are new | yes |
 | Adding an account, a role, an application or a system that says who works there to the configuration file | With operators, it waits for their approval. Any other change of the file is told to the `security_contacts` | yes |
@@ -695,6 +696,10 @@ Tracked in the roadmap:
   they are told may not be. Long lists are cut off in a request, and the approval counts for all of it.
   Limits, policies and mail addresses in the configuration file take no approval: there is only a mail that the
   file has changed. The first operators are believed as they are found in the file.
+- **An administrator whom operators have approved can still be robbed.** Their approval says who may be one, and not
+  which passkey is theirs. Somebody with the master key could sign other ways to sign in for an account that is approved
+  already. The marks of the key keeper and the audit log are what helps against that, as for every account. Three
+  keys of one person look like those of three.
 - **Without operators, whoever can start commands as IAMS can use all of them.** The `security_contacts` hear of it at
   the next start.
 - **A recovery key opens everything.** Whoever has one and gets a backup has the master key, all accounts, and can

@@ -279,8 +279,12 @@ pub async fn apply(
     let mut all = Vec::new();
     for seed in &cfg.tenants {
         let slug = validate::slug(&seed.slug)?;
+        let tenant = store.tenant_by_slug(&slug).await?;
+        if let Some(tenant) = &tenant {
+            authority.name_organisation(tenant.id, slug.clone(), again)?;
+        }
         for p in &seed.policies {
-            let Some(tenant) = store.tenant_by_slug(&slug).await? else {
+            let Some(tenant) = &tenant else {
                 tracing::warn!(policy = %p.name, "there is no organisation {slug}");
                 continue;
             };

@@ -251,7 +251,9 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
 - **It says whose recovery keys open the backups from now on**, and which of them are new. Somebody may have added
   one of their own to the configuration file.
 - **If there were [operators](ADMINISTRATION.md#commands-that-need-the-approval-of-somebody-elsewhere)**, the configuration file has to name
-  the same ones, with the same recovery keys. If others are right from now on, add `--operators-anew`.
+  the same ones, with the same recovery keys. If others are right from now on, add `--operators-anew`. If they also [say who is an
+  administrator](ADMINISTRATION.md#three-of-five-people-say-who-is-an-administrator), the new ones have to approve those that there
+  are, with `iams administrators --accept`.
 - It is on record as `system.backup_restored`, and the `security_contacts` get mail: whoever has the machine could
   otherwise go back to a day on which they still knew a password.
 

@@ -3930,10 +3930,12 @@ async fn a_backup_doesnt_bring_other_operators() {
             let mut new = site.machine();
             let refused = backup::restore(backup, &new.cfg, FOLDER, &anew).await;
             assert!(refused.unwrap_err().contains("Name some under [operators]"));
-            new.cfg.operators = Some(people.these(&[2]));
-            backup::restore(backup, &new.cfg, FOLDER, &anew)
-                .await
-                .unwrap();
+            let others = people.these(&[2]).for_administrators(new_master_key);
+            new.cfg.operators = Some(others);
+            let done = backup::restore(backup, &new.cfg, FOLDER, &anew).await;
+            let says = done.unwrap();
+            let is_told = says.contains("Nobody is an administrator any more without");
+            assert_eq!(is_told, new_master_key, "{says}");
             assert_eq!(standing(&new), new.cfg.operators());
             assert_eq!(new.unapproved(), 0);
         }
@@ -4167,6 +4169,34 @@ async fn an_operator_approves_on_their_own_computer() {
     assert!(out.contains("ok: from now on"), "{out}");
     let out = there.command(&["operator", "change"]);
     assert!(out.contains("on record already"), "{out}");
+
+    // From then on, they also say who is an administrator.
+    let line = "needed = 1";
+    assert_eq!(there.settings.matches(line).count(), 1);
+    let with = format!("{line}\nadministrators = true");
+    there.settings = there.settings.replace(line, &with);
+    let approved = |there: &Machine, command: &[&str]| {
+        let refused = there.command(command);
+        let args = ["operator", "approve", "--key", two.to_str().unwrap()];
+        let args = [&args[..], &[the_request(&refused)]].concat();
+        let (ok, approval, says) = iams(&args, "yes\n");
+        assert!(ok, "{says}");
+        let out = there.command(&[command, &["--approval", approval.trim()]].concat());
+        (says, out)
+    };
+    let (says, out) = approved(&there, &["operator", "change"]);
+    let expected = "administrators from then on count only if 1 of them";
+    assert!(says.contains(expected), "{says}");
+    let expected = "Nobody is an administrator any more without the approval of 1 operators";
+    assert!(out.contains(expected), "{out}");
+    let (_, out) = approved(&there, &["let-in", "alice"]);
+    let expected = "It takes the approval of 1 operators to be an administrator, and \"alice\"";
+    assert!(out.contains(expected), "{out}");
+    let (_, out) = approved(&there, &["let-in", "bob"]);
+    assert!(
+        out.contains("no administrator") && !out.contains("It takes"),
+        "{out}"
+    );
     assert_eq!(there.unapproved(), 0);
 }
 

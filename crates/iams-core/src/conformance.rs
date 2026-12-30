@@ -747,6 +747,7 @@ async fn change_requests(s: S) {
         expires_at: asked_at + 100,
         serials: (3, 4),
         sealed: format!("sealed {id}"),
+        for_operators: (id == "a").then(|| "iams_request_…".into()),
     };
     let role = RoleId::generate();
     let email = "new@acme.example".to_string();

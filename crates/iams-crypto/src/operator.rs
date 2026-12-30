@@ -3,6 +3,7 @@
 //! IAMS only has the public halves. The secret half belongs on another computer: whoever
 //! has everything on the machine that IAMS runs on can't sign with it.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -73,6 +74,34 @@ impl FromStr for OperatorKey {
     }
 }
 
+/// Whose signature that is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signed<'a> {
+    /// The owner of this key has made it.
+    By(&'a OperatorKey),
+    /// It names one of the keys, but it is wrong.
+    Wrongly(String),
+    /// It names another key.
+    ByStranger(String),
+}
+
+/// Whose signature of `message` that is: the name of a key, a colon, and the rest.
+pub fn signed_by<'a>(
+    keys: &'a BTreeSet<OperatorKey>,
+    message: &[u8],
+    signature: &str,
+) -> Signed<'a> {
+    let (name, signature) = signature.split_once(':').unwrap_or((signature, ""));
+    let signature = b64::decode(signature).unwrap_or_default();
+    // Two may have the same name, but no two the same key.
+    let mut named = keys.iter().filter(|key| key.name() == name);
+    match named.find(|key| key.has_signed(message, &signature)) {
+        Some(key) => Signed::By(key),
+        None if keys.iter().any(|key| key.name() == name) => Signed::Wrongly(name.into()),
+        None => Signed::ByStranger(name.into()),
+    }
+}
+
 /// The secret half.
 pub struct OperatorSecret {
     seed: Zeroizing<[u8; 32]>,
@@ -121,6 +150,15 @@ impl OperatorSecret {
     /// Sign `message`, for [`OperatorKey::has_signed`].
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.key.sign(&with_purpose(message))
+    }
+
+    /// The same with the name of the key, for [`signed_by`].
+    pub fn sign_by_name(&self, message: &[u8]) -> String {
+        format!(
+            "{}:{}",
+            self.public().name(),
+            b64::encode(self.sign(message))
+        )
     }
 }
 
@@ -186,6 +224,30 @@ mod tests {
         assert!(RecoveryKey::from_text(&mine.to_text()).is_none());
         let public = recovery.public().to_string();
         assert!(public.parse::<OperatorKey>().is_err());
+    }
+
+    #[test]
+    fn a_signature_says_whose_it_is() {
+        let all: Vec<_> = (0..3).map(|_| OperatorSecret::generate()).collect();
+        let keys: BTreeSet<_> = all[..2].iter().map(OperatorSecret::public).collect();
+        let (first, second, stranger) = (&all[0], &all[1], &all[2]);
+        let by = |signature: &str| signed_by(&keys, b"let ada in", signature);
+        let name = |of: &OperatorSecret| of.public().name();
+        let good = first.sign_by_name(b"let ada in");
+        assert_eq!(by(&good), Signed::By(&first.public()));
+        let other = first.sign_by_name(b"let eve in");
+        assert_eq!(by(&other), Signed::Wrongly(name(first)));
+        // The signature of one with the name of another.
+        let borrowed = good.replace(&name(first), &name(second));
+        assert_eq!(by(&borrowed), Signed::Wrongly(name(second)));
+        let foreign = stranger.sign_by_name(b"let ada in");
+        assert_eq!(by(&foreign), Signed::ByStranger(name(stranger)));
+        for rubbish in ["", ":", "x", &good[17..]] {
+            assert!(matches!(by(rubbish), Signed::ByStranger(_)), "{rubbish}");
+        }
+        for wrong in [name(first), format!("{}:", name(first)), format!("{good}A")] {
+            assert_eq!(by(&wrong), Signed::Wrongly(name(first)), "{wrong}");
+        }
     }
 
     /// One signature would fit everything, whoever has made it.
