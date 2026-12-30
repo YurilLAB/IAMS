@@ -910,7 +910,9 @@ itself.
 With `server.signing_agent`, the active key is in an SSH agent (RFC 9987), usually with an HSM behind
 it, and its file has only the public half, sealed as well (`sealed_public`): somebody who can write
 to the folder can't add a key. `iams-crypto::agent` is the client. The keeper connects and has
-something signed for a trial before it confines itself, and can't connect again afterwards. If the connection breaks, it
+something signed for a trial before it confines itself, and can't connect again afterwards. If the settings
+go back to a key that was replaced, `replaced_at` goes from its file, and the 7 days begin anew the next
+time that another one replaces it. If the connection breaks, it
 writes `system.signing_agent_lost` into the audit log and ends, and IAMS with it.
 
 ## Authorization model

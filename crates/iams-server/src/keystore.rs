@@ -610,7 +610,7 @@ impl OnDisk {
         } else if is_public && self.replaced_at.is_some() {
             return until;
         } else {
-            self.keep_public_half(secrets, since)
+            self.keep_public_half(secrets, Some(since))
         };
         let (kid, file) = (self.key.kid(), self.path.display());
         match done {
@@ -622,13 +622,17 @@ impl OnDisk {
         until
     }
 
-    fn keep_public_half(&self, secrets: &Secrets, since: u64) -> Result<(), KeystoreError> {
+    fn keep_public_half(
+        &self,
+        secrets: &Secrets,
+        replaced_at: Option<u64>,
+    ) -> Result<(), KeystoreError> {
         let public = self.key.verifying_key().to_bytes();
         let file = KeyFile {
             alg: self.key.alg(),
             kid: self.key.kid().to_string(),
             created_at: self.created_at,
-            replaced_at: Some(since),
+            replaced_at,
             sealed_secret: None,
             sealed_public: Some(secrets.seal.seal(PUBLIC_CONTEXT, &public)),
         };
@@ -727,9 +731,16 @@ pub fn load_key_ring(
     let is_ours = |key: &SigningKey| key.secret_bytes().is_some();
     let active = match signs {
         Signs::Agents(key) => {
-            if !keys.iter().any(|k| k.key.kid() == key.kid()) {
-                let kid = write_key(data_dir, secrets, &key, now)?;
-                tracing::info!(%kid, alg = %key.alg(), "tokens are signed with a new key, which is in the signing agent");
+            match keys.iter().find(|k| k.key.kid() == key.kid()) {
+                None => {
+                    let kid = write_key(data_dir, secrets, &key, now)?;
+                    tracing::info!(%kid, alg = %key.alg(), "tokens are signed with a new key, which is in the signing agent");
+                }
+                // It was replaced once, and signs again. Its week begins when that is over.
+                Some(again) if again.replaced_at.is_some() => {
+                    again.keep_public_half(secrets, None)?;
+                }
+                Some(_) => {}
             }
             *key
         }
@@ -750,8 +761,10 @@ pub fn load_key_ring(
             active
         }
         Signs::Nobody => {
-            let newest = keys.pop().ok_or_else(|| not_started_yet(data_dir))?;
-            SigningKey::held_elsewhere(newest.key.verifying_key().clone())
+            let signs = keys.iter().rfind(|k| k.replaced_at.is_none());
+            let signs = signs.or(keys.last());
+            let signs = signs.ok_or_else(|| not_started_yet(data_dir))?;
+            SigningKey::held_elsewhere(signs.key.verifying_key().clone())
         }
     };
     keys.retain(|old| old.key.kid() != active.kid());
@@ -876,9 +889,10 @@ mod tests {
         };
         let count = |what: &str| all().matches(what).count();
         let first = load(100, Signs::Ours).unwrap().active().kid().to_string();
-        generate_signing_key(&data, &secrets, Algorithm::EdDSA, 200).unwrap();
+        let second = generate_signing_key(&data, &secrets, Algorithm::EdDSA, 200).unwrap();
         // It still signs until the restart. A command in between doesn't change that.
-        load(300, Signs::Nobody).unwrap();
+        let ring = load(300, Signs::Nobody).unwrap();
+        assert_eq!(ring.active().kid(), second);
         assert_eq!((count("sealed_secret"), count("replaced_at")), (2, 0));
         // Left over from a loss of power in the middle of it.
         let old = fs::read_dir(data.join("signing")).unwrap();
@@ -1113,6 +1127,47 @@ mod tests {
         let nothing = load(1000, Signs::Nobody).unwrap_err().to_string();
         assert!(nothing.contains("there are no keys"), "{nothing}");
         assert_eq!(files(), 0);
+    }
+
+    /// The week begins when it is replaced the last time, not the first time.
+    #[test]
+    fn an_agents_key_that_signs_again_stays_trusted_for_a_whole_week_after_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let hsm = [(); 2].map(|()| SigningKey::generate(Algorithm::EdDSA));
+        let load = |now, n: Option<usize>| {
+            let signs = n.map_or(Signs::Nobody, |n: usize| {
+                let public = hsm[n].verifying_key().clone();
+                Signs::Agents(Box::new(SigningKey::held_elsewhere(public)))
+            });
+            load_key_ring(&data, &secrets, Algorithm::EdDSA, now, signs).unwrap()
+        };
+        load(100, Some(0));
+        load(200, Some(1));
+        load(300, Some(0));
+        // It is the one that signs, also for a command, and however long that lasts.
+        let late = 300 + 2 * TRUSTED_SECS;
+        for (now, others) in [(400, 1), (late, 0)] {
+            let ring = load(now, None);
+            assert_eq!(ring.active().kid(), hsm[0].kid());
+            assert_eq!(ring.retired().len(), others);
+        }
+        load(late, Some(0));
+        // Tokens that it has just signed are still good.
+        let until = late + 10 + TRUSTED_SECS;
+        for (now, signs) in [
+            (late + 10, Some(1)),
+            (late + 20, None),
+            (until - 1, Some(1)),
+        ] {
+            let ring = load(now, signs);
+            assert_eq!(ring.active().kid(), hsm[1].kid());
+            assert_eq!(ring.retired().len(), 1);
+            assert_eq!(ring.retired()[0].until, until);
+            assert!(ring.find(hsm[0].kid(), until - 1).is_some());
+        }
+        assert!(load(until, Some(1)).retired().is_empty());
     }
 
     #[cfg(unix)]

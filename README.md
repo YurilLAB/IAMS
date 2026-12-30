@@ -1855,10 +1855,12 @@ SSH_AUTH_SOCK=/run/iams-agent/agent.sock ssh-add -s $LIB     # asks for the PIN
 - **Only the key keeper** talks to the agent. The process that faces the internet can't reach it, and
   neither can the porter, if the socket has a folder of its own. IAMS checks each signature before it
   gives out a token.
-- **Moving there**: set both lines and restart. Tokens that were signed before stay good. The old key
-  stays trusted until you delete its file in `data/signing`: do that a day later, because whoever has
-  copied it before can go on using it until then. To go back, remove the lines.
-- **Another key**: put it into the HSM, change `signing_key`, and restart.
+- **Moving there**: set both lines and restart. IAMS then deletes the secret half of the old key and
+  trusts the public half for a week, so tokens that were signed before stay good. If somebody may have
+  copied that key before, don't wait: delete its file in `data/signing`, the one with `replaced_at`, and
+  restart again. To go back, remove the lines, and IAMS makes a new key of its own.
+- **Another key**: put it into the HSM, change `signing_key`, and restart. The one before stays trusted
+  for a week from then on. You can also go back to it.
 - **If the agent ends**, IAMS ends, too, because the key keeper can't open a new connection once it is
   locked in. The audit log then says `system.signing_agent_lost`. The systemd unit starts IAMS again
   every five seconds until the agent has the key again.
