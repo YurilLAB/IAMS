@@ -1092,14 +1092,16 @@ impl Collector {
 
     fn start(&self) -> Running {
         let log = self.site.path("log");
+        let before = fs::read_to_string(&log).map_or(0, |log| log.len());
         let to = File::options().create(true).append(true).open(&log);
         let mut command = self.command(&["serve"]);
         let child = command.stdout(Stdio::null()).stderr(to.unwrap()).spawn();
         let mut child = child.unwrap();
+        // It listens before it gives up what it doesn't need, and answers nobody until then.
         wait_for("collector", || {
-            let says = || fs::read_to_string(&log).unwrap();
-            assert_eq!(child.try_wait().unwrap(), None, "{}", says());
-            TcpStream::connect(("127.0.0.1", self.site.port)).ok()
+            let says = fs::read_to_string(&log).unwrap();
+            assert_eq!(child.try_wait().unwrap(), None, "{says}");
+            says[before..].contains("collector listening").then_some(())
         });
         Running {
             child,
