@@ -10,7 +10,7 @@ use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock, TenantId};
-use iams_crypto::{Algorithm, KeyRing, VerifyingKey};
+use iams_crypto::{Algorithm, KeyRing, Shielded, VerifyingKey};
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
@@ -107,9 +107,9 @@ pub fn audit_path(data_dir: &Path) -> PathBuf {
 /// Verify the audit log at `path` with the deployment's audit key.
 pub fn verify_audit_log(
     path: &Path,
-    audit_key: &[u8; 32],
+    audit_key: &Shielded,
 ) -> Result<iams_audit::Verified, iams_audit::AuditError> {
-    Ok(iams_audit::verify_jsonl(audit_key, path)?.1)
+    Ok(audit_key.with(|key| iams_audit::verify_jsonl(key, path))?.1)
 }
 
 /// What to tell the administrator if some records are there only in part.
@@ -278,7 +278,7 @@ impl KeySettings {
                 .as_ref()
                 .map_or(0, |b| u64::from(b.remind_after_days) * 24 * 60 * 60),
             is_alone: cfg.storage.is_alone(),
-            keeper_key: cfg.server.keeper_key.clone(),
+            keeper_key: keystore::keeper_key(&cfg.server),
             rules: rules(cfg),
             hashing: Hashing::new(cfg, at_once),
             collector: cfg.audit_collector.as_ref().map(Destination::of),
@@ -382,7 +382,9 @@ fn open_authority(
             path: path.clone(),
             source,
         })?;
-    let (mut log, verified) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
+    let (mut log, verified) = secrets
+        .audit_key
+        .with(|key| iams_audit::verify_jsonl(key, &path))
         .map_err(|source| StartupError::AuditTampered { path, source })?;
     tracing::info!(records = verified.count, "audit log verified");
     if let Some(note) = unfinished_records(&verified) {
@@ -395,7 +397,7 @@ fn open_authority(
         let (both, ready) = collector.open(data, &secrets, sink, next)?;
         (sink, to_collector) = (both, Some((ready, collector.needed_for_new_powers)));
     }
-    let audit = AuditLog::new(secrets.audit_key, sink, verified.last.as_ref())
+    let audit = AuditLog::new(secrets.audit_key.again(), sink, verified.last.as_ref())
         .begun_with(log.first())
         .watching(NOTABLE)
         .sharing(SHARED)

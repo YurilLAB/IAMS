@@ -10,7 +10,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
 use crate::issued::{self, Kind};
-use crate::{b64, random};
+use crate::{Shielded, b64, random};
 
 /// A keeper's signature cannot stand in for an operator approval or a token.
 const PURPOSE: &[u8] = b"iams keeper identity v1\0";
@@ -67,8 +67,11 @@ impl FromStr for KeeperKey {
     }
 }
 
-/// A single keeper's signing key. The dalek zeroize feature wipes its seed on drop.
-pub struct KeeperSecret(SigningKey);
+/// A single keeper's signing key.
+pub struct KeeperSecret {
+    seed: Shielded,
+    public: KeeperKey,
+}
 
 impl fmt::Debug for KeeperSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -79,17 +82,26 @@ impl fmt::Debug for KeeperSecret {
 impl KeeperSecret {
     /// Make a new identity for this machine.
     pub fn generate() -> Self {
-        Self(SigningKey::from_bytes(&random::bytes()))
+        Self::new(&random::bytes())
+    }
+
+    fn new(seed: &[u8; 32]) -> Self {
+        let public = SigningKey::from_bytes(seed).verifying_key().to_bytes();
+        Self {
+            seed: Shielded::new(seed),
+            public: KeeperKey(public),
+        }
     }
 
     /// What other keepers need to verify our signatures.
     pub fn public(&self) -> KeeperKey {
-        KeeperKey(self.0.verifying_key().to_bytes())
+        self.public.clone()
     }
 
     /// Checksummed text for private storage on this machine.
     pub fn to_text(&self) -> Zeroizing<String> {
-        Zeroizing::new(Kind::KeeperKey.carrying(self.0.as_bytes()))
+        self.seed
+            .with(|seed| Zeroizing::new(Kind::KeeperKey.carrying(seed)))
     }
 
     /// Read exactly what [`Self::to_text`] has written.
@@ -97,12 +109,18 @@ impl KeeperSecret {
         let (Kind::KeeperKey, seed) = issued::carried(text)? else {
             return None;
         };
-        Some(Self(SigningKey::from_bytes(&Zeroizing::new(seed))))
+        Some(Self::new(&Zeroizing::new(seed)))
     }
 
     /// Sign a message for [`KeeperKey::has_signed`].
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.0.sign(&with_purpose(message)).to_bytes().to_vec()
+        self.sign_all(&with_purpose(message)).to_vec()
+    }
+
+    /// Sign this, which says itself what it is for.
+    fn sign_all(&self, message: &[u8]) -> [u8; 64] {
+        let sign = |seed: &_| SigningKey::from_bytes(seed).sign(message);
+        self.seed.with(sign).to_bytes()
     }
 }
 

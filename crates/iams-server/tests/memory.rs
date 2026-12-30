@@ -10,12 +10,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use iams_core::password::PasswordHasher;
-use iams_crypto::{b64, hpke};
+use iams_crypto::{Algorithm, SigningKey, b64, hpke};
 use iams_oidc::authority::TYPED_PASSWORD;
+use iams_server::keystore::{self, MasterKeyFrom};
 
 #[path = "common/ports.rs"]
 mod ports;
@@ -213,12 +215,36 @@ fn readable(password: &str) -> String {
     format!("password={encoded}")
 }
 
-fn child_of(parent: u32) -> u32 {
+/// Everything that the key keeper of this data folder has to keep.
+fn all_keys(data: &Path) -> Vec<(&'static str, Vec<u8>)> {
+    let master = keystore::existing_master_key(data, &MasterKeyFrom::Folder).unwrap();
+    let secrets = keystore::Secrets::derive(&master).unwrap();
+    let signing = std::fs::read_dir(data.join("signing")).unwrap();
+    let signing = std::fs::read(signing.map(|f| f.unwrap().path()).next().unwrap()).unwrap();
+    let (_, signing) = keystore::read_key(&signing, &secrets).unwrap();
+    let mut all = vec![
+        ("master", master.to_vec()),
+        ("tokens", signing.secret_bytes().unwrap().to_vec()),
+        ("records", secrets.records.secret_bytes().unwrap().to_vec()),
+        ("typing", secrets.typing.with(|key| key.to_vec())),
+        ("decoys", secrets.decoys.with(|key| key.to_vec())),
+        ("audit", secrets.audit_key.with(|key| key.to_vec())),
+    ];
+    let seal = iams_crypto::hash::derive_key(&master, "iams/seal/v1");
+    all.push(("seal", seal.to_vec()));
+    all
+}
+
+/// The server has started others as well.
+fn keeper_of(server: u32) -> u32 {
     let processes = std::fs::read_dir("/proc").unwrap().flatten();
     let mut numbers = processes.filter_map(|p| p.file_name().to_str()?.parse().ok());
-    let found = numbers.find(|p| {
-        let status = std::fs::read_to_string(format!("/proc/{p}/status"));
-        status.is_ok_and(|s| s.contains(&format!("\nPPid:\t{parent}\n")))
+    let is_it = |status: &str| {
+        status.starts_with("Name:\tiams-keeper\n")
+            && status.contains(&format!("\nPPid:\t{server}\n"))
+    };
+    let found = numbers.find(|p: &u32| {
+        std::fs::read_to_string(format!("/proc/{p}/status")).is_ok_and(|s| is_it(&s))
     });
     found.expect("the key keeper")
 }
@@ -357,12 +383,34 @@ fn passwords_do_not_stay_in_memory() {
     assert_eq!(found, 0, "copies of a new password that was encrypted");
 
     // The key keeper has read all of them.
-    let keeper = child_of(pid);
+    let keeper = keeper_of(pid);
     let memory = File::open(format!("/proc/{keeper}/mem")).unwrap();
     let issuer = format!("http://localhost:{port}");
     let found = search(&memory, keeper, &[PASSWORD, WRONG, SEALED, NEWER, &issuer]);
     assert!(found[4] > 0, "the search doesn't work: {found:?}");
     assert_eq!(found[..4], [0; 4], "copies of each password, keeper");
+    // It has used all of its keys as well, and none of them lies around.
+    let copy = copy(&memory, keeper);
+    let search = |key: &[u8]| -> usize {
+        let halves = key.chunks(16);
+        let count = |half: &[u8]| -> usize {
+            let in_block = |b: &Vec<u8>| b.windows(half.len()).filter(|w| *w == half).count();
+            copy.iter().map(in_block).sum()
+        };
+        halves.map(count).sum()
+    };
+    let public = |key: &SigningKey| key.verifying_key().to_bytes();
+    let secrets = all_keys(&dir.path().join("data"));
+    let found: Vec<_> = secrets
+        .iter()
+        .map(|(name, key)| (*name, search(key)))
+        .collect();
+    let signs = SigningKey::from_secret_bytes(Algorithm::EdDSA, &secrets[1].1).unwrap();
+    assert!(search(&public(&signs)) > 0, "the search doesn't work");
+    assert!(
+        found.iter().all(|(_, n)| *n == 0),
+        "copies of each key: {found:?}"
+    );
     drop(server);
     iams_core::conformance::observed("root-memory");
 }

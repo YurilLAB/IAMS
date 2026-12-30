@@ -4,7 +4,7 @@
 mod presence;
 pub use presence::Presence;
 
-use super::{KeeperKey, KeeperSecret, Signature, Signer, VerifyingKey};
+use super::{KeeperKey, KeeperSecret, Signature, VerifyingKey};
 use crate::hash::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -51,7 +51,7 @@ impl Ballot {
             signer: public.to_string(),
             yes,
             ballot: self,
-            signature: key.0.sign(&self.message(&public, yes)).to_bytes().to_vec(),
+            signature: key.sign_all(&self.message(&public, yes)).to_vec(),
         }
     }
 }
@@ -106,9 +106,7 @@ impl Ready {
             return None;
         }
         let signature = key
-            .0
-            .sign(&Self::message(&key.public(), pin, challenge, at))
-            .to_bytes()
+            .sign_all(&Self::message(&key.public(), pin, challenge, at))
             .to_vec();
         Some(Self { at, signature })
     }
@@ -174,7 +172,7 @@ impl Checkpoint {
         if !vote.authentic(&key.public()) {
             return None;
         }
-        entry.signature = key.0.sign(&entry.message()).to_bytes().to_vec();
+        entry.signature = key.sign_all(&entry.message()).to_vec();
         Some(entry)
     }
 

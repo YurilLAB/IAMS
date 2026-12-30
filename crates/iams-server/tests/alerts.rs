@@ -891,7 +891,7 @@ async fn using_the_bait_does_not_hide_the_use_of_another_decoy() {
     let (mailer, provider) = (mailer.unwrap(), provider.unwrap());
     let mut notices = Notices::default();
     let mut tell = || notices.pass_on(provider.authority.notices(), Some(&mailer), None);
-    let decoys = Decoys::new(DECOYS.into());
+    let decoys = Decoys::new(DECOYS);
     let handed_to = |ip: &str| {
         let ip = ip.parse::<std::net::Ipv4Addr>().unwrap();
         decoys.secret(Kind::ClientSecret, &Place::Given(ip.to_ipv6_mapped()))

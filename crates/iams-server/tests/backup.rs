@@ -2283,7 +2283,7 @@ async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
         // Tokens of the old keys are good for nothing.
         let kids = |m: &Machine| -> Vec<String> {
             let keys = m.open().held.keys;
-            let keys = keys.jwks()["keys"].as_array().unwrap().clone();
+            let keys = keys.jwks(0)["keys"].as_array().unwrap().clone();
             keys.iter().map(|k| k["kid"].to_string()).collect()
         };
         assert!(kids(&new).iter().all(|kid| !kids(&old).contains(kid)));
@@ -2303,8 +2303,16 @@ async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(first.details["sha256"], digest);
-        assert!(iams_audit::verify(&ours.audit_key, &new.records()).is_ok());
-        assert!(iams_audit::verify(&theirs.audit_key, &new.records()).is_err());
+        assert!(
+            (ours.audit_key)
+                .with(|key| iams_audit::verify(key, &new.records()))
+                .is_ok()
+        );
+        assert!(
+            (theirs.audit_key)
+                .with(|key| iams_audit::verify(key, &new.records()))
+                .is_err()
+        );
         for file in files.iter().filter(|f| f.is_file()) {
             let content = String::from_utf8(fs::read(file).unwrap()).unwrap();
             let old = keystore::print_master_key(&stolen);

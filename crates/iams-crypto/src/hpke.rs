@@ -15,6 +15,8 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::Shielded;
+
 const KEM: &[u8] = b"KEM\x00\x10";
 const SUITE: &[u8] = b"HPKE\x00\x10\x00\x01\x00\x02";
 const VERSION: &[u8] = b"HPKE-v1";
@@ -79,7 +81,7 @@ fn schedule(shared: &[u8], enc: &[u8], to: &[u8], info: &[u8]) -> (LessSafeKey, 
 
 /// Opens what was encrypted for it.
 pub struct PrivateKey {
-    secret: SecretKey,
+    secret: Shielded,
     public: [u8; PUBLIC_LEN],
 }
 
@@ -102,14 +104,19 @@ impl PrivateKey {
     /// least 32 random bytes (`DeriveKeyPair` in RFC 9180).
     pub fn derive(seed: &[u8]) -> Self {
         let from = extract(KEM, b"", b"dkp_prk", seed);
-        let secret = (0..=u8::MAX)
+        let (secret, public) = (0..=u8::MAX)
             .find_map(|n| {
                 let candidate = expand::<32>(KEM, &from, b"candidate", &[&[n]]);
-                SecretKey::from_slice(&*candidate).ok()
+                let key = SecretKey::from_slice(&*candidate).ok()?;
+                Some((Shielded::new(&candidate), encode(&key.public_key())))
             })
             .expect("one in four billion candidates is no key");
-        let public = encode(&secret.public_key());
         Self { secret, public }
+    }
+
+    fn agree(&self, theirs: &PublicKey) -> Option<Zeroizing<[u8; 32]>> {
+        let ours = self.secret.with(|bytes| SecretKey::from_slice(bytes));
+        Some(agree(&ours.ok()?, theirs))
     }
 
     /// The public key, as an uncompressed point.
@@ -121,7 +128,7 @@ impl PrivateKey {
     pub fn open(&self, info: &[u8], aad: &[u8], message: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let (enc, sealed) = message.split_at_checked(PUBLIC_LEN)?;
         let theirs = PublicKey::from_sec1_bytes(enc).ok()?;
-        let shared = agree(&self.secret, &theirs);
+        let shared = self.agree(&theirs)?;
         let (key, nonce) = schedule(&*shared, enc, &self.public, info);
         let mut text = Zeroizing::new(sealed.to_vec());
         key.open_in_place(nonce, Aad::from(aad), &mut text).ok()?;
@@ -149,7 +156,7 @@ fn seal_from(seed: &[u8], to: &[u8], info: &[u8], aad: &[u8], text: &[u8]) -> Op
         return None;
     }
     let ours = PrivateKey::derive(seed);
-    let shared = agree(&ours.secret, &PublicKey::from_sec1_bytes(to).ok()?);
+    let shared = ours.agree(&PublicKey::from_sec1_bytes(to).ok()?)?;
     let (key, nonce) = schedule(&*shared, &ours.public, to, info);
     let mut text = Zeroizing::new(text.to_vec());
     let tag = key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut text);
@@ -181,10 +188,8 @@ mod tests {
         let key = PrivateKey::derive(&hex(
             "a0ce15d49e28bd47a18a97e147582d814b08cbe00109fed5ec27d1b4e9f6f5e3",
         ));
-        assert_eq!(
-            *key.secret.to_bytes(),
-            *hex("317f915db7bc629c48fe765587897e01e282d3e8445f79f27f65d031a88082b2")
-        );
+        let secret = hex("317f915db7bc629c48fe765587897e01e282d3e8445f79f27f65d031a88082b2");
+        key.secret.with(|bytes| assert_eq!(bytes[..], *secret));
         assert_eq!(
             key.public(),
             hex(

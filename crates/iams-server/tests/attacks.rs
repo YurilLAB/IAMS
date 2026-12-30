@@ -331,7 +331,7 @@ fn who_can_be_an_unknown_proxy() {
 #[tokio::test]
 async fn ordinary_accounts_are_no_decoys() {
     let t = setup().await;
-    let decoys = iams_oidc::authority::decoy::Decoys::new(DECOYS.into());
+    let decoys = iams_oidc::authority::decoy::Decoys::new(DECOYS);
     let all: Vec<User> = t.store.list_users(t.tenant).await.unwrap();
     assert!(all.iter().all(|u| !decoys.is_account(u.id)));
 }

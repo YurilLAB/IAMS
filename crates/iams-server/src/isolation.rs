@@ -183,7 +183,7 @@ fn too_close(cfg: &Config, porter: &Needs) -> Vec<String> {
             cfg.server.data_dir.display()
         ));
     }
-    if let Some(key) = &cfg.server.keeper_key
+    if let Some(key) = &crate::keystore::keeper_key(&cfg.server)
         && porter.can_read(key)
     {
         problems.push(format!(

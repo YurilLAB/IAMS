@@ -328,7 +328,10 @@ fn unpack(packed: &[u8]) -> Option<(About, BTreeMap<String, &[u8]>)> {
 /// The records of a log, which must be whole, and where it ended.
 fn read_log(log: &[u8], secrets: &Secrets) -> Result<(Vec<Record>, Outline), String> {
     let (records, _) = iams_audit::parse_jsonl(log).map_err(|e| e.to_string())?;
-    iams_audit::verify(&secrets.audit_key, &records).map_err(|e| e.to_string())?;
+    let verified = secrets
+        .audit_key
+        .with(|key| iams_audit::verify(key, &records));
+    verified.map_err(|e| e.to_string())?;
     let outline = Outline::of(&records);
     Ok((records, outline))
 }

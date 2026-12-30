@@ -37,6 +37,7 @@ data_dir = "./data"
 
 # For several PostgreSQL backends, generate a different key on each with
 # iams keeper-key FILE. Set operators.keepers below at the same time.
+# "credential" takes it from systemd, which can keep it encrypted with a TPM chip.
 # keeper_key = "/var/lib/iams/keeper.key"
 
 # Or this command prints it, after asking a KMS, an HSM or a vault. See "Get the

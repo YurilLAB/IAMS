@@ -227,7 +227,9 @@ keeper_quorum = false
    revocation and replacement checks. Without that
    variable the fixture reports a skip. Never point tests at a live store.
    The fixture launches five copies of the internal Linux `iams voter` command.
-   Each loads its own 0600 keeper key and locks an existing 0600 journal.
+   Each loads its own 0600 keeper key and locks an existing 0600 journal. A key that
+   systemd passes on as a credential, which it can keep encrypted with a TPM chip, is
+   accepted as well, although its mode is 0440.
    The supervisor supplies a fresh challenge and a pinned, length-limited
    provision over a Unix socket on stdin. After confinement and journal
    verification the voter signs a readiness response on that same socket.
@@ -709,10 +711,10 @@ The [PostgreSQL 16 comparison](QUORUM-TIMINGS.md) includes 2,400
 operations across eight conditions with scanner-only, five, four, three,
 slow and recovering voters. The separate file-store control follows.
 
-Revision `60af8c1ab71e8b691812f881395466c3c21e877a`, Rust 1.101.0 test
-profile with debug symbols disabled, x86-64 Linux 6.18.64, 4 CPU cores and
 It was measured when the scanner still let one request through at a time.
 
+Revision `60af8c1ab71e8b691812f881395466c3c21e877a`, Rust 1.101.0 test
+profile with debug symbols disabled, x86-64 Linux 6.18.64, 4 CPU cores and
 16 GiB available. Run alone with the file store, loopback HTTP and disposable
 accounts. Each mode ran 24 sequential cycles. Each cycle performed PKCE sign-in,
 one refresh, one administrator grant and an untimed removal. The scanner was

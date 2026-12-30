@@ -162,7 +162,7 @@ pub fn decode<C: DeserializeOwned>(
         return Err(JwtError::Malformed);
     };
 
-    let key = ring.find(kid).ok_or(JwtError::UnknownKey)?;
+    let key = ring.find(kid, validation.now).ok_or(JwtError::UnknownKey)?;
     if alg != key.alg().as_str() {
         return Err(JwtError::AlgorithmMismatch);
     }
@@ -213,7 +213,7 @@ pub fn decode<C: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::Algorithm;
+    use crate::keys::{Algorithm, Retired};
     use serde::Deserialize;
 
     #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -373,9 +373,17 @@ mod tests {
         let token = encode(&old, TYP_ID_TOKEN, &claims());
         let rotated = KeyRing::with_retired(
             SigningKey::generate(Algorithm::EdDSA),
-            vec![old.verifying_key().clone()],
+            vec![Retired {
+                key: old.verifying_key().clone(),
+                until: NOW + 9,
+            }],
         );
         assert!(decode::<Claims>(&rotated, &token, &validation(NOW)).is_ok());
+        // Whoever has a copy of the old key can sign whatever they like. Not for ever, though.
+        assert_eq!(
+            decode::<Claims>(&rotated, &token, &validation(NOW + 9)).unwrap_err(),
+            JwtError::UnknownKey
+        );
     }
 
     #[test]

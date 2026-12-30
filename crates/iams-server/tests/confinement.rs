@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use iams_server::confine::{Confinement, Needs, Role, confine_thread};
+use iams_server::confine::{Confinement, Needs, Role, confine, confine_thread};
 use rustix::fs::{FallocateFlags, OFlags};
 use rustix::io::ReadWriteFlags;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -496,6 +496,57 @@ fn threads_started_later_are_confined_too() {
     });
     // The thread that started all this is not.
     attempt().unwrap();
+}
+
+/// How often this thread's stack has these bytes, which nobody writes down here as they are.
+fn on_the_stack(address: usize, covered: &[u8; 32]) -> usize {
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let mut parts = maps.lines().filter_map(|line| {
+        let (from, to) = line.split_once(' ')?.0.split_once('-')?;
+        let [from, to] = [from, to].map(|at| usize::from_str_radix(at, 16).unwrap());
+        Some(from..to)
+    });
+    let part = parts.find(|part| part.contains(&address)).unwrap();
+    let mut stack = vec![0; part.len()];
+    let memory = File::open("/proc/self/mem").unwrap();
+    let from = u64::try_from(part.start).unwrap();
+    memory.read_exact_at(&mut stack, from).unwrap();
+    let is_it = |bytes: &&[u8]| bytes.iter().zip(covered).all(|(a, b)| a ^ 0x5a == *b);
+    stack.windows(32).filter(is_it).count()
+}
+
+/// Functions that have returned leave there what they worked with. All of a process's keys are
+/// read before it is confined.
+#[test]
+fn no_key_from_the_start_stays_on_the_stack() {
+    #[inline(never)]
+    fn read_a_key(covered: &[u8; 32], deeper: u32) {
+        let key = std::hint::black_box(covered.map(|byte| byte ^ 0x5a));
+        if deeper > 0 {
+            read_a_key(covered, deeper - 1);
+        }
+        std::hint::black_box(&key);
+    }
+    let covered = *b"thirty-two bytes that are covered";
+    let covered: [u8; 32] = covered[..32].try_into().unwrap();
+    let (says, said) = std::sync::mpsc::channel();
+    let (go, may) = std::sync::mpsc::channel::<()>();
+    let process = std::thread::spawn(move || {
+        let here = 0_u8;
+        let here = std::ptr::from_ref(&here).addr();
+        read_a_key(&covered, 500);
+        says.send(here).unwrap();
+        may.recv().unwrap();
+        confine(&Needs::of_keeper()).unwrap();
+        says.send(here).unwrap();
+        let _ = may.recv();
+    });
+    let before = on_the_stack(said.recv().unwrap(), &covered);
+    assert!(before > 400, "the search doesn't work: {before}");
+    go.send(()).unwrap();
+    assert_eq!(on_the_stack(said.recv().unwrap(), &covered), 0);
+    drop(go);
+    process.join().unwrap();
 }
 
 #[test]

@@ -862,9 +862,12 @@ Tracked in the roadmap:
   today, and has a quantum computer one day, could then read the passwords.
 - **Passwords are in memory while they are checked**, for a fraction of a second.
   Someone who controls the machine as root can catch them then, or change the
-  program. The signing keys and the master key are there all the time. So is what Argon2id
-  makes of the secrets of applications that have been used, in the server, or it would have
-  to be done again for each request. They pass through there anyway.
+  program. The signing keys are there all the time, and so are the others that the key keeper works
+  with. They are covered while nobody uses them, which stops whoever can only read memory slowly
+  or with mistakes, through the processor or the memory chips. Root reads it at once and
+  without any. The key of the connection between two machines isn't covered. What Argon2id
+  makes of the secrets of applications that have been used stays in the memory of the server, or it
+  would have to be done again for each request. They pass through there anyway.
 - **Outside Linux**, crash dumps, swapping and access by other programs are up to the
   operating system.
 - **First passkey on a password-only account.** Whoever signs in with the

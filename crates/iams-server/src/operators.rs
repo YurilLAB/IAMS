@@ -1125,7 +1125,7 @@ pub fn change(cfg: &Config, key: MasterKeyFrom, approvals: &[String]) -> Result<
                 .into(),
         );
     };
-    if let Some(path) = &cfg.server.keeper_key {
+    if let Some(path) = &keystore::keeper_key(&cfg.server) {
         keystore::keeper_secret(path, Some(new)).map_err(|e| text(&e))?;
     }
     let opened = runtime::open_for_change(KeySettings::of_a_command(cfg, key));

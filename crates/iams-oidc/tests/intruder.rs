@@ -3493,7 +3493,7 @@ async fn a_new_account_is_nobody_elses() {
     let mut bait = User::new(s.admin.tenant_id, "backup-admin".into(), START);
     bait.id = s.asks().decoy_account().unwrap();
     let bait = s.asks().change_user(None, Box::new(bait), proof(caller));
-    let decoys = Decoys::new(DECOYS.into());
+    let decoys = Decoys::new(DECOYS);
     assert!(decoys.is_account(bait.unwrap().id));
 }
 

@@ -182,7 +182,7 @@ fn read_logs(
     let key = secrets.map_err(|e| text(&e))?.audit_key;
     let own = runtime::audit_path(&cfg.server.data_dir);
     let read = |path: &PathBuf| {
-        let log = iams_audit::verify_jsonl(&key, path);
+        let log = key.with(|key| iams_audit::verify_jsonl(key, path));
         let log = log.map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(log.0)
     };

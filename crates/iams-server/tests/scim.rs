@@ -346,7 +346,7 @@ async fn a_stolen_token_is_no_good_elsewhere_and_is_news() {
     assert!(hr.load(&dana).await.is_active());
     assert_eq!(hr.count(SOURCE_ELSEWHERE), 3);
     // One that was left lying around for thieves is news as well.
-    let decoys = Decoys::new(DECOYS.into());
+    let decoys = Decoys::new(DECOYS);
     let left = decoys.secret(Kind::ClientSecret, &Place::named("old-wiki").unwrap());
     let r = hr.send_as(&left, HERE, Method::GET, USERS, None).await;
     refused(&r, 401, None);

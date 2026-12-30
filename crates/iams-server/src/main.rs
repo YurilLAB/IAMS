@@ -667,12 +667,16 @@ impl WhichBackup {
 
 #[derive(Debug, Subcommand)]
 enum KeysCommand {
-    /// Generate a new active signing key. Older keys stay trusted for
-    /// verification until their files are deleted. Restart to apply.
+    /// Generate a new active signing key. Restart to apply. Older keys then
+    /// lose their secret half, and stay trusted for a week.
     Rotate {
         /// Configuration file.
         #[arg(short, long, default_value = "iams.toml")]
         config: PathBuf,
+        /// Somebody may have a copy of an older key: trust none of them any more
+        /// after the restart. Everybody gets new tokens then.
+        #[arg(long)]
+        forget_older: bool,
     },
 }
 
@@ -1288,7 +1292,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             for policy in cfg.tenants.iter().flat_map(|t| &t.policies) {
                 println!("{}", policy.describe(SystemClock.now()));
             }
-            if let Some(path) = &cfg.server.keeper_key {
+            if let Some(path) = &keystore::keeper_key(&cfg.server) {
                 // The service has to be able to read it, and root could read any.
                 let data = Some(&*cfg.server.data_dir).filter(|data| data.exists());
                 if let Some(folder) = data.or(path.parent()) {
@@ -1476,14 +1480,19 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         Command::Keys {
-            command: KeysCommand::Rotate { config },
+            command:
+                KeysCommand::Rotate {
+                    config,
+                    forget_older,
+                },
         } => {
             let cfg = load_for_data(&config)?;
             if cfg.server.signing_agent.is_some() {
                 return Err(
                     "the key for tokens is in the signing agent: put a new one there, its \
                      fingerprint in server.signing_key, and restart iams. The old one stays \
-                     trusted until you delete its file in the folder signing"
+                     trusted for a week, unless you delete its file in the folder signing before \
+                     that"
                         .into(),
                 );
             }
@@ -1499,6 +1508,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 "new {} signing key {kid}; restart iams to start using it",
                 cfg.server.signing_alg
             );
+            if forget_older {
+                let data = &cfg.server.data_dir;
+                let older = keystore::forget_other_signing_keys(data, &secrets, &kid);
+                let older = older.map_err(|e| {
+                    format!("cannot delete the older keys in the folder signing: {e}")
+                })?;
+                println!("older keys that nobody trusts from then on: {older}");
+            }
             Ok(())
         }
         Command::Decoy {
@@ -1540,7 +1557,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let secrets = load_secrets(&cfg)?;
             let path = runtime::audit_path(&cfg.server.data_dir);
             std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let (log, v) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
+            let (log, v) = secrets
+                .audit_key
+                .with(|key| iams_audit::verify_jsonl(key, &path))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             if v.count == 0 {
                 // Every start of the server is on record.
@@ -1634,7 +1653,9 @@ fn run_operator(command: OperatorCommand) -> Result<(), String> {
             let cfg = load_for_data(&config)?;
             let secrets = load_secrets(&cfg)?;
             let path = runtime::audit_path(&cfg.server.data_dir);
-            let (log, _) = iams_audit::verify_jsonl(&secrets.audit_key, &path)
+            let (log, _) = secrets
+                .audit_key
+                .with(|key| iams_audit::verify_jsonl(key, &path))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let of =
                 |all: Option<&Operators>| all.map_or_else(|| "none".into(), Operators::in_full);

@@ -337,6 +337,8 @@ impl Confinement {
 /// thread. Limits this system doesn't have are left out; see the result.
 #[cfg(target_os = "linux")]
 pub fn confine(needs: &Needs) -> Result<Confinement, String> {
+    // By now, every process has read its keys, and won't read any more.
+    iams_crypto::clear_stack();
     let threads = std::fs::read_dir("/proc/self/task").map(Iterator::count);
     let whole = threads.is_ok_and(|n| n == 1);
     Ok(Confinement {
@@ -401,6 +403,7 @@ pub fn confine_thread(needs: &Needs) -> Result<Confinement, String> {
 /// Confine this process to `needs`.
 #[cfg(not(target_os = "linux"))]
 pub fn confine(_: &Needs) -> Result<Confinement, String> {
+    iams_crypto::clear_stack();
     Ok(Confinement::NONE)
 }
 

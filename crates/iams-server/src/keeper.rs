@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use crate::checks;
 use crate::confine::{self, Confinement, Needs};
 use crate::logout::Signer;
 use crate::others::AmongKeepers;
@@ -237,7 +238,8 @@ enum Answer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Started {
     active: Value,
-    retired: Vec<Value>,
+    /// And until when they are trusted.
+    retired: Vec<(Value, u64)>,
     records: Value,
     signed: Signed,
     has_operators: bool,
@@ -250,7 +252,7 @@ impl Started {
         let jwk = |key: &VerifyingKey| key.jwk().clone();
         Self {
             active: jwk(held.keys.active().verifying_key()),
-            retired: held.keys.retired().iter().map(jwk).collect(),
+            retired: checks::pass_on(&held.keys),
             records: jwk(&held.records),
             signed: held.signed,
             has_operators: held.has_operators,
@@ -629,8 +631,7 @@ impl Client {
         let public =
             |jwk: &Value| VerifyingKey::from_jwk(jwk).map_err(|e| format!("signing key: {e}"));
         let active = SigningKey::held_elsewhere(public(&started.active)?);
-        let retired = started.retired.iter().map(public);
-        let keys = KeyRing::with_retired(active, retired.collect::<Result<_, _>>()?);
+        let keys = KeyRing::with_retired(active, checks::take_on(&started.retired)?);
         Ok(Held {
             keys: Arc::new(keys),
             records: public(&started.records)?,

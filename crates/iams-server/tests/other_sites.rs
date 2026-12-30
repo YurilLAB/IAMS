@@ -204,7 +204,7 @@ async fn scripts_of_other_sites_have_a_limit_of_their_own() {
 async fn a_page_does_not_use_a_decoy_for_the_office() {
     let t = setup().await;
     let place = Place::named("old-wiki").unwrap();
-    let decoys = Decoys::new(DECOYS.into());
+    let decoys = Decoys::new(DECOYS);
     let secret = decoys.secret(Kind::ClientSecret, &place);
     let token = decoys.secret(Kind::RefreshToken, &place);
     let with_secret = || {

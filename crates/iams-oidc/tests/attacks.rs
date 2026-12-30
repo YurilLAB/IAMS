@@ -728,7 +728,7 @@ async fn a_decoy_account_behaves_like_any_other() {
 
 #[tokio::test]
 async fn a_decoy_secret_tells_on_whoever_tries_it_anywhere() {
-    let decoys = Decoys::new(DECOYS.into());
+    let decoys = Decoys::new(DECOYS);
     let place = Place::named("old-wiki").unwrap();
     let secret = decoys.secret(Kind::ClientSecret, &place);
     let refresh = decoys.secret(Kind::RefreshToken, &place);
@@ -804,7 +804,7 @@ async fn a_decoy_secret_tells_on_whoever_tries_it_anywhere() {
 #[tokio::test]
 async fn ordinary_mistakes_are_no_decoys() {
     let h = harness().await;
-    let other_site = Decoys::new([9; 32].into());
+    let other_site = Decoys::new([9; 32]);
     let place = Place::named("wiki").unwrap();
     for secret in [
         "hunter2".to_string(),

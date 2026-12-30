@@ -11,8 +11,9 @@
 //!   backups.made        (0600) backups that the audit log is to have, if it doesn't yet
 //! ```
 //!
-//! The newest signing key is active; older ones stay trusted for verification
-//! until you delete their files (after the longest token lifetime has passed).
+//! The newest signing key is active. As soon as it is, older ones lose the half
+//! that signs. The other one stays trusted for [`TRUSTED_SECS`], for what was
+//! signed before, and then its file is deleted.
 //!
 //! The master key can also come from the service manager, as the systemd
 //! credential [`CREDENTIAL`]. On disk it is then encrypted with a key that never
@@ -29,7 +30,9 @@ use std::path::{Path, PathBuf};
 
 use iams_crypto::hash::derive_key;
 use iams_crypto::keeper::KeeperSecret;
-use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, VerifyingKey, b64, random};
+use iams_crypto::{
+    Algorithm, KeyRing, Retired, SealKey, Shielded, SigningKey, VerifyingKey, b64, random,
+};
 use iams_oidc::authority::{Configured, Counting, Journal, Mark, Noted};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -45,11 +48,11 @@ pub struct Secrets {
     /// Signs the records in the store.
     pub records: SigningKey,
     /// Seed of the keys that browsers encrypt passwords for.
-    pub typing: Zeroizing<[u8; 32]>,
+    pub typing: Shielded,
     /// Seed that decoys are made from.
-    pub decoys: Zeroizing<[u8; 32]>,
+    pub decoys: Shielded,
     /// Audit log MAC key.
-    pub audit_key: [u8; 32],
+    pub audit_key: Shielded,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +60,9 @@ struct KeyFile {
     alg: Algorithm,
     kid: String,
     created_at: u64,
+    /// Since when another one signs instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed_secret: Option<String>,
     /// Instead of that, if an agent has the key. It is sealed as well, or whoever can
@@ -173,39 +179,82 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KeystoreError> {
     Ok(())
 }
 
+/// Whether nobody else can read a file with this owner, group and mode. What systemd passes on
+/// belongs to root, and the service may read it thanks to an ACL. With one, the bits of the group
+/// say what any entry allows at most.
+#[cfg(unix)]
+fn is_private(uid: u32, gid: u32, mode: u32, own: u32) -> bool {
+    match mode & 0o777 {
+        0o440 => (uid, gid) == (0, 0),
+        mode => mode & 0o077 == 0 && (uid == own || uid == 0),
+    }
+}
+
+/// Open a small file with a key and read it, unless it is a link, or somebody else could read it.
+#[cfg(unix)]
+pub(crate) fn read_key_file(
+    path: &Path,
+    longest: usize,
+) -> Result<(fs::File, Zeroizing<Vec<u8>>), KeystoreError> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let not_one = |why: &str| KeystoreError::Invalid(format!("{} {why}", path.display()));
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
+    let mut options = fs::OpenOptions::new();
+    let file = options.read(true).custom_flags(flags).open(path);
+    let mut file = file.map_err(io(path))?;
+    let meta = file.metadata().map_err(io(path))?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > longest as u64 {
+        return Err(not_one("is not a key file"));
+    }
+    let own = rustix::process::geteuid().as_raw();
+    if !is_private(meta.uid(), meta.gid(), meta.mode(), own) {
+        return Err(not_one(
+            "must be private to the service user or root (0600)",
+        ));
+    }
+    let mut key = Zeroizing::new(Vec::with_capacity(longest + 1));
+    let most = longest as u64 + 1;
+    let read = (&mut file).take(most).read_to_end(&mut key);
+    read.map_err(io(path))?;
+    match key.len() <= longest {
+        true => Ok((file, key)),
+        false => Err(not_one("is not a key file")),
+    }
+}
+
+/// The same where files have no owners.
+#[cfg(not(unix))]
+pub(crate) fn read_key_file(
+    path: &Path,
+    longest: usize,
+) -> Result<(fs::File, Zeroizing<Vec<u8>>), KeystoreError> {
+    let mut file = fs::File::open(path).map_err(io(path))?;
+    let mut key = Zeroizing::new(Vec::with_capacity(longest + 1));
+    let most = longest as u64 + 1;
+    let read = (&mut file).take(most).read_to_end(&mut key);
+    read.map_err(io(path))?;
+    match key.len() <= longest {
+        true => Ok((file, key)),
+        false => Err(KeystoreError::Invalid(format!(
+            "{} is not a key file",
+            path.display()
+        ))),
+    }
+}
+
 /// Read the per-machine identity once, before confinement. Never generate a
 /// replacement on startup or include the file contents in an error.
 pub fn keeper_secret(
     path: &Path,
     operators: Option<&crate::operators::Operators>,
 ) -> Result<KeeperSecret, KeystoreError> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    if path == Path::new(FROM_MANAGER) {
+        return Err(no_keeper_credential());
     }
-    let file = options.open(path).map_err(io(path))?;
-    let meta = file.metadata().map_err(io(path))?;
-    if !meta.is_file() || meta.len() > 128 {
-        return Err(KeystoreError::Invalid("expected a keeper key file".into()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0
-            || (meta.uid() != 0 && meta.uid() != rustix::process::geteuid().as_raw())
-        {
-            return Err(KeystoreError::Invalid(
-                "server.keeper_key must be private to the service user or root (0600)".into(),
-            ));
-        }
-    }
-    let mut text = Zeroizing::new(String::with_capacity(129));
-    file.take(129).read_to_string(&mut text).map_err(io(path))?;
-    let secret = KeeperSecret::from_text(text.trim()).ok_or_else(|| {
+    let (_, text) = read_key_file(path, 128)?;
+    let secret = str::from_utf8(&text).ok().map(str::trim);
+    let secret = secret.and_then(KeeperSecret::from_text).ok_or_else(|| {
         KeystoreError::Invalid("expected a private key from iams keeper-key".into())
     })?;
     if !operators.is_some_and(|o| o.keepers().contains(&secret.public())) {
@@ -220,6 +269,45 @@ pub fn keeper_secret(
 /// as `master.key`.
 pub const CREDENTIAL: &str = "iams.master-key";
 
+/// The same for `server.keeper_key`, if that is [`FROM_MANAGER`].
+pub const KEEPER_CREDENTIAL: &str = "iams.keeper-key";
+
+/// Instead of the name of a file: the service manager passes it on.
+pub const FROM_MANAGER: &str = "credential";
+
+/// Where the identity of this key keeper is, if it has one. If the service manager was to pass
+/// it on and hasn't, [`keeper_secret`] says so.
+pub fn keeper_key(server: &ServerConfig) -> Option<PathBuf> {
+    let folder = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    keeper_key_in(folder.as_deref(), server.keeper_key.as_deref()?)
+}
+
+fn keeper_key_in(folder: Option<&Path>, configured: &Path) -> Option<PathBuf> {
+    let from_manager = match configured == Path::new(FROM_MANAGER) {
+        true => folder.map(|f| f.join(KEEPER_CREDENTIAL)),
+        false => None,
+    };
+    Some(from_manager.unwrap_or_else(|| configured.into()))
+}
+
+fn no_keeper_credential() -> KeystoreError {
+    KeystoreError::Invalid(format!(
+        "server.keeper_key is \"{FROM_MANAGER}\", but there is no credential \
+         {KEEPER_CREDENTIAL}. The service gets it with LoadCredentialEncrypted= (see \
+         deploy/iams.service); for a command, use systemd-run with the same option"
+    ))
+}
+
+/// The file of a credential with this name, if there is one.
+fn passed_on(folder: Option<&Path>, name: &str) -> Result<Option<PathBuf>, KeystoreError> {
+    let Some(path) = folder.map(|f| f.join(name)) else {
+        return Ok(None);
+    };
+    // Being refused is something else than having none.
+    let is_there = path.try_exists().map_err(io(&path))?;
+    Ok(is_there.then_some(path))
+}
+
 /// Find the master key among the credentials that the service manager passed
 /// on, if any. `required` makes it an error if it isn't there.
 pub fn credential(required: bool) -> Result<Option<PathBuf>, KeystoreError> {
@@ -228,13 +316,7 @@ pub fn credential(required: bool) -> Result<Option<PathBuf>, KeystoreError> {
 }
 
 fn credential_in(folder: Option<&Path>, required: bool) -> Result<Option<PathBuf>, KeystoreError> {
-    let mut path = folder.map(|f| f.join(CREDENTIAL));
-    // Being refused is something else than having none.
-    if let Some(p) = &path
-        && !p.try_exists().map_err(io(p))?
-    {
-        path = None;
-    }
+    let path = passed_on(folder, CREDENTIAL)?;
     if required && path.is_none() {
         return Err(KeystoreError::Invalid(format!(
             "server.master_key is \"credential\", but there is no credential {CREDENTIAL}. The \
@@ -376,9 +458,9 @@ impl Secrets {
             seal: SealKey::new(&derive_key(master, "iams/seal/v1")),
             records: SigningKey::from_secret_bytes(Algorithm::EdDSA, &*records)
                 .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
-            typing: derive_key(master, "iams/typing/v1"),
-            decoys: derive_key(master, "iams/decoys/v1"),
-            audit_key: *derive_key(master, "iams/audit/v1"),
+            typing: derive_key(master, "iams/typing/v1").into(),
+            decoys: derive_key(master, "iams/decoys/v1").into(),
+            audit_key: derive_key(master, "iams/audit/v1").into(),
         })
     }
 }
@@ -454,7 +536,7 @@ pub fn open_counting(
     Counting::read(file, unused_after, awake, now).map_err(io(&path))
 }
 
-/// Write a newly generated signing key. Returns its `kid`.
+/// Write a newly generated signing key, which is newer than all others. Returns its `kid`.
 pub fn generate_signing_key(
     data_dir: &Path,
     secrets: &Secrets,
@@ -472,6 +554,9 @@ fn write_key(
 ) -> Result<String, KeystoreError> {
     let dir = data_dir.join("signing");
     ensure_private_dir(&dir)?;
+    // The clock may have been ahead when the last one was made.
+    let last = read_keys(&dir, secrets)?.pop();
+    let now = last.map_or(now, |last| now.max(last.created_at.saturating_add(1)));
     let seal = |context, content: &[u8]| Some(secrets.seal.seal(context, content));
     let (sealed_secret, sealed_public) = match key.secret_bytes() {
         Some(secret) => (seal(SIGNING_CONTEXT, &secret), None),
@@ -481,14 +566,92 @@ fn write_key(
         alg: key.alg(),
         kid: key.kid().to_string(),
         created_at: now,
+        replaced_at: None,
         sealed_secret,
         sealed_public,
     };
     let name = format!("{now:012}-{}.json", &file.kid[..12]);
-    let json =
-        serde_json::to_vec_pretty(&file).map_err(|e| KeystoreError::Invalid(e.to_string()))?;
-    write_private(&dir.join(name), &json)?;
+    write_private(&dir.join(name), &file.print()?)?;
     Ok(file.kid)
+}
+
+impl KeyFile {
+    fn print(&self) -> Result<Vec<u8>, KeystoreError> {
+        serde_json::to_vec_pretty(self).map_err(|e| KeystoreError::Invalid(e.to_string()))
+    }
+}
+
+/// So long, a key for tokens stays trusted after another one has begun to sign. Tokens don't live
+/// that long, but other instances may be restarted, and get the new key, some days later.
+pub const TRUSTED_SECS: u64 = 7 * 24 * 3600;
+
+/// One of the signing keys.
+struct OnDisk {
+    path: PathBuf,
+    created_at: u64,
+    replaced_at: Option<u64>,
+    key: SigningKey,
+}
+
+impl OnDisk {
+    /// Another key signs now. Nobody needs the half of this one that signs ever again, except
+    /// a thief, so it goes. Returns until when the other half is trusted.
+    fn retire(&self, secrets: &Secrets, now: u64) -> u64 {
+        let is_public = self.key.secret_bytes().is_none();
+        let since = self.replaced_at.unwrap_or(now);
+        let until = since.saturating_add(TRUSTED_SECS);
+        let done = if until <= now {
+            fs::remove_file(&self.path).map_err(io(&self.path))
+        } else if is_public && self.replaced_at.is_some() {
+            return until;
+        } else {
+            self.keep_public_half(secrets, since)
+        };
+        let (kid, file) = (self.key.kid(), self.path.display());
+        match done {
+            Ok(()) if until <= now => tracing::info!(%kid, "a former signing key is forgotten"),
+            Ok(()) => tracing::info!(%kid, "another key signs tokens now; the secret half of this \
+                                            one is deleted, and the rest will be in a week"),
+            Err(e) => tracing::warn!(%file, error = %e, "cannot clear away a former signing key"),
+        }
+        until
+    }
+
+    fn keep_public_half(&self, secrets: &Secrets, since: u64) -> Result<(), KeystoreError> {
+        let public = self.key.verifying_key().to_bytes();
+        let file = KeyFile {
+            alg: self.key.alg(),
+            kid: self.key.kid().to_string(),
+            created_at: self.created_at,
+            replaced_at: Some(since),
+            sealed_secret: None,
+            sealed_public: Some(secrets.seal.seal(PUBLIC_CONTEXT, &public)),
+        };
+        // Whatever happens in between, there is one that can be read.
+        let new = self.path.with_extension("new");
+        if let Err(source) = fs::remove_file(&new)
+            && source.kind() != ErrorKind::NotFound
+        {
+            return Err(io(&new)(source));
+        }
+        write_private(&new, &file.print()?)?;
+        fs::rename(&new, &self.path).map_err(io(&self.path))
+    }
+}
+
+/// Make sure that nobody trusts any signing key but this one from the next start on, because
+/// somebody may have a copy. Returns how many there were.
+pub fn forget_other_signing_keys(
+    data_dir: &Path,
+    secrets: &Secrets,
+    kid: &str,
+) -> Result<usize, KeystoreError> {
+    let mut keys = read_keys(&data_dir.join("signing"), secrets)?;
+    keys.retain(|other| other.key.kid() != kid);
+    for old in &keys {
+        fs::remove_file(&old.path).map_err(io(&old.path))?;
+    }
+    Ok(keys.len())
 }
 
 /// What belongs to sending the audit log to a collector.
@@ -544,7 +707,7 @@ pub fn sender_key(data_dir: &Path, secrets: &Secrets) -> Result<SigningKey, Keys
 }
 
 /// Load every signing key. Unless an agent has the one that `signs`, the newest one
-/// does, and a new one is made if there is none. All others stay trusted.
+/// does, and a new one is made if there is none. All others stay trusted for a while.
 pub fn load_key_ring(
     data_dir: &Path,
     secrets: &Secrets,
@@ -555,25 +718,24 @@ pub fn load_key_ring(
     let dir = data_dir.join("signing");
     ensure_private_dir(&dir)?;
     let mut keys = read_keys(&dir, secrets)?;
-    keys.sort_by_key(|(created, _)| *created);
+    let is_start = !matches!(signs, Signs::Nobody);
     let is_ours = |key: &SigningKey| key.secret_bytes().is_some();
     let active = match signs {
         Signs::Agents(key) => {
-            if !keys.iter().any(|(_, k)| k.kid() == key.kid()) {
+            if !keys.iter().any(|k| k.key.kid() == key.kid()) {
                 let kid = write_key(data_dir, secrets, &key, now)?;
                 tracing::info!(%kid, alg = %key.alg(), "tokens are signed with a new key, which is in the signing agent");
             }
             *key
         }
         Signs::Ours => {
-            if !keys.iter().any(|(_, k)| is_ours(k)) {
+            if !keys.iter().any(|k| is_ours(&k.key)) {
                 let kid = generate_signing_key(data_dir, secrets, alg, now)?;
                 tracing::info!(%kid, %alg, "generated initial signing key");
                 keys = read_keys(&dir, secrets)?;
-                keys.sort_by_key(|(created, _)| *created);
             }
-            let newest = keys.iter().rposition(|(_, k)| is_ours(k));
-            let newest = newest.map(|at| keys.remove(at).1);
+            let newest = keys.iter().rposition(|k| is_ours(&k.key));
+            let newest = newest.map(|at| keys.remove(at).key);
             let active =
                 newest.ok_or_else(|| KeystoreError::Invalid("no signing key available".into()))?;
             if active.alg() != alg {
@@ -584,17 +746,23 @@ pub fn load_key_ring(
         }
         Signs::Nobody => {
             let newest = keys.pop().ok_or_else(|| not_started_yet(data_dir))?;
-            SigningKey::held_elsewhere(newest.1.verifying_key().clone())
+            SigningKey::held_elsewhere(newest.key.verifying_key().clone())
         }
     };
-    let retired = keys
-        .iter()
-        .map(|(_, k)| k.verifying_key().clone())
-        .collect();
+    keys.retain(|old| old.key.kid() != active.kid());
+    let retired = keys.iter().map(|old| Retired {
+        key: old.key.verifying_key().clone(),
+        until: match is_start {
+            true => old.retire(secrets, now),
+            false => old.replaced_at.unwrap_or(now).saturating_add(TRUSTED_SECS),
+        },
+    });
+    let retired = retired.filter(|old| now < old.until).collect();
     Ok(KeyRing::with_retired(active, retired))
 }
 
-fn read_keys(dir: &Path, secrets: &Secrets) -> Result<Vec<(u64, SigningKey)>, KeystoreError> {
+/// All of them, the newest one last.
+fn read_keys(dir: &Path, secrets: &Secrets) -> Result<Vec<OnDisk>, KeystoreError> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).map_err(io(dir))? {
         let path = entry.map_err(io(dir))?.path();
@@ -602,15 +770,26 @@ fn read_keys(dir: &Path, secrets: &Secrets) -> Result<Vec<(u64, SigningKey)>, Ke
             continue;
         }
         let text = fs::read(&path).map_err(io(&path))?;
-        let key = read_key(&text, secrets);
-        let key = key.map_err(|e| KeystoreError::Invalid(format!("{}: {e}", path.display())))?;
-        out.push(key);
+        let read = read_file(&text, secrets);
+        let (file, key) =
+            read.map_err(|e| KeystoreError::Invalid(format!("{}: {e}", path.display())))?;
+        out.push(OnDisk {
+            path,
+            created_at: file.created_at,
+            replaced_at: file.replaced_at,
+            key,
+        });
     }
+    out.sort_by_key(|key| key.created_at);
     Ok(out)
 }
 
 /// One of the files in the folder `signing`: when the key was made, and the key.
 pub fn read_key(file: &[u8], secrets: &Secrets) -> Result<(u64, SigningKey), &'static str> {
+    read_file(file, secrets).map(|(file, key)| (file.created_at, key))
+}
+
+fn read_file(file: &[u8], secrets: &Secrets) -> Result<(KeyFile, SigningKey), &'static str> {
     let file: KeyFile = serde_json::from_slice(file).map_err(|_| "not a key file")?;
     let open = |context, sealed: &str| {
         let opened = secrets.seal.open(context, sealed);
@@ -628,7 +807,7 @@ pub fn read_key(file: &[u8], secrets: &Secrets) -> Result<(u64, SigningKey), &'s
     if key.kid() != file.kid {
         return Err("kid does not match key material");
     }
-    Ok((file.created_at, key))
+    Ok((file, key))
 }
 
 #[cfg(test)]
@@ -654,7 +833,7 @@ mod tests {
         let ring3 = load_key_ring(&data, &secrets, Algorithm::ES256, 400, Signs::Ours).unwrap();
         assert_eq!(ring3.active().kid(), new);
         assert_eq!(ring3.active().alg(), Algorithm::ES256);
-        assert!(ring3.find(&first).is_some());
+        assert!(ring3.find(&first, 400).is_some());
 
         #[cfg(unix)]
         {
@@ -666,11 +845,154 @@ mod tests {
                 assert_eq!(mode(&f.unwrap().path()), 0o600);
             }
         }
-        // Key files never contain the raw secret.
+        // Key files never contain the raw secret, and only one has any.
+        let mut sealed = [0, 0];
         for f in fs::read_dir(data.join("signing")).unwrap() {
             let text = fs::read_to_string(f.unwrap().path()).unwrap();
-            assert!(text.contains("\"sealed_secret\": \"v1."));
+            let which = text.contains("\"sealed_secret\": \"v1.");
+            assert!(which != text.contains("\"sealed_public\": \"v1."));
+            assert_eq!(which, text.contains(&new));
+            sealed[usize::from(which)] += 1;
         }
+        assert_eq!(sealed, [1, 1]);
+    }
+
+    /// Nobody but a thief needs it any more.
+    #[test]
+    fn a_replaced_key_loses_its_secret_half_and_after_a_week_all_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let load = |now, signs| load_key_ring(&data, &secrets, Algorithm::EdDSA, now, signs);
+        let all = || -> String {
+            let files = fs::read_dir(data.join("signing")).unwrap();
+            let files = files.map(|f| fs::read_to_string(f.unwrap().path()).unwrap());
+            files.collect()
+        };
+        let count = |what: &str| all().matches(what).count();
+        let first = load(100, Signs::Ours).unwrap().active().kid().to_string();
+        generate_signing_key(&data, &secrets, Algorithm::EdDSA, 200).unwrap();
+        // It still signs until the restart. A command in between doesn't change that.
+        load(300, Signs::Nobody).unwrap();
+        assert_eq!((count("sealed_secret"), count("replaced_at")), (2, 0));
+        // Left over from a loss of power in the middle of it.
+        let old = fs::read_dir(data.join("signing")).unwrap();
+        let old = old.map(|f| f.unwrap().path()).min().unwrap();
+        fs::write(old.with_extension("new"), "half").unwrap();
+
+        let ring = load(1000, Signs::Ours).unwrap();
+        let until = 1000 + TRUSTED_SECS;
+        assert_eq!((count("sealed_secret"), count("sealed_public")), (1, 1));
+        assert_eq!(count("\"replaced_at\": 1000"), 1);
+        assert_eq!(fs::read_dir(data.join("signing")).unwrap().count(), 2);
+        assert!(ring.find(&first, until - 1).is_some() && ring.find(&first, until).is_none());
+        // Later starts don't make it longer, and neither do commands.
+        for signs in [Signs::Ours, Signs::Nobody] {
+            let ring = load(until - 1, signs).unwrap();
+            assert_eq!(ring.retired()[0].until, until);
+        }
+        assert!(load(until, Signs::Nobody).unwrap().retired().is_empty());
+        assert_eq!(count("kid"), 2);
+        assert!(load(until, Signs::Ours).unwrap().retired().is_empty());
+        assert_eq!((count("kid"), count("sealed_secret")), (1, 1));
+    }
+
+    #[test]
+    fn a_copied_key_can_be_forgotten_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let load = |now| load_key_ring(&data, &secrets, Algorithm::EdDSA, now, Signs::Ours);
+        let first = load(1).unwrap().active().kid().to_string();
+        generate_signing_key(&data, &secrets, Algorithm::EdDSA, 2).unwrap();
+        let newest = generate_signing_key(&data, &secrets, Algorithm::EdDSA, 3).unwrap();
+        let forget = || forget_other_signing_keys(&data, &secrets, &newest).unwrap();
+        assert_eq!(forget(), 2);
+        let ring = load(4).unwrap();
+        assert_eq!(ring.active().kid(), newest);
+        assert!(ring.retired().is_empty() && ring.find(&first, 4).is_none());
+        assert_eq!(forget(), 0);
+        assert_eq!(load(5).unwrap().active().kid(), newest);
+    }
+
+    /// Or the one that somebody has a copy of would go on signing.
+    #[test]
+    fn a_new_key_replaces_the_last_one_whatever_the_clock_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secrets = load_secrets(&data, &Folder).unwrap();
+        let load = |now| load_key_ring(&data, &secrets, Algorithm::EdDSA, now, Signs::Ours);
+        // The clock was ahead at the first start.
+        load(9000).unwrap();
+        for now in [100, 100, 9000, 9002] {
+            let newest = generate_signing_key(&data, &secrets, Algorithm::EdDSA, now).unwrap();
+            assert_eq!(load(now).unwrap().active().kid(), newest);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_files_belong_to_one_and_what_systemd_passes_on_is_one() {
+        for (uid, gid, mode, is_fine) in [
+            (7, 7, 0o600, true),
+            (7, 7, 0o400, true),
+            (0, 0, 0o600, true),
+            (0, 9, 0o400, true),
+            // From root, with an ACL for the service.
+            (0, 0, 0o440, true),
+            (0, 0, 0o100440, true),
+            (0, 9, 0o440, false),
+            (7, 0, 0o440, false),
+            (7, 7, 0o440, false),
+            (0, 0, 0o640, false),
+            (0, 0, 0o460, false),
+            (0, 0, 0o444, false),
+            (0, 0, 0o441, false),
+            (7, 7, 0o604, false),
+            (7, 7, 0o602, false),
+            (8, 7, 0o600, false),
+            (8, 0, 0o400, false),
+        ] {
+            assert_eq!(
+                is_private(uid, gid, mode, 7),
+                is_fine,
+                "{uid} {gid} {mode:o}"
+            );
+        }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        write_private(&path, b"123456").unwrap();
+        assert_eq!(&*read_key_file(&path, 6).unwrap().1, b"123456");
+        assert!(read_key_file(&path, 5).is_err());
+        let (link, hard) = (dir.path().join("link"), dir.path().join("hard"));
+        symlink(&path, &link).unwrap();
+        assert!(read_key_file(&link, 6).is_err());
+        fs::hard_link(&path, &hard).unwrap();
+        assert!(read_key_file(&path, 6).is_err());
+        fs::remove_file(hard).unwrap();
+        assert!(read_key_file(&path, 6).is_ok());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let e = read_key_file(&path, 6).unwrap_err().to_string();
+        assert!(e.contains("must be private"), "{e}");
+        assert!(read_key_file(dir.path(), 6).is_err());
+    }
+
+    #[test]
+    fn the_identity_can_come_from_the_service_manager() {
+        let folder = Path::new("/run/credentials/iams.service");
+        let there = |folder, name: &str| keeper_key_in(folder, Path::new(name)).unwrap();
+        for f in [None, Some(folder)] {
+            assert_eq!(there(f, "/etc/k"), Path::new("/etc/k"));
+        }
+        assert_eq!(
+            there(Some(folder), FROM_MANAGER),
+            folder.join("iams.keeper-key")
+        );
+        // Nobody has passed anything on. It says so, and doesn't look for a file with that name.
+        let nowhere = there(None, FROM_MANAGER);
+        let e = keeper_secret(&nowhere, None).unwrap_err().to_string();
+        assert!(e.contains("no credential iams.keeper-key"), "{e}");
     }
 
     #[test]
@@ -702,8 +1024,8 @@ mod tests {
         for (now, n) in [(200, 0), (300, 0), (400, 1), (500, 0)] {
             let ring = load(now, with(n)).unwrap();
             assert_eq!(ring.active().kid(), hsm[n].kid());
-            assert!(ring.find(&ours).is_some());
-            assert_eq!(ring.find(hsm[1].kid()).is_some(), now >= 400);
+            assert!(ring.find(&ours, now).is_some());
+            assert_eq!(ring.find(hsm[1].kid(), now).is_some(), now >= 400);
             assert_eq!(ring.retired().len(), if now >= 400 { 2 } else { 1 });
         }
         let files = || fs::read_dir(data.join("signing")).unwrap().count();
@@ -712,10 +1034,13 @@ mod tests {
         let ring = load(600, Signs::Nobody).unwrap();
         assert!(ring.active().try_sign(b"x").is_err());
         assert_eq!(ring.retired().len(), 2);
+        // The half of ours that signs is gone since the HSM has taken over.
         let ring = load(700, Signs::Ours).unwrap();
-        assert_eq!(ring.active().kid(), ours);
-        assert!(hsm.iter().all(|k| ring.find(k.kid()).is_some()));
-        assert_eq!(files(), 3);
+        assert_ne!(ring.active().kid(), ours);
+        assert!(ring.active().try_sign(b"x").is_ok());
+        assert!(ring.find(&ours, 700).is_some());
+        assert!(hsm.iter().all(|k| ring.find(k.kid(), 700).is_some()));
+        assert_eq!(files(), 4);
 
         // Nobody without the master key adds one.
         let all = fs::read_dir(data.join("signing")).unwrap();
@@ -776,7 +1101,7 @@ mod tests {
         }
         let ring = load(900, Signs::Ours).unwrap();
         assert!(ring.active().try_sign(b"x").is_ok());
-        assert_eq!(ring.retired().len(), 2);
+        assert_eq!(ring.retired().len(), 3);
         for file in fs::read_dir(data.join("signing")).unwrap() {
             fs::remove_file(file.unwrap().path()).unwrap();
         }

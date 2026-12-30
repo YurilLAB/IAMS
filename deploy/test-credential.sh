@@ -30,7 +30,7 @@ fails() {
 
 sudo systemctl stop iams
 sudo systemd-creds encrypt --with-key="$kind" --name=iams.master-key "$key" "$credential"
-sudo sed -i 's/^#LoadCredentialEncrypted/LoadCredentialEncrypted/' /etc/systemd/system/iams.service
+sudo sed -i 's/^#\(LoadCredentialEncrypted=iams.master-key\)/\1/' /etc/systemd/system/iams.service
 sudo sed -i 's/^data_dir.*/&\nmaster_key = "credential"/' "$config"
 sudo systemctl daemon-reload
 sudo rm "$key"
@@ -48,3 +48,34 @@ sudo systemctl daemon-reload
 fails sudo -u iams /usr/local/bin/iams audit verify -c "$config"
 sudo test ! -e "$key"
 echo "The master key can be left to systemd."
+
+# The identity of a key keeper, for several instances with one database.
+other=/etc/iams/several.toml
+identity=/etc/iams/keeper-key.cred
+as_keeper() {
+  sudo systemd-run -q --wait --pipe -p User=iams \
+    -p "LoadCredentialEncrypted=iams.keeper-key:$identity" "$@"
+}
+new=$(sudo mktemp -d)
+public=$(sudo /usr/local/bin/iams keeper-key "$new/keeper.key")
+operator=$(sudo /usr/local/bin/iams operator new-key --no-passphrase "$new/operator.key" | grep -o 'iams_operator_[A-Za-z0-9_-]*' | head -1)
+sudo systemd-creds encrypt --with-key="$kind" --name=iams.keeper-key "$new/keeper.key" "$identity"
+sudo rm -r "$new"
+sudo install -m 640 -g iams /dev/stdin "$other" <<TOML
+[server]
+issuer = "http://localhost:8080"
+data_dir = "/var/lib/iams/several"
+keeper_key = "credential"
+[storage]
+backend = "postgres"
+[operators]
+keys = ["$operator"]
+keepers = ["$public"]
+[[tenants]]
+slug = "main"
+name = "Main"
+TOML
+fails sudo -u iams /usr/local/bin/iams check-config -c "$other"
+as_keeper /usr/local/bin/iams check-config -c "$other" | grep -F "keeper identity: $public"
+sudo rm "$other" "$identity"
+echo "The identity of a key keeper can be left to systemd."
