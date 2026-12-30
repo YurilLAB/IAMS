@@ -247,16 +247,26 @@ impl LocalAuthority {
         kept
     }
 
-    /// `user` with what operators have signed, for `iams administrators`: those `approvers`
-    /// whom the audit log names, whether or not it takes them already. Only before anybody can
-    /// reach the server.
-    pub fn appoint(
+    /// Whether [`Self::appoint`] would do this. Nothing is signed or on record yet: whoever
+    /// appoints several people at once has to know about all of them first.
+    pub fn can_appoint(
+        &self,
+        user: &User,
+        role: &Role,
+        by: (&str, &[String]),
+        approvers: &Appointers,
+    ) -> Result<(), Refusal> {
+        self.appointed(user, role, by, approvers).map(drop)
+    }
+
+    /// `user` with what operators have signed, not signed by anybody yet, and who they are.
+    fn appointed(
         &self,
         user: &User,
         role: &Role,
         (request, signatures): (&str, &[String]),
         approvers: &Appointers,
-    ) -> Result<User, Refusal> {
+    ) -> Result<(User, Vec<String>), Refusal> {
         self.is_starting()?;
         self.genuine_user(user)?;
         self.genuine_role(role)?;
@@ -273,6 +283,20 @@ impl LocalAuthority {
                 user.username
             )));
         }
+        Ok((after, by))
+    }
+
+    /// `user` with what operators have signed, for `iams administrators`: those `approvers`
+    /// whom the audit log names, whether or not it takes them already. Only before anybody can
+    /// reach the server.
+    pub fn appoint(
+        &self,
+        user: &User,
+        role: &Role,
+        (request, signatures): (&str, &[String]),
+        approvers: &Appointers,
+    ) -> Result<User, Refusal> {
+        let (mut after, by) = self.appointed(user, role, (request, signatures), approvers)?;
         let approved = Approved::new(&by, request, signatures);
         self.record_approval(&approved, "system", user)?;
         self.sign_user(&mut after)?;

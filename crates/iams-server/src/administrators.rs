@@ -296,6 +296,9 @@ fn accept(
                     wanted.username, wanted.role_name
                 ))
             })?;
+            let One { user, role, .. } = &all[at];
+            let can = keeper.can_appoint(user, role, (&request, &signatures), approvers);
+            can.map_err(|e| nothing(text(&e)))?;
             good.push((at, request.clone(), signatures.clone()));
         }
     }

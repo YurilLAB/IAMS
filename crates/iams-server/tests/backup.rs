@@ -24,6 +24,7 @@ use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{SigningKey, b64, hash, random};
 use iams_oidc::alert::Visitor;
+use iams_oidc::authority::appointed::{Appointing, Appointment, Matter};
 use iams_oidc::authority::compared::{self, History};
 use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::{self, is_genuine};
@@ -33,6 +34,7 @@ use iams_oidc::authority::{
 use iams_oidc::invite::Accepted;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use iams_server::accept;
+use iams_server::administrators;
 use iams_server::backup::{self, Backup, How, Made, NewKey, portable_store};
 use iams_server::config::{Config, ProvisioningSeed};
 use iams_server::isolation::Outside;
@@ -4079,6 +4081,65 @@ async fn nobody_takes_back_anything_while_others_run() {
     there.sign_records(vec![]).await.unwrap();
     there.take_back(1, vec![]).await.unwrap();
     assert!(there.count("system.taken_back") > 0);
+}
+
+/// The key keeper writes into its log that somebody was approved before that is saved. If the next
+/// one doesn't fit, nothing is saved, and the log mustn't say otherwise.
+#[tokio::test]
+async fn either_everybody_is_approved_or_nobody() {
+    for site in Site::each() {
+        let people = People::new();
+        let mut machine = site.machine();
+        let users = &mut machine.cfg.tenants[0].users;
+        (users[1].roles, users[1].password_hash) =
+            (users[0].roles.clone(), users[0].password_hash.clone());
+        machine.start().await;
+        machine.cfg.operators = Some(people.operators());
+        machine.start().await;
+        let run = async |approvals: Vec<String>| {
+            let (accept, mut says) = (approvals.is_empty(), String::new());
+            let said = administrators::Accepted { accept, approvals };
+            let mut say = |line: String| says += &(line + "\n");
+            administrators::administrators(&machine.cfg, FOLDER, &said, &mut say).await?;
+            Ok::<_, String>(says)
+        };
+        let asked = run(Vec::new()).await.unwrap_err();
+        let genuine = Appointing::read(the_request(&asked)).unwrap();
+        assert_eq!(genuine.appointments().len(), 2);
+        let approve = |all: Vec<Appointment>| {
+            let mut asked = genuine.clone();
+            asked.approve = Matter::Administrators(all);
+            let now = SystemClock.now();
+            vec![operators::approve(&asked.text(), &people.keys[0], now).unwrap()]
+        };
+        // One of them has the role for longer by now.
+        let before = machine.log();
+        for wrong in 0..2 {
+            let mut all = genuine.appointments().to_vec();
+            all[wrong].until = Some(SystemClock.now() + 3600);
+            let refused = run(approve(all)).await.unwrap_err();
+            assert!(refused.contains("nothing was changed"), "{refused}");
+            assert!(
+                refused.contains("isn't what the operators have"),
+                "{refused}"
+            );
+        }
+        assert_eq!(machine.count("system.administrator_approved"), 0);
+        let after = machine.log();
+        assert!(
+            after == before,
+            "{}",
+            String::from_utf8_lossy(&after[before.len()..])
+        );
+        assert_eq!(machine.start().await, [""; 0]);
+
+        let says = run(approve(genuine.appointments().to_vec())).await.unwrap();
+        assert!(says.contains("have approved 2 account(s)"), "{says}");
+        assert_eq!(machine.count("system.administrator_approved"), 2);
+        let says = run(Vec::new()).await.unwrap();
+        assert!(!says.contains("NOT APPROVED"), "{says}");
+        assert_eq!(machine.start().await, [""; 0]);
+    }
 }
 
 /// From the first key to the link, as people type it.
