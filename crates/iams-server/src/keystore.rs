@@ -1173,6 +1173,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_command_can_get_the_master_key() {
+        let _turn = crate::turns::programs_start();
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let secrets = load_secrets(&data, &Folder).unwrap();

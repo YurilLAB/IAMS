@@ -224,7 +224,11 @@ mod tests {
             let name = std::thread::current().name().unwrap().to_owned();
             let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
             alone.args([&name, "--exact"]);
-            let alone = alone.env(HERE, "1").output().unwrap();
+            alone.env(HERE, "1").stdout(std::process::Stdio::piped());
+            let turn = crate::turns::programs_start();
+            let alone = alone.spawn().unwrap();
+            drop(turn);
+            let alone = alone.wait_with_output().unwrap();
             let said = String::from_utf8_lossy(&alone.stdout);
             assert!(
                 alone.status.success() && said.contains("1 passed"),

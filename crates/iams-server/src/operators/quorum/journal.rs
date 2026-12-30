@@ -439,6 +439,7 @@ mod tests {
         dir: tempfile::TempDir,
         head: Option<Checkpoint>,
         epoch: u64,
+        _turn: parking_lot::RwLockReadGuard<'static, ()>,
     }
 
     impl Site {
@@ -448,6 +449,7 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 head: None,
                 epoch: super::super::tests::vector().domain.epoch,
+                _turn: crate::turns::locks_of_files_count(),
             };
             crate::keystore::write_private(&site.path(), b"").unwrap();
             site

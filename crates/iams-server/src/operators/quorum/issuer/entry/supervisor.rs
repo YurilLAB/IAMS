@@ -243,7 +243,9 @@ mod tests {
     fn service(http: &str, said: &[(bool, u8)]) -> Service {
         let worker = |what: &str| {
             let (control, other) = UnixStream::pair().unwrap();
+            let turn = crate::turns::programs_start();
             let child = Command::new("sh").args(["-c", what]).spawn().unwrap();
+            drop(turn);
             let control = Some(Wire::new(control).unwrap());
             (Worker { child, control }, Wire::new(other).unwrap())
         };

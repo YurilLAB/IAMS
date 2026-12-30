@@ -159,6 +159,7 @@ mod tests {
 
     #[test]
     fn a_command_prints_the_key() {
+        let _turn = crate::turns::programs_start();
         let key = STANDARD.encode((0..32).collect::<Vec<u8>>());
         let printed = master_key(&sh(&format!("echo {key}"))).unwrap();
         assert_eq!(printed[..3], [0, 1, 2]);
@@ -183,6 +184,7 @@ mod tests {
 
     #[test]
     fn nobody_waits_for_it_for_ever() {
+        let _turn = crate::turns::programs_start();
         let started = Instant::now();
         let sleep = sh("sleep 60");
         let e = output(&sleep[0], &sleep[1..], Duration::from_secs(1)).unwrap_err();
@@ -196,6 +198,7 @@ mod tests {
 
     #[test]
     fn it_does_not_see_the_environment() {
+        let _turn = crate::turns::programs_start();
         let shown = sh("env | cut -d= -f1 | sort | tr '\\n' ' '; pwd");
         let shown = output(&shown[0], &shown[1..], WITHIN).unwrap();
         let shown = String::from_utf8_lossy(&shown);

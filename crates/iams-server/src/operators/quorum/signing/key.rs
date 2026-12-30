@@ -52,6 +52,7 @@ mod tests {
 
     #[test]
     fn only_one_private_purpose_and_owner() {
+        let _turn = crate::turns::locks_of_files_count();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("executor");
         assert!(open(&path).is_err());

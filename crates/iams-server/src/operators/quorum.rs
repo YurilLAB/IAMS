@@ -595,6 +595,7 @@ mod tests {
 
     #[test]
     fn restart_fences_earlier_epoch_and_expiry_releases_the_lock() {
+        let _turn = crate::turns::locks_of_files_count();
         let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
         let operator = OperatorSecret::generate();
         let mut ops = Operators::new(vec![operator.public()], 1).unwrap();

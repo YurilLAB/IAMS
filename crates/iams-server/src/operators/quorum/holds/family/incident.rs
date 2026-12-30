@@ -89,6 +89,7 @@ mod tests {
 
     #[test]
     fn from_handshake_to_disconnect_only_a_live_reporter_can_allow_checks() {
+        let _turn = crate::turns::locks_of_files_count();
         let file = tempfile::NamedTempFile::new().unwrap();
         let open = |head| Holds::open(file.reopen().unwrap(), head);
         let scope = [9; 32];

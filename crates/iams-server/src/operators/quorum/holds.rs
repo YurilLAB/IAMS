@@ -237,6 +237,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_local_block_needs_no_peer_and_cannot_be_lost_on_restart() {
+        let _turn = crate::turns::locks_of_files_count();
         let file = tempfile::NamedTempFile::new().unwrap();
         let open = |head| Holds::open(file.reopen().unwrap(), head);
         let holds = open([0; 32]).unwrap();
@@ -264,6 +265,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn after_a_crash_no_refusal_is_lost_and_an_old_journal_is_noticed() {
+        let _turn = crate::turns::locks_of_files_count();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("holds");
         crate::keystore::write_private(&path, b"").unwrap();
