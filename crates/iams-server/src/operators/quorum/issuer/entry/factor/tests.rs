@@ -51,7 +51,9 @@ fn launch_requires_the_exact_pinned_material_exclusive_log_and_last_head() {
         let task = scope.spawn(move || {
             let result = supervise(&mut control, log);
             say_head(&mut control, log, true).unwrap();
-            result
+            // It has refused the last message before it has read all of it. Whoever sends that
+            // isn't to find the line closed.
+            (result, control)
         });
         client.send(&(), 4).unwrap();
         let said: Head = client.receive(192).unwrap();
@@ -60,7 +62,7 @@ fn launch_requires_the_exact_pinned_material_exclusive_log_and_last_head() {
         // Whatever it ends with, it says where the log does.
         let said: Head = client.receive(192).unwrap();
         assert_eq!((said.end, said.is_last), (Some(head), true));
-        assert!(task.join().unwrap().is_err());
+        assert!(task.join().unwrap().0.is_err());
     });
     drop(pending);
     assert!(start(&c, &path, &pin).is_err());
