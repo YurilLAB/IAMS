@@ -86,6 +86,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
 | Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter EvidencePorter IssuerVerifier FamilyHolds Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
+| Command | QuorumJournal | Offline, and only while the voter is stopped. Its own key signs the new beginning, every vote that can still count stays, and whoever starts it has to keep the new checkpoint |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
 | Command | QuorumStatus CheckConfig CheckIsolation CheckHardware Attempt FindSecrets | Only fixed public status is exempt. Protect diagnostics that reveal configuration or records |
@@ -251,12 +252,50 @@ keeper_quorum = false
    on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
    A voter without room for another entry repeats decisions that it has already
    made, but makes no new one and no longer answers a survey. The service
-   goes on with the others. Watch `responding_voters` and replace it in time.
+   goes on with the others. Watch `responding_voters` and
+   [shorten the journal](#shorten-or-repair-a-journal) in time.
    Signed journal checkpoints chain each vote to the previous entry. Restart
    requires the exact trusted head. A missing head permits only an empty journal.
    A clock earlier than the last persisted decision causes abstention. The test
    observer retains a checkpoint outside the child. Independent custody of
-   checkpoints and log compaction still need operational implementations.
+   checkpoints still needs an operational implementation.
+
+### Shorten or repair a journal
+
+A journal takes some thousands of decisions. While the voter is stopped, this command
+begins a new one with what is still needed, and prints its checkpoint. `last.json` is the
+checkpoint that somebody has kept elsewhere.
+
+```sh
+iams quorum-journal voter.journal --key voter.key --checkpoint last.json >next.json
+```
+
+- **What has expired goes.** A vote counts for 30 seconds at the most. Until then, the voter has to
+  remember it, or it could give a different one, so it stays in the journal. The IDs of the
+  others stay for an hour, and the register of the orderer knows them for ever. The last epoch stays, too.
+- **The chain goes on.** The voter signs the new beginning together with the last checkpoint of the
+  old journal. If there is a crash before you have kept the new checkpoint, the old one still
+  works until the next decision.
+- **Only the journal that you expect** is shortened. If it ends somewhere else than at your
+  checkpoint, or was changed, it stays as it is.
+
+After a crash, a journal can be ahead of the checkpoint, and end in the middle of an entry. The voter
+refuses it then. With `--after-a-crash`, the command takes it if it was at your checkpoint once and has only
+grown since, and leaves out an unfinished entry: nobody has got that vote. But somebody could also have put
+back a journal that lacks the latest votes. So it waits for 32 seconds, with the journal locked. After that,
+no vote counts any more that the voter could have given and forgotten. A journal that has never been
+at your checkpoint, or is damaged somewhere else than at its end, is refused: find out what has
+happened, or replace the voter.
+
+The journal of local refusals has no votes in it and is repaired without `--key`:
+
+```sh
+iams quorum-journal family.holds --checkpoint last.json --after-a-crash >next.json
+```
+
+It says how many entries have come since your checkpoint. More of them only means more refusals. If there are
+fewer than the database has incidents, somebody has put back an old one. It can't be shortened, because
+refusals are for ever; it has room for 129,000 entries.
 
 ### Current membership in the test register
 
@@ -652,7 +691,8 @@ An unreadable or rolled-back journal blocks startup, and write failure blocks
 all grants. After reconnect, a separate operator-authorized statement signed by
 three keepers can change exactly one session from active to revoked. A signed
 commit receipt ends pending reconciliation, leaving the local refusal intact.
-Test logs and held sessions have no automatic compaction. This only revokes
+Held sessions stay in the journal for ever. After a crash, it can be
+[repaired](#shorten-or-repair-a-journal). This only revokes
 the test projection. It cannot invalidate a previously issued JWT elsewhere.
 
 The replacement test takes the exclusive lock on the same pointer after

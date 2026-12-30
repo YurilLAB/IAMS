@@ -432,6 +432,24 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Experimental: shorten the journal of a stopped voter, or repair a journal after a crash.
+    /// Prints the new checkpoint. Keep that where the last one was.
+    #[cfg(target_os = "linux")]
+    QuorumJournal {
+        /// The journal.
+        journal: PathBuf,
+        /// The file with the identity of the voter. Without it, this is a journal of local
+        /// refusals, which can only be repaired.
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// The last checkpoint that somebody has kept elsewhere. Without it, there was none.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// The journal may be ahead of the checkpoint, and end in the middle of an entry. For a
+        /// voter, this waits for half a minute, until nothing that it has said counts any more.
+        #[arg(long)]
+        after_a_crash: bool,
+    },
     /// Local journal and read-only OIDC family checks. No signing keys.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -886,6 +904,26 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let key = operators::quorum::signing::create(&file, purpose)
                 .map_err(|_| "signer key creation failed".to_string())?;
             println!("{key}");
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Command::QuorumJournal {
+            journal,
+            key,
+            checkpoint,
+            after_a_crash,
+        } => {
+            // Whoever starts them needs it. Root only does what they could do.
+            let folder = journal.parent().filter(|p| !p.as_os_str().is_empty());
+            files::act_for_owner(folder.unwrap_or(Path::new(".")))?;
+            let done = operators::quorum::journal::command(
+                &journal,
+                key.as_deref(),
+                checkpoint.as_deref(),
+                after_a_crash,
+            )?;
+            println!("{}", done.checkpoint);
+            eprintln!("{}", done.summary);
             Ok(())
         }
         #[cfg(target_os = "linux")]

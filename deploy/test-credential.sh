@@ -77,5 +77,11 @@ name = "Main"
 TOML
 fails sudo -u iams /usr/local/bin/iams check-config -c "$other"
 as_keeper /usr/local/bin/iams check-config -c "$other" | grep -F "keeper identity: $public"
-sudo rm "$other" "$identity"
+# Voters can have theirs from there as well.
+sudo install -d -m 700 -o iams -g iams /var/lib/iams/voter
+sudo install -m 600 -o iams -g iams /dev/null /var/lib/iams/voter/journal
+# shellcheck disable=SC2016 # Only systemd knows the folder.
+as_keeper /bin/sh -c 'exec /usr/local/bin/iams quorum-journal /var/lib/iams/voter/journal \
+  --key "$CREDENTIALS_DIRECTORY/iams.keeper-key"' | grep '"count":1,'
+sudo rm -r "$other" "$identity" /var/lib/iams/voter
 echo "The identity of a key keeper can be left to systemd."

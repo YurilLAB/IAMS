@@ -243,20 +243,25 @@ pub(crate) fn read_key_file(
     }
 }
 
+/// Whoever this file belongs to, whether anybody has approved them or not.
+pub fn keeper_identity(path: &Path) -> Result<KeeperSecret, KeystoreError> {
+    if path == Path::new(FROM_MANAGER) {
+        return Err(no_keeper_credential());
+    }
+    let (_, text) = read_key_file(path, 128)?;
+    let secret = str::from_utf8(&text).ok().map(str::trim);
+    secret
+        .and_then(KeeperSecret::from_text)
+        .ok_or_else(|| KeystoreError::Invalid("expected a private key from iams keeper-key".into()))
+}
+
 /// Read the per-machine identity once, before confinement. Never generate a
 /// replacement on startup or include the file contents in an error.
 pub fn keeper_secret(
     path: &Path,
     operators: Option<&crate::operators::Operators>,
 ) -> Result<KeeperSecret, KeystoreError> {
-    if path == Path::new(FROM_MANAGER) {
-        return Err(no_keeper_credential());
-    }
-    let (_, text) = read_key_file(path, 128)?;
-    let secret = str::from_utf8(&text).ok().map(str::trim);
-    let secret = secret.and_then(KeeperSecret::from_text).ok_or_else(|| {
-        KeystoreError::Invalid("expected a private key from iams keeper-key".into())
-    })?;
+    let secret = keeper_identity(path)?;
     if !operators.is_some_and(|o| o.keepers().contains(&secret.public())) {
         return Err(KeystoreError::Invalid(
             "server.keeper_key is absent from the proposed operators.keepers".into(),
