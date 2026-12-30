@@ -1230,7 +1230,7 @@ fn nobody_on_the_machine_can_change_what_is_outside() {
         let (records, _) = iams_audit::read_jsonl(&path).unwrap();
         fs::remove_file(&path).unwrap();
         let sink = iams_audit::JsonlFileSink::open(&path, false).unwrap();
-        let log = iams_audit::AuditLog::new(audit_key, Box::new(sink), None);
+        let log = iams_audit::AuditLog::new(audit_key.again(), Box::new(sink), None);
         for record in records.into_iter().filter(|r| keep(r)) {
             let mut event = iams_audit::Event::new(&record.actor, &record.action, record.outcome);
             (event.tenant, event.source_ip) = (record.tenant, record.source_ip);
@@ -1776,8 +1776,8 @@ fn a_front_machine_has_nothing_worth_stealing() {
     let records = secrets.records.secret_bytes().unwrap();
     let secrets = [
         records.to_vec(),
-        secrets.audit_key.to_vec(),
-        secrets.typing.to_vec(),
+        secrets.audit_key.with(|key| key.to_vec()),
+        secrets.typing.with(|key| key.to_vec()),
         keystore::parse_master_key(&master).unwrap().to_vec(),
         password.into(),
         // Of somebody who has not signed in, and what the file is called.
@@ -1789,11 +1789,12 @@ fn a_front_machine_has_nothing_worth_stealing() {
     assert_eq!(search(front.child.id(), &secrets), [0; 8]);
     // Not even the key for the connection, once there is one.
     assert_eq!(search(front.process("iams-cable"), &secrets), [0; 8]);
-    let keeper = search(running.keeper(), &secrets);
-    assert!(
-        keeper[..3].iter().all(|n| *n > 0),
-        "the search doesn't work"
-    );
+    // The porter sends the mail. That it is found there shows that the search works.
+    let porter = search(running.porter(), &secrets);
+    assert!(porter[4] > 0, "the search doesn't work");
+    assert_eq!(porter[..4], [0; 4]);
+    // The keeper works with the first three, and has them covered while it doesn't.
+    assert_eq!(search(running.keeper(), &secrets)[..5], [0; 5]);
     iams_core::conformance::observed("root-split-separation");
 }
 
@@ -4142,16 +4143,16 @@ fn the_server_has_neither_keys_nor_passwords() {
     let secrets = [
         signing.to_vec(),
         records.to_vec(),
-        secrets.audit_key.to_vec(),
-        secrets.typing.to_vec(),
+        secrets.audit_key.with(|key| key.to_vec()),
+        secrets.typing.with(|key| key.to_vec()),
         password.into(),
         database.into(),
     ];
     let [server, keeper, porter] = running.processes().map(|pid| search(pid, &secrets));
     assert_eq!(server, [0; 6], "copies of the secrets");
-    // Each of the others has its own, and only those.
-    assert!(keeper[..4].iter().all(|n| *n > 0), "{keeper:?}");
-    assert_eq!(keeper[4..], [0; 2]);
+    // The keeper works with the first four, and has them covered while it doesn't.
+    assert_eq!(keeper, [0; 6]);
+    // The porter has the others, and only those.
     assert_eq!(porter[..4], [0; 4]);
     assert!(porter[4] > 0 && porter[5] > 0, "the search doesn't work");
     iams_core::conformance::observed("root-process-separation");
@@ -5080,6 +5081,50 @@ fn is_signed_by(token: &str, key: &VerifyingKey) -> bool {
     key.verify(text.as_bytes(), &b64::decode(signature).unwrap())
 }
 
+/// Nobody needs the secret half of a former key any more, except a thief.
+#[test]
+fn a_former_signing_key_cannot_sign_and_is_forgotten_at_once_if_need_be() {
+    let site = Site::new("", QUICK);
+    let me = |token: &str| {
+        let headers = format!("authorization: Bearer {token}\r\n");
+        site.send("GET", "/account/v1/me", &headers, "").ok()
+    };
+    let published = || {
+        let keys = site.send("GET", "/jwks.json", "", "").json();
+        keys["keys"].as_array().unwrap().len()
+    };
+    let files = || -> Vec<String> {
+        let all = fs::read_dir(site.path("data/signing")).unwrap();
+        all.map(|f| fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect()
+    };
+    let secret_halves = || {
+        let all = files();
+        all.iter().filter(|f| f.contains("sealed_secret")).count()
+    };
+    let running = site.start();
+    let first = site.sign_in(PASSWORD, None).unwrap();
+    // Until the restart, the old one signs.
+    assert!(site.run(&["keys", "rotate"]).0);
+    assert_eq!((files().len(), secret_halves()), (2, 2));
+    assert!(me(&first) && published() == 1);
+    running.stop();
+    let running = site.start();
+    let second = site.sign_in(PASSWORD, None).unwrap();
+    assert_eq!((files().len(), secret_halves()), (2, 1));
+    assert!(me(&first) && me(&second) && published() == 2);
+    // Somebody has a copy of the data folder.
+    let (ok, said) = site.run(&["keys", "rotate", "--forget-older"]);
+    assert!(ok && said.contains("from then on: 2"), "{said}");
+    assert!(me(&second));
+    running.stop();
+    let running = site.start();
+    assert!(!me(&first) && !me(&second) && published() == 1);
+    assert!(me(&site.sign_in(PASSWORD, None).unwrap()));
+    assert_eq!((files().len(), secret_halves()), (1, 1));
+    running.stop();
+}
+
 /// The folder is worth nothing without the agent, and the agent nothing to whoever
 /// takes over the server.
 #[test]
@@ -5321,9 +5366,11 @@ fn create_as_helen(site: &Site, name: &str) -> Reply {
 fn there_was_an_alarm(site: &Site, at: u64) {
     let path = site.data().join("audit.jsonl");
     let secrets = keystore::load_secrets(&site.data(), &MasterKeyFrom::Folder).unwrap();
-    let (_, all) = iams_audit::verify_jsonl(&secrets.audit_key, &path).unwrap();
+    let (_, all) = (secrets.audit_key)
+        .with(|key| iams_audit::verify_jsonl(key, &path))
+        .unwrap();
     let sink = iams_audit::JsonlFileSink::open(&path, false).unwrap();
-    let log = AuditLog::new(secrets.audit_key, Box::new(sink), all.last.as_ref());
+    let log = AuditLog::new(secrets.audit_key.again(), Box::new(sink), all.last.as_ref());
     let alarm = Event::new("system", "system.keeper_alarm", Outcome::Denied);
     let alarm = alarm.detail("tried_to", "read the keys");
     log.record(at, alarm).unwrap();

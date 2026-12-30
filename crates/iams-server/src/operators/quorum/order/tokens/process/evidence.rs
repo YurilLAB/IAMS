@@ -65,7 +65,7 @@ impl Reader {
             .map_err(|_| invalid())?;
         let writer = errands::Client::with_screening(
             tokio::net::UnixStream::from_std(writer)?,
-            true,
+            Some(errands::ONE_BY_ONE),
             move |_| {
                 let _ = exit.shutdown(std::net::Shutdown::Both);
             },

@@ -226,7 +226,8 @@ impl Hired {
         let text = |e: io::Error| e.to_string();
         self.line.set_nonblocking(true).map_err(text)?;
         let line = tokio::net::UnixStream::from_std(self.line).map_err(text)?;
-        let client = Client::with_screening(line, self.screening.is_some(), move |why| {
+        let at_once = self.screening.as_ref().map(|_| errands::SCREENED);
+        let client = Client::with_screening(line, at_once, move |why| {
             if let Some(status) = self.screening {
                 if let Some((reason, number)) = crate::scanner::stopped(&status) {
                     if reason == crate::scanner::PORTER_GONE {

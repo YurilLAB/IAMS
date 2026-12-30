@@ -16,7 +16,7 @@ use iams_core::model::{OAuthClient, Role, User, UserStatus};
 use iams_core::permission::{Permission, builtin};
 use iams_core::store::Store;
 use iams_core::{Clock, SystemClock, TenantId, UserId, rbac};
-use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey, jwt};
+use iams_crypto::{KeyRing, Retired, SealKey, SigningKey, VerifyingKey, jwt};
 use iams_oidc::SCOPE_ADMIN;
 use iams_oidc::alert::{Alert, AlertKind};
 use iams_oidc::authority::records::{Record, is_genuine};
@@ -82,20 +82,34 @@ pub struct Checks {
 pub struct PublicKeys {
     /// For records.
     pub records: Value,
-    /// For tokens, the active one first.
-    pub tokens: Vec<Value>,
+    /// For new tokens.
+    pub tokens: Value,
+    /// For older ones, and until when.
+    pub retired: Vec<(Value, u64)>,
+}
+
+/// Retired keys for tokens, for another process.
+pub(crate) fn pass_on(tokens: &KeyRing) -> Vec<(Value, u64)> {
+    let old = tokens.retired().iter();
+    old.map(|old| (old.key.jwk().clone(), old.until)).collect()
+}
+
+/// The same there.
+pub(crate) fn take_on(retired: &[(Value, u64)]) -> Result<Vec<Retired>, String> {
+    let old = retired.iter().map(|(jwk, until)| {
+        let key = VerifyingKey::from_jwk(jwk).map_err(|e| format!("signing key: {e}"))?;
+        Ok(Retired { key, until: *until })
+    });
+    old.collect()
 }
 
 impl PublicKeys {
     /// Those of `held`.
     pub fn of(records: &VerifyingKey, tokens: &KeyRing) -> Self {
-        let active = std::iter::once(tokens.active().verifying_key());
         Self {
             records: records.jwk().clone(),
-            tokens: active
-                .chain(tokens.retired())
-                .map(|key| key.jwk().clone())
-                .collect(),
+            tokens: tokens.active().verifying_key().jwk().clone(),
+            retired: pass_on(tokens),
         }
     }
 }
@@ -109,9 +123,8 @@ impl Checks {
         unused_after: Option<u64>,
     ) -> Result<Self, String> {
         let public = |jwk: &Value| VerifyingKey::from_jwk(jwk).map_err(|e| e.to_string());
-        let mut tokens = keys.tokens.iter().map(public);
-        let active = tokens.next().ok_or("no key for tokens")??;
-        let retired = tokens.collect::<Result<_, _>>()?;
+        let active = public(&keys.tokens)?;
+        let retired = take_on(&keys.retired)?;
         Ok(Self {
             records: public(&keys.records)?,
             tokens: KeyRing::with_retired(SigningKey::held_elsewhere(active), retired),
@@ -476,6 +489,27 @@ mod tests {
 
     fn sign_role(keeper: &Held, role: Role) -> Role {
         keeper.authority.sign_role(role, Proof::Setup).unwrap()
+    }
+
+    #[test]
+    fn a_retired_key_is_trusted_for_as_long_as_the_keeper_does() {
+        let key = |_| SigningKey::generate(iams_crypto::Algorithm::EdDSA);
+        let [active, old, older] = [0, 1, 2].map(key);
+        let retired = |key: &SigningKey, until| Retired {
+            key: key.verifying_key().clone(),
+            until,
+        };
+        let ring = vec![retired(&old, 500), retired(&older, 400)];
+        let (records, ring) = (key(3), KeyRing::with_retired(active, ring));
+        let keys = PublicKeys::of(records.verifying_key(), &ring);
+        // As the server passes them on.
+        let keys = serde_json::from_slice(&serde_json::to_vec(&keys).unwrap()).unwrap();
+        let checks = Checks::new(&keys, SealKey::new(&[1; 32]), ISSUER, None).unwrap();
+        let trusted = |key: &SigningKey, now| checks.tokens.find(key.kid(), now).is_some();
+        assert!(trusted(&old, 499) && trusted(&older, 399));
+        assert!(trusted(&old, 400) && !trusted(&older, 400));
+        assert!(!trusted(&old, 500));
+        assert!(trusted(ring.active(), 500) && !trusted(&records, 1));
     }
 
     async fn site() -> Site {

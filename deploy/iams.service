@@ -45,6 +45,8 @@ ExecStart=/usr/local/bin/iams serve -c /etc/iams/iams.toml
 # Passwords for the database and the mail server.
 EnvironmentFile=-/etc/iams/iams.env
 #LoadCredentialEncrypted=iams.master-key:/etc/iams/master-key.cred
+# The same for the identity of this key keeper, with keeper_key = "credential".
+#LoadCredentialEncrypted=iams.keeper-key:/etc/iams/keeper-key.cred
 Restart=on-failure
 RestartSec=5
 # KillMode stays at its default. "mixed" would kill the process that keeps the

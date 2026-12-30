@@ -732,9 +732,46 @@ pub fn run() {
         assert!(!audit.contains(site.user.password_hash.as_deref().unwrap()));
     }
     drop(restarted);
+    // Somebody shortens the journal of a stopped voter, and it goes on where it was.
+    let journal = |n: usize, more: &[&str]| {
+        let mut command = Command::new(crate::IAMS);
+        command.arg("quorum-journal").arg(path(n));
+        command.arg("--key").arg(path(n).with_extension("key"));
+        command.args(more).env_clear().stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let noted = dir.path().join("noted");
+    let note = |checkpoint: &Checkpoint| {
+        std::fs::write(&noted, serde_json::to_vec(checkpoint).unwrap()).unwrap();
+        format!("--checkpoint={}", noted.display())
+    };
+    let stale = journal(0, &[&note(&checkpoint)])
+        .wait_with_output()
+        .unwrap();
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+    let last = std::fs::read_to_string(path(0)).unwrap();
+    let (_, _, checkpoint): (Proposal, Vote, Checkpoint) =
+        serde_json::from_str(last.lines().last().unwrap()).unwrap();
+    let done = journal(0, &[&note(&checkpoint)])
+        .wait_with_output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let shorter: Checkpoint = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(shorter.count, checkpoint.count + 1);
+    let mut restarted = Peer::start(&keys[0], &site, &path(0), Some(&shorter));
+    // It was too late for that, or the answer is still the same.
+    assert!(restarted.vote(r).is_none_or(|vote| vote == votes[0]));
+    drop(restarted);
+    // Another one has crashed in the middle of an entry.
+    use std::io::Write;
+    let crashed = std::fs::File::options().append(true).open(path(1));
+    crashed.unwrap().write_all(b"[{\"domain\":").unwrap();
+    let repair = journal(1, &["--after-a-crash"]);
     println!("five confined voters, two/three decisions, expiry and restart passed");
     iams_core::conformance::observed("five-voters");
     crate::worker::observed_worker("release-voters", "coverage-voters");
+    let repaired = std::thread::spawn(move || repair.wait_with_output().unwrap());
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
             tokio::time::timeout(
@@ -752,4 +789,8 @@ pub fn run() {
     } else {
         eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
     }
+    let repaired = repaired.join().unwrap();
+    assert!(repaired.status.success(), "{repaired:?}");
+    let head: Checkpoint = serde_json::from_slice(&repaired.stdout).unwrap();
+    assert!(head.authentic(&keys[1].public()) && head.at >= now + 30);
 }

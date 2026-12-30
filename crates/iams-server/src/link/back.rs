@@ -433,7 +433,9 @@ pub async fn forward_porter<F: Future<Output = ()>>(
     // Whatever is still going on when this ends is given up.
     let mut under_way = JoinSet::new();
     let screened = client.screened();
-    let room = Arc::new(Semaphore::new(if screened { 16 } else { MOST_ERRANDS }));
+    // With a scanner, half of what fits, so that nothing is turned away there.
+    let most = client.at_once().map_or(MOST_ERRANDS, |n| n / 2);
+    let room = Arc::new(Semaphore::new(most));
     let (failed, mut failures) = mpsc::channel::<()>(1);
     let reading = async {
         let mut from = BufReader::new(from);

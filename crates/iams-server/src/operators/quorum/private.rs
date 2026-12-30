@@ -104,6 +104,16 @@ pub(super) fn journal(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Have a journal for oneself, or not at all.
+pub(super) fn lock(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(io::Error::from)?;
+    // Until then, somebody may have put a shorter one in its place.
+    match file.metadata()?.nlink() {
+        1 => Ok(()),
+        _ => Err(refused()),
+    }
+}
+
 pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-voter");
     // Service managers signal the entire group. Whoever started this one says when it ends.
@@ -120,7 +130,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     let file = journal(log)?;
     // Opening and locking are startup privileges. Parse the journal only
     // after the keeper profile has taken them away.
-    file.try_lock().map_err(io::Error::from)?;
+    lock(&file)?;
     let line = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
     line.peer_addr()?;
     let line = super::wire::Wire::new(line)?;
@@ -145,8 +155,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
         let now = SystemClock.now();
         if !window.contains(&now)
             || voter.head.as_ref().is_some_and(|h| h.at > now)
-            || voter.records.last().is_some_and(|(last, _)| {
-                let prior = last.domain();
+            || voter.last_domain().is_some_and(|prior| {
                 prior.cluster != expected.cluster
                     || prior.epoch > expected.epoch
                     || (prior.epoch == expected.epoch && prior != &expected)
@@ -200,6 +209,16 @@ mod tests {
         assert!(journal(&path).is_ok());
         symlink(&path, &alias).unwrap();
         assert!(journal(&alias).is_err());
+        // Two at once, and one that has been replaced since it was opened.
+        let [first, second] = [0; 2].map(|_| journal(&path).unwrap());
+        lock(&first).unwrap();
+        assert!(lock(&second).is_err());
+        drop(first);
+        let new = dir.path().join("new");
+        keystore::write_private(&new, b"").unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert!(lock(&second).is_err());
+        lock(&journal(&path).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(journal(&path).is_err());
     }

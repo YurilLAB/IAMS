@@ -1,6 +1,6 @@
 # Architecture
 
-## Experimental request screening and keeper decisions
+## Request screening and experimental keeper decisions
 
 ![Separate service screening and five-voter test paths](quorum.svg)
 
@@ -892,20 +892,27 @@ master.key  ──HKDF──►  seal key     (XChaCha20-Poly1305: password hash
              └─HKDF──►  audit key    (HMAC-SHA256 audit chain)
 ```
 
-The key keeper holds all of these (see [Processes](#processes)). The master key comes from the
+The key keeper holds all of these (see [Processes](#processes)), each as an
+`iams_crypto::Shielded` from the moment it is derived: XORed with the SHA-256 of 16 KiB of random
+bytes, which are replaced every 10 minutes while the key is in use, and uncovered only for the operation
+that needs it. Functions that have returned leave copies on the stack, so each process
+overwrites half a megabyte of it when it has read its keys and confines itself. The master key comes from the
 data folder, from systemd, or from a command that asks a KMS, an HSM or a vault
 (`master_key_command`). The keeper runs that before it confines itself, with nothing but a `PATH` in its
 environment, and gives it 60 seconds.
 
 Signing keys live in `data/signing/*.json`, sealed. The newest is active; older
-ones are published in JWKS and accepted for verification until their files are
-removed. Key IDs are RFC 7638 thumbprints, so a `kid` is derived from the key
+ones lose the half that signs when the next start uses a newer one. The other half
+is published in JWKS and accepted for verification for 7 days from then on, counted while IAMS runs
+(`replaced_at` in the file), and the next start after that deletes it. Key IDs are RFC 7638 thumbprints, so a `kid` is derived from the key
 itself.
 
 With `server.signing_agent`, the active key is in an SSH agent (RFC 9987), usually with an HSM behind
 it, and its file has only the public half, sealed as well (`sealed_public`): somebody who can write
 to the folder can't add a key. `iams-crypto::agent` is the client. The keeper connects and has
-something signed for a trial before it confines itself, and can't connect again afterwards. If the connection breaks, it
+something signed for a trial before it confines itself, and can't connect again afterwards. If the settings
+go back to a key that was replaced, `replaced_at` goes from its file, and the 7 days begin anew the next
+time that another one replaces it. If the connection breaks, it
 writes `system.signing_agent_lost` into the audit log and ends, and IAMS with it.
 
 ## Authorization model

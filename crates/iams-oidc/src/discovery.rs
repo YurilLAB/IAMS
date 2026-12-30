@@ -100,6 +100,6 @@ impl Provider {
 
     /// Public signing keys.
     pub fn jwks(&self) -> Value {
-        self.keys.jwks()
+        self.keys.jwks(self.now())
     }
 }

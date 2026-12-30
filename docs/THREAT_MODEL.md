@@ -3,16 +3,20 @@
 This document lists what IAMS defends against, how, and what it currently does
 **not** defend against. It should be updated with every security-relevant change.
 
-## Experimental boundaries
+## The filter in front of the porter
 
 The optional Linux scanner can see sensitive IPC bytes. It has the keeper's
 restricted system-call profile, no key material and no authority. A compromised
 scanner can drop or substitute requests or answers. The Porter must still check
-signed records, time, destinations and alarms. Filtering serializes traffic.
-A malformed frame stops the service, because only a compromised server can send
-one: whatever strangers type is checked before it is sent and fails their own
-request only. Existing direct authority calls,
+signed records, time, destinations and alarms. Requests pass one after the other and
+answers in any order, so whoever waits for a slow one holds up nobody else.
+A malformed frame, or an answer that nobody has asked for, stops the service. Only a
+compromised server or porter can send one: whatever strangers type is checked before it is sent
+and fails their own request only. The same happens if an answer takes 30 seconds; the database
+gives up long before that. Existing direct authority calls,
 CLI access and background jobs are outside the filter.
+
+## Experimental boundaries
 
 The [quorum experiment](QUORUM.md) assumes an honest provisioner and trusted
 ordering and signing. Independent Ed25519 approvals do not split the deployment
@@ -858,9 +862,12 @@ Tracked in the roadmap:
   today, and has a quantum computer one day, could then read the passwords.
 - **Passwords are in memory while they are checked**, for a fraction of a second.
   Someone who controls the machine as root can catch them then, or change the
-  program. The signing keys and the master key are there all the time. So is what Argon2id
-  makes of the secrets of applications that have been used, in the server, or it would have
-  to be done again for each request. They pass through there anyway.
+  program. The signing keys are there all the time, and so are the others that the key keeper works
+  with. They are covered while nobody uses them, which stops whoever can only read memory slowly
+  or with mistakes, through the processor or the memory chips. Root reads it at once and
+  without any. The key of the connection between two machines isn't covered. What Argon2id
+  makes of the secrets of applications that have been used stays in the memory of the server, or it
+  would have to be done again for each request. They pass through there anyway.
 - **Outside Linux**, crash dumps, swapping and access by other programs are up to the
   operating system.
 - **First passkey on a password-only account.** Whoever signs in with the

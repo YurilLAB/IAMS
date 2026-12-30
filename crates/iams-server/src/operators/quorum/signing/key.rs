@@ -1,13 +1,7 @@
 //! These keys are provisioned on the signing host only. No server TOML,
 //! master key, signing agent, backup recovery or automatic key creation.
 use super::*;
-use rustix::fs::OFlags;
-use std::{
-    fs::File,
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
-};
+use std::{fs::File, path::Path};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -38,22 +32,8 @@ pub fn create(path: &Path, purpose: Purpose) -> io::Result<String> {
 }
 
 pub(super) fn open(path: &Path) -> io::Result<(File, Purpose, SigningKey)> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file()
-        || meta.len() > 96
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(invalid());
-    }
+    let (file, data) = crate::keystore::read_key_file(path, 96).map_err(|_| invalid())?;
     file.try_lock().map_err(io::Error::from)?;
-    let mut data = Zeroizing::new(Vec::with_capacity(97));
-    (&mut file).take(97).read_to_end(&mut data)?;
     for purpose in [Purpose::Records, Purpose::Tokens, Purpose::Ordering] {
         if let Some(seed) = data.strip_prefix(purpose.tag()) {
             let secret =
@@ -72,6 +52,7 @@ mod tests {
 
     #[test]
     fn only_one_private_purpose_and_owner() {
+        let _turn = crate::turns::locks_of_files_count();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("executor");
         assert!(open(&path).is_err());

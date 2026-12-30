@@ -38,7 +38,7 @@ async fn start(c: &Personal) -> (Shared, JoinHandle<io::Result<()>>) {
     let (front, back) = AsyncStream::pair().unwrap();
     let worker =
         tokio::spawn(async move { errands::serve_scoped(back, &Records(store), MAX).await });
-    let client = errands::Client::with_screening(front, true, |_| {});
+    let client = errands::Client::with_screening(front, Some(errands::ONE_BY_ONE), |_| {});
     let state = application(
         &c.plan,
         &c.view,

@@ -177,7 +177,11 @@ async fn they_say_so_if_the_store_is_gone() {
 #[tokio::test]
 async fn screened_connections_expose_only_queue_counts() {
     let (line, _other) = tokio::net::UnixStream::pair().unwrap();
-    let screened = iams_server::errands::Client::with_screening(line, true, |_| {});
+    let screened = iams_server::errands::Client::with_screening(
+        line,
+        Some(iams_server::errands::ONE_BY_ONE),
+        |_| {},
+    );
     let t = setup_with(|mut s: AppState| {
         s.porter = Some(screened);
         s

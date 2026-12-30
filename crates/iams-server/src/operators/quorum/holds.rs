@@ -9,6 +9,8 @@ pub mod family;
 pub trait FamilyCheck: Send + Sync {
     fn clear(&self, statement: &iams_oidc::authority::release::Statement) -> bool;
 }
+#[cfg(target_os = "linux")]
+use super::journal::Refused;
 use super::{Digest, File, MAX_LOG, Read, Seek, View, Write, io, sha256};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -60,6 +62,15 @@ fn invalid() -> io::Error {
 }
 
 impl Log {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            head: [0; 32],
+            sessions: BTreeMap::new(),
+            incidents: BTreeMap::new(),
+            healthy: true,
+        }
+    }
     fn apply(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() != ENTRY {
             return Err(invalid());
@@ -142,13 +153,7 @@ impl Holds {
         if data.len() as u64 > MAX_LOG {
             return Err(invalid());
         }
-        let mut log = Log {
-            file,
-            head: [0; 32],
-            sessions: BTreeMap::new(),
-            incidents: BTreeMap::new(),
-            healthy: true,
-        };
+        let mut log = Log::new(file);
         for record in data.chunks(ENTRY) {
             log.apply(record)?;
         }
@@ -156,6 +161,36 @@ impl Holds {
             return Err(invalid());
         }
         Ok(Self(Mutex::new(log)))
+    }
+
+    /// After a crash, the journal can be ahead of the head that was kept elsewhere, and end in the
+    /// middle of an entry. Nobody has heard of that one. Returns the head that it has now, and how
+    /// many entries nobody had made a note of. None of them can release anything.
+    #[cfg(target_os = "linux")]
+    pub fn repair(path: &std::path::Path, expected: Digest) -> Result<(Digest, usize), Refused> {
+        let mut file = super::private::journal(path)?;
+        super::private::lock(&file).map_err(|_| Refused::InUse)?;
+        let data = super::journal::content(&mut file)?;
+        let mut log = Log::new(file);
+        let mut known = (log.head == expected).then_some(0);
+        let mut entries = 0;
+        for record in data.chunks(ENTRY) {
+            if log.apply(record).is_err() {
+                // Every entry is on the disk before the next one begins.
+                if data.len() - entries * ENTRY > ENTRY {
+                    return Err(Refused::Damaged);
+                }
+                break;
+            }
+            entries += 1;
+            if log.head == expected {
+                known = Some(entries);
+            }
+        }
+        let known = known.ok_or(Refused::Older)?;
+        log.file.set_len((entries * ENTRY) as u64)?;
+        log.file.sync_all()?;
+        Ok((log.head, entries - known))
     }
 
     /// Retain the resulting head outside this host. A failed durable write
@@ -202,6 +237,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_local_block_needs_no_peer_and_cannot_be_lost_on_restart() {
+        let _turn = crate::turns::locks_of_files_count();
         let file = tempfile::NamedTempFile::new().unwrap();
         let open = |head| Holds::open(file.reopen().unwrap(), head);
         let holds = open([0; 32]).unwrap();
@@ -224,6 +260,51 @@ mod tests {
         assert!(open(next).is_err());
         file.as_file().set_len(1).unwrap();
         assert!(open(head).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn after_a_crash_no_refusal_is_lost_and_an_old_journal_is_noticed() {
+        let _turn = crate::turns::locks_of_files_count();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("holds");
+        crate::keystore::write_private(&path, b"").unwrap();
+        let open = |head| Holds::open(super::super::private::journal(&path).unwrap(), head);
+        let holds = open([0; 32]).unwrap();
+        let [first, second, third] =
+            [1, 2, 3].map(|n| [n, holds.deny(Session([n; 32])).unwrap()[0]]);
+        assert_ne!(first, second);
+        assert!(matches!(Holds::repair(&path, [0; 32]), Err(Refused::InUse)));
+        let log = |n: usize| {
+            let data = std::fs::read(&path).unwrap();
+            let mut all = Log::new(tempfile::tempfile().unwrap());
+            data.chunks(ENTRY)
+                .take(n)
+                .for_each(|e| all.apply(e).unwrap());
+            all.head
+        };
+        let [one, three] = [log(1), log(3)];
+        assert_eq!(three[0], third[1]);
+        drop(holds);
+        let whole = std::fs::read(&path).unwrap();
+        // The last one was only begun, or is something else.
+        for rest in [&[][..], &[DENY; 64], &[0; ENTRY]] {
+            std::fs::write(&path, [&whole, rest].concat()).unwrap();
+            assert_eq!(open(three).is_ok(), rest.is_empty());
+            assert_eq!(Holds::repair(&path, one).unwrap(), (three, 2));
+            assert_eq!(std::fs::read(&path).unwrap(), whole);
+            assert_eq!(Holds::repair(&path, three).unwrap(), (three, 0));
+            assert_eq!(open(three).unwrap().pending().len(), 3);
+        }
+        // From a backup, or damaged in between.
+        std::fs::write(&path, &whole[..ENTRY]).unwrap();
+        assert!(matches!(Holds::repair(&path, three), Err(Refused::Older)));
+        assert_eq!(Holds::repair(&path, [0; 32]).unwrap(), (one, 1));
+        let mut bad = whole.clone();
+        bad[ENTRY] = 9;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(matches!(Holds::repair(&path, one), Err(Refused::Damaged)));
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
     }
 
     #[test]

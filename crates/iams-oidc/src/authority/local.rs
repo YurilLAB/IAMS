@@ -22,7 +22,9 @@ use iams_crypto::client_key::{self, ClientKey};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
 use iams_crypto::jwt::{self, JwtError, Validation};
-use iams_crypto::{KeyError, KeyRing, SealKey, SigningKey, VerifyingKey, b64, hash, random};
+use iams_crypto::{
+    KeyError, KeyRing, SealKey, Shielded, SigningKey, VerifyingKey, b64, hash, random,
+};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_webauthn::{Assertion, RelyingParty, StoredCredential};
 use parking_lot::{Mutex, RwLock};
@@ -749,9 +751,9 @@ pub struct Keys {
     /// Encrypts whatever others keep for it.
     pub seal: SealKey,
     /// The seed of the keys that browsers encrypt passwords for.
-    pub typing: Zeroizing<[u8; 32]>,
+    pub typing: Shielded,
     /// Tells decoys from the real thing.
-    pub decoys: Zeroizing<[u8; 32]>,
+    pub decoys: Shielded,
 }
 
 /// Decides on its own keys.
@@ -846,7 +848,9 @@ impl LocalAuthority {
         let counting = Counting::from_now_on(rules.unused_after, clock.now());
         let began = clock.now();
         let run = Run::begin(began);
-        let watch_key = *hash::derive_key(&*keys.decoys, "names between instances");
+        let watch_key = *keys
+            .decoys
+            .with(|seed| hash::derive_key(seed, "names between instances"));
         Self {
             release: None,
             tokens: keys.tokens,

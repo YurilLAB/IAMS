@@ -170,6 +170,12 @@ jobs:
         run: python3 scripts/ci/evidence.py root-postgres cargo test -p iams-server --test isolation --locked
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,RUST_TEST_THREADS,CI
+      - name: Send everything on these paths through the filter in front of the porter
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/evidence.py root-postgres cargo test -p iams-server --test isolation --locked
+        env:
+          IAMS_TEST_SCAN: 1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --preserve-env=IAMS_TEST_SCAN,IAMS_TEST_EVIDENCE,IAMS_TEST_DATABASE_URL,IAMS_TEST_STORE,RUST_TEST_THREADS,CI
 
   coverage:
     name: Rust line coverage

@@ -4,7 +4,7 @@
 mod presence;
 pub use presence::Presence;
 
-use super::{KeeperKey, KeeperSecret, Signature, Signer, VerifyingKey};
+use super::{KeeperKey, KeeperSecret, Signature, VerifyingKey};
 use crate::hash::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -51,7 +51,7 @@ impl Ballot {
             signer: public.to_string(),
             yes,
             ballot: self,
-            signature: key.0.sign(&self.message(&public, yes)).to_bytes().to_vec(),
+            signature: key.sign_all(&self.message(&public, yes)).to_vec(),
         }
     }
 }
@@ -106,9 +106,7 @@ impl Ready {
             return None;
         }
         let signature = key
-            .0
-            .sign(&Self::message(&key.public(), pin, challenge, at))
-            .to_bytes()
+            .sign_all(&Self::message(&key.public(), pin, challenge, at))
             .to_vec();
         Some(Self { at, signature })
     }
@@ -174,8 +172,41 @@ impl Checkpoint {
         if !vote.authentic(&key.public()) {
             return None;
         }
-        entry.signature = key.0.sign(&entry.message()).to_bytes().to_vec();
+        entry.signature = key.sign_all(&entry.message()).to_vec();
         Some(entry)
+    }
+
+    /// A journal that begins anew with what is still needed of the one before it.
+    fn shorter(previous: Option<&Self>, kept: &[u8; 32], at: u64) -> Option<Self> {
+        if previous.is_some_and(|p| at < p.at) {
+            return None;
+        }
+        let prior = previous.map_or([0; 32], |p| sha256(&p.signature));
+        let purpose = b"iams keeper journal shortened v1\0".as_slice();
+        Some(Self {
+            count: previous.map_or(0, |p| p.count).checked_add(1)?,
+            at,
+            digest: sha256([purpose, &prior, kept].concat()),
+            signature: Vec::new(),
+        })
+    }
+
+    /// The first head of a shortened journal, whose content has this digest.
+    pub fn shorten(
+        key: &KeeperSecret,
+        previous: Option<&Self>,
+        kept: &[u8; 32],
+        at: u64,
+    ) -> Option<Self> {
+        let mut head = Self::shorter(previous, kept, at)?;
+        head.signature = key.sign_all(&head.message()).to_vec();
+        Some(head)
+    }
+
+    pub fn shortens(&self, key: &KeeperKey, previous: Option<&Self>, kept: &[u8; 32]) -> bool {
+        Self::shorter(previous, kept, self.at).is_some_and(|head| {
+            head.count == self.count && head.digest == self.digest && self.authentic(key)
+        }) && previous.is_none_or(|p| p.authentic(key))
     }
 
     pub fn authentic(&self, key: &KeeperKey) -> bool {
@@ -320,6 +351,23 @@ mod tests {
         changed.at += 1;
         assert!(!changed.authentic(&public));
         assert!(!public.has_signed(&b.message(), &b.signature));
+
+        let short = Checkpoint::shorten(&key, Some(&b), &[7; 32], 11).unwrap();
+        assert_eq!(short.count, 3);
+        assert!(short.shortens(&public, Some(&b), &[7; 32]));
+        assert!(!short.shortens(&public, Some(&a), &[7; 32]));
+        assert!(!short.shortens(&public, None, &[7; 32]));
+        // The same number of votes, but others.
+        let other = Checkpoint::next(&key, Some(&a), &yes, 11).unwrap();
+        assert_eq!((other.count, other.at), (b.count, b.at));
+        assert!(!short.shortens(&public, Some(&other), &[7; 32]));
+        assert!(!short.shortens(&public, Some(&b), &[8; 32]));
+        assert!(!short.shortens(&KeeperSecret::generate().public(), Some(&b), &[7; 32]));
+        assert!(!short.follows(&public, Some(&b), &no) && !b.shortens(&public, Some(&a), &[7; 32]));
+        assert!(!short.shortens(&public, Some(&changed), &[7; 32]));
+        assert!(Checkpoint::shorten(&key, Some(&b), &[7; 32], 10).is_none());
+        let next = Checkpoint::next(&key, Some(&short), &yes, 12).unwrap();
+        assert!(next.follows(&public, Some(&short), &yes));
     }
 
     #[test]

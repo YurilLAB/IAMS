@@ -508,7 +508,9 @@ mod tests {
                 head: [0; 32],
             };
             let began = Instant::now();
+            let turn = crate::turns::programs_start();
             assert!(Supervisor::start(&program, Path::new("/none"), start).is_err());
+            drop(turn);
             // The answer has four seconds.
             let took = began.elapsed().as_secs();
             assert!((at_least..=9).contains(&took), "{what}: {took}");

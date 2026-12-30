@@ -21,10 +21,9 @@
 use std::net::Ipv6Addr;
 
 use iams_core::UserId;
-use iams_crypto::b64;
 use iams_crypto::hash::{ct_eq, derive_key, hmac_sha256};
 use iams_crypto::issued::{Kind, carried};
-use zeroize::Zeroizing;
+use iams_crypto::{Shielded, b64};
 
 /// Longest name for the place where a decoy is left.
 pub const LONGEST_PLACE: usize = 16;
@@ -79,7 +78,7 @@ impl Place {
 /// Makes decoys and recognises them.
 #[derive(Debug)]
 pub struct Decoys {
-    seed: Zeroizing<[u8; 32]>,
+    seed: Shielded,
 }
 
 fn half(mac: [u8; 32]) -> [u8; 16] {
@@ -92,12 +91,13 @@ fn xor(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
 
 impl Decoys {
     /// The same seed always recognises the same decoys.
-    pub fn new(seed: Zeroizing<[u8; 32]>) -> Self {
-        Self { seed }
+    pub fn new(seed: impl Into<Shielded>) -> Self {
+        Self { seed: seed.into() }
     }
 
     fn mac(&self, purpose: &str, data: &[u8]) -> [u8; 32] {
-        hmac_sha256(&*derive_key(&*self.seed, purpose), data)
+        let key = self.seed.with(|seed| derive_key(seed, purpose));
+        hmac_sha256(&*key, data)
     }
 
     /// A secret that looks like any other. The same place gets the same one.
@@ -159,7 +159,7 @@ mod tests {
     use super::*;
 
     fn decoys(seed: u8) -> Decoys {
-        Decoys::new([seed; 32].into())
+        Decoys::new([seed; 32])
     }
 
     #[test]

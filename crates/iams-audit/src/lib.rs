@@ -21,10 +21,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iams_crypto::hash::{ct_eq, hmac_sha256};
-use iams_crypto::random;
+use iams_crypto::{Shielded, random};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 mod end;
 mod notable;
@@ -455,7 +454,7 @@ enum Log {
 }
 
 struct Here {
-    key: Zeroizing<[u8; 32]>,
+    key: Shielded,
     state: Mutex<ChainState>,
     /// What somebody should be told about soon.
     notable: Mutex<Notable>,
@@ -490,7 +489,7 @@ impl Here {
             let id = || hex(&*random::bytes::<8>());
             record.details.entry(LOG_ID.into()).or_insert_with(id);
         }
-        record.mac = record.compute_mac(&*self.key);
+        record.mac = self.key.with(|key| record.compute_mac(key));
         state.sink.write(&record)?;
         state.next_seq += 1;
         state.last_mac.clone_from(&record.mac);
@@ -550,7 +549,7 @@ impl std::fmt::Debug for AuditLog {
 impl AuditLog {
     /// Start a new chain, or continue after `last` (the final verified
     /// record of an existing log).
-    pub fn new(key: [u8; 32], sink: Box<dyn Sink>, last: Option<&Record>) -> Self {
+    pub fn new(key: impl Into<Shielded>, sink: Box<dyn Sink>, last: Option<&Record>) -> Self {
         let (next_seq, last_mac) = match last {
             Some(r) => (r.seq + 1, r.mac.clone()),
             None => (0, GENESIS.to_string()),
@@ -558,7 +557,7 @@ impl AuditLog {
         // Whoever only knows the last record can't say which log it is.
         let first_mac = last.filter(|r| r.seq == 0).map(|r| r.mac.clone());
         Self(Log::Here(Box::new(Here {
-            key: Zeroizing::new(key),
+            key: key.into(),
             state: Mutex::new(ChainState {
                 first_mac,
                 next_seq,

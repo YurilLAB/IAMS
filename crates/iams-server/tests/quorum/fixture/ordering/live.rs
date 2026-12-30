@@ -203,7 +203,7 @@ impl Gateway {
         front.set_nonblocking(true).unwrap();
         let client = errands::Client::with_screening(
             tokio::net::UnixStream::from_std(front).unwrap(),
-            true,
+            Some(errands::ONE_BY_ONE),
             |_| {},
         );
         let client = if split {

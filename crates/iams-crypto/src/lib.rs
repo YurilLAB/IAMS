@@ -25,8 +25,10 @@ pub mod operator;
 pub mod random;
 pub mod seal;
 pub mod secret;
+pub mod shield;
 
 pub use credential::CredentialKey;
-pub use keys::{Algorithm, KeyError, KeyRing, Signer, SigningKey, VerifyingKey};
+pub use keys::{Algorithm, KeyError, KeyRing, Retired, Signer, SigningKey, VerifyingKey};
 pub use seal::{SealError, SealKey};
 pub use secret::Secret;
+pub use shield::{Shielded, clear_stack};

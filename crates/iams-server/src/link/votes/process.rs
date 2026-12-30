@@ -4,38 +4,16 @@
 use super::{LinkKey, Peer, invalid, relay};
 use crate::confine::{self, Needs};
 use iams_crypto::b64;
-use rustix::fs::OFlags;
-use std::{
-    fs::File,
-    io::{self, Read},
-    os::{
-        fd::AsFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
-    path::Path,
-};
+use std::{io, os::fd::AsFd, path::Path};
 use zeroize::Zeroizing;
 
 fn load(path: &Path, expected: Peer) -> io::Result<LinkKey> {
     // Existing link-key format. Never generate or replace an identity.
-    let file = File::options()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file()
-        || meta.len() > 64
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(invalid());
-    }
-    let mut text = Zeroizing::new(String::with_capacity(65));
-    file.take(65).read_to_string(&mut text)?;
+    let (_, text) = crate::keystore::read_key_file(path, 64).map_err(|_| invalid())?;
+    let text = str::from_utf8(&text).map_err(|_| invalid())?;
     let mut key = Zeroizing::new([0; 32]);
     let bytes = Zeroizing::new(b64::decode(text.trim()).ok_or_else(invalid)?);
-    if bytes.len() != 32 || text.len() > 64 {
+    if bytes.len() != 32 {
         return Err(invalid());
     }
     key.copy_from_slice(&bytes);

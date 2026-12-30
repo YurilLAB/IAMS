@@ -232,7 +232,7 @@ pub fn run(path: &Path, pin: &str) -> io::Result<()> {
     let (loss, lost) = (stop.clone(), stop.clone());
     let client = errands::Client::with_screening(
         tokio::net::UnixStream::from_std(evidence)?,
-        true,
+        Some(errands::ONE_BY_ONE),
         move |_| {
             let _ = loss.try_send(());
         },

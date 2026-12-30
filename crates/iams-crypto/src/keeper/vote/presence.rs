@@ -1,7 +1,7 @@
 //! Short-lived, read-only voter responses. The challenged value commits
 //! to the signed observation of the orderer and signer. The service pin
 //! is derived by the voter from its own enrolled, lease-checked state.
-use super::{KeeperKey, KeeperSecret, Signature, Signer, VerifyingKey};
+use super::{KeeperKey, KeeperSecret, Signature, VerifyingKey};
 use crate::b64;
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +60,7 @@ impl Presence {
         Some(Self {
             at: now,
             until,
-            signature: b64::encode(key.0.sign(&message).to_bytes()),
+            signature: b64::encode(key.sign_all(&message)),
         })
     }
 

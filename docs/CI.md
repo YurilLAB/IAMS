@@ -15,7 +15,7 @@ A green run on an earlier head says nothing about a later one.
 | fmt, clippy, test | Format and lint all targets, check Rust documentation, run workspace tests, then rerun the memory and private filesystem tests with the required Linux privileges |
 | minimum supported Rust | Compile all targets on Rust 1.89 and run library tests, the browser script, scanner, keeper admission, five voters, provisioning, authentication, renewal and human approvals |
 | tests on PostgreSQL | Exercise the complete store, OIDC and server suites including the process fixture against PostgreSQL 16 |
-| PostgreSQL keeper processes and privileged isolation | Verify PostgreSQL 16 over TCP and a Unix socket, check the store and restricted role, repeat the scanner and process fixtures with the optimized executable and run Linux isolation with elevated privileges |
+| PostgreSQL keeper processes and privileged isolation | Verify PostgreSQL 16 over TCP and a Unix socket, check the store and restricted role, repeat the scanner and process fixtures with the optimized executable and run Linux isolation with elevated privileges, once directly and once with everything going through the filter in front of the porter |
 | Rust line coverage | Measure library and binary tests, discovered integration suites and the quorum driver with an independent PostgreSQL 16 service |
 | systemd service | Check release features, install in a disposable VM, exercise the original configuration, enable the scanner, check restart after scanner loss, verify clean group shutdown and test encrypted credentials |
 | static build | Test the workspace natively on x86-64 and ARM64 under musl, exercise the optimized scanner and voters, check hardware and exercise it in older distribution containers |

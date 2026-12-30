@@ -421,7 +421,8 @@ pub struct ServerConfig {
     /// A program and its arguments that print it, e.g. after asking a KMS.
     #[serde(default)]
     pub master_key_command: Option<Vec<String>>,
-    /// This backend's independent identity for operator-approved membership.
+    /// This backend's independent identity for operator-approved membership: a file, or
+    /// [`crate::keystore::FROM_MANAGER`].
     pub keeper_key: Option<PathBuf>,
     /// The socket file of an agent (RFC 9987) that signs tokens, e.g. with an HSM.
     #[serde(default)]
@@ -1274,8 +1275,8 @@ impl Config {
             return bad("server.keeper_key and operators.keepers must be set together");
         }
         if let Some(path) = &self.server.keeper_key {
-            if !path.is_absolute() {
-                return bad("server.keeper_key must be an absolute path");
+            if !path.is_absolute() && path != Path::new(crate::keystore::FROM_MANAGER) {
+                return bad("server.keeper_key must be an absolute path, or \"credential\"");
             }
             if self.storage.is_alone() {
                 return bad(

@@ -121,7 +121,7 @@ impl Browser {
         assert!(meta.get("userinfo_endpoint").is_none());
         assert!(!discovery.body.contains("iams:admin"));
         let jwks = get("/jwks.json");
-        assert_eq!(jwks.json(), self.keys.jwks());
+        assert_eq!(jwks.json(), self.keys.jwks(0));
         assert!(jwks.json()["keys"][0].get("d").is_none());
         assert_eq!(get("/readyz").status, StatusCode::OK);
         assert_eq!(get("/healthz").status, StatusCode::OK);
@@ -485,7 +485,7 @@ async fn scenario(url: &str, pool: &PgPool, split: bool, approve: bool) {
         evidence.set_nonblocking(true).unwrap();
         let client = errands::Client::with_screening(
             tokio::net::UnixStream::from_std(evidence).unwrap(),
-            true,
+            Some(errands::ONE_BY_ONE),
             |_| {},
         );
         super::super::ordering::through_back_socket(client)

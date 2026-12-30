@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::{b64, hash, random};
+use crate::{Shielded, b64, hash, random};
 
 /// JWS signing algorithms IAMS supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,8 +71,9 @@ pub trait Signer: fmt::Debug + Send + Sync {
 }
 
 enum SecretKey {
-    Ed25519(ed25519_dalek::SigningKey),
-    P256(p256::ecdsa::SigningKey),
+    /// The seed, or the scalar.
+    Ed25519(Shielded),
+    P256(Shielded),
     /// It never gets here, but can be used.
     With(Arc<dyn Signer>),
     /// Another process has it.
@@ -109,20 +110,22 @@ impl SigningKey {
 
     /// Load a key from its raw secret scalar / seed (32 bytes for both algorithms).
     pub fn from_secret_bytes(alg: Algorithm, bytes: &[u8]) -> Result<Self, KeyError> {
-        let secret = match alg {
+        let bytes = bytes.try_into().map_err(|_| KeyError::InvalidKey)?;
+        let shielded = Shielded::new(bytes);
+        let (secret, public) = match alg {
             Algorithm::EdDSA => {
-                let seed: [u8; 32] = bytes.try_into().map_err(|_| KeyError::InvalidKey)?;
-                SecretKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&seed))
+                let key = ed25519_dalek::SigningKey::from_bytes(bytes);
+                let public = PublicKey::Ed25519(key.verifying_key());
+                (SecretKey::Ed25519(shielded), public)
             }
-            Algorithm::ES256 => SecretKey::P256(
-                p256::ecdsa::SigningKey::from_slice(bytes).map_err(|_| KeyError::InvalidKey)?,
-            ),
+            Algorithm::ES256 => {
+                let key = p256::ecdsa::SigningKey::from_slice(bytes);
+                let key = key.map_err(|_| KeyError::InvalidKey)?;
+                let public = PublicKey::P256(*key.verifying_key());
+                (SecretKey::P256(shielded), public)
+            }
         };
-        let public = match &secret {
-            SecretKey::Ed25519(k) => VerifyingKey::new(PublicKey::Ed25519(k.verifying_key())),
-            SecretKey::P256(k) => VerifyingKey::new(PublicKey::P256(*k.verifying_key())),
-            SecretKey::With(_) | SecretKey::Elsewhere => return Err(KeyError::InvalidKey),
-        };
+        let public = VerifyingKey::new(public);
         Ok(Self { secret, public })
     }
 
@@ -152,8 +155,9 @@ impl SigningKey {
     /// Handle with care.
     pub fn secret_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
         match &self.secret {
-            SecretKey::Ed25519(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
-            SecretKey::P256(k) => Some(Zeroizing::new(k.to_bytes().to_vec())),
+            SecretKey::Ed25519(k) | SecretKey::P256(k) => {
+                Some(k.with(|bytes| Zeroizing::new(bytes.to_vec())))
+            }
             SecretKey::With(_) | SecretKey::Elsewhere => None,
         }
     }
@@ -182,9 +186,14 @@ impl SigningKey {
     /// Produce a JWS signature over `msg`, wherever the key is.
     pub fn try_sign(&self, msg: &[u8]) -> Result<Vec<u8>, KeyError> {
         Ok(match &self.secret {
-            SecretKey::Ed25519(k) => ed25519_dalek::Signer::sign(k, msg).to_bytes().to_vec(),
+            SecretKey::Ed25519(k) => k.with(|seed| {
+                let key = ed25519_dalek::SigningKey::from_bytes(seed);
+                ed25519_dalek::Signer::sign(&key, msg).to_bytes().to_vec()
+            }),
             SecretKey::P256(k) => {
-                let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(k, msg);
+                let key = k.with(|bytes| p256::ecdsa::SigningKey::from_slice(bytes));
+                let key = key.map_err(|_| KeyError::InvalidKey)?;
+                let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(&key, msg);
                 sig.to_bytes().to_vec()
             }
             SecretKey::With(signer) => {
@@ -318,12 +327,21 @@ impl VerifyingKey {
     }
 }
 
+/// A key that nothing is signed with any more.
+#[derive(Debug, Clone)]
+pub struct Retired {
+    /// For what was signed with it.
+    pub key: VerifyingKey,
+    /// Unix time from which on nobody trusts it any more.
+    pub until: u64,
+}
+
 /// The active signing key plus retired keys that are still trusted for
 /// verification while tokens they signed are alive.
 #[derive(Debug)]
 pub struct KeyRing {
     active: SigningKey,
-    retired: Vec<VerifyingKey>,
+    retired: Vec<Retired>,
 }
 
 impl KeyRing {
@@ -336,10 +354,10 @@ impl KeyRing {
     }
 
     /// A ring with an active key and previously used verification keys.
-    pub fn with_retired(active: SigningKey, retired: Vec<VerifyingKey>) -> Self {
+    pub fn with_retired(active: SigningKey, retired: Vec<Retired>) -> Self {
         let retired = retired
             .into_iter()
-            .filter(|k| k.kid != active.kid())
+            .filter(|old| old.key.kid != active.kid())
             .collect();
         Self { active, retired }
     }
@@ -349,23 +367,28 @@ impl KeyRing {
         &self.active
     }
 
-    /// Find a verification key by `kid`.
-    pub fn find(&self, kid: &str) -> Option<&VerifyingKey> {
+    /// Find a verification key by `kid` that is trusted at this time.
+    pub fn find(&self, kid: &str, now: u64) -> Option<&VerifyingKey> {
         if self.active.kid() == kid {
             return Some(self.active.verifying_key());
         }
-        self.retired.iter().find(|k| k.kid == kid)
+        self.trusted(now).find(|k| k.kid == kid)
     }
 
-    /// Public keys that are only used for verification.
-    pub fn retired(&self) -> &[VerifyingKey] {
+    /// Public keys that are only used for verification, for as long as they are.
+    pub fn retired(&self) -> &[Retired] {
         &self.retired
     }
 
-    /// JWKS document (RFC 7517 §5) with every trusted public key.
-    pub fn jwks(&self) -> Value {
+    fn trusted(&self, now: u64) -> impl Iterator<Item = &VerifyingKey> {
+        let trusted = self.retired.iter().filter(move |old| now < old.until);
+        trusted.map(|old| &old.key)
+    }
+
+    /// JWKS document (RFC 7517 §5) with every public key that is trusted at this time.
+    pub fn jwks(&self, now: u64) -> Value {
         let mut keys = vec![self.active.verifying_key().jwk().clone()];
-        keys.extend(self.retired.iter().map(|k| k.jwk().clone()));
+        keys.extend(self.trusted(now).map(|k| k.jwk().clone()));
         json!({ "keys": keys })
     }
 }
@@ -483,11 +506,20 @@ mod tests {
     fn key_ring_lookup_and_jwks() {
         let old = SigningKey::generate(Algorithm::EdDSA);
         let new = SigningKey::generate(Algorithm::ES256);
-        let ring = KeyRing::with_retired(new, vec![old.verifying_key().clone()]);
-        assert!(ring.find(old.kid()).is_some());
-        assert!(ring.find(ring.active().kid()).is_some());
-        assert!(ring.find("nope").is_none());
-        assert_eq!(ring.jwks()["keys"].as_array().unwrap().len(), 2);
+        let retired = |key: &SigningKey| Retired {
+            key: key.verifying_key().clone(),
+            until: 100,
+        };
+        // The same key can't be both.
+        let ring = vec![retired(&old), retired(&new)];
+        let ring = KeyRing::with_retired(new, ring);
+        for (now, is_trusted) in [(0, true), (99, true), (100, false), (u64::MAX, false)] {
+            assert_eq!(ring.find(old.kid(), now).is_some(), is_trusted);
+            assert!(ring.find(ring.active().kid(), now).is_some());
+            assert!(ring.find("nope", now).is_none());
+            let keys = ring.jwks(now)["keys"].as_array().unwrap().len();
+            assert_eq!(keys, if is_trusted { 2 } else { 1 });
+        }
     }
 
     #[test]

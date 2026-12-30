@@ -4,6 +4,7 @@ pub mod collect;
 mod evidence;
 pub mod holds;
 pub mod issuer;
+pub mod journal;
 pub mod membership;
 pub mod order;
 #[cfg(target_os = "linux")]
@@ -341,10 +342,11 @@ impl View {
 }
 
 /// A single writer owns the journal for this identity. Refuse torn, corrupt
-/// or oversized histories. Losing a journal requires offline recovery.
+/// or oversized histories. See [`journal`] for what to do about them.
 pub struct Voter {
     key: KeeperSecret,
     file: File,
+    past: journal::Past,
     records: Vec<(Action, Vote)>,
     head: Option<Checkpoint>,
     healthy: bool,
@@ -367,36 +369,25 @@ impl Voter {
         mut file: File,
         expected: Option<&Checkpoint>,
     ) -> io::Result<Self> {
-        file.rewind()?;
-        let mut data = Vec::new();
-        (&mut file).take(MAX_LOG + 1).read_to_end(&mut data)?;
-        if data.len() as u64 > MAX_LOG || (!data.is_empty() && !data.ends_with(b"\n")) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut records = Vec::new();
-        let mut head = None;
-        for bytes in data.split_inclusive(|&b| b == b'\n') {
-            let (p, v, checkpoint): (Action, Vote, Checkpoint) =
-                serde_json::from_slice(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-            if p.ballot() != v.ballot
-                || p.issued() > checkpoint.at
-                || !checkpoint.follows(&key.public(), head.as_ref(), &v)
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            head = Some(checkpoint);
-            records.push((p, v));
-        }
-        if head.as_ref() != expected {
+        let data = journal::content(&mut file)?;
+        let read = journal::read(&data, &key.public());
+        if !read.is_complete || !read.is_at(expected) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Self {
-            head,
+            head: read.head,
             key,
             file,
-            records,
+            past: read.past,
+            records: read.records,
             healthy: true,
         })
+    }
+
+    /// Where the last decision belongs to, however long ago it was. The last one that is still in
+    /// the journal can be an older one.
+    fn last_domain(&self) -> Option<&Domain> {
+        self.past.domain.as_ref()
     }
 
     /// Whether one more vote fits into the journal. A voter that has no room left goes on
@@ -438,11 +429,12 @@ impl Voter {
         // Consult the most recent epoch before looking up a retry. Never
         // revive a signed vote from an earlier epoch after restart.
         let domain = p.domain();
-        if self.records.last().is_some_and(|(last, _)| {
-            last.domain().cluster != domain.cluster
-                || last.domain().epoch > domain.epoch
-                || (last.domain().epoch == domain.epoch && last.domain() != domain)
-        }) {
+        if self.last_domain().is_some_and(|last| {
+            last.cluster != domain.cluster
+                || last.epoch > domain.epoch
+                || (last.epoch == domain.epoch && last != domain)
+        }) || self.past.has_used(p.id())
+        {
             return Ok(None);
         }
         let mut yes = true;
@@ -469,6 +461,7 @@ impl Voter {
         self.file.write_all(&line)?;
         self.file.sync_all()?;
         self.head = Some(checkpoint);
+        self.past.domain = Some(p.domain().clone());
         self.records.push((p, v.clone()));
         self.healthy = true;
         Ok(Some(v))
@@ -481,7 +474,7 @@ mod tests {
     use super::*;
     use iams_crypto::operator::OperatorSecret;
 
-    fn vector() -> Proposal {
+    pub(super) fn vector() -> Proposal {
         Proposal {
             domain: Domain {
                 cluster: [1; 16],
@@ -602,6 +595,7 @@ mod tests {
 
     #[test]
     fn restart_fences_earlier_epoch_and_expiry_releases_the_lock() {
+        let _turn = crate::turns::locks_of_files_count();
         let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
         let operator = OperatorSecret::generate();
         let mut ops = Operators::new(vec![operator.public()], 1).unwrap();
@@ -660,7 +654,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
         File::create_new(&path).unwrap();
-        let open = |head| {
+        let open = |head: Option<&Checkpoint>| {
             Voter::open(
                 KeeperSecret::from_text(&keys[0].to_text()).unwrap(),
                 File::options().read(true).append(true).open(&path).unwrap(),
@@ -697,6 +691,12 @@ mod tests {
                 .unwrap()
                 .yes
         );
+        // Nobody gets an answer for the epoch before any more.
+        let mut late = next.clone();
+        late.id[0] += 1;
+        late.domain.epoch -= 1;
+        let vote = keeper.decide(&view(&late), &request(&late), 17).unwrap();
+        assert!(vote.is_none());
         let head = keeper.checkpoint().unwrap().clone();
         // No room for another one. It goes on, and says no to nothing that it has said yes to.
         let used = keeper.file.stream_position().unwrap();
@@ -735,6 +735,49 @@ mod tests {
         );
         assert!(recovered.decide(&view(&p), &old, 16).unwrap().is_none());
         drop(recovered);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let complete = std::fs::read(&path).unwrap();
+            let private = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&path, private).unwrap();
+            let done = journal::shorten(&path, &keys[0], Some(&head), 17).unwrap();
+            assert_eq!(done.gone, 1);
+            let mut shorter = open(Some(&done.head)).unwrap();
+            let mut ask = |r: &Proposal, now| {
+                let answer = shorter.decide(&view(r), &request(r), now);
+                answer.unwrap().map(|vote| vote.yes)
+            };
+            // The last answer stays what it was, and so does the epoch.
+            assert_eq!(ask(&next, 17), Some(true));
+            let mut other = next.clone();
+            other.id[0] += 9;
+            assert_eq!(ask(&other, 18), Some(false));
+            other.id[0] += 1;
+            other.domain.epoch -= 1;
+            assert_eq!(ask(&other, 18), None);
+            // What is over has used its ID.
+            let mut again = next.clone();
+            (again.id, again.issued, again.expires) = (p.id, 18, 21);
+            assert_eq!(ask(&again, 18), None);
+            again.id = [77; 16];
+            assert_eq!(ask(&again, 20), Some(true));
+            let head = shorter.checkpoint().unwrap().clone();
+            drop(shorter);
+            assert!(open(Some(&done.head)).is_err());
+            // Also if nothing is left but where it was: two that were left before, and two since.
+            let done = journal::shorten(&path, &keys[0], Some(&head), 60).unwrap();
+            assert_eq!(done.gone, 4);
+            let mut shorter = open(Some(&done.head)).unwrap();
+            (other.issued, other.expires) = (60, 61);
+            for (epoch, vote) in [(p.domain.epoch, None), (next.domain.epoch, Some(true))] {
+                (other.id, other.domain.epoch) = ([78; 16], epoch);
+                let answer = shorter.decide(&view(&other), &request(&other), 60);
+                assert_eq!(answer.unwrap().map(|vote| vote.yes), vote, "{epoch}");
+            }
+            drop(shorter);
+            std::fs::write(&path, complete).unwrap();
+        }
         let complete = std::fs::read(&path).unwrap();
         std::fs::write(&path, &prefix).unwrap();
         assert!(open(Some(&head)).is_err());

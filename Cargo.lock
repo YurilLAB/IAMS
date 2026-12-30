@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "iams-audit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iams-crypto",
  "parking_lot",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "iams-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "iams-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "iams-mfa"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "data-encoding",
  "hmac 0.12.1",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "iams-oidc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "iams-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "iams-store-postgres"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "iams-core",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "iams-webauthn"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iams-crypto",
  "proptest",

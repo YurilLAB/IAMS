@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use iams_core::model::User;
 use iams_crypto::hpke::PrivateKey;
-use iams_crypto::{Secret, b64, hash};
+use iams_crypto::{Secret, Shielded, b64, hash};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
@@ -114,7 +114,7 @@ pub struct Typing {
 
 /// The keys for this, all from one secret.
 pub(super) struct TypingKeys {
-    seed: Zeroizing<[u8; 32]>,
+    seed: Shielded,
     /// The one used last, and its day.
     last: Mutex<Option<(u64, Arc<PrivateKey>)>>,
 }
@@ -126,9 +126,9 @@ impl std::fmt::Debug for TypingKeys {
 }
 
 impl TypingKeys {
-    pub(super) fn new(seed: Zeroizing<[u8; 32]>) -> Self {
+    pub(super) fn new(seed: impl Into<Shielded>) -> Self {
         Self {
-            seed,
+            seed: seed.into(),
             last: Mutex::default(),
         }
     }
@@ -142,7 +142,7 @@ impl TypingKeys {
         {
             return key.clone();
         }
-        let seed = hash::derive_key(&*self.seed, &format!("day {day}"));
+        let seed = self.derive(&format!("day {day}"));
         let key = Arc::new(PrivateKey::derive(&*seed));
         *last = Some((day, key.clone()));
         key
@@ -153,7 +153,11 @@ impl TypingKeys {
     }
 
     fn mac(&self, purpose: &str, data: &[u8]) -> [u8; 32] {
-        hash::hmac_sha256(&*hash::derive_key(&*self.seed, purpose), data)
+        hash::hmac_sha256(&*self.derive(purpose), data)
+    }
+
+    fn derive(&self, label: &str) -> Zeroizing<[u8; 32]> {
+        self.seed.with(|seed| hash::derive_key(seed, label))
     }
 
     /// What to call somebody in the log whom nobody knows. The same name gets
@@ -198,7 +202,7 @@ mod tests {
     use iams_core::TenantId;
 
     fn keys(seed: u8) -> TypingKeys {
-        TypingKeys::new([seed; 32].into())
+        TypingKeys::new([seed; 32])
     }
 
     #[test]

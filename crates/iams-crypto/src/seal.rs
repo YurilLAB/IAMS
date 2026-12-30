@@ -10,7 +10,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
-use crate::{b64, random};
+use crate::{Shielded, b64, random};
 
 const VERSION_PREFIX: &str = "v1.";
 const NONCE_LEN: usize = 24;
@@ -25,7 +25,7 @@ pub enum SealError {
 }
 
 /// A 256-bit data-encryption key.
-pub struct SealKey(XChaCha20Poly1305);
+pub struct SealKey(Shielded);
 
 impl fmt::Debug for SealKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -36,7 +36,12 @@ impl fmt::Debug for SealKey {
 impl SealKey {
     /// Build from 32 key bytes.
     pub fn new(key: &[u8; 32]) -> Self {
-        Self(XChaCha20Poly1305::new(Key::from_slice(key)))
+        Self(Shielded::new(key))
+    }
+
+    fn with<T>(&self, work: impl FnOnce(XChaCha20Poly1305) -> T) -> T {
+        self.0
+            .with(|key| work(XChaCha20Poly1305::new(Key::from_slice(key))))
     }
 
     /// Encrypt `plaintext` bound to `context`. Output is printable ASCII.
@@ -48,15 +53,12 @@ impl SealKey {
     /// The same, but not printable, which would take a third more.
     pub(crate) fn seal_bytes(&self, context: &[u8], plaintext: &[u8]) -> Vec<u8> {
         let nonce = random::bytes::<NONCE_LEN>();
+        let payload = Payload {
+            msg: plaintext,
+            aad: context,
+        };
         let ct = self
-            .0
-            .encrypt(
-                XNonce::from_slice(&*nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: context,
-                },
-            )
+            .with(|key| key.encrypt(XNonce::from_slice(&*nonce), payload))
             .expect("in-memory XChaCha20-Poly1305 encryption cannot fail");
         let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
         out.extend_from_slice(&*nonce);
@@ -83,14 +85,11 @@ impl SealKey {
             return Err(SealError::Invalid);
         }
         let (nonce, ct) = raw.split_at(NONCE_LEN);
-        self.0
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: context,
-                },
-            )
+        let payload = Payload {
+            msg: ct,
+            aad: context,
+        };
+        self.with(|key| key.decrypt(XNonce::from_slice(nonce), payload))
             .map(Zeroizing::new)
             .map_err(|_| SealError::Invalid)
     }
