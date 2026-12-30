@@ -6,7 +6,7 @@
 //! does the hard work ([`PasswordHasher::derive`]), and the key keeper compares.
 
 use argon2::password_hash::{self, Output, ParamsString, PasswordHash, Salt, SaltString};
-use argon2::{Algorithm, Argon2, Block, Params, Version};
+use argon2::{Algorithm, Argon2, Block, MIN_SALT_LEN, Params, Version};
 use parking_lot::{Condvar, Mutex};
 use rand_core::OsRng;
 use std::num::NonZeroUsize;
@@ -37,6 +37,26 @@ pub fn is_strong_enough(memory_kib: u32, iterations: u32) -> bool {
 pub fn is_weak(phc: &str) -> bool {
     let params = PasswordHash::new(phc).and_then(|hash| Params::try_from(&hash));
     !params.is_ok_and(|p| is_strong_enough(p.m_cost(), p.t_cost()))
+}
+
+/// Whether secrets can be checked against this PHC string, once it is [`Sealed`]. Somebody may
+/// have pasted only a part of it, or something else with it, and would wonder why their
+/// password is wrong.
+pub fn is_usable(phc: &str) -> bool {
+    let Ok(hash) = PasswordHash::new(phc) else {
+        return false;
+    };
+    let (Some(version), Some(salt), Some(result)) = (hash.version, hash.salt, hash.hash) else {
+        return false;
+    };
+    let mut buf = [0; Salt::MAX_LENGTH];
+    let salt = salt.decode_b64(&mut buf);
+    hash.algorithm == Algorithm::Argon2id.ident()
+        && Version::try_from(version).is_ok()
+        && Params::try_from(&hash).is_ok()
+        && salt.is_ok_and(|salt| salt.len() >= MIN_SALT_LEN)
+        // Nobody makes others, so the end of this one is missing.
+        && result.len().is_multiple_of(8)
 }
 
 /// Lets so many threads hash at a time, while the others wait: each hash takes
@@ -470,6 +490,39 @@ mod tests {
         let seal = |_: &[u8]| String::new();
         assert!(Sealed::from_phc(good, seal).is_none(), "not twice");
         assert!(Sealed::from_phc("garbage", seal).is_none());
+    }
+
+    #[test]
+    fn a_hash_that_was_pasted_wrongly_is_of_no_use() {
+        let good = PasswordHasher::insecure_fast_for_tests().hash("pw");
+        let good = good.unwrap();
+        assert!(is_usable(&good));
+        // Up to ten missing characters. With more, it could be a shorter one.
+        for missing in 1..=10 {
+            assert!(!is_usable(&good[..good.len() - missing]), "{missing}");
+        }
+        let (recipe, _) = good.rsplit_once('$').unwrap();
+        let (_, end) = good.split_once("$argon2id$").unwrap();
+        for bad in [
+            "",
+            "hunter2",
+            recipe,
+            &format!("{good}  # from hash-password"),
+            &format!("{good}\n"),
+            &format!(" {good}"),
+            &format!("{good}{good}"),
+            &format!("$argon2i${end}"),
+            &good.replace("$v=19", ""),
+            &good.replace("$v=19", "$v=20"),
+            &good.replace("m=64", "m=4"),
+            "$argon2id$v=19$m=64,t=1,p=1$c2FsdA$AAAAAAAAAAAAAAAAAAAAAA",
+            "$argon2id$v=19$m=64,t=1,p=1$c2FsdHNhbHQ$AAAAAAAAAAA",
+        ] {
+            assert!(!is_usable(bad), "{bad}");
+        }
+        assert!(is_usable(
+            "$argon2id$v=19$m=64,t=1,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA"
+        ));
     }
 
     #[test]

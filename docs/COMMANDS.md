@@ -6,7 +6,7 @@ Everything that the program `iams` can do. `iams COMMAND --help` says more about
 iams serve            -c iams.toml   run the server
 iams front            -c front.toml  only the server, on a machine without keys
 iams link-key         FILE           generate the key for the connection between the two, or show its public part
-iams check-config     -c iams.toml   validate configuration, and point out what weakens it
+iams check-config     -c iams.toml   say whether IAMS would start with this file, and point out what weakens it
 iams hash-password                   Argon2id hash a password from stdin
 iams new-client-secret               generate a client secret + hash
 iams new-client-key   FILE           generate a key for an application, which stays there

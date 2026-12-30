@@ -6516,6 +6516,57 @@ fn an_instance_with_an_alarm_ends_and_the_other_goes_on() {
     one_ends_after_an_alarm(|_| ());
 }
 
+/// It said "ok" about a hash with something else pasted behind it, and IAMS didn't start.
+#[test]
+fn a_file_that_iams_would_not_start_with_is_not_ok() {
+    let mut site = Site::new("", QUICK);
+    let hash = PasswordHasher::recommended().hash(PASSWORD).unwrap();
+    let bob = |more: &str| format!("[[tenants.users]]\nusername = \"bob\"\n{more}\n");
+    let shop = |more: &str| {
+        format!("[[tenants.clients]]\nclient_id = \"shop\"\nname = \"Shop\"\nscopes = []\n{more}\n")
+    };
+    let uri = "redirect_uris = [\"http://localhost:9/cb\"]";
+    let not_whole = "not a complete Argon2id hash";
+    let cases = [
+        (
+            bob(&format!("password_hash = \"{hash}  # for bob\"")),
+            ["password_hash of the account acme/bob", not_whole],
+        ),
+        (
+            bob(&format!("password_hash = \"{}\"", &hash[..hash.len() - 3])),
+            ["`iams hash-password`", not_whole],
+        ),
+        (
+            shop(&format!("{uri}\nsecret_hash = \"{hash}{hash}\"")),
+            ["secret_hash of the application acme/shop", not_whole],
+        ),
+        (
+            shop("redirect_uris = []"),
+            ["client shop", "needs a redirect_uri"],
+        ),
+        (bob("email = \"bob\""), ["email", "bootstrap"]),
+    ];
+    for (more, expected) in cases {
+        site.more = more;
+        for command in ["check-config", "serve"] {
+            let (ok, said) = site.run(&[command]);
+            let is_clear = expected.iter().all(|e| said.contains(e));
+            assert!(!ok && is_clear && !said.contains("ok: "), "{said}");
+            let is_there = site.data().exists();
+            assert_eq!(is_there, command == "serve", "{command}: {said}");
+        }
+        fs::remove_dir_all(site.data()).unwrap();
+    }
+    // What is right stays right, and nobody hears of what is only tried out.
+    site.more = bob(&format!("password_hash = \"{hash}\"\nroles = [\"staff\"]"));
+    let (ok, said) = site.run(&["check-config"]);
+    assert!(
+        ok && said.contains("the role acme/staff, which isn't in this file"),
+        "{said}"
+    );
+    assert!(!said.contains("created") && !site.data().exists(), "{said}");
+}
+
 /// Otherwise, whoever guesses while the server is started again would get some for nothing.
 #[test]
 fn a_guess_counts_whose_sender_has_hung_up_while_the_server_ends() {

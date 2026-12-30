@@ -41,6 +41,9 @@ You need [Rust](https://rustup.rs) 1.89 or newer and a C compiler. Linux is best
    iams serve -c iams.toml
    ```
 
+   The first command changes nothing. If something is wrong with the file, such as a hash that wasn't copied
+   completely, it says where.
+
 IAMS now answers at `http://localhost:8080`. To see that, open
 <http://localhost:8080/.well-known/openid-configuration>. There is no page at the address itself: people only
 come here when an application sends them.

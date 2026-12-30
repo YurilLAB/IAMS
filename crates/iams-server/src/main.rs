@@ -1258,11 +1258,24 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 return Ok(());
             }
             let cfg = load(&config)?;
+            // What it logs is about something that nobody keeps.
+            let quietly =
+                tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+            let tried = block_on(async { Ok(runtime::try_out(&cfg).await) })?;
+            drop(quietly);
+            let elsewhere =
+                tried.map_err(|e| format!("IAMS would not start with this file: {e}"))?;
             println!(
                 "ok: issuer {} with {} tenant(s)",
                 cfg.server.issuer,
                 cfg.tenants.len()
             );
+            for role in elsewhere {
+                println!(
+                    "note: an account has the role {role}, which isn't in this file; IAMS only \
+                     starts if that role is there already"
+                );
+            }
             if !cfg.is_https() {
                 println!("warning: issuer is not HTTPS - development use only");
             }

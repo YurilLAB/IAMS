@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use iams_audit::{AuditError, AuditLog, Event, Outcome};
 use iams_core::model::{Card, ClientKind, OAuthClient, Role, Tenant, User};
-use iams_core::password::is_weak;
+use iams_core::password::{is_usable, is_weak};
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::hash;
@@ -112,6 +112,17 @@ impl Target<'_> {
         self.audit.record(now, event)?;
         Ok(())
     }
+}
+
+/// Whoever has pasted it wrongly would otherwise hear that their password is wrong.
+fn usable(what: &str, of: &str, hash: &str, from: &str) -> Result<(), BootstrapError> {
+    is_usable(hash).then_some(()).ok_or_else(|| {
+        BootstrapError(format!(
+            "the {what} of the {of} is not a complete Argon2id hash: a part of it is missing, or \
+             something else is with it. `iams {from}` makes one; copy all of the line that begins \
+             with $argon2id$, and nothing else"
+        ))
+    })
 }
 
 fn organisation(slug: &str) -> String {
@@ -413,6 +424,9 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             .as_deref()
             .map(|d| validate::display_text("display_name", d))
             .transpose()?;
+        if let Some(hash) = &u.password_hash {
+            usable("password_hash", &entry, hash, "hash-password")?;
+        }
         user.password_hash = u.password_hash.clone();
         if u.password_hash.as_deref().is_some_and(is_weak) {
             tracing::warn!(tenant = %slug, user = %username,
@@ -466,9 +480,12 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             .map(|s| validate::scope(s))
             .collect::<Result<BTreeSet<_>, _>>()?;
         let kind = match &c.secret_hash {
-            Some(h) => ClientKind::Confidential {
-                secret_hash: h.clone(),
-            },
+            Some(h) => {
+                usable("secret_hash", &entry, h, "new-client-secret")?;
+                ClientKind::Confidential {
+                    secret_hash: h.clone(),
+                }
+            }
             None if c.keys.is_empty() => ClientKind::Public,
             None => {
                 let keys = ClientKey::all(&c.keys)

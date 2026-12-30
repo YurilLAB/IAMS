@@ -1,16 +1,17 @@
 //! Turn a [`Config`] into a running provider: keys, audit log, store, bootstrap.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use iams_audit::{AuditLog, Event, JsonlFileSink, Outcome, Record, Sink};
+use iams_audit::{AuditLog, Event, JsonlFileSink, MemorySink, Outcome, Record, Sink};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock, TenantId};
-use iams_crypto::{Algorithm, KeyRing, Shielded, VerifyingKey};
+use iams_crypto::{Algorithm, KeyRing, SealKey, Shielded, SigningKey, VerifyingKey, random};
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
@@ -27,7 +28,7 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation};
+use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation, RoleSeed};
 use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::isolation::Outside;
@@ -955,6 +956,60 @@ async fn set_up(
         opened.map_err(StartupError::Other)?;
     }
     Ok(found)
+}
+
+/// Create in memory what the configuration file has, as a first start would. That finds what is
+/// wrong with it without touching anything, and before a start has created only what comes
+/// first.
+///
+/// Returns the roles that accounts have and the file doesn't: they have to be there already.
+pub async fn try_out(cfg: &Config) -> Result<Vec<String>, StartupError> {
+    let (mut cfg, mut elsewhere) = (cfg.clone(), Vec::new());
+    for tenant in &mut cfg.tenants {
+        let wanted: BTreeSet<_> = tenant.users.iter().flat_map(|u| &u.roles).collect();
+        for name in wanted.into_iter().cloned() {
+            if tenant.roles.iter().all(|r| r.name != name) {
+                elsewhere.push(format!("{}/{name}", tenant.slug));
+                tenant.roles.push(RoleSeed {
+                    name,
+                    description: None,
+                    permissions: Vec::new(),
+                });
+            }
+        }
+    }
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let new = || SigningKey::generate(Algorithm::EdDSA);
+    let (tokens, records) = (Arc::new(KeyRing::new(new())), new());
+    let audit = AuditLog::new(random::bytes::<32>(), Box::<MemorySink>::default(), None);
+    let audit = Arc::new(audit);
+    let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let known = records.verifying_key().clone();
+    let store = GuardedStore::new(raw.clone(), known, audit.clone(), clock.clone());
+    let authority = LocalAuthority::new(
+        Keys {
+            tokens,
+            records,
+            seal: SealKey::new(&random::bytes()),
+            typing: random::bytes::<32>().into(),
+            decoys: random::bytes::<32>().into(),
+        },
+        Hashing::new(&cfg, NonZeroUsize::MIN).hasher()?,
+        rules(&cfg),
+        clock.clone(),
+        audit.clone(),
+    );
+    let target = bootstrap::Target {
+        raw: raw.as_ref(),
+        store: &store,
+        authority: &authority,
+        audit: &audit,
+        again: false,
+        has_operators: false,
+    };
+    bootstrap::apply(target, &cfg, clock.now()).await?;
+    bootstrap::sources(target, &cfg, clock.now()).await?;
+    Ok(elsewhere)
 }
 
 /// The same for a server on another machine, which can't be trusted with it.
