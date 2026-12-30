@@ -512,6 +512,12 @@ impl Site {
     /// Somebody tries a password for `user{n}`, each from an address of their own,
     /// and without encrypting it.
     fn guess(&self, n: u8) -> Reply {
+        let (headers, login) = self.about_to_guess(n);
+        self.send("POST", "/login", &headers, &login)
+    }
+
+    /// The headers and the body for that.
+    fn about_to_guess(&self, n: u8) -> (String, String) {
         let from = format!("x-forwarded-for: 192.0.2.{n}\r\n");
         let page = self.send(
             "GET",
@@ -525,8 +531,31 @@ impl Site {
         let cookie = cookie.split(';').next().unwrap().to_string();
         let flow = between(&page.body, "name=\"pending\" value=\"", "\"");
         let login = format!("pending={flow}&username=user{n}&password=Summer2026!");
-        let headers = format!("cookie: {cookie}\r\n{FORM}{from}");
-        self.send("POST", "/login", &headers, &login)
+        (format!("cookie: {cookie}\r\n{FORM}{from}"), login)
+    }
+
+    /// Send what [`Site::about_to_guess`] returns. Drop the result to hang up, but nothing comes
+    /// of a request that hasn't begun by then.
+    fn send_guess(&self, (headers, login): &(String, String)) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let start = "POST /login HTTP/1.1\r\nhost: localhost\r\n";
+        let length = login.len();
+        write!(
+            stream,
+            "{start}{headers}content-length: {length}\r\n\r\n{login}"
+        )
+        .unwrap();
+        stream
+    }
+
+    /// Guess, and return when the key keeper is at it. That takes a while with [`SLOW`].
+    fn keep_busy(&self, keeper: u32) -> TcpStream {
+        let guess = self.about_to_guess(1);
+        let before = processor_time(keeper);
+        let sent = self.send_guess(&guess);
+        let is_at_it = || (processor_time(keeper) > before + 10).then_some(());
+        wait_for("work on a password", is_at_it);
+        sent
     }
 
     fn account(&self, path: &str, token: &str, body: &Value) -> Reply {
@@ -608,9 +637,7 @@ impl Running {
     }
 
     fn signal(&self, name: &str) {
-        let pid = self.child.id().to_string();
-        let sent = Command::new("kill").args([name, &pid]).status().unwrap();
-        assert!(sent.success());
+        send_signal(name, self.child.id());
     }
 
     fn ended(&mut self) -> ExitStatus {
@@ -644,6 +671,24 @@ impl Running {
         assert!(!log.contains("panicked at"), "{log}");
         log
     }
+}
+
+fn send_signal(name: &str, pid: u32) {
+    let pid = pid.to_string();
+    let sent = Command::new("kill").args([name, &pid]).status().unwrap();
+    assert!(sent.success());
+}
+
+/// How long this process has worked, in hundredths of a second.
+fn processor_time(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // The name before that could have spaces.
+    let fields = stat.rsplit_once(") ").unwrap().1.split(' ');
+    fields
+        .skip(11)
+        .take(2)
+        .map(|n| n.parse::<u64>().unwrap())
+        .sum()
 }
 
 fn gone(pid: u32) {
@@ -1310,18 +1355,12 @@ fn whoever_falls_silent_is_missed() {
     // Everything on the machine stops at once, without a word.
     collector.inbox.lock().unwrap().clear();
     for pid in running.processes() {
-        let stopped = Command::new("kill")
-            .args(["-STOP", &pid.to_string()])
-            .status();
-        assert!(stopped.unwrap().success());
+        send_signal("-STOP", pid);
     }
     let mail = next_mail(&collector.inbox, "nothing comes from one any more");
     assert!(mail.contains("hadn't said that it would stop"), "{mail}");
     for pid in running.processes() {
-        let go_on = Command::new("kill")
-            .args(["-CONT", &pid.to_string()])
-            .status();
-        assert!(go_on.unwrap().success());
+        send_signal("-CONT", pid);
     }
     next_mail(&collector.inbox, "one is there again");
     running.stop();
@@ -2620,6 +2659,8 @@ const QUICK: &str = "[security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\n
                      breached_passwords = \"off\"";
 /// For tests in which one person does a lot within a second.
 const OFTEN: &str = "rate_limit_burst = 500";
+/// For tests in which something happens while a password is checked.
+const SLOW: &str = "argon2_memory_kib = 65536\nargon2_iterations = 30";
 const KINDS: [&str; 3] = ["users", "roles", "clients"];
 
 #[test]
@@ -6468,6 +6509,84 @@ fn whoever_has_taken_over_the_server_is_thrown_out() {
 #[test]
 fn an_instance_with_an_alarm_ends_and_the_other_goes_on() {
     one_ends_after_an_alarm(|_| ());
+}
+
+/// Otherwise, whoever guesses while the server is started again would get some for nothing.
+#[test]
+fn a_guess_counts_whose_sender_has_hung_up_while_the_server_ends() {
+    for change in [|_: &mut Site| (), Site::split] {
+        let mut site = Site::new("", &format!("{QUICK}\n{SLOW}"));
+        change(&mut site);
+        let running = site.start();
+        drop(site.keep_busy(running.keeper()));
+        running.stop();
+        assert_eq!(site.count("auth.password", "failure"), 1);
+    }
+}
+
+/// Somebody hangs up, the server is asked to stop, and one of its processes doesn't answer:
+/// `then` gets the server and that process.
+fn end_without_an_answer(split: bool, of_keeper: bool, then: fn(&mut Running, u32)) {
+    let mut site = Site::new("", &format!("{QUICK}\n{SLOW}"));
+    if split {
+        site.split();
+    }
+    let mut running = site.start();
+    let [_, keeper, porter] = running.processes();
+    let (mut server, back) = match running.front.take() {
+        Some(front) => (*front, Some(running)),
+        None => (running, None),
+    };
+    let sent = if of_keeper {
+        let sent = site.keep_busy(keeper);
+        send_signal("-STOP", keeper);
+        sent
+    } else {
+        let guess = site.about_to_guess(1);
+        send_signal("-STOP", porter);
+        let sent = site.send_guess(&guess);
+        std::thread::sleep(Duration::from_secs(1));
+        sent
+    };
+    drop(sent);
+    server.signal("-TERM");
+    then(&mut server, if of_keeper { keeper } else { porter });
+    let (ended, log) = (server.ended(), server.log());
+    assert!(ended.success() && !log.contains("lost"), "{log}");
+    back.map(Running::stop);
+    [keeper, porter].into_iter().for_each(gone);
+}
+
+/// On a machine of its own, it said goodbye first, took the keeper for lost when the line ended,
+/// and the service manager took it for one that had failed.
+#[test]
+fn the_server_does_not_end_before_its_key_keeper_has_answered() {
+    let end = |split| {
+        end_without_an_answer(split, true, |server, keeper| {
+            // Longer than it waits for what others have begun, and then the back machine for it.
+            std::thread::sleep(Duration::from_secs(23));
+            assert_eq!(server.child.try_wait().unwrap(), None, "{}", server.log());
+            send_signal("-CONT", keeper);
+        });
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| end(false));
+        s.spawn(|| end(true));
+    });
+}
+
+#[test]
+fn a_request_that_gets_nowhere_does_not_keep_the_server_from_ending() {
+    let end = |split| {
+        end_without_an_answer(split, false, |server, porter| {
+            server.ended();
+            send_signal("-CONT", porter);
+        });
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| end(false));
+        s.spawn(|| end(true));
+    });
 }
 
 /// There is nobody to kill on that machine, but it can't ask for anything any more.

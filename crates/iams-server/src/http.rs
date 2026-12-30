@@ -1,6 +1,7 @@
 //! Shared HTTP plumbing: client IP, cookies, security headers, JSON errors.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, OriginalUri, Request, State};
@@ -16,6 +17,7 @@ use iams_oidc::authority::{Possession, Refusal, Sender};
 use iams_oidc::bearer::{BearerError, Presented};
 use jiff::tz::TimeZone;
 use serde_json::json;
+use tokio::sync::RwLock;
 
 use crate::app::Shared;
 use crate::{limits, sites, when};
@@ -206,16 +208,38 @@ pub fn authorization(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
 }
 
+/// The requests that have started something, whether or not anybody waits for the answer.
+#[derive(Debug, Clone, Default)]
+pub struct Begun(Arc<RwLock<()>>);
+
+impl Begun {
+    /// Wait until all of them are through. New ones wait for that as well, so there should be
+    /// none.
+    pub async fn finished(&self) {
+        drop(self.0.write().await);
+    }
+}
+
 /// Middleware: whoever hangs up doesn't stop what their request has started.
 ///
 /// Otherwise a guess could be checked and never counted, an account changed and
 /// nobody told, or a code used up with nothing to show for it: whoever sends the
 /// request would choose where it ends.
-pub async fn finish_what_has_begun(req: Request, next: Next) -> Response {
+pub async fn finish_what_has_begun(
+    State(begun): State<Begun>,
+    req: Request,
+    next: Next,
+) -> Response {
     if req.method().is_safe() {
         return next.run(req).await;
     }
-    match tokio::spawn(next.run(req)).await {
+    let one_more = begun.0.read_owned().await;
+    let work = async move {
+        let res = next.run(req).await;
+        drop(one_more);
+        res
+    };
+    match tokio::spawn(work).await {
         Ok(res) => res,
         Err(e) => ApiError::internal(&e).into_response(),
     }

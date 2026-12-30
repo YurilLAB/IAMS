@@ -873,7 +873,9 @@ client ─► connection ─► body limit / timeout ─► resolve client IP �
   the server ends, requests have ten seconds.
 - **What has begun is finished.** A request that can change something runs in a task of its
   own (`finish_what_has_begun`), so it goes on when the client hangs up or the time is up.
-  Otherwise somebody could have a password checked and leave before it is counted.
+  Otherwise somebody could have a password checked and leave before it is counted. The server
+  waits up to ten seconds for these tasks when it ends, and says goodbye only when the key keeper
+  has answered its last question.
 - **Other sites** (`sites.rs`). Browsers say in `Sec-Fetch-*` where a request comes from and
   what for, and no page can change that. What the page of another site has a browser do here
   is refused before it uses up the rate limit of the person who looks at it, except what

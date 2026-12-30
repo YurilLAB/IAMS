@@ -101,14 +101,20 @@ pub struct Arrived {
 
 /// The process that has the connection. It ends when this is dropped.
 #[derive(Debug)]
-pub struct Cable(UnixStream);
+pub struct Cable {
+    line: UnixStream,
+    /// To the keeper and to the porter. The server lets go of them before it says goodbye, and
+    /// the back machine takes it for lost when one of them ends.
+    _lines: (keeper::Client, UnixStream),
+}
 
 impl Cable {
     /// Have it say goodbye to the back machine, which takes a server for lost that ends
-    /// without that. The lines are there until this is dropped.
+    /// without that. Nobody may ask for anything afterwards. The lines are there until this is
+    /// dropped.
     pub fn say_goodbye(&mut self) {
-        let told = self.0.write_all(&[1]);
-        let _ = told.and_then(|()| self.0.read(&mut [0]));
+        let told = self.line.write_all(&[1]);
+        let _ = told.and_then(|()| self.line.read(&mut [0]));
     }
 }
 
@@ -150,6 +156,7 @@ pub fn connect(file: &Path) -> Result<Arrived, String> {
     let passwords: Vec<_> = lines.collect();
     let passwords_at_once = NonZeroUsize::new(passwords.len());
     let client = keeper::Client::from_afar(keys, log, passwords).map_err(text)?;
+    let same_to_porter = to_porter.try_clone().map_err(text)?;
     Ok(Arrived {
         cfg: Config::from_view(welcome.config).map_err(|e| e.to_string())?,
         metrics: welcome.metrics.as_deref().and_then(Token::of_hash),
@@ -157,7 +164,10 @@ pub fn connect(file: &Path) -> Result<Arrived, String> {
         porter: porter::Hired::from_afar(to_porter),
         found: welcome.found,
         passwords_at_once: passwords_at_once.ok_or("there is no line for passwords")?,
-        cable: Cable(line),
+        cable: Cable {
+            line,
+            _lines: (client, same_to_porter),
+        },
     })
 }
 

@@ -2272,8 +2272,9 @@ fn serve_as_front(config: &Path, protection: Protection) -> Result<(), String> {
         arrived.passwords_at_once,
     );
     let result = runtime.block_on(server);
-    arrived.cable.say_goodbye();
+    // In this order: the key keeper may still have to answer.
     drop(runtime);
+    arrived.cable.say_goodbye();
     result
 }
 
@@ -2556,6 +2557,8 @@ async fn run_server(
         also(metrics),
     )
     .map(|_| ());
+    // Also those whose sender has hung up, or a guess would be checked and never counted.
+    let _ = tokio::time::timeout(LAST_REQUESTS_WITHIN, state.begun.finished()).await;
     // And those from the last requests.
     state.new_accounts.tell(&state.provider, true).await;
     let mails = async {

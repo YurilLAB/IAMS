@@ -153,7 +153,8 @@ impl Client {
         at_once: Option<usize>,
         lost: impl FnOnce(String) + Send + 'static,
     ) -> Self {
-        let (from, to) = line.into_split();
+        // Unlike the halves from `into_split`, these don't end the line for others who have it.
+        let (from, to) = tokio::io::split(line);
         let (questions, to_send) = mpsc::unbounded_channel();
         let waiting: Arc<Mutex<HashMap<u64, Asked>>> = Arc::default();
         let answers = waiting.clone();

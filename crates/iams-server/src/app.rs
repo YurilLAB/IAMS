@@ -25,7 +25,7 @@ use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
 
 use crate::created::NewAccounts;
-use crate::http::ApiError;
+use crate::http::{ApiError, Begun};
 use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
 use crate::policies::{ManagedHeader, PolicySeed};
@@ -64,6 +64,8 @@ pub struct AppState {
     pub time_zone: TimeZone,
     /// Administrators don't know of these yet.
     pub new_accounts: NewAccounts,
+    /// What has to be through before the server ends.
+    pub begun: Begun,
     /// How a proxy says that a computer is managed.
     pub managed_header: Option<ManagedHeader>,
     /// The rules of each organisation, for administrators to look at.
@@ -96,6 +98,7 @@ impl AppState {
             knows_browsers: true,
             time_zone: TimeZone::UTC,
             new_accounts: NewAccounts::default(),
+            begun: Begun::default(),
             sources: Vec::new(),
             managed_header: None,
             policies: Vec::new(),
@@ -295,7 +298,7 @@ pub(crate) fn finish(routes: Router<Shared>, state: Shared) -> Router {
             http::resolve_ip,
         ))
         .layer(DefaultBodyLimit::max(BODY_LIMIT));
-    answer_within(TIME_LIMIT, routes)
+    answer_within(TIME_LIMIT, routes, state.begun.clone())
         // Last, so that it applies whatever the answer is.
         .layer(middleware::from_fn(http::close_after_submission))
         .layer(middleware::from_fn_with_state(
@@ -305,14 +308,17 @@ pub(crate) fn finish(routes: Router<Shared>, state: Shared) -> Router {
         .with_state(state)
 }
 
-fn answer_within<S>(limit: Duration, routes: Router<S>) -> Router<S>
+fn answer_within<S>(limit: Duration, routes: Router<S>, begun: Begun) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     let time_limit = TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, limit);
     routes
         // Below the time limit, or that would stop it, too.
-        .layer(middleware::from_fn(http::finish_what_has_begun))
+        .layer(middleware::from_fn_with_state(
+            begun,
+            http::finish_what_has_begun,
+        ))
         .layer(time_limit)
 }
 
@@ -335,12 +341,17 @@ mod tests {
             }
         };
         let routes = Router::new().route("/", post(handler));
-        let routes = answer_within(Duration::from_millis(20), routes);
+        let begun = Begun::default();
+        let routes = answer_within(Duration::from_millis(20), routes, begun.clone());
         let request = Request::builder().method(Method::POST).uri("/");
         let response = routes.oneshot(request.body(Body::empty()).unwrap()).await;
         assert_eq!(response.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        let finished = |within| tokio::time::timeout(within, begun.finished());
+        let waited = finished(Duration::from_millis(50)).await;
+        assert!(waited.is_err(), "the server would end in the middle of it");
         go_on.notify_one();
         let ended = tokio::time::timeout(Duration::from_secs(10), done.notified()).await;
         assert!(ended.is_ok(), "it was stopped in the middle");
+        finished(Duration::from_secs(10)).await.unwrap();
     }
 }
