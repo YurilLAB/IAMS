@@ -15,9 +15,6 @@ another kitchen-sink IdP with every legacy protocol switched on.
 
 ### Experimental keeper approvals
 
-Linux administrators can test a separate request scanner with
-`server.scan_errands = true`. It screens the local and split back paths to the
-Porter. Existing installations keep their current behavior by default.
 **Three-of-five approval is experimental.** The separate [Linux grant
 profile](config/iams.grants.example.toml) requires a trusted launcher and
 independent ordering and signing. It enforces one exact role assignment.
@@ -1495,6 +1492,34 @@ list a folder of its own.
 What a break-in still gets is in the [threat
 model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over).
 
+#### A filter in front of the porter
+
+Whoever takes over the server can say whatever they like to the porter, which has the store and
+sends mail. It checks everything itself. If you like, a fourth process looks at every request before
+that, so that a mistake in the porter is harder to reach:
+
+```toml
+[server]
+scan_errands = true      # needs Linux and process isolation
+```
+
+- **It lets only what IAMS itself would say get through**, letter by letter: known requests, every field
+  in its place, nothing twice, nothing extra, numbered one after the other. An answer gets through
+  only for a request that is waiting for it.
+- **It has no keys, no settings and no way out**, and the same tight limits as the key keeper.
+- **If anything else comes, the service ends**, with an alarm in the audit log, and systemd starts it again.
+  Only somebody who has taken over the server can cause that: what strangers type is checked before it
+  is sent, and at most fails their own request.
+- **It takes little time.** On a small machine with PostgreSQL, a sign-in took 35 milliseconds instead of 33,
+  and a refresh 4.3 instead of 4.0. Somebody who waits for something slow doesn't hold up anybody else.
+- With a [machine of its own](#give-the-internet-a-machine-of-its-own) for the internet, set it on the back
+  machine.
+
+`iams_scanner_pending`, `iams_scanner_peak` and `iams_scanner_busy_total` in the
+[metrics](#let-a-monitoring-system-watch) say how busy it is.
+
+#### What undoes part of it
+
 #### Give the internet a machine of its own
 
 The three processes share one kernel. Whoever gets through that has all of them, with the master
@@ -2628,7 +2653,7 @@ cargo audit
 # The same protocol, attack and HTTP suites against PostgreSQL:
 export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
 IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
-# The whole program once more, with the experimental scanner in between
+# The whole program once more, with the filter in front of the porter
 IAMS_TEST_SCAN=1 cargo test -p iams-server --test isolation --locked
 ```
 

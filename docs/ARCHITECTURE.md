@@ -1,6 +1,6 @@
 # Architecture
 
-## Experimental request screening and keeper decisions
+## Request screening and experimental keeper decisions
 
 ![Separate service screening and five-voter test paths](quorum.svg)
 

@@ -485,7 +485,7 @@ async fn scenario(url: &str, pool: &PgPool, split: bool, approve: bool) {
         evidence.set_nonblocking(true).unwrap();
         let client = errands::Client::with_screening(
             tokio::net::UnixStream::from_std(evidence).unwrap(),
-            true,
+            Some(errands::ONE_BY_ONE),
             |_| {},
         );
         super::super::ordering::through_back_socket(client)

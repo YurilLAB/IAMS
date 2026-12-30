@@ -1,4 +1,4 @@
-//! A serial, fail-stop filter for the v1 local errand encoding.
+//! A fail-stop filter for the v1 local errand encoding.
 //! The caller and Porter retain their own independent security checks.
 pub(crate) mod supervised;
 use crate::{
@@ -13,11 +13,14 @@ use iams_core::{
 };
 use iams_oidc::{alert::Alert, discovery::ALERT_PATH};
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
 use zeroize::Zeroizing;
 
 /// Only what the typed local encoder could have emitted. This also rejects
@@ -174,89 +177,286 @@ fn reject() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn header(
-    reader: &mut impl Read,
-    first: u8,
-    expected: u64,
-    max: usize,
-) -> io::Result<([u8; 12], usize)> {
-    let mut h = [0; 12];
-    h[0] = first;
-    reader.read_exact(&mut h[1..4])?;
-    let size = u32::from_le_bytes(h[..4].try_into().map_err(|_| reject())?) as usize;
-    if !(HEAD..=max).contains(&size) {
-        return Err(reject());
-    }
-    reader.read_exact(&mut h[4..])?;
-    if h[4..] != expected.to_le_bytes() {
-        return Err(reject());
-    }
-    Ok((h, size - HEAD))
-}
-
-/// Who has ended while the other side was still waiting for something. That can happen to
-/// anybody, and has nothing to do with what they said.
+/// Why it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gone {
+enum End {
+    /// The server has hung up, maybe while it was still waiting for something. That can happen
+    /// to anybody, and has nothing to do with what they said.
     Front,
+    /// The Porter has.
     Porter,
+    /// The message with this number is not for the other side.
+    Invalid(u64),
+    /// It could not be passed on.
+    Transport(u64),
+    /// It took too long.
+    Late(u64),
 }
 
-/// Says who it was, if one of the two has hung up.
-fn unless_gone(done: io::Result<()>, who: Gone) -> io::Result<Option<Gone>> {
+/// Whether somebody has hung up.
+fn is_gone(e: &io::Error) -> bool {
     use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
-    match done {
-        Ok(()) => Ok(None),
-        Err(e) if [BrokenPipe, ConnectionReset, UnexpectedEof].contains(&e.kind()) => Ok(Some(who)),
-        Err(e) => Err(e),
+    [BrokenPipe, ConnectionReset, UnexpectedEof].contains(&e.kind())
+}
+
+fn failed(e: &io::Error, number: u64) -> End {
+    match e.kind() {
+        io::ErrorKind::InvalidData => End::Invalid(number),
+        _ => End::Transport(number),
     }
 }
 
-/// One question and its answer. Nothing if both are there for the next one.
-fn exchange(
-    front: &mut (impl Read + Write),
-    porter: &mut (impl Read + Write),
-    first: u8,
-    number: u64,
-    asked: impl FnOnce(Option<Duration>) -> io::Result<()>,
-    answered: impl FnOnce() -> io::Result<()>,
-) -> io::Result<Option<Gone>> {
-    let (h, len) = header(front, first, number, LONGEST_QUESTION)?;
-    let mut body = Zeroizing::new(vec![0; len]);
-    front.read_exact(&mut body)?;
-    if !valid(&body) {
+/// What comes before every message: how long the rest is, and its number.
+const BEFORE: usize = 4 + HEAD;
+
+/// The beginning of the next message, unless the other side has hung up. `begun` is told of its
+/// first byte.
+fn beginning(
+    from: &mut impl Read,
+    longest: usize,
+    begun: impl FnOnce(),
+) -> io::Result<Option<([u8; BEFORE], u64, usize)>> {
+    let mut head = [0; BEFORE];
+    // Nearly always, all of it is there.
+    let there = loop {
+        match from.read(&mut head) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if is_gone(&e) => return Ok(None),
+            there => break there?,
+        }
+    };
+    if there == 0 {
+        return Ok(None);
+    }
+    begun();
+    if there < 4 {
+        from.read_exact(&mut head[there..4])?;
+    }
+    let len = u32::from_le_bytes(head[..4].try_into().map_err(|_| reject())?) as usize;
+    if !(HEAD..=longest).contains(&len) {
         return Err(reject());
     }
-    asked(answers_within(&body))?;
-    let mut first = [0];
-    let mut ask = || {
-        porter.write_all(&h)?;
-        porter.write_all(&body)?;
-        porter.read_exact(&mut first)
-    };
-    if let Some(gone) = unless_gone(ask(), Gone::Porter)? {
-        return Ok(Some(gone));
+    from.read_exact(&mut head[there.max(4)..])?;
+    let number = u64::from_le_bytes(head[4..].try_into().map_err(|_| reject())?);
+    Ok(Some((head, number, len - HEAD)))
+}
+
+/// What is going on between the two.
+#[derive(Debug, Default)]
+struct Now {
+    /// Questions without an answer, and when it has to be there, if there is a limit.
+    open: BTreeMap<u64, Option<Instant>>,
+    /// The number of the next question.
+    next: u64,
+    /// By when the question that has begun to come has to be here.
+    question: Option<Instant>,
+    /// Which answer is on its way through, since when, and by when it has to be over.
+    answer: Option<(u64, Instant, Instant)>,
+    /// When [`UnderWay::late`] looks again.
+    looks_at: Option<Instant>,
+}
+
+impl Now {
+    /// The first question without an answer, or else the next one.
+    fn oldest(&self) -> u64 {
+        let first = self.open.first_key_value().map(|(number, _)| *number);
+        self.answer.map(|a| a.0).or(first).unwrap_or(self.next)
     }
-    answered()?;
-    let (h, len) = header(porter, first[0], number, errands::LONGEST_ANSWER)?;
-    if let Some(gone) = unless_gone(front.write_all(&h), Gone::Front)? {
-        return Ok(Some(gone));
+
+    /// What has to be over first, and when.
+    fn due(&self) -> Option<(Instant, u64)> {
+        let question = self.question.map(|due| (due, self.next));
+        // The others can't get through meanwhile.
+        let answers = match self.answer {
+            Some((number, _, due)) => Some((due, number)),
+            None => {
+                let all = self.open.iter();
+                all.filter_map(|(number, due)| Some(((*due)?, *number)))
+                    .min()
+            }
+        };
+        question.into_iter().chain(answers).min()
     }
-    let mut block = Zeroizing::new([0u8; 8192]);
-    let mut left = len;
-    while left > 0 {
-        let size = left.min(block.len());
-        let read = porter.read_exact(&mut block[..size]);
-        if let Some(gone) = unless_gone(read, Gone::Porter)? {
-            return Ok(Some(gone));
+}
+
+/// Questions pass one after the other, and answers do. Whoever waits for a slow one holds up
+/// nobody else.
+#[derive(Debug)]
+struct UnderWay {
+    now: Mutex<Now>,
+    /// At most so many at the same time.
+    at_once: usize,
+    /// For each part (see [`DEADLINE`]).
+    within: Duration,
+    has_room: Condvar,
+    is_sooner: Condvar,
+}
+
+impl UnderWay {
+    fn new(at_once: usize, within: Duration) -> Self {
+        Self {
+            now: Mutex::default(),
+            at_once,
+            within,
+            has_room: Condvar::new(),
+            is_sooner: Condvar::new(),
         }
-        // A server that ends doesn't wait for every answer.
-        if let Some(gone) = unless_gone(front.write_all(&block[..size]), Gone::Front)? {
-            return Ok(Some(gone));
-        }
-        left -= size;
     }
-    Ok(None)
+
+    /// Waits for a place, and says which number the next question has.
+    fn next(&self) -> u64 {
+        let mut now = self.now.lock();
+        while now.open.len() + usize::from(now.answer.is_some()) >= self.at_once {
+            self.has_room.wait(&mut now);
+        }
+        now.next
+    }
+
+    /// Have [`Self::late`] look in time.
+    fn watch(&self, now: &Now) {
+        if let Some((due, _)) = now.due()
+            && now.looks_at.is_none_or(|at| due < at)
+        {
+            self.is_sooner.notify_one();
+        }
+    }
+
+    /// The first byte of a question is there.
+    fn is_coming(&self) {
+        let mut now = self.now.lock();
+        now.question = Some(Instant::now() + self.within);
+        self.watch(&now);
+    }
+
+    /// All of it is, and it is about to be passed on.
+    fn is_open(&self, number: u64, within: Option<Duration>) {
+        let mut now = self.now.lock();
+        now.question = None;
+        now.next = number + 1;
+        let due = within.map(|within| Instant::now() + within);
+        now.open.insert(number, due);
+        self.watch(&now);
+    }
+
+    /// The first byte of an answer is there.
+    fn is_answered(&self) {
+        let mut now = self.now.lock();
+        let since = Instant::now();
+        now.answer = Some((now.oldest(), since, since + self.within));
+        self.watch(&now);
+    }
+
+    /// Whether anybody has asked for it.
+    fn is_for(&self, number: u64) -> bool {
+        let mut now = self.now.lock();
+        if let Some(answer) = &mut now.answer {
+            answer.0 = number;
+        }
+        now.open.remove(&number).is_some()
+    }
+
+    /// All of it has been passed on. The others were waiting for that as well.
+    fn is_over(&self) {
+        let mut now = self.now.lock();
+        if let Some((_, since, _)) = now.answer.take() {
+            let took = since.elapsed();
+            now.open.values_mut().flatten().for_each(|due| *due += took);
+        }
+        self.has_room.notify_one();
+    }
+
+    /// Waits until something takes too long, even if one byte comes after the other.
+    fn late(&self) -> End {
+        let mut now = self.now.lock();
+        loop {
+            let due = now.due();
+            now.looks_at = due.map(|(due, _)| due);
+            match due {
+                Some((due, number)) if due <= Instant::now() => return End::Late(number),
+                Some((due, _)) => {
+                    self.is_sooner.wait_until(&mut now, due);
+                }
+                None => self.is_sooner.wait(&mut now),
+            }
+        }
+    }
+}
+
+/// Pass on one question after the other, if it is one.
+fn questions(mut front: impl Read, mut porter: impl Write, under_way: &UnderWay) -> End {
+    loop {
+        let number = under_way.next();
+        let begun = beginning(&mut front, LONGEST_QUESTION, || under_way.is_coming());
+        let (head, its, len) = match begun {
+            Ok(None) => return End::Front,
+            Ok(Some(begun)) => begun,
+            Err(e) => return failed(&e, number),
+        };
+        if its != number || number == u64::MAX {
+            return End::Invalid(number);
+        }
+        let mut question = Zeroizing::new(vec![0; BEFORE + len]);
+        question[..BEFORE].copy_from_slice(&head);
+        if let Err(e) = front.read_exact(&mut question[BEFORE..]) {
+            return failed(&e, number);
+        }
+        let body = &question[BEFORE..];
+        if !valid(body) {
+            return End::Invalid(number);
+        }
+        under_way.is_open(number, answers_within(body));
+        match porter.write_all(&question) {
+            Ok(()) => {}
+            Err(e) if is_gone(&e) => return End::Porter,
+            Err(e) => return failed(&e, number),
+        }
+    }
+}
+
+/// So much of an answer at a time.
+const BLOCK: usize = 64 * 1024;
+
+/// Pass on one answer after the other, if anybody has asked for it.
+fn answers(mut porter: impl Read, mut front: impl Write, under_way: &UnderWay) -> End {
+    loop {
+        let begun = beginning(&mut porter, errands::LONGEST_ANSWER, || {
+            under_way.is_answered();
+        });
+        let (head, number, mut left) = match begun {
+            Ok(None) => return End::Porter,
+            Ok(Some(begun)) => begun,
+            Err(e) if is_gone(&e) => return End::Porter,
+            Err(e) => return failed(&e, under_way.now.lock().oldest()),
+        };
+        let asked = under_way.now.lock().oldest();
+        if !under_way.is_for(number) {
+            return End::Invalid(asked);
+        }
+        let mut block = Zeroizing::new(vec![0; BLOCK.min(BEFORE + left)]);
+        block[..BEFORE].copy_from_slice(&head);
+        let mut begins = BEFORE;
+        loop {
+            let size = (block.len() - begins).min(left);
+            let block = &mut block[..begins + size];
+            match porter.read_exact(&mut block[begins..]) {
+                Ok(()) => {}
+                Err(e) if is_gone(&e) => return End::Porter,
+                Err(e) => return failed(&e, number),
+            }
+            // A server that ends doesn't wait for every answer.
+            match front.write_all(block) {
+                Ok(()) => {}
+                Err(e) if is_gone(&e) => return End::Front,
+                Err(e) => return failed(&e, number),
+            }
+            left -= size;
+            begins = 0;
+            if left == 0 {
+                break;
+            }
+        }
+        under_way.is_over();
+    }
 }
 
 // A separate, write-only diagnostic path. Never forward stderr to a log.
@@ -286,42 +486,15 @@ pub(crate) fn stopped(line: &UnixDatagram) -> Option<(&'static str, u64)> {
     Some((code, u64::from_le_bytes(msg[1..9].try_into().ok()?)))
 }
 
-/// For the question, from its first byte on, then for the first byte of the answer, and then
-/// for the rest of it.
+/// For a question, from its first byte on, then for the first byte of the answer, and then for
+/// the rest of it.
 const DEADLINE: Duration = Duration::from_secs(30);
-
-/// What the exchange that is under way has come to.
-enum Step {
-    /// The next part has to be over by then, if there is a limit.
-    Next(u64, Option<Duration>),
-    Over,
-}
-
-/// Keep an eye on each exchange, even if the other side sends one byte after the other.
-/// `late` hears of the first one that takes too long.
-fn watch(steps: &std::sync::mpsc::Receiver<Step>, late: impl FnOnce(u64)) {
-    use std::sync::mpsc::RecvTimeoutError::Timeout;
-    let mut step = Step::Over;
-    loop {
-        let next = match step {
-            Step::Next(number, Some(within)) => match steps.recv_timeout(within) {
-                Err(Timeout) => return late(number),
-                next => next.ok(),
-            },
-            Step::Next(_, None) | Step::Over => steps.recv().ok(),
-        };
-        let Some(next) = next else { return };
-        step = next;
-    }
-}
 
 /// Connected Unix sockets only. No configuration is loaded.
 pub fn run(supervised: bool) -> io::Result<()> {
-    let mut front = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let mut porter = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let status = Arc::new(UnixDatagram::from(
-        io::stderr().as_fd().try_clone_to_owned()?,
-    ));
+    let front = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let porter = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let status = UnixDatagram::from(io::stderr().as_fd().try_clone_to_owned()?);
     // Service managers signal the entire group. Like the keeper and Porter,
     // finish in-flight requests until the server closes its channel.
     crate::keeper::ignore_signals().map_err(|_| reject())?;
@@ -330,15 +503,18 @@ pub fn run(supervised: bool) -> io::Result<()> {
     if !limits.gaps().is_empty() {
         return Err(reject());
     }
-    let (timer, steps) = std::sync::mpsc::sync_channel(0);
-    let late = status.clone();
-    std::thread::Builder::new().spawn(move || {
-        watch(&steps, |number| {
-            report(&late, 3, number);
-            std::process::exit(1)
-        });
-    })?;
-    let step = |step| timer.send(step).map_err(|_| reject());
+    // A supervised Porter takes one question after the other. The usual one takes so many.
+    let at_once = if supervised { 1 } else { errands::AT_ONCE };
+    let under_way = Arc::new(UnderWay::new(at_once, DEADLINE));
+    let (ends, end) = std::sync::mpsc::sync_channel(3);
+    let begin = |part: Box<dyn FnOnce(&UnderWay) -> End + Send>| {
+        let (ends, under_way) = (ends.clone(), under_way.clone());
+        std::thread::Builder::new().spawn(move || {
+            // Only the first one counts.
+            let _ = ends.try_send(part(&under_way));
+        })
+    };
+    begin(Box::new(UnderWay::late))?;
     if supervised {
         // A single byte, distinct from the nine-byte failure report. No
         // scanning until confinement and the deadline thread are ready.
@@ -346,66 +522,42 @@ pub fn run(supervised: bool) -> io::Result<()> {
             return Err(reject());
         }
     }
-    for number in 0..u64::MAX {
-        {
-            // The Porter might exit while the front still holds its
-            // socket. Never wait forever or reconnect on EOF.
-            use rustix::event::{PollFd, PollFlags, poll};
-            let mut fds = [
-                PollFd::new(&front, PollFlags::IN),
-                PollFd::new(&porter, PollFlags::IN),
-            ];
-            rustix::io::retry_on_intr(|| poll(&mut fds, None))?;
-            let back = fds[1].revents();
-            if back.intersects(PollFlags::HUP | PollFlags::ERR) {
-                // Both end at the same time when IAMS does.
-                // A supervisor sees for itself what has become of its Porter.
-                let front = fds[0].revents();
-                if !supervised && !front.intersects(PollFlags::HUP | PollFlags::ERR) {
-                    report(&status, 4, number);
-                }
-                return Ok(());
-            }
-            if !back.is_empty() {
-                report(&status, 1, number);
-                return Err(reject());
-            }
+    let (from_porter, to_front) = (porter.try_clone()?, front.try_clone()?);
+    begin(Box::new(move |all| answers(from_porter, to_front, all)))?;
+    let (from_front, to_porter) = (front.try_clone()?, porter.try_clone()?);
+    begin(Box::new(move |all| questions(from_front, to_porter, all)))?;
+    let end = end.recv().map_err(|_| reject())?;
+    let (is_idle, oldest) = {
+        let now = under_way.now.lock();
+        (now.open.is_empty() && now.answer.is_none(), now.oldest())
+    };
+    match end {
+        End::Front => return Ok(()),
+        // A supervisor sees for itself what has become of its Porter.
+        End::Porter if supervised && is_idle => return Ok(()),
+        End::Porter if supervised => {
+            report(&status, 2, oldest);
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let mut first = [0];
-        if rustix::io::retry_on_intr(|| rustix::io::read(&front, &mut first[..]))? == 0 {
+        End::Porter => {
+            // Both end at the same time when IAMS does.
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            let mut front = [PollFd::new(&front, PollFlags::IN)];
+            poll(&mut front, Some(&Timespec::default()))?;
+            let gone = PollFlags::HUP | PollFlags::ERR;
+            if !(is_idle && front[0].revents().intersects(gone)) {
+                report(&status, 4, oldest);
+            }
             return Ok(());
         }
-        step(Step::Next(number, Some(DEADLINE)))?;
-        let asked = |within| step(Step::Next(number, within));
-        let answered = || step(Step::Next(number, Some(DEADLINE)));
-        let done = exchange(&mut front, &mut porter, first[0], number, asked, answered);
-        match done {
-            Ok(None) => {}
-            Ok(Some(Gone::Front)) => return Ok(()),
-            Ok(Some(Gone::Porter)) if supervised => {
-                report(&status, 2, number);
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            Ok(Some(Gone::Porter)) => {
-                report(&status, 4, number);
-                return Ok(());
-            }
-            Err(e) => {
-                report(
-                    &status,
-                    if e.kind() == io::ErrorKind::InvalidData {
-                        1
-                    } else {
-                        2
-                    },
-                    number,
-                );
-                // Impossible length triggers the existing Porter alarm, never dispatch.
-                let _ = porter.write_all(&[0; 4]);
-                return Err(e);
-            }
+        End::Late(number) => report(&status, 3, number),
+        End::Invalid(number) | End::Transport(number) => {
+            let code = if end == End::Invalid(number) { 1 } else { 2 };
+            report(&status, code, number);
+            // Impossible length triggers the existing Porter alarm, never dispatch.
+            use rustix::net::{SendFlags, send};
+            let _ = send(&porter, &[0; 4], SendFlags::DONTWAIT | SendFlags::NOSIGNAL);
         }
-        step(Step::Over)?;
     }
     Err(reject())
 }
@@ -495,6 +647,52 @@ mod tests {
         assert!(!bounded(long(LONGEST_STRING).as_bytes()));
     }
 
+    /// Everything that an account can have, as often and as long as it can be.
+    #[test]
+    fn the_largest_account_gets_through() {
+        use iams_core::{RoleId, TenantId, model};
+        let text = |n| "x".repeat(n);
+        let mut user = model::User::new(TenantId::generate(), text(128), 1);
+        user.password_hash = Some(text(1024));
+        let of_browser = model::KnownDevice {
+            fingerprint: text(128),
+            last_seen: u64::MAX,
+            since: u64::MAX,
+            signature: text(256),
+        };
+        let browsers = vec![of_browser; model::MAX_KNOWN_DEVICES];
+        user.known_devices = browsers.clone();
+        user.confirmed_keys = browsers.clone();
+        user.known_networks = browsers;
+        // An ID may have 1023 bytes, and the longest keys are those of RSA.
+        let passkey = model::Passkey {
+            credential_id: text(1364),
+            public_key: text(1024),
+            name: text(256),
+            sign_count: u32::MAX,
+            synced: true,
+            transports: vec![text(32); 8],
+            created_at: u64::MAX,
+            last_used_at: Some(u64::MAX),
+            counts_from: u64::MAX,
+        };
+        user.mfa.passkeys = vec![passkey; model::MAX_PASSKEYS];
+        user.mfa.recovery_hashes = vec![text(128); 32];
+        let ended = model::EndedSession {
+            id: text(64),
+            at: u64::MAX,
+            until: u64::MAX,
+        };
+        user.ended_sessions = vec![ended; model::MAX_ENDED_SESSIONS];
+        // More than fit into one request to the admin API.
+        let most = crate::app::BODY_LIMIT / 38;
+        user.roles = (0..most).map(|_| RoleId::generate()).collect();
+        user.role_ends = user.roles.iter().map(|&id| (id, u64::MAX)).collect();
+        let user = serde_json::to_vec(&(user,)).unwrap();
+        assert!(schema("update_user", &user));
+        assert!(user.len() < errands::LONGEST_QUESTION / 2);
+    }
+
     #[test]
     fn diagnostics_have_no_free_text() {
         let (send, receiver) = UnixDatagram::pair().unwrap();
@@ -530,50 +728,149 @@ mod tests {
     }
 
     #[test]
-    fn only_an_exchange_that_is_over_in_time_goes_unnoticed() {
-        use std::sync::mpsc::sync_channel;
-        let (short, long) = (Duration::from_millis(100), Duration::from_secs(60));
-        let run = |steps: Vec<(Step, Duration)>| {
-            let (send, receive) = sync_channel(0);
-            let mut late = None;
-            std::thread::scope(|all| {
-                all.spawn(move || {
-                    for (step, then) in steps {
-                        if send.send(step).is_err() {
-                            return;
-                        }
-                        std::thread::sleep(then);
-                    }
-                });
-                watch(&receive, |number| late = Some(number));
-                drop(receive);
-            });
-            late
+    fn only_what_is_over_in_time_goes_unnoticed() {
+        let (short, long) = (Duration::from_millis(150), Duration::from_secs(60));
+        // Some time for a slow machine, and then what is late, if anything is.
+        let late = |what: &(dyn Fn(&UnderWay) + Sync)| {
+            let under_way = Arc::new(UnderWay::new(9, short));
+            let (send, late) = std::sync::mpsc::channel();
+            let all = under_way.clone();
+            std::thread::spawn(move || send.send(all.late()));
+            what(&under_way);
+            late.recv_timeout(4 * short).ok()
         };
-        let now = Duration::ZERO;
-        // No question for a long time, one that is over soon, and one without a limit.
-        let fine = vec![
-            (Step::Over, 2 * short),
-            (Step::Next(1, Some(long)), now),
-            (Step::Next(1, None), 2 * short),
-            (Step::Next(1, Some(long)), now),
-            (Step::Over, 2 * short),
-        ];
-        assert_eq!(run(fine), None);
-        for before in [vec![], vec![(Step::Next(7, None), now)]] {
-            let mut steps = before;
-            steps.push((Step::Next(7, Some(short)), 5 * short));
-            assert_eq!(run(steps), Some(7));
+        let pause = || std::thread::sleep(short / 3);
+        // One that takes long, but may, and one that comes in time. Then nothing for a while.
+        let fine = |all: &UnderWay| {
+            all.is_coming();
+            all.is_open(0, None);
+            all.is_coming();
+            pause();
+            all.is_open(1, Some(short));
+            pause();
+            all.is_answered();
+            assert!(all.is_for(1));
+            pause();
+            all.is_over();
+        };
+        assert_eq!(late(&fine), None);
+        // The question doesn't end, there is no answer, or that doesn't end.
+        assert_eq!(late(&|all| all.is_coming()), Some(End::Late(0)));
+        let asked = |all: &UnderWay| {
+            fine(all);
+            all.is_open(2, Some(long));
+            all.is_open(3, Some(short));
+        };
+        assert_eq!(late(&asked), Some(End::Late(3)));
+        let answered = |all: &UnderWay| {
+            all.is_open(0, Some(long));
+            all.is_open(1, Some(long));
+            all.is_answered();
+            assert!(all.is_for(1));
+        };
+        assert_eq!(late(&answered), Some(End::Late(1)));
+    }
+
+    /// A long one is on its way to a slow reader. That says nothing about the Porter.
+    #[test]
+    fn the_time_that_another_answer_takes_does_not_count() {
+        let all = UnderWay::new(9, Duration::from_secs(60));
+        all.is_open(0, Some(Duration::from_secs(9)));
+        all.is_open(1, Some(Duration::from_secs(30)));
+        all.is_open(2, None);
+        let before = all.now.lock().due().unwrap();
+        assert_eq!(before.1, 0);
+        all.is_answered();
+        assert!(all.is_for(1));
+        // Only this one counts now.
+        assert_eq!(all.now.lock().due().unwrap().1, 1);
+        let took = Duration::from_millis(50);
+        std::thread::sleep(took);
+        all.is_over();
+        let after = all.now.lock().due().unwrap();
+        assert!(after.1 == 0 && after.0 >= before.0 + took);
+        assert_eq!(all.now.lock().open[&2], None);
+    }
+
+    /// What the front hears if the Porter says this after so many questions, and how it ends.
+    fn answered(asked: u64, said: &[u8]) -> (Vec<u8>, End, UnderWay) {
+        let under_way = UnderWay::new(9, DEADLINE);
+        (0..asked).for_each(|number| under_way.is_open(number, None));
+        let mut heard = Vec::new();
+        let end = answers(io::Cursor::new(said), &mut heard, &under_way);
+        (heard, end, under_way)
+    }
+
+    /// What the Porter hears if the front says this, and how it ends.
+    fn asked(said: &[u8]) -> (Vec<u8>, End, UnderWay) {
+        let under_way = UnderWay::new(9, DEADLINE);
+        let mut heard = Vec::new();
+        let end = questions(io::Cursor::new(said), &mut heard, &under_way);
+        (heard, end, under_way)
+    }
+
+    fn message(number: u64, body: &[u8]) -> Vec<u8> {
+        errands::frame(number, &[body]).unwrap().to_vec()
+    }
+
+    #[test]
+    fn whoever_ends_in_the_middle_has_said_nothing_wrong() {
+        let question = message(0, b"\x04pingnull");
+        let answer = message(0, b"{\"Ok\":null}");
+        let (heard, end, all) = asked(&question);
+        assert_eq!((heard, end), (question.clone(), End::Front));
+        assert_eq!(all.now.lock().oldest(), 0);
+        let (heard, end, all) = answered(1, &answer);
+        assert_eq!((heard, end), (answer.clone(), End::Porter));
+        assert_eq!(all.now.lock().oldest(), 1);
+        for some in 0..answer.len() {
+            assert_eq!(answered(1, &answer[..some]).1, End::Porter);
+        }
+        // They can't be written to any more.
+        let all = UnderWay::new(9, DEADLINE);
+        let end = questions(io::Cursor::new(&question), HungUp, &all);
+        assert_eq!(end, End::Porter);
+        let end = answers(io::Cursor::new(&answer), HungUp, &all);
+        assert_eq!(end, End::Front);
+    }
+
+    #[test]
+    fn answers_come_in_any_order_but_once_and_only_if_asked_for() {
+        let of = |number| message(number, b"{\"Ok\":null}");
+        let (heard, end, _) = answered(3, &[of(2), of(0), of(1)].concat());
+        assert_eq!((heard, end), ([of(2), of(0), of(1)].concat(), End::Porter));
+        for (asked, second, first_open) in [(3, 2, 0), (3, 3, 0), (3, 7, 0), (1, 1, 1), (1, 2, 1)] {
+            let first = asked - 1;
+            let (heard, end, _) = answered(asked, &[of(first), of(second)].concat());
+            assert_eq!((heard, end), (of(first), End::Invalid(first_open)));
+        }
+        let mut impossible = vec![7, 0, 0, 0];
+        assert_eq!(answered(1, &impossible).1, End::Invalid(0));
+        let too_long = errands::LONGEST_ANSWER as u32 + 1;
+        impossible = too_long.to_le_bytes().to_vec();
+        assert_eq!(answered(1, &impossible).1, End::Invalid(0));
+    }
+
+    /// It gets here in several pieces.
+    #[test]
+    fn long_answers_stay_what_they_are() {
+        for len in [
+            0,
+            1,
+            BLOCK - BEFORE - 1,
+            BLOCK - BEFORE,
+            BLOCK - BEFORE + 1,
+            3 * BLOCK,
+        ] {
+            let body: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let both = [message(1, &body), message(0, b"null")].concat();
+            let (heard, end, _) = answered(2, &both);
+            assert!(heard == both && end == End::Porter, "{len}");
         }
     }
 
-    /// Reads what it has, and can't be written to.
-    struct HungUp(io::Cursor<Vec<u8>>);
-    impl Read for HungUp {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
-        }
-    }
+    /// Everything that is written to it is refused.
+    struct HungUp;
     impl Write for HungUp {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
             Err(io::ErrorKind::BrokenPipe.into())
@@ -584,79 +881,24 @@ mod tests {
     }
 
     #[test]
-    fn whoever_ends_in_the_middle_has_said_nothing_wrong() {
-        let question = errands::frame(0, &[b"\x04pingnull"]).unwrap();
-        let answer = errands::frame(0, &[b"{\"Ok\":null}"]).unwrap();
-        let run = |porter: &mut dyn ReadWrite, front_is_there: bool| {
-            let rest = io::Cursor::new(question[1..].to_vec());
-            let (mut there, mut gone) = (Both(rest.clone(), Vec::new()), HungUp(rest));
-            let front: &mut dyn ReadWrite = match front_is_there {
-                true => &mut there,
-                false => &mut gone,
-            };
-            exchange(
-                &mut &mut *front,
-                &mut &mut *porter,
-                question[0],
-                0,
-                |_| Ok(()),
-                || Ok(()),
-            )
-        };
-        let porter = |answer: &[u8]| Both(io::Cursor::new(answer.to_vec()), Vec::new());
-        assert_eq!(run(&mut porter(&answer), true).unwrap(), None);
-        let done = run(&mut porter(&answer), false);
-        assert_eq!(done.unwrap(), Some(Gone::Front));
-        for some in [0, answer.len() - 1] {
-            let done = run(&mut porter(&answer[..some]), true);
-            assert_eq!(done.unwrap(), Some(Gone::Porter));
-        }
-        let done = run(&mut HungUp(io::Cursor::new(answer.to_vec())), true);
-        assert_eq!(done.unwrap(), Some(Gone::Porter));
-        // An answer to another question is not nothing, though.
-        let other = errands::frame(1, &[b"null"]).unwrap();
-        assert!(run(&mut porter(&other), true).is_err());
-    }
-
-    /// One side of a connection: what comes from there, and what has been sent.
-    struct Both(io::Cursor<Vec<u8>>, Vec<u8>);
-    impl Read for Both {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
-        }
-    }
-    impl Write for Both {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.1.write(bytes)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    trait ReadWrite: Read + Write {}
-    impl<T: Read + Write> ReadWrite for T {}
-
-    #[test]
     fn no_forward_on_invalid_input() {
-        for bytes in [
-            vec![255; 4],
-            vec![20, 0, 0, 0],
-            errands::frame(1, &[b"\x04pingnull"]).unwrap().to_vec(),
-            errands::frame(0, &[b"\x04ping[]"]).unwrap().to_vec(),
+        let first = message(0, b"\x04pingnull");
+        for (bad, transport) in [
+            (vec![255; 4], false),
+            (vec![20, 0, 0, 0], true),
+            (message(0, b"\x04pingnull"), false),
+            (message(2, b"\x04pingnull"), false),
+            (message(1, b"\x04ping[]"), false),
+            (message(1, b"\x04pingnull")[..15].to_vec(), true),
         ] {
-            let mut out = io::Cursor::new(Vec::new());
-            assert!(
-                exchange(
-                    &mut io::Cursor::new(bytes[1..].to_vec()),
-                    &mut out,
-                    bytes[0],
-                    0,
-                    |_| panic!("asked the Porter"),
-                    || Ok(())
-                )
-                .is_err()
-            );
-            assert!(out.into_inner().is_empty());
+            let (heard, end, _) = asked(&[first.clone(), bad].concat());
+            assert_eq!(heard, first);
+            let expected = if transport {
+                End::Transport(1)
+            } else {
+                End::Invalid(1)
+            };
+            assert_eq!(end, expected);
         }
     }
 }

@@ -48,7 +48,7 @@ pub(crate) const LONGEST_QUESTION: usize = 1024 * 1024;
 /// All accounts of a large organisation.
 pub(crate) const LONGEST_ANSWER: usize = 1024 * 1024 * 1024;
 /// Questions that the porter works on at the same time. More have to wait.
-const AT_ONCE: usize = 1024;
+pub(crate) const AT_ONCE: usize = 1024;
 /// Shorter than any message can be.
 pub(crate) const HEAD: usize = 8;
 
@@ -107,8 +107,10 @@ async fn write_all(
 // The server's side
 // ---------------------------------------------------------------------------
 
-/// Questions at the same time, if a scanner looks at one after the other.
-const SCREENED: usize = 32;
+/// Questions at the same time, if they go through a scanner.
+pub const SCREENED: usize = 256;
+/// The same, if a restricted porter takes one after the other.
+pub const ONE_BY_ONE: usize = 32;
 /// As many more may be alerts. Whoever keeps the server busy must not keep people from
 /// hearing of it.
 const SCREENED_ALERTS: usize = 256;
@@ -130,6 +132,8 @@ struct Inner {
     next: Mutex<u64>,
     /// If there is a scanner: places for questions, and for alerts.
     room: Option<[Arc<Semaphore>; 2]>,
+    /// How many there are for questions.
+    at_once: Option<usize>,
     peak: AtomicUsize,
     full: AtomicU64,
 }
@@ -138,14 +142,15 @@ impl Client {
     /// Use a connection. If it breaks, `lost` hears why. Call it on the async
     /// runtime.
     pub fn new(line: UnixStream, lost: impl FnOnce(String) + Send + 'static) -> Self {
-        Self::with_screening(line, false, lost)
+        Self::with_screening(line, None, lost)
     }
 
     /// For an inherited connection to a scanner, bound outstanding requests
-    /// and enforce sequencing on the remote relay as well.
+    /// (to [`SCREENED`] or [`ONE_BY_ONE`]) and enforce sequencing on the remote
+    /// relay as well.
     pub fn with_screening(
         line: UnixStream,
-        screened: bool,
+        at_once: Option<usize>,
         lost: impl FnOnce(String) + Send + 'static,
     ) -> Self {
         let (from, to) = line.into_split();
@@ -180,7 +185,8 @@ impl Client {
             questions,
             waiting,
             next: Mutex::new(0),
-            room: screened.then(|| [SCREENED, SCREENED_ALERTS].map(|n| Semaphore::new(n).into())),
+            room: at_once.map(|n| [n, SCREENED_ALERTS].map(|n| Semaphore::new(n).into())),
+            at_once,
             peak: AtomicUsize::new(0),
             full: AtomicU64::new(0),
         }))
@@ -281,6 +287,11 @@ impl Client {
 
     pub(crate) fn screened(&self) -> bool {
         self.0.room.is_some()
+    }
+
+    /// How many questions there can be at the same time, if there is a scanner.
+    pub(crate) fn at_once(&self) -> Option<usize> {
+        self.0.at_once
     }
 
     /// Have something done for a server on another machine: `question` is what it sent,
@@ -785,16 +796,16 @@ mod tests {
     #[tokio::test]
     async fn screening_has_bounded_admission_even_after_cancellation() {
         let (line, _other) = UnixStream::pair().unwrap();
-        let client = Client::with_screening(line, true, |_| {});
-        for _ in 0..32 {
+        let client = Client::with_screening(line, Some(SCREENED), |_| {});
+        for _ in 0..SCREENED {
             drop(client.ask("ping", &()).unwrap());
         }
         assert_eq!(
             client.ask("ping", &()).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        assert_eq!(*client.0.next.lock(), 32);
-        assert_eq!(client.scan_pressure(), Some((32, 32, 1)));
+        assert_eq!(*client.0.next.lock(), SCREENED as u64);
+        assert_eq!(client.scan_pressure(), Some((SCREENED, SCREENED, 1)));
     }
 
     fn an_alert() -> Alert {
@@ -829,7 +840,7 @@ mod tests {
     #[tokio::test]
     async fn a_question_waits_for_a_place_and_an_alert_has_one() {
         let (line, mut other) = UnixStream::pair().unwrap();
-        let client = Client::with_screening(line, true, |_| {});
+        let client = Client::with_screening(line, Some(SCREENED), |_| {});
         for _ in 0..SCREENED {
             drop(client.ask("ping", &()).unwrap());
         }
@@ -852,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn nobody_waits_for_a_place_for_ever() {
         let (line, other) = UnixStream::pair().unwrap();
-        let client = Client::with_screening(line, true, |_| {});
+        let client = Client::with_screening(line, Some(SCREENED), |_| {});
         for _ in 0..SCREENED {
             drop(client.ask("ping", &()).unwrap());
         }
@@ -873,7 +884,7 @@ mod tests {
     #[tokio::test]
     async fn what_the_scanner_refuses_is_an_error_for_one_request() {
         let (line, mut other) = UnixStream::pair().unwrap();
-        let client = Client::with_screening(line, true, |_| {});
+        let client = Client::with_screening(line, Some(SCREENED), |_| {});
         let asks = async {
             let refused = client.client(&"x".repeat(600 * 1024)).await;
             assert!(matches!(refused, Err(StoreError::Backend(_))));

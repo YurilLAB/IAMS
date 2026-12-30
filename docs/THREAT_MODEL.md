@@ -3,16 +3,20 @@
 This document lists what IAMS defends against, how, and what it currently does
 **not** defend against. It should be updated with every security-relevant change.
 
-## Experimental boundaries
+## The filter in front of the porter
 
 The optional Linux scanner can see sensitive IPC bytes. It has the keeper's
 restricted system-call profile, no key material and no authority. A compromised
 scanner can drop or substitute requests or answers. The Porter must still check
-signed records, time, destinations and alarms. Filtering serializes traffic.
-A malformed frame stops the service, because only a compromised server can send
-one: whatever strangers type is checked before it is sent and fails their own
-request only. Existing direct authority calls,
+signed records, time, destinations and alarms. Requests pass one after the other and
+answers in any order, so whoever waits for a slow one holds up nobody else.
+A malformed frame, or an answer that nobody has asked for, stops the service. Only a
+compromised server or porter can send one: whatever strangers type is checked before it is sent
+and fails their own request only. The same happens if an answer takes 30 seconds; the database
+gives up long before that. Existing direct authority calls,
 CLI access and background jobs are outside the filter.
+
+## Experimental boundaries
 
 The [quorum experiment](QUORUM.md) assumes an honest provisioner and trusted
 ordering and signing. Independent Ed25519 approvals do not split the deployment

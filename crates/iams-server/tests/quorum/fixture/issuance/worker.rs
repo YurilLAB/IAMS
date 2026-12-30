@@ -200,7 +200,11 @@ pub(super) async fn evidence(
     assert!(status.epoch == 1 && status.lease_current && status.accepted == 0);
     app.set_nonblocking(true).unwrap();
     let line = tokio::net::UnixStream::from_std(app).unwrap();
-    let client = iams_server::errands::Client::with_screening(line, true, |_| {});
+    let client = iams_server::errands::Client::with_screening(
+        line,
+        Some(iams_server::errands::ONE_BY_ONE),
+        |_| {},
+    );
     let client = if split {
         super::super::ordering::through_back(client).await
     } else {

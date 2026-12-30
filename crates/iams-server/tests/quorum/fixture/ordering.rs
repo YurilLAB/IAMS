@@ -111,7 +111,11 @@ impl Executor for Endpoint {
 /// The same mutually pinned TLS transport and back relay used after
 /// session admission. Session startup is covered by the isolation test.
 pub(super) async fn through_back(client: errands::Client) -> errands::Client {
-    errands::Client::with_screening(through_back_socket(client).await, true, |_| {})
+    errands::Client::with_screening(
+        through_back_socket(client).await,
+        Some(errands::ONE_BY_ONE),
+        |_| {},
+    )
 }
 
 pub(super) async fn through_back_socket(client: errands::Client) -> tokio::net::UnixStream {
@@ -164,7 +168,7 @@ pub(super) async fn channel(
         line.set_nonblocking(true).unwrap();
         tokio::net::UnixStream::from_std(line).unwrap()
     };
-    let client = errands::Client::with_screening(socket(front), true, |_| {});
+    let client = errands::Client::with_screening(socket(front), Some(errands::ONE_BY_ONE), |_| {});
     let client = if split {
         through_back(client).await
     } else {

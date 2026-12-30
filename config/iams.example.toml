@@ -25,8 +25,8 @@ data_dir = "./data"
 # which can keep it encrypted with a TPM chip. See deploy/iams.service.
 # master_key = "credential"
 
-# Optional experimental Linux filter on the local or back service.
-# Requires process isolation. See docs/QUORUM.md before testing.
+# One more process that looks at everything the server asks the porter for. Needs
+# Linux and process isolation. See "A filter in front of the porter" in the README.
 # scan_errands = true
 # This general server refuses keeper_quorum = true. The supervised Linux
 # grant service has its own strict profile in iams.grants.example.toml and

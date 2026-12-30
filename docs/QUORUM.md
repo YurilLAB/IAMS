@@ -163,9 +163,9 @@ five readiness proofs and separate ordering and signing services. The
 independent launcher starts the profile. An HTTP operator or a file edit
 alone cannot authorize it. Ordinary server validation rejects
 `server.keeper_quorum = true`. A five-key list still performs the existing
-operator-approved peer admission only. The scanner can be tried independently by
-the service administrator in a disposable Linux environment. Add these keys to
-the existing server section on the local service or the back machine.
+operator-approved peer admission only. The scanner doesn't depend on approvals and is no
+experiment any more: see [A filter in front of the porter](../README.md#a-filter-in-front-of-the-porter).
+Add these keys to the existing server section on the local service or the back machine.
 
 ```toml
 [server]
@@ -200,12 +200,15 @@ keeper_quorum = false
    the same check first, so something that the filter would refuse fails that
    one request and not the service. A front machine that sends such a frame
    loses its connection and raises an alarm. Test large accounts and
-   provisioning jobs before evaluating compatibility. One request is in flight
-   across the filter at a time. There are up to 32 pending client requests and
-   16 concurrent split relay tasks. Further requests wait up to 10 seconds for
+   provisioning jobs before evaluating compatibility. In the ordinary service,
+   requests pass one after the other and answers in any order. There are up to
+   256 pending client requests and 128 concurrent split relay tasks. The supervised
+   grant and OIDC services keep one request in flight at a time, 32 pending
+   ones and 16 relay tasks. Further requests wait up to 10 seconds for
    a place and are then refused. Alerts and mail have 256 places of their own.
-   The 30 second deadline starts with the first byte at the filter and again
-   with the first byte of the answer. The store check at startup and the
+   There are 30 seconds for a request to arrive in full at the filter, for the
+   answer to begin and for the answer to arrive in full. Time in which the filter
+   passes on another answer doesn't count. The store check at startup and the
    deletion of expired records have no deadline, and draining mail at shutdown
    has its own time in addition. Waiting in the client queue adds latency.
    Socket buffers and the existing response limits still matter. The scanner checks redirect
@@ -708,6 +711,8 @@ slow and recovering voters. The separate file-store control follows.
 
 Revision `60af8c1ab71e8b691812f881395466c3c21e877a`, Rust 1.101.0 test
 profile with debug symbols disabled, x86-64 Linux 6.18.64, 4 CPU cores and
+It was measured when the scanner still let one request through at a time.
+
 16 GiB available. Run alone with the file store, loopback HTTP and disposable
 accounts. Each mode ran 24 sequential cycles. Each cycle performed PKCE sign-in,
 one refresh, one administrator grant and an untimed removal. The scanner was
