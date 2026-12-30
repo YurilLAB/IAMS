@@ -8,28 +8,71 @@ directory and a tamper-evident audit trail, built in Rust by
 company can build its sign-in, access control and audit story on, rather than
 another kitchen-sink IdP with every legacy protocol switched on.
 
-> **Status: v0.2 foundation.** The protocol and security core is implemented,
-> attack-tested and runs on PostgreSQL (multi-instance) or a single-node file
-> store. There is no admin web UI yet and it has not had an external security
-> review. See [the roadmap](docs/ROADMAP.md) before running it for anything important.
+> **Status: version 0.3, before 1.0.** Sign-in, administration (also in the browser), the audit log
+> and recovery are there, attack-tested, and run on PostgreSQL with several instances or on a single
+> machine with files. There is no SAML, and nobody outside the project has reviewed its security yet.
+> Read [the roadmap](docs/ROADMAP.md) and [what IAMS doesn't defend against](docs/THREAT_MODEL.md)
+> before you run it for anything important.
 
-### Experimental keeper approvals
+## Contents
 
-**Three-of-five approval is experimental.** The separate [Linux grant
-profile](config/iams.grants.example.toml) requires a trusted launcher and
-independent ordering and signing. It enforces one exact role assignment.
-It cannot run the ordinary server. General server configurations still
-reject `server.keeper_quorum = true`. Check the local configuration with
-`iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md)
-for the supervised service and the isolated PostgreSQL tests of session
-revocation and [OIDC login, refresh and family termination](docs/QUORUM-OIDC.md).
-The [issuer profile](config/iams.issuer.example.toml) covers a separate
-supervised loopback listener with one pre-enrolled TOTP account and one
-confidential client. It needs a live orderer and signer, two screened
-Porters and a private credential verifier. [Test with disposable keys](docs/QUORUM-OIDC.md#supervised-http-listener).
-A configuration check alone cannot establish that the workers are online.
-A trusted monitor can [verify fresh status and export redacted Prometheus
-samples](docs/QUORUM.md#monitor-a-supervised-service) for either profile.
+- **[What you get](#what-you-get)**
+- **[Security design in one screen](#security-design-in-one-screen)**
+- **[Quick start](#quick-start)**
+  - [With PostgreSQL](#postgresql)
+- **[People and how they sign in](#people-and-how-they-sign-in)**
+  - [Passkeys](#passkeys)
+  - [Security alerts by e-mail](#security-alerts-by-e-mail)
+  - [Invite people](#invite-people)
+  - [Let another system say who works there](#let-another-system-say-who-works-there)
+- **[Attacks and passwords](#attacks-and-passwords)**
+  - [When somebody attacks](#when-somebody-attacks): [Decoys](#decoys) · [After a break-in](#after-a-break-in) · [Which command after a break-in](#which-command-after-a-break-in) · [When somebody uses a copy of the keys](#when-somebody-uses-a-copy-of-the-keys) · [Approve the key keepers that share a database](#approve-the-key-keepers-that-share-a-database) · [Take back what an intruder has left](#take-back-what-an-intruder-has-left) · [After an alarm, nobody new gets in](#after-an-alarm-nobody-new-gets-in)
+  - [Refuse leaked passwords](#refuse-leaked-passwords)
+  - [Who gets to see a password](#who-gets-to-see-a-password)
+- **[Administrators, rules and accounts](#administrators-rules-and-accounts)**
+  - [Keep the parts of IAMS apart](#keep-the-parts-of-iams-apart)
+  - [Make stolen administrator sign-ins useless](#make-stolen-administrator-sign-ins-useless)
+  - [Administrator console](#administrator-console)
+  - [Two administrators for what opens doors](#two-administrators-for-what-opens-doors)
+  - [Commands that need somebody's approval](#commands-that-need-the-approval-of-somebody-elsewhere)
+  - [Administrators for some hours](#administrators-for-some-hours)
+  - [Rules: who, when, from where and how](#rules-who-when-from-where-and-how)
+  - [Accounts that nobody uses](#accounts-that-nobody-uses)
+- **[Keep an eye on it](#keep-an-eye-on-it)**
+  - [Find secrets before somebody else does](#find-secrets-before-somebody-else-does)
+  - [Let a monitoring system watch](#let-a-monitoring-system-watch)
+  - [Notice when somebody cuts off the audit log](#notice-when-somebody-cuts-off-the-audit-log)
+  - [Keep the audit log where an intruder can't reach it](#keep-the-audit-log-where-an-intruder-cant-reach-it)
+- **[Run it safely](#run-it-safely)**
+  - [Limit what a break-in gets](#limit-what-a-break-in-gets): [A filter in front of the porter](#a-filter-in-front-of-the-porter) · [What undoes part of it](#what-undoes-part-of-it) · [Give the internet a machine of its own](#give-the-internet-a-machine-of-its-own) · [If somebody had a whole machine](#if-somebody-had-a-whole-machine) · [As a service or in a container](#as-a-service-or-in-a-container) · [Commands on the server](#commands-on-the-server) · [Older systems and small machines](#older-systems-and-small-machines) · [Many connections](#many-connections) · [A database role with few rights](#a-database-role-with-few-rights) · [Keep the master key in the TPM chip](#keep-the-master-key-in-the-tpm-chip) · [Replace the key for tokens](#replace-the-key-for-tokens) · [Get the master key from a KMS, an HSM or a vault](#get-the-master-key-from-a-kms-an-hsm-or-a-vault) · [Keep the key for tokens in an HSM](#keep-the-key-for-tokens-in-an-hsm)
+  - [Back up, and go on after losing everything](#back-up-and-go-on-after-losing-everything): [Go on from a backup](#go-on-from-a-backup) · [A new master key, if somebody was root](#a-new-master-key-if-somebody-was-root) · [If you have copies, but no backup](#if-you-have-copies-but-no-backup)
+  - [Upgrading from v0.2](#upgrading-from-v02)
+- **[Applications](#applications)**
+  - [Connect an application](#connect-an-application)
+  - [Give applications a key instead of a secret](#give-applications-a-key-instead-of-a-secret)
+  - [Keep applications in their own networks](#keep-applications-in-their-own-networks)
+  - [Programs on people's own computers](#programs-on-peoples-own-computers)
+  - [Sign in once for all applications](#sign-in-once-for-all-applications)
+  - [Sign out of all applications](#sign-out-of-all-applications)
+  - [Tell applications when somebody is signed out](#tell-applications-when-somebody-is-signed-out)
+- **[APIs and commands](#apis-and-commands)**
+  - [Admin API](#admin-api-adminv1)
+  - [Account API](#account-api-accountv1-needs-the-iamsaccount-scope)
+  - [Commands (`iams …`)](#cli)
+- **[Documentation](#documentation)** · [Experimental keeper approvals](#experimental-keeper-approvals) · [Project layout](#project-layout) · [Testing](#testing) · [Contributing and security](#contributing-and-security) · [Licence](#licence)
+
+## Documentation
+
+| If you want to | Read |
+| --- | --- |
+| know how IAMS is built, and why | [Architecture](docs/ARCHITECTURE.md) |
+| know what it defends against, and what it doesn't | [Threat model](docs/THREAT_MODEL.md) |
+| see what is done, and what comes next | [Roadmap](docs/ROADMAP.md) |
+| see every setting, with an explanation | [Example configuration](config/iams.example.toml), and [that of a collector](config/collector.example.toml) for audit logs |
+| run it as a service, in a container, or with alerts | [systemd units, a container file and Prometheus rules](deploy) |
+| report a security problem | [Security policy](SECURITY.md) |
+| change something | [Contributing](CONTRIBUTING.md), [how a change is tested](docs/CI.md), and [fuzzing](fuzz/README.md) |
+| follow the experiment with several key keepers | [Decisions and how to run it](docs/QUORUM.md), [signing in with it](docs/QUORUM-OIDC.md), and [how long it takes](docs/QUORUM-TIMINGS.md) |
 
 ## What you get
 
@@ -52,6 +95,7 @@ samples](docs/QUORUM.md#monitor-a-supervised-service) for either profile.
 | **Audit** | HMAC-SHA256 **hash-chained audit log**; the server refuses to start if the chain has been tampered with, and tells the database, the security contacts and the system's log where it ends, so that nobody can **cut off the last records unnoticed**. A **collector on another machine** keeps every record where not even root on the server can change it, encrypted, with receipts that anybody can check |
 | **Storage** | **PostgreSQL** (atomic single-use redemption, optimistic concurrency, row-locked counters, automatic migrations) or an all-or-nothing JSON snapshot for single-node setups; both pass the same conformance suite. Several instances with one database notice attacks, count requests and remember disabled accounts **as one** |
 | **Isolation** | On Linux, IAMS is **three processes**, and the one that faces the internet can have **a machine of its own**. The one that faces the internet can't start programs, open files or make connections, and knows no passwords. The keys and the audit log are held by a second one that signs only ordinary, short-lived tokens. A third one has the store, sends mail and makes every connection, and goes by rules of its own. The administrator console, if there is one, comes from a fourth. Works on kernels back to 4.15, with a TPM chip, a KMS or an HSM for the master key if there is one, and an HSM for the key that signs tokens. Hardened systemd unit and container file included |
+| **Going on after a loss** | [Encrypted backups](#back-up-and-go-on-after-losing-everything) that the machine itself can't open, a way to go on from them with a new master key, and a command that [lists and undoes](#take-back-what-an-intruder-has-left) what was changed since a break-in. What gives power away on the command line can take the [approval of people on other computers](#commands-that-need-the-approval-of-somebody-elsewhere) |
 | **Operations** | One static binary, TOML config with strict validation, per-client **rate limiting**, trusted-proxy handling, `/healthz` + `/readyz`, **Prometheus metrics** with alert rules, `iams` CLI for hashing secrets, rotating keys and verifying the audit log |
 
 Deliberately **not** supported: implicit and password grants, `plain` PKCE,
@@ -182,6 +226,10 @@ numbered, and each says every minute what its last one was. `iams_instances` amo
 
 If messages don't get through, each of them defends itself. Their clocks should agree to
 a few seconds, as for codes of authenticator apps.
+
+## People and how they sign in
+
+How people get an account, sign in, and hear about it when somebody else does.
 
 ### Passkeys
 
@@ -363,6 +411,10 @@ real services yet, so begin with a few people, and please tell us what doesn't w
 
 What it does is in the audit log as `provisioning.user_created`, `.user_changed`, `.user_disabled`,
 `.user_enabled` and `.user_removed`.
+
+## Attacks and passwords
+
+What IAMS does by itself, what you can do, and what happens to passwords.
 
 ### When somebody attacks
 
@@ -811,6 +863,10 @@ stay there or get anywhere else:
   they are replaced every ten minutes while the key is in use. OpenSSH does the same. It costs about a hundredth of
   a millisecond for each use. Root can still get at them.
 
+## Administrators, rules and accounts
+
+What administrators can do, what takes two of them, and who gets in when.
+
 ### Keep the parts of IAMS apart
 
 Whoever takes over an account should get as little as possible with it.
@@ -1204,6 +1260,10 @@ Good to know:
   out, and go on raising the alarm. To have one look alive, create it with
   `"for_emergencies": true`.
 
+## Keep an eye on it
+
+Notice what goes wrong, also when somebody would rather that you don't.
+
 ### Find secrets before somebody else does
 
 Those who get into a network look for API keys, tokens and passwords in scripts,
@@ -1414,6 +1474,10 @@ Good to know:
   With the old name, the collector says that the log was changed if records are missing in it. The same goes for a copy of
   the data folder, except that it still has the old key.
 - Every instance sends its own audit log, and a collector takes those of several installations.
+
+## Run it safely
+
+Processes and machines of their own, keys, backups and updates.
 
 ### Limit what a break-in gets
 
@@ -2310,6 +2374,12 @@ off people who were there only yesterday.
 82. With PostgreSQL and one instance, set [`only_instance = true`](#when-somebody-uses-a-copy-of-the-keys) under `[storage]`.
 83. [Keeper membership](#approve-the-key-keepers-that-share-a-database) is optional. Existing deployments
     keep their current behaviour until configured. Never mix enrolled and unenrolled backends.
+84. **Former keys for tokens end.** The first start deletes the secret half of each, and trusts the public half for another
+    week. After that, nothing counts that was signed with one of them. See [how to replace the key](#replace-the-key-for-tokens).
+
+## Applications
+
+How applications sign people in, and out again.
 
 ### Connect an application
 
@@ -2519,6 +2589,10 @@ curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/backchannel-logo
 - **Not told** are applications when you sign everybody out with `sign_ins_since`. Then end the
   sessions of each application yourself, too.
 
+## APIs and commands
+
+For programs of your own, and for the command line.
+
 ### Admin API (`/admin/v1`)
 
 Every call needs the area's scope in the token **and** the permission.
@@ -2650,7 +2724,34 @@ iams check-hardware                  what this machine can do, and the password 
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files
 iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
 iams sign-records     -c iams.toml   show what is in the store without a signature, and what is missing (--accept: sign and create it)
+iams keeper-key       FILE           an identity for the key keeper of this instance, if several share a database
 ```
+
+Only for the [experiment with several key keepers](#experimental-keeper-approvals):
+
+```text
+iams quorum-status    -c iams.toml   what this machine could do for it
+iams quorum-key       FILE --purpose PURPOSE   a key for the service that puts things in order, or one that signs
+iams quorum-journal   JOURNAL        shorten the journal of a stopped voter, or repair one after a crash
+```
+
+## Experimental keeper approvals
+
+**Three-of-five approval is experimental.** The separate [Linux grant
+profile](config/iams.grants.example.toml) requires a trusted launcher and
+independent ordering and signing. It enforces one exact role assignment.
+It cannot run the ordinary server. General server configurations still
+reject `server.keeper_quorum = true`. Check the local configuration with
+`iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md)
+for the supervised service and the isolated PostgreSQL tests of session
+revocation and [OIDC login, refresh and family termination](docs/QUORUM-OIDC.md).
+The [issuer profile](config/iams.issuer.example.toml) covers a separate
+supervised loopback listener with one pre-enrolled TOTP account and one
+confidential client. It needs a live orderer and signer, two screened
+Porters and a private credential verifier. [Test with disposable keys](docs/QUORUM-OIDC.md#supervised-http-listener).
+A configuration check alone cannot establish that the workers are online.
+A trusted monitor can [verify fresh status and export redacted Prometheus
+samples](docs/QUORUM.md#monitor-a-supervised-service) for either profile.
 
 ## Project layout
 

@@ -32,7 +32,7 @@ property ships with a test proving it.
   neither the password nor its hash.
 - **v0.3, new passwords**: encrypted for the key keeper as well, which applies the
   rules for them and is the only one that can make a hash for somebody's account.
-- **v0.3, so far**: passkeys (passwordless and as a second factor; offered or
+- **v0.3, passkeys and alerts**: passkeys (passwordless and as a second factor; offered or
   required; no downgrade to TOTP; one-tap sign-in on phones and by QR code),
   breached-password screening online or from a local copy, security alerts by
   e-mail with a "This wasn't me" page, and a segmented admin API (one area per
@@ -99,7 +99,11 @@ property ships with a test proving it.
   recovery keys and whatever the configuration file adds. If somebody gets around that, it shows.
 - **v0.3, a stolen master key gives itself away**: whatever IAMS makes has a mark that takes a key from the memory of a running
   instance. Accounts, tokens and links that were made with a copy of the keys count for nothing, and are an alarm.
-- **Keeper identities and operator approval** for shared PostgreSQL deployments. Each keeper can
+- **v0.3, a filter in front of the porter**, if you like: a process without keys and settings that lets only
+  what IAMS itself would say get to the store and to mail.
+- **v0.3, keys that are harder to copy**: covered in memory while nobody uses them, former keys for tokens
+  that end after a week, and an identity of the key keeper that a TPM chip can encrypt.
+- **v0.3, keeper identities and operator approval** for shared PostgreSQL deployments. Each keeper can
   sign messages independently. Operators approve changes to the list on each instance.
 
 ## Next, in this order
