@@ -674,9 +674,14 @@ impl Running {
 }
 
 fn send_signal(name: &str, pid: u32) {
+    assert!(signal_if_there(name, pid));
+}
+
+/// Whether there is such a process.
+fn signal_if_there(name: &str, pid: u32) -> bool {
     let pid = pid.to_string();
-    let sent = Command::new("kill").args([name, &pid]).status().unwrap();
-    assert!(sent.success());
+    let sent = Command::new("kill").args([name, &pid]).status();
+    sent.unwrap().success()
 }
 
 /// How long this process has worked, in hundredths of a second.
@@ -6580,7 +6585,8 @@ fn a_request_that_gets_nowhere_does_not_keep_the_server_from_ending() {
     let end = |split| {
         end_without_an_answer(split, false, |server, porter| {
             server.ended();
-            send_signal("-CONT", porter);
+            // The system wakes it up itself when the server was its parent.
+            signal_if_there("-CONT", porter);
         });
     };
     std::thread::scope(|s| {

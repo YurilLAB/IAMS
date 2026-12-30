@@ -498,7 +498,8 @@ fn threads_started_later_are_confined_too() {
     attempt().unwrap();
 }
 
-/// How often this thread's stack has these bytes, which nobody writes down here as they are.
+/// How often this thread's stack has these bytes below that address, which nobody writes down
+/// here as they are.
 fn on_the_stack(address: usize, covered: &[u8; 32]) -> usize {
     let maps = fs::read_to_string("/proc/self/maps").unwrap();
     let mut parts = maps.lines().filter_map(|line| {
@@ -507,7 +508,8 @@ fn on_the_stack(address: usize, covered: &[u8; 32]) -> usize {
         Some(from..to)
     });
     let part = parts.find(|part| part.contains(&address)).unwrap();
-    let mut stack = vec![0; part.len()];
+    // What is above may be memory of other threads as well, which can go at any time.
+    let mut stack = vec![0; address - part.start];
     let memory = File::open("/proc/self/mem").unwrap();
     let from = u64::try_from(part.start).unwrap();
     memory.read_exact_at(&mut stack, from).unwrap();
