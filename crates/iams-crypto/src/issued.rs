@@ -84,17 +84,9 @@ impl Kind {
 
     /// A new one.
     pub fn generate(self) -> String {
-        let mut text = self.prefix().to_string();
-        while text.len() < self.prefix().len() + BODY {
-            for byte in *random::bytes::<64>() {
-                // 248 is the last multiple of 62: beyond it, some digits would
-                // be more likely than others.
-                if byte < 248 && text.len() < self.prefix().len() + BODY {
-                    text.push(char::from(DIGITS[usize::from(byte % 62)]));
-                }
-            }
-        }
-        with_checksum(text)
+        // Not 43 random digits: some of those are more than 256 bits, and since a decoy never
+        // is, whoever finds one would know that it is real.
+        self.carrying(&random::bytes::<32>())
     }
 
     /// The first of a series, or the one that follows `before`.
@@ -152,7 +144,7 @@ pub fn carried(text: &str) -> Option<(Kind, [u8; 32])> {
             carry = value / 256;
         }
         if carry > 0 {
-            // A few random ones are too large for 256 bits.
+            // Too large for 256 bits. Some client secrets from before version 0.3 are.
             return None;
         }
     }
@@ -266,6 +258,7 @@ mod tests {
                 assert_eq!(secret.len(), 57);
                 let found = at_start(secret.as_bytes());
                 assert_eq!(found, Some((kind, 0..57)));
+                assert_eq!(carried(&secret).map(|(is, _)| is), Some(kind));
                 let in_text = format!("{secret}\", next");
                 assert_eq!(at_start(in_text.as_bytes()), found);
                 for i in 0..secret.len() {
@@ -290,7 +283,7 @@ mod tests {
                 counts[DIGITS.iter().position(|d| d == b).unwrap()] += 1;
             }
         }
-        // 86,000 digits, 1387 of each on average, give or take 37.
+        // 86,000 digits, 1387 of each on average, give or take 37. Only the first one is never z.
         assert!(
             counts.iter().all(|n| (1130..1650).contains(n)),
             "{counts:?}"
