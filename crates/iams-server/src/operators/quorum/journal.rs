@@ -43,6 +43,7 @@ fn invalid() -> io::Error {
 /// What is known of decisions that are no longer in the journal.
 #[derive(Debug, Default)]
 pub(super) struct Past {
+    /// Where the last decision of all belongs to, whether that is still in the journal or not.
     pub domain: Option<Domain>,
     used: BTreeMap<[u8; 16], u64>,
 }
@@ -156,6 +157,7 @@ impl Contents {
         self.heads.push(name(Some(&head))?);
         self.head = Some(head);
         self.just_shortened = None;
+        self.past.domain = Some(action.domain().clone());
         self.records.push((action, vote));
         Some(())
     }
@@ -267,7 +269,6 @@ impl<'a> Stopped<'a> {
         if before.as_ref().is_some_and(|head| head.at > now) {
             return Err(Refused::Clock);
         }
-        let last = records.last().map(|(last, _)| last.domain().clone());
         let all = records.len();
         let (open, over): (Vec<_>, Vec<_>) = records
             .into_iter()
@@ -277,7 +278,7 @@ impl<'a> Stopped<'a> {
         used.retain(|_, expired| now < expired.saturating_add(REMEMBERS_IDS));
         let kept = Kept {
             before,
-            domain: last.or(past.domain),
+            domain: past.domain,
             used: used.iter().map(|(id, at)| (b64::encode(id), *at)).collect(),
             open,
         };
@@ -430,13 +431,14 @@ pub fn command(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::*;
+    use super::{super::Voter, *};
     use std::{cell::Cell, fs, time::Duration};
 
     struct Site {
         key: KeeperSecret,
         dir: tempfile::TempDir,
         head: Option<Checkpoint>,
+        epoch: u64,
     }
 
     impl Site {
@@ -445,6 +447,7 @@ mod tests {
                 key: KeeperSecret::generate(),
                 dir: tempfile::tempdir().unwrap(),
                 head: None,
+                epoch: super::super::tests::vector().domain.epoch,
             };
             crate::keystore::write_private(&site.path(), b"").unwrap();
             site
@@ -463,6 +466,7 @@ mod tests {
             let mut proposal = super::super::tests::vector();
             proposal.id = [id; 16];
             (proposal.issued, proposal.expires) = (at, expires);
+            proposal.domain.epoch = self.epoch;
             let vote = proposal.ballot().sign(&self.key, true);
             let head = Checkpoint::next(&self.key, self.head.as_ref(), &vote, at).unwrap();
             let mut line = serde_json::to_vec(&(proposal, vote, &head)).unwrap();
@@ -523,6 +527,34 @@ mod tests {
         let all = site.read();
         assert!(all.past.used.is_empty() && all.past.domain.is_some() && all.records.is_empty());
         assert_eq!((done.gone, done.head.count), (0, 7));
+    }
+
+    /// The vote that is left may be older than the last one, and from an epoch before that.
+    #[test]
+    fn a_voter_never_goes_back_to_an_epoch_because_a_vote_from_it_is_left() {
+        let mut site = Site::new();
+        site.decide(1, 100, 130);
+        site.epoch += 1;
+        let mut head = site.decide(2, 101, 110);
+        let newest = site.epoch;
+        let voter = |site: &Site, head: &Checkpoint| {
+            let file = File::options().read(true).append(true).open(site.path());
+            let key = KeeperSecret::from_text(&site.key.to_text()).unwrap();
+            Voter::open(key, file.unwrap(), Some(head)).unwrap()
+        };
+        let epoch = |voter: &Voter| voter.last_domain().unwrap().epoch;
+        assert_eq!(epoch(&voter(&site, &head)), newest);
+        // However often, and also when nothing is left.
+        for (now, left) in [(110, 1), (111, 1), (112, 1), (130, 0), (90_000, 0)] {
+            head = site.shorten(Some(&head), now).unwrap().head;
+            assert_eq!(site.read().records.len(), left);
+            assert_eq!(epoch(&voter(&site, &head)), newest, "{now}");
+        }
+        // It does go on to the next.
+        site.head = Some(head);
+        site.epoch += 1;
+        let head = site.decide(3, 90_001, 90_010);
+        assert_eq!(epoch(&voter(&site, &head)), newest + 1);
     }
 
     #[test]

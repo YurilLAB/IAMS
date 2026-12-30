@@ -384,10 +384,10 @@ impl Voter {
         })
     }
 
-    /// Where the last decision belongs to, however long ago it was.
+    /// Where the last decision belongs to, however long ago it was. The last one that is still in
+    /// the journal can be an older one.
     fn last_domain(&self) -> Option<&Domain> {
-        let last = self.records.last().map(|(last, _)| last.domain());
-        last.or(self.past.domain.as_ref())
+        self.past.domain.as_ref()
     }
 
     /// Whether one more vote fits into the journal. A voter that has no room left goes on
@@ -461,6 +461,7 @@ impl Voter {
         self.file.write_all(&line)?;
         self.file.sync_all()?;
         self.head = Some(checkpoint);
+        self.past.domain = Some(p.domain().clone());
         self.records.push((p, v.clone()));
         self.healthy = true;
         Ok(Some(v))
@@ -689,6 +690,12 @@ mod tests {
                 .unwrap()
                 .yes
         );
+        // Nobody gets an answer for the epoch before any more.
+        let mut late = next.clone();
+        late.id[0] += 1;
+        late.domain.epoch -= 1;
+        let vote = keeper.decide(&view(&late), &request(&late), 17).unwrap();
+        assert!(vote.is_none());
         let head = keeper.checkpoint().unwrap().clone();
         // No room for another one. It goes on, and says no to nothing that it has said yes to.
         let used = keeper.file.stream_position().unwrap();
