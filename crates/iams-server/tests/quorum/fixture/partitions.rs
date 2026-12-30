@@ -34,7 +34,7 @@ impl Relay {
         control
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut process = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let mut process = Command::new(crate::IAMS)
             .arg("vote-relay")
             .arg("--key")
             .arg(&path)

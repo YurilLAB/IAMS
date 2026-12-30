@@ -43,6 +43,8 @@ use zeroize::Zeroizing;
 type Digest = [u8; 32];
 const TTL: u64 = 30;
 const MAX_LOG: u64 = 8 * 1024 * 1024;
+/// More than any entry in the journal of a voter takes.
+const LONGEST_ENTRY: u64 = 32 * 1024;
 
 /// The only outbound effect of the experimental grant. A fixed message
 /// for the target's tenant-local security inbox, never a caller-supplied
@@ -397,6 +399,14 @@ impl Voter {
         })
     }
 
+    /// Whether one more vote fits into the journal. A voter that has no room left goes on
+    /// answering for the votes that it has given, and says that it is not there for others.
+    fn has_room(&self) -> bool {
+        // It is always at the end. In here, nobody may ask for more about a file.
+        let used = (&self.file).stream_position();
+        used.is_ok_and(|n| n + LONGEST_ENTRY <= MAX_LOG)
+    }
+
     pub fn checkpoint(&self) -> Option<&Checkpoint> {
         self.head.as_ref()
     }
@@ -443,6 +453,9 @@ impl Voter {
             if v.yes && v.ballot.expires > now && old.excludes(&p, view) {
                 yes = false;
             }
+        }
+        if !self.has_room() {
+            return Ok(None);
         }
         let v = p.ballot().sign(&self.key, yes);
         let checkpoint = Checkpoint::next(&self.key, self.head.as_ref(), &v, now)
@@ -685,6 +698,31 @@ mod tests {
                 .yes
         );
         let head = keeper.checkpoint().unwrap().clone();
+        // No room for another one. It goes on, and says no to nothing that it has said yes to.
+        let used = keeper.file.stream_position().unwrap();
+        let mut journal = keeper.file.try_clone().unwrap();
+        let mut is_at = |at| assert_eq!(journal.seek(io::SeekFrom::Start(at)).unwrap(), at);
+        is_at(MAX_LOG - LONGEST_ENTRY + 1);
+        let mut last = next.clone();
+        last.id[0] += 1;
+        last.grant.target = p.grant.target;
+        let mut ask = |r: &Proposal| keeper.decide(&view(&next), &request(r), 17).unwrap();
+        assert!(ask(&last).is_none());
+        assert!(ask(&next).unwrap().yes);
+        is_at(MAX_LOG - LONGEST_ENTRY);
+        #[cfg(target_os = "linux")]
+        {
+            let probe = readiness::Probe { observe: [9; 32] };
+            let presence = |k: &Voter| {
+                let v = view(&next);
+                k.presence(Context::Grants(&v), [8; 32], probe, 17, 60)
+            };
+            assert!(presence(&keeper).is_some());
+            is_at(MAX_LOG - LONGEST_ENTRY + 1);
+            assert!(presence(&keeper).is_none());
+        }
+        is_at(used);
+        drop(journal);
         drop(keeper);
         assert!(open(None).is_err());
         assert!(open(Some(&first)).is_err());

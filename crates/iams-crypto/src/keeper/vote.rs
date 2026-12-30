@@ -1,6 +1,9 @@
 //! Domain-separated, individually verifiable keeper decisions.
 //! This is an endorsement primitive. Ordering and current-state checks are
 //! responsibilities of the consumer.
+mod presence;
+pub use presence::Presence;
+
 use super::{KeeperKey, KeeperSecret, Signature, Signer, VerifyingKey};
 use crate::hash::sha256;
 use serde::{Deserialize, Serialize};

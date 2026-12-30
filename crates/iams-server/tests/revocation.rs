@@ -537,3 +537,37 @@ async fn what_was_not_saved_counts_all_the_same() {
     assert_eq!(saved.status, UserStatus::Disabled);
     assert_eq!(site.seen(&site.one).await, gone);
 }
+
+/// The store fails just then. That somebody has used something twice is in the log all the same.
+#[tokio::test]
+async fn a_replay_is_recorded_even_if_nothing_can_be_revoked() {
+    let mut site = Site::new().await;
+    let store = Faulty::new(site.one.raw.clone());
+    site.one.raw = store.clone();
+    let one = another(&site.one, |s| site.source(s));
+    let flow = start_flow(&one, "openid offline_access").await;
+    let signed_in = submit_password(&one, &flow, "bob", PASSWORD).await;
+    let to = signed_in.header(header::LOCATION);
+    let tokens = send(&one, exchange_request(&one, &flow, to)).await.json();
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let renewed = try_refresh(&one, refresh, &[]).await;
+    assert_eq!(renewed.status, StatusCode::OK);
+    store.cut.lock().unwrap().insert("revoke_family");
+    let how_many = |action: &str| {
+        let records = one.audit.records();
+        let found = records.iter().rfind(|r| r.action == action).cloned();
+        found.map(|r| r.details["revoked_refresh_tokens"].clone())
+    };
+    let unknown = Some("unknown, the store has failed".to_string());
+    // Whoever has done that must not hear that it is settled.
+    let again = try_refresh(&one, refresh, &[]).await;
+    assert!(again.status.is_server_error(), "{}", again.body);
+    assert_eq!(how_many("oauth.refresh_reuse"), unknown);
+    let again = send(&one, exchange_request(&one, &flow, to)).await;
+    assert!(again.status.is_server_error(), "{}", again.body);
+    assert_eq!(how_many("oauth.code_replay"), unknown);
+    store.cut.lock().unwrap().clear();
+    let again = try_refresh(&one, refresh, &[]).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(how_many("oauth.refresh_reuse"), Some("1".into()));
+}

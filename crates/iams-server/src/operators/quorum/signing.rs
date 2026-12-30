@@ -58,6 +58,8 @@ pub(super) fn order_key(path: &Path) -> io::Result<(std::fs::File, SigningKey)> 
 
 pub fn run(path: &Path, root: &str, domain_pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-q-signer");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| invalid())?;
     let (_lock, purpose, key) = key::open(path)?;
     let mut supervisor = Wire::new(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))?;
     let line = Wire::new(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?))?;
@@ -117,7 +119,7 @@ pub fn run(path: &Path, root: &str, domain_pin: &str) -> io::Result<()> {
         (Purpose::Tokens, Material::Tokens(policy)) => {
             let view = Issuance::new(domain.clone(), ops.clone(), *policy).ok_or_else(invalid)?;
             let issuer = Issuer::new(key, view).ok_or_else(invalid)?;
-            tokens(line, ready()?, issuer)
+            tokens(line, ready()?, issuer, initial)
         }
         _ => Err(invalid()),
     }
@@ -202,8 +204,25 @@ fn records(
     Ok(())
 }
 
-fn tokens(mut line: Wire, window: Range<u64>, issuer: Issuer) -> io::Result<()> {
-    while let Some((e, votes, bodies)) = line.accept::<(Evidence, Vec<Vote>, Bodies)>(MAX)? {
+// One schema for owned worker input and borrowed client output. A health
+// challenge carries no JWT bodies, credential or signing reservation.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum TokenWork<T> {
+    Sign(T),
+    Observe(Box<Observation>),
+}
+
+fn tokens(mut line: Wire, window: Range<u64>, issuer: Issuer, root: Digest) -> io::Result<()> {
+    type Input = TokenWork<(Box<Evidence>, Vec<Vote>, Bodies)>;
+    while let Some(command) = line.accept::<Input>(MAX)? {
+        let (e, votes, bodies) = match command {
+            TokenWork::Observe(obs) => {
+                line.send(&issuer.observe(&obs, root, &window, SystemClock.now()), 512)?;
+                continue;
+            }
+            TokenWork::Sign(payload) => payload,
+        };
         let mut challenged = false;
         let mut failed = false;
         let result = issuer.sign(&e, &votes, &bodies, &window, |nonce| {

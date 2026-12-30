@@ -273,6 +273,7 @@ fn only_known_ports_can_be_reached() {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         no_such_call(socket.send_to_with_flags(b"x", &to_bad.into(), fast_open));
     });
+    iams_core::conformance::observed("landlock-tcp");
 }
 
 /// Landlock refuses these as well where it is new enough. Here it doesn't get
@@ -383,6 +384,7 @@ fn local_services_without_a_file_are_out_of_reach() {
         let refused = UnixStream::connect_addr(&address).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
     });
+    iams_core::conformance::observed("landlock-services");
 }
 
 #[test]
@@ -427,6 +429,7 @@ fn what_can_be_written_cannot_be_read() {
         let secret = fs::read_dir(&other).map(drop);
         assert!(denied(secret));
     });
+    iams_core::conformance::observed("landlock-files");
 }
 
 /// Whoever takes over the collector may write that something else happens from now on, but

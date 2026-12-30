@@ -95,7 +95,7 @@ impl Peer {
             *random::bytes()
         };
         let sent = SystemClock.now();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .arg("voter")
             .arg("--journal")
             .arg(path)
@@ -305,7 +305,7 @@ fn refuse_bad_provisioning(dir: &Path, site: &Site, key: &KeeperSecret) {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let challenge: [u8; 32] = *random::bytes();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .arg("voter")
             .arg("--journal")
             .arg(&path)
@@ -652,7 +652,9 @@ pub fn run() {
         &keys,
         sha256(signer.public.to_bytes()),
         &order_key,
-        14, // Exercise a real lease expiry before the grant proposal expires.
+        // It has to run out before the grant proposal does, which is after 30 seconds. All that
+        // needs it takes up to 10 seconds, and on a slow machine 15.
+        20,
     ));
     refuse_bad_provisioning(dir.path(), &site, &keys[0]);
     let mut second = site.access.clone();
@@ -731,17 +733,22 @@ pub fn run() {
     }
     drop(restarted);
     println!("five confined voters, two/three decisions, expiry and restart passed");
+    iams_core::conformance::observed("five-voters");
+    crate::worker::observed_worker("release-voters", "coverage-voters");
     if let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") {
         runtime.block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(32),
+                Duration::from_secs(45),
                 ordering::exercise(&url, &site, &decisions, &keys, signer, second, order_key),
             )
             .await
             .unwrap()
         });
+        iams_core::conformance::observed("pg-ordering");
         runtime.block_on(ordering::live::exercise(&url));
+        iams_core::conformance::observed("pg-live-grants");
         issuance::run(&url);
+        iams_core::conformance::observed("pg-issuer");
     } else {
         eprintln!("skipped PostgreSQL quorum fixture: IAMS_TEST_DATABASE_URL unset");
     }

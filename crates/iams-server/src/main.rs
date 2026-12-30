@@ -92,6 +92,10 @@ enum Command {
             value_name = "PLAN_PIN"
         )]
         quorum_grants: Option<String>,
+        /// Supervised experimental personal OIDC listener. Requires
+        /// independent enrollment and inherited Linux service channels.
+        #[arg(long, conflicts_with_all=["with_porter","quorum_grants"],allow_hyphen_values=true,value_name="PLAN_PIN")]
+        quorum_issuer: Option<String>,
     },
     /// The process that has the administrator console. The server starts it.
     #[command(hide = true)]
@@ -99,7 +103,7 @@ enum Command {
         /// Who has started it.
         parent: u32,
     },
-    /// Answer the internet for an IAMS on another machine, which has a section [back] in
+    /// Answer the internet for an IAMS on another machine, which has a `[back]` section in
     /// its configuration file. This one has no keys, no database and no mail.
     Front {
         /// Its own, small configuration file.
@@ -134,10 +138,13 @@ enum Command {
         /// Independently retained pin of the expected domain, including the epoch.
         #[arg(long, requires = "root", allow_hyphen_values = true)]
         domain: Option<String>,
-        /// Fresh challenge for the membership lease or a supervised grant
-        /// readiness proof supplied on stdin with a grant profile (-c).
+        /// Fresh challenge for the membership lease or a supervised
+        /// readiness proof on stdin with a grant or issuer profile (-c).
         #[arg(long, allow_hyphen_values = true)]
         challenge: Option<String>,
+        /// Emit redacted Prometheus samples from a verified service proof.
+        #[arg(long, requires_all = ["config", "challenge"])]
+        metrics: bool,
     },
     /// Validate a configuration file and exit.
     CheckConfig {
@@ -425,6 +432,31 @@ enum Command {
         #[arg(long, value_enum)]
         purpose: operators::quorum::signing::Purpose,
     },
+    /// Local journal and read-only OIDC family checks. No signing keys.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    FamilyHolds {
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Private credential verifier. No local token key or network.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    IssuerVerifier {
+        #[arg(long)]
+        audit: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
+    /// Internal sign-in evidence only, with a separate credential scanner.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    EvidencePorter {
+        #[arg(long, allow_hyphen_values = true)]
+        pin: String,
+    },
     /// Restricted OIDC credential writer behind an inherited scanner.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -438,6 +470,9 @@ enum Command {
     TokenOrderer {
         #[arg(long)]
         key: PathBuf,
+        /// Accept family termination commands only, without the JWT signer.
+        #[arg(long)]
+        recovery_only: bool,
         #[arg(long, allow_hyphen_values = true)]
         pin: String,
     },
@@ -766,7 +801,15 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             config,
             with_porter,
             quorum_grants,
+            quorum_issuer,
         } => {
+            if let Some(_pin) = quorum_issuer {
+                #[cfg(target_os = "linux")]
+                return operators::quorum::issuer::entry::serve(&config, &_pin)
+                    .map_err(|_| "supervised issuer stopped".into());
+                #[cfg(not(target_os = "linux"))]
+                return Err("supervised issuer requires Linux".into());
+            }
             if let Some(_pin) = quorum_grants {
                 #[cfg(target_os = "linux")]
                 return iams_server::porter::grant::process::run(&config, &_pin)
@@ -842,14 +885,38 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             Ok(())
         }
         #[cfg(target_os = "linux")]
+        Command::FamilyHolds { journal, pin } => {
+            operators::quorum::holds::family::run(&journal, &pin)
+                .map_err(|_| "family journal stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::IssuerVerifier { audit, pin } => {
+            operators::quorum::issuer::entry::verifier(&audit, &pin)
+                .map_err(|_| "issuer verifier stopped".into())
+        }
+        #[cfg(target_os = "linux")]
+        Command::EvidencePorter { pin } => {
+            operators::quorum::order::tokens::process::credentials::run_evidence(&pin)
+                .map_err(|_| "evidence Porter stopped".into())
+        }
+        #[cfg(target_os = "linux")]
         Command::CredentialPorter { pin } => {
             operators::quorum::order::tokens::process::credentials::run(&pin)
                 .map_err(|_| "credential Porter stopped".into())
         }
         #[cfg(target_os = "linux")]
-        Command::TokenOrderer { key, pin } => {
-            operators::quorum::order::tokens::process::run(&key, &pin)
-                .map_err(|_| "token ordering service stopped".into())
+        Command::TokenOrderer {
+            key,
+            pin,
+            recovery_only,
+        } => {
+            use operators::quorum::order::tokens::process;
+            if recovery_only {
+                process::recover(&key, &pin)
+            } else {
+                process::run(&key, &pin)
+            }
+            .map_err(|_| "token ordering service stopped".into())
         }
         #[cfg(target_os = "linux")]
         Command::GrantOrderer { key, holds, pin } => {
@@ -1047,6 +1114,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             root: Some(root),
             domain,
             challenge,
+            ..
         } => {
             use iams_server::operators::quorum::membership::lease::Lease;
             const INVALID: &str = "membership proof rejected";
@@ -1076,18 +1144,37 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::QuorumStatus {
             config,
             challenge: Some(_challenge),
+            metrics: _metrics,
             ..
         } => {
             #[cfg(target_os = "linux")]
             {
-                use iams_server::porter::grant::process::Profile;
+                use iams_server::operators::quorum::readiness::Profile;
                 const INVALID: &str = "grant readiness proof rejected";
                 let profile = Profile::load(&config.ok_or(INVALID)?).map_err(|_| INVALID)?;
-                let (epoch, until) = profile
-                    .inspect(std::io::stdin().lock(), &_challenge, &SystemClock)
-                    .ok_or(INVALID)?;
+                let scope = profile.scope();
+                let rejected = if profile.issuer() {
+                    "issuer readiness proof rejected"
+                } else {
+                    INVALID
+                };
+                if _metrics {
+                    let samples = profile
+                        .metrics(std::io::stdin().lock(), &_challenge, &SystemClock)
+                        .ok_or(rejected)?;
+                    print!("{samples}");
+                    return Ok(());
+                }
+                let report = profile
+                    .report(std::io::stdin().lock(), &_challenge, &SystemClock)
+                    .ok_or(rejected)?;
+                let reachability = match report.responding {
+                    Some(n) => format!("responding_voters={n} threshold_observed={}", n >= 3),
+                    None => "reachability=unknown".to_string(),
+                };
                 println!(
-                    "scope=role_grant signer_and_orderer_verified=true active_epoch={epoch} eligible_voters=5 threshold=3 proof_until={until} reachability=unknown service_wide_enforcement=false"
+                    "scope={scope} signer_and_orderer_verified=true active_epoch={} eligible_voters=5 threshold=3 proof_until={} {reachability} service_wide_enforcement=false",
+                    report.epoch, report.until
                 );
                 Ok(())
             }
@@ -1100,9 +1187,10 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         Command::QuorumStatus { config, .. } => {
             let config = config.unwrap_or_else(|| "iams.toml".into());
             #[cfg(target_os = "linux")]
-            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+            if let Ok(profile) = iams_server::operators::quorum::readiness::Profile::load(&config) {
+                let scope = profile.scope();
                 println!(
-                    "scope=role_grant profile_configured=true live_proof=false active_epoch=unknown eligible_voters=unknown scanner_required=true service_wide_enforcement=false"
+                    "scope={scope} profile_configured=true live_proof=false active_epoch=unknown eligible_voters=unknown scanner_required=true service_wide_enforcement=false"
                 );
                 return Ok(());
             }
@@ -1116,9 +1204,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
         }
         Command::CheckConfig { config } => {
             #[cfg(target_os = "linux")]
-            if iams_server::porter::grant::process::Profile::load(&config).is_ok() {
+            if let Ok(profile) = iams_server::operators::quorum::readiness::Profile::load(&config) {
+                let kind = if profile.issuer() {
+                    "OIDC issuer"
+                } else {
+                    "grant"
+                };
                 println!(
-                    "valid supervised grant profile, requires an independent launcher and live proofs"
+                    "valid supervised {kind} profile, requires an independent launcher and live proofs"
                 );
                 return Ok(());
             }

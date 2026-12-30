@@ -1,6 +1,8 @@
 //! Exercise the actual filter executable with only inherited Unix sockets.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used)]
+#[path = "common/worker.rs"]
+mod worker;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::{
@@ -34,7 +36,7 @@ impl Filter {
         client.set_read_timeout(limit).unwrap();
         porter.set_read_timeout(limit).unwrap();
         report.set_read_timeout(limit).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(worker::IAMS)
             .arg("scanner")
             .args(supervised.then_some("--supervised"))
             .env_clear()
@@ -135,6 +137,8 @@ fn supervised_filter_announces_confinement_and_stops_if_the_porter_leaves() {
     filter.porter.shutdown(Shutdown::Both).unwrap();
     assert_eq!(filter.client.read(&mut [0]).unwrap(), 0);
     assert!(filter.child.wait().unwrap().success());
+    iams_core::conformance::observed("scanner-process");
+    worker::observed_worker("release-scanner", "coverage-scanner");
 }
 
 #[test]
@@ -149,30 +153,35 @@ fn unsolicited_responses_never_enter_the_next_exchange() {
     assert!(!filter.child.wait().unwrap().success());
 }
 
-/// With systemd's normal KillMode=control-group, the scanner is signalled at the same time as
-/// the server, which still has requests to finish.
+/// With systemd's normal KillMode=control-group the scanner can be
+/// signalled before the HTTP process finishes its last request.
 #[test]
-fn a_service_that_is_stopped_finishes_what_it_has_begun() {
+fn a_service_stop_allows_the_scanner_to_finish_until_the_front_closes() {
     use rustix::process::{Pid, Signal, kill_process};
     for supervised in [false, true] {
         let mut filter = Filter::launch(supervised);
         if supervised {
             assert_eq!(filter.report.recv(&mut [0; 10]).unwrap(), 1);
         }
+        let pid = Pid::from_child(&filter.child);
         for (number, signal) in [(0, Signal::TERM), (1, Signal::INT), (2, Signal::HUP)] {
+            // The worker has relayed this request and is waiting for its
+            // reply. Its parent is still serving application traffic.
             filter.accept(number);
-            let pid = Pid::from_child(&filter.child);
             kill_process(pid, signal).unwrap();
             let reply = frame(number, b"{\"Ok\":null}");
             filter.porter.write_all(&reply).unwrap();
-            let mut released = vec![0; reply.len()];
-            filter.client.read_exact(&mut released).unwrap();
-            assert_eq!(released, reply);
+            let mut received = vec![0; reply.len()];
+            filter.client.read_exact(&mut received).unwrap();
+            assert_eq!(received, reply);
+            // Signals between frames must also leave the filter ready.
+            kill_process(pid, signal).unwrap();
         }
-        filter.client.shutdown(Shutdown::Both).unwrap();
-        assert_eq!(filter.porter.read(&mut [0]).unwrap(), 0);
+        filter.client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(filter.porter.read(&mut [0; 1]).unwrap(), 0);
         assert!(filter.child.wait().unwrap().success());
     }
+    iams_core::conformance::observed("scanner-service-stop");
 }
 
 /// A server that ends doesn't wait for every answer. That is no reason to tell the Porter that

@@ -20,7 +20,7 @@ impl Supervisor {
         collector: UnixStream,
         orderer: UnixStream,
     ) -> io::Result<(Self, UnixStream)> {
-        if !Profile::load(profile)?.matches(plan) {
+        if !Profile::load(profile)?.grants(plan.root, plan.startup, &plan.request.proposal.domain) {
             return Err(invalid());
         }
         let pin = plan.pin().ok_or_else(invalid)?;

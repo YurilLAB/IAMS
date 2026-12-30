@@ -106,6 +106,8 @@ pub(super) fn journal(path: &Path) -> io::Result<File> {
 
 pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
     let _ = rustix::thread::set_name(c"iams-voter");
+    // Service managers signal the entire group. Whoever started this one says when it ends.
+    crate::keeper::ignore_signals().map_err(|_| refused())?;
     let mut supervisor = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     supervisor.peer_addr()?;
     let budget = Some(std::time::Duration::from_secs(5));
@@ -166,7 +168,7 @@ pub fn run(key: &Path, log: &Path, pin: &str) -> io::Result<()> {
         supervisor.write_all(&bytes)?;
         supervisor.shutdown(std::net::Shutdown::Both)?;
         drop(supervisor);
-        votes::private(line, voter, context, window)
+        votes::private(line, voter, context, window, input.root)
     };
     match input.facts {
         Facts::Grant(facts) => {

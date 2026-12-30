@@ -1,12 +1,23 @@
 //! A refusal never needs a vote. This journal contains only fingerprints.
 //! A confirmed hold stops being pending but can never release that session.
 //! Restore requires the independently retained head, even for an empty log.
+#[cfg(target_os = "linux")]
+pub mod family;
+
+/// Every issuer executor must check local denial independently of the
+/// signature bundle. Loss of this check must fail closed.
+pub trait FamilyCheck: Send + Sync {
+    fn clear(&self, statement: &iams_oidc::authority::release::Statement) -> bool;
+}
 use super::{Digest, File, MAX_LOG, Read, Seek, View, Write, io, sha256};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::ops::Bound;
 
 const DENY: u8 = 1;
 const CONFIRM: u8 = 2;
+const DENY_FAMILY: u8 = 3;
 const ENTRY: usize = 1 + 32 + 32;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -38,6 +49,9 @@ struct Log {
     file: File,
     head: Digest,
     sessions: BTreeMap<Session, Option<Digest>>,
+    // For automatic replay holds the supervisor may not know the
+    // incident yet. Persist only the login fingerprint needed to find it.
+    incidents: BTreeMap<Session, Digest>,
     healthy: bool,
 }
 
@@ -56,31 +70,50 @@ impl Log {
             (DENY, None) if proof == [0; 32] => {
                 self.sessions.insert(session, None);
             }
+            (DENY_FAMILY, None) if proof != [0; 32] => {
+                self.sessions.insert(session, None);
+                self.incidents.insert(session, proof);
+            }
             (CONFIRM, Some(None)) if proof != [0; 32] => {
                 self.sessions.insert(session, Some(proof));
+                self.incidents.remove(&session);
             }
             _ => return Err(invalid()),
         }
         self.head = sha256([b"iams local hold v1\0".as_slice(), &self.head, bytes].concat());
         Ok(())
     }
-    fn append(&mut self, s: Session, proof: Option<Digest>) -> io::Result<Digest> {
+    /// Pending ones that came by themselves, in the order of their sessions.
+    #[cfg(target_os = "linux")]
+    fn incident_after(&self, s: Session) -> io::Result<Option<Digest>> {
         if !self.healthy {
             return Err(invalid());
         }
-        match (self.sessions.get(&s), proof) {
-            (Some(_), None) => return Ok(self.head),
-            (Some(Some(old)), Some(p)) if *old == p => return Ok(self.head),
-            (None, None) | (Some(None), Some(_)) => (),
+        let after = (Bound::Excluded(s), Bound::Unbounded);
+        Ok(self.incidents.range(after).next().map(|(_, f)| *f))
+    }
+    fn append(&mut self, s: Session, proof: Option<Digest>) -> io::Result<Digest> {
+        match proof {
+            Some(p) => self.record(s, CONFIRM, p),
+            None => self.record(s, DENY, [0; 32]),
+        }
+    }
+    fn record(&mut self, s: Session, kind: u8, value: Digest) -> io::Result<Digest> {
+        if !self.healthy {
+            return Err(invalid());
+        }
+        match (self.sessions.get(&s), kind) {
+            (Some(_), DENY | DENY_FAMILY) => return Ok(self.head),
+            (Some(Some(old)), CONFIRM) if *old == value => return Ok(self.head),
+            (None, DENY) if value == [0; 32] => (),
+            (None, DENY_FAMILY) | (Some(None), CONFIRM) if value != [0; 32] => (),
             _ => return Err(invalid()),
         }
         self.healthy = false;
         let mut entry = [0; ENTRY];
-        entry[0] = if proof.is_some() { CONFIRM } else { DENY };
+        entry[0] = kind;
         entry[1..33].copy_from_slice(&s.0);
-        if let Some(p) = proof {
-            entry[33..].copy_from_slice(&p);
-        }
+        entry[33..].copy_from_slice(&value);
         if self.file.stream_position()? + ENTRY as u64 > MAX_LOG {
             return Err(io::ErrorKind::StorageFull.into());
         }
@@ -113,6 +146,7 @@ impl Holds {
             file,
             head: [0; 32],
             sessions: BTreeMap::new(),
+            incidents: BTreeMap::new(),
             healthy: true,
         };
         for record in data.chunks(ENTRY) {

@@ -1,18 +1,46 @@
 //! Independent OIDC work register. A committed reservation consumes one
 //! input. The orderer never waits for votes under a database lock. A bounded
 //! synchronous exchange with the exclusive signer occurs only after ordering.
+mod end;
 #[cfg(target_os = "linux")]
 pub mod process;
 mod state;
 mod storage;
 use super::*;
+use crate::operators::quorum::holds::FamilyCheck;
 use crate::operators::quorum::issuer::{Evidence, Issuance};
+pub use end::Termination;
 use iams_crypto::SealKey;
 use iams_oidc::authority::release::{
     Attestation, Authorized, Bodies, Digest, Flow, Ordered, Signed, Statement,
 };
 pub use storage::{Entry, Proof, Storage};
 use zeroize::Zeroizing;
+
+/// Read time *after* the bounded journal exchange. A slow response
+/// cannot carry a proposal or a lease across its deadline.
+fn checked(holds: &dyn FamilyCheck, window: &std::ops::Range<u64>, p: &Statement) -> Option<u64> {
+    if !holds.clear(p) {
+        return None;
+    }
+    let now = SystemClock.now();
+    (window.contains(&now) && p.current(now)).then_some(now)
+}
+
+/// Created by the trusted schema owner in the bootstrap transaction only.
+pub async fn install(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+    query(
+        "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
+        input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
+        evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,
+        encrypted text,applied boolean NOT NULL DEFAULT false,
+        end_id bytea UNIQUE REFERENCES identifiers(id),ending jsonb,
+        CHECK ((end_id IS NULL) = (ending IS NULL)))",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 pub type Reservation<'a> = Box<dyn FnOnce(Digest) -> Option<Ordered> + Send + 'a>;
 pub trait TokenSigner: Send + Sync {
@@ -26,6 +54,51 @@ pub trait TokenSigner: Send + Sync {
     ) -> Option<(Signed, Ordered)>;
 }
 
+/// Only an authenticated worker plan can create a permit. The login and
+/// lifetime are properties of that plan, never arguments from an errand.
+struct Permit {
+    schema: String,
+    roles: rights::Issuer,
+    login: rights::Writer,
+    publication: activation::Publication,
+    window: std::ops::Range<u64>,
+}
+
+impl Permit {
+    async fn current(
+        &self,
+        pool: &PgPool,
+        view: &Issuance,
+        valid: std::ops::Range<u64>,
+    ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
+        let now = SystemClock.now();
+        if !self.window.contains(&now) || !valid.contains(&now) {
+            return Ok(None);
+        }
+        let mut tx = epoch::transaction(pool, &self.schema).await?;
+        let Some((domain, ops)) = epoch::pinned(
+            &mut tx,
+            self.window.start.max(valid.start),
+            self.window.end.min(valid.end),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if domain != view.domain
+            || ops != view.operators
+            || !self.publication.matches(&mut tx).await?
+            || !self
+                .roles
+                .check(&mut tx, &self.schema, self.login.clone())
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(tx))
+    }
+}
+
 pub struct TokenOrder<'a> {
     pool: &'a PgPool,
     schema: &'a str,
@@ -33,7 +106,8 @@ pub struct TokenOrder<'a> {
     key: &'a SigningKey,
     seal: &'a SealKey,
     signer: &'a dyn TokenSigner,
-    rights: Option<rights::Issuer>,
+    holds: &'a dyn FamilyCheck,
+    permit: Option<&'a Permit>,
     window: std::ops::Range<u64>,
 }
 impl std::fmt::Debug for TokenOrder<'_> {
@@ -48,6 +122,8 @@ enum Phase {
 }
 
 impl<'a> TokenOrder<'a> {
+    /// Enrollment only. An issuer must separately verify the external
+    /// startup pin, live lease and restricted database login in its worker.
     pub fn new(
         pool: &'a PgPool,
         schema: &'a str,
@@ -55,6 +131,7 @@ impl<'a> TokenOrder<'a> {
         key: &'a SigningKey,
         seal: &'a SealKey,
         signer: &'a dyn TokenSigner,
+        holds: &'a dyn FamilyCheck,
     ) -> Self {
         Self {
             pool,
@@ -63,32 +140,36 @@ impl<'a> TokenOrder<'a> {
             key,
             seal,
             signer,
-            rights: None,
-            window: 0..u64::MAX,
+            holds,
+            permit: None,
+            window: 0..0,
         }
     }
-    pub fn restricted(mut self, roles: rights::Issuer) -> Self {
-        self.rights = Some(roles);
+    #[cfg(target_os = "linux")]
+    fn online(mut self, permit: &'a Permit) -> Self {
+        self.permit = Some(permit);
+        self.window = permit.window.clone();
         self
     }
     async fn current(
         &self,
         a: &Attestation,
     ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-        if self.key.verifying_key().to_bytes() != self.view.domain.ordering
+        if !self.holds.clear(&a.statement)
+            || self.key.verifying_key().to_bytes() != self.view.domain.ordering
             || sha256(self.signer.public().to_bytes()) != self.view.domain.executor
         {
             return Ok(None);
         }
-        state::current(
-            self.pool,
-            self.schema,
-            self.view,
-            a,
-            &self.window,
-            self.rights.as_ref().map(|r| (r, r.ordering())),
-        )
-        .await
+        let Some(permit) = self.permit else {
+            return Ok(None);
+        };
+        state::current(self.pool, self.view, a, permit).await
+    }
+    /// Whether the database still answers.
+    #[cfg(target_os = "linux")]
+    async fn is_connected(&self) -> bool {
+        self.pool.acquire().await.is_ok()
     }
     pub async fn renew(
         &self,
@@ -96,7 +177,7 @@ impl<'a> TokenOrder<'a> {
         challenge: Digest,
         seconds: u64,
     ) -> Result<Option<crate::operators::quorum::membership::lease::Lease>, Unavailable> {
-        if self.rights.is_some()
+        if self.permit.is_some()
             || sha256(self.signer.public().to_bytes()) != self.view.domain.executor
         {
             return Ok(None);
@@ -126,8 +207,10 @@ impl<'a> TokenOrder<'a> {
             .await;
             match result {
                 Ok(true) => {
-                    let now = SystemClock.now();
-                    if !self.window.contains(&now) || !self.view.verified(&factors, now) {
+                    let Some(now) = checked(self.holds, &self.window, &factors.statement) else {
+                        return Ok(None);
+                    };
+                    if !self.view.verified(&factors, now) {
                         return Ok(None);
                     }
                     return Ok(Evidence::certify(factors, now, self.key));
@@ -192,11 +275,10 @@ impl<'a> TokenOrder<'a> {
             .bind(p.expires.min(self.window.end) as f64)
             .execute(&mut *tx)
             .await?;
-            let now = SystemClock.now();
-            if selected.rows_affected() != 1
-                || !self.window.contains(&now)
-                || !self.view.permits(e, votes, now)
-            {
+            let Some(now) = checked(self.holds, &self.window, p) else {
+                return Ok(Phase::Denied);
+            };
+            if selected.rows_affected() != 1 || !self.view.permits(e, votes, now) {
                 return Ok(Phase::Denied);
             }
             tx.commit().await?;
@@ -249,7 +331,9 @@ impl<'a> TokenOrder<'a> {
             output
         };
         let domain = &self.view.domain;
-        let now = SystemClock.now();
+        let Some(now) = checked(self.holds, &self.window, p) else {
+            return Ok(Phase::Denied);
+        };
         let exact = match (&done.tokens, bodies, &reservation) {
             (None, None, None) => matches!(p.flow, Flow::Login { .. }),
             (Some(s), Some(b), Some(o)) => {
@@ -259,8 +343,7 @@ impl<'a> TokenOrder<'a> {
             }
             _ => false,
         };
-        if !self.window.contains(&now) || !exact || !done.permits(domain, &self.view.roster, p, now)
-        {
+        if !exact || !done.permits(domain, &self.view.roster, p, now) {
             return Ok(Phase::Denied);
         }
         if !completed {
@@ -287,9 +370,11 @@ impl<'a> TokenOrder<'a> {
                 return Ok(Phase::Denied);
             }
         }
+        if checked(self.holds, &self.window, p).is_none() {
+            return Ok(Phase::Denied);
+        }
         tx.commit().await?;
-        let now = SystemClock.now();
-        if !self.window.contains(&now) || !p.current(now) {
+        if checked(self.holds, &self.window, p).is_none() {
             return Ok(Phase::Denied);
         }
         Ok(Phase::Released(Box::new(done)))
@@ -309,8 +394,8 @@ impl<'a> TokenOrder<'a> {
                 &votes,
                 b,
                 Box::new(|challenge| {
-                    let at = SystemClock.now();
-                    if !self.window.contains(&at) || !self.view.permits(e, &votes, at) {
+                    let at = checked(self.holds, &self.window, p)?;
+                    if !self.view.permits(e, &votes, at) {
                         return None;
                     }
                     let r = Ordered::reserve(self.key, p, at, challenge)?;
@@ -325,7 +410,8 @@ impl<'a> TokenOrder<'a> {
         } else {
             None
         };
-        let completion = Ordered::complete(self.key, p, SystemClock.now(), tokens.as_ref())?;
+        let now = checked(self.holds, &self.window, p)?;
+        let completion = Ordered::complete(self.key, p, now, tokens.as_ref())?;
         Some((
             Authorized {
                 votes,

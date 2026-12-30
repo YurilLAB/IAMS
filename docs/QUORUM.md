@@ -84,7 +84,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter EvidencePorter IssuerVerifier FamilyHolds Porter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
@@ -108,40 +108,49 @@ even when the shared mutation or notification must wait.
 
 ### HTTP handler index
 
-The CI check enumerates Axum registrations alongside the internal dispatchers.
+CI compares the registered method, full path and handler with this table.
+It checks shared and separate mounts, including the current discovery,
+SCIM and collector paths. Axum also supports HEAD for GET registrations.
+Health and fallback handlers in `app::finish` apply to every router that
+uses it. Independent tests compare the mounted HTTP methods with the table.
 Each row describes the final effect even if an earlier step is a lookup. An
 endpoint that performs several actions must satisfy every applicable row. The
 only grant endpoint in the role experiment is `routes/admin/grant`. A separate
 [OIDC experiment](QUORUM-OIDC.md) exercises code release, redemption and
-refresh under one restricted policy. Its HTTP test harness is a synthetic
-realm, with ordinary enrollment before the experiment. Existing installations
-still use the normal routers.
+refresh under one restricted policy. Its private supervisor can hold a
+family offline and [reconcile an approved termination](QUORUM-OIDC.md#reconcile-a-family-after-quorum-loss).
+A supervised loopback listener serves a synthetic realm, with ordinary
+enrollment before the experiment. Only its separate private verifier may
+submit an approved factor result. Existing installations still use the
+normal routers.
 
-| Module | Method and handler | Evidence, enforcement and regression |
+| Module | Method, path and handler | Evidence, enforcement and regression |
 |---|---|---|
-| app | GET/oidc::authorize POST/oidc::login POST/oidc::login_second_factor POST/oidc::login_email_code POST/oidc::login_again POST/session::go_on POST/oidc::login_passkey POST/oidc::continue_after_passkey POST/oidc::continue_after_notice | Request, audience, PKCE and factors at every usable code, cookie or grant. Test sign-in with two approvals |
-| app | POST/oidc::register_passkey GET/invitation::open POST/invitation::again POST/invitation::accept | Account, purpose and authenticator evidence at release or registration. Test changed invite and device |
-| app | GET/session::logout POST/session::confirm_logout POST/session::post_logout POST/oidc::revoke GET/security::alert POST/security::sign_out POST/security::secure | Show only a fixed page without sensitive data. Apply a local hold immediately. Require family, client and exact intent at shared revocation or callback. Test restart and stale links |
-| app | POST/session::bind POST/session::refresh POST/oidc::token | Exact subject, grant, client, scopes, session and proof at consumption, rotation and signing. Test two-vote refusal at each output |
-| app | POST/oidc::introspect GET/oidc::userinfo POST/oidc::userinfo | Authenticated reader, purpose, scope and fields at release. Test no protected fields with two |
-| app | GET/oidc::discovery GET/oidc::jwks GET/liveness GET/oidc::readyz | Only fixed public metadata and minimal health. Test no private fields |
-| app | GET/decoys::bait FALLBACK/decoys::nowhere | Local refusal and audit only. Check privileged responses and outbound alerts separately |
-| routes/account | GET/me GET/password_key GET/list_passkeys | Owner, session and response projection before release. Test expired proof |
-| routes/account | POST/change_password POST/totp_enroll POST/totp_confirm POST/totp_disable POST/regenerate_recovery_codes POST/request_passkey DELETE/remove_passkey | Factor evidence and exact account revision before mutation or secret release. Test unchanged factors on denial |
-| routes/account | POST/sign_out_everywhere | Immediate local hold and authenticated account-wide change. Test restart and minority |
-| routes/admin | GET/list_users GET/get_user GET/list_clients GET/list_roles GET/list_policies | Tenant, administrator, query and field projection before release. Test cross-tenant and denied reads |
-| routes/admin | POST/create_user POST/enable_user PUT/keep_for_emergencies PUT/hand_over DELETE/take_back POST/unlock_user PUT/set_email POST/invite_user POST/reset_mfa | Admin intent, human approval and exact user revision before signing, recovery or persistence. Test unchanged account and no mail |
-| routes/admin | POST/disable_user DELETE/remove_role | Block locally immediately. Check actor, revision and authorization before shared mutation. Test pending holds |
-| routes/admin | POST/assign_role POST/create_role | Administrator, delegation limits, approval and role revision before signing and storage. Test no second-admin bypass |
-| routes/admin/grant | POST/assign | Signed snapshot, operator threshold, MFA, device proof and exact votes at grant-only Porter, signer and PostgreSQL. Covered by the quorum fixture |
-| routes/admin | POST/create_client POST/rotate_client_secret PUT/change_client_keys PUT/change_logout_uri PUT/change_networks PUT/change_ways_back PUT/change_own_sign_in | Administrator, client, keys and destinations before signing, storing or returning a secret. Test altered destinations |
-| routes/approvals | GET/list POST/approve POST/refuse | Enforce reads and each human decision separately from the resulting mutation. Test conflicting approvers |
-| routes/scim | GET/find GET/show | Provisioner, tenant, filters and permitted response fields at release. Test scoped disclosure |
-| routes/scim | POST/create PUT/replace PATCH/change DELETE/remove | Source token verified only at the trusted boundary. Check exact ownership and diff at storage. Test alternate writers and retries |
-| routes/scim | GET/config GET/resource_types GET/resource_type GET/schemas GET/schema | Only public protocol metadata, subject to existing restrictions. Test no tenant data |
-| console | GET/start GET/page FALLBACK/nowhere | Only static content. Protect tenant, user and application data before any release |
-| metrics | GET/answer | Keep metrics credentials and access controls. Do not expose privileged diagnostics as public health |
-| collector/server | POST/take GET/checkpoint GET/consistency | Authenticated audit ingestion and narrowly scoped proofs. Test replay, failed append and stale history |
+| app | `GET /authorize` → `oidc::authorize`<br>`POST /login` → `oidc::login`<br>`POST /login/mfa` → `oidc::login_second_factor`<br>`POST /login/code` → `oidc::login_email_code`<br>`POST /login/again` → `oidc::login_again`<br>`POST /login/continue` → `session::go_on`<br>`POST /login/passkey` → `oidc::login_passkey`<br>`POST /login/passkey/continue` → `oidc::continue_after_passkey`<br>`POST /login/notice/continue` → `oidc::continue_after_notice` | Request, audience, PKCE and factors at every usable code, cookie or grant. Test sign-in with two approvals |
+| app | `POST /login/passkey/register` → `oidc::register_passkey`<br>`GET /invitation` → `invitation::open`<br>`POST /invitation/again` → `invitation::again`<br>`POST /invitation/accept` → `invitation::accept` | Account, purpose and authenticator evidence at release or registration. Test changed invite and device |
+| app | `GET /logout` → `session::logout`<br>`POST /logout/confirm` → `session::confirm_logout`<br>`POST /logout` → `session::post_logout`<br>`POST /revoke` → `oidc::revoke`<br>`GET /security/alert` → `security::alert`<br>`POST /security/alert/sign-out` → `security::sign_out`<br>`POST /security/alert/secure` → `security::secure` | Show only a fixed page without sensitive data. Apply a local hold immediately. Require family, client and exact intent at shared revocation or callback. Test restart and stale links |
+| app | `POST /session/bind` → `session::bind`<br>`POST /session/refresh` → `session::refresh`<br>`POST /token` → `oidc::token` | Exact subject, grant, client, scopes, session and proof at consumption, rotation and signing. Test two-vote refusal at each output |
+| app | `POST /introspect` → `oidc::introspect`<br>`GET /userinfo` → `oidc::userinfo`<br>`POST /userinfo` → `oidc::userinfo` | Authenticated reader, purpose, scope and fields at release. Test no protected fields with two |
+| app | `GET /.well-known/openid-configuration` → `oidc::discovery`<br>`GET /jwks.json` → `oidc::jwks`<br>`GET /healthz` → `liveness`<br>`GET /readyz` → `oidc::readyz` | Only fixed public metadata and minimal health. Test no private fields |
+| app | `GET /.env` → `decoys::bait`<br>`GET /.env.local` → `decoys::bait`<br>`GET /.env.production` → `decoys::bait`<br>`GET /.env.backup` → `decoys::bait`<br>`FALLBACK *` → `decoys::nowhere` | Local refusal and audit only. Check privileged responses and outbound alerts separately |
+| routes/account | `GET /account/v1/me` → `me`<br>`GET /account/v1/password` → `password_key`<br>`GET /account/v1/mfa/passkeys` → `list_passkeys` | Owner, session and response projection before release. Test expired proof |
+| routes/account | `POST /account/v1/password` → `change_password`<br>`POST /account/v1/mfa/totp/enroll` → `totp_enroll`<br>`POST /account/v1/mfa/totp/confirm` → `totp_confirm`<br>`POST /account/v1/mfa/totp/disable` → `totp_disable`<br>`POST /account/v1/mfa/recovery-codes` → `regenerate_recovery_codes`<br>`POST /account/v1/mfa/passkeys` → `request_passkey`<br>`DELETE /account/v1/mfa/passkeys/{id}` → `remove_passkey` | Factor evidence and exact account revision before mutation or secret release. Test unchanged factors on denial |
+| routes/account | `POST /account/v1/sessions/revoke` → `sign_out_everywhere` | Immediate local hold and authenticated account-wide change. Test restart and minority |
+| routes/admin | `GET /admin/v1/users` → `list_users`<br>`GET /admin/v1/users/{id}` → `get_user`<br>`GET /admin/v1/clients` → `list_clients`<br>`GET /admin/v1/roles` → `list_roles`<br>`GET /admin/v1/policies` → `list_policies` | Tenant, administrator, query and field projection before release. Test cross-tenant and denied reads |
+| routes/admin | `POST /admin/v1/users` → `create_user`<br>`POST /admin/v1/users/{id}/enable` → `enable_user`<br>`PUT /admin/v1/users/{id}/for-emergencies` → `keep_for_emergencies`<br>`PUT /admin/v1/users/{id}/provisioned-by` → `hand_over`<br>`DELETE /admin/v1/users/{id}/provisioned-by` → `take_back`<br>`POST /admin/v1/users/{id}/unlock` → `unlock_user`<br>`PUT /admin/v1/users/{id}/email` → `set_email`<br>`POST /admin/v1/users/{id}/invite` → `invite_user`<br>`POST /admin/v1/users/{id}/mfa/reset` → `reset_mfa` | Admin intent, human approval and exact user revision before signing, recovery or persistence. Test unchanged account and no mail |
+| routes/admin | `POST /admin/v1/users/{id}/disable` → `disable_user`<br>`DELETE /admin/v1/users/{id}/roles/{role}` → `remove_role` | Block locally immediately. Check actor, revision and authorization before shared mutation. Test pending holds |
+| routes/admin | `POST /admin/v1/users/{id}/roles` → `assign_role`<br>`POST /admin/v1/roles` → `create_role` | Administrator, delegation limits, approval and role revision before signing and storage. Test no second-admin bypass |
+| operators/quorum/issuer/entry/http | `GET /authorize` → `oidc::authorize`<br>`POST /login` → `oidc::login`<br>`POST /login/mfa` → `oidc::login_second_factor`<br>`POST /token` → `oidc::token` | Personal policy, exact grant, PKCE, DPoP and independent voter evidence at the verifier, writer and signer. Exercise the supervised listener |
+| operators/quorum/issuer/entry/http | `GET /.well-known/openid-configuration` → `discovery`<br>`GET /jwks.json` → `oidc::jwks` | Scoped public metadata and the single public token key. Test discovery against the mounted routes |
+| routes/admin/grant | `POST /admin/v1/users/{id}/roles` → `assign` | Signed snapshot, operator threshold, MFA, device proof and exact votes at grant-only Porter, signer and PostgreSQL. Covered by the quorum fixture |
+| routes/admin | `POST /admin/v1/clients` → `create_client`<br>`POST /admin/v1/clients/{id}/rotate-secret` → `rotate_client_secret`<br>`PUT /admin/v1/clients/{id}/jwks` → `change_client_keys`<br>`PUT /admin/v1/clients/{id}/backchannel-logout-uri` → `change_logout_uri`<br>`PUT /admin/v1/clients/{id}/networks` → `change_networks`<br>`PUT /admin/v1/clients/{id}/post-logout-redirect-uris` → `change_ways_back`<br>`PUT /admin/v1/clients/{id}/own-sign-in` → `change_own_sign_in` | Administrator, client, keys and destinations before signing, storing or returning a secret. Test altered destinations |
+| routes/approvals | `GET /admin/v1/approvals` → `list`<br>`POST /admin/v1/approvals/{id}/approve` → `approve`<br>`POST /admin/v1/approvals/{id}/refuse` → `refuse` | Enforce reads and each human decision separately from the resulting mutation. Test conflicting approvers |
+| routes/scim | `GET /scim/v2/Users` → `find`<br>`GET /scim/v2/Users/{id}` → `show` | Provisioner, tenant, filters and permitted response fields at release. Test scoped disclosure |
+| routes/scim | `POST /scim/v2/Users` → `create`<br>`PUT /scim/v2/Users/{id}` → `replace`<br>`PATCH /scim/v2/Users/{id}` → `change`<br>`DELETE /scim/v2/Users/{id}` → `remove` | Source token verified only at the trusted boundary. Check exact ownership and diff at storage. Test alternate writers and retries |
+| routes/scim | `GET /scim/v2/ServiceProviderConfig` → `config`<br>`GET /scim/v2/ResourceTypes` → `resource_types`<br>`GET /scim/v2/ResourceTypes/User` → `resource_type`<br>`GET /scim/v2/Schemas` → `schemas`<br>`GET /scim/v2/Schemas/{id}` → `schema` | Only public protocol metadata, subject to existing restrictions. Test no tenant data |
+| console | `GET /` → `start`<br>`GET /{tenant}` → `page`<br>`FALLBACK *` → `nowhere` | Only static content. Protect tenant, user and application data before any release |
+| metrics | `GET /metrics` → `answer` | Keep metrics credentials and access controls. Do not expose privileged diagnostics as public health |
+| collector/server | `POST /v1/parcels` → `take`<br>`GET /v1/checkpoint` → `checkpoint`<br>`GET /v1/consistency` → `consistency` | Authenticated audit ingestion and narrowly scoped proofs. Test replay, failed append and stale history |
 
 ## Runbook
 
@@ -182,6 +191,9 @@ keeper_quorum = false
    through the intended entry point. A live process proves neither operator
    authorization nor a successful decision. On scanner loss the service stops.
    Investigate the cause and alarms before restarting. Never connect around it.
+   During normal shutdown, signal the service. Its private processes ignore
+   TERM, INT and HUP so the server can finish pending work and hang up. The
+   scanner's per-request deadline still applies.
 3. The scanner accepts the local v1 encoder only. Different field order, unusual
    escaping, depth above 24, more than 32,768 structural tokens, strings above
    384 KiB or out-of-bounds frames terminate a connection. The server applies
@@ -232,6 +244,9 @@ keeper_quorum = false
    existing journal, syncs before answering, and refuses corrupted records.
    A request can last at most 30 seconds. A negative decision stays negative
    on retry. Expiry releases its resource for a new ID. Journals stop at 8 MiB.
+   A voter without room for another entry repeats decisions that it has already
+   made, but makes no new one and no longer answers a survey. The service
+   goes on with the others. Watch `responding_voters` and replace it in time.
    Signed journal checkpoints chain each vote to the previous entry. Restart
    requires the exact trusted head. A missing head permits only an empty journal.
    A clock earlier than the last persisted decision causes abstention. The test
@@ -415,8 +430,62 @@ iams quorum-status -c grants.toml --challenge="$CHALLENGE" <proof.json
 
 Expect `scope=role_grant`, `signer_and_orderer_verified=true`, the expected
 active epoch, five eligible identities, a threshold of three and
-`reachability=unknown`. A probe does not consume votes or measure their
-availability. Verify actual enforcement on disposable accounts by observing
+`reachability=unknown` for the two-worker proof alone.
+
+#### Observe the voters
+
+For either supervised service, the management client can pass the fresh
+worker proof to `Network::survey(&proof).await` on its pinned voting network.
+Send the canonical JSON of the returned survey to the same status command
+with the same challenge and trusted profile. Use the result immediately.
+The client allows one outstanding survey and waits up to two seconds for
+five parallel responses. It uses the dedicated `iams-keeper-status/1` TLS
+protocol. Only a digest of the signed proof goes to the private processes.
+Each checks its provision, clock, journal health, room for another entry and
+lease before responding under a distinct Ed25519 signing purpose. Its clock
+may be up to two seconds behind the one that made the proof. This path cannot
+request a vote.
+
+The command verifies both worker signatures, the exact roster digest,
+strict key order and every included response. It reports `responding_voters`
+and `threshold_observed`. For example, two responses produce
+`responding_voters=2 threshold_observed=false`. The caller must check these
+values. A successful command means the observation verified. The earliest
+proof or voter lease expiry bounds the result. A relay can withhold replies.
+Silence includes delay, an expired lease, refusal or a disconnected host.
+Even five responses attest only to the challenged round. A factor verifier,
+database, orderer, signer or other service dependency can still be down.
+
+#### Monitor a supervised service
+
+The management client can request Prometheus text instead of the one-line
+report. Use the same proof procedure with a fresh challenge for each check.
+
+```sh
+iams quorum-status -c grants.toml --metrics --challenge="$CHALLENGE" <survey.json
+```
+
+A valid response has the label `scope="role_grant"` or `scope="oidc_issuer"`
+and the following gauges. All numbers use independently checked public
+evidence. The separate `iams_keeper_quorum_enforced` gauge remains zero
+because neither service enforces quorum for all IAMS operations.
+
+| Gauge under `iams_quorum_` | Meaning |
+|---|---|
+| `active_epoch` | Verified epoch for the pinned service |
+| `eligible_voters` and `required_approvals` | Five enrolled voters and the fixed threshold of three |
+| `observation_expires_seconds` | Unix time of the earliest proof expiry |
+| `voters_surveyed` | One when a voter survey was supplied, zero for a worker proof alone |
+| `responding_voters` and `threshold_observed` | Verified responses and whether at least three answered. Both samples are absent for a worker proof alone |
+
+Reject empty output or a nonzero exit status. Discard previous observations
+on any failure or expiry. Alert on a missing or expired observation before
+interpreting voter counts. A valid survey with zero responses still yields
+a successful status check. Never attach proof bytes, identities or a nonce
+to a metric, log or URL. Keep the exporter on a private management channel.
+This command creates no listener and makes no decision.
+
+Verify actual enforcement on disposable accounts by observing
 a two-voter refusal, an empty outbox and unchanged target, followed by one
 signed completion and a matching target revision with three voters.
 The executable example is the `--online` scenario in
@@ -435,6 +504,11 @@ The online grant fixture uses `iams grant-orderer`. Its supervisor pins
 one `order::process::Plan` including the exact proposal, snapshot, signer,
 domain, lease, database role and address, startup checkpoint and hold
 journal head. The grant worker locks an existing ordering key and hold file.
+Every grant transaction and recorded retry checks the externally pinned
+publication and minimum lease fence under the live epoch lock. Restoring
+a different startup record or shortening this lease stops even a running
+worker. This check depends on a trusted database and the supervisor's
+independent checkpoint.
 The control socket supplies a disposable restricted database password
 separately from the public pin. This profile requires a trusted loopback
 PostgreSQL service on the ordering host. It opens one connection before

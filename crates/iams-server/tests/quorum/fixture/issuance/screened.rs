@@ -1,100 +1,50 @@
-//! Only this disposable realm has an in-process adapter for ordinary
-//! authentication evidence. Every store call goes through a scanner child.
-//! Never dispatch a credential write through the evidence adapter.
-use super::super::ordering;
+//! Tamper with copies of already approved rows from the test owner.
+//! Every submitted mutation travels through both independently screened
+//! workers before it can touch the credential tables.
 use super::*;
-use iams_core::{
-    Store, StoreError,
-    model::{AuthCode, RefreshToken},
-};
-use iams_server::{
-    checks::{Checks, PublicKeys},
-    errands::{self, Errands},
-};
+use iams_core::model::{AuthCode, RefreshToken};
 
-struct Porter {
-    checks: Checks,
-    store: Arc<dyn Store>,
-    credentials: errands::Client,
+/// The verification channel serves exactly one account and never exposes
+/// general Store access. These refusals must leave the existing login limits
+/// intact, and the ordinary failed-password path must still work.
+pub(super) async fn verify_scope(t: &T) {
+    use crate::common::{start_flow, submit_password};
+    use iams_core::{model::Browser, policy::LockoutPolicy};
+
+    let account = || t.store.user_by_username(t.tenant, "bob");
+    let before = account().await.unwrap().unwrap();
+    assert!(t.store.user(UserId::generate()).await.is_err());
+    assert!(t.store.role_by_name(t.tenant, "admin").await.is_err());
+    assert!(t.store.update_user(before.clone()).await.is_err());
+    let different = LockoutPolicy {
+        max_failures: 99,
+        ..Default::default()
+    };
+    assert!(
+        t.store
+            .reserve_login_attempt(
+                before.id,
+                Browser::New,
+                t.state.provider.clock.now(),
+                &different
+            )
+            .await
+            .is_err()
+    );
+    assert!(account().await.unwrap().unwrap() == before);
+    let flow = start_flow(t, "openid offline_access").await;
+    let wrong = submit_password(t, &flow, "bob", "synthetic incorrect password").await;
+    assert_eq!(wrong.status, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(wrong.body.contains("Incorrect username or password."));
+    let after = account().await.unwrap().unwrap();
+    assert_eq!(
+        after.attempts.failed_logins,
+        before.attempts.failed_logins + 1
+    );
+    assert_eq!(after.attempts.pending_attempts, 0);
+    assert!(before.known_attempts == after.known_attempts && before.roles == after.roles);
 }
 
-#[async_trait::async_trait]
-impl Errands for Porter {
-    async fn run(&self, name: &str, json: &[u8]) -> Option<errands::Bytes> {
-        self.checks.allow(name, json).unwrap();
-        match name {
-            "put_code" | "put_refresh" => errands::use_store(&self.credentials, name, json).await,
-            "user"
-            | "tenant"
-            | "user_by_username"
-            | "client"
-            | "tenant_by_slug"
-            | "first_time"
-            | "reserve_login_attempt"
-            | "fail_login_attempt"
-            | "release_login_attempt"
-            | "count_for_nobody"
-            | "hold_back"
-            | "record_login_success"
-            | "spend"
-            | "create_pending"
-            | "pending"
-            | "update_pending"
-            | "take_pending"
-            | "redeem_code"
-            | "refresh"
-            | "consume_refresh"
-            | "family_marked" => errands::use_store(&*self.store, name, json).await,
-            "update_user" => {
-                let (user,) = errands::arguments::<(User,)>(json)?;
-                let mut before = self.store.user(user.id).await.unwrap().unwrap();
-                // TOTP use can advance its replay watermark. Never admit a
-                // grant or factor change on this internal route.
-                if let (Some(old), Some(new)) = (&mut before.mfa.totp, &user.mfa.totp) {
-                    assert!(new.last_used_step >= old.last_used_step);
-                    old.last_used_step = new.last_used_step;
-                }
-                // This synthetic account has one in-flight password/TOTP
-                // attempt and no failures or lockouts to clear.
-                if before.attempts.pending_attempts == 1 {
-                    before.attempts.pending_attempts = 0;
-                    before.attempts.pending_since = None;
-                }
-                before.card = user.card.clone();
-                before.last_use = user.last_use.clone();
-                before.updated_at = user.updated_at;
-                if before != user {
-                    return errands::result(&Result::<(), _>::Err(StoreError::Invalid(
-                        "unexpected authentication write".into(),
-                    )));
-                }
-                errands::use_store(&*self.store, name, json).await
-            }
-            _ => {
-                eprintln!("refused unexpected test method {name}");
-                errands::result(&Result::<(), _>::Err(StoreError::Invalid(
-                    "unsupported".into(),
-                )))
-            }
-        }
-    }
-}
-pub(super) async fn attach(
-    split: bool,
-    credentials: errands::Client,
-    prior: &T,
-    keys: &KeyRing,
-) -> (errands::Client, ordering::SessionTask) {
-    let public = PublicKeys::of(prior.setup.records_key(), keys);
-    let checks = Checks::new(&public, SealKey::new(&[5; 32]), ISSUER, None).unwrap();
-    checks.open();
-    let porter = Arc::new(Porter {
-        checks,
-        store: prior.store.clone(),
-        credentials,
-    });
-    ordering::channel(split, porter).await
-}
 pub(super) async fn confirm_code(t: &T, pool: &PgPool, schema: &str) {
     let row = query(&format!(
         "SELECT data FROM {schema}.auth_codes WHERE NOT used"

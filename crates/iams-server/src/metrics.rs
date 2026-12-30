@@ -6,6 +6,9 @@
 //! own, which is off unless the configuration has one, and which only answers
 //! whoever has the token if other machines can reach it.
 
+#[cfg(target_os = "linux")]
+mod quorum;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Display, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};

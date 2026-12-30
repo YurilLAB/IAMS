@@ -64,10 +64,20 @@ impl Channel {
         })
     }
     pub(crate) fn observe(&self, r: &Request, observation: &Observation) -> Option<Vec<u8>> {
+        self.health(RecordWork::Observe(
+            Box::new(r.clone()),
+            Box::new(observation.clone()),
+        ))
+    }
+
+    pub(crate) fn observe_issuer(&self, observation: &Observation) -> Option<Vec<u8>> {
+        self.health(TokenWork::<()>::Observe(Box::new(observation.clone())))
+    }
+
+    fn health(&self, request: impl Serialize) -> Option<Vec<u8>> {
         let mut slot = self.slot.try_lock().ok()?;
         let mut line = slot.take()?;
         line.start();
-        let request = RecordWork::Observe(Box::new(r.clone()), Box::new(observation.clone()));
         line.send(&request, MAX).ok()?;
         let result = line.receive::<Option<Vec<u8>>>(512).ok()?;
         *slot = Some(line);
@@ -125,7 +135,7 @@ impl TokenSigner for Channel {
         bodies: &Bodies,
         reserve: Reservation<'_>,
     ) -> Option<(Signed, Ordered)> {
-        self.exchange(&(e, votes, bodies), reserve)
+        self.exchange(&TokenWork::Sign((e, votes, bodies)), reserve)
     }
 }
 

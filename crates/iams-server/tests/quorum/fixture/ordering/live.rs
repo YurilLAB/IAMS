@@ -23,7 +23,7 @@ impl Gateway {
         }
     }
     fn binary() -> &'static Path {
-        Path::new(env!("CARGO_BIN_EXE_iams"))
+        Path::new(crate::IAMS)
     }
     fn check_invalid(site: &Site, worker: &worker::Worker) {
         let mut bad = Self::plan(site, worker);
@@ -79,12 +79,19 @@ impl Gateway {
         );
         assert!(!run("serve").status.success());
     }
-    fn status(worker: &worker::Worker, nonce: [u8; 32], proof: &impl Serialize) {
+    fn status(
+        worker: &worker::Worker,
+        nonce: [u8; 32],
+        proof: &impl Serialize,
+        responding: Option<usize>,
+    ) {
         let bytes = serde_json::to_vec(proof).unwrap();
-        let check = |nonce: [u8; 32], input: &[u8]| {
+        let check = |nonce: [u8; 32], input: &[u8], metrics: bool| {
             let mut child = Command::new(Self::binary())
                 .env_clear()
-                .args(["quorum-status", "--config"])
+                .arg("quorum-status")
+                .args(metrics.then_some("--metrics"))
+                .arg("--config")
                 .arg(&worker.profile)
                 .arg(format!("--challenge={}", b64::encode(nonce)))
                 .stdin(Stdio::piped())
@@ -95,18 +102,37 @@ impl Gateway {
             child.stdin.take().unwrap().write_all(input).unwrap();
             child.wait_with_output().unwrap()
         };
-        let verified = check(nonce, &bytes);
+        let verified = check(nonce, &bytes, false);
         assert!(verified.status.success() && verified.stderr.is_empty());
         let text = String::from_utf8(verified.stdout).unwrap();
         assert!(text.contains(
             "signer_and_orderer_verified=true active_epoch=1 eligible_voters=5 threshold=3"
         ));
-        assert!(text.contains("reachability=unknown service_wide_enforcement=false"));
+        if let Some(n) = responding {
+            assert!(
+                text.contains(&format!(
+                    "responding_voters={n} threshold_observed={} service_wide_enforcement=false",
+                    n >= 3
+                )),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains("reachability=unknown service_wide_enforcement=false"));
+        }
         assert!(!text.contains(&b64::encode(nonce)) && text.len() < 240);
+        let metrics = check(nonce, &bytes, true);
+        assert!(metrics.status.success() && metrics.stderr.is_empty());
+        let samples = String::from_utf8(metrics.stdout).unwrap();
+        assert!(samples.contains("iams_quorum_active_epoch{scope=\"role_grant\"} 1\n"));
+        assert!(samples.contains("iams_keeper_quorum_enforced 0\n"));
+        assert_eq!(samples.contains("responding_voters"), responding.is_some());
+        assert!(!samples.contains(&b64::encode(nonce)) && samples.len() < 2048);
         for rejected in [
-            check([2; 32], &bytes),
-            check(nonce, b"{\"secret\":false}"),
-            check(nonce, &[b'x'; 4097]),
+            check([2; 32], &bytes, false),
+            check(nonce, b"{\"secret\":false}", false),
+            check(nonce, &[b'x'; 4097], false),
+            check([2; 32], &bytes, true),
+            check(nonce, b"{\"secret\":false}", true),
         ] {
             assert!(!rejected.status.success());
             assert!(rejected.stdout.is_empty());
@@ -224,7 +250,7 @@ async fn fresh(url: &str, split: bool) {
     let (mut gate, client) = Gateway::launch(&site, &worker, links.network.clone(), split).await;
     let challenge = *random::bytes();
     let proof = gate.supervisor.observe(challenge).unwrap().unwrap();
-    Gateway::status(&worker, challenge, &proof);
+    Gateway::status(&worker, challenge, &proof, None);
     let plan = Gateway::plan(&site, &worker);
     let domain = Lease::domain_pin(&site.request.proposal.domain).unwrap();
     let now = SystemClock.now();
@@ -244,6 +270,17 @@ async fn fresh(url: &str, split: bool) {
             .is_none()
     );
     assert!(gate.supervisor.observe([0; 32]).unwrap().is_none());
+    // A live status query uses no voting slot, submission or decision.
+    for n in [2, 3, 5] {
+        links.faults.reachable(n);
+        let nonce = *random::bytes();
+        let proof = gate.supervisor.observe(nonce).unwrap().unwrap();
+        let survey = links.network.survey(&proof).await.unwrap();
+        Gateway::status(&worker, nonce, &survey, Some(n));
+    }
+    assert_eq!(gate.supervisor.status().unwrap().submissions, 0);
+    assert_eq!(worker.control.status().unwrap().commits, 0);
+    iams_core::conformance::observed("pg-grant-voter-status");
     let submit = || admission::submit(&site, &site.view, &site.request, client.clone());
     assert!(client.update_user(site.user.clone()).await.is_err());
     assert_eq!(links.network.counts().completed, 0);
@@ -367,7 +404,93 @@ async fn fresh(url: &str, split: bool) {
         .unwrap();
     writer.retire(&order.pool).await;
 }
+/// Simulate a database restore in the trusted administrative session.
+/// The live worker must see both the retained publication and the lease
+/// floor for an initial grant and for returning a recorded result.
+async fn restored(url: &str) {
+    let keys = std::array::from_fn(|_| KeeperSecret::generate());
+    let key = SigningKey::generate(Algorithm::EdDSA);
+    let signer = Signer::start();
+    let site = Site::new(&keys, sha256(signer.public.to_bytes()), &key, 30).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut peers: [_; 5] = std::array::from_fn(|i| {
+        let path = dir.path().join(i.to_string());
+        iams_server::keystore::write_private(&path, b"").unwrap();
+        Peer::start(&keys[i], &site, &path, None)
+    });
+    let started = peers.each_ref().map(|p| p.ready.clone());
+    let (order, store, _) = initialize(url, &site, signer, key, &started).await;
+    let writer = rights::Login::provision(&order).await;
+    let mut worker = worker::Worker::launch(&order, &site, url, &writer, dir.path(), [0; 32]).await;
+    let votes: Vec<_> = peers[2..]
+        .iter_mut()
+        .map(|p| p.vote(&site.request).unwrap())
+        .collect();
+    assert!(site.view.permits(&site.request, &votes, SystemClock.now()));
+    let digest = site.request.proposal.ballot().digest;
+    let endpoint = Submit::new(worker.app.try_clone().unwrap()).unwrap();
+    for committed in [false, true] {
+        let expected = store.user(site.user.id).await.unwrap().unwrap();
+        let previous = outbox::counts(&order).await;
+        for (table, field, delta) in [
+            ("startup", "published", 1_i64),
+            ("fence", "leased_until", -1),
+        ] {
+            let sql = format!(
+                "UPDATE {}.{table} SET {field}={field}+$1 WHERE singleton",
+                order.schema
+            );
+            for offset in [delta, -delta] {
+                assert_eq!(
+                    query(&sql)
+                        .bind(offset)
+                        .execute(&order.pool)
+                        .await
+                        .unwrap()
+                        .rows_affected(),
+                    1
+                );
+                if offset == delta {
+                    assert!(endpoint.observe(*random::bytes()).unwrap().is_none());
+                    assert!(
+                        matches!(
+                            endpoint.submit(digest, &votes).await.unwrap(),
+                            approval::ResultOfGrant::Denied
+                        ),
+                        "grant requires the current {table} even on retry"
+                    );
+                    assert_eq!(store.user(site.user.id).await.unwrap().unwrap(), expected);
+                    assert_eq!(outbox::counts(&order).await, previous);
+                }
+            }
+        }
+        let result = endpoint.submit(digest, &votes).await.unwrap();
+        assert!(matches!(
+            (committed, result),
+            (false, approval::ResultOfGrant::Committed(_))
+                | (true, approval::ResultOfGrant::Recorded(_))
+        ));
+    }
+    let status = worker.control.status().unwrap();
+    assert_eq!((status.commits, status.recorded, status.denied), (1, 1, 4));
+    let user = store.user(site.user.id).await.unwrap().unwrap();
+    assert!(user.has_role(site.role.id, SystemClock.now()));
+    assert!(is_genuine(&order.signer.public, &user));
+    assert_eq!(user.version, site.user.version + 1);
+    assert_eq!(outbox::counts(&order).await, (1, 0, 0));
+    worker.stop();
+    drop(peers);
+    query(&format!("DROP SCHEMA {} CASCADE", order.schema))
+        .execute(&order.pool)
+        .await
+        .unwrap();
+    writer.retire(&order.pool).await;
+    iams_core::conformance::observed("pg-grant-publication");
+}
 pub(in crate::fixture) async fn exercise(url: &str) {
+    tokio::time::timeout(Duration::from_secs(35), restored(url))
+        .await
+        .unwrap();
     for split in [false, true] {
         tokio::time::timeout(Duration::from_secs(35), fresh(url, split))
             .await

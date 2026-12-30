@@ -1794,6 +1794,7 @@ fn a_front_machine_has_nothing_worth_stealing() {
         keeper[..3].iter().all(|n| *n > 0),
         "the search doesn't work"
     );
+    iams_core::conformance::observed("root-split-separation");
 }
 
 /// Everybody who can reach the address can try.
@@ -1913,11 +1914,25 @@ fn with_postgres_and_a_local_list(change: impl FnOnce(&mut Site)) {
     change(&mut site);
     a_day_at_work(&site, &inbox);
     assert!(!site.data().join("store").exists());
+    iams_core::conformance::observed(if site.back.is_some() {
+        "pg-list-split"
+    } else {
+        "pg-list-local"
+    });
 }
 
 /// Run a statement with `psql`, or say why not.
 fn sql(url: &str, statement: &str) -> Result<String, String> {
+    sql_as(url, statement, None)
+}
+
+fn sql_as(url: &str, statement: &str, user: Option<u32>) -> Result<String, String> {
     let mut psql = Command::new("psql");
+    if let Some(id) = user {
+        // Same account as Site::command. The test harness itself can walk
+        // directories the server may not be able to traverse.
+        psql.uid(id).gid(id).current_dir("/");
+    }
     let out = psql
         .args(["-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c"])
         .args([statement, url])
@@ -1946,28 +1961,55 @@ fn a_database_on_this_machine_is_reached_through_its_socket() {
         eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
         return;
     };
-    let folder = sql(&url, "SHOW unix_socket_directories").unwrap_or_default();
+    // A service container can expose its socket at a different host path.
+    let folder = std::env::var("IAMS_TEST_PG_SOCKET")
+        .unwrap_or_else(|_| sql(&url, "SHOW unix_socket_directories").unwrap_or_default());
     let mut local = url::Url::parse(&url).unwrap();
     let socket = format!("{folder}/.s.PGSQL.{}", local.port().unwrap_or(5432));
     local.query_pairs_mut().append_pair("host", &folder);
     // By default, only the user of the same name gets in this way.
-    if !Path::new(&socket).exists() || sql(local.as_str(), "SELECT 1").is_err() {
+    if !Path::new(&socket).exists()
+        || sql(local.as_str(), "SELECT inet_client_addr() IS NULL").as_deref() != Ok("t")
+    {
+        assert!(
+            std::env::var_os("IAMS_TEST_PG_SOCKET").is_none(),
+            "configured PostgreSQL socket is unreachable"
+        );
         eprintln!("note: skipped, the database can't be reached at {socket}");
         return;
     }
-    if !have_own_root() {
-        return;
+    iams_core::conformance::observed("pg-socket-psql");
+    if root() {
+        let local_user = sql_as(
+            local.as_str(),
+            "SELECT inet_client_addr() IS NULL",
+            Some(ORDINARY_USER),
+        );
+        assert!(
+            local_user.as_deref() == Ok("t"),
+            "the ordinary application user must also reach PostgreSQL over the socket"
+        );
+        iams_core::conformance::observed("pg-socket-application-user");
     }
+    // Always exercise the real application connection. The additional
+    // mount restrictions require unprivileged user namespaces.
+    let private_mount = have_own_root();
+    let schema = format!("soc{}", unique());
+    let _cleanup = Afterwards(|| {
+        let _ = sql(&url, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+    });
     let mut site = Site::new(
         "",
         &format!(
-            "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"soc{}\"\n\
+            "[storage]\nbackend = \"postgres\"\ndatabase_url_env = \"DB\"\nschema = \"{schema}\"\n\
              [security]\npasskeys = \"off\"\nlogin_min_response_ms = 0\nbreached_passwords = \"off\"",
-            unique()
         ),
     );
     site.env.insert("DB".into(), local.into());
     for old_kernel in [true, false] {
+        if old_kernel && !private_mount {
+            continue;
+        }
         site.old_kernel = old_kernel;
         let running = site.start();
         assert!(
@@ -1976,7 +2018,16 @@ fn a_database_on_this_machine_is_reached_through_its_socket() {
             running.log()
         );
         site.sign_in(PASSWORD, None).unwrap();
+        let connected = format!(
+            "SELECT bool_and(client_addr IS NULL AND client_port = -1)
+             FROM pg_stat_activity WHERE datname = current_database()
+             AND starts_with(application_name, 'iams/{schema}/')"
+        );
+        assert_eq!(sql(&url, &connected).as_deref(), Ok("t"));
         running.stop();
+        if !private_mount {
+            continue;
+        }
         // Other services are not there for it.
         let (_, said) = site.run(&["check-isolation"]);
         let what = "connect to other services through socket files";
@@ -1986,6 +2037,10 @@ fn a_database_on_this_machine_is_reached_through_its_socket() {
             "{said}"
         );
         assert!(said.contains(&format!("to services in {folder}")), "{said}");
+    }
+    iams_core::conformance::observed("pg-socket-sign-in");
+    if private_mount {
+        iams_core::conformance::observed("pg-socket-isolation");
     }
 }
 
@@ -2088,6 +2143,7 @@ fn a_database_role_that_can_only_do_its_work() {
         }
     }
     assert!(possible.is_empty(), "{possible:?}");
+    iams_core::conformance::observed("pg-isolation");
 }
 
 #[test]
@@ -2663,6 +2719,7 @@ fn requests_that_never_end_keep_nobody_out() {
         let files = fs::read_dir(format!("/proc/{}/fd", running.child.id()));
         let files = files.unwrap().count();
         assert!((100..256).contains(&files), "{files}");
+        iams_core::conformance::observed("root-descriptor-limit");
     }
     // Nor can they keep the server from ending.
     let asked = Instant::now();
@@ -2731,6 +2788,7 @@ fn commands_of_root_leave_the_files_to_the_service() {
         assert!(!ok, "{said}");
     }
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+    iams_core::conformance::observed("root-file-ownership");
 }
 
 /// A command with the wrong configuration file, or in the wrong place, would
@@ -4096,6 +4154,7 @@ fn the_server_has_neither_keys_nor_passwords() {
     assert_eq!(keeper[4..], [0; 2]);
     assert_eq!(porter[..4], [0; 4]);
     assert!(porter[4] > 0 && porter[5] > 0, "the search doesn't work");
+    iams_core::conformance::observed("root-process-separation");
 }
 
 #[test]
@@ -4287,6 +4346,7 @@ fn approved_keepers_share_sign_ins_and_sign_outs() {
         assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
     }
     sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
+    iams_core::conformance::observed("pg-shared-sign-in");
 }
 
 /// Two servers with one database, behind a load balancer that sends everybody to
@@ -4389,6 +4449,7 @@ fn two_servers_defend_themselves_as_one() {
         assert!(!said.contains(secret), "{secret}");
     }
     sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
+    iams_core::conformance::observed("pg-shared-limits");
 }
 
 /// Somebody can write to the database, and has kept what was in it. They know the
@@ -4485,6 +4546,7 @@ fn an_older_account_is_no_use_at_any_server() {
         assert!(ok, "{said}");
     }
     ask(format!("DROP SCHEMA {schema} CASCADE"));
+    iams_core::conformance::observed("pg-account-rollback");
 }
 
 /// Somebody puts an older copy of the database in its place while IAMS is running. As soon
@@ -4554,6 +4616,7 @@ fn an_older_database_is_one_mail() {
     assert_eq!(site.count("system.store_older", "failure"), 1);
     assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
     ask(format!("DROP SCHEMA {schema} CASCADE"));
+    iams_core::conformance::observed("pg-store-rollback");
 }
 
 /// Somebody does the same harmless thing hundreds of times. What matters is told
@@ -5165,6 +5228,7 @@ fn the_agent_of_openssh_signs_tokens() {
     assert_eq!(fingerprint_of(&key), print);
     assert!(is_signed_by(&token, &key));
     running.stop();
+    iams_core::conformance::observed("openssh-agent");
 }
 
 /// What is on the disk then is worth nothing without whoever keeps the key.
@@ -5403,6 +5467,7 @@ fn an_alarm_at_one_server_counts_at_the_other() {
     first.stop();
     second.stop();
     sql(&url, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
+    iams_core::conformance::observed("pg-shared-alarm");
 }
 
 #[test]
@@ -5496,6 +5561,7 @@ fn administrators_do_everything_in_the_console() {
     ] {
         assert_eq!(site.count(action, "success"), times, "{action}");
     }
+    iams_core::conformance::observed("admin-js");
 }
 
 /// The console has a port, and answers there. Returns that, and its section.
@@ -6221,6 +6287,7 @@ fn taking_back_goes_for_every_instance() {
     for site in [&one, &two] {
         assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
     }
+    iams_core::conformance::observed("pg-incident-recovery");
 }
 
 /// Whoever has taken over the server and doesn't leave when it should. This is not a test:
@@ -6445,6 +6512,11 @@ fn one_ends_after_an_alarm(change: impl FnOnce(&mut Site)) {
         again.log()
     );
     second.stop();
+    iams_core::conformance::observed(if one.back.is_some() {
+        "pg-stop-split"
+    } else {
+        "pg-stop-local"
+    });
 }
 
 /// The key belongs to the user of the service, and root makes sure that everything is right.
@@ -6518,6 +6590,7 @@ fn scanned_local_and_split_sign_in() {
         site.sign_in(PASSWORD, None).unwrap();
         running.stop();
     }
+    iams_core::conformance::observed("scanner-both-paths");
 }
 
 #[test]
@@ -6537,10 +6610,24 @@ fn scanner_loss_stops_service_and_restart_recreates_the_filter() {
     assert!(killed.success());
     assert!(!running.ended().success());
     gone(pid);
+    wait_for("scanner failure", || {
+        (site.count("system.stop", "failure") == 1).then_some(())
+    });
     let fresh = site.start();
-    assert_ne!(fresh.process("iams-scanner"), pid);
+    let second = fresh.process("iams-scanner");
+    assert_ne!(second, pid);
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &second.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
     site.sign_in(PASSWORD, None).unwrap();
     fresh.stop();
+    assert_eq!(site.count("system.stop", "failure"), 1);
+    assert_eq!(site.count("system.stop", "success"), 1);
+    iams_core::conformance::observed("scanner-restart");
 }
 
 #[test]

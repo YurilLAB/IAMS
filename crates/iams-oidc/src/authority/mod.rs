@@ -17,9 +17,9 @@
 //! * **Password hashes are encrypted** with a key that only it has.
 //! * **What it does is in the audit log**, whatever the server says.
 //!
-//! Tickets and grants are sealed with that key and kept by the server. Those of
-//! people who are signed in outlast a restart, and those of a sign-in that is
-//! going on don't: nobody would know which of them had been used ([`restart`]).
+//! The server keeps sealed tickets and grants. Existing sessions survive
+//! a restart. People still signing in must start over because the authority
+//! can no longer establish which tickets have already been used.
 //!
 //! What remains is described in `docs/THREAT_MODEL.md`: an intruder can act as
 //! the people who sign in *while* they are in the server.
@@ -141,7 +141,7 @@ pub enum Refusal {
         missing: policies::Missing,
     },
     /// The same, but it only takes that the owner of the account confirms the key of the
-    /// browser. See [`Authority::confirm_browser`].
+    /// browser. See [`Ask::ConfirmBrowser`].
     #[error("the browser is not confirmed")]
     Unconfirmed(Unconfirmed),
     /// Nothing gets to the collector of the audit log, and the settings say that nobody
@@ -659,7 +659,7 @@ struct InvitationClaims {
     e: String,
     /// When.
     t: u64,
-    /// Good until then, if that isn't [`INVITATION_TTL_SECS`].
+    /// Good until then, if that isn't [`crate::invite::INVITATION_TTL_SECS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     until: Option<u64>,
 }

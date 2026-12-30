@@ -110,7 +110,11 @@ impl Executor for Endpoint {
 
 /// The same mutually pinned TLS transport and back relay used after
 /// session admission. Session startup is covered by the isolation test.
-async fn through_back(client: errands::Client) -> errands::Client {
+pub(super) async fn through_back(client: errands::Client) -> errands::Client {
+    errands::Client::with_screening(through_back_socket(client).await, true, |_| {})
+}
+
+pub(super) async fn through_back_socket(client: errands::Client) -> tokio::net::UnixStream {
     use iams_server::link::{self, LinkKey};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -138,7 +142,7 @@ async fn through_back(client: errands::Client) -> errands::Client {
         })
         .await;
     });
-    errands::Client::with_screening(ours, true, |_| {})
+    ours
 }
 
 pub(super) type SessionTask = (tokio::task::JoinHandle<io::Result<()>>, Child);
@@ -148,7 +152,7 @@ pub(super) async fn channel(
 ) -> (errands::Client, SessionTask) {
     let (front, input) = UnixStream::pair().unwrap();
     let (output, back) = UnixStream::pair().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+    let child = Command::new(crate::IAMS)
         .arg("scanner")
         .env_clear()
         .stdin(OwnedFd::from(input))

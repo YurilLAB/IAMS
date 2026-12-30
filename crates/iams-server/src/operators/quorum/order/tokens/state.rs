@@ -8,34 +8,28 @@ use iams_crypto::b64;
 
 pub(super) async fn current(
     pool: &PgPool,
-    schema: &str,
     view: &Issuance,
     a: &Attestation,
-    window: &std::ops::Range<u64>,
-    profile: Option<(&rights::Issuer, rights::Writer)>,
+    permit: &Permit,
 ) -> Result<Option<Transaction<'static, Postgres>>, Error> {
-    let now = SystemClock.now();
-    if !window.contains(&now) || !view.verified(a, now) {
+    if !view.verified(a, SystemClock.now()) {
         return Ok(None);
     }
     let p = &a.statement;
-    let mut tx = epoch::transaction(pool, schema).await?;
-    if let Some((roles, login)) = profile
-        && !roles.check(&mut tx, schema, login).await?
-    {
-        return Ok(None);
-    }
-    let Some((domain, ops)) = epoch::pinned(
-        &mut tx,
-        p.issued.max(window.start),
-        p.expires.min(window.end),
-    )
-    .await?
-    else {
+    let Some(mut tx) = permit.current(pool, view, p.issued..p.expires).await? else {
         return Ok(None);
     };
-    if domain != view.domain || ops != view.operators {
-        return Ok(None);
+    // Serialize every family operation against its original login, even
+    // before the first refresh row exists. An end is irreversible.
+    let family = crate::operators::quorum::issuer::family(p);
+    let login = query("SELECT end_id IS NULL AS live FROM releases WHERE output=$1 FOR UPDATE")
+        .bind(family.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+    match login {
+        Some(row) if !row.try_get::<bool, _>("live")? => return Ok(None),
+        None if !matches!(p.flow, Flow::Login { .. }) => return Ok(None),
+        _ => {}
     }
     let row = query(
         "SELECT u.data AS account,c.data AS client
@@ -52,23 +46,13 @@ pub(super) async fn current(
     let client = row.try_get::<Json<OAuthClient>, _>("client")?.0;
     // Whoever knows the name can have attempts counted in this row, which makes it a newer
     // one. What the authority has signed must still be the same, and it must not be older.
-    if !user.is_active()
-        || user.for_emergencies
+    if !view.account(&user)
+        || !view.client(&client)
         || user.id != p.subject
         || user.tenant_id != p.tenant
-        || !user.roles.is_empty()
         || !user.accepts_token_issued_at(p.authenticated)
         || user.version < p.revision
         || fingerprint(&user.card) != Some(p.card)
-        || !is_genuine(&view.records, &user)
-        || !is_genuine(&view.records, &client)
-        || client.client_id != view.policy.client
-        || client.tenant_id != p.tenant
-        || fingerprint(&client) != Some(view.policy.client_digest)
-        || !client
-            .redirect_uris
-            .iter()
-            .any(|u| sha256(u.as_bytes()) == view.policy.redirect)
         || !p.scopes.iter().all(|s| client.allowed_scopes.contains(s))
         || !previous(&mut tx, p, view).await?
     {

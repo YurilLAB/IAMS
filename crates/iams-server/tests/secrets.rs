@@ -80,6 +80,7 @@ fn what_git_has_kept_is_pointed_out_and_found() {
     fs::remove_dir_all(place.join(".git")).unwrap();
     let (ok, said) = find_secrets(&named(place), Stdio::null());
     assert!(ok && !said.contains("git"), "{said}");
+    iams_core::conformance::observed("git-history");
 }
 
 /// Where the application runs. Only the public part leaves the place.

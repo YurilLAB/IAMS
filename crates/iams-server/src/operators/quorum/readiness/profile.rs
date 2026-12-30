@@ -1,8 +1,10 @@
-//! A separate, closed configuration grammar for a supervised grant service.
+//! A separate, closed configuration grammar for a supervised experimental service.
 //! The normal server cannot load this file and no profile may select a
 //! generic Store, an alternate dispatcher, a threshold or a signing key.
-use super::{Lease, Plan, Proof, b64, invalid};
+use super::{Digest, Domain, Lease, Report, Scope};
 use crate::config::Isolation;
+use crate::operators::quorum::wire::invalid;
+use iams_crypto::b64;
 use rustix::fs::OFlags;
 use serde::Deserialize;
 use std::{
@@ -21,7 +23,7 @@ struct Server {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grants {
+struct Pins {
     version: u32,
     enrollment: String,
     domain: String,
@@ -31,14 +33,16 @@ struct Grants {
 #[serde(deny_unknown_fields)]
 struct Document {
     server: Server,
-    quorum_grants: Grants,
+    quorum_grants: Option<Pins>,
+    quorum_oidc: Option<Pins>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Profile {
-    root: [u8; 32],
-    domain: [u8; 32],
-    startup: [u8; 32],
+    pub(super) scope: Scope,
+    pub(super) root: [u8; 32],
+    pub(super) domain: [u8; 32],
+    pub(super) startup: [u8; 32],
 }
 
 impl std::fmt::Debug for Profile {
@@ -74,7 +78,11 @@ impl Profile {
             return None;
         }
         let doc: Document = toml::from_str(text).ok()?;
-        let pins = doc.quorum_grants;
+        let (scope, pins) = match (doc.quorum_grants, doc.quorum_oidc) {
+            (Some(grants), None) => (Scope::Grant, grants),
+            (None, Some(issuer)) => (Scope::Issuer, issuer),
+            _ => return None,
+        };
         if !doc.server.keeper_quorum
             || !doc.server.scan_errands
             || doc.server.isolation != Isolation::Require
@@ -86,16 +94,36 @@ impl Profile {
         let domain = decode(&pins.domain)?;
         let startup = decode(&pins.startup)?;
         (root != domain && domain != startup && root != startup).then_some(Self {
+            scope,
             root,
             domain,
             startup,
         })
     }
 
-    pub(crate) fn matches(&self, plan: &Plan) -> bool {
-        self.root == plan.root
-            && self.startup == plan.startup
-            && Lease::domain_pin(&plan.request.proposal.domain) == Some(self.domain)
+    pub fn scope(&self) -> &'static str {
+        match self.scope {
+            Scope::Grant => "role_grant",
+            Scope::Issuer => "oidc_issuer",
+        }
+    }
+
+    pub fn issuer(&self) -> bool {
+        self.scope == Scope::Issuer
+    }
+
+    pub(crate) fn issuer_matches(&self, root: Digest, startup: Digest, domain: &Domain) -> bool {
+        self.scope == Scope::Issuer
+            && self.root == root
+            && self.startup == startup
+            && Lease::domain_pin(domain) == Some(self.domain)
+    }
+
+    pub(crate) fn grants(&self, root: Digest, startup: Digest, domain: &Domain) -> bool {
+        self.scope == Scope::Grant
+            && self.root == root
+            && self.startup == startup
+            && Lease::domain_pin(domain) == Some(self.domain)
     }
 
     /// A public health proof from the management channel. It contains
@@ -106,6 +134,18 @@ impl Profile {
         nonce: &str,
         clock: &impl iams_core::Clock,
     ) -> Option<(u64, u64)> {
+        let report = self.report(input, nonce, clock)?;
+        Some((report.epoch, report.until))
+    }
+
+    /// Accept the original proof or one with challenged voter responses.
+    /// Both have the same strict size bound and canonical encoding.
+    pub fn report(
+        &self,
+        input: impl Read,
+        nonce: &str,
+        clock: &impl iams_core::Clock,
+    ) -> Option<Report> {
         let nonce = decode(nonce)?;
         let mut bytes = Vec::new();
         input.take(4097).read_to_end(&mut bytes).ok()?;
@@ -113,11 +153,9 @@ impl Profile {
             return None;
         }
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        let proof: Proof = serde_json::from_slice(bytes).ok()?;
-        if serde_json::to_vec(&proof).ok()? != bytes {
-            return None;
-        }
-        proof.verify(self.root, self.domain, self.startup, nonce, clock.now())
+        let now = clock.now();
+        let report = self.report_bytes(bytes, nonce, now)?;
+        (now..report.until).contains(&clock.now()).then_some(report)
     }
 }
 
@@ -146,6 +184,14 @@ startup = "{}"
         );
         let profile = Profile::parse(&text).unwrap();
         assert_eq!(profile.root, [1; 32]);
+        assert_eq!(profile.scope(), "role_grant");
+        let oidc = text.replace("quorum_grants", "quorum_oidc");
+        let issuer = Profile::parse(&oidc).unwrap();
+        assert_eq!(issuer.scope(), "oidc_issuer");
+        assert!(crate::config::Config::parse(&oidc).is_err());
+        let (_, second) = oidc.split_once("[quorum_oidc]").unwrap();
+        assert!(Profile::parse(&format!("{text}[quorum_oidc]{second}")).is_none());
+        assert!(Profile::parse(text.split_once("[quorum_grants]").unwrap().0).is_none());
         assert!(crate::config::Config::parse(&text).is_err());
         for bad in [
             text.replace("keeper_quorum = true", "keeper_quorum = false"),
@@ -163,6 +209,7 @@ startup = "{}"
             format!("{}{}", " ".repeat(4100), text),
         ] {
             assert!(Profile::parse(&bad).is_none());
+            assert!(Profile::parse(&bad.replace("quorum_grants", "quorum_oidc")).is_none());
         }
     }
 }

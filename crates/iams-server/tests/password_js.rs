@@ -102,4 +102,5 @@ fn the_key_keeper_understands_the_page() {
     // The length says nothing about an ordinary password.
     let (long, ordinary) = lengths.split_last().unwrap();
     assert!(ordinary.iter().all(|l| l == &ordinary[0]) && long > &ordinary[0]);
+    iams_core::conformance::observed("password-js");
 }

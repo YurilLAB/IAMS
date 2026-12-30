@@ -97,8 +97,8 @@ pub(super) async fn fenced(
     let Some((domain, recorded)) = pinned(&mut tx, issued, expires).await? else {
         return Ok(None);
     };
-    if let Some(writer) = order.writer
-        && !writer.check(&mut tx, order.schema).await?
+    if let Some((writer, publication)) = &order.writer
+        && (!publication.matches(&mut tx).await? || !writer.check(&mut tx, order.schema).await?)
     {
         return Ok(None);
     }

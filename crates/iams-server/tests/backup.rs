@@ -846,6 +846,7 @@ async fn the_logs_of_other_instances_count_too() {
         new.start().await;
     }
     two.cfg.storage.schema = None;
+    iams_core::conformance::observed("pg-backup-peer");
 }
 
 /// Somebody was in, and made themselves at home before the backup was made.
@@ -3287,6 +3288,7 @@ async fn the_log_of_another_instance_says_that_it_was_iams() {
     done.unwrap();
     let bob = of(&there.contents().await, "bob").clone();
     assert!(!bob.is_active() && bob.password_hash == before);
+    iams_core::conformance::observed("pg-backup");
 }
 
 /// The account is as it was, but one of its roles isn't.

@@ -4,11 +4,11 @@
 use super::signer::Signer;
 use super::*;
 use crate::common::{ISSUER, REDIRECT, T};
-use iams_core::ManualClock;
-use iams_crypto::{KeyRing, SealKey, SigningKey};
+use iams_crypto::{KeyRing, SigningKey};
 use iams_oidc::authority::release::{Attestation, Authorized, Bodies, Ordered, Service};
 use iams_server::operators::quorum::{
     collect::{Counts, Stop},
+    holds::family,
     issuer::{Issuance, Policy, gate::Gate},
     order::tokens::TokenSigner,
 };
@@ -16,9 +16,13 @@ use sqlx_core::{query::query, row::Row, types::Json};
 use sqlx_postgres::PgPool;
 use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use tokio::sync::mpsc;
+mod ending;
 pub(super) mod flows;
+mod readiness;
+mod recovery;
 mod rights;
 mod screened;
+mod supervised;
 mod worker;
 
 #[derive(Debug, Copy, Clone)]
@@ -28,6 +32,11 @@ enum Schedule {
     RevokeWhileVoting,
     /// Somebody else tries a password for the same account.
     GuessWhileVoting,
+    /// Somebody else has the account locked for longer than anybody waits.
+    Busy,
+    EndFamily,
+    HoldBeforeSign,
+    HoldBeforeWrite,
     Bench(measure::Case),
 }
 struct Job {
@@ -38,7 +47,6 @@ struct Job {
 }
 #[derive(Debug)]
 struct Bridge {
-    clock: Arc<ManualClock>,
     schedule: Arc<Mutex<Schedule>>,
     tx: mpsc::Sender<Job>,
     online: Live,
@@ -61,13 +69,17 @@ impl Service for Bridge {
                 }
                 case.setup(&live.faults);
             }
-            Schedule::Reach(_) | Schedule::RevokeWhileVoting | Schedule::GuessWhileVoting => {
+            Schedule::Reach(_)
+            | Schedule::RevokeWhileVoting
+            | Schedule::GuessWhileVoting
+            | Schedule::Busy
+            | Schedule::HoldBeforeSign
+            | Schedule::EndFamily
+            | Schedule::HoldBeforeWrite => {
                 return self.probe(e, b, schedule);
             }
         }
-        let answer = live.gate.authorize(e, b);
-        self.clock.set(SystemClock.now());
-        answer
+        live.gate.authorize(e, b)
     }
 }
 impl Bridge {
@@ -83,9 +95,7 @@ impl Bridge {
                 reply,
             })
             .ok()?;
-        let result = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        self.clock.set(SystemClock.now());
-        result
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 }
 
@@ -94,12 +104,22 @@ struct Installation {
     peers: [Peer; 5],
     keys: [KeeperSecret; 5],
     order: SigningKey,
+    operator: OperatorSecret,
     signer: Signer,
     view: Issuance,
     provision: Provision,
 }
-impl Installation {
-    fn new(signer: Signer, policy: Policy) -> Self {
+/// Select the original trust anchors before the factor verifier
+/// generates its ephemeral run key. Approve the completed policy afterwards.
+struct Founders {
+    keys: [KeeperSecret; 5],
+    operator: OperatorSecret,
+    order: SigningKey,
+    cluster: [u8; 16],
+    ops: Operators,
+}
+impl Founders {
+    fn new() -> Self {
         let order = SigningKey::generate(Algorithm::EdDSA);
         let keys: [_; 5] = std::array::from_fn(|_| KeeperSecret::generate());
         let operator = OperatorSecret::generate();
@@ -109,8 +129,31 @@ impl Installation {
             "keepers":public.each_ref().map(ToString::to_string)
         }))
         .unwrap();
-        let domain = Domain {
+        Self {
+            keys,
+            operator,
+            order,
             cluster: *random::bytes(),
+            ops,
+        }
+    }
+}
+
+impl Installation {
+    fn new(signer: Signer, policy: Policy) -> Self {
+        Self::enrolled(signer, policy, Founders::new())
+    }
+    fn enrolled(signer: Signer, policy: Policy, founders: Founders) -> Self {
+        let Founders {
+            keys,
+            operator,
+            order,
+            ops,
+            cluster,
+        } = founders;
+        let public = keys.each_ref().map(KeeperSecret::public);
+        let domain = Domain {
+            cluster,
             epoch: 1,
             roster: Roster::new(public).unwrap().digest(),
             policy: policy.digest(&ops).unwrap(),
@@ -167,6 +210,7 @@ impl Installation {
             dir,
             keys,
             order,
+            operator,
             signer,
             view,
             provision,
@@ -184,11 +228,9 @@ impl Installation {
             .await
             .unwrap();
         activation::create(&mut tx).await.unwrap();
-        query(
-            "CREATE TABLE releases(id bytea PRIMARY KEY REFERENCES identifiers(id),
-            input bytea UNIQUE NOT NULL,output bytea UNIQUE NOT NULL,digest bytea UNIQUE NOT NULL,
-            evidence jsonb NOT NULL,votes jsonb NOT NULL,reservation jsonb,completion jsonb,encrypted text,applied boolean NOT NULL DEFAULT false)",
-        ).execute(&mut *tx).await.unwrap();
+        iams_server::operators::quorum::order::tokens::install(&mut tx)
+            .await
+            .unwrap();
         let p = &self.provision;
         let expected = Expected {
             root: p.root,
@@ -210,17 +252,26 @@ impl Installation {
         mut rx: mpsc::Receiver<Job>,
         ready: std::sync::mpsc::SyncSender<(Vec<u32>, Live)>,
         access: rights::Access,
-    ) -> Counts {
+        (mut holds, journal, recover): (family::Supervisor, UnixStream, bool),
+    ) -> (Counts, Option<[u8; 32]>) {
         let pool = PgPool::connect(&url).await.unwrap();
-        let (mut child, mut monitor, order) = self.worker(&pool, &url, &schema, &access).await;
+        let (mut child, mut monitor, order, plan) =
+            self.worker(&pool, &url, &schema, &access, &journal).await;
+        drop(journal);
+        let mut stopped = None;
         let peers = self.peers;
         let path = |i: usize| self.dir.path().join(i.to_string());
         let mut connections = relays(None, &self.keys, &peers).await;
-        let mut ids = vec![self.signer.pid(), child.id()];
+        if recover {
+            readiness::exercise(&plan, &mut monitor, &pool, self.dir.path(), &connections).await;
+        }
+        let mut ids = vec![self.signer.pid(), child.id(), holds.pid()];
         ids.extend(connections.pids());
         ids.extend(peers.iter().map(|p| p.child.id()));
         let (gate, remote) = tokio::net::UnixStream::pair().unwrap();
-        let order = Arc::new(order);
+        let order = Arc::new(
+            iams_server::operators::quorum::order::tokens::process::Client::new(order).unwrap(),
+        );
         let collector = connections.network.clone();
         let issuer = self.view.clone();
         let task = tokio::spawn(async move { collector.collect_issuer(remote, &issuer).await });
@@ -241,11 +292,29 @@ impl Installation {
         while let Some(job) = rx.recv().await {
             let reachable = match job.schedule {
                 Schedule::Reach(n) => n,
-                Schedule::RevokeWhileVoting | Schedule::GuessWhileVoting => 3,
+                Schedule::RevokeWhileVoting
+                | Schedule::GuessWhileVoting
+                | Schedule::Busy
+                | Schedule::HoldBeforeSign
+                | Schedule::EndFamily
+                | Schedule::HoldBeforeWrite => 3,
                 Schedule::Direct(_) | Schedule::Bench(_) => {
                     panic!("online path used the probe channel")
                 }
             };
+            if matches!(job.schedule, Schedule::Busy) {
+                let mut other = pool.begin().await.unwrap();
+                query(&format!("SELECT id FROM {schema}.users FOR UPDATE"))
+                    .fetch_all(&mut *other)
+                    .await
+                    .unwrap();
+                // This one is refused, and that is not the end of the orderer.
+                assert!(order.prepare(job.factors).unwrap().is_none());
+                assert!(order.is_open());
+                other.rollback().await.unwrap();
+                job.reply.send(None).unwrap();
+                continue;
+            }
             let e = order
                 .prepare(job.factors)
                 .unwrap()
@@ -309,6 +378,39 @@ impl Installation {
                         .sign(&e, &votes, b, Box::new(|_| reserve([9; 32])))
                         .is_none()
                 );
+            }
+            if matches!(job.schedule, Schedule::EndFamily) {
+                let (head, family, confirmed) = ending::Case {
+                    view: &self.view,
+                    operator: &self.operator,
+                    order: &mut monitor,
+                    holds: &mut holds,
+                    links: &connections,
+                    pool: &pool,
+                    schema: &schema,
+                }
+                .end(e.statement())
+                .await;
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
+                assert!(order.prepare(e.factors.clone()).unwrap().is_none());
+                if confirmed {
+                    stopped = Some((head, family, true));
+                }
+                job.reply.send(None).unwrap();
+                continue;
+            }
+            if matches!(job.schedule, Schedule::HoldBeforeSign) {
+                // The votes are genuine. Apply a refusal without contacting
+                // another voter, before a signing reservation can be used.
+                connections.faults.reachable(0);
+                let family = e.statement().input;
+                let head = holds.hold(family).unwrap();
+                assert_eq!(holds.pending().unwrap(), 1);
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
+                assert!(order.prepare(e.factors.clone()).unwrap().is_none());
+                stopped = Some((head, family, false));
+                job.reply.send(None).unwrap();
+                continue;
             }
             if matches!(job.schedule, Schedule::RevokeWhileVoting) {
                 let sql = format!(
@@ -387,9 +489,73 @@ impl Installation {
             if let (Some(a), Some(b)) = (&retry.tokens, &done.tokens) {
                 assert!(a.access == b.access && a.identity == b.identity);
             }
+            if matches!(job.schedule, Schedule::HoldBeforeWrite) {
+                // Deliberately forward the original valid completion. The
+                // independent credential Porter must refuse it at insertion.
+                connections.faults.reachable(0);
+                let family = e.statement().output;
+                let head = holds.hold(family).unwrap();
+                assert_eq!(holds.pending().unwrap(), 1);
+                assert!(order.release(&e, &votes, b).unwrap().is_none());
+                stopped = Some((head, family, false));
+            }
             job.reply.send(Some(done)).unwrap();
         }
         task.await.unwrap().unwrap();
+        let status = monitor.status().unwrap();
+        assert!(status.lease_current && status.prepared > 0);
+        drop(order);
+        drop(monitor);
+        assert!(child.wait().unwrap().success());
+        self.signer.stop();
+        let counts = connections.network.counts();
+        let checkpoint = holds.checkpoint().unwrap();
+        let incident = if stopped.is_none() {
+            checkpoint.first
+        } else {
+            None
+        };
+        if let Some(family) = incident {
+            assert_eq!(checkpoint.pending, 1);
+            stopped = Some((checkpoint.head, family, false));
+        }
+        holds.stop().unwrap();
+        if let Some((head, family, confirmed)) = stopped {
+            assert_eq!(checkpoint.head, head);
+            assert_eq!(checkpoint.first, (!confirmed).then_some(family));
+            let log = self.dir.path().join("holds");
+            let launch =
+                |h| family::Supervisor::launch(Path::new(crate::IAMS), &log, h, &self.view);
+            assert!(launch([0; 32]).is_err());
+            let (mut restarted, _first, _second) = launch(head).unwrap();
+            assert_eq!(restarted.pending().unwrap(), usize::from(!confirmed));
+            let recovered = restarted.checkpoint().unwrap();
+            assert!(!recovered.reporter_ready);
+            assert_eq!(recovered.first, checkpoint.first);
+            assert_eq!(recovered.head, checkpoint.head);
+            assert_eq!(restarted.hold(family).unwrap(), head);
+            assert_eq!(
+                std::fs::metadata(log).unwrap().len(),
+                if confirmed { 130 } else { 65 }
+            );
+            if recover {
+                assert_eq!(incident, Some(family));
+                recovery::Scenario {
+                    plan: &plan,
+                    key_file: &self.dir.path().join("ordering"),
+                    owner: &pool,
+                    access: &access,
+                    url: &url,
+                    view: &self.view,
+                    key: &self.order,
+                    operator: &self.operator,
+                    links: &connections,
+                }
+                .finish(&mut restarted)
+                .await;
+            }
+            restarted.stop().unwrap();
+        }
         connections.shutdown().await;
         drop(peers);
         for (i, own) in self.keys.iter().enumerate() {
@@ -399,7 +565,7 @@ impl Installation {
             // from the free-text privacy check. Reject extra fields.
             let key = own.public();
             for line in log.lines() {
-                let mut entry: (iams_oidc::authority::release::Statement, Vote, Checkpoint) =
+                let mut entry: (ending::Recorded, Vote, Checkpoint) =
                     serde_json::from_str(line).unwrap();
                 assert!(serde_json::to_string(&entry).unwrap() == line);
                 assert!(entry.1.authentic(&key) && entry.1.ballot == entry.0.ballot());
@@ -412,13 +578,8 @@ impl Installation {
                 );
             }
         }
-        let status = monitor.status().unwrap();
-        assert!(status.lease_current && status.prepared > 0);
-        drop(order);
-        drop(monitor);
-        assert!(child.wait().unwrap().success());
         pool.close().await;
-        connections.network.counts()
+        (counts, incident)
     }
 }
 

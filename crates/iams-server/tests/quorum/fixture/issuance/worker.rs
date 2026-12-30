@@ -57,6 +57,7 @@ impl Installation {
             startup,
             policy: *policy.clone(),
             retry,
+            subject: None,
         }
     }
     pub(super) async fn worker(
@@ -65,7 +66,8 @@ impl Installation {
         url: &str,
         schema: &str,
         access: &rights::Access,
-    ) -> (Child, Control, Client) {
+        journal: &UnixStream,
+    ) -> (Child, Control, UnixStream, Plan) {
         let key = self.dir.path().join("ordering");
         let mut bytes = Zeroizing::new(b"iams quorum decision service v1\0".to_vec());
         bytes.extend_from_slice(&self.order.secret_bytes().unwrap());
@@ -83,7 +85,7 @@ impl Installation {
         );
         let (app, work) = UnixStream::pair().unwrap();
         let (control, boot) = UnixStream::pair().unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_iams"))
+        let child = Command::new(crate::IAMS)
             .env_clear()
             .args(["token-orderer", "--key"])
             .arg(&key)
@@ -98,11 +100,13 @@ impl Installation {
                 control.try_clone().unwrap(),
                 &plan,
                 &access.order.password,
-                &[0; 32]
+                &[0; 32],
+                journal
             )
             .is_err()
         );
-        let mut monitor = Control::start(control, &plan, &access.order.password, &retry).unwrap();
+        let mut monitor =
+            Control::start(control, &plan, &access.order.password, &retry, journal).unwrap();
         let status = monitor.status().unwrap();
         assert!(
             status.lease_current
@@ -110,7 +114,7 @@ impl Installation {
                 && status.prepared == 0
                 && status.released == 0
         );
-        (child, monitor, Client::new(app).unwrap())
+        (child, monitor, app, plan)
     }
 }
 
@@ -120,12 +124,14 @@ pub(super) fn credential_porter(
     plan: &Plan,
     access: &rights::Access,
     probes: bool,
-) -> (Supervisor, iams_server::errands::Client) {
+    journal: UnixStream,
+) -> (Supervisor, UnixStream) {
     let launch = |p: &Plan| {
         Supervisor::launch(
-            Path::new(env!("CARGO_BIN_EXE_iams")),
+            Path::new(crate::IAMS),
             p,
             &access.store.password,
+            journal.try_clone().unwrap(),
         )
     };
     if probes {
@@ -158,12 +164,49 @@ pub(super) fn credential_porter(
     let health = monitor.status().unwrap();
     assert!(health.lease_current && health.epoch == 1);
     assert_eq!((health.accepted, health.refused, health.alarms), (0, 0, 0));
+    (monitor, app)
+}
+
+pub(super) async fn evidence(
+    mut plan: Plan,
+    subject: UserId,
+    credentials: UnixStream,
+    access: &rights::Access,
+    split: bool,
+    reporter: UnixStream,
+) -> (Supervisor, iams_server::errands::Client) {
+    plan.database.writer = access.auth.writer.clone();
+    plan.subject = Some(UserId::generate());
+    assert!(
+        Supervisor::evidence(
+            Path::new(crate::IAMS),
+            &plan,
+            &access.auth.password,
+            credentials.try_clone().unwrap(),
+            reporter.try_clone().unwrap(),
+        )
+        .is_err()
+    );
+    plan.subject = Some(subject);
+    let (mut monitor, app) = Supervisor::evidence(
+        Path::new(crate::IAMS),
+        &plan,
+        &access.auth.password,
+        credentials,
+        reporter,
+    )
+    .unwrap();
+    let status = monitor.status().unwrap();
+    assert!(status.epoch == 1 && status.lease_current && status.accepted == 0);
     app.set_nonblocking(true).unwrap();
     let line = tokio::net::UnixStream::from_std(app).unwrap();
-    (
-        monitor,
-        iams_server::errands::Client::with_screening(line, true, |_| {}),
-    )
+    let client = iams_server::errands::Client::with_screening(line, true, |_| {});
+    let client = if split {
+        super::super::ordering::through_back(client).await
+    } else {
+        client
+    };
+    (monitor, client)
 }
 
 /// A substituted collector can read an attestation and return any bytes.

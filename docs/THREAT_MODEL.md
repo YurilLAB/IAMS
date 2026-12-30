@@ -37,12 +37,50 @@ independent connections. It trusts the original credential verifier for
 factors, device possession and user intent. Voters rely on a second
 attestation for live account, client and credential state. The application
 has a verification-only JWT key. The token orderer holds its own signing
-key and the key for encrypted retries. The credential Porter has neither. Each
-receives its restricted database password on a private control socket and
-connects before confinement. The credential scanner starts before that
-password arrives. Each transaction verifies the database grants, signed
-state and lease window. The test supervisor can administer the database and
-the evidence adapter. Independent custody and safe restoration still need
+key and the key for encrypted retries. Neither Porter has these keys.
+The authentication Porter can inspect private records for the pinned
+subject and consume credentials. Only the credential Porter can insert
+approved successors. Both workers start their own scanner before receiving
+a restricted database password. The authority needs exclusive custody of
+the authentication channel. Exposing it would disclose internal records
+and permit denial of service. Signed records, the role checks, invoker
+triggers and lease fence all depend on trusted database administration.
+The test supervisor controls that administration and worker startup.
+The reader reconstructs a TOTP update from one live attempt. PostgreSQL
+requires an advancing step inside the default time window and preserves
+the signed card and last-use record. Clock disagreement can stop sign-in.
+The authentication service remains trusted for attempt accounting and
+replay protection. Neither a counter change nor a watermark can authorize
+a code or a token.
+The dedicated loopback listener handles live credentials. It and the
+TLS termination point are trusted for their confidentiality. The
+separate verifier owns the record key, the sealing and password entry
+keys, the factor attestation key and its audit file. It can misrepresent
+a factor if compromised. Its two narrow application channels convey
+login questions and bounded HTTP event codes. The verifier has no
+database password, JWT signing key or voter identities. Its private
+audit checkpoint is trusted independently of PostgreSQL. The supervisor
+must preserve each new end before restarting. A per-run policy change
+can invalidate outstanding credentials. This issuer cannot offer
+transparent failover.
+The local family journal requires a trusted supervisor, independent
+checkpoint retention and correct descriptor handoff. The evidence Porter
+can cause denial of service through its refusal-only incident channel. It
+cannot use it to inspect, clear or confirm a hold. A disconnected reporter
+or journal blocks new issuance and storage. Replay detection requires the
+store and an unexpired evidence lease. Independently record the journal head
+on every change, including automatic incidents. Losing an acknowledgement
+can require offline verification before restart. Ending the family in PostgreSQL
+requires a separate incident decision by operators and three current
+voters. Orderer credentials can stop issuance, so their custody matters
+for availability. The termination-only worker takes the same ordering key
+lock as the online worker and checks its own launch pin. It cannot mint
+JWTs or recover encrypted replies. A file lock covers a single inode on
+one machine. Provisioning must exclude other copies of the key.
+Restoring a database from before an end can lose the
+decision. Keep the independently checkpointed refusal, reconcile all
+signed receipts and fence old writers before allowing new work.
+An already delivered JWT can outlast even a committed family termination. Independent custody and safe restoration still need
 deployment controls. Access tokens still depend on one
 issuer, one signer, a correct enrollment and trustworthy serialization.
 An intercepted JWT remains subject to the existing DPoP checks. Session
@@ -740,7 +778,11 @@ Tracked in the roadmap:
 - **A backup knows nothing about what came later.** With a later audit log, IAMS knows what was taken away,
   but not which password or passkey was chosen instead: people have the old one back, also if it was replaced because
   somebody else knew it. The command lists them. Without a later log, disabled accounts come back as well.
-  Copy the log away more often than the store.
+  Copy the log away more often than the store. During recovery, a record
+  serial can run ahead of the clock after rapid updates. For an observed peer
+  version, IAMS uses an authenticated observation strictly before the cutoff
+  only when the exact fingerprint and serial match. A refusal or a later
+  access-granting change still requires review. Preserve each instance’s log.
 - **A backup has the same master key** as the machine that it is from, so if somebody was root there, it takes
   `--new-master-key`. IAMS can't know that. Whether a backup is a real one shows only in its digest or a copy of the log
   from elsewhere; with `--not-on-record`, IAMS takes your word for it.

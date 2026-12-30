@@ -25,7 +25,14 @@ It cannot run the ordinary server. General server configurations still
 reject `server.keeper_quorum = true`. Check the local configuration with
 `iams quorum-status -c iams.toml`. See the [matrix and runbook](docs/QUORUM.md)
 for the supervised service and the isolated PostgreSQL tests of session
-revocation and [OIDC login and refresh](docs/QUORUM-OIDC.md).
+revocation and [OIDC login, refresh and family termination](docs/QUORUM-OIDC.md).
+The [issuer profile](config/iams.issuer.example.toml) covers a separate
+supervised loopback listener with one pre-enrolled TOTP account and one
+confidential client. It needs a live orderer and signer, two screened
+Porters and a private credential verifier. [Test with disposable keys](docs/QUORUM-OIDC.md#supervised-http-listener).
+A configuration check alone cannot establish that the workers are online.
+A trusted monitor can [verify fresh status and export redacted Prometheus
+samples](docs/QUORUM.md#monitor-a-supervised-service) for either profile.
 
 ## What you get
 
@@ -2614,16 +2621,19 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how they fit together.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo audit
 
 # The same protocol, attack and HTTP suites against PostgreSQL:
 export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
-IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server
+IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
 # The whole program once more, with the experimental scanner in between
-IAMS_TEST_SCAN=1 cargo test -p iams-server --test isolation
+IAMS_TEST_SCAN=1 cargo test -p iams-server --test isolation --locked
 ```
+
+See [CI and coverage](docs/CI.md) for the measured test scope, required
+Linux and PostgreSQL checks and the exact revisions reported by CI.
 
 The suite has four layers:
 

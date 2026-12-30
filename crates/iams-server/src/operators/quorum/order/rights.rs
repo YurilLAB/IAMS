@@ -2,6 +2,7 @@
 //! privileges in the dedicated schema. Database administration, ownership,
 //! extensions, role administration and security-definer code remain trusted.
 //! Never run this service as the owner or share its login with a backend.
+pub mod evidence;
 use super::*;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -60,9 +61,12 @@ pub struct Issuer {
     pub owner: String,
     pub orderer: String,
     pub storage: String,
+    pub authentication: String,
 }
 
 const OIDC_TABLES: &[&str] = &[
+    "pending_authorizations",
+    "used_once",
     "users",
     "clients",
     "auth_codes",
@@ -92,6 +96,10 @@ const READ: &[Privilege] = &[
 const ORDER: &[Privilege] = &[
     ("identifiers", "", "INSERT"),
     ("refresh_families", "guard", "UPDATE"),
+    ("refresh_families", "ended", "UPDATE"),
+    ("refresh_tokens", "revoked", "UPDATE"),
+    ("releases", "end_id", "UPDATE"),
+    ("releases", "ending", "UPDATE"),
     ("releases", "", "SELECT"),
     ("releases", "id", "INSERT"),
     ("releases", "input", "INSERT"),
@@ -112,6 +120,7 @@ const STORE: &[Privilege] = &[
     ("releases", "votes", "SELECT"),
     ("releases", "completion", "SELECT"),
     ("releases", "applied", "SELECT"),
+    ("releases", "end_id", "SELECT"),
     ("releases", "applied", "UPDATE"),
     ("auth_codes", "", "INSERT"),
     ("refresh_tokens", "", "INSERT"),
@@ -121,7 +130,36 @@ const STORE: &[Privilege] = &[
     ("refresh_families", "tokens", "UPDATE"),
 ];
 
+const AUTHENTICATION: &[Privilege] = &[
+    ("epochs", "", "SELECT"),
+    ("startup", "", "SELECT"),
+    ("fence", "", "SELECT"),
+    ("fence", "singleton", "UPDATE"),
+    ("clients", "", "SELECT"),
+    ("users", "", "SELECT"),
+    ("users", "data", "UPDATE"),
+    ("users", "version", "UPDATE"),
+    ("auth_codes", "", "SELECT"),
+    ("auth_codes", "used", "UPDATE"),
+    ("refresh_tokens", "", "SELECT"),
+    ("refresh_tokens", "consumed", "UPDATE"),
+    ("refresh_families", "family_id", "SELECT"),
+    ("refresh_families", "mark", "SELECT"),
+    ("pending_authorizations", "", "SELECT"),
+    ("pending_authorizations", "", "INSERT"),
+    ("pending_authorizations", "", "UPDATE"),
+    ("pending_authorizations", "", "DELETE"),
+    ("used_once", "", "INSERT"),
+];
+
 impl Issuer {
+    pub fn evidence(&self) -> Writer {
+        Writer {
+            login: self.authentication.clone(),
+            owner: self.owner.clone(),
+        }
+    }
+
     pub fn ordering(&self) -> Writer {
         Writer {
             login: self.orderer.clone(),
@@ -140,6 +178,9 @@ impl Issuer {
         schema: &str,
         writer: Writer,
     ) -> Result<bool, Error> {
+        if writer.owner != self.owner || !evidence::installed(tx, schema).await? {
+            return Ok(false);
+        }
         let common = [READ, ORDER].concat();
         let store = [READ, STORE].concat();
         writer
@@ -147,7 +188,11 @@ impl Issuer {
                 tx,
                 schema,
                 OIDC_TABLES,
-                &[(&self.orderer, &common), (&self.storage, &store)],
+                &[
+                    (&self.orderer, &common),
+                    (&self.storage, &store),
+                    (&self.authentication, AUTHENTICATION),
+                ],
             )
             .await
     }

@@ -447,6 +447,16 @@ pub fn arguments<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Option<T> {
 /// unauthorized method instead of waiting for a reply that will never come.
 /// These endpoints acknowledge writes. They never return records.
 pub(crate) async fn serve_restricted(line: UnixStream, errands: &impl Errands) -> io::Result<()> {
+    serve_scoped(line, errands, 1024).await
+}
+
+/// A single correlated exchange with a role-specific answer limit.
+/// The evidence-only Porter can also return a bounded signed record.
+pub(crate) async fn serve_scoped(
+    line: UnixStream,
+    errands: &impl Errands,
+    max_reply: usize,
+) -> io::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut line = BufReader::new(line);
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
@@ -465,7 +475,7 @@ pub(crate) async fn serve_restricted(line: UnixStream, errands: &impl Errands) -
             let (name, args) = rest.split_at_checked(len.into()).ok_or_else(invalid)?;
             let name = str::from_utf8(name).map_err(|_| invalid())?;
             let result = errands.run(name, args).await.ok_or_else(invalid)?;
-            if result.len() > 1024 {
+            if result.len() > max_reply {
                 return Err(invalid());
             }
             line.write_all(&frame(number, &[&result])?).await

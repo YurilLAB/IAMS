@@ -19,11 +19,17 @@ Thanks for helping build a safer identity foundation.
 ## Before opening a pull request
 
 ```sh
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo audit
 ```
+
+See [CI and coverage](docs/CI.md) to reproduce the PostgreSQL and minimum Rust
+checks, verify release features and Rust documentation, interpret optional Linux
+results and measure the affected lines.
+When changing workspace dependencies, also check the [standalone lockfile](fuzz/Cargo.lock)
+with `cargo fetch --locked --manifest-path fuzz/Cargo.toml`.
 
 If you have changed how something from outside is read, let the [fuzzer](fuzz/README.md)
 have it for some minutes, too.

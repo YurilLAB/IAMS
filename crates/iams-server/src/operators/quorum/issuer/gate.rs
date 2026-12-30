@@ -62,6 +62,11 @@ impl Gate {
             public: SigningKey::held_elsewhere(public),
         })
     }
+
+    /// Whether anything can still be approved. Not without the voters, nor the orderer.
+    pub fn is_open(&self) -> bool {
+        self.collector.lock().is_ok_and(|line| line.is_some()) && self.order.is_open()
+    }
 }
 
 /// Others may be signing in at the same moment. Whoever isn't let in has to start again, and
@@ -75,6 +80,16 @@ fn turn<T>(slot: &Mutex<T>, is_good: impl Fn() -> bool) -> Option<MutexGuard<'_,
         }
     }
     None
+}
+
+/// For the verifier, which wants to own it, while somebody else looks whether it is open.
+#[derive(Debug, Clone)]
+pub struct Shared(pub Arc<Gate>);
+
+impl Service for Shared {
+    fn authorize(&self, factors: &Attestation, bodies: Option<&Bodies>) -> Option<Authorized> {
+        self.0.authorize(factors, bodies)
+    }
 }
 
 impl Service for Gate {

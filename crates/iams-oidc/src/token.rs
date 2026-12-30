@@ -278,6 +278,15 @@ fn valid_verifier(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
+/// For the log. Somebody has used something twice, which has to be there even if the store can't
+/// revoke anything at the moment.
+fn how_many(revoked: &Result<usize, StoreError>) -> String {
+    match revoked {
+        Ok(n) => n.to_string(),
+        Err(_) => "unknown, the store has failed".into(),
+    }
+}
+
 impl Provider {
     /// Authenticate the calling client.
     pub async fn authenticate_client(
@@ -466,14 +475,15 @@ impl Provider {
             Redemption::Replayed(c) => {
                 // RFC 6749 §4.1.2: revoke everything issued from this code,
                 // even if that is only just happening.
-                let revoked = self.store.revoke_family(&c.code_hash, self.now()).await?;
+                let revoked = self.store.revoke_family(&c.code_hash, self.now()).await;
                 self.record(
                     Event::new(&client.client_id, "oauth.code_replay", Outcome::Denied)
                         .tenant(c.tenant_id)
                         .target(c.user_id)
                         .ip(ip)
-                        .detail("revoked_refresh_tokens", revoked),
+                        .detail("revoked_refresh_tokens", how_many(&revoked)),
                 )?;
+                revoked?;
                 return Err(OAuthError::invalid_grant("code already used").into());
             }
         };
@@ -701,20 +711,21 @@ impl Provider {
         let rt = match used {
             Ok(t) => t,
             Err(t) => {
-                let revoked = self.store.revoke_family(&t.family_id, self.now()).await?;
+                let revoked = self.store.revoke_family(&t.family_id, self.now()).await;
                 self.record(
                     Event::new(&client.client_id, "oauth.refresh_reuse", Outcome::Denied)
                         .tenant(t.tenant_id)
                         .target(t.user_id)
                         .ip(ip)
-                        .detail("revoked_refresh_tokens", revoked),
+                        .detail("revoked_refresh_tokens", how_many(&revoked)),
                 )?;
+                revoked?;
                 return Err(OAuthError::invalid_grant("refresh token already used").into());
             }
         };
         if rt.client_id != client.client_id {
             // A stolen token presented by another client: kill the family.
-            self.store.revoke_family(&rt.family_id, self.now()).await?;
+            let revoked = self.store.revoke_family(&rt.family_id, self.now()).await;
             self.record(
                 Event::new(
                     &client.client_id,
@@ -723,8 +734,10 @@ impl Provider {
                 )
                 .tenant(rt.tenant_id)
                 .target(rt.user_id)
-                .ip(ip),
+                .ip(ip)
+                .detail("revoked_refresh_tokens", how_many(&revoked)),
             )?;
+            revoked?;
             return Err(
                 OAuthError::invalid_grant("refresh token was issued to another client").into(),
             );

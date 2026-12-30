@@ -24,7 +24,7 @@
 //! 6. authority: nobody hands out permissions they don't hold, or touches an
 //!    account that holds more than they do;
 //! 7. if so configured, the **approval** of a second administrator for changes
-//!    that open a door (see [`approvals`](super::approvals)).
+//!    that grant access (see `security.admin_require_approval`).
 //!
 //! Changes that could be a foothold are also reported to the administrator
 //! whose account made them.

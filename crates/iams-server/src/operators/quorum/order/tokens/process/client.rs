@@ -1,5 +1,5 @@
-//! Fail-stop channels. One call in flight, no payloads on supervision, no
-//! credentials or configuration on the submission line.
+//! Fail-stop channels. Status and family revocation on supervision.
+//! No credentials or configuration on the issuance submission line.
 use super::*;
 use std::sync::Mutex;
 
@@ -15,6 +15,7 @@ impl Control {
         plan: &Plan,
         password: &str,
         retry: &Digest,
+        holds: &UnixStream,
     ) -> io::Result<Self> {
         if plan.retry != Some(sha256(retry))
             || retry == &[0; 32]
@@ -23,6 +24,7 @@ impl Control {
             return Err(invalid());
         }
         let mut line = Wire::new(socket)?;
+        line.pass(&[holds.try_clone()?.into()])?;
         line.send(&(plan, password, retry), MAX)?;
         if !line.receive::<bool>(5)? {
             return Err(invalid());
@@ -30,13 +32,53 @@ impl Control {
         Ok(Self(Some(line)))
     }
 
-    pub fn status(&mut self) -> io::Result<Status> {
+    /// Supervision of a dedicated termination-only worker. The worker
+    /// must have an independent copy of the expected recovery pin.
+    pub fn recover(socket: UnixStream, plan: &Plan, password: &str) -> io::Result<Self> {
+        plan.recovery_pin().ok_or_else(invalid)?;
+        let mut line = Wire::new(socket)?;
+        line.send(&(plan, password), MAX)?;
+        if !line.receive::<bool>(5)? {
+            return Err(invalid());
+        }
+        Ok(Self(Some(line)))
+    }
+
+    fn query<T: serde::de::DeserializeOwned + Serialize>(
+        &mut self,
+        request: Command,
+    ) -> io::Result<T> {
         let mut line = self.0.take().ok_or_else(invalid)?;
         line.start();
-        line.send(&Command::Status, 32)?;
-        let reply = line.receive(512)?;
+        line.send(&request, MAX)?;
+        let reply = line.receive(MAX)?;
         self.0 = Some(line);
         Ok(reply)
+    }
+
+    pub fn status(&mut self) -> io::Result<Status> {
+        self.query(Command::Status)
+    }
+    /// Only an online issuer can prove the independent signing and
+    /// ordering keys are live. No token can be obtained with this command.
+    pub fn observe(&mut self, nonce: Digest) -> io::Result<Option<Proof>> {
+        self.query(Command::Observe(nonce))
+    }
+    pub fn propose_end(&mut self, family: Digest, id: [u8; 16]) -> io::Result<Option<end::Draft>> {
+        self.query(Command::ProposeEnd(family, id))
+    }
+    pub fn recorded_end(&mut self, family: Digest) -> io::Result<Option<end::Receipt>> {
+        self.query(Command::RecordedEnd(family))
+    }
+    pub fn end_family(
+        &mut self,
+        r: &end::Request,
+        votes: &[Vote],
+    ) -> io::Result<Option<end::Receipt>> {
+        if votes.len() > 5 {
+            return Err(invalid());
+        }
+        self.query(Command::End(Box::new(r.clone()), votes.to_vec()))
     }
 }
 
@@ -49,6 +91,10 @@ impl std::fmt::Debug for Client {
 impl Client {
     pub fn new(socket: UnixStream) -> io::Result<Self> {
         Ok(Self(Mutex::new(Some(Wire::new(socket)?))))
+    }
+    /// Not after the first error. The orderer has to be started again then.
+    pub fn is_open(&self) -> bool {
+        self.0.lock().is_ok_and(|line| line.is_some())
     }
     fn exchange<T: serde::de::DeserializeOwned + Serialize>(&self, command: Work) -> io::Result<T> {
         let mut slot = self.0.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;

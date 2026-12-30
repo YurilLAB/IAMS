@@ -25,7 +25,7 @@ use crate::when;
 /// When to come back if there are too many.
 const RETRY_SECS: &str = "5";
 
-fn cacheable_json(value: serde_json::Value) -> Response {
+pub(crate) fn cacheable_json(value: serde_json::Value) -> Response {
     let mut res = Json(value).into_response();
     res.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -70,6 +70,9 @@ fn flow_cookie(s: &Shared, value: &str, max_age: u64) -> HeaderValue {
 /// people here, and the cookie has to come along. 400 days is the most that
 /// browsers allow; it is renewed at every sign-in.
 fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
+    if !s.knows_browsers {
+        return None;
+    }
     let value = current
         .filter(|c| {
             c.len() == 43
