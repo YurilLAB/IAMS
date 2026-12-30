@@ -26,7 +26,7 @@ data_dir = "./data"
 # master_key = "credential"
 
 # One more process that looks at everything the server asks the porter for. Needs
-# Linux and process isolation. See "A filter in front of the porter" in the README.
+# Linux and process isolation. See "A filter in front of the porter" in docs/DEPLOYMENT.md.
 # scan_errands = true
 # This general server refuses keeper_quorum = true. The supervised Linux
 # grant service has its own strict profile in iams.grants.example.toml and
@@ -41,7 +41,7 @@ data_dir = "./data"
 # keeper_key = "/var/lib/iams/keeper.key"
 
 # Or this command prints it, after asking a KMS, an HSM or a vault. See "Get the
-# master key from a KMS, an HSM or a vault" in the README.
+# master key from a KMS, an HSM or a vault" in docs/DEPLOYMENT.md.
 # master_key_command = ["/usr/local/bin/aws", "kms", "decrypt", "..."]
 
 # An agent (RFC 9987, as for SSH) that signs tokens with a key in an HSM, and the
@@ -102,7 +102,7 @@ admin_require_passkey = false       # turn on once every administrator has a pas
 admin_same_network = true           # a copied administrator token doesn't work in another network
 admin_idle_max_secs = 900           # an admin tool nobody uses for this long needs a new sign-in
 admin_require_dpop = false          # only admin tools that sign their requests with a key of their own
-admin_require_approval = false      # turn on with two or more administrators: see "Two administrators for what opens doors" in the README
+admin_require_approval = false      # turn on with two or more administrators: see "Two administrators for what opens doors" in docs/ADMINISTRATION.md
 admin_changes_per_hour = 60         # per administrator, so a hijacked account can't do much at once; 0 disables
 login_min_response_ms = 400         # every sign-in submission takes at least this long (anti-enumeration)
 rate_limit_per_minute = 60          # per client IP (per /64 for IPv6) on sign-in/token endpoints; larger IPv6 networks may send a few times as many passwords; 0 disables
@@ -126,7 +126,7 @@ localhost_codes = "notice"
 new_sign_in_method_wait_secs = 86400    # 1 day
 # Whoever has signed in to one application gets into the others without a page, for so
 # long, or until nobody has opened one for session_idle_secs. 0: every application asks.
-# IAMS's own settings always do. See "Sign in once for all applications" in the README.
+# IAMS's own settings always do. See "Sign in once for all applications" in docs/APPLICATIONS.md.
 session_max_secs = 0                # 28800 is a working day of 8 hours
 session_idle_secs = 3600
 session_same_network = true         # browsers that can't prove which computer they are on have to stay in one network
@@ -136,17 +136,17 @@ session_same_network = true         # browsers that can't prove which computer t
 attack_accounts = 30
 # Accounts that nobody has used for this many days are switched off, except those with
 # for_emergencies = true. The owner gets an e-mail a week before. 0: never.
-# See "Accounts that nobody uses" in the README.
+# See "Accounts that nobody uses" in docs/ADMINISTRATION.md.
 unused_accounts_days = 45
 # Hand a made-up secret to whoever looks for forgotten files such as /.env.
-# Using it raises an alarm. See "When somebody attacks" in the README.
+# Using it raises an alarm. See "When somebody attacks" in docs/ATTACKS.md.
 bait = false
 # After a break-in: sign-ins from before this moment don't count any more.
 # sign_ins_since = "2026-12-26T14:30:00+11:00"
 # For so long after an alarm of the key keeper, which means that somebody may be in the
 # server, no administrator can let anybody in or create anything. Taking away works as
-# always. 0: don't wait. See "After an alarm, nobody new gets in" in the
-# README.
+# always. 0: don't wait. See "After an alarm, nobody new gets in" in
+# docs/RECOVERY.md.
 alarm_hold_secs = 14400
 # End this instance after such an alarm, until you have looked into it. For those with several
 # instances: the others carry on.
@@ -196,7 +196,7 @@ argon2_parallelism = 1
 # (In [email], audit_log_mail_days = 7 is how often security_contacts get mail with the
 # end of the audit log if there is nothing else to tell them. 0 turns that off.)
 
-# Backups that nobody can read on this machine, see the README. `iams backup new-key FILE`
+# Backups that nobody can read on this machine, see docs/RECOVERY.md. `iams backup new-key FILE`
 # prints this. Keep a second key somewhere else.
 # [backup]
 # recovery_keys = ["REPLACE_WITH_OUTPUT_OF_iams_backup_new-key"]
@@ -205,16 +205,16 @@ argon2_parallelism = 1
 
 # People on other computers who have to approve commands that give power away, such as
 # `iams let-in`, and every change of the recovery keys above. See "Commands that need the
-# approval of somebody elsewhere" in the README. `iams operator new-key FILE` prints this.
+# approval of somebody elsewhere" in docs/ADMINISTRATION.md. `iams operator new-key FILE` prints this.
 # [operators]
 # keys = ["iams_operator_...", "iams_operator_..."]
 # needed = 1
 # All approved keeper public keys, including this machine's. Coordinate the change
-# across all instances. See "Approve the key keepers that share a database".
+# across all instances. See "Approve the key keepers that share a database" in docs/DEPLOYMENT.md.
 # keepers = ["iams_keeper_...", "iams_keeper_..."]
 
 # Sends every record of the audit log to another machine, where nobody can change it who
-# takes over this one. See "Keep the audit log where an intruder can't reach it" in the README.
+# takes over this one. See "Keep the audit log where an intruder can't reach it" in docs/MONITORING.md.
 # [audit_collector]
 # url = "https://audit.example.net:8447"
 # key = "..."                       # `iams collector key` shows it there

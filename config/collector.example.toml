@@ -1,6 +1,6 @@
 # A collector keeps the audit logs of IAMS on another machine, where nobody can change
 # them who takes over the one with IAMS. See "Keep the audit log where an intruder can't
-# reach it" in the README.
+# reach it" in docs/MONITORING.md.
 #
 #   iams collector serve -c collector.toml
 #

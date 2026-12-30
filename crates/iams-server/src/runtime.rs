@@ -519,7 +519,7 @@ fn open_authority(
         return Err(StartupError::Other(format!(
             "there was an alarm on {}: somebody tried to {tried_to}. IAMS doesn't start until you \
              have looked into it and set security.alarms_since to a later time (see \"After a \
-             break-in\" in the README)",
+             break-in\" in docs/RECOVERY.md)",
             when::describe(at, &TimeZone::UTC)
         )));
     }

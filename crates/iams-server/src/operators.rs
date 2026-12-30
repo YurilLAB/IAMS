@@ -677,7 +677,7 @@ pub async fn are_everywhere(
          approval of operators there, but not here (its audit log is {name}, and it was there on \
          {}). Put [operators] in the configuration file here as well, and start IAMS once. If you \
          have never named any, somebody has a copy of the keys and uses your store: see \"After a \
-         break-in\" in the README. The commands work again once you have named operators of your \
+         break-in\" in docs/RECOVERY.md. The commands work again once you have named operators of your \
          own here",
         when::describe(*at, &TimeZone::UTC)
     ))

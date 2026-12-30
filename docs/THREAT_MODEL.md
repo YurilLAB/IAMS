@@ -463,7 +463,7 @@ Which one it is makes all the difference:
 | Machine | What somebody with root there has | Tested |
 | --- | --- | --- |
 | Front machine (`iams front`) | What an intruder in the server has, see above, and the key for the connection to the back machine. No master key, no key for anything that is signed or sealed, no password for database or mail, no hash of anybody's password, no path on the other machine, in memory or in files | yes (memory and files searched, with the real programs) |
-| Back machine, or the only one | **Everything**, and because all instances have the same master key, that of every other instance as well. Afterwards, only [a new master key](../README.md#a-new-master-key-if-somebody-was-root) keeps them out. Not: the key for tokens if an HSM has it, what the collector already has, and what only the recovery key opens | - |
+| Back machine, or the only one | **Everything**, and because all instances have the same master key, that of every other instance as well. Afterwards, only [a new master key](RECOVERY.md#a-new-master-key-if-somebody-was-root) keeps them out. Not: the key for tokens if an HSM has it, what the collector already has, and what only the recovery key opens | - |
 | Collector | Hashes and sizes of records, and when they came. It can't read them, and can't change them unnoticed | yes |
 | Database | What is encrypted and signed. Old versions can be put back, which is [noticed](#known-gaps) in most cases | yes |
 
@@ -688,7 +688,7 @@ Tracked in the roadmap:
   program of their own what these do. The operators are there so that it doesn't stay hidden, and so that everybody else
   gets nowhere: somebody with a shell but without the key, a colleague with `sudo` for one command, a caller who talks an
   administrator into something. An intruder with everything can also stop IAMS from starting again, or cut off
-  its mail; then the [collector](../README.md#keep-the-audit-log-where-an-intruder-cant-reach-it) shows it. Whoever can
+  its mail; then the [collector](MONITORING.md#keep-the-audit-log-where-an-intruder-cant-reach-it) shows it. Whoever can
   choose which configuration file a command reads can have it start any program (`master_key_command`), so don't give
   anybody `sudo` for `iams` with options of their choice.
 - **Operators see what the machine shows them.** If somebody has taken it over, the request is true, but the reason that
@@ -772,7 +772,7 @@ Tracked in the roadmap:
   connections, which also shows after a minute.
 - **Key compromise.** Anyone with `master.key` can decrypt sealed secrets, sign
   accounts and re-MAC the audit log, until somebody [replaces
-  it](../README.md#a-new-master-key-if-somebody-was-root). Whoever loses it loses every password and
+  it](RECOVERY.md#a-new-master-key-if-somebody-was-root). Whoever loses it loses every password and
   authenticator app with it. A TPM chip, a KMS or an HSM keeps it from being copied with the disk or a
   backup, but root on the running machine can still read it. The key for tokens can stay in an HSM:
   root can then have tokens signed while they are there, but takes no key along. That doesn't
@@ -802,7 +802,7 @@ Tracked in the roadmap:
   `system.record_missing`.
 - **Membership of a shared store.** By default, a new keeper with the shared keys and database
   access is reported and trusted. Single-instance deployments can set `only_instance = true`.
-  With [operator-approved keepers](../README.md#approve-the-key-keepers-that-share-a-database),
+  With [operator-approved keepers](DEPLOYMENT.md#approve-the-key-keepers-that-share-a-database),
   a fresh identity needs approval on each existing backend before it can introduce runs or
   participate in the message exchange. A removed identity loses that trust after coordinated
   restart. Operators must verify the initial list and any restored configuration separately.

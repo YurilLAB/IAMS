@@ -576,8 +576,8 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             "Going by the audit log, `{}` was used at the machine that IAMS runs on, and the \
              operators haven't approved that: {} (record {}). The command itself refuses to go on \
              without them, so somebody has the master key, and a program of their own. Treat the \
-             machine as theirs: see \"After a break-in\" in the README, and go on elsewhere with a \
-             new master key.",
+             machine as theirs: see \"After a break-in\" in docs/RECOVERY.md, and go on elsewhere \
+             with a new master key.",
             detail("command"),
             detail("why"),
             detail("record"),
@@ -649,8 +649,8 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              signature is good: {:?}. So somebody has a copy of master.key, and can write to the \
              store. These versions count for nothing: nobody can use an account like that, not \
              even its owner, until somebody at the machine has put it right. The audit log has \
-             their IDs. Stop every instance, and see \"After a break-in\" in the README: IAMS \
-             needs a new master key.",
+             their IDs. Stop every instance, and see \"After a break-in\" in docs/RECOVERY.md: \
+             IAMS needs a new master key.",
             detail("records"),
             detail("kind"),
             detail("names"),
@@ -661,8 +661,8 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              at them: `iams sign-records` shows them, and signs them with --accept. If you have \
              put back a very old copy of the store, or a machine has lost power and its disk the \
              last lines of the audit log, that is why. If not, somebody has a copy of \
-             master.key. Then stop every instance, and see \"After a break-in\" in the README: \
-             IAMS needs a new master key.",
+             master.key. Then stop every instance, and see \"After a break-in\" in \
+             docs/RECOVERY.md: IAMS needs a new master key.",
             detail("records"),
             detail("kind"),
             detail("names"),
@@ -778,8 +778,8 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 "An instance of IAMS that this one has never heard of uses the same database and \
                  the same master.key. The others call it {:?}. If you have set one up, or updated \
                  one, that is why. If not, somebody has a copy of the keys and the password of \
-                 the database. Then stop every instance, and see \"After a break-in\" in the \
-                 README: IAMS needs a new master key.",
+                 the database. Then stop every instance, and see \"After a break-in\" in \
+                 docs/RECOVERY.md: IAMS needs a new master key.",
                 detail("instance"),
             );
             if record.details.contains_key("marks") {
@@ -793,7 +793,7 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              copy of its data folder. If you have restored a backup or copied the machine, that is \
              why; each instance needs a folder of its own, so stop one of the two. If not, \
              somebody else has copied it. Then stop every instance, and see \"After a break-in\" \
-             in the README: IAMS needs a new master key.",
+             in docs/RECOVERY.md: IAMS needs a new master key.",
             detail("instance"),
         ),
         ALARM => {
@@ -841,8 +841,8 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
         ALARM_OPEN => format!(
             "On {}, somebody{} tried to {}, which IAMS never does by itself. Nobody has said since \
              then that they have looked into it, so they may still be in there. Disconnect it \
-             from the network until you know, and see \"After a break-in\" in the README. Then set \
-             alarms_since in the configuration file to a later time, also if it was nothing: that \
+             from the network until you know, and see \"After a break-in\" in docs/RECOVERY.md. \
+             Then set alarms_since in the configuration file to a later time, also if it was nothing: that \
              ends these messages.",
             date("at"),
             match detail("elsewhere").as_str() {
@@ -859,7 +859,7 @@ const COPIED: &str = "Somebody has used something that has a good signature, and
      of IAMS has made. So they have a copy of the keys: from a backup, from a machine that IAMS \
      runs on, or from wherever you keep the master key. It was refused, but applications that look \
      at nothing else than the signature would take it, and nobody would notice there. Stop every \
-     instance, and see \"After a break-in\" in the README: IAMS needs a new master key.";
+     instance, and see \"After a break-in\" in docs/RECOVERY.md: IAMS needs a new master key.";
 
 /// What gave an attack away.
 fn how_it_shows(sign: &str, accounts: &str, addresses: &str) -> String {
@@ -940,8 +940,8 @@ fn message(mut bundles: Vec<Bundle>, issuer: &str, zone: &TimeZone) -> (String, 
         }
     }
     text.push_str(
-        "The audit log says more about each of these. \"When somebody attacks\" in the README of \
-         IAMS says what you can do. More of the same is told once an hour.\n",
+        "The audit log says more about each of these. \"When somebody attacks\" in docs/ATTACKS.md \
+         of IAMS says what you can do. More of the same is told once an hour.\n",
     );
     (subject, text)
 }
@@ -1069,8 +1069,8 @@ impl UnusedReport {
             "Has somebody left? Then disable their account, or anybody who gets it enabled again \
              can go on where they stopped. Are they coming back? Then enable it, once you are sure \
              that it is them who asks. An account that nobody is supposed to use before something \
-             goes wrong can be kept for emergencies. \"Accounts that nobody uses\" in the README \
-             of IAMS says how.\n",
+             goes wrong can be kept for emergencies. \"Accounts that nobody uses\" in \
+             docs/ADMINISTRATION.md of IAMS says how.\n",
         );
         Some((subject, text))
     }

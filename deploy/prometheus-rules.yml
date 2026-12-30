@@ -7,7 +7,7 @@
 #       authorization: { credentials_file: /etc/prometheus/iams-token }
 #       static_configs: [{ targets: ["10.0.0.5:9464"] }]
 #
-# "When somebody attacks" in the README says what to do about them.
+# "When somebody attacks" in docs/ATTACKS.md says what to do about them.
 groups:
   - name: iams
     rules:

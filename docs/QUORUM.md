@@ -165,7 +165,7 @@ independent launcher starts the profile. An HTTP operator or a file edit
 alone cannot authorize it. Ordinary server validation rejects
 `server.keeper_quorum = true`. A five-key list still performs the existing
 operator-approved peer admission only. The scanner doesn't depend on approvals and is no
-experiment any more: see [A filter in front of the porter](../README.md#a-filter-in-front-of-the-porter).
+experiment any more: see [A filter in front of the porter](DEPLOYMENT.md#a-filter-in-front-of-the-porter).
 Add these keys to the existing server section on the local service or the back machine.
 
 ```toml

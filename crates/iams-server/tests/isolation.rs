@@ -2728,7 +2728,7 @@ fn requests_that_never_end_keep_nobody_out() {
     assert!(asked.elapsed() < Duration::from_secs(15));
 }
 
-/// The README shows these commands as they are typed on the server: by root.
+/// The documents show these commands as they are typed on the server: by root.
 /// The service runs as somebody else, and has to be able to go on.
 #[test]
 fn commands_of_root_leave_the_files_to_the_service() {
@@ -3924,7 +3924,7 @@ fn an_unused_account_is_switched_off_and_can_be_enabled_here() {
     assert!(ok, "{said}");
 }
 
-/// The README says how to go on after that.
+/// docs/RECOVERY.md says how to go on after that.
 #[test]
 fn losing_the_master_key_loses_passwords_but_not_accounts() {
     let site = Site::new("", QUICK);
@@ -4274,7 +4274,7 @@ fn another_one(one: &Site, sections: &str) -> Site {
     let mut two = Site::new("trusted_proxies = [\"127.0.0.1\"]", sections);
     two.in_front = Some(one.port);
     two.env.clone_from(&one.env);
-    // As the README says.
+    // As the documents say.
     two.folder("data");
     two.folder("data/signing");
     let copy = |name: &str| {

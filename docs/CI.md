@@ -167,6 +167,29 @@ These use synthetic records, ephemeral keys and in-memory exchanges. They
 cannot replace the separate end-to-end process tests. Systemd, root and separate
 process behavior need their own checks even when a coverage figure is high.
 
+## What the tests look for
+
+The tests have several layers:
+
+- **Published test vectors** (RFC 4226, 6238, 7636, 8037, 4231, and the W3C
+  WebAuthn Level 3 vectors).
+- **Attack tests** for every class of bypass found in review: parallel brute
+  force against the lockout, timing-based account enumeration, code replay,
+  refresh-token reuse, login CSRF, double code issuance, PKCE downgrade, open
+  redirects, algorithm confusion, privilege escalation and lateral action
+  against superiors, stale-token MFA takeover, cross-tenant access, passkey
+  phishing, replay, cloning and downgrade, crossing between admin areas,
+  account takeover through an alert link, password attacks spread over many
+  accounts and addresses, quickly or slowly, guessing the codes that come by e-mail or from an
+  app, hanging up before an answer, requests in the name of other people's visitors, using or
+  reviving accounts that nobody uses, restarting IAMS for new tries, and keeping others out with
+  connections that never end.
+- **Property tests** (proptest) for every parser and security invariant.
+- **Fuzzing** of [whatever strangers can send](../fuzz/README.md): whole requests, tokens,
+  passkeys and fields, by a program that learns from the code which input leads further.
+- **A storage conformance suite** that both backends must pass, including
+  concurrency (one winner per code, exactly the lockout budget in flight).
+
 ## Reproduce
 
 Run these checks from the repository root. The documentation checks

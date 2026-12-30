@@ -23,6 +23,12 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo audit
+
+# The same protocol, attack and HTTP suites against PostgreSQL:
+export IAMS_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1/iams_test
+IAMS_TEST_STORE=postgres cargo test -p iams-store-postgres -p iams-oidc -p iams-server --locked
+# The whole program once more, with the filter in front of the porter
+IAMS_TEST_SCAN=1 cargo test -p iams-server --test isolation --locked
 ```
 
 See [CI and coverage](docs/CI.md) to reproduce the PostgreSQL and minimum Rust
@@ -34,8 +40,29 @@ with `cargo fetch --locked --manifest-path fuzz/Cargo.toml`.
 If you have changed how something from outside is read, let the [fuzzer](fuzz/README.md)
 have it for some minutes, too.
 
-Update `docs/THREAT_MODEL.md` when you change a security boundary, and the
-README when you change user-facing behaviour.
+Update `docs/THREAT_MODEL.md` when you change a security boundary, and the guide in
+[`docs/`](docs) that is about it when you change user-facing behaviour. The README stays short: it
+says what IAMS is, and where to read on.
+
+## Where things are
+
+```text
+crates/
+  iams-crypto   JWT sign/verify, key rings + JWKS, sealing, HKDF, constant-time helpers
+  iams-mfa      RFC 6238 TOTP, recovery codes
+  iams-webauthn passkey (WebAuthn) verification
+  iams-audit    HMAC hash-chained audit log + verifier
+  iams-core     tenants, users, roles, RBAC, Argon2id, policies, storage trait + backend
+  iams-oidc     OAuth 2.0 / OIDC provider logic (framework-independent)
+  iams-server   HTTP server (axum), sign-in pages, admin/account APIs, rate limits, `iams` CLI
+  iams-store-postgres  PostgreSQL storage backend with migrations
+docs/           guides, architecture, threat model, roadmap
+config/         example configuration, also for a collector of audit logs
+deploy/         systemd units with tests for several distributions, container file
+fuzz/           the fuzzer, with a workspace of its own
+```
+
+[Architecture](docs/ARCHITECTURE.md) says how they fit together.
 
 ## Licence
 

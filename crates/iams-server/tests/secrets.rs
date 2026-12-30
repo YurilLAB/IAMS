@@ -61,8 +61,8 @@ fn what_git_has_kept_is_pointed_out_and_found() {
     let command = "git cat-file --batch-all-objects --batch | iams find-secrets -";
     assert!(said.contains(command), "{said}");
     assert!(said.contains(&named(&place.join(".git"))), "{said}");
-    let readme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
-    assert!(fs::read_to_string(readme).unwrap().contains(command));
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/MONITORING.md");
+    assert!(fs::read_to_string(guide).unwrap().contains(command));
 
     let everything = place.join("everything");
     let to = File::create(&everything).unwrap().into();

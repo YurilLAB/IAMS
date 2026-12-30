@@ -1114,7 +1114,7 @@ impl LocalAuthority {
         if attempt == COPIED_KEYS {
             tracing::error!(
                 "somebody else than IAMS has made something with a copy of its keys; see \"After a \
-                 break-in\" in the README"
+                 break-in\" in docs/RECOVERY.md"
             );
         } else {
             tracing::error!(
