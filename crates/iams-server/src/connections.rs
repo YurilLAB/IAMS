@@ -185,7 +185,7 @@ impl Listener for Connections {
 
 /// Answer whoever comes, until `stop`, and then finish what has begun.
 ///
-/// It is what [`axum::serve`] does, except for one thing: if there is a mistake in anything
+/// It is what [`axum::serve()`] does, except for one thing: if there is a mistake in anything
 /// that a connection goes through, only that connection ends (see [`iams_fault`]).
 pub async fn serve<L>(mut listener: L, app: Router, stop: impl Future<Output = ()>)
 where
