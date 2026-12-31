@@ -10,9 +10,9 @@ use std::collections::HashMap;
 
 use iams_core::UserId;
 use iams_core::model::User;
+use iams_fault::Mutex;
 use iams_oidc::Provider;
 use iams_oidc::alert::{AlertKind, Visitor};
-use parking_lot::Mutex;
 
 /// Those that are created in this time are told together.
 const TOGETHER_SECS: u64 = 10 * 60;

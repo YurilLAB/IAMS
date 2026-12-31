@@ -3,7 +3,7 @@
 use super::{Context, Question, Request, View};
 use iams_core::{Clock, SystemClock};
 use iams_crypto::keeper::{KeeperKey, vote::Vote};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use std::{collections::BTreeSet, time::Duration};
 use tokio::{
     sync::Semaphore,

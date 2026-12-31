@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use iams_audit::outside::{Answer, Collector, LONGEST, Trouble};
 use iams_audit::{AuditLog, Outcome, Record, Sink};
 use iams_core::{Clock, SystemClock};
+use iams_fault::Mutex;
 use jiff::tz::TimeZone;
-use parking_lot::Mutex;
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use tokio::time::MissedTickBehavior;
@@ -23,7 +23,7 @@ use tokio::time::MissedTickBehavior;
 use super::told::Told;
 use super::{CollectorConfig, tls};
 use crate::confine::{self, Needs};
-use crate::connections::{Connections, Limits};
+use crate::connections::{self, Connections, Limits};
 use crate::keystore::ensure_private_dir;
 use crate::mail::Mailer;
 use crate::sending::{ANSWERS_WITHIN, PARCELS};
@@ -160,14 +160,11 @@ impl Opened {
             match tls {
                 Some(tls) => {
                     let listener = tls::Encrypted::new(connections, tls)?;
-                    let served = axum::serve(listener, app);
-                    served.with_graceful_shutdown(until_stopped).await
+                    connections::serve(listener, app, until_stopped).await;
                 }
-                None => {
-                    let served = axum::serve(connections, app);
-                    served.with_graceful_shutdown(until_stopped).await
-                }
+                None => connections::serve(connections, app, until_stopped).await,
             }
+            Ok::<_, std::io::Error>(())
         });
         let has_failed = tokio::select! {
             () = stop => false,
@@ -298,7 +295,7 @@ async fn asked<T: Send + 'static>(
     site: Arc<Site>,
     what: impl FnOnce(&Site) -> T + Send + 'static,
 ) -> Result<T, Response> {
-    let done = tokio::task::spawn_blocking(move || what(&site)).await;
+    let done = iams_fault::blocking(move || what(&site)).await;
     done.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

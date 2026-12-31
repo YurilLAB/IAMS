@@ -40,6 +40,9 @@ with `cargo fetch --locked --manifest-path fuzz/Cargo.toml`.
 If you have changed how something from outside is read, let the [fuzzer](fuzz/README.md)
 have it for some minutes, too.
 
+Take `Mutex` and `RwLock` from `iams_fault`, and `iams_fault::blocking` for work that somebody waits for: they
+decide [what a mistake costs](docs/ARCHITECTURE.md#when-something-fails).
+
 Update `docs/THREAT_MODEL.md` when you change a security boundary, and the guide in
 [`docs/`](docs) that is about it when you change user-facing behaviour. The README stays short: it
 says what IAMS is, and where to read on.
@@ -48,6 +51,7 @@ says what IAMS is, and where to read on.
 
 ```text
 crates/
+  iams-fault    what a mistake in the program costs: one answer, or the process
   iams-crypto   JWT sign/verify, key rings + JWKS, sealing, HKDF, constant-time helpers
   iams-mfa      RFC 6238 TOTP, recovery codes
   iams-webauthn passkey (WebAuthn) verification

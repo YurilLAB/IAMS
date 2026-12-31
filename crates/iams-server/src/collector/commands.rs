@@ -195,7 +195,11 @@ fn serve<F: Future<Output = ()>>(
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     let runtime = runtime.worker_threads(2).enable_all().build();
     let runtime = runtime.map_err(|e| e.to_string())?;
-    let done = runtime.block_on(async { opened.serve(stop()).await });
+    let done = runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        crate::pulse::of_this_process("the collector").map_err(|e| e.to_string())?;
+        opened.serve(stop()).await
+    });
     // Somebody may be sending something still.
     runtime.shutdown_timeout(Duration::from_secs(1));
     done

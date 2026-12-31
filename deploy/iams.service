@@ -38,6 +38,8 @@ Description=IAMS identity provider
 Documentation=https://github.com/YurilLAB/IAMS
 Wants=network-online.target
 After=network-online.target postgresql.service
+# Never give up starting it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -47,8 +49,14 @@ EnvironmentFile=-/etc/iams/iams.env
 #LoadCredentialEncrypted=iams.master-key:/etc/iams/master-key.cred
 # The same for the identity of this key keeper, with keeper_key = "credential".
 #LoadCredentialEncrypted=iams.keeper-key:/etc/iams/keeper-key.cred
+# At once, and if that doesn't help, less and less often, but always: whoever can make it end
+# must not get it to stay away. Older versions of systemd wait a second each time.
 Restart=on-failure
-RestartSec=5
+RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=30
+# It has things to finish, mail to send, for example.
+TimeoutStopSec=45
 # KillMode stays at its default. "mixed" would kill the process that keeps the
 # audit log before it can record that the server has crashed.
 

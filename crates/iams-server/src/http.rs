@@ -20,6 +20,7 @@ use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::app::Shared;
+use crate::routes::oidc::RETRY_SECS;
 use crate::{limits, sites, when};
 
 /// The client address after trusted-proxy resolution (set by [`resolve_ip`]).
@@ -220,6 +221,18 @@ impl Begun {
     }
 }
 
+/// Middleware: a mistake in IAMS itself costs one answer, and not all of them.
+pub async fn contain(req: Request, next: Next) -> Response {
+    let html = |v: &HeaderValue| v.as_bytes().windows(9).any(|w| w == b"text/html");
+    let is_person = req.headers().get(header::ACCEPT).is_some_and(html);
+    match iams_fault::contained(next.run(req)).await {
+        Ok(res) => res,
+        // The report says where it was, and not as often as somebody can cause it.
+        Err(_) if is_person => crate::routes::oidc::failed_page(),
+        Err(_) => ApiError::failed().into_response(),
+    }
+}
+
 /// Middleware: whoever hangs up doesn't stop what their request has started.
 ///
 /// Otherwise a guess could be checked and never counted, an account changed and
@@ -239,8 +252,10 @@ pub async fn finish_what_has_begun(
         drop(one_more);
         res
     };
-    match tokio::spawn(work).await {
-        Ok(res) => res,
+    // On a task of its own, so it isn't part of what somebody waits for any more.
+    match tokio::spawn(iams_fault::contained(work)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => ApiError::failed().into_response(),
         Err(e) => ApiError::internal(&e).into_response(),
     }
 }
@@ -363,6 +378,11 @@ impl ApiError {
     /// 500. Details go to the log, never to the caller.
     pub fn internal(e: &dyn std::fmt::Display) -> Self {
         tracing::error!(error = %e, "internal error");
+        Self::failed()
+    }
+
+    /// The same, if the log has it already.
+    fn failed() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -448,6 +468,16 @@ impl From<StoreError> for ApiError {
             StoreError::Conflict(m) => Self::conflict(m),
             StoreError::NotFound => Self::not_found("record"),
             StoreError::Invalid(m) => Self::bad_request(m),
+            StoreError::Unavailable(_) | StoreError::ReadOnly => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "IAMS can't reach its store at the moment; try again in some seconds",
+            ),
+            StoreError::Busy => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "there are too many requests at the moment; try again in some seconds",
+            ),
             StoreError::Ended | StoreError::Backend(_) => Self::internal(&e),
         }
     }
@@ -462,6 +492,10 @@ impl IntoResponse for ApiError {
             .into_response();
         if let Some(c) = self.challenge.and_then(|c| HeaderValue::from_str(&c).ok()) {
             res.headers_mut().insert(header::WWW_AUTHENTICATE, c);
+        }
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            let wait = HeaderValue::from_static(RETRY_SECS);
+            res.headers_mut().insert(header::RETRY_AFTER, wait);
         }
         res
     }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use iams_crypto::SigningKey;
 use iams_crypto::hash::sha256;
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::collector::is_later;

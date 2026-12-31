@@ -14,13 +14,21 @@ Description=IAMS identity provider, the part that answers the internet
 Documentation=https://github.com/YurilLAB/IAMS
 Wants=network-online.target
 After=network-online.target
+# Never give up starting it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/iams front -c /etc/iams/front.toml
 # It ends when it loses the back machine, and has to find it again.
+# At once, and if that doesn't help, less and less often, but always: whoever can make it end
+# must not get it to stay away. Older versions of systemd wait a second each time.
 Restart=on-failure
-RestartSec=5
+RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=30
+# It has things to finish, mail to send, for example.
+TimeoutStopSec=45
 
 # A user of its own. There is nothing for it to write.
 User=iams

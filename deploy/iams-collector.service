@@ -15,14 +15,22 @@ Description=Collector of IAMS audit logs
 Documentation=https://github.com/YurilLAB/IAMS
 Wants=network-online.target
 After=network-online.target
+# Never give up starting it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/iams collector serve -c /etc/iams-collector/collector.toml
 EnvironmentFile=-/etc/iams-collector/collector.env
 # Also after its disk has failed: opening the files again may help.
+# At once, and if that doesn't help, less and less often, but always: whoever can make it end
+# must not get it to stay away. Older versions of systemd wait a second each time.
 Restart=on-failure
-RestartSec=5
+RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=30
+# It has things to finish, mail to send, for example.
+TimeoutStopSec=45
 
 User=iams-collector
 Group=iams-collector

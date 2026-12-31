@@ -18,10 +18,10 @@ use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::model::{OAuthClient, User};
 use iams_core::{Clock, Store, UserId};
 use iams_crypto::VerifyingKey;
+use iams_fault::Mutex;
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{Authority, Refusal};
 use iams_oidc::logout::{Ended, SignOuts, TELL_WITHIN};
-use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -288,7 +288,7 @@ impl Inner {
         };
         let uri = client.backchannel_logout_uri.clone().unwrap_or_default();
         let agent = self.agent.clone();
-        let posted = tokio::task::spawn_blocking(move || post(&agent, &uri, &token));
+        let posted = iams_fault::blocking(move || post(&agent, &uri, &token));
         posted
             .await
             .unwrap_or_else(|e| Answer::NotNow(e.to_string()))

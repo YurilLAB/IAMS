@@ -110,7 +110,8 @@ export IAMS_DATABASE_URL='postgres://iams:secret@db.internal/iams?sslmode=requir
 iams serve -c iams.toml     # applies schema migrations on start
 ```
 
-A [role with few rights](DEPLOYMENT.md#a-database-role-with-few-rights) is safer than the owner of the database.
+A [role with few rights](DEPLOYMENT.md#a-database-role-with-few-rights) is safer than the owner of the database. If there
+are copies of it that can take over, [name all of them](OUTAGES.md#the-database).
 
 ## Several instances
 

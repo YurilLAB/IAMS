@@ -38,6 +38,7 @@ use iams_core::model::{OAuthClient, User};
 use iams_core::store::RecordKind;
 use iams_core::{Clock, Contents, SystemClock, UserId};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
+use iams_fault::{Condvar, Critical, Mutex};
 use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::authority::compared::{RECORDS_FOUND, STORE_ACCEPTED};
 use iams_oidc::authority::{
@@ -50,12 +51,11 @@ use iams_oidc::defence::{
     AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
     BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED, COLLECTOR_CHANGED,
     FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN,
-    LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN,
+    LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN,
     OPERATORS_DIFFER, OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE,
-    RECORDS_UNCLEAR, RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED,
+    RECORDS_UNCLEAR, RESTARTED, RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED,
     SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
 };
-use parking_lot::{Condvar, Mutex};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -65,21 +65,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::checks;
 use crate::confine::{self, Confinement, Needs};
 use crate::logout::Signer;
+use crate::mistakes::Mistakes;
 use crate::others::AmongKeepers;
-use crate::output;
+use crate::pulse::{BEAT_EVERY, Pulse};
 use crate::runtime::{self, Held, KeySettings, StartupError};
 use crate::sending::Parcels;
 use crate::stock::TakesStock;
+use crate::{checks, crashes, output, pulse};
 
 /// More than any question or answer needs.
 const MAX_MESSAGE: u32 = 1024 * 1024;
 /// Longer than it takes for its last mail (see [`crate::porter`]).
 const PORTER_ENDS_WITHIN: Duration = Duration::from_secs(7);
+/// How long this process has when the server is gone. It is more than it waits for the others.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
 /// Writing to a busy disk can take a while, but not this long.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(30);
 /// Lines for hard questions at most. The kernel passes on no more than 253, and
 /// four more are for the output of the others, and for the porter.
 const MOST_LINES: usize = 128;
@@ -104,7 +107,7 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 50] = [
+const NOT_FOR_THE_SERVER: [&str; 51] = [
     ACCOUNT_ENABLED,
     ADMINISTRATOR_APPROVED,
     "system.stop",
@@ -127,6 +130,7 @@ const NOT_FOR_THE_SERVER: [&str; 50] = [
     OPERATORS_SET,
     SETTINGS_CHANGED,
     LONG_SILENCE,
+    RESTARTED,
     MASTER_KEY_REPLACED,
     RECORDS_FORGED,
     RECORDS_FOUND,
@@ -198,6 +202,8 @@ enum Question {
     /// Only from the porter: something by which this application knows that this
     /// person was signed out, and of which session if it isn't all of them.
     LogoutToken(Box<User>, Box<OAuthClient>, Option<String>),
+    /// The server is still there. It may only be asked by whoever has started the keeper.
+    Alive,
     /// The server is about to end, as it should.
     Goodbye,
 }
@@ -229,6 +235,7 @@ enum Answer {
     HeardKeepers(HeardKeepers),
     Strange(Vec<(RecordKind, String)>),
     LogoutToken(Result<String, Refusal>),
+    Alive,
     Goodbye,
     /// It did not work.
     Failed(String),
@@ -418,6 +425,8 @@ impl Lines {
                 }
             }
         };
+        // There are only a few. If one got lost each time, nobody could sign in soon.
+        let _until_it_is_back = Critical::new();
         let answer = work(&mut line);
         self.free.lock().push(line);
         self.one_is_free.notify_one();
@@ -655,6 +664,24 @@ impl Client {
         line.ask(&Question::Goodbye);
     }
 
+    /// Tell the keeper now and then that this process is alive, and end it if the keeper isn't.
+    /// Call it on the async runtime: if that has come to a halt, the keeper hears nothing.
+    pub fn keep_in_touch(&self) {
+        let line = self.own.as_ref().map_or(&self.keys, |own| &own.0).clone();
+        let leaving = self.leaving.clone();
+        tokio::spawn(async move {
+            while !leaving.load(Ordering::SeqCst) {
+                let line = line.clone();
+                // No answer within [`PATIENCE`] is the end.
+                let asked = tokio::task::spawn_blocking(move || line.ask(&Question::Alive));
+                if asked.await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(BEAT_EVERY).await;
+            }
+        });
+    }
+
     /// What this process itself has to say, if the server is on another machine.
     pub(crate) fn own(&self) -> Option<&Reporter> {
         self.own.as_ref()
@@ -867,6 +894,11 @@ struct Keeper {
     mail_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
     /// Everything that the server can ask through.
     lines: Mutex<Vec<UnixStream>>,
+    /// Of the process that has started this one.
+    server: Pulse,
+    /// There was none any more.
+    has_stopped: AtomicBool,
+    mistakes: Mistakes,
 }
 
 /// The process that has started this one.
@@ -914,7 +946,7 @@ pub fn run() -> Result<(), String> {
     let line = |fd: io::Result<OwnedFd>| fd.map(UnixStream::from).map_err(text);
     let mut keys = line(io::stdin().as_fd().try_clone_to_owned())?;
     let mut log = line(io::stdout().as_fd().try_clone_to_owned())?;
-    let server = Server::at_the_other_end_of(&keys);
+    let server = Arc::new(Server::at_the_other_end_of(&keys));
     let (settings, around) = match receive(&mut keys) {
         Ok(Some(Question::Start(settings, around))) => (settings, around),
         _ => return Err("`iams serve` starts this by itself; there is no need to".into()),
@@ -954,6 +986,7 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
     };
+    keeper.hears_the_server(&server).map_err(text)?;
     send(&mut keys, &Answer::Started(keeper.introduce(&limits))).map_err(|e| e.to_string())?;
 
     let (finished, all_passed_on) = mpsc::channel::<()>();
@@ -987,7 +1020,7 @@ pub fn run() -> Result<(), String> {
             .name("keeper-back".into())
             .spawn(move || {
                 while let Ok(Some(question)) = receive(&mut line) {
-                    let answer = keeper.answer_back(question);
+                    let answer = keeper.contained(|| keeper.answer_back(question));
                     if keeper.hangs_up() || send(&mut line, &answer).is_err() {
                         break;
                     }
@@ -1004,6 +1037,7 @@ pub fn run() -> Result<(), String> {
             .map_err(text)?;
     }
     keeper.serve(&mut keys);
+    pulse::ends_within(ENDS_WITHIN, KEEPER);
     let _ = log.join();
     // Nobody else is left to tell. This is what a crash looks like, and also
     // what is left of an intruder who ran into the limits of the server.
@@ -1011,8 +1045,10 @@ pub fn run() -> Result<(), String> {
     let crashed = !stopped && !keeper.closed.load(Ordering::SeqCst);
     let how = if stopped {
         "stopped after an alarm"
+    } else if keeper.has_stopped.load(Ordering::SeqCst) {
+        crashes::HALTED
     } else {
-        "crashed or was killed"
+        crashes::CRASHED
     };
     let recorded = if stopped || crashed {
         keeper.record_stop(Outcome::Failure, how, SystemClock.now())
@@ -1033,7 +1069,7 @@ pub fn run() -> Result<(), String> {
     }
     // Its last words, unless nobody takes them.
     let _ = all_passed_on.recv_timeout(output::LAST_LINES_WITHIN);
-    if crashed {
+    if crashed && !keeper.has_stopped.load(Ordering::SeqCst) {
         tracing::error!("the server ended without saying so: it crashed or was killed");
     }
     recorded.map_err(|e| e.to_string())
@@ -1080,7 +1116,7 @@ fn listen_to_porter(
         .name("keeper-porter".into())
         .spawn(move || {
             while let Ok(Some(question)) = receive(&mut line) {
-                let answer = keeper.answer_porter(question);
+                let answer = keeper.contained(|| keeper.answer_porter(question));
                 // It goes on: it still has mail to send, and others to tell.
                 keeper.hangs_up();
                 if send(&mut line, &answer).is_err() {
@@ -1104,6 +1140,9 @@ impl Keeper {
             has_porter: AtomicBool::new(false),
             mail_key: Mutex::default(),
             lines: Mutex::default(),
+            server: Pulse::default(),
+            has_stopped: AtomicBool::new(false),
+            mistakes: Mistakes::default(),
         })
     }
 
@@ -1113,10 +1152,32 @@ impl Keeper {
         if self.authority.must_stop().is_none() {
             return false;
         }
+        self.hang_up();
+        true
+    }
+
+    fn hang_up(&self) {
         for line in self.lines.lock().drain(..) {
             let _ = line.shutdown(Shutdown::Both);
         }
-        true
+    }
+
+    /// End the process that has started this one if it stops saying that it is alive.
+    fn hears_the_server(self: &Arc<Self>, server: &Arc<Server>) -> io::Result<()> {
+        let (keeper, server) = (Arc::downgrade(self), server.clone());
+        self.server.watch(move || {
+            let Some(keeper) = keeper.upgrade() else {
+                return;
+            };
+            if keeper.over.load(Ordering::SeqCst) {
+                return;
+            }
+            tracing::error!("the server doesn't do anything any more; ending it");
+            keeper.has_stopped.store(true, Ordering::SeqCst);
+            server.end();
+            // Even if that was impossible, nobody gets anything any more.
+            keeper.hang_up();
+        })
     }
 
     /// Only the porter gets to read the codes in e-mails, and what the security
@@ -1139,7 +1200,9 @@ impl Keeper {
     fn serve(&self, stream: &mut UnixStream) {
         while let Ok(Some(json)) = receive_bytes(stream, MAX_MESSAGE) {
             let answer = match serde_json::from_slice(&json) {
-                Ok(question) if !self.closed.load(Ordering::SeqCst) => self.answer(question),
+                Ok(question) if !self.closed.load(Ordering::SeqCst) => {
+                    self.contained(|| self.answer(question))
+                }
                 // On another machine, this would do nothing to an intruder, and keep the
                 // others out.
                 Err(_) if self.front.is_in() => {
@@ -1160,6 +1223,16 @@ impl Keeper {
                 break;
             }
         }
+    }
+
+    /// A mistake in here costs one answer. If something may be half changed, it is the end of
+    /// this process, and with it of all.
+    fn contained(&self, answer: impl FnOnce() -> Answer) -> Answer {
+        let answer = iams_fault::here(answer);
+        for event in self.mistakes.new_ones(KEEPER) {
+            self.record(event);
+        }
+        answer.unwrap_or_else(|fault| Answer::Failed(fault.to_string()))
     }
 
     /// The end of a server that got through its start-up.
@@ -1184,11 +1257,17 @@ impl Keeper {
                 Answer::Goodbye
             }
             Question::Goodbye => self.farewell(),
+            Question::Alive => self.is_alive(),
             _ => {
                 self.authority.alarm("do more than pass on questions");
                 Answer::Refused
             }
         }
+    }
+
+    fn is_alive(&self) -> Answer {
+        self.server.beat();
+        Answer::Alive
     }
 
     /// The server ends as it should.
@@ -1207,7 +1286,11 @@ impl Keeper {
     /// something. So it can't have much, either.
     fn answer_porter(&self, question: Question) -> Answer {
         match question {
-            Question::Record(event) if SENT.contains(&event.action.as_str()) => self.record(event),
+            Question::Record(event)
+                if SENT.contains(&event.action.as_str()) || event.action == MISTAKE =>
+            {
+                self.record(event)
+            }
             Question::Alarm(tried_to) => {
                 self.authority.alarm(&tried_to);
                 Answer::Goodbye
@@ -1331,6 +1414,9 @@ impl Keeper {
                 Answer::Refused
             }
             Question::Goodbye => self.farewell(),
+            // It can't speak for the process that has started this one.
+            Question::Alive if self.front.is_in() => Answer::Refused,
+            Question::Alive => self.is_alive(),
             Question::Start(..) => {
                 self.authority.alarm("start again");
                 Answer::Refused
@@ -1556,6 +1642,7 @@ mod tests {
             "system.records_gone",
             "system.records_unclear",
             "system.settings_changed",
+            "system.restarted",
             "system.run_began",
             "system.run_elsewhere",
             "system.signing_agent_lost",
@@ -1638,6 +1725,45 @@ mod tests {
             assert!(matches!(k.answer_back(question), Answer::Refused));
         }
         assert_eq!(alarms(&dir), ["do more than pass on questions"]);
+    }
+
+    /// Whoever has the server on that machine could keep a server here running that has
+    /// come to a halt.
+    #[test]
+    fn a_front_does_not_speak_for_the_one_behind_it() {
+        let (k, dir) = keeper();
+        k.front.expected.store(true, Ordering::SeqCst);
+        assert!(matches!(k.answer(Question::Alive), Answer::Alive));
+        k.front.let_in.store(true, Ordering::SeqCst);
+        assert!(matches!(k.answer(Question::Alive), Answer::Refused));
+        assert!(matches!(k.answer_back(Question::Alive), Answer::Alive));
+        assert!(alarms(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_mistake_in_the_keeper_costs_one_answer() {
+        let (k, _dir) = keeper();
+        let lost = k.contained(|| panic!("on purpose"));
+        assert!(matches!(lost, Answer::Failed(why) if why.contains("mistake")));
+        assert!(matches!(k.contained(|| k.is_alive()), Answer::Alive));
+    }
+
+    /// There are only a few of them.
+    #[test]
+    fn a_line_for_passwords_does_not_get_lost() {
+        let lines = Lines::new(vec![UnixStream::pair().unwrap().0]);
+        assert!(lines.with_one(|_| iams_fault::is_critical()));
+        assert!(!iams_fault::is_critical());
+        assert_eq!(lines.free.lock().len(), 1);
+    }
+
+    #[test]
+    fn everybody_may_own_up_to_a_mistake() {
+        let (k, dir) = keeper();
+        let mistake = || Question::Record(Event::new("system", MISTAKE, Outcome::Failure));
+        assert!(matches!(k.answer(mistake()), Answer::Recorded(_)));
+        assert!(matches!(k.answer_porter(mistake()), Answer::Recorded(_)));
+        assert!(alarms(&dir).is_empty());
     }
 
     /// This process has made the line, and has not started itself.

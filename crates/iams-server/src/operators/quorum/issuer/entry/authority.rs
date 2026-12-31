@@ -3,8 +3,8 @@
 use super::*;
 use crate::operators::quorum::wire::Frame;
 use iams_audit::{AuditError, AuditLog, Event, Outcome, Record, Recorder};
+use iams_fault::Mutex;
 use iams_oidc::authority::{Ask, Authority, LocalAuthority, Refusal, Reply, Which};
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 

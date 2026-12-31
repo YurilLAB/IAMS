@@ -274,6 +274,17 @@ impl Machine {
 
     /// Start the server and end it again. What administrators hear of.
     async fn start(&self) -> Vec<String> {
+        let (heard, audit) = self.crash().await;
+        // What the key keeper writes when it is asked to stop.
+        let stop = Event::new("system", "system.stop", Outcome::Success);
+        audit
+            .record(SystemClock.now(), stop.detail("how", "as asked"))
+            .unwrap();
+        heard
+    }
+
+    /// The same, but nobody has asked it to stop.
+    async fn crash(&self) -> (Vec<String>, Arc<AuditLog>) {
         let settings = KeySettings::new(&self.cfg, FOLDER, ONE);
         let (held, _) = runtime::open_keys(settings).unwrap();
         let audit = held.audit.clone();
@@ -298,7 +309,7 @@ impl Machine {
         authority.audit_end().unwrap();
         let bundles = audit.take_bundles();
         let things = bundles.into_iter().flat_map(|b| b.things);
-        things.map(|t| t.record.action).collect()
+        (things.map(|t| t.record.action).collect(), audit)
     }
 
     /// What this one has signed lately.
@@ -946,7 +957,8 @@ async fn an_intruder_does_not_come_back_with_it() {
 #[tokio::test]
 async fn what_somebody_signs_with_a_copied_master_key_is_noticed() {
     for site in Site::each() {
-        let old = site.running().await;
+        let old = site.machine();
+        old.crash().await;
         let key = old.secrets().1.records;
         // Long before anybody noticed anything.
         let then = 1_700_000_000;

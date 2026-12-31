@@ -204,6 +204,12 @@ impl From<ProviderError> for TokenError {
                 status: 503,
                 basic_challenge: false,
             }),
+            e if e.is_passing() => Self::OAuth(OAuthError {
+                error: "temporarily_unavailable",
+                description: "IAMS can't answer that at the moment; try again in some seconds",
+                status: 503,
+                basic_challenge: false,
+            }),
             e => Self::Internal(e),
         }
     }
@@ -211,7 +217,7 @@ impl From<ProviderError> for TokenError {
 
 impl From<iams_core::StoreError> for TokenError {
     fn from(e: iams_core::StoreError) -> Self {
-        Self::Internal(e.into())
+        ProviderError::from(e).into()
     }
 }
 

@@ -41,8 +41,14 @@ use socket2::{Domain, Socket, Type};
 
 #[path = "common/certificate.rs"]
 mod certificate;
+#[path = "isolation/halts.rs"]
+mod halts;
+#[path = "../../iams-store-postgres/tests/common/line.rs"]
+mod line;
 #[path = "common/old_kernel.rs"]
 mod old_kernel;
+#[path = "isolation/outages.rs"]
+mod outages;
 #[path = "common/ports.rs"]
 mod ports;
 

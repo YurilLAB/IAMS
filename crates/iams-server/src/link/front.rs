@@ -37,6 +37,7 @@ use crate::confine::{self, Needs};
 use crate::keeper::{self, Lane};
 use crate::metrics::Token;
 use crate::porter::{self, HARMLESS};
+use crate::pulse;
 use crate::runtime::{Found, Held};
 
 /// One attempt to connect.
@@ -399,6 +400,7 @@ async fn pass_on(
     ends: Vec<UnixStream>,
 ) -> Result<(), String> {
     let text = |e: io::Error| e.to_string();
+    pulse::of_this_process("the back machine").map_err(text)?;
     let here = |end: UnixStream| {
         end.set_nonblocking(true)?;
         tokio::net::UnixStream::from_std(end)

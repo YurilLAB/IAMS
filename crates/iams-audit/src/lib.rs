@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use iams_crypto::hash::{ct_eq, hmac_sha256};
 use iams_crypto::{Shielded, random};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use serde::{Deserialize, Serialize};
 
 mod end;

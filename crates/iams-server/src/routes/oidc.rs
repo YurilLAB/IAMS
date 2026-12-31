@@ -17,13 +17,15 @@ use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, pars
 use serde_json::json;
 
 use crate::app::Shared;
+use iams_oidc::ProviderError;
+
 use crate::html;
 use crate::http::{ApiError, ClientIp, Credentials, SentBy, Who, authorization, cookie};
 use crate::routes::{security, session};
 use crate::when;
 
 /// When to come back if there are too many.
-const RETRY_SECS: &str = "5";
+pub(crate) const RETRY_SECS: &str = "5";
 
 pub(crate) fn cacheable_json(value: serde_json::Value) -> Response {
     let mut res = Json(value).into_response();
@@ -48,8 +50,24 @@ pub(crate) fn error_page(status: StatusCode, message: &str) -> Response {
     (status, Html(html::error(message))).into_response()
 }
 
-pub(crate) fn internal_page(e: &dyn std::fmt::Display) -> Response {
+pub(crate) fn internal_page(e: &ProviderError) -> Response {
+    if e.is_passing() {
+        // Whoever noticed that has said so once. Here it would be a line for each request.
+        tracing::debug!(error = %e, "cannot answer at the moment");
+        let mut res = error_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "This doesn't work at the moment. Please try again in a few seconds.",
+        );
+        let wait = HeaderValue::from_static(RETRY_SECS);
+        res.headers_mut().insert(header::RETRY_AFTER, wait);
+        return res;
+    }
     tracing::error!(error = %e, "internal error");
+    failed_page()
+}
+
+/// The same, if the log has it already.
+pub(crate) fn failed_page() -> Response {
     error_page(
         StatusCode::INTERNAL_SERVER_ERROR,
         "An internal error occurred. Please try again later.",

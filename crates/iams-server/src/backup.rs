@@ -102,7 +102,7 @@ pub async fn portable_store(cfg: &Config) -> Result<Arc<dyn Portable>, String> {
             Arc::new(store.map_err(|e| e.to_string())?)
         }
         Backend::Postgres => {
-            let database = runtime::open_database(cfg).await;
+            let database = runtime::open_database(cfg, None).await;
             Arc::new(database.map_err(|e| e.to_string())?)
         }
     };

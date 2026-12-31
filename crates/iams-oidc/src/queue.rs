@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use iams_core::UserId;
 use iams_crypto::{Secret, hash, random};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use tokio::sync::oneshot;
 
 use crate::Provider;

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use iams_audit::{AuditLog, Event, JsonlFileSink, MemorySink, Outcome, Record, Sink};
 use iams_core::breached::{BreachedPasswords, PasswordScreen};
@@ -27,6 +27,7 @@ use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::app::AppState;
 use crate::config::{Backend, BreachedPasswordsMode, Config, Isolation, RoleSeed};
@@ -38,11 +39,12 @@ use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::operators::{self, Operators, Pass, Standing};
 use crate::others::Teller;
+use crate::patience::Patient;
 use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::records::{self, Unsigned};
 use crate::sending::Destination;
 use crate::signing::SigningAgent;
-use crate::{administrators, bootstrap, keystore, signing, when};
+use crate::{administrators, bootstrap, crashes, keystore, signing, when};
 
 /// In the data folder while a backup is being restored into it.
 pub const RESTORING: &str = "restoring";
@@ -57,6 +59,12 @@ const BY_COMMANDS: [&str; 6] = [
     RECORDS_SIGNED,
     TAKEN_BACK,
 ];
+
+/// For the database, see [`PostgresOptions::patience`]. No question of ours waits longer for
+/// an answer.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// A database that isn't there at the start is looked for at least this often.
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
 /// Startup failure.
 #[derive(Debug, thiserror::Error)]
@@ -412,6 +420,13 @@ fn open_authority(
     let by_commands = log[since..].iter();
     let by_commands = by_commands.filter(|r| BY_COMMANDS.contains(&&*r.action));
     audit.catch_up(&by_commands.cloned().collect::<Vec<_>>());
+    if settings.may_make_keys
+        && let Some(event) = crashes::since_the_last_start(&log, SystemClock.now())
+    {
+        tracing::warn!("IAMS ended without being asked to the last time");
+        let recorded = audit.record(SystemClock.now(), event);
+        recorded.map_err(|e| StartupError::Other(e.to_string()))?;
+    }
     let has_operators = match settings.may_make_keys {
         true => {
             let wanted = (settings.operators.as_ref(), &*settings.fingerprint);
@@ -592,7 +607,11 @@ pub fn open_file_store(data: &Path) -> Result<MemoryStore, StartupError> {
 }
 
 /// Connect to the database, bringing its tables up to date if necessary.
-pub async fn open_database(cfg: &Config) -> Result<PostgresStore, StartupError> {
+/// `patience` is for those that serve others, see there.
+pub async fn open_database(
+    cfg: &Config,
+    patience: Option<Duration>,
+) -> Result<PostgresStore, StartupError> {
     let var = &cfg.storage.database_url_env;
     let url = std::env::var(var).map_err(|_| {
         StartupError::Other(format!("storage.backend is postgres but ${var} is not set"))
@@ -600,6 +619,7 @@ pub async fn open_database(cfg: &Config) -> Result<PostgresStore, StartupError> 
     let options = PostgresOptions {
         max_connections: cfg.storage.max_connections,
         schema: cfg.storage.schema.clone(),
+        patience,
         ..PostgresOptions::default()
     };
     Ok(PostgresStore::connect(&url, options).await?)
@@ -851,12 +871,47 @@ pub async fn open_store(
             None => Arc::new(open_file_store(&cfg.server.data_dir)?),
         },
         Backend::Postgres => {
-            let pg = open_database(cfg).await?;
+            let pg = open_database(cfg, None).await?;
             tracing::info!("connected to PostgreSQL");
             check_database_role(&pg, cfg.server.isolation).await?;
             Arc::new(pg)
         }
     })
+}
+
+/// The store of an instance that is to be there for others: it waits for the database, and
+/// nobody has to wait for it later. The [`Notify`] hears about it when that was gone.
+pub async fn open_to_serve(
+    cfg: &Config,
+    file_store: Option<MemoryStore>,
+) -> Result<(Arc<dyn Store>, Arc<Notify>), StartupError> {
+    let back = Arc::<Notify>::default();
+    if cfg.storage.backend == Backend::File {
+        return Ok((open_store(cfg, file_store).await?, back));
+    }
+    let (mut pause, mut said) = (Duration::from_millis(500), None::<Instant>);
+    let pg = loop {
+        let opened = async {
+            let pg = open_database(cfg, Some(PATIENCE)).await?;
+            check_database_role(&pg, cfg.server.isolation).await?;
+            Ok::<_, StartupError>(pg)
+        };
+        match opened.await {
+            Ok(pg) => break pg,
+            Err(StartupError::Store(e)) if e.is_passing() => {
+                if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    tracing::warn!(error = %e, "waiting for the database");
+                    said = Some(Instant::now());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    };
+    tracing::info!("connected to PostgreSQL");
+    let back = pg.moved();
+    Ok((Arc::new(Patient::new(Arc::new(pg), back.clone())), back))
 }
 
 /// What the server needs from outside.
@@ -884,7 +939,7 @@ impl Outside {
                 Supplies {
                     #[cfg(target_os = "linux")]
                     porter: None,
-                    store: open_store(cfg, *file_store).await?,
+                    store: open_to_serve(cfg, *file_store).await?.0,
                     screen: password_screen(cfg)?,
                     mailer: mailer
                         .transpose()

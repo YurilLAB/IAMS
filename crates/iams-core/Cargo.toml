@@ -14,10 +14,10 @@ authors.workspace = true
 test-util = ["dep:tokio"]
 
 [dependencies]
+iams-fault.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
 jiff.workspace = true
-parking_lot.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

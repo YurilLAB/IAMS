@@ -847,7 +847,7 @@ impl Provider {
         if undisclosed {
             // Asking somebody else can take a while, and only for a password
             // that is right.
-            tokio::spawn(async move {
+            iams_fault::spawn(async move {
                 if let Err(e) = leaked.await {
                     tracing::error!(error = %e, "cannot look up a password");
                 }

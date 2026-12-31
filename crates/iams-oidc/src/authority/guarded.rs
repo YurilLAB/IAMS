@@ -16,7 +16,7 @@ use iams_core::{
     Store, StoreError, TenantId, UserId,
 };
 use iams_crypto::VerifyingKey;
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 
 use super::records::{Record, check_nobody, is_genuine};
 use crate::logout::{SignOuts, may_be_news, news};

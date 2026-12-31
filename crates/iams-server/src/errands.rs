@@ -31,8 +31,8 @@ use iams_core::store::{
     StoreError,
 };
 use iams_core::{TenantId, UserId};
+use iams_fault::Mutex;
 use iams_oidc::alert::{Alert, AlertSink};
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::mail::Sent;
 use crate::notices::UnusedAccounts;
+use crate::pulse::{BEAT_EVERY, Pulse};
 
 /// More than any question needs. It may be an intruder who asks.
 pub(crate) const LONGEST_QUESTION: usize = 1024 * 1024;
@@ -136,6 +137,8 @@ struct Inner {
     at_once: Option<usize>,
     peak: AtomicUsize,
     full: AtomicU64,
+    /// Any answer is a sign of life.
+    pulse: Pulse,
 }
 
 impl Client {
@@ -158,10 +161,13 @@ impl Client {
         let (questions, to_send) = mpsc::unbounded_channel();
         let waiting: Arc<Mutex<HashMap<u64, Asked>>> = Arc::default();
         let answers = waiting.clone();
+        let pulse = Pulse::default();
+        let heard = pulse.clone();
         tokio::spawn(async move {
             let read = async {
                 let mut from = tokio::io::BufReader::new(from);
                 while let Some((number, answer)) = receive(&mut from, LONGEST_ANSWER).await? {
+                    heard.beat();
                     let whose = answers.lock().remove(&number);
                     if let Some((whose, _)) = whose {
                         // They may have stopped waiting.
@@ -190,6 +196,7 @@ impl Client {
             at_once,
             peak: AtomicUsize::new(0),
             full: AtomicU64::new(0),
+            pulse,
         }))
     }
 
@@ -320,7 +327,7 @@ impl Client {
         arguments: &impl Serialize,
     ) -> io::Result<T> {
         let answer = self.ask_from(self.seat().await?, name, arguments)?.await;
-        Ok(serde_json::from_slice(&answer.map_err(io::Error::other)?)?)
+        understood(&answer.map_err(io::Error::other)?)
     }
 
     /// The same, for a thread that may be held up.
@@ -341,13 +348,28 @@ impl Client {
             }
         };
         let answer = self.ask_from(seat, name, arguments)?.blocking_recv();
-        Ok(serde_json::from_slice(&answer.map_err(io::Error::other)?)?)
+        understood(&answer.map_err(io::Error::other)?)
     }
 
     /// The first question: whether the store can be used.
     pub async fn ready(&self) -> Result<(), String> {
         let ready: io::Result<Result<(), String>> = self.run("ready", &()).await;
         ready.map_err(|e| e.to_string())?
+    }
+
+    /// From now on, ask now and then whether the porter is still there. If it doesn't answer
+    /// anything any more, call `lost`. Call it on the async runtime, after [`Self::ready`].
+    pub fn keep_in_touch(&self, lost: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        self.0.pulse.watch(lost)?;
+        let porter = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            while let Some(porter) = porter.upgrade() {
+                // If there is no place left for a question, there are others to be answered.
+                let _ = Self(porter).tell("ready", &());
+                tokio::time::sleep(BEAT_EVERY).await;
+            }
+        });
+        Ok(())
     }
 
     /// The server is about to listen to strangers. From then on, it gets less.
@@ -435,6 +457,16 @@ pub trait Errands: Send + Sync + 'static {
     async fn run(&self, name: &str, arguments: &[u8]) -> Option<Bytes>;
 }
 
+/// Instead of a result, if there was a mistake in the porter. No result looks like that.
+const MISTAKE: &[u8] = b"\"mistake\"";
+
+fn understood<T: DeserializeOwned>(answer: &[u8]) -> io::Result<T> {
+    if answer == MISTAKE {
+        return Err(io::Error::other(iams_fault::Fault));
+    }
+    Ok(serde_json::from_slice(answer)?)
+}
+
 /// A result, to be sent.
 pub fn result(result: &impl Serialize) -> Option<Bytes> {
     let json = serde_json::to_vec(result).map(Zeroizing::new);
@@ -520,7 +552,9 @@ pub async fn serve(line: UnixStream, errands: Arc<impl Errands>) -> io::Result<(
             while under_way.try_join_next().is_some() {}
             under_way.spawn(async move {
                 let arguments = &question[1 + name.len()..];
-                if let Some(result) = errands.run(&name, arguments).await
+                let done = iams_fault::contained(errands.run(&name, arguments)).await;
+                let done = done.unwrap_or_else(|_| Some(Zeroizing::new(MISTAKE.to_vec())));
+                if let Some(result) = done
                     && let Ok(answer) = frame(number, &[&result])
                 {
                     // Nobody is there any more otherwise.
@@ -543,15 +577,17 @@ pub async fn serve(line: UnixStream, errands: Arc<impl Errands>) -> io::Result<(
     })
 }
 
-/// The store, once for each side: the name of a function, what it takes, what
-/// it returns, and how the porter passes on what it got.
+/// The store, once for each side.
 macro_rules! store {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty = [$($own:ty),*] ($($pass:expr),*);)*) => {
         #[async_trait]
         impl Store for Client {
             $(async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
                 let result = self.run(stringify!($name), &($(&$arg,)*)).await;
-                result.unwrap_or_else(|e| Err(StoreError::Backend(e.to_string())))
+                result.unwrap_or_else(|e| Err(match e.kind() {
+                    io::ErrorKind::WouldBlock => StoreError::Busy,
+                    _ => StoreError::Backend(e.to_string()),
+                }))
             })*
         }
 
@@ -579,75 +615,84 @@ macro_rules! store {
     };
 }
 
-store! {
-    create_tenant(tenant: Tenant) -> () = [Tenant](tenant);
-    tenant(id: TenantId) -> Option<Tenant> = [TenantId](id);
-    tenant_by_slug(slug: &str) -> Option<Tenant> = [String](&slug);
-    list_tenants() -> Vec<Tenant> = []();
-    create_user(user: User) -> () = [User](user);
-    user(id: UserId) -> Option<User> = [UserId](id);
-    user_by_username(tenant: TenantId, username: &str) -> Option<User> =
-        [TenantId, String](tenant, &username);
-    update_user(user: User) -> () = [User](user);
-    reserve_login_attempt(user: UserId, from: Browser, now: u64, policy: &LockoutPolicy)
-        -> LoginGate = [UserId, Browser, u64, LockoutPolicy](user, from, now, &policy);
-    fail_login_attempt(
-        user: UserId, from: Browser, wrong: Wrong, now: u64, policy: &LockoutPolicy
-    ) -> Option<User> =
-        [UserId, Browser, Wrong, u64, LockoutPolicy](user, from, wrong, now, &policy);
-    release_login_attempt(user: UserId, from: Browser) -> () = [UserId, Browser](user, from);
-    count_for_nobody(now: u64) -> () = [u64](now);
-    hold_back(user: UserId, now: u64) -> bool = [UserId, u64](user, now);
-    record_login_success(user: UserId, from: Browser, now: u64) -> () =
-        [UserId, Browser, u64](user, from, now);
-    list_users(tenant: TenantId) -> Vec<User> = [TenantId](tenant);
-    find_users(tenant: TenantId, text: &str, after: Option<&str>, most: usize) -> FoundUsers =
-        [TenantId, String, Option<String>, usize](tenant, &text, after.as_deref(), most);
-    idle_users(then: u64, after: Option<UserId>, most: usize) -> IdleUsers =
-        [u64, Option<UserId>, usize](then, after, most);
-    create_role(role: Role) -> () = [Role](role);
-    role_by_name(tenant: TenantId, name: &str) -> Option<Role> =
-        [TenantId, String](tenant, &name);
-    update_role(role: Role) -> () = [Role](role);
-    list_roles(tenant: TenantId) -> Vec<Role> = [TenantId](tenant);
-    create_client(client: OAuthClient) -> () = [OAuthClient](client);
-    client(client_id: &str) -> Option<OAuthClient> = [String](&client_id);
-    update_client(client: OAuthClient) -> () = [OAuthClient](client);
-    list_clients(tenant: TenantId) -> Vec<OAuthClient> = [TenantId](tenant);
-    create_pending(pending: PendingAuthorization) -> () = [PendingAuthorization](pending);
-    pending(id: &str) -> Option<PendingAuthorization> = [String](&id);
-    update_pending(pending: PendingAuthorization) -> () = [PendingAuthorization](pending);
-    take_pending(id: &str) -> Option<PendingAuthorization> = [String](&id);
-    put_code(code: AuthCode) -> () = [AuthCode](code);
-    redeem_code(code_hash: &str) -> Redemption<AuthCode> = [String](&code_hash);
-    put_refresh(token: RefreshToken) -> () = [RefreshToken](token);
-    refresh(token_hash: &str) -> Option<RefreshToken> = [String](&token_hash);
-    consume_refresh(token_hash: &str) -> Redemption<RefreshToken> = [String](&token_hash);
-    family_marked(mark: &str) -> Option<RefreshToken> = [String](&mark);
-    revoke_family(family_id: &str, now: u64) -> usize = [String, u64](&family_id, now);
-    revoke_user_tokens(user: UserId) -> usize = [UserId](user);
-    create_change_request(request: ChangeRequest) -> () = [ChangeRequest](request);
-    change_request(id: &str) -> Option<ChangeRequest> = [String](&id);
-    list_change_requests(tenant: TenantId) -> Vec<ChangeRequest> = [TenantId](tenant);
-    delete_change_request(id: &str) -> bool = [String](&id);
-    first_time(what: &str, purpose: &str, until: u64, now: u64) -> bool =
-        [String, String, u64, u64](&what, &purpose, until, now);
-    spend(budget: &str, most: u32, secs: u64, now: u64) -> Option<u64> =
-        [String, u32, u64, u64](&budget, most, secs, now);
-    tell_instances(body: &str, now: u64) -> () = [String, u64](&body, now);
-    told_instances(after: i64, since: u64, most: u32) -> Vec<InstanceMessage> =
-        [i64, u64, u32](after, since, most);
-    keep_audit_end(log: &str, body: &str, now: u64) -> () = [String, String, u64](&log, &body, now);
-    audit_ends() -> Vec<String> = []();
-    list_records(kind: RecordKind, after: Option<&str>, most: usize) -> Vec<Listed> =
-        [RecordKind, Option<String>, usize](kind, after.as_deref(), most);
-    tell_keepers(body: &str, now: u64) -> () = [String, u64](&body, now);
-    told_keepers(after: i64, most: u32) -> Vec<InstanceMessage> = [i64, u32](after, most);
-    show_keeper(name: &str, body: &str, now: u64) -> () = [String, String, u64](&name, &body, now);
-    keepers() -> Vec<String> = []();
-    purge_expired(now: u64) -> usize = [u64](now);
-    ping() -> () = []();
+/// All functions of the store for `$use`: the name, what it takes, what it returns, and how
+/// somebody passes on what they got.
+macro_rules! store_functions {
+    ($use:ident) => {
+        $use! {
+            create_tenant(tenant: Tenant) -> () = [Tenant](tenant);
+            tenant(id: TenantId) -> Option<Tenant> = [TenantId](id);
+            tenant_by_slug(slug: &str) -> Option<Tenant> = [String](&slug);
+            list_tenants() -> Vec<Tenant> = []();
+            create_user(user: User) -> () = [User](user);
+            user(id: UserId) -> Option<User> = [UserId](id);
+            user_by_username(tenant: TenantId, username: &str) -> Option<User> =
+                [TenantId, String](tenant, &username);
+            update_user(user: User) -> () = [User](user);
+            reserve_login_attempt(user: UserId, from: Browser, now: u64, policy: &LockoutPolicy)
+                -> LoginGate = [UserId, Browser, u64, LockoutPolicy](user, from, now, &policy);
+            fail_login_attempt(
+                user: UserId, from: Browser, wrong: Wrong, now: u64, policy: &LockoutPolicy
+            ) -> Option<User> =
+                [UserId, Browser, Wrong, u64, LockoutPolicy](user, from, wrong, now, &policy);
+            release_login_attempt(user: UserId, from: Browser) -> () = [UserId, Browser](user, from);
+            count_for_nobody(now: u64) -> () = [u64](now);
+            hold_back(user: UserId, now: u64) -> bool = [UserId, u64](user, now);
+            record_login_success(user: UserId, from: Browser, now: u64) -> () =
+                [UserId, Browser, u64](user, from, now);
+            list_users(tenant: TenantId) -> Vec<User> = [TenantId](tenant);
+            find_users(tenant: TenantId, text: &str, after: Option<&str>, most: usize) -> FoundUsers =
+                [TenantId, String, Option<String>, usize](tenant, &text, after.as_deref(), most);
+            idle_users(then: u64, after: Option<UserId>, most: usize) -> IdleUsers =
+                [u64, Option<UserId>, usize](then, after, most);
+            create_role(role: Role) -> () = [Role](role);
+            role_by_name(tenant: TenantId, name: &str) -> Option<Role> =
+                [TenantId, String](tenant, &name);
+            update_role(role: Role) -> () = [Role](role);
+            list_roles(tenant: TenantId) -> Vec<Role> = [TenantId](tenant);
+            create_client(client: OAuthClient) -> () = [OAuthClient](client);
+            client(client_id: &str) -> Option<OAuthClient> = [String](&client_id);
+            update_client(client: OAuthClient) -> () = [OAuthClient](client);
+            list_clients(tenant: TenantId) -> Vec<OAuthClient> = [TenantId](tenant);
+            create_pending(pending: PendingAuthorization) -> () = [PendingAuthorization](pending);
+            pending(id: &str) -> Option<PendingAuthorization> = [String](&id);
+            update_pending(pending: PendingAuthorization) -> () = [PendingAuthorization](pending);
+            take_pending(id: &str) -> Option<PendingAuthorization> = [String](&id);
+            put_code(code: AuthCode) -> () = [AuthCode](code);
+            redeem_code(code_hash: &str) -> Redemption<AuthCode> = [String](&code_hash);
+            put_refresh(token: RefreshToken) -> () = [RefreshToken](token);
+            refresh(token_hash: &str) -> Option<RefreshToken> = [String](&token_hash);
+            consume_refresh(token_hash: &str) -> Redemption<RefreshToken> = [String](&token_hash);
+            family_marked(mark: &str) -> Option<RefreshToken> = [String](&mark);
+            revoke_family(family_id: &str, now: u64) -> usize = [String, u64](&family_id, now);
+            revoke_user_tokens(user: UserId) -> usize = [UserId](user);
+            create_change_request(request: ChangeRequest) -> () = [ChangeRequest](request);
+            change_request(id: &str) -> Option<ChangeRequest> = [String](&id);
+            list_change_requests(tenant: TenantId) -> Vec<ChangeRequest> = [TenantId](tenant);
+            delete_change_request(id: &str) -> bool = [String](&id);
+            first_time(what: &str, purpose: &str, until: u64, now: u64) -> bool =
+                [String, String, u64, u64](&what, &purpose, until, now);
+            spend(budget: &str, most: u32, secs: u64, now: u64) -> Option<u64> =
+                [String, u32, u64, u64](&budget, most, secs, now);
+            tell_instances(body: &str, now: u64) -> () = [String, u64](&body, now);
+            told_instances(after: i64, since: u64, most: u32) -> Vec<InstanceMessage> =
+                [i64, u64, u32](after, since, most);
+            keep_audit_end(log: &str, body: &str, now: u64) -> () = [String, String, u64](&log, &body, now);
+            audit_ends() -> Vec<String> = []();
+            list_records(kind: RecordKind, after: Option<&str>, most: usize) -> Vec<Listed> =
+                [RecordKind, Option<String>, usize](kind, after.as_deref(), most);
+            tell_keepers(body: &str, now: u64) -> () = [String, u64](&body, now);
+            told_keepers(after: i64, most: u32) -> Vec<InstanceMessage> = [i64, u32](after, most);
+            show_keeper(name: &str, body: &str, now: u64) -> () = [String, String, u64](&name, &body, now);
+            keepers() -> Vec<String> = []();
+            purge_expired(now: u64) -> usize = [u64](now);
+            ping() -> () = []();
+        }
+    };
 }
+pub(crate) use store_functions;
+
+store_functions!(store);
 
 #[cfg(test)]
 mod tests {
@@ -677,6 +722,29 @@ mod tests {
     #[tokio::test]
     async fn a_store_behind_a_line_is_as_good_as_any() {
         iams_core::conformance::run(|| async { Arc::new(connected().0) as Arc<dyn Store> }).await;
+    }
+
+    /// Nobody waits for an answer that never comes, and nobody takes it for one.
+    #[tokio::test]
+    async fn a_mistake_in_the_porter_costs_one_answer() {
+        #[derive(Debug)]
+        struct Clumsy;
+        #[async_trait]
+        impl Errands for Clumsy {
+            async fn run(&self, name: &str, _: &[u8]) -> Option<Bytes> {
+                assert_eq!(name, "ping", "on purpose");
+                result(&Ok::<_, StoreError>(()))
+            }
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(theirs, Arc::new(Clumsy)));
+        let client = Client::new(ours, |_| ());
+        let lost = client.list_tenants().await.unwrap_err();
+        assert!(lost.to_string().contains("mistake"), "{lost}");
+        assert!(client.purge_expired(1).await.is_err());
+        assert!(client.run::<()>("drain", &1).await.is_err());
+        assert!(client.run::<String>("anything", &1).await.is_err());
+        client.ping().await.unwrap();
     }
 
     #[tokio::test]
@@ -869,7 +937,7 @@ mod tests {
             drop(client.ask("ping", &()).unwrap());
         }
         let refused = tokio::time::timeout(ROOM_WITHIN * 3, client.ping()).await;
-        assert!(matches!(refused, Ok(Err(StoreError::Backend(_)))));
+        assert_eq!(refused, Ok(Err(StoreError::Busy)));
         assert_eq!(client.scan_pressure().unwrap().2, 1);
         // The connection breaks while somebody waits.
         let waits = client.ping();

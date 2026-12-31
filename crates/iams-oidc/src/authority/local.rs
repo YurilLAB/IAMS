@@ -25,9 +25,9 @@ use iams_crypto::jwt::{self, JwtError, Validation};
 use iams_crypto::{
     KeyError, KeyRing, SealKey, Shielded, SigningKey, VerifyingKey, b64, hash, random,
 };
+use iams_fault::{Mutex, RwLock};
 use iams_mfa::{TotpConfig, recovery, totp};
 use iams_webauthn::{Assertion, RelyingParty, StoredCredential};
-use parking_lot::{Mutex, RwLock};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;

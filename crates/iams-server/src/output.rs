@@ -14,7 +14,7 @@ use std::io::{self, ErrorKind, PipeWriter, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 
 /// In front of every line of the server,

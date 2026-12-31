@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/iams-fault",
     "crates/iams-core",
     "crates/iams-crypto",
     "crates/iams-mfa",
@@ -22,6 +23,7 @@ keywords = ["iam", "oidc", "oauth2", "rbac", "security"]
 categories = ["authentication", "web-programming"]
 
 [workspace.dependencies]
+iams-fault = { path = "crates/iams-fault", version = "0.3.0" }
 iams-core = { path = "crates/iams-core", version = "0.3.0" }
 iams-crypto = { path = "crates/iams-crypto", version = "0.3.0" }
 iams-mfa = { path = "crates/iams-mfa", version = "0.3.0" }
@@ -41,6 +43,9 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 hkdf = "0.12"
 hmac = "0.12"
 http-body-util = "0.1"
+# Already there with axum, which has no way to say what becomes of a connection that fails.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # Writes times in alert e-mails in the reader's time zone; the zone database is
 # built in, so minimal containers work.
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
@@ -107,7 +112,6 @@ todo = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 
 # What it takes to open a key with a passphrase is meant to be slow, but not that slow.
 [profile.dev.package.argon2]

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use iams_core::UserId;
 use iams_core::breached::Screening;
 use iams_crypto::hash;
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 
 /// Accounts remembered at most, in about 10 MB.
 const MAX_ACCOUNTS: usize = 100_000;

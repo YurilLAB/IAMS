@@ -35,6 +35,24 @@ pub enum StoreError {
     /// The backend failed.
     #[error("storage backend error: {0}")]
     Backend(String),
+    /// Nobody can use it at the moment, whoever asks and for whatever. Nothing is wrong with
+    /// the question.
+    #[error("the store can't be reached: {0}")]
+    Unavailable(String),
+    /// It can be read and takes no changes. That is what a database looks like which has
+    /// become the copy of another one.
+    #[error("the store takes no changes at the moment")]
+    ReadOnly,
+    /// Too many others are asking for something of the same kind.
+    #[error("too many others are using the store")]
+    Busy,
+}
+
+impl StoreError {
+    /// Whether the same question may well be answered in a moment.
+    pub fn is_passing(&self) -> bool {
+        matches!(self, Self::Unavailable(_) | Self::ReadOnly | Self::Busy)
+    }
 }
 
 /// Result of reserving a sign-in attempt.

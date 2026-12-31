@@ -20,7 +20,7 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use iams_fault::{Condvar, Mutex};
 use zeroize::Zeroizing;
 
 /// Only what the typed local encoder could have emitted. This also rejects

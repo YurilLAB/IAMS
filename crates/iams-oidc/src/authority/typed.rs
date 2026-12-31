@@ -15,7 +15,7 @@ use std::sync::Arc;
 use iams_core::model::User;
 use iams_crypto::hpke::PrivateKey;
 use iams_crypto::{Secret, Shielded, b64, hash};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use zeroize::Zeroizing;

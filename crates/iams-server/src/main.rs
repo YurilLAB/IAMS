@@ -1,7 +1,7 @@
 //! `iams` command-line entry point.
 
 use std::alloc::System;
-use std::future::IntoFuture;
+use std::future::Future;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -10,7 +10,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::serve::ListenerExt;
 use clap::builder::PossibleValue;
 use clap::{Parser, Subcommand, ValueEnum};
 use iams_audit::{End, Fit, Outline};
@@ -33,7 +32,7 @@ use iams_server::config::{
 };
 use iams_server::confine::attempts::{Attempt, Service};
 use iams_server::confine::{self, Needs, Role};
-use iams_server::connections::{Connections, Limits};
+use iams_server::connections::{self, Connections, Limits};
 use iams_server::console::{self, Settings};
 use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
@@ -46,6 +45,7 @@ use iams_server::link::LinkKey;
 use iams_server::mail::Mailer;
 use iams_server::mail::Post;
 use iams_server::metrics::{self, Token};
+use iams_server::mistakes::{self, Mistakes};
 use iams_server::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport, log_unused};
 use iams_server::operators::{self, Operators, Standing};
 use iams_server::others::Others;
@@ -783,6 +783,7 @@ async fn decoy_accounts(cfg: &Config) -> Result<(), String> {
 static WIPING: ZeroAlloc<System> = ZeroAlloc(System);
 
 fn main() -> ExitCode {
+    iams_fault::install();
     let protection = harden::protect_memory();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1022,7 +1023,7 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(async {
-                    let database = runtime::open_database(&cfg).await?;
+                    let database = runtime::open_database(&cfg, None).await?;
                     database.grant(&role).await?;
                     database.close().await;
                     Ok::<_, StartupError>(())
@@ -2262,6 +2263,8 @@ fn serve_front(
     let (held, outside) = (opened.held, opened.outside);
     let served = runtime.block_on(async {
         let mut asked_to_stop = Box::pin(shutdown_requested());
+        iams_server::pulse::of_this_process("the server").map_err(|e| text(&e))?;
+        keeper.keep_in_touch();
         let (found, porter) = tokio::select! {
             done = runtime::set_up_for_another(cfg, &held, outside) => done.map_err(|e| text(&e))?,
             () = &mut asked_to_stop => {
@@ -2377,7 +2380,13 @@ fn serve(
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
     let outside = (opened.outside, way);
     let server = run_server(cfg, opened.held, outside, None, listeners, limits, at_once);
-    let result = runtime.block_on(server);
+    let result = runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        if let Some(keeper) = opened.farewell.keeper() {
+            keeper.keep_in_touch();
+        }
+        server.await
+    });
     // In this order: whatever is still going on may have to be recorded.
     drop(runtime);
     drop(opened.farewell);
@@ -2386,6 +2395,10 @@ fn serve(
 
 /// When the server ends.
 const LAST_REQUESTS_WITHIN: Duration = Duration::from_secs(10);
+/// For everything that a server does after it was asked to stop. The service manager has a
+/// little more patience than that (`TimeoutStopSec`).
+#[cfg(target_os = "linux")]
+const ENDS_WITHIN: Duration = Duration::from_secs(35);
 
 /// The key keeper doesn't wait for that: nobody can sign in to such an account.
 const LOOK_FOR_UNUSED_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -2400,6 +2413,8 @@ async fn run_server(
     passwords_at_once: NonZeroUsize,
 ) -> Result<(), String> {
     let mut asked_to_stop = Box::pin(shutdown_requested());
+    #[cfg(target_os = "linux")]
+    iams_server::pulse::of_this_process("the server").map_err(|e| e.to_string())?;
     let with_porter = !matches!(outside, Outside::Here(_));
     let running = tokio::select! {
         built = runtime::build(&cfg, held, outside, found, passwords_at_once) => built.map_err(|e| e.to_string())?,
@@ -2455,6 +2470,23 @@ async fn run_server(
             }
         });
     }
+
+    let owning_up = state.clone();
+    tokio::spawn(async move {
+        let mistakes = Mistakes::default();
+        loop {
+            tokio::time::sleep(mistakes::LOOKS_EVERY).await;
+            for event in mistakes.new_ones("the server") {
+                if let Err(e) = owning_up
+                    .provider
+                    .audit
+                    .record(owning_up.provider.now(), event)
+                {
+                    tracing::error!(error = %e, "cannot record a mistake");
+                }
+            }
+        }
+    });
 
     let (watching, mailer) = (state.clone(), running.mailer.clone());
     tokio::spawn(async move {
@@ -2573,12 +2605,7 @@ async fn run_server(
     );
     let run = |listener: Connections, app: axum::Router| {
         let mut stopped = stopped.clone();
-        axum::serve(
-            // This way, axum passes on the address of the other side.
-            listener.tap_io(|_| {}),
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
+        connections::serve(listener, app, async move {
             let _ = stopped.wait_for(|s| *s).await;
         })
     };
@@ -2586,6 +2613,8 @@ async fn run_server(
     tokio::spawn(async move {
         asked_to_stop.await;
         tracing::info!("shutting down");
+        #[cfg(target_os = "linux")]
+        iams_server::pulse::ends_within(ENDS_WITHIN, "the server");
         let _ = stop.send(true);
         // At once: whoever has created them could keep a request open until
         // somebody loses patience and kills the server.
@@ -2596,21 +2625,18 @@ async fn run_server(
         tokio::time::sleep(LAST_REQUESTS_WITHIN).await;
         rooms.iter().for_each(|room| room.close());
     });
-    let also = async |at: Option<(Connections, axum::Router)>| match at {
-        Some((listener, app)) => run(listener, app).await,
-        None => Ok(()),
+    let also = async |at: Option<(Connections, axum::Router)>| {
+        if let Some((listener, app)) = at {
+            run(listener, app).await;
+        }
     };
     if let Some((listener, settings)) = listeners.console.zip(Settings::of(&cfg)) {
         // It has nothing to finish.
         tokio::spawn(console::serve(listener, settings));
     }
     let admin = admin.map(|listener| (listener, admin_router(state.clone())));
-    let served = tokio::try_join!(
-        run(public, router(state.clone())).into_future(),
-        also(admin),
-        also(metrics),
-    )
-    .map(|_| ());
+    let public = run(public, router(state.clone()));
+    tokio::join!(public, also(admin), also(metrics));
     // Also those whose sender has hung up, or a guess would be checked and never counted.
     let _ = tokio::time::timeout(LAST_REQUESTS_WITHIN, state.begun.finished()).await;
     // And those from the last requests.
@@ -2633,5 +2659,5 @@ async fn run_server(
         }
     };
     tokio::join!(mails, sign_outs, rest);
-    served.map_err(|e| e.to_string())
+    Ok(())
 }

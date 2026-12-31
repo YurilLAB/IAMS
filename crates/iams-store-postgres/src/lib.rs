@@ -15,6 +15,8 @@
 //! and are overlaid on the record when it is read.
 
 pub mod credentials;
+mod hosts;
+mod reach;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,11 +41,16 @@ use iams_core::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sqlx_core::connection::Connection as _;
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
 use sqlx_core::types::Json;
-use sqlx_postgres::{PgConnectOptions, PgConnection, PgExecutor, PgPool, PgPoolOptions, PgRow};
+use sqlx_postgres::{PgConnectOptions, PgConnection, PgExecutor, PgPool, PgRow};
+
+use hosts::Hosts;
+use reach::{Reach, Taken, retry_later};
+use tokio::sync::Notify;
 
 /// Ordered, append-only schema migrations.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -92,6 +99,10 @@ pub struct PostgresOptions {
     pub schema: Option<String>,
     /// Unfinished sign-ins kept at most.
     pub most_pending: usize,
+    /// The database ends whatever has come to a halt in the middle for this long, waits half
+    /// of it for somebody else at most, and works on one question for three times as long. So
+    /// an instance that is frozen doesn't hold up the others.
+    pub patience: Option<Duration>,
 }
 
 impl Default for PostgresOptions {
@@ -101,6 +112,7 @@ impl Default for PostgresOptions {
             acquire_timeout: Duration::from_secs(5),
             schema: None,
             most_pending: MOST_PENDING,
+            patience: None,
         }
     }
 }
@@ -108,8 +120,9 @@ impl Default for PostgresOptions {
 /// What the driver needs to reach a database, apart from the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
-    /// TCP port, unless it is reached through a socket file.
-    pub port: Option<u16>,
+    /// Names or addresses, with the TCP port, of all the hosts that it may be at. None if it
+    /// is reached through a socket file.
+    pub hosts: Vec<(String, u16)>,
     /// The folder that the socket file is in.
     pub socket: Option<PathBuf>,
     /// Certificates, keys and password files, which are read again for every
@@ -120,14 +133,15 @@ pub struct Connection {
 /// Work out what connecting to `url` takes. The driver also goes by the usual
 /// `PG...` environment variables.
 pub fn connection(url: &str) -> Result<Connection, StoreError> {
-    let options: PgConnectOptions = url.parse().map_err(db)?;
+    let hosts = Hosts::new(url)?;
     let mut files: Vec<PathBuf> = ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE"]
         .iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .collect();
     files.extend(std::env::home_dir().map(|home| home.join(".pgpass")));
-    if let Ok(url) = url::Url::parse(url) {
+    // They differ in nothing but the host.
+    if let Some(Ok(url)) = hosts::single(url).first().map(|url| url::Url::parse(url)) {
         // `sslrootcert` and the like, in several spellings.
         files.extend(
             url.query_pairs()
@@ -135,9 +149,15 @@ pub fn connection(url: &str) -> Result<Connection, StoreError> {
                 .map(|(_, value)| PathBuf::from(&*value)),
         );
     }
+    let (sockets, networks): (Vec<_>, _) =
+        hosts.all().iter().partition(|h| h.get_socket().is_some());
+    let networks: Vec<&PgConnectOptions> = networks;
     Ok(Connection {
-        port: options.get_socket().is_none().then(|| options.get_port()),
-        socket: options.get_socket().cloned(),
+        hosts: networks
+            .iter()
+            .map(|h| (h.get_host().to_string(), h.get_port()))
+            .collect(),
+        socket: sockets.first().and_then(|h| h.get_socket().cloned()),
         files,
     })
 }
@@ -145,12 +165,17 @@ pub fn connection(url: &str) -> Result<Connection, StoreError> {
 /// PostgreSQL-backed store.
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
-    pool: PgPool,
-    /// See [`name_of_connections`].
-    own_name: String,
-    most_pending: usize,
+    reach: Arc<Reach>,
     /// Sign-ins begun since the last look at how many there are.
     begun: Arc<AtomicUsize>,
+}
+
+/// See the appendix of PostgreSQL's manual for these.
+fn is_passing(code: &str) -> bool {
+    // Connections, resources such as the disk, and errors of the operating system.
+    ["08", "53", "58"].iter().any(|class| code.starts_with(class))
+        // Shutting down, crashed, starting, and the limits of `patience`.
+        || ["57P01", "57P02", "57P03", "57P05", "57014", "25P03", "55P03"].contains(&code)
 }
 
 fn backend(e: impl std::fmt::Display) -> StoreError {
@@ -159,7 +184,14 @@ fn backend(e: impl std::fmt::Display) -> StoreError {
 
 /// Map driver errors to store errors without leaking query details.
 fn db(e: sqlx_core::Error) -> StoreError {
-    if let sqlx_core::Error::Database(d) = &e {
+    use sqlx_core::Error;
+    if matches!(
+        e,
+        Error::Io(_) | Error::Protocol(_) | Error::PoolTimedOut | Error::PoolClosed
+    ) {
+        return StoreError::Unavailable(e.to_string());
+    }
+    if let Error::Database(d) = &e {
         match d.code().as_deref() {
             Some("23505") => return StoreError::Conflict("record already exists".into()),
             Some("23503") => return StoreError::Invalid("unknown tenant".into()),
@@ -168,6 +200,10 @@ fn db(e: sqlx_core::Error) -> StoreError {
                     "{} (after an upgrade, run `iams prepare-database` again)",
                     d.message()
                 ));
+            }
+            Some("25006") => return StoreError::ReadOnly,
+            Some(code) if is_passing(code) => {
+                return StoreError::Unavailable(d.message().to_string());
             }
             _ => {}
         }
@@ -263,29 +299,32 @@ impl PostgresStore {
         .execute(&pool)
         .await
         .map_err(db)?;
+        let options = PostgresOptions {
+            max_connections: 1,
+            schema: Some(schema.into()),
+            ..PostgresOptions::default()
+        };
         Ok(Self {
-            pool,
-            own_name,
-            most_pending: MOST_PENDING,
+            reach: Reach::this(pool, own_name, options),
             begun: Arc::default(),
         })
     }
 
-    /// Connect and apply pending migrations.
+    /// Connect and apply pending migrations. `url` may name several hosts, separated by
+    /// commas: the one that takes changes is used, and looked for again if it stops.
     pub async fn connect(url: &str, opts: PostgresOptions) -> Result<Self, StoreError> {
+        if let Some(schema) = opts.schema.as_ref().filter(|s| !valid_schema(s)) {
+            let problem = format!("invalid schema name {schema:?}");
+            return Err(StoreError::Invalid(problem));
+        }
+        let hosts = Hosts::new(url)?;
+        let found = hosts.find().await?;
         if let Some(schema) = &opts.schema {
-            if !valid_schema(schema) {
-                return Err(StoreError::Invalid(format!(
-                    "invalid schema name {schema:?}"
-                )));
-            }
             // Create the schema on a throwaway connection first.
-            let bootstrap = PgPoolOptions::new()
-                .max_connections(1)
-                .acquire_timeout(opts.acquire_timeout)
-                .connect(url)
-                .await
-                .map_err(db)?;
+            let bootstrap =
+                tokio::time::timeout(opts.acquire_timeout, PgConnection::connect_with(&found));
+            let bootstrap = bootstrap.await.map_err(|_| retry_later("no answer"))?;
+            let mut bootstrap = bootstrap.map_err(db)?;
             // `IF NOT EXISTS` alone is not enough: two instances starting
             // together can both see the schema missing, and the loser fails
             // on a unique index. The migration lock serialises them.
@@ -303,44 +342,38 @@ impl PostgresStore {
                 query(&create).execute(&mut *tx).await.map_err(db)?;
             }
             tx.commit().await.map_err(db)?;
-            bootstrap.close().await;
+            bootstrap.close().await.map_err(db)?;
         }
-        let schema = opts.schema.clone();
-        let name = name_of_connections(opts.schema.as_deref());
-        let own_name = name.clone();
-        let pool = PgPoolOptions::new()
-            .max_connections(opts.max_connections)
-            .acquire_timeout(opts.acquire_timeout)
-            .after_connect(move |conn, _| {
-                let (schema, name) = (schema.clone(), name.clone());
-                Box::pin(async move {
-                    let set = "SELECT set_config('application_name', $1, false)";
-                    query(set).bind(name).execute(&mut *conn).await?;
-                    if let Some(s) = schema {
-                        let set = format!("SET search_path TO {s}");
-                        query(&set).execute(&mut *conn).await?;
-                    }
-                    Ok(())
-                })
-            })
-            .connect(url)
-            .await
-            .map_err(db)?;
+        let own_name = name_of_connections(opts.schema.as_deref());
+        let reach = Reach::new(hosts, found, own_name, opts);
         let store = Self {
-            pool,
-            own_name,
-            most_pending: opts.most_pending,
+            reach,
             begun: Arc::default(),
         };
         store.migrate().await?;
         Ok(store)
     }
 
+    async fn conn(&self) -> Result<Taken, StoreError> {
+        self.reach.take().await
+    }
+
+    /// Hears about it when another host is in use from now on. A copy may lack what was last
+    /// told to the one that was in charge before.
+    pub fn moved(&self) -> Arc<Notify> {
+        self.reach.moved.clone()
+    }
+
     /// Apply migrations not yet recorded, under an advisory lock so several
     /// instances starting together migrate exactly once.
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         let conn: &mut PgConnection = &mut tx;
+        // Another instance may be at it, and a big table takes its time.
+        let no_limits = "SELECT set_config('statement_timeout', '0', true),
+                                set_config('lock_timeout', '0', true)";
+        query(no_limits).execute(&mut *conn).await.map_err(db)?;
         lock_schema_changes(conn).await?;
         let exists: bool = query_scalar("SELECT to_regclass('iams_schema_migrations') IS NOT NULL")
             .fetch_one(&mut *conn)
@@ -386,7 +419,8 @@ impl PostgresStore {
         if !valid_schema(role) {
             return Err(StoreError::Invalid(format!("invalid role name {role:?}")));
         }
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         let schema: String = query_scalar("SELECT quote_ident(current_schema())")
             .fetch_one(&mut *tx)
             .await
@@ -420,7 +454,7 @@ impl PostgresStore {
                 "SELECT pg_has_role(current_user, oid, 'USAGE') FROM pg_roles WHERE rolname = $1",
             )
             .bind(group)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?;
             if has == Some(true) {
@@ -436,14 +470,14 @@ impl PostgresStore {
             "SELECT pg_has_role(current_user, relowner, 'USAGE') FROM pg_class \
              WHERE oid = 'users'::regclass",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.conn().await?)
         .await
         .map_err(db)
     }
 
     /// Close the pool.
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.reach.close().await;
     }
 
     async fn insert_tenant(to: impl PgExecutor<'_>, tenant: &Tenant) -> Result<(), StoreError> {
@@ -525,8 +559,8 @@ impl PostgresStore {
                  FOR UPDATE SKIP LOCKED
              )",
         )
-        .bind(i64::try_from(self.most_pending).unwrap_or(i64::MAX))
-        .execute(&self.pool)
+        .bind(i64::try_from(self.reach.options.most_pending).unwrap_or(i64::MAX))
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         Ok(())
@@ -551,7 +585,8 @@ impl PostgresStore {
         id: UserId,
         f: impl FnOnce(&mut User) -> (bool, T),
     ) -> Result<Option<(User, T)>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         let row = query("SELECT data, version FROM users WHERE id = $1 FOR UPDATE")
             .bind(id.0)
             .fetch_optional(&mut *tx)
@@ -618,7 +653,8 @@ async fn all_of<T>(
 #[async_trait]
 impl Portable for PostgresStore {
     async fn contents(&self) -> Result<Contents, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         // Without it, a role that is created in between could be missing.
         query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
@@ -646,7 +682,8 @@ impl Portable for PostgresStore {
     }
 
     async fn fill(&self, contents: Contents) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         // Not two of them at once, and no instance that starts in between.
         lock_schema_changes(&mut tx).await?;
         for table in ["tenants", "users", "roles", "clients"] {
@@ -676,13 +713,13 @@ impl Portable for PostgresStore {
 impl Store for PostgresStore {
     // ---- tenants -------------------------------------------------------
     async fn create_tenant(&self, tenant: Tenant) -> Result<(), StoreError> {
-        Self::insert_tenant(&self.pool, &tenant).await
+        Self::insert_tenant(&mut *self.conn().await?, &tenant).await
     }
 
     async fn tenant(&self, id: TenantId) -> Result<Option<Tenant>, StoreError> {
         query("SELECT data FROM tenants WHERE id = $1")
             .bind(id.0)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| decode(&r))
@@ -692,7 +729,7 @@ impl Store for PostgresStore {
     async fn tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>, StoreError> {
         query("SELECT data FROM tenants WHERE slug = $1")
             .bind(slug)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| decode(&r))
@@ -701,7 +738,7 @@ impl Store for PostgresStore {
 
     async fn list_tenants(&self) -> Result<Vec<Tenant>, StoreError> {
         query(r#"SELECT data FROM tenants ORDER BY slug COLLATE "C""#)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .iter()
@@ -711,13 +748,13 @@ impl Store for PostgresStore {
 
     // ---- users ---------------------------------------------------------
     async fn create_user(&self, user: User) -> Result<(), StoreError> {
-        Self::insert_user(&self.pool, &user).await
+        Self::insert_user(&mut *self.conn().await?, &user).await
     }
 
     async fn user(&self, id: UserId) -> Result<Option<User>, StoreError> {
         query("SELECT data, version FROM users WHERE id = $1")
             .bind(id.0)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| Self::user_from(&r))
@@ -732,7 +769,7 @@ impl Store for PostgresStore {
         query("SELECT data, version FROM users WHERE tenant_id = $1 AND username = $2")
             .bind(tenant.0)
             .bind(username)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| Self::user_from(&r))
@@ -751,7 +788,7 @@ impl Store for PostgresStore {
         .bind(ts(user.version))
         .bind(user.tenant_id.0)
         .bind(&user.username)
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         if done.rows_affected() == 1 {
@@ -759,7 +796,7 @@ impl Store for PostgresStore {
         }
         let row = query("SELECT tenant_id, username FROM users WHERE id = $1")
             .bind(user.id.0)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         match row {
@@ -829,7 +866,8 @@ impl Store for PostgresStore {
     async fn count_for_nobody(&self, now: u64) -> Result<(), StoreError> {
         // As many ways to the database and back as `with_user_locked` takes, and
         // something to write, which has ended already.
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         query("SELECT data, version FROM users WHERE id = $1 FOR UPDATE")
             .bind(uuid::Uuid::nil())
             .fetch_optional(&mut *tx)
@@ -868,7 +906,7 @@ impl Store for PostgresStore {
             r#"SELECT data, version FROM users WHERE tenant_id = $1 ORDER BY username COLLATE "C""#,
         )
         .bind(tenant.0)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.conn().await?)
         .await
         .map_err(db)?
         .iter()
@@ -898,7 +936,7 @@ impl Store for PostgresStore {
         .bind(text)
         .bind(after)
         .bind(most + 1)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         let is_all = rows.len() as i64 <= most;
@@ -924,7 +962,7 @@ impl Store for PostgresStore {
             .bind(ts(then))
             .bind(after.map(|id| id.0))
             .bind(i64::try_from(most).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         let mut found = IdleUsers::default();
@@ -941,14 +979,14 @@ impl Store for PostgresStore {
 
     // ---- roles ---------------------------------------------------------
     async fn create_role(&self, role: Role) -> Result<(), StoreError> {
-        Self::insert_role(&self.pool, &role).await
+        Self::insert_role(&mut *self.conn().await?, &role).await
     }
 
     async fn role_by_name(&self, tenant: TenantId, name: &str) -> Result<Option<Role>, StoreError> {
         query("SELECT data FROM roles WHERE tenant_id = $1 AND name = $2")
             .bind(tenant.0)
             .bind(name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| decode(&r))
@@ -962,7 +1000,7 @@ impl Store for PostgresStore {
                 .bind(role.id.0)
                 .bind(role.tenant_id.0)
                 .bind(&role.name)
-                .execute(&self.pool)
+                .execute(&mut *self.conn().await?)
                 .await
                 .map_err(db)?;
         if done.rows_affected() == 1 {
@@ -970,7 +1008,7 @@ impl Store for PostgresStore {
         }
         let exists: Option<i32> = query_scalar("SELECT 1 FROM roles WHERE id = $1")
             .bind(role.id.0)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         Err(match exists {
@@ -982,7 +1020,7 @@ impl Store for PostgresStore {
     async fn list_roles(&self, tenant: TenantId) -> Result<Vec<Role>, StoreError> {
         query(r#"SELECT data FROM roles WHERE tenant_id = $1 ORDER BY name COLLATE "C""#)
             .bind(tenant.0)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .iter()
@@ -992,13 +1030,13 @@ impl Store for PostgresStore {
 
     // ---- OAuth clients -------------------------------------------------
     async fn create_client(&self, client: OAuthClient) -> Result<(), StoreError> {
-        Self::insert_client(&self.pool, &client).await
+        Self::insert_client(&mut *self.conn().await?, &client).await
     }
 
     async fn client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {
         query("SELECT data FROM clients WHERE client_id = $1")
             .bind(client_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| decode(&r))
@@ -1010,7 +1048,7 @@ impl Store for PostgresStore {
             .bind(json(&client))
             .bind(&client.client_id)
             .bind(client.tenant_id.0)
-            .execute(&self.pool)
+            .execute(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         if done.rows_affected() == 1 {
@@ -1018,7 +1056,7 @@ impl Store for PostgresStore {
         }
         let exists: Option<i32> = query_scalar("SELECT 1 FROM clients WHERE client_id = $1")
             .bind(&client.client_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         Err(match exists {
@@ -1030,7 +1068,7 @@ impl Store for PostgresStore {
     async fn list_clients(&self, tenant: TenantId) -> Result<Vec<OAuthClient>, StoreError> {
         query(r#"SELECT data FROM clients WHERE tenant_id = $1 ORDER BY client_id COLLATE "C""#)
             .bind(tenant.0)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .iter()
@@ -1049,12 +1087,12 @@ impl Store for PostgresStore {
         .bind(i16::from(pending.progress()))
         .bind(ts(pending.expires_at))
         .bind(json(&pending))
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         // Counting takes a while, so not every time.
         let begun = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
-        if begun.is_multiple_of(self.most_pending.div_ceil(100))
+        if begun.is_multiple_of(self.reach.options.most_pending.div_ceil(100))
             && let Err(e) = self.drop_excess_pending().await
         {
             tracing::warn!("can't make room for new sign-ins: {e}");
@@ -1065,7 +1103,7 @@ impl Store for PostgresStore {
     async fn pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
         query("SELECT data, version FROM pending_authorizations WHERE id = $1")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| Self::pending_from(&r))
@@ -1083,7 +1121,7 @@ impl Store for PostgresStore {
         .bind(i16::from(pending.progress()))
         .bind(&pending.id)
         .bind(ts(pending.version))
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         if done.rows_affected() == 1 {
@@ -1092,7 +1130,7 @@ impl Store for PostgresStore {
         let exists: Option<i32> =
             query_scalar("SELECT 1 FROM pending_authorizations WHERE id = $1")
                 .bind(&pending.id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.conn().await?)
                 .await
                 .map_err(db)?;
         Err(match exists {
@@ -1104,7 +1142,7 @@ impl Store for PostgresStore {
     async fn take_pending(&self, id: &str) -> Result<Option<PendingAuthorization>, StoreError> {
         query("DELETE FROM pending_authorizations WHERE id = $1 RETURNING data, version")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| Self::pending_from(&r))
@@ -1113,7 +1151,7 @@ impl Store for PostgresStore {
 
     // ---- authorization codes ------------------------------------------
     async fn put_code(&self, code: AuthCode) -> Result<(), StoreError> {
-        credentials::insert_code(&self.pool, &code)
+        credentials::insert_code(&mut *self.conn().await?, &code)
             .await
             .map_err(db)
     }
@@ -1124,7 +1162,7 @@ impl Store for PostgresStore {
              RETURNING data, used",
         )
         .bind(code_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         if let Some(row) = fresh {
@@ -1132,7 +1170,7 @@ impl Store for PostgresStore {
         }
         let row = query("SELECT data, used FROM auth_codes WHERE code_hash = $1")
             .bind(code_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         Ok(match row {
@@ -1143,7 +1181,8 @@ impl Store for PostgresStore {
 
     // ---- refresh tokens -----------------------------------------------
     async fn put_refresh(&self, token: RefreshToken) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         if !credentials::insert_refresh(&mut tx, &token)
             .await
             .map_err(db)?
@@ -1160,7 +1199,7 @@ impl Store for PostgresStore {
              WHERE f.mark = $1 AND f.mark <> '' LIMIT 1",
         )
         .bind(mark)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.conn().await?)
         .await
         .map_err(db)?
         .map(|r| Self::refresh_from(&r))
@@ -1170,7 +1209,7 @@ impl Store for PostgresStore {
     async fn refresh(&self, token_hash: &str) -> Result<Option<RefreshToken>, StoreError> {
         query("SELECT data, consumed, revoked FROM refresh_tokens WHERE token_hash = $1")
             .bind(token_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| Self::refresh_from(&r))
@@ -1187,7 +1226,7 @@ impl Store for PostgresStore {
              RETURNING data, consumed, revoked",
         )
         .bind(token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         if let Some(row) = fresh {
@@ -1200,7 +1239,8 @@ impl Store for PostgresStore {
     }
 
     async fn revoke_family(&self, family_id: &str, now: u64) -> Result<usize, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
         // First, and on its own: what was added while we waited for this is
         // only visible to the next statement.
         query(
@@ -1240,7 +1280,7 @@ impl Store for PostgresStore {
              SELECT count(*) FILTER (WHERE NOT consumed) FROM r",
         )
         .bind(user.0)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         Ok(usize::try_from(n).unwrap_or(0))
@@ -1257,7 +1297,7 @@ impl Store for PostgresStore {
         .bind(ts(request.asked_at))
         .bind(ts(request.expires_at))
         .bind(json(&request))
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         Ok(())
@@ -1266,7 +1306,7 @@ impl Store for PostgresStore {
     async fn change_request(&self, id: &str) -> Result<Option<ChangeRequest>, StoreError> {
         query("SELECT data FROM change_requests WHERE id = $1")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .map(|r| decode(&r))
@@ -1279,7 +1319,7 @@ impl Store for PostgresStore {
     ) -> Result<Vec<ChangeRequest>, StoreError> {
         query("SELECT data FROM change_requests WHERE tenant_id = $1 ORDER BY asked_at, id")
             .bind(tenant.0)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)?
             .iter()
@@ -1290,7 +1330,7 @@ impl Store for PostgresStore {
     async fn delete_change_request(&self, id: &str) -> Result<bool, StoreError> {
         let done = query("DELETE FROM change_requests WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         Ok(done.rows_affected() == 1)
@@ -1318,7 +1358,7 @@ impl Store for PostgresStore {
         .bind(purpose)
         .bind(ts(until))
         .bind(ts(now))
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         Ok(mine.rows_affected() > 0)
@@ -1341,7 +1381,7 @@ impl Store for PostgresStore {
         .bind(ts(now))
         .bind(ts(each))
         .bind(ts(whole))
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         if spent.rows_affected() > 0 {
@@ -1349,7 +1389,7 @@ impl Store for PostgresStore {
         }
         let full_at = query_scalar::<_, i64>("SELECT full_at FROM budgets WHERE name = $1")
             .bind(budget)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         let full_at = full_at.and_then(|at| u64::try_from(at).ok()).unwrap_or(now);
@@ -1361,7 +1401,7 @@ impl Store for PostgresStore {
         query("INSERT INTO instance_messages (sent_at, body) VALUES ($1, $2)")
             .bind(ts(now))
             .bind(body)
-            .execute(&self.pool)
+            .execute(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         Ok(())
@@ -1380,7 +1420,7 @@ impl Store for PostgresStore {
         .bind(after)
         .bind(ts(since))
         .bind(i64::from(most))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         rows.iter().rev().map(message_of).collect()
@@ -1394,7 +1434,7 @@ impl Store for PostgresStore {
         .bind(log)
         .bind(ts(now))
         .bind(body)
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         Ok(())
@@ -1403,7 +1443,7 @@ impl Store for PostgresStore {
     async fn audit_ends(&self) -> Result<Vec<String>, StoreError> {
         query_scalar("SELECT body FROM audit_ends ORDER BY kept_at DESC LIMIT $1")
             .bind(i64::from(MOST_AUDIT_ENDS))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)
     }
@@ -1417,7 +1457,7 @@ impl Store for PostgresStore {
         let rows = query(list_of(kind))
             .bind(after)
             .bind(i64::try_from(most).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         let listed = rows.iter().map(|row| {
@@ -1436,7 +1476,7 @@ impl Store for PostgresStore {
         query("INSERT INTO keeper_messages (sent_at, body) VALUES ($1, $2)")
             .bind(ts(now))
             .bind(body)
-            .execute(&self.pool)
+            .execute(&mut *self.conn().await?)
             .await
             .map_err(db)?;
         Ok(())
@@ -1453,7 +1493,7 @@ impl Store for PostgresStore {
         )
         .bind(after)
         .bind(i64::from(most))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         rows.iter().map(message_of).collect()
@@ -1467,7 +1507,7 @@ impl Store for PostgresStore {
         .bind(name)
         .bind(ts(now))
         .bind(body)
-        .execute(&self.pool)
+        .execute(&mut *self.conn().await?)
         .await
         .map_err(db)?;
         Ok(())
@@ -1476,14 +1516,20 @@ impl Store for PostgresStore {
     async fn keepers(&self) -> Result<Vec<String>, StoreError> {
         query_scalar("SELECT body FROM keepers ORDER BY seen_at DESC LIMIT $1")
             .bind(i64::from(MOST_KEEPERS))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)
     }
 
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let now = ts(now);
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
+        // Nobody waits for this, and after a flood there is much to do.
+        query("SET LOCAL statement_timeout = '50s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let mut removed = 0u64;
         for (sql, cutoff) in [
             (
@@ -1528,20 +1574,23 @@ impl Store for PostgresStore {
     }
 
     async fn ping(&self) -> Result<(), StoreError> {
-        query("SELECT 1").execute(&self.pool).await.map_err(db)?;
-        Ok(())
+        self.reach.is_there().await
     }
 
     async fn others_here(&self) -> Result<Vec<String>, StoreError> {
-        let same = self.own_name.rsplit_once('/').map_or("", |(same, _)| same);
+        let same = self
+            .reach
+            .own_name
+            .rsplit_once('/')
+            .map_or("", |(same, _)| same);
         let sql =
             "SELECT DISTINCT coalesce(host(client_addr), 'this machine') FROM pg_stat_activity
                    WHERE datname = current_database() AND starts_with(application_name, $1)
                    AND application_name <> $2 ORDER BY 1";
         query_scalar(sql)
             .bind(format!("{same}/"))
-            .bind(&self.own_name)
-            .fetch_all(&self.pool)
+            .bind(&self.reach.own_name)
+            .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)
     }
@@ -1593,7 +1642,9 @@ fn list_of(kind: RecordKind) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -1625,7 +1676,10 @@ mod tests {
             "enable_bitmapscan = off",
         ] {
             let set = format!("SET {setting}");
-            query(&set).execute(&store.pool).await.unwrap();
+            query(&set)
+                .execute(&mut *store.conn().await.unwrap())
+                .await
+                .unwrap();
         }
         let lists = [RecordKind::Account, RecordKind::Role].map(list_of);
         for sql in lists.into_iter().chain([IDLE_USERS]) {
@@ -1634,7 +1688,11 @@ mod tests {
                 true => query(&explain).bind(5_i64).bind(None::<uuid::Uuid>),
                 false => query(&explain).bind(None::<&str>),
             };
-            let plan = explain.bind(1000_i64).fetch_all(&store.pool).await.unwrap();
+            let plan = explain
+                .bind(1000_i64)
+                .fetch_all(&mut *store.conn().await.unwrap())
+                .await
+                .unwrap();
             let plan: Vec<String> = plan.iter().map(|r| r.try_get(0).unwrap()).collect();
             let plan = plan.join("\n");
             assert!(plan.contains("Index Cond: (id >= "), "{plan}");
@@ -1642,15 +1700,74 @@ mod tests {
         }
     }
 
+    pub(crate) async fn open(options: PostgresOptions) -> Option<PostgresStore> {
+        let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
+            eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+            return None;
+        };
+        Some(PostgresStore::connect(&url, options).await.unwrap())
+    }
+
+    /// An instance that stops in the middle of a change, because its machine is paused, say,
+    /// has locked what it was changing.
+    #[tokio::test]
+    async fn a_frozen_instance_holds_up_the_others_only_for_a_moment() {
+        let options = PostgresOptions {
+            schema: Some(format!("t_{}", UserId::generate()).replace('-', "")),
+            patience: Some(Duration::from_secs(2)),
+            ..PostgresOptions::default()
+        };
+        let Some(frozen) = open(options.clone()).await else {
+            return;
+        };
+        let other = open(options).await.unwrap();
+        let tenant = Tenant {
+            id: TenantId::generate(),
+            slug: "acme".into(),
+            name: "Acme".into(),
+            created_at: 0,
+        };
+        frozen.create_tenant(tenant).await.unwrap();
+        let mut conn = frozen.conn().await.unwrap();
+        let mut halfway = conn.begin().await.unwrap();
+        let change = "UPDATE tenants SET slug = 'other'";
+        query(change).execute(&mut *halfway).await.unwrap();
+        let began = Instant::now();
+        // Nobody waits for it for ever.
+        let answer = query(change)
+            .execute(&mut *other.conn().await.unwrap())
+            .await
+            .map_err(db);
+        let waited = began.elapsed();
+        assert!(
+            matches!(answer, Err(StoreError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert!(waited < Duration::from_millis(1900), "{waited:?}");
+        // And after a while, the database gives up on it.
+        while query(change)
+            .execute(&mut *other.conn().await.unwrap())
+            .await
+            .is_err()
+        {
+            assert!(began.elapsed() < Duration::from_secs(5));
+        }
+        halfway.commit().await.unwrap_err();
+    }
+
     #[test]
     fn what_a_connection_takes() {
         let c = connection("postgres://u:p@db.internal/x?sslrootcert=/srv/ca.pem").unwrap();
-        assert_eq!(c.port, Some(5432));
+        assert_eq!(c.hosts, [("db.internal".to_string(), 5432)]);
         assert!(c.files.contains(&"/srv/ca.pem".into()));
         let c = connection("postgres://u@db.internal:6432/x").unwrap();
-        assert_eq!(c.port, Some(6432));
+        assert_eq!(c.hosts, [("db.internal".to_string(), 6432)]);
+        let c = connection("postgres://u@one,two:6432/x?sslrootcert=/srv/ca.pem").unwrap();
+        assert_eq!(c.hosts, [("one".into(), 5432), ("two".into(), 6432)]);
+        assert!(c.files.contains(&"/srv/ca.pem".into()));
         let c = connection("postgres://u@localhost/x?host=/run/postgresql").unwrap();
-        assert_eq!((c.port, c.socket), (None, Some("/run/postgresql".into())));
+        assert!(c.hosts.is_empty());
+        assert_eq!(c.socket, Some("/run/postgresql".into()));
         assert!(connection("not a url").is_err());
     }
 

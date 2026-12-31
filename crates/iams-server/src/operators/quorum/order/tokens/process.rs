@@ -185,7 +185,7 @@ struct Online<'a> {
     signer: &'a signing::Channel,
     holds: &'a family::Gate,
     plan: &'a Plan,
-    serial: parking_lot::Mutex<()>,
+    serial: iams_fault::Mutex<()>,
 }
 impl Online<'_> {
     fn observe(
@@ -418,7 +418,7 @@ pub fn run(key: &Path, pin: &str) -> io::Result<()> {
         signer: &signer,
         holds: &holds,
         plan: &plan,
-        serial: parking_lot::Mutex::new(()),
+        serial: iams_fault::Mutex::new(()),
     };
     let counts = Counts::default();
     supervisor.send(&true, 5)?;

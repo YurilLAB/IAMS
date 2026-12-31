@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use iams_crypto::agent::{Agent, AgentError, Identity};
 use iams_crypto::{Signer, SigningKey, random};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::keystore::KeystoreError;

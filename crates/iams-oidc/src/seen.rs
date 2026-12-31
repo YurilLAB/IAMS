@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 
 /// Things remembered at most. Only holders of a genuine token get anything in
 /// here, and most of it is forgotten after two minutes.

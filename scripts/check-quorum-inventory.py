@@ -32,7 +32,7 @@ def check(group, operations):
 
 
 check("Authority", re.findall(r"^    (\w+) =", block(authority, "questions! {"), re.M))
-check("Store", re.findall(r"^    (\w+)\(", block(errands, "store! {"), re.M))
+check("Store", re.findall(r"^ {12}(\w+)\(", block(errands, "$use! {"), re.M))
 dispatch = block(porter, "async fn errand(").split("async fn run(", 1)[0]
 methods = re.findall(r'"(\w+)" =>|name == "(\w+)"', dispatch)
 check("Porter", [a or b for a, b in methods if a != "update_user"])

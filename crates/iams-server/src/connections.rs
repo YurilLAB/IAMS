@@ -23,18 +23,26 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::serve::Listener;
-use parking_lot::Mutex;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use iams_fault::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::{Instant, Sleep};
+use tower::ServiceExt;
 
 use crate::limits::{Cidr, bucket_key};
 
@@ -173,6 +181,43 @@ impl Listener for Connections {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
+}
+
+/// Answer whoever comes, until `stop`, and then finish what has begun.
+///
+/// It is what [`axum::serve`] does, except for one thing: if there is a mistake in anything
+/// that a connection goes through, only that connection ends (see [`iams_fault`]).
+pub async fn serve<L>(mut listener: L, app: Router, stop: impl Future<Output = ()>)
+where
+    L: Listener<Addr = SocketAddr>,
+{
+    let mut stop = pin!(stop);
+    let ending = watch::Sender::new(false);
+    loop {
+        let (stream, peer) = tokio::select! {
+            next = listener.accept() => next,
+            () = &mut stop => break,
+        };
+        let (app, mut has_to_end) = (app.clone(), ending.subscribe());
+        iams_fault::spawn(async move {
+            let answer = service_fn(|mut request: hyper::Request<Incoming>| {
+                request.extensions_mut().insert(ConnectInfo(peer));
+                app.clone().oneshot(request.map(Body::new))
+            });
+            let answers = http1::Builder::new().serve_connection(TokioIo::new(stream), answer);
+            let mut answers = pin!(answers);
+            tokio::select! {
+                // If it breaks, it has only one end, too.
+                _ = &mut answers => return,
+                _ = has_to_end.wait_for(|e| *e) => answers.as_mut().graceful_shutdown(),
+            }
+            let _ = answers.await;
+        });
+    }
+    // Nobody else gets in.
+    drop(listener);
+    ending.send_replace(true);
+    ending.closed().await;
 }
 
 /// Everybody who is connected.
@@ -500,7 +545,6 @@ mod tests {
     use super::*;
     use axum::Router;
     use axum::routing::{get, post};
-    use axum::serve::ListenerExt;
     use tokio::io::AsyncWriteExt;
 
     const HEAD: &[u8] = b"GET / HTTP/1.1\r\nhost: x\r\n";
@@ -523,8 +567,7 @@ mod tests {
             .route("/", post(|body: String| async { body }));
         let connections = Connections::new(listener, limits);
         let room = connections.room();
-        let listener = connections.tap_io(|_| {});
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        tokio::spawn(serve(connections, app, std::future::pending()));
         (address, room)
     }
 
@@ -550,6 +593,63 @@ mod tests {
         matches!(read, Ok(Err(_)))
     }
 
+    /// The rest of the program is not the only one that can have mistakes in it.
+    #[tokio::test]
+    async fn a_connection_that_fails_costs_nobody_else_theirs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/", get(|| async { "hello" }))
+            .route("/mistake", get(async || -> &str { panic!("on purpose") }));
+        let connections = Connections::new(listener, limits(4));
+        let room = connections.room();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let stopped = async { drop(stopped.await) };
+        let serving = tokio::spawn(serve(connections, app, stopped));
+        let mut other = connect(to, "127.0.0.2").await;
+        assert!(answers(&mut other, &[HEAD, b"\r\n"].concat()).await);
+        // More than there are places.
+        for _ in 0..10 {
+            let mut fails = connect(to, "127.0.0.3").await;
+            let asked = fails.write_all(b"GET /mistake HTTP/1.1\r\nhost: x\r\n\r\n");
+            asked.await.unwrap();
+            assert_eq!(fails.read(&mut [0; 100]).await.unwrap_or_default(), 0);
+        }
+        assert!(answers(&mut other, &[HEAD, b"\r\n"].concat()).await);
+        assert_eq!(room.taken().0, 1);
+
+        // Whoever is there without wanting anything doesn't hold up the end.
+        drop(stop);
+        tokio::time::timeout(HALF, serving).await.unwrap().unwrap();
+        assert!(is_closed(&mut other).await);
+    }
+
+    /// Whoever is in the middle of something gets an answer.
+    #[tokio::test]
+    async fn what_has_begun_is_finished() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let slow = async || {
+            tokio::time::sleep(HALF).await;
+            "hello"
+        };
+        let app = Router::new().route("/", get(slow));
+        let (stop, stopped) = oneshot::channel::<()>();
+        let stopped = async { drop(stopped.await) };
+        let connections = Connections::new(listener, limits(4));
+        let serving = tokio::spawn(serve(connections, app, stopped));
+        let mut open = connect(to, "127.0.0.2").await;
+        open.write_all(&[HEAD, b"\r\n"].concat()).await.unwrap();
+        tokio::time::sleep(HALF / 3).await;
+        drop(stop);
+        tokio::time::sleep(HALF / 3).await;
+        assert!(!serving.is_finished());
+        let late = tokio::net::TcpSocket::new_v4().unwrap().connect(to).await;
+        assert!(late.is_err(), "somebody new got in");
+        assert!(answers(&mut open, b"").await);
+        serving.await.unwrap();
+    }
+
     /// Somebody has two requests there that take long, and goes on connecting. That is no
     /// reason for everybody else to wait.
     #[tokio::test]
@@ -564,7 +664,7 @@ mod tests {
             .route("/", get(|| async { "hello" }))
             .route("/slow", get(slow));
         let connections = Connections::new(listener, Limits::of(168, vec![]));
-        tokio::spawn(async move { axum::serve(connections, app).await });
+        tokio::spawn(serve(connections, app, std::future::pending()));
         let mut held = Vec::new();
         for _ in 0..2 {
             let mut busy = connect(to, "127.0.0.1").await;

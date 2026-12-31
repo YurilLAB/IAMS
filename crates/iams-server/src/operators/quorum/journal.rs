@@ -439,7 +439,7 @@ mod tests {
         dir: tempfile::TempDir,
         head: Option<Checkpoint>,
         epoch: u64,
-        _turn: parking_lot::RwLockReadGuard<'static, ()>,
+        _turn: iams_fault::RwLockReadGuard<'static, ()>,
     }
 
     impl Site {

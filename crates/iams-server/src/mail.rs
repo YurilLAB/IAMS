@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iams_audit::{AuditLog, Event, Outcome};
 use iams_core::{Clock, UserId};
+use iams_fault::Mutex;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink, SECURITY_NOTICE};
 use iams_oidc::discovery::INVITATION_PATH;
 use jiff::tz::TimeZone;
@@ -21,7 +22,6 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -254,7 +254,9 @@ impl Mailer {
             inner.for_contacts.waiting.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let lane = &inner.for_contacts;
-                let sent = inner.send_message(message, SECURITY_NOTICE, lane).await;
+                let sent = inner.send_message(message, SECURITY_NOTICE, lane);
+                let sent = iams_fault::contained(sent).await;
+                let sent = sent.unwrap_or_else(|fault| Err((1, fault.to_string())));
                 let (outcome, attempts, problem) = match sent {
                     Ok(attempts) => (Outcome::Success, attempts, None),
                     Err((attempts, problem)) => (Outcome::Failure, attempts, Some(problem)),
@@ -565,7 +567,9 @@ impl Mailer {
         } else {
             inner.lane(&alert).waiting.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                inner.send(&alert).await;
+                if let Err(fault) = iams_fault::contained(inner.send(&alert)).await {
+                    inner.record(&alert, Outcome::Failure, 1, Some(fault.to_string()));
+                }
                 inner.lane(&alert).waiting.fetch_sub(1, Ordering::SeqCst);
             });
             return true;

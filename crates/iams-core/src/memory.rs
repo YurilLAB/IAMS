@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use parking_lot::{Mutex, RwLock};
+use iams_fault::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::contents::{Contents, NOT_EMPTY, Portable};

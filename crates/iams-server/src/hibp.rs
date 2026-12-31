@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iams_core::breached::{Entry, ListWriter, Near, PasswordScreen};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use ureq::tls::{RootCerts, TlsConfig};
 
 /// The public service.

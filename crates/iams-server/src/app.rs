@@ -289,6 +289,7 @@ pub(crate) fn finish(routes: Router<Shared>, state: Shared) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(oidc::readyz))
         .fallback(decoys::nowhere)
+        .layer(middleware::from_fn(http::contain))
         .layer(middleware::map_response_with_state(
             state.clone(),
             http::security_headers,
@@ -327,8 +328,55 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request};
+    use axum::response::Response;
     use tokio::sync::Notify;
     use tower::ServiceExt;
+
+    /// Whatever it is that somebody has sent.
+    #[tokio::test]
+    async fn a_mistake_costs_one_answer() {
+        async fn mistake() -> &'static str {
+            tokio::task::yield_now().await;
+            panic!("on purpose")
+        }
+        let begun = Begun::default();
+        let inside = Router::new()
+            .route("/", get(mistake).post(mistake))
+            .route("/fine", get(|| async { "ok" }))
+            .layer(middleware::from_fn(http::contain));
+        let inside = answer_within(TIME_LIMIT, inside, begun.clone());
+        // Something around the pages may have a mistake in it, too.
+        let around = Router::new()
+            .route("/", axum::routing::post(|| async { "ok" }))
+            .layer(middleware::map_response(async |_: Response| -> Response {
+                panic!("on purpose")
+            }));
+        let around = answer_within(TIME_LIMIT, around, begun.clone());
+        let ask = async |app: &Router, method: Method, uri, accept| {
+            let request = Request::builder().method(method).uri(uri);
+            let request = request.header("accept", accept).body(Body::empty());
+            let res = app.clone().oneshot(request.unwrap()).await.unwrap();
+            let status = res.status().as_u16();
+            let body = axum::body::to_bytes(res.into_body(), 100_000).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        for method in [Method::GET, Method::POST] {
+            let (status, text) = ask(&inside, method.clone(), "/", "application/json").await;
+            assert_eq!(status, 500);
+            assert!(text.starts_with('{') && !text.contains("purpose"), "{text}");
+            let (status, text) = ask(&inside, method, "/", "text/html,*/*").await;
+            assert_eq!(status, 500);
+            assert!(
+                text.contains("<html") && !text.contains("purpose"),
+                "{text}"
+            );
+        }
+        assert_eq!(ask(&around, Method::POST, "/", "*/*").await.0, 500);
+        assert_eq!(ask(&inside, Method::GET, "/fine", "*/*").await.0, 200);
+        // Or IAMS would wait for it at the end.
+        let finished = tokio::time::timeout(Duration::from_secs(1), begun.finished());
+        assert!(finished.await.is_ok());
+    }
 
     #[tokio::test]
     async fn the_time_limit_ends_the_waiting_and_not_the_work() {

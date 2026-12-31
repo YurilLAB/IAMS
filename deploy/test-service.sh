@@ -23,7 +23,7 @@ ready() {
 }
 # The service manager starts all of them again, with a new server.
 comes_back() {
-  for _ in $(seq 60); do
+  for _ in $(seq 150); do
     if [ "$(server)" != 0 ] && [ "$(server)" != "$1" ]; then ready; return; fi
     sleep 0.5
   done
@@ -64,14 +64,27 @@ pid=$(server)
 sudo kill -KILL "$pid"
 comes_back "$pid"
 
+# They are still there, and do nothing. The others notice, and whatever is left of them is gone
+# before the next one starts.
+for name in keeper server; do
+  pid=$(server)
+  process=$pid
+  if [ "$name" = keeper ]; then process=$(other keeper); fi
+  sudo kill -STOP "$process"
+  comes_back "$pid"
+  if [ -d "/proc/$process" ]; then echo "it is still there" >&2; exit 1; fi
+done
+
 sudo systemctl stop iams
 [ "$(systemctl show -p Result --value iams)" = success ]
 if pgrep '^iams'; then echo "something is still running" >&2; exit 1; fi
 as_iams audit verify
-# One server was killed, one lost its porter, one was stopped. The one that lost
-# its keeper had nobody to tell.
+# One server was killed, one lost its porter, one was ended because it did nothing any more, and
+# one was stopped. The one whose keeper was killed had nobody to tell. The keeper that did
+# nothing for a while has noticed afterwards that its server was gone.
 log=/var/lib/iams/data/audit.jsonl
 stops() { sudo grep '"system.stop"' "$log" | grep -c "\"outcome\":\"$1\"" || true; }
-[ "$(stops failure)" = 2 ]
+[ "$(stops failure)" = 4 ]
 [ "$(stops success)" = 1 ]
+sudo grep -c '"system.restarted"' "$log"
 echo "The service works."

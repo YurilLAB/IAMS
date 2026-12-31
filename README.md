@@ -34,6 +34,7 @@ everybody.
 
 - [Attacks](docs/ATTACKS.md): what IAMS notices, and what it does by itself
 - [After a break-in, and after a loss](docs/RECOVERY.md): what to do, backups, and how to go on from one
+- [When something fails](docs/OUTAGES.md): the database, a process or a machine, and what IAMS does by itself
 - [Keep an eye on it](docs/MONITORING.md): metrics, and an audit log that stays true
 
 **Look inside**

@@ -41,7 +41,7 @@ library. On Linux, IAMS gives up in advance what an intruder would want to use:
 - **Restarting IAMS gets nobody anywhere.** Whoever can make it end could otherwise do so
   again and again, for fresh tries. Wrong passwords go on counting, and codes and
   sign-ins from before don't count again. Somebody who is signing in at that moment
-  types the password once more.
+  types the password once more. The `security_contacts` [hear of it](OUTAGES.md#a-crash).
 - **A stolen store or backup is no use for guessing passwords.** The hashes in it
   are encrypted with a key that is kept elsewhere, in `data/master.key`. Never
   keep the two in the same backup.

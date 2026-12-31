@@ -1,0 +1,16 @@
+[package]
+name = "iams-fault"
+description = "What a bug in IAMS takes with it: one request if that is all it can have broken, and otherwise the process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+parking_lot.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

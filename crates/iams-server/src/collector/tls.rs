@@ -61,7 +61,7 @@ impl Encrypted {
             while !pass_on.is_closed() {
                 let (connection, peer) = connections.accept().await;
                 let (acceptor, pass_on) = (acceptor.clone(), pass_on.clone());
-                tokio::spawn(async move {
+                iams_fault::spawn(async move {
                     let begun = acceptor.accept(connection);
                     if let Ok(Ok(begun)) = tokio::time::timeout(HANDSHAKE_WITHIN, begun).await {
                         let _ = pass_on.send((begun, peer)).await;

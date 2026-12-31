@@ -24,9 +24,9 @@ use axum::routing::get;
 use iams_audit::{Outcome, Tally};
 use iams_crypto::b64;
 use iams_crypto::hash::{ct_eq, sha256};
+use iams_fault::Mutex;
 use iams_oidc::authority::{OutsideLog, Refusal};
 use iams_oidc::defence::NOTABLE;
-use parking_lot::Mutex;
 
 use crate::app::Shared;
 use crate::config::{ConfigError, MetricsConfig};

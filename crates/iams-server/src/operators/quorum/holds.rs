@@ -12,7 +12,7 @@ pub trait FamilyCheck: Send + Sync {
 #[cfg(target_os = "linux")]
 use super::journal::Refused;
 use super::{Digest, File, MAX_LOG, Read, Seek, View, Write, io, sha256};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::ops::Bound;

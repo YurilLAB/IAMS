@@ -7,7 +7,7 @@
 
 use argon2::password_hash::{self, Output, ParamsString, PasswordHash, Salt, SaltString};
 use argon2::{Algorithm, Argon2, Block, MIN_SALT_LEN, Params, Version};
-use parking_lot::{Condvar, Mutex};
+use iams_fault::{Condvar, Mutex};
 use rand_core::OsRng;
 use std::num::NonZeroUsize;
 use std::sync::Arc;

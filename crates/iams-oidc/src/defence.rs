@@ -24,7 +24,7 @@ use iams_audit::{Event, Outcome, Record};
 use iams_core::model::{Browser, User};
 use iams_core::{StoreError, TenantId, UserId};
 use iams_crypto::{b64, hash, issued, random};
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::alert::{AlertKind, Visitor};
@@ -1283,6 +1283,10 @@ pub const COUNTS: &str = "counts";
 pub const AFTER_A_RESTART: &str = "after a restart";
 /// IAMS has started, and the audit log ends long ago.
 pub const LONG_SILENCE: &str = "system.long_silence";
+/// IAMS has started again, and nobody had asked it to end.
+pub const RESTARTED: &str = "system.restarted";
+/// Somebody got no answer because of a mistake in IAMS itself.
+pub const MISTAKE: &str = "system.mistake";
 /// Somebody else has changed the file of the audit log while it was in use.
 pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
 /// Nothing gets to the collector of the audit log. The key keeper writes this and the
@@ -1368,6 +1372,8 @@ pub const NOTABLE: &[&str] = &[
     SETTINGS_CHANGED,
     TAKEN_BACK,
     LONG_SILENCE,
+    RESTARTED,
+    MISTAKE,
     COLLECTOR_CHANGED,
     MESSAGES_MISSING,
     RECORDS_GONE,

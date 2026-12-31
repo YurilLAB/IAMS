@@ -51,6 +51,7 @@ flowchart TD
     webauthn["iams-webauthn<br/>passkey verification"]
     audit["iams-audit<br/>hash-chained audit log"]
     crypto["iams-crypto<br/>JWT, keys, JWKS, sealing"]
+    fault["iams-fault<br/>what a mistake costs, locks"]
 
     server --> oidc
     server --> core
@@ -63,6 +64,8 @@ flowchart TD
     mfa --> crypto
     webauthn --> crypto
     audit --> crypto
+    core --> fault
+    audit --> fault
 ```
 
 Two rules shape the layout:
@@ -852,6 +855,41 @@ Two backends ship today:
 
 The protocol, attack and HTTP test suites run against either backend
 (`IAMS_TEST_STORE=postgres`).
+
+## When something fails
+
+[The guide](OUTAGES.md) says what people see. This is how it works.
+
+**A mistake in the program** (`iams-fault`). A panic in a request, in a question to the key keeper or in an errand of the
+porter costs that answer, and everything else goes on. Otherwise one request a second would be enough to
+keep everybody out, for whoever has found one that IAMS can't cope with. But if a lock was held at that moment,
+something may be half changed, and IAMS doesn't go on with that: the process ends, and all of it is started
+again. So all locks come from `iams_fault`, which counts them for each thread. `Critical` does the same for
+something that was taken out and has to come back, such as one of the few connections for passwords. Tasks that
+nobody waits for end the process as well, because nobody would notice that they are missing. The text of a panic
+is written nowhere: it can have parts of a request in it. The place is, as `system.mistake`, less and less often if
+it goes on.
+
+**A connection** (`connections::serve`) has the same rule around it, because the HTTP library can have
+mistakes, too.
+
+**A process that stands still** (`pulse.rs`). A thread that does nothing else counts the seconds in which there was no sign of
+life: from the server and the porter over the connections that they have anyway, and from the async runtime of
+its own process. The keeper can end the server, and nobody else, through a handle to that process
+that it got at the start. The others end themselves when they miss somebody.
+
+**The database** (`iams-store-postgres`, `patience.rs`).
+
+- `reach.rs` keeps the connections. Before one is used again, it has to answer within two seconds, unless it did so in the
+  last one. When all of them are of no use, they are replaced at once, and not one after the other.
+- `hosts.rs` finds the server that takes changes, among those in the address: all are asked at the same time. It
+  counts only if it belongs to the same database (`system_identifier`) and its timeline isn't earlier than the last one
+  that was seen.
+- `patience.rs` is around the store of the porter. A question has ten seconds. If it was in vain, one task looks once a second
+  whether the store is back, and until then everybody else hears at once that it isn't. When it is back,
+  the porter compares it with the audit log at once, because it may be a copy that lacks the last moments.
+- `StoreError::{Unavailable, ReadOnly, Busy}` are the errors that pass. They become 503 with `Retry-After`,
+  and `temporarily_unavailable` for applications.
 
 ## Request handling
 

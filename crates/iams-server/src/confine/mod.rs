@@ -203,9 +203,11 @@ impl Needs {
             Backend::File => write.push(store_dir(&cfg.server.data_dir)),
             Backend::Postgres => {
                 let url = std::env::var(&cfg.storage.database_url_env).unwrap_or_default();
-                names.extend(host(url::Url::parse(&url).ok().as_ref()));
                 if let Ok(db) = iams_store_postgres::connection(&url) {
-                    connect.extend(db.port);
+                    for (name, port) in db.hosts {
+                        names.push(name);
+                        connect.push(port);
+                    }
                     read.extend(db.files);
                     services.extend(db.socket);
                 }

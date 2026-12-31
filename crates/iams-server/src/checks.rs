@@ -17,6 +17,7 @@ use iams_core::permission::{Permission, builtin};
 use iams_core::store::Store;
 use iams_core::{Clock, SystemClock, TenantId, UserId, rbac};
 use iams_crypto::{KeyRing, Retired, SealKey, SigningKey, VerifyingKey, jwt};
+use iams_fault::Mutex;
 use iams_oidc::SCOPE_ADMIN;
 use iams_oidc::alert::{Alert, AlertKind};
 use iams_oidc::authority::records::{Record, is_genuine};
@@ -24,7 +25,6 @@ use iams_oidc::authority::{browser_code_context, invitation_context, mail_code_c
 use iams_oidc::claims::AccessClaims;
 use iams_oidc::discovery::ALERT_PATH;
 use iams_oidc::unused::{Unused, WARNING_SECS};
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 

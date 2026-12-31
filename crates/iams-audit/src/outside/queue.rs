@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 use serde::Deserialize;
 
 use super::evolving::Evolving;

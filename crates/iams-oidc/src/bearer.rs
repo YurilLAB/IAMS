@@ -8,7 +8,7 @@ use iams_core::model::{Role, User};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::jwt::{self, JwtError, Validation};
 use iams_crypto::{Algorithm, Secret, VerifyingKey, b64};
-use parking_lot::RwLock;
+use iams_fault::RwLock;
 use serde_json::{Value, json};
 
 use crate::authority::{

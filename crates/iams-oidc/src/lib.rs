@@ -334,6 +334,17 @@ pub enum ProviderError {
     Internal(String),
 }
 
+impl ProviderError {
+    /// Whether the same request may well work in a moment.
+    pub fn is_passing(&self) -> bool {
+        match self {
+            Self::Store(e) => e.is_passing(),
+            Self::Busy => true,
+            Self::Audit(_) | Self::Refused(_) | Self::Internal(_) => false,
+        }
+    }
+}
+
 impl From<Refusal> for ProviderError {
     fn from(refusal: Refusal) -> Self {
         match refusal {
@@ -489,7 +500,7 @@ impl Provider {
     ) -> Result<Result<Checked, String>, ProviderError> {
         let authority = self.authority.clone();
         let (user, flow) = (user.cloned().map(Box::new), flow.to_string());
-        let answer = tokio::task::spawn_blocking(move || {
+        let answer = iams_fault::blocking(move || {
             let _turn = turn;
             authority.check_password(user, Which::Current, typed, flow, from, shown)
         });
@@ -515,7 +526,7 @@ impl Provider {
         let turn = self.password_turn(Some(user.id), None).await?;
         let (authority, list) = (self.authority.clone(), self.breached.clone());
         let (user, flow) = (Box::new(user.clone()), flow.to_string());
-        let answer = tokio::task::spawn_blocking(move || {
+        let answer = iams_fault::blocking(move || {
             let checked = authority.check_new_password(user, or_previous, typed, flow, shown);
             // What follows is a question to somebody else.
             drop(turn);
@@ -542,7 +553,7 @@ impl Provider {
         let turn = self.password_turn(Some(user.id), None).await?;
         let (authority, list) = (self.authority.clone(), self.breached.clone());
         let (user, token) = (Box::new(user.clone()), token.to_string());
-        let answer = tokio::task::spawn_blocking(move || {
+        let answer = iams_fault::blocking(move || {
             let new = authority.choose_first_password(user, token, typed);
             drop(turn);
             unless_leaked(new?, list.as_deref(), &*authority)
@@ -577,7 +588,7 @@ impl Provider {
         let (hasher, authority) = (self.hasher.clone(), self.authority.clone());
         let (client, stored) = (client.clone(), secret_hash.to_string());
         let typed = Secret::from(secret);
-        let answer = tokio::task::spawn_blocking(move || {
+        let answer = iams_fault::blocking(move || {
             let derived = known.unwrap_or_else(|| {
                 let derived = hasher.derive(&typed, &stored);
                 derived.map(|d| b64::encode(&*d)).unwrap_or_default().into()
@@ -600,7 +611,7 @@ impl Provider {
     async fn check_no_secret(&self, secret: &str, from: Option<&str>) -> Result<(), ProviderError> {
         let turn = self.secret_turn(from).await?;
         let (hasher, secret) = (self.hasher.clone(), Secret::from(secret));
-        let answer = tokio::task::spawn_blocking(move || {
+        let answer = iams_fault::blocking(move || {
             let _turn = turn;
             hasher.verify_dummy(&secret);
         });
@@ -731,7 +742,7 @@ impl Provider {
             return Ok(Screening::NotFound);
         };
         let password = Secret::from(password);
-        tokio::task::spawn_blocking(move || list.screen(&password))
+        iams_fault::blocking(move || list.screen(&password))
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?
             .map_err(|e| ProviderError::Internal(format!("breached-password list: {e}")))
@@ -752,7 +763,7 @@ impl Provider {
         };
         let (known, id, now) = (self.screened.clone(), user.id, self.now());
         let authority = self.authority.clone();
-        tokio::task::spawn_blocking(move || {
+        iams_fault::blocking(move || {
             // Asked first: if the list is replaced during the lookup, the
             // answer is filed under the old one and never used.
             let edition = list.edition()?;
@@ -784,7 +795,7 @@ impl Provider {
     pub async fn hash_secret(&self, secret: &str) -> Result<String, ProviderError> {
         let hasher = self.hasher.clone();
         let secret = Secret::from(secret);
-        tokio::task::spawn_blocking(move || hasher.hash(&secret))
+        iams_fault::blocking(move || hasher.hash(&secret))
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?
             .map_err(|e| ProviderError::Internal(e.to_string()))

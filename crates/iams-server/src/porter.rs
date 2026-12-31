@@ -43,17 +43,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use iams_audit::AuditLog;
+use iams_audit::{AuditLog, Recorder};
 use iams_core::breached::PasswordScreen;
 use iams_core::model::User;
 use iams_core::{Clock, MemoryStore, Store, SystemClock};
 use iams_crypto::Secret;
+use iams_fault::Mutex;
 use iams_oidc::alert::AlertSink;
 use iams_oidc::logout::{SignOuts, news};
 use iams_oidc::unused::WARNING_SECS;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 use tokio::time::MissedTickBehavior;
 
 use crate::anchor::Anchor;
@@ -65,10 +65,11 @@ use crate::keeper::{self, Reporter};
 use crate::logout::Messenger;
 use crate::mail::Mailer;
 use crate::metrics::{HASH_ENV, Token};
+use crate::mistakes::{LOOKS_EVERY, Mistakes};
 use crate::notices::{LOOK_AROUND_EVERY, Notices, UnusedReport};
 use crate::others::{Others, Saved};
 use crate::sending::{self, Way};
-use crate::{output, runtime, stock};
+use crate::{output, pulse, runtime, stock};
 
 /// Tells a server that its porter is waiting at its standard input.
 pub const FLAG: &str = "--with-porter";
@@ -88,6 +89,8 @@ pub(crate) const HARMLESS: &[&str] = &[
 const LAST_MAIL_WITHIN: Duration = Duration::from_secs(5);
 /// And after that, the end of the audit log.
 const LAST_PARCEL_WITHIN: Duration = Duration::from_millis(1500);
+/// For everything together. The keeper doesn't wait for it as long as that.
+const ENDS_WITHIN: Duration = Duration::from_secs(15);
 
 /// What the server says first, before anybody can have taken it over.
 #[derive(Debug, Serialize, Deserialize)]
@@ -240,6 +243,8 @@ impl Hired {
             keeper::lost("the porter", &why);
         });
         client.ready().await?;
+        let silent = || keeper::lost("the porter", "it doesn't answer any more");
+        client.keep_in_touch(silent).map_err(text)?;
         Ok(client)
     }
 }
@@ -256,6 +261,8 @@ struct Open {
     /// Tells applications who was signed out. The server has no part in this,
     /// either.
     messenger: Option<Messenger>,
+    /// The store was gone, and is back.
+    back: Arc<Notify>,
 }
 
 #[derive(Debug)]
@@ -320,9 +327,11 @@ pub fn run(cfg: Config) -> Result<(), String> {
     runtime.block_on(async {
         line.set_nonblocking(true).map_err(text)?;
         let line = tokio::net::UnixStream::from_std(line).map_err(text)?;
+        pulse::of_this_process("the porter").map_err(text)?;
         let porter = Arc::new(porter);
         let mut by_itself = vec![
             tokio::spawn(remind(porter.clone())),
+            tokio::spawn(own_up(porter.clone())),
             tokio::spawn(look_around(porter.clone())),
             tokio::spawn(take_stock(porter.clone())),
         ];
@@ -330,6 +339,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
             by_itself.push(tokio::spawn(sending::carry(way, porter.keeper.clone())));
         }
         let served = errands::serve(line, porter.clone()).await;
+        pulse::ends_within(ENDS_WITHIN, "the porter");
         by_itself.iter().for_each(tokio::task::JoinHandle::abort);
         if let Err(e) = served {
             tracing::error!(error = %e, "cannot understand the server any more");
@@ -364,6 +374,19 @@ pub fn run(cfg: Config) -> Result<(), String> {
     })
 }
 
+/// Have it recorded if this process has made a mistake.
+async fn own_up(porter: Arc<Porter>) {
+    let mistakes = Mistakes::default();
+    loop {
+        tokio::time::sleep(LOOKS_EVERY).await;
+        for event in mistakes.new_ones("the porter") {
+            if let Err(e) = porter.keeper.record(event) {
+                tracing::error!(error = %e, "cannot record a mistake");
+            }
+        }
+    }
+}
+
 /// Tell the administrator, once a day, if the list of leaked passwords is old.
 async fn remind(porter: Arc<Porter>) {
     let mut tick = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
@@ -392,7 +415,18 @@ async fn look_around(porter: Arc<Porter>) {
 async fn take_stock(porter: Arc<Porter>) {
     let mut pause = stock::SOONEST;
     loop {
-        tokio::time::sleep(pause).await;
+        let open = porter.open.get().and_then(|open| open.as_ref().ok());
+        // After an outage, it may be a copy that lacks something, or a backup.
+        let back = async {
+            match open {
+                Some(open) => open.back.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = back => {}
+        }
         if let Some(Ok(Open { store, .. })) = porter.open.get() {
             pause = stock::take_again(store.as_ref(), &porter.keeper).await;
         }
@@ -458,12 +492,12 @@ impl Porter {
 
     async fn open(&self) -> Result<Open, String> {
         let file_store = self.file_store.lock().take();
-        let store = runtime::open_store(&self.cfg, file_store).await;
+        let store = runtime::open_to_serve(&self.cfg, file_store).await;
         let mailer = self.cfg.email.as_ref().map(|email| {
             let clock = Arc::new(SystemClock);
             Mailer::new(email, &self.cfg.server.issuer, self.audit.clone(), clock)
         });
-        let store = store.map_err(|e| e.to_string())?;
+        let (store, back) = store.map_err(|e| e.to_string())?;
         // Before any of this says something else.
         let ends = store.audit_ends().await.map_err(|e| e.to_string())?;
         self.keeper.audit_ends(ends)?;
@@ -481,6 +515,7 @@ impl Porter {
             store,
             mailer: mailer.transpose().map_err(|e| e.to_string())?,
             messenger,
+            back,
         })
     }
 
@@ -489,7 +524,7 @@ impl Porter {
         what: impl FnOnce(&dyn PasswordScreen) -> io::Result<T> + Send + 'static,
     ) -> Option<errands::Bytes> {
         let screen = self.screen.clone()?;
-        let looked = tokio::task::spawn_blocking(move || what(&*screen)).await;
+        let looked = iams_fault::blocking(move || what(&*screen)).await;
         let looked = looked.map_err(io::Error::other).flatten();
         result(&looked.map_err(|e| e.to_string()))
     }
@@ -512,6 +547,7 @@ impl Porter {
             store,
             mailer,
             messenger,
+            ..
         })) = self.open.get()
         else {
             return Ok(None);

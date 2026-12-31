@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use axum::http::HeaderMap;
 pub use iams_core::network::Cidr;
 use iams_core::network::canonical;
-use parking_lot::Mutex;
+use iams_fault::Mutex;
 
 /// Work out the real client address.
 ///

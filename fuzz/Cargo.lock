@@ -1047,7 +1047,7 @@ name = "iams-audit"
 version = "0.3.0"
 dependencies = [
  "iams-crypto",
- "parking_lot",
+ "iams-fault",
  "rustix",
  "serde",
  "serde_json",
@@ -1061,8 +1061,8 @@ version = "0.3.0"
 dependencies = [
  "argon2",
  "async-trait",
+ "iams-fault",
  "jiff",
- "parking_lot",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -1092,6 +1092,14 @@ dependencies = [
  "subtle",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "iams-fault"
+version = "0.3.0"
+dependencies = [
+ "parking_lot",
+ "tokio",
 ]
 
 [[package]]
@@ -1139,9 +1147,9 @@ dependencies = [
  "iams-audit",
  "iams-core",
  "iams-crypto",
+ "iams-fault",
  "iams-mfa",
  "iams-webauthn",
- "parking_lot",
  "serde",
  "serde_json",
  "thiserror",
@@ -1159,9 +1167,12 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "hyper",
+ "hyper-util",
  "iams-audit",
  "iams-core",
  "iams-crypto",
+ "iams-fault",
  "iams-mfa",
  "iams-oidc",
  "iams-store-postgres",
@@ -1170,7 +1181,6 @@ dependencies = [
  "landlock",
  "lettre",
  "libc",
- "parking_lot",
  "rustix",
  "rustls",
  "seccompiler",
@@ -1182,6 +1192,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -1197,11 +1208,13 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "iams-core",
+ "iams-fault",
  "serde",
  "serde_json",
  "sqlx-core",
  "sqlx-postgres",
  "thiserror",
+ "tokio",
  "tracing",
  "url",
  "uuid",

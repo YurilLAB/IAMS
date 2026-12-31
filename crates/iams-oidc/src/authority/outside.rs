@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use iams_audit::outside::{Said, Sender};
 use iams_audit::{Event, Outcome, Record};
-use parking_lot::{Condvar, Mutex};
+use iams_fault::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::{LocalAuthority, Refusal};

@@ -120,7 +120,7 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 /// `File` has one position for all its users, so take a handle of our own.
 #[cfg(not(unix))]
 fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    static ONE_AT_A_TIME: iams_fault::Mutex<()> = iams_fault::Mutex::new(());
     let _guard = ONE_AT_A_TIME.lock();
     let mut file = file;
     file.seek(SeekFrom::Start(offset))?;

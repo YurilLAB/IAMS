@@ -22,10 +22,10 @@ use iams_oidc::defence::{
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
     AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED,
     COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN,
-    LONG_SILENCE, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET,
-    RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, SESSION_OVERUSED,
-    SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT,
-    is_bait, sign,
+    LONG_SILENCE, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
+    OPERATORS_SET, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED,
+    SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
+    TOO_MANY_LEFT, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -33,8 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::anchor::{Known, how_to_check};
 use crate::mail::Mailer;
-use crate::operators;
-use crate::when;
+use crate::{crashes, operators, when};
 
 /// How long it takes at most until somebody hears of an attack.
 pub const LOOK_AROUND_EVERY: Duration = Duration::from_secs(5);
@@ -114,7 +113,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 55] = [
+const BY_WEIGHT: [&str; 57] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -139,6 +138,8 @@ const BY_WEIGHT: [&str; 55] = [
     "emergency.used",
     BACKUP_OVERDUE,
     LONG_SILENCE,
+    MISTAKE,
+    RESTARTED,
     ACCOUNT_ENABLED,
     AUDIT_LOG_NOT_OUTSIDE,
     "system.records_signed",
@@ -209,6 +210,8 @@ fn subject(worst: &Record) -> String {
         OPERATORS_SET => "there are other operators or recovery keys",
         SETTINGS_CHANGED => "the configuration file has changed",
         LONG_SILENCE => "IAMS is back after a long time",
+        RESTARTED => "IAMS has ended without being asked to",
+        MISTAKE => "there is a mistake in IAMS itself",
         RECORDS_FORGED => "somebody has signed something with a copy of the keys",
         RECORDS_GONE => "something is missing in the store",
         RECORDS_UNCLEAR => "nobody knows who has signed something in the store",
@@ -647,6 +650,39 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
             match detail("ended").as_str() {
                 "true" => ", when it was switched off",
                 _ => "",
+            },
+        ),
+        MISTAKE => format!(
+            "In the middle of an answer, {} of IAMS has run into a mistake in its own program, \
+             at {}. That answer was lost, and nothing else. {}Somebody may have sent something \
+             unusual, to find out what IAMS does with it. Please report this place, with what \
+             the log says around that time, as \
+             https://github.com/YurilLAB/IAMS/blob/main/SECURITY.md says, and use the newest version.",
+            match detail("process").as_str() {
+                known @ ("the key keeper" | "the porter") => known,
+                _ => "the server",
+            },
+            place(&detail("at")),
+            match detail("times").as_str() {
+                "1" => String::new(),
+                times => format!("It has happened {times} times since the last start. "),
+            },
+        ),
+        RESTARTED => format!(
+            "IAMS has started again. Before that, it was there until {} at least, and then {}. \
+             That is what happens if the machine loses its power, or somebody ends IAMS by \
+             force. If neither is the case, there is a fault in IAMS or its surroundings, and \
+             whoever knows how to cause it can keep everybody from signing in. {}Its log from \
+             that time, and that of the system, may say why.",
+            date("last"),
+            match detail("how").as_str() {
+                crashes::HALTED => "it did nothing any more, and was ended for that",
+                crashes::CRASHED => "it crashed or was killed",
+                _ => "all of it ended at once",
+            },
+            match detail("times").as_str() {
+                "1" => String::new(),
+                times => format!("It has happened {times} times within a day. "),
             },
         ),
         RECORDS_GONE => format!(
@@ -1105,6 +1141,17 @@ impl UnusedReport {
     }
 }
 
+/// A place in the program. A server that somebody has taken over could say anything.
+fn place(at: &str) -> &str {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-:".contains(c);
+    let is_place = (at.starts_with("crates/") || at.starts_with('/'))
+        && at.contains(".rs:")
+        && at.len() <= 200
+        && at.chars().all(is_plain)
+        && !["//", "www."].iter().any(|bad| at.contains(bad));
+    if is_place { at } else { "an unknown place" }
+}
+
 #[cfg(test)]
 mod tests {
     use iams_crypto::operator::{OperatorKey, OperatorSecret};
@@ -1466,6 +1513,52 @@ mod tests {
                 assert!(text.contains(word), "{word}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_mistake_is_to_be_reported() {
+        let mistake = |at: &str, times| {
+            let mistake = event(MISTAKE).detail("process", "the porter");
+            let mistake = mistake.detail("at", at).detail("times", times);
+            let (subject, text) = in_words(after([mistake]));
+            assert!(subject.contains("a mistake in IAMS itself"), "{subject}");
+            text
+        };
+        let once = mistake("crates/iams-server/src/mail.rs:12:5", 1);
+        assert!(
+            once.contains("at crates/iams-server/src/mail.rs:12:5."),
+            "{once}"
+        );
+        assert!(once.contains("the porter of IAMS") && !once.contains(" times "));
+        assert!(mistake("/a.rs:1:1", 30).contains("30 times"));
+        // From a server that somebody has taken over.
+        let long = "/a".repeat(100) + ".rs:1:1";
+        for made_up in [
+            "https://evil.example/a.rs:1:1",
+            "/www.evil.example/a.rs:1",
+            "",
+            &long,
+        ] {
+            let text = mistake(made_up, 1);
+            assert!(text.contains("at an unknown place."), "{text}");
+        }
+    }
+
+    #[test]
+    fn whoever_can_make_it_crash_is_worth_a_look() {
+        let says = |how, times| {
+            let again = event(RESTARTED).detail("last", 1_800_000_000);
+            let (subject, text) =
+                in_words(after([again.detail("how", how).detail("times", times)]));
+            assert!(subject.contains("ended without being asked"), "{subject}");
+            assert!(text.contains("until 15 January"), "{text}");
+            text
+        };
+        let once = says(crashes::HALTED, 1);
+        assert!(once.contains("it did nothing any more"), "{once}");
+        assert!(!once.contains("within a day"), "{once}");
+        let often = says(crashes::CRASHED, 30);
+        assert!(often.contains("30 times within a day") && often.contains("it crashed"));
     }
 
     #[test]

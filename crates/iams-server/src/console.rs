@@ -14,7 +14,7 @@
 //!   request, and has a token for ten minutes and one area at a time.
 
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -232,18 +232,13 @@ pub fn bind(console: &ConsoleConfig) -> Result<TcpListener, String> {
 
 /// Answer whoever comes, until the process ends.
 pub async fn serve(listener: TcpListener, settings: Settings) -> std::io::Result<()> {
-    use axum::serve::ListenerExt;
-
-    use crate::connections::{Connections, Limits};
+    use crate::connections::{self, Connections, Limits};
 
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let listener = Connections::new(listener, Limits::for_pages());
-    axum::serve(
-        listener.tap_io(|_| {}),
-        router(settings).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    connections::serve(listener, router(settings), std::future::pending()).await;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -315,6 +310,7 @@ mod process {
             .build()
             .and_then(|runtime| {
                 runtime.block_on(async {
+                    crate::pulse::of_this_process("the console")?;
                     tokio::select! {
                         ended = super::serve(listener, settings) => ended,
                         () = end_of(server) => Ok(()),

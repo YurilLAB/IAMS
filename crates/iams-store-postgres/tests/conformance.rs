@@ -68,7 +68,7 @@ async fn a_unix_socket_and_tcp_reach_the_same_postgres() {
     let mut local = url::Url::parse(&tcp).unwrap();
     local.query_pairs_mut().append_pair("host", &folder);
     let target = iams_store_postgres::connection(local.as_str()).unwrap();
-    assert_eq!(target.port, None);
+    assert!(target.hosts.is_empty());
     assert_eq!(target.socket.unwrap(), std::path::Path::new(&folder));
 
     let schema = unique("socket");
