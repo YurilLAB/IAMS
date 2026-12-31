@@ -453,6 +453,10 @@ pub struct User {
     /// see [`User::has_role`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_ends: BTreeMap<RoleId, u64>,
+    /// What operators have signed to approve some of them, if roles for administrators take
+    /// that. Whoever reads it checks the signatures.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub appointments: BTreeMap<RoleId, String>,
     /// Second factors.
     pub mfa: MfaState,
     /// Attempts from browsers that this user has never signed in with.
@@ -573,6 +577,7 @@ impl User {
             status: UserStatus::Active,
             roles: BTreeSet::new(),
             role_ends: BTreeMap::new(),
+            appointments: BTreeMap::new(),
             mfa: MfaState::default(),
             attempts: Attempts::default(),
             known_attempts: Attempts::default(),
@@ -618,9 +623,11 @@ impl User {
         ends.into_iter().any(|end| since < *end && *end <= now)
     }
 
-    /// Give it a role, until then or for good.
+    /// Give it a role, until then or for good. Whatever operators have approved before was
+    /// for another time.
     pub fn give_role(&mut self, role: RoleId, until: Option<u64>) {
         self.roles.insert(role);
+        self.appointments.remove(&role);
         match until {
             Some(end) => self.role_ends.insert(role, end),
             None => self.role_ends.remove(&role),
@@ -630,6 +637,7 @@ impl User {
     /// Take a role away. Whether it had that one, even if it has ended.
     pub fn take_role(&mut self, role: RoleId) -> bool {
         self.role_ends.remove(&role);
+        self.appointments.remove(&role);
         self.roles.remove(&role)
     }
 
@@ -992,6 +1000,10 @@ pub struct ChangeRequest {
     /// The same, sealed by the authority. This is what counts; the rest is for
     /// people to read.
     pub sealed: String,
+    /// What operators have to sign, if it takes them. Another administrator can't approve it
+    /// then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_operators: Option<String>,
 }
 
 impl ChangeRequest {

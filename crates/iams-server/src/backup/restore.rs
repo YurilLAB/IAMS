@@ -25,7 +25,7 @@ use crate::confine::store_dir;
 use crate::keystore::{self, MasterKeyFrom};
 use crate::operators::{Operators, Standing, set_by_restore};
 use crate::runtime::{self, KeySettings, RESTORING};
-use crate::when;
+use crate::{administrators, when};
 
 /// A new disk has this folder, and nothing in it.
 const LOST_AND_FOUND: &str = "lost+found";
@@ -151,14 +151,19 @@ pub async fn restore(
     }
     let recorded = held.audit.record(SystemClock.now(), event);
     recorded.map_err(|e| e.to_string())?;
+    let mut to_do = None;
     if let Some(operators) = operators {
         // Right after that. Nowhere else it would count without an approval.
         let event = set_by_restore(&operators);
         let recorded = held.audit.record(SystemClock.now(), event);
         recorded.map_err(|e| e.to_string())?;
+        to_do = administrators::what_to_do(&operators);
     }
     sync_log()?;
     let mut says = says(backup, cfg, &sifted, &there, how);
+    if let Some(to_do) = to_do {
+        says.push_str(&format!("\n{to_do}\n"));
+    }
     says.push_str(&who_else_can_open(backup, cfg, how));
     if let Some(new) = &how.new_master_key {
         rekey::tidy_up(backup, data)?;

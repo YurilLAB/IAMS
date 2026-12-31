@@ -7,6 +7,7 @@ What administrators can do, what limits them, and who gets in where.
 - [Make stolen administrator sign-ins useless](#make-stolen-administrator-sign-ins-useless)
 - [Two administrators for what opens doors](#two-administrators-for-what-opens-doors)
 - [Commands that need the approval of somebody elsewhere](#commands-that-need-the-approval-of-somebody-elsewhere)
+- [Three of five people say who is an administrator](#three-of-five-people-say-who-is-an-administrator)
 - [Administrators for some hours](#administrators-for-some-hours)
 - [Rules: who, when, from where and how](#rules-who-when-from-where-and-how)
 - [Accounts that nobody uses](#accounts-that-nobody-uses)
@@ -149,6 +150,10 @@ Don't lock yourself out: if the second administrator is gone, switch the setting
 the configuration file and restart IAMS. That takes access to the server, and so
 can't be done over the phone.
 
+Two sign-ins can be stolen, too, and somebody with the master key needs neither. If several
+people can each keep a key of their own, [let them decide who is an
+administrator](#three-of-five-people-say-who-is-an-administrator).
+
 ## Commands that need the approval of somebody elsewhere
 
 Some commands give power away: `iams let-in` hands out an account, `take-back --accept` undoes what others have
@@ -209,6 +214,65 @@ Two operators with `needed = 1` are a good beginning, so that you aren't stuck i
 `needed = 2`, a stolen key alone approves nothing. The commands only work while IAMS is stopped. For `let-in` and
 `enable-account`, it can run again until the approval is there. For `take-back` and `sign-records`, leave it off:
 whatever changes in the meantime takes another approval.
+
+## Three of five people say who is an administrator
+
+Whoever has the master key and gets to the database can sign any account, and so make anybody an administrator. If
+the operators from the section before approve administrators as well, that is worth nothing:
+
+```toml
+[operators]
+keys = ["iams_operator_...", "iams_operator_...", "iams_operator_...", "iams_operator_...", "iams_operator_..."]
+needed = 3
+administrators = true
+```
+
+From then on, **a role that opens anything in IAMS itself only counts with the signatures of three of these five people**.
+They make them on computers of their own, for this person, this role and this end. The signatures stay with the account, and
+the key keeper checks them each time somebody uses the role. It can't make them, and neither can anybody else who has
+everything that is on your servers.
+
+**To make somebody an administrator:**
+
+1. An administrator gives them the role, as always. Nothing changes yet. The console shows a text that begins with
+   `iams_request_`.
+2. They send it to the operators, and tell them why. Each operator runs `iams operator approve --key operator.key`, reads
+   who gets which role until when, and types yes.
+3. Each sends back a line that begins with `iams_approval_`. Once there are three, the administrator pastes all of
+   them into the console, under **Requests**.
+
+A request ends after 24 hours, or as soon as anything else about the account changes.
+
+- **These take the operators**: a role for administrators, more power or another end for one, and whatever opens the
+  account of an administrator to somebody else, which is resetting the second factor, changing the address, and enabling it.
+  Another administrator can't approve these any more, whether or not `admin_require_approval` is on.
+- **These take nobody**: taking a role away, and disabling an account. If somebody gets the role back later, that takes a new
+  approval. Roles that are only about your applications work as before.
+- **People who have just been invited** can't become administrators before they have chosen a password. Until then, whoever
+  gets hold of the invitation would be one.
+
+**For the administrators that you have already**, including those from the configuration file, stop IAMS and run:
+
+```sh
+iams administrators              # who is one, until when, and which operators have approved it
+iams administrators --accept     # prints what the operators have to approve
+iams administrators --approval iams_approval_... --approval iams_approval_... --approval iams_approval_...
+```
+
+You can do this before you switch `administrators` on, so that nobody is locked out for a moment: put the five keys into the
+file, start IAMS once, get the approvals, and add `administrators = true` after that. If there were operators before, a
+change of this section takes `iams operator change`, with their approval.
+
+- **Collect all five signatures if you can.** An approval counts for as long as enough of those who have signed it are still
+  operators. With exactly three, everybody needs a new one as soon as one of the three is replaced.
+- **With several instances**, put the same section into every configuration file. Each instance has a list of its own.
+- **An approval is for one address.** What the operators have approved on a copy of IAMS for trying things out counts for nothing
+  on the real one. If you change `issuer`, they have to approve everybody again.
+- **Keep the keys apart.** Three keys in one password manager are one key. IAMS can't tell.
+- **What it doesn't stop**: somebody who is root where the key keeper runs can have that machine do what they like for as
+  long as they are there, and with the master key they can sign another password into the account of somebody who is an
+  administrator already. The [marks](ATTACKS.md#when-somebody-uses-a-copy-of-the-keys) of the key keeper are there for that. What they
+  can't do is make another administrator, whom every other instance would believe, and who would still be there after they are gone.
 
 ## Administrators for some hours
 
@@ -349,7 +413,8 @@ unused_accounts_days = 45     # 14 to 3650; 0: never
   the same as for a wrong password. If somebody enters the right one, the owner is
   told that, too: either they are back, or their password was stolen.
 - **To switch it on again**, an administrator uses `POST /admin/v1/users/{id}/enable`.
-  With `admin_require_approval`, that takes two.
+  With `admin_require_approval`, that takes two, and for an administrator it can take
+  [the operators](#three-of-five-people-say-who-is-an-administrator).
 
 **Keep one or two accounts for emergencies**, for the day when the other administrators
 can't get in. Give each of them a long random password and a security key, keep

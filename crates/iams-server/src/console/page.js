@@ -498,6 +498,14 @@
   function result(told, title, text, to) {
     const back = h("p", null, link(to, "Go on"));
     if (!told.approval_required) return done(title, text, back);
+    const asked = told.request.for_operators;
+    if (asked) {
+      const all = [
+        "Nothing has changed yet: " + many(asked) + " have to approve it. It waits under Requests until " +
+          when(told.request.expires_at) + ", or until something else about the account changes. You find this text there, too.",
+      ];
+      return done("Asked for approval", all, [forOperators(asked), h("div.buttons", null, link("requests", "Requests", ".button.alt"))]);
+    }
     const waits = [
       "Nothing has changed yet: another administrator has to approve it. It waits under Requests until " +
         when(told.request.expires_at) +
@@ -509,6 +517,34 @@
           : told.approvers + " other administrators can. They got an e-mail.",
     ];
     return done("Asked for approval", waits, back);
+  }
+
+  const many = (asked) => asked.needed + " of the operators (" + asked.operators.join(", ") + ")";
+
+  /** What operators approve on computers of their own. */
+  const forOperators = (asked) => [
+    h(
+      "p",
+      null,
+      "Send this to the operators, and tell them on the phone or in person why. They see in plain words what it is " +
+        "about, and approve it with ",
+      h("code", null, "iams operator approve"),
+      ":",
+    ),
+    toCopy(asked.request),
+  ];
+
+  /** A text that belongs somewhere else, with a button that copies it. */
+  function toCopy(value, ...more) {
+    const shown = h("output.secret", null, value);
+    const copy = h("button.alt", { type: "button" }, "Copy");
+    copy.addEventListener("click", () =>
+      navigator.clipboard.writeText(value).then(
+        () => (copy.textContent = "Copied"),
+        () => getSelection().selectAllChildren(shown),
+      ),
+    );
+    return [shown, h("div.buttons", null, copy, more)];
   }
 
   function facts(all) {
@@ -943,19 +979,10 @@
 
   /** The only time that anybody sees it. */
   function secret(name, clientId, value) {
-    const shown = h("output.secret", null, value);
-    const copy = h("button.alt", { type: "button" }, "Copy");
-    copy.addEventListener("click", () =>
-      navigator.clipboard.writeText(value).then(
-        () => (copy.textContent = "Copied"),
-        () => getSelection().selectAllChildren(shown),
-      ),
-    );
     return [
       facts([["Client ID", clientId]]),
       h("p", null, "This is the secret of " + name + ". Nobody can look it up later, so put it where it belongs now:"),
-      shown,
-      h("div.buttons", null, copy, link("apps/" + id(clientId), "Go on", ".button.alt")),
+      toCopy(value, link("apps/" + id(clientId), "Go on", ".button.alt")),
     ];
   }
 
@@ -1156,8 +1183,8 @@
       h(
         "p",
         null,
-        "Some changes take two administrators. Before you approve one, ask the person it is about, on a number " +
-          "that you already had.",
+        "Some changes take two administrators, or operators on computers of their own. Before you approve one, ask " +
+          "the person it is about, on a number that you already had.",
       ),
     ];
     for (const area of ["users", "recovery", "roles"]) {
@@ -1181,12 +1208,19 @@
         const [change, words] = await told(request, roleNames);
         const box = h("div.request", null, h("p", null, h("strong", null, words)));
         const trouble = h("div", { "aria-live": "assertive" });
+        const asked = request.for_operators;
+        const theirs = asked && field("area", "approvals", "What the operators have sent back", {
+          hint: "All of it at once, from " + many(asked) + ".",
+        });
         const decide = (what, text, look) => {
           const button = h("button" + look, { type: "button" }, text);
           button.addEventListener("click", async () => {
+            const sent = what === "approve" && asked && {
+              approvals: theirs.querySelector("textarea").value.match(/iams_approval_[\w-]+/g) || [],
+            };
             for (const b of box.querySelectorAll("button")) b.disabled = true;
             try {
-              await call(area, "POST", "approvals/" + id(request.id) + "/" + what, undefined, change);
+              await call(area, "POST", "approvals/" + id(request.id) + "/" + what, sent || undefined, change);
               const said = what === "approve" ? "Approved, and done." : request.yours ? "Withdrawn." : "Refused.";
               box.replaceChildren(h("p", { role: "status" }, words + ". " + said));
             } catch (e) {
@@ -1199,11 +1233,12 @@
         };
         box.append(
           h("p.note", null, "Asked for by " + (request.yours ? "you" : request.asked_by) + ", " + when(request.asked_at) + ". The request ends " + when(request.expires_at) + "."),
+          ...(asked ? [...forOperators(asked), theirs].flat() : []),
           trouble,
           h(
             "div.buttons",
             null,
-            request.yours ? null : decide("approve", "Approve", ""),
+            asked ? decide("approve", "Hand in", "") : request.yours ? null : decide("approve", "Approve", ""),
             decide("refuse", request.yours ? "Withdraw" : "Refuse", ".alt"),
           ),
         );

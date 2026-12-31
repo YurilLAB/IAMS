@@ -221,6 +221,7 @@ async fn what_has_expired_is_still_cleared_away() {
         expires_at: NOW + 60,
         serials: (0, 0),
         sealed: String::new(),
+        for_operators: None,
     };
     site.store.create_change_request(request).await.unwrap();
     assert_eq!(site.store.purge_expired(NOW + 59).await.unwrap(), 0);

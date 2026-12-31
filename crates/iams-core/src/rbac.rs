@@ -100,9 +100,15 @@ pub fn first_uncovered<'a>(
 /// Whether somebody with this role can change anything in IAMS itself, or read
 /// what others can't.
 pub fn is_for_admins(role: &Role) -> bool {
+    for_admins(role).next().is_some()
+}
+
+/// The permissions of this role that are about IAMS itself.
+pub fn for_admins(role: &Role) -> impl Iterator<Item = &Permission> {
     let all = builtin::ALL.iter().flat_map(|p| Permission::parse(p));
-    all.into_iter()
-        .any(|p| role.permissions.iter().any(|has| has.covers(&p)))
+    let all: Vec<_> = all.collect();
+    let permissions = role.permissions.iter();
+    permissions.filter(move |has| all.iter().any(|p| has.covers(p)))
 }
 
 /// May `user` make changes to the account `target`? They must hold every

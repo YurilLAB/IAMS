@@ -79,6 +79,10 @@ wildcard redirect URIs, `alg` negotiation in tokens, request objects.
   register an application that collects tokens for IAMS itself. With
   `admin_require_approval`, one administrator alone can't reset a second factor,
   redirect somebody's mail, hand out a role or revive an account.
+- **Being an administrator can take several people.** If you like, a role in IAMS itself only counts with
+  the signatures of, say, three of five people, each with a key on their own computer. Not even
+  somebody with the master key and the database can make [another
+  administrator](ADMINISTRATION.md#three-of-five-people-say-who-is-an-administrator) then.
 - **Forgotten accounts are no way in.** The key keeper refuses an account that nobody
   has used for 45 days, even with the right password and a valid refresh token.
 - **Owners can throw intruders out.** The button in an alert ends every session,

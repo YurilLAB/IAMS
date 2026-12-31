@@ -38,21 +38,22 @@ use iams_core::model::{OAuthClient, User};
 use iams_core::store::RecordKind;
 use iams_core::{Clock, Contents, SystemClock, UserId};
 use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
+use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::authority::compared::{RECORDS_FOUND, STORE_ACCEPTED};
 use iams_oidc::authority::{
     Ask, Authority, BACKUP_MADE, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply,
     Signed, StoreList,
 };
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM_ELSEWHERE, ALARM_OPEN,
-    APPLICATION_ACCESS, APPROVED, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS,
-    AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE,
-    BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED, COLLECTOR_CHANGED, FRONT_CONNECTED,
-    FRONT_GONE, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN, LONG_SILENCE,
-    MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
-    OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR,
-    RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE,
-    SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
+    ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_APPROVED, ADMINISTRATOR_LEFT,
+    ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPROVED, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
+    AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
+    BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED, COLLECTOR_CHANGED,
+    FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN,
+    LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, NOT_APPROVED, NOT_AS_SHOWN,
+    OPERATORS_DIFFER, OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE,
+    RECORDS_UNCLEAR, RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED,
+    SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
 };
 use parking_lot::{Condvar, Mutex};
 use rustix::net::{
@@ -103,8 +104,9 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 49] = [
+const NOT_FOR_THE_SERVER: [&str; 50] = [
     ACCOUNT_ENABLED,
+    ADMINISTRATOR_APPROVED,
     "system.stop",
     FRONT_CONNECTED,
     FRONT_GONE,
@@ -243,6 +245,7 @@ pub(crate) struct Started {
     records: Value,
     signed: Signed,
     has_operators: bool,
+    appointers: Option<Appointers>,
     gaps: Vec<String>,
 }
 
@@ -256,6 +259,7 @@ impl Started {
             records: jwk(&held.records),
             signed: held.signed,
             has_operators: held.has_operators,
+            appointers: held.appointers.clone(),
             gaps: Vec::new(),
         }
     }
@@ -639,6 +643,7 @@ impl Client {
             audit: Arc::new(AuditLog::held_elsewhere(Box::new(self.clone()))),
             signed: started.signed,
             has_operators: started.has_operators,
+            appointers: started.appointers.clone(),
         })
     }
 
@@ -1410,6 +1415,7 @@ pub(crate) fn beside_a_porter(settings: KeySettings) -> (Reporter, Arc<LocalAuth
         records: keeper.held.records.clone(),
         signed: keeper.held.signed,
         has_operators: keeper.held.has_operators,
+        appointers: keeper.held.appointers.clone(),
         audit: keeper.held.audit.clone(),
         authority: authority.clone(),
     };
@@ -1522,6 +1528,7 @@ mod tests {
             "session.overused",
             "session.refused",
             "system.account_enabled",
+            "system.administrator_approved",
             "system.approved",
             "system.audit_log_cut",
             "system.audit_log_differs",

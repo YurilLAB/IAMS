@@ -57,7 +57,8 @@ everybody.
   somebody signs out.
 - **Goes by roles and rules**: who may do what, at what time, from which network and with which computer.
 - **Limits administrators, too.** They need a second factor and a recent sign-in, each area is separate, and
-  what opens a door to an account can take a second administrator.
+  what opens a door to an account can take a second administrator. Making a new administrator can take
+  [three of five people](docs/ADMINISTRATION.md#three-of-five-people-say-who-is-an-administrator) with keys of their own.
 - **Tells people when something happens to their account.** Every alert has a "This wasn't me" button that signs
   everybody out of that account, so that the owner can take it back.
 - **Notices attacks** that are spread over many accounts and addresses, and asks new browsers for more than a

@@ -25,6 +25,8 @@ pub(super) const FOUND: &str = "signed as it was found";
 pub(super) const TAKEN_BEFORE: &str = "taken away before";
 /// One of the recovery codes was used.
 pub(super) const CODE_USED: &str = "recovery code used";
+/// Operators have approved the role with the ID that follows, which the account had before.
+pub(super) const ROLE_APPROVED: &str = "role approved: ";
 /// The clock may be set between question and answer.
 pub(super) const LEEWAY: u64 = 60;
 
@@ -85,6 +87,8 @@ struct UserFacts<'a> {
     codes_count_from: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     role_ends: &'a BTreeMap<RoleId, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    appointments: &'a BTreeMap<RoleId, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provisioned: Option<ProvisionedFacts<'a>>,
     #[serde(skip_serializing_if = "<[EndedSession]>::is_empty")]
@@ -162,6 +166,7 @@ impl Record for User {
             totp_counts_from: totp.map_or(0, |t| t.counts_from),
             codes_count_from: self.mfa.codes_count_from,
             role_ends: &self.role_ends,
+            appointments: &self.appointments,
             provisioned: self.provisioned.as_ref().map(|p| ProvisionedFacts {
                 source: &p.source,
                 external_id: p.external_id.as_deref(),
@@ -680,6 +685,7 @@ pub(super) fn is_blank(user: &User) -> bool {
         status,
         roles,
         role_ends,
+        appointments,
         mfa,
         tokens_valid_after,
         previous_password,
@@ -694,6 +700,7 @@ pub(super) fn is_blank(user: &User) -> bool {
     *status == UserStatus::Active
         && roles.is_empty()
         && role_ends.is_empty()
+        && appointments.is_empty()
         && *mfa == MfaState::default()
         && *tokens_valid_after == 0
         && previous_password.is_none()
@@ -1016,6 +1023,28 @@ mod tests {
         }
     }
 
+    /// An administrator would be none any more if somebody could take it out of the store.
+    #[test]
+    fn what_operators_have_signed_is_covered() {
+        let key = SigningKey::generate(Algorithm::EdDSA);
+        let (mut signed, role) = (user(), RoleId::generate());
+        signed.roles.insert(role);
+        signed.appointments.insert(role, "x".into());
+        sign(&key, &mut signed, NOW);
+        let tries: [fn(&mut User); 3] = [
+            |u| u.appointments.clear(),
+            |u| *u.appointments.first_entry().unwrap().get_mut() = "y".into(),
+            |u| {
+                u.appointments.insert(RoleId::generate(), "x".into());
+            },
+        ];
+        for attempt in tries {
+            let mut other = signed.clone();
+            attempt(&mut other);
+            assert!(!is_genuine(key.verifying_key(), &other), "{other:?}");
+        }
+    }
+
     #[test]
     fn a_new_signature_is_newer() {
         let key = SigningKey::generate(Algorithm::EdDSA);
@@ -1111,6 +1140,7 @@ mod tests {
             "provisioned",
             "ended_sessions",
             "let_in_until",
+            "appointments",
         ];
         let mut u = user();
         let text = |u: &User| String::from_utf8(u.message(1)).unwrap();
@@ -1121,6 +1151,7 @@ mod tests {
         u.provisioned = Some(Provisioned::by("hr", None));
         u.end_session("one", NOW + 100, NOW);
         u.let_in_until = NOW;
+        u.appointments.insert(RoleId::generate(), "x".into());
         assert!(words.iter().all(|w| text(&u).contains(w)), "{}", text(&u));
     }
 

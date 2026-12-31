@@ -1,5 +1,9 @@
 # ADR 1 · Per-action keeper approval
 
+> For everyday use, there is a simpler way that is ready: [three of five people say who is an
+> administrator](ADMINISTRATION.md#three-of-five-people-say-who-is-an-administrator), with keys on their own computers. This page is about
+> machines that vote on single actions.
+
 Experimental. The isolated grant service and [OIDC fixture](QUORUM-OIDC.md)
 use separate installations. Service-wide activation is unavailable. The baseline
 is b5279d9. The existing operator-approved
@@ -72,7 +76,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Authority | Request SessionOf CanGoOn ShowHere Challenge TypingKey Password Leaked Stranger NetworkMark ClientSecret ClientAssertion MailCodeTyped IsKnownBrowser Totp RecoveryCode Passkey WhoWaits | Only internal evidence within the exact flow. Protect any secret or session release and shared mutation |
 | Authority | GoOn BindSession KnowBrowser Finish Redeem ConfirmBrowser Refresh | Sign-in, sessions and redemption at the authority and signer |
 | Authority | NewPassword Invitation OpenInvitation FirstPassword NewTotp ChangeUser AskForChange Saved Unsaved NewRole ChangeClient SealTotp AlertLink OpenAlertLink | Account, invitation, factor, change approval, client and role writes or capability release |
-| Authority | Decoy Bait DecoyClient DecoyAccount TokenOrigin AddSource AddPolicy WatchKey OpenAlarm NothingToSign WasCreated NoteCreated Open | Operator policy, initialization, alarms and key use. Only immediate local refusals are exempt |
+| Authority | Decoy Bait DecoyClient DecoyAccount TokenOrigin AddSource AddPolicy NameOrganisation WatchKey OpenAlarm NothingToSign WasCreated NoteCreated Open | Operator policy, initialization, alarms and key use. Only immediate local refusals are exempt |
 | Authority | SourceOf Notices ListStore LookAt OutsideLog Instances CountedSince SwitchedOffAt WhichChanged AsItIs | Privileged read, or strictly internal evidence with no release |
 | Authority | Exchange Tally AuditEnd CheckAuditEnds TellKeepers HearKeepers | Authenticated bounded control, receipts or evidence only |
 | Authority | Parcel ParcelAnswered SayGoodbye LogoutToken MailCode | Outbound delivery, logout signing and protected messaging |
@@ -88,7 +92,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | QuorumJournal | Offline, and only while the voter is stopped. Its own key signs the new beginning, every vote that can still count stays, and whoever starts it has to keep the new checkpoint |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
-| Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack | Privileged writes and recovery, including changes accepted from the audit log |
+| Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack Administrators | Privileged writes and recovery, including changes accepted from the audit log |
 | Command | QuorumStatus CheckConfig CheckIsolation CheckHardware Attempt FindSecrets | Only fixed public status is exempt. Protect diagnostics that reveal configuration or records |
 | Command | Keys Decoy Audit Backup Operator | Subcommands below |
 | OperatorCommand | NewKey Approve List Change | Human authorization, roster replacement and policy |

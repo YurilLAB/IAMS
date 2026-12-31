@@ -24,6 +24,7 @@ use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::operator::OperatorSecret;
 use iams_crypto::{SigningKey, b64, hash, random};
 use iams_oidc::alert::Visitor;
+use iams_oidc::authority::appointed::{Appointing, Appointment, Matter};
 use iams_oidc::authority::compared::{self, History};
 use iams_oidc::authority::decoy::Decoys;
 use iams_oidc::authority::records::{self, is_genuine};
@@ -33,6 +34,7 @@ use iams_oidc::authority::{
 use iams_oidc::invite::Accepted;
 use iams_oidc::{SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS};
 use iams_server::accept;
+use iams_server::administrators;
 use iams_server::backup::{self, Backup, How, Made, NewKey, portable_store};
 use iams_server::config::{Config, ProvisioningSeed};
 use iams_server::isolation::Outside;
@@ -3930,10 +3932,12 @@ async fn a_backup_doesnt_bring_other_operators() {
             let mut new = site.machine();
             let refused = backup::restore(backup, &new.cfg, FOLDER, &anew).await;
             assert!(refused.unwrap_err().contains("Name some under [operators]"));
-            new.cfg.operators = Some(people.these(&[2]));
-            backup::restore(backup, &new.cfg, FOLDER, &anew)
-                .await
-                .unwrap();
+            let others = people.these(&[2]).for_administrators(new_master_key);
+            new.cfg.operators = Some(others);
+            let done = backup::restore(backup, &new.cfg, FOLDER, &anew).await;
+            let says = done.unwrap();
+            let is_told = says.contains("Nobody is an administrator any more without");
+            assert_eq!(is_told, new_master_key, "{says}");
             assert_eq!(standing(&new), new.cfg.operators());
             assert_eq!(new.unapproved(), 0);
         }
@@ -4079,6 +4083,65 @@ async fn nobody_takes_back_anything_while_others_run() {
     assert!(there.count("system.taken_back") > 0);
 }
 
+/// The key keeper writes into its log that somebody was approved before that is saved. If the next
+/// one doesn't fit, nothing is saved, and the log mustn't say otherwise.
+#[tokio::test]
+async fn either_everybody_is_approved_or_nobody() {
+    for site in Site::each() {
+        let people = People::new();
+        let mut machine = site.machine();
+        let users = &mut machine.cfg.tenants[0].users;
+        (users[1].roles, users[1].password_hash) =
+            (users[0].roles.clone(), users[0].password_hash.clone());
+        machine.start().await;
+        machine.cfg.operators = Some(people.operators());
+        machine.start().await;
+        let run = async |approvals: Vec<String>| {
+            let (accept, mut says) = (approvals.is_empty(), String::new());
+            let said = administrators::Accepted { accept, approvals };
+            let mut say = |line: String| says += &(line + "\n");
+            administrators::administrators(&machine.cfg, FOLDER, &said, &mut say).await?;
+            Ok::<_, String>(says)
+        };
+        let asked = run(Vec::new()).await.unwrap_err();
+        let genuine = Appointing::read(the_request(&asked)).unwrap();
+        assert_eq!(genuine.appointments().len(), 2);
+        let approve = |all: Vec<Appointment>| {
+            let mut asked = genuine.clone();
+            asked.approve = Matter::Administrators(all);
+            let now = SystemClock.now();
+            vec![operators::approve(&asked.text(), &people.keys[0], now).unwrap()]
+        };
+        // One of them has the role for longer by now.
+        let before = machine.log();
+        for wrong in 0..2 {
+            let mut all = genuine.appointments().to_vec();
+            all[wrong].until = Some(SystemClock.now() + 3600);
+            let refused = run(approve(all)).await.unwrap_err();
+            assert!(refused.contains("nothing was changed"), "{refused}");
+            assert!(
+                refused.contains("isn't what the operators have"),
+                "{refused}"
+            );
+        }
+        assert_eq!(machine.count("system.administrator_approved"), 0);
+        let after = machine.log();
+        assert!(
+            after == before,
+            "{}",
+            String::from_utf8_lossy(&after[before.len()..])
+        );
+        assert_eq!(machine.start().await, [""; 0]);
+
+        let says = run(approve(genuine.appointments().to_vec())).await.unwrap();
+        assert!(says.contains("have approved 2 account(s)"), "{says}");
+        assert_eq!(machine.count("system.administrator_approved"), 2);
+        let says = run(Vec::new()).await.unwrap();
+        assert!(!says.contains("NOT APPROVED"), "{says}");
+        assert_eq!(machine.start().await, [""; 0]);
+    }
+}
+
 /// From the first key to the link, as people type it.
 #[tokio::test]
 async fn an_operator_approves_on_their_own_computer() {
@@ -4167,6 +4230,34 @@ async fn an_operator_approves_on_their_own_computer() {
     assert!(out.contains("ok: from now on"), "{out}");
     let out = there.command(&["operator", "change"]);
     assert!(out.contains("on record already"), "{out}");
+
+    // From then on, they also say who is an administrator.
+    let line = "needed = 1";
+    assert_eq!(there.settings.matches(line).count(), 1);
+    let with = format!("{line}\nadministrators = true");
+    there.settings = there.settings.replace(line, &with);
+    let approved = |there: &Machine, command: &[&str]| {
+        let refused = there.command(command);
+        let args = ["operator", "approve", "--key", two.to_str().unwrap()];
+        let args = [&args[..], &[the_request(&refused)]].concat();
+        let (ok, approval, says) = iams(&args, "yes\n");
+        assert!(ok, "{says}");
+        let out = there.command(&[command, &["--approval", approval.trim()]].concat());
+        (says, out)
+    };
+    let (says, out) = approved(&there, &["operator", "change"]);
+    let expected = "administrators from then on count only if 1 of them";
+    assert!(says.contains(expected), "{says}");
+    let expected = "Nobody is an administrator any more without the approval of 1 operators";
+    assert!(out.contains(expected), "{out}");
+    let (_, out) = approved(&there, &["let-in", "alice"]);
+    let expected = "It takes the approval of 1 operators to be an administrator, and \"alice\"";
+    assert!(out.contains(expected), "{out}");
+    let (_, out) = approved(&there, &["let-in", "bob"]);
+    assert!(
+        out.contains("no administrator") && !out.contains("It takes"),
+        "{out}"
+    );
     assert_eq!(there.unapproved(), 0);
 }
 

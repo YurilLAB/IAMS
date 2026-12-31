@@ -15,8 +15,11 @@ use iams_core::model::{ChangeRequest, Opening, Tenant, TotpEnrollment, User};
 use iams_core::{Clock, TenantId, UserId};
 use iams_crypto::Algorithm;
 use iams_crypto::dpop::testing::App;
+use iams_crypto::operator::OperatorSecret;
 use iams_oidc::alert::{Alert, AlertKind, AlertSink};
+use iams_oidc::authority::appointed::{Appointers, Appointing, Appointment, Matter};
 use iams_oidc::authority::{Proof, Refusal};
+use iams_server::operators;
 use iams_server::when::describe;
 use jiff::tz::TimeZone;
 use parking_lot::Mutex;
@@ -482,6 +485,7 @@ async fn a_request_stays_in_its_organisation() {
         expires_at: START + 1000,
         serials: (1, 1),
         sealed: "v1.x".into(),
+        for_operators: None,
     };
     t.store.create_change_request(theirs).await.unwrap();
     let admin = token(&t, "admin", "recovery").await;
@@ -625,4 +629,305 @@ async fn an_approved_role_ends_when_it_was_asked_to() {
     let done = recorded(&t, "admin.role_assigned");
     assert_eq!(done[0].details["until"], (START + 8 * 3600).to_string());
     assert_eq!(recorded(&t, "system.keeper_alarm").len(), 0);
+}
+
+/// Five people with keys on computers of their own. It takes three of them to make an
+/// administrator, and to get into the account of one.
+struct Operators(Vec<OperatorSecret>);
+
+impl Operators {
+    fn new() -> Self {
+        Self((0..5).map(|_| OperatorSecret::generate()).collect())
+    }
+
+    fn appointers(&self) -> Appointers {
+        Appointers::new(
+            self.0.iter().map(OperatorSecret::public).collect(),
+            3,
+            ISSUER,
+        )
+    }
+
+    /// What these send back.
+    fn approve(&self, who: &[usize], request: &str) -> Vec<String> {
+        let each = who.iter().map(|i| &self.0[*i]);
+        let each = each.map(|key| operators::approve(request, key, START).unwrap());
+        each.collect()
+    }
+
+    /// They approve that `name` has the role that they have, for `iams administrators`.
+    async fn appoint(&self, t: &T, name: &str) {
+        let user = user(t, name).await;
+        let roles = t.store.list_roles(t.tenant).await.unwrap();
+        let role = roles.iter().find(|r| user.roles.contains(&r.id)).unwrap();
+        let matter = Matter::Administrators(vec![Appointment::of(&user, role, "acme")]);
+        let text = Appointing::new(ISSUER, START, None, matter).text();
+        let each = self.0[..3].iter();
+        let signatures: Vec<_> = each.map(|key| key.sign_by_name(text.as_bytes())).collect();
+        let by = (&*text, &*signatures);
+        let after = t.setup.appoint(&user, role, by, &self.appointers());
+        t.store.update_user(after.unwrap()).await.unwrap();
+    }
+}
+
+/// The same people as in [`site`]. The operators have approved `admin`, and not `helen`.
+async fn with_operators() -> (T, Arc<Inbox>, Operators) {
+    let (t, inbox) = site().await;
+    let five = Operators::new();
+    five.appoint(&t, "admin").await;
+    let mut config = t.state.provider.config.clone();
+    config.appointers = Some(five.appointers());
+    config.admin_requires_approval = false;
+    // Whoever signs in with the password alone in these tests.
+    let mut bob = user(&t, "bob").await;
+    bob.mfa.totp = None;
+    t.put_user(bob).await;
+    let sink = inbox.clone();
+    let t = restarted_as(&t, config, |mut s| {
+        s.provider.alerts = Some(sink);
+        s
+    });
+    (t, inbox, five)
+}
+
+async fn hand_in(t: &T, id: &str, token: &str, approvals: &[String]) -> Resp {
+    let path = format!("/approvals/{id}/approve");
+    let body = json!({ "approvals": approvals });
+    call(t, Method::POST, &path, token, Some(body)).await
+}
+
+#[tokio::test]
+async fn an_administrator_takes_operators_on_other_computers() {
+    let (t, inbox, five) = with_operators().await;
+    let admin = token(&t, "admin", "roles").await;
+    let path = format!("/users/{}/roles", user_id(&t, "bob").await);
+    let body = json!({ "role": "helpdesk" });
+    let give = async || call(&t, Method::POST, &path, &admin, Some(body.clone())).await;
+    let r = give().await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let told = r.json();
+    let request = &told["request"];
+    let theirs = &request["for_operators"];
+    assert_eq!(told["approval_required"], true);
+    assert!(
+        told["note"]
+            .as_str()
+            .unwrap()
+            .contains("iams operator approve")
+    );
+    assert_eq!(theirs["needed"], 3);
+    let mut names: Vec<_> = five.0.iter().map(|o| o.public().name()).collect();
+    names.sort();
+    let mut shown: Vec<_> = theirs["operators"].as_array().unwrap().clone();
+    shown.sort_by_key(ToString::to_string);
+    assert_eq!(shown, names);
+    let (id, text) = (
+        request["id"].as_str().unwrap(),
+        theirs["request"].as_str().unwrap(),
+    );
+    assert_eq!(list(&t, &admin).await, std::slice::from_ref(request));
+    // It fits into a line of a terminal.
+    assert!(text.len() < 1500, "{}", text.len());
+    let says = operators::describe(text, START, &TimeZone::UTC).unwrap();
+    for part in [
+        "The administrator \"admin\" of \"http://localhost:8080\"",
+        "\"acme/bob\", with the e-mail address \"bob@acme.example\", is an administrator for good",
+        "the role \"helpdesk\" allows iams:roles:assign, iams:roles:read, iams:roles:write, iams:users:*",
+        "to the person it is about",
+    ] {
+        assert!(says.contains(part), "{part}: {says}");
+    }
+
+    // Nothing comes of anything else.
+    let other = give().await.json();
+    let other = other["request"]["for_operators"]["request"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let good = five.approve(&[0, 2, 4], text);
+    let mut mixed = good.clone();
+    mixed.extend(five.approve(&[1], &other));
+    let stranger = operators::approve(text, &OperatorSecret::generate(), START).unwrap();
+    let mut foreign = good[..2].to_vec();
+    foreign.push(stranger);
+    let twice = vec![good[0].clone(), good[1].clone(), good[1].clone()];
+    let many = vec![good[0].clone(); 21];
+    // Whoever misspells it hears of that, and not that somebody else has to approve it.
+    let path_of_this = format!("/approvals/{id}/approve");
+    let misspelt = Some(json!({ "approval": good }));
+    let r = call(&t, Method::POST, &path_of_this, &admin, misspelt).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("unknown field `approval`"), "{}", r.body);
+    for (why, approvals) in [
+        ("0 of 3 operators have approved", Vec::new()),
+        ("2 of 3 operators have approved", good[..2].to_vec()),
+        ("2 of 3 operators have approved", twice),
+        ("no operator here", foreign),
+        ("another request", mixed),
+        ("this is no approval", vec!["iams_approval_x".into()]),
+        ("aren't so many", many),
+    ] {
+        let r = hand_in(&t, id, &admin, &approvals).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.json()["error"], "operators_required");
+        let said = r.json()["message"].as_str().unwrap().to_string();
+        assert!(said.contains(why), "{why}: {said}");
+    }
+    let path = format!("/approvals/{id}/approve");
+    let wrong = Some(json!({ "approval": good }));
+    let r = call(&t, Method::POST, &path, &admin, wrong).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(
+        decide(&t, id, "approve", &admin).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(user(&t, "bob").await.roles.is_empty());
+    assert!(
+        recorded(&t, "system.keeper_alarm").is_empty(),
+        "the server has checked it"
+    );
+
+    // Whoever has asked may hand it in.
+    inbox.take();
+    let r = hand_in(&t, id, &admin, &good).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let bob = user(&t, "bob").await;
+    assert_eq!((bob.roles.len(), bob.appointments.len()), (1, 1));
+    let made = recorded(&t, "system.administrator_approved");
+    assert_eq!(made.last().unwrap().details["username"], "bob");
+    assert_eq!(
+        recorded(&t, "access.administrator_added")
+            .last()
+            .unwrap()
+            .details["operators"],
+        "3"
+    );
+    let told: Vec<_> = inbox.take();
+    let told = format!("{told:?}");
+    assert!(told.contains("which 3 operators have approved"), "{told}");
+    // Bob can do what somebody from the help desk does.
+    let theirs = token(&t, "bob", "users").await;
+    let r = call(&t, Method::GET, "/users", &theirs, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hand_in(&t, id, &admin, &good).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "once: {}", r.body);
+
+    // A role that is about something else takes nobody.
+    let new = json!({"name": "reader", "permissions": []});
+    let r = call(&t, Method::POST, "/roles", &admin, Some(new)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let path = format!("/users/{}/roles", bob.id);
+    let body = json!({ "role": "reader" });
+    let r = call(&t, Method::POST, &path, &admin, Some(body)).await;
+    assert!(
+        r.status.is_success() && r.status != StatusCode::ACCEPTED,
+        "{}",
+        r.body
+    );
+}
+
+/// Whoever has the role without them can sign in, and gets nothing.
+#[tokio::test]
+async fn without_the_operators_a_role_is_only_a_name() {
+    let (t, _, five) = with_operators().await;
+    let helen = token(&t, "helen", "users").await;
+    for (method, path, body) in [
+        (Method::GET, "/users", None),
+        (Method::GET, "/approvals", None),
+        (Method::POST, "/users", Some(json!({"username": "eve"}))),
+    ] {
+        let r = call(&t, method, path, &helen, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.body);
+        assert_eq!(r.json()["error"], "operators_required", "{path}");
+    }
+    let found = recorded(&t, "access.administrator_not_approved");
+    assert_eq!(found[0].details["username"], "helen");
+    assert_eq!(found[0].details["roles"], "helpdesk");
+    assert!(recorded(&t, "system.keeper_alarm").is_empty());
+
+    // Hers is still the account of an administrator, or would be again at once.
+    let admin = token(&t, "admin", "users").await;
+    let path = |id: String| format!("/users/{id}/email");
+    let (of_helen, of_bob) = (
+        path(user_id(&t, "helen").await),
+        path(user_id(&t, "bob").await),
+    );
+    let email = json!({ "email": "new@acme.example" });
+    let r = call(&t, Method::PUT, &of_bob, &admin, Some(email)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let email = json!({ "email": "newer@acme.example" });
+    let r = call(&t, Method::PUT, &of_helen, &admin, Some(email)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let request = &r.json()["request"];
+    let text = request["for_operators"]["request"].as_str().unwrap();
+    let says = operators::describe(text, START, &TimeZone::UTC).unwrap();
+    let expected = "alerts for the administrator \"acme/helen\" go to \"newer@acme.example\"";
+    assert!(says.contains(expected), "{says}");
+    let id = request["id"].as_str().unwrap();
+    let r = hand_in(&t, id, &admin, &five.approve(&[1, 2, 3], text)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let helen = user(&t, "helen").await;
+    assert_eq!(helen.email.as_deref(), Some("newer@acme.example"));
+    assert!(
+        helen.appointments.is_empty(),
+        "that was about something else"
+    );
+}
+
+#[tokio::test]
+async fn whoever_is_invited_becomes_an_administrator_later() {
+    let (t, _, _) = with_operators().await;
+    let new = User::new(t.tenant, "new".into(), START);
+    let new = common::ask(&t.setup).change_user(None, Box::new(new), Proof::Setup);
+    let new = *new.unwrap();
+    t.store.create_user(new.clone()).await.unwrap();
+    let admin = token(&t, "admin", "roles").await;
+    let path = format!("/users/{}/roles", new.id);
+    let body = json!({ "role": "helpdesk" });
+    let r = call(&t, Method::POST, &path, &admin, Some(body)).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.json()["error"], "no_owner_yet");
+    assert!(recorded(&t, "system.keeper_alarm").is_empty());
+}
+
+/// Requests from before the settings were changed.
+#[tokio::test]
+async fn a_request_waits_for_those_whom_it_was_for() {
+    let (t, _) = site().await;
+    let five = Operators::new();
+    five.appoint(&t, "admin").await;
+    five.appoint(&t, "helen").await;
+    let admin = token(&t, "admin", "recovery").await;
+    let of_two = ask_for_reset(&t, "bob", &admin).await;
+    let mut config = t.state.provider.config.clone();
+    config.appointers = Some(five.appointers());
+    let t = restarted_as(&t, config.clone(), |s| s);
+    let admin = token(&t, "admin", "recovery").await;
+    // Bob is no administrator, so two of them are still enough for him.
+    let helen = token(&t, "helen", "recovery").await;
+    let nobody = Matter::Administrators(Vec::new());
+    let other = Appointing::new(ISSUER, START, None, nobody).text();
+    let r = hand_in(&t, &of_two, &helen, &five.approve(&[0], &other)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("no operators"), "{}", r.body);
+    let r = decide(&t, &of_two, "approve", &helen).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let mut asked = user(&t, "helen").await;
+    asked.mfa.totp = Some(TotpEnrollment {
+        sealed_secret: "seed".into(),
+        last_used_step: None,
+        enrolled_at: START,
+        counts_from: 0,
+    });
+    t.put_user(asked).await;
+    let id = ask_for_reset(&t, "helen", &admin).await;
+    let text = list(&t, &admin).await[0]["for_operators"]["request"].clone();
+    let approvals = five.approve(&[0, 1, 2], text.as_str().unwrap());
+    config.appointers = None;
+    let t = restarted_as(&t, config, |s| s);
+    let admin = token(&t, "admin", "recovery").await;
+    let r = hand_in(&t, &id, &admin, &approvals).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.json()["error"], "outdated");
 }

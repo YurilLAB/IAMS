@@ -29,6 +29,7 @@ use iams_crypto::{KeyRing, Secret, b64};
 use iams_mfa::TotpConfig;
 use serde::{Deserialize, Serialize};
 
+use authority::appointed::Appointers;
 use authority::{
     Authority, Checked, Leak, NewPassword, Proof, Refusal, Shown, Typed, Typing, Which,
 };
@@ -240,6 +241,8 @@ pub struct ProviderConfig {
     pub admin_requires_dpop: bool,
     /// Changes that open a door (see [`Opening`]) take two administrators.
     pub admin_requires_approval: bool,
+    /// Whose approval it takes to be an administrator, if it takes anybody's.
+    pub appointers: Option<Appointers>,
     /// Seconds for which administrators can make somebody an administrator.
     /// 0 is for good.
     pub admin_role_max: u64,
@@ -298,6 +301,7 @@ impl ProviderConfig {
             admin_requires_passkey: false,
             admin_requires_dpop: false,
             admin_requires_approval: false,
+            appointers: None,
             admin_role_max: 0,
             admin_same_network: SameNetwork::Always,
             localhost_codes: LocalhostCodes::default(),

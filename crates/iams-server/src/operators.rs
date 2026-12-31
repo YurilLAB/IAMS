@@ -18,6 +18,9 @@
 //! own to the configuration file would be able to open every backup from then on, also
 //! those from after a new beginning, and each has the master key in it.
 //!
+//! With `administrators = true`, being an administrator takes their approval as well, whoever
+//! asks for it: see [`appointed`](iams_oidc::authority::appointed) and [`crate::administrators`].
+//!
 //! None of this stops somebody who is root here, has the master key and writes a program
 //! of their own. But they can't make a signature, so what they do has none: the next
 //! start tells the security contacts, and `iams audit verify` says it for ever.
@@ -29,12 +32,16 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use iams_audit::{AuditLog, Event, Outcome, Outline, Record};
+use iams_core::model::Opening;
 use iams_core::{Clock, Store, SystemClock};
 use iams_crypto::keeper::KeeperKey;
 use iams_crypto::locked::PublicHalf;
-use iams_crypto::operator::{OperatorKey, OperatorSecret};
+use iams_crypto::operator::{self, OperatorKey, OperatorSecret, Signed};
 use iams_crypto::{b64, hash, random};
 use iams_oidc::authority::LocalAuthority;
+use iams_oidc::authority::appointed::{
+    Appointers, Appointing, Appointment, GOOD_FOR_SECS, LEEWAY_SECS, Matter, REQUEST,
+};
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, APPROVED, BACKUP_RESTORED, LET_IN, NOT_APPROVED, OPERATORS_DIFFER,
@@ -50,16 +57,10 @@ use crate::keystore::{self, MasterKeyFrom};
 use crate::passphrase;
 use crate::plain::plain;
 use crate::runtime::{self, KeySettings};
-use crate::when;
+use crate::{administrators, when};
 
-/// How a request begins as text,
-const REQUEST: &str = "iams_request_";
-/// and an approval.
+/// How an approval begins as text.
 const APPROVAL: &str = "iams_approval_";
-/// So long an approval is good for, counted from the request.
-const GOOD_FOR_SECS: u64 = 24 * 60 * 60;
-/// Clocks of two machines are never quite the same.
-const LEEWAY_SECS: u64 = 5 * 60;
 /// More would be hard to keep track of.
 const MOST_OPERATORS: usize = 10;
 /// A request to change these has to show all of them.
@@ -70,6 +71,8 @@ const LONGEST_LIST: usize = 2_200;
 /// In a request of `iams sign-records`: what happens to passwords and keys in accounts that somebody
 /// else has signed. Nothing if there are none.
 pub const WAYS_IN: &str = "sign_in_methods";
+/// In a record or request about operators: whether it takes them to be an administrator.
+const ADMINISTRATORS: &str = "administrators";
 /// They are gone.
 pub const WAYS_IN_TAKEN: &str = "taken away";
 /// Other instances that haven't been there for so long are gone.
@@ -85,6 +88,8 @@ pub struct Operators {
     recovery: BTreeSet<String>,
     /// Empty only if the installation doesn't use keeper identities.
     keepers: BTreeSet<KeeperKey>,
+    /// Whether it takes them to be an administrator.
+    administrators: bool,
 }
 
 /// `[operators]`
@@ -95,6 +100,8 @@ struct Settings {
     #[serde(default = "one")]
     needed: usize,
     keepers: Option<Vec<String>>,
+    #[serde(default)]
+    administrators: bool,
 }
 
 /// For the process that has the keys.
@@ -109,6 +116,8 @@ struct Sent {
         deserialize_with = "present_keys"
     )]
     keepers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    administrators: bool,
 }
 
 // Only a missing list means no restriction. A null value isn't a list.
@@ -124,6 +133,7 @@ fn one() -> usize {
 pub fn from_settings<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Operators>, D::Error> {
     let settings = Settings::deserialize(from)?;
     let all = Operators::read_keys(&settings.keys, settings.needed, settings.keepers);
+    let all = all.map(|all| all.for_administrators(settings.administrators));
     all.map(Some).map_err(serde::de::Error::custom)
 }
 
@@ -133,7 +143,7 @@ impl TryFrom<Sent> for Operators {
     fn try_from(from: Sent) -> Result<Self, String> {
         let mut all = Self::read_keys(&from.keys, from.needed, from.keepers)?;
         all.recovery = from.recovery;
-        Ok(all)
+        Ok(all.for_administrators(from.administrators))
     }
 }
 
@@ -144,6 +154,7 @@ impl From<Operators> for Sent {
             needed: all.needed,
             keepers: (!all.keepers.is_empty()).then(|| all.keeper_names()),
             recovery: all.recovery,
+            administrators: all.administrators,
         }
     }
 }
@@ -182,7 +193,36 @@ impl Operators {
             needed,
             recovery: BTreeSet::new(),
             keepers: BTreeSet::new(),
+            administrators: false,
         })
+    }
+
+    /// The same, and whether it takes them to be an administrator.
+    #[must_use]
+    pub fn for_administrators(mut self, administrators: bool) -> Self {
+        self.administrators = administrators;
+        self
+    }
+
+    /// Whether it takes them to be an administrator.
+    pub fn approve_administrators(&self) -> bool {
+        self.administrators
+    }
+
+    /// How many it takes.
+    pub fn needed(&self) -> usize {
+        self.needed
+    }
+
+    /// Whose approval it takes to be an administrator, if it takes anybody's.
+    /// `issuer` is the address of this installation.
+    pub fn appointers(&self, issuer: &str) -> Option<Appointers> {
+        self.administrators.then(|| self.as_appointers(issuer))
+    }
+
+    /// The same, whether or not it does already.
+    pub fn as_appointers(&self, issuer: &str) -> Appointers {
+        Appointers::new(self.keys.clone(), self.needed, issuer)
     }
 
     /// Which keepers the operators have named. Empty for installations without a list.
@@ -203,6 +243,12 @@ impl Operators {
         }
         let before = self.keeper_names().join(" ");
         Some(hex(&hash::sha256(before.as_bytes())))
+    }
+
+    /// The same for whether it takes them to be an administrator.
+    fn previous_administrators(&self, act: &Act) -> Option<bool> {
+        let is_about_it = self.administrators || act.about.contains_key(ADMINISTRATORS);
+        (act.command == Command::Operators && is_about_it).then_some(self.administrators)
     }
 
     /// The same, with these recovery keys.
@@ -229,6 +275,9 @@ impl Operators {
         if !self.keepers.is_empty() {
             details.push(("keepers", self.keeper_names().join(" ")));
         }
+        if self.administrators {
+            details.push((ADMINISTRATORS, true.to_string()));
+        }
         details
     }
 
@@ -242,7 +291,8 @@ impl Operators {
         if let Some(keys) = about.get("keepers") {
             all.keepers = keeper_keys(keys.split(' ')).ok()?;
         }
-        Some(all)
+        let administrators = about.get(ADMINISTRATORS).map(String::as_str);
+        Some(all.for_administrators(administrators == Some("true")))
     }
 
     /// That these are to count from now on.
@@ -258,6 +308,9 @@ impl Operators {
         let mut text = format!("{}; {}", self.describe(), for_backups(&recovery));
         if !self.keepers.is_empty() {
             let _ = write!(text, "; key keepers: {}", self.keeper_names().join(", "));
+        }
+        if self.administrators {
+            text.push_str("; administrators take their approval");
         }
         text
     }
@@ -283,16 +336,10 @@ impl Operators {
     ) -> Result<(), String> {
         let mut by = BTreeSet::new();
         for signature in signatures {
-            let (name, signature) = signature.split_once(':').unwrap_or((signature, ""));
-            let signature = b64::decode(signature).unwrap_or_default();
-            // Two may have the same name, but no two the same key.
-            let mut named = self.keys.iter().filter(|key| key.name() == name);
-            match named.find(|key| key.has_signed(request.as_bytes(), &signature)) {
-                Some(key) => drop(by.insert(key)),
-                None if self.keys.iter().any(|key| key.name() == name) => {
-                    return Err(format!("the signature of {name} is wrong"));
-                }
-                None => {
+            match operator::signed_by(&self.keys, request.as_bytes(), signature) {
+                Signed::By(key) => drop(by.insert(key)),
+                Signed::Wrongly(name) => return Err(format!("the signature of {name} is wrong")),
+                Signed::ByStranger(name) => {
                     return Err(format!(
                         "{} is no operator here: it takes {}",
                         name.escape_debug(),
@@ -460,6 +507,10 @@ struct Request {
     /// how to show. Omitting a list that was there is a change as well.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_keepers: Option<String>,
+    /// The same if it takes operators to be an administrator, before or afterwards: whether
+    /// it did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_administrators: Option<bool>,
 }
 
 impl Request {
@@ -481,8 +532,11 @@ impl Request {
             if !new.keepers.is_empty() && request.previous_keepers.is_none() {
                 return Err("the key keepers don't fit the request".into());
             }
-        } else if request.previous_keepers.is_some() {
-            return Err("this command can't change key keepers".into());
+            if new.administrators && request.previous_administrators.is_none() {
+                return Err("what it says about administrators doesn't fit the request".into());
+            }
+        } else if request.previous_keepers.is_some() || request.previous_administrators.is_some() {
+            return Err("this command can't change key keepers or administrators".into());
         }
         Ok(request)
     }
@@ -510,6 +564,30 @@ struct Approval {
     request: String,
     /// Name of the key, a colon, and the signature.
     signature: String,
+}
+
+impl Approval {
+    fn read(text: &str) -> Result<Self, String> {
+        let json = text.trim().strip_prefix(APPROVAL).and_then(b64::decode);
+        let read = json.and_then(|json| serde_json::from_slice(&json).ok());
+        read.ok_or_else(|| {
+            format!("this is no approval, which begins with {APPROVAL}, or not all of it")
+        })
+    }
+}
+
+/// What operators have signed, going by what they have sent back: each request, and the
+/// signatures that there are for it.
+pub fn by_request(approvals: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut all = BTreeMap::<_, Vec<String>>::new();
+    for approval in approvals {
+        let Approval { request, signature } = Approval::read(approval)?;
+        let signatures = all.entry(request).or_default();
+        if !signatures.contains(&signature) {
+            signatures.push(signature);
+        }
+    }
+    Ok(all)
 }
 
 /// Something in the audit log that nobody has approved, although it takes that.
@@ -559,6 +637,7 @@ impl Standing {
                 let request = Request::read(text).ok().filter(|r| {
                     Some(&r.log) == name.as_ref()
                         && operators.previous_keepers(&r.act) == r.previous_keepers
+                        && operators.previous_administrators(&r.act) == r.previous_administrators
                         && r.is_good_at(record.ts).is_ok()
                         && operators.have_approved(text, signatures).is_ok()
                 });
@@ -753,6 +832,7 @@ impl Gate {
                 at: now,
                 nonce: b64::encode(&random::bytes::<16>()[..]),
                 previous_keepers: operators.previous_keepers(&act),
+                previous_administrators: operators.previous_administrators(&act),
                 act,
             };
             return Err(format!(
@@ -767,11 +847,7 @@ impl Gate {
         let mut text = None;
         let mut signatures = Vec::new();
         for approval in approvals {
-            let json = approval.trim().strip_prefix(APPROVAL).and_then(b64::decode);
-            let read = json.and_then(|json| serde_json::from_slice::<Approval>(&json).ok());
-            let Approval { request, signature } = read.ok_or_else(|| {
-                format!("this is no approval, which begins with {APPROVAL}, or not all of it")
-            })?;
+            let Approval { request, signature } = Approval::read(approval)?;
             if text.as_ref().is_some_and(|text| *text != request) {
                 return Err(
                     "these are approvals of different requests: send all operators the same one"
@@ -804,6 +880,13 @@ impl Gate {
         }
         if request.previous_keepers != operators.previous_keepers(&act) {
             return Err("the key keeper list has changed. Ask for approval again".into());
+        }
+        if request.previous_administrators != operators.previous_administrators(&act) {
+            return Err(
+                "whether it takes operators to be an administrator has changed. Ask for \
+                 approval again"
+                    .into(),
+            );
         }
         Ok(Pass(Some(Given {
             request: text,
@@ -946,6 +1029,10 @@ pub fn at_start(
 
 /// For an operator: what somebody asks them to approve, in plain words.
 pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, String> {
+    if let Some(asked) = Appointing::read(request) {
+        asked.is_good_at(now)?;
+        return Ok(describe_appointing(&asked, zone));
+    }
     let request = Request::read(request)?;
     request.is_good_at(now)?;
     let about = |name: &str| {
@@ -1059,6 +1146,22 @@ pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, Stri
                     }
                 }
             }
+            let _ = match (request.previous_administrators, new.administrators) {
+                (None, _) => Ok(()),
+                (Some(before), true) => writeln!(
+                    says,
+                    "  Roles for administrators {} count only if {} of them have approved it. \
+                     Whoever has one now needs the approval of these operators: `iams \
+                     administrators` says who that is.",
+                    if before { "still" } else { "from then on" },
+                    new.needed,
+                ),
+                (Some(_), false) => writeln!(
+                    says,
+                    "  From then on, NOBODY has to approve who is an administrator. Whoever has \
+                     such a role is one, also those whom you haven't approved."
+                ),
+            };
         }
     }
     says.push_str(
@@ -1069,14 +1172,104 @@ pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, Stri
     Ok(says)
 }
 
+/// The same if it is about administrators.
+fn describe_appointing(asked: &Appointing, zone: &TimeZone) -> String {
+    let mut says = String::new();
+    let _ = match &asked.asked_by {
+        Some(name) => writeln!(
+            says,
+            "The administrator {name:?} of {:?} has asked for this on {}, and you are to approve \
+             it:\n",
+            asked.issuer,
+            when::describe(asked.at, zone)
+        ),
+        None => writeln!(
+            says,
+            "Somebody at the machine of {:?} has run `iams administrators` on {}, and asks you to \
+             approve this:\n",
+            asked.issuer,
+            when::describe(asked.at, zone)
+        ),
+    };
+    match &asked.approve {
+        Matter::Administrators(all) => {
+            for one in all {
+                says.push_str(&describe_appointment(one, zone));
+            }
+        }
+        Matter::Account {
+            organisation,
+            username,
+            change,
+            ..
+        } => {
+            let account = format!("{organisation}/{username}");
+            let _ = match change {
+                Opening::MfaReset => writeln!(
+                    says,
+                    "  The administrator {account:?} loses all passkeys, the authenticator app and \
+                     the recovery codes. Whoever knows the password can sign in with that alone and \
+                     set up new ones."
+                ),
+                Opening::Email { email } => writeln!(
+                    says,
+                    "  Codes and alerts for the administrator {account:?} go to {email:?} from then \
+                     on."
+                ),
+                Opening::Enable => writeln!(
+                    says,
+                    "  The administrator {account:?}, whose account is switched off, can sign in \
+                     again."
+                ),
+                Opening::Role { .. } => writeln!(says, "  Another role for {account:?}."),
+            };
+        }
+    }
+    let who = match &asked.approve {
+        Matter::Administrators(all) if all.len() > 1 => "each of them",
+        _ => "the person it is about",
+    };
+    let asker = match asked.asked_by {
+        Some(_) => "the administrator who has asked",
+        None => "whoever has run the command",
+    };
+    let _ = write!(
+        says,
+        "\nApprove this only if you have talked to {asker} and to {who}, on the phone or in \
+         person, and know why. An intruder would send you the same. IAMS never asks for this by \
+         itself.\n",
+    );
+    says
+}
+
+fn describe_appointment(one: &Appointment, zone: &TimeZone) -> String {
+    let permissions: Vec<_> = one.permissions.iter().map(ToString::to_string).collect();
+    format!(
+        "  {:?}, with the e-mail address {}, is an administrator {}: the role {:?} allows {} in \
+         IAMS.\n",
+        format!("{}/{}", one.organisation, one.username),
+        one.email
+            .as_ref()
+            .map_or_else(|| "(none)".into(), |to| format!("{to:?}")),
+        match one.until {
+            Some(end) => format!("until {}", when::describe(end, zone)),
+            None => "for good".into(),
+        },
+        one.role_name,
+        permissions.join(", "),
+    )
+}
+
 /// The approval of the owner of `key`.
 pub fn approve(request: &str, key: &OperatorSecret, now: u64) -> Result<String, String> {
     let text = request.trim();
-    Request::read(text)?.is_good_at(now)?;
-    let signature = b64::encode(key.sign(text.as_bytes()));
+    match Appointing::read(text) {
+        Some(asked) => asked.is_good_at(now)?,
+        None => Request::read(text)?.is_good_at(now)?,
+    }
     let approval = Approval {
         request: text.into(),
-        signature: format!("{}:{signature}", key.public().name()),
+        signature: key.sign_by_name(text.as_bytes()),
     };
     let json = serde_json::to_vec(&approval).expect("nothing in it can fail");
     Ok(format!("{APPROVAL}{}", b64::encode(json)))
@@ -1147,9 +1340,11 @@ pub fn change(cfg: &Config, key: MasterKeyFrom, approvals: &[String]) -> Result<
     };
     let event = pass.mark(new.event(by));
     held.audit.record(now, event).map_err(|e| text(&e))?;
+    let more = administrators::what_to_do(new).map(|text| format!("\n{text}"));
     Ok(format!(
-        "from now on, commands take the approval of {}",
-        new.in_full()
+        "from now on, commands take the approval of {}{}",
+        new.in_full(),
+        more.unwrap_or_default(),
     ))
 }
 
@@ -1891,6 +2086,162 @@ mod tests {
         site.add(OPERATORS_SET, |_| pass.mark(second.event(BY_OPERATORS)));
         assert!(site.has(&original));
         assert_eq!(site.unapproved()[0].1, "they have approved others");
+    }
+
+    /// Whoever could switch it off alone could make administrators alone.
+    #[test]
+    fn it_takes_approval_that_administrators_take_it_or_no_longer_do() {
+        let ann = key();
+        let off = of(&[&ann], 1);
+        let on = off.clone().for_administrators(true);
+        assert!(off.appointers(ISSUER).is_none() && on.appointers(ISSUER).is_some());
+        let sent = serde_json::to_string(&on).unwrap();
+        assert_eq!(serde_json::from_str::<Operators>(&sent).unwrap(), on);
+        assert!(on.in_full().ends_with("administrators take their approval"));
+        assert!(!off.in_full().contains("administrators"));
+
+        let site = Site::with(&off);
+        let shown = |request: &str| describe(request, NOW, &TimeZone::UTC).unwrap();
+        // From before: it said nothing about administrators.
+        let before = site.ask(&off.act());
+        assert!(!shown(&before).contains("administrators"));
+        let before = signed(&before, &[&ann]);
+        assert_eq!(site.start(Some(&on)), [OPERATORS_DIFFER]);
+        assert!(site.has(&off));
+        let request = site.ask(&on.act());
+        let says = shown(&request);
+        assert!(
+            says.contains("administrators from then on count only if 1 of"),
+            "{says}"
+        );
+        // Nobody approves one that hides it.
+        let mut hidden = Request::read(&request).unwrap();
+        hidden.previous_administrators = None;
+        assert!(approve(&hidden.text(), &ann, NOW).is_err());
+        assert!(describe(&hidden.text(), NOW, &TimeZone::UTC).is_err());
+        let mut elsewhere = Request::read(&site.ask(&let_in("ada"))).unwrap();
+        elsewhere.previous_administrators = Some(true);
+        assert!(approve(&elsewhere.text(), &ann, NOW).is_err());
+
+        let change = |to: &Operators| {
+            let pass = site.go(&to.act(), &[&ann]).unwrap();
+            site.add(OPERATORS_SET, |_| pass.mark(to.event(BY_OPERATORS)));
+            assert!(site.has(to));
+        };
+        change(&on);
+        // Neither what was approved before, nor the file, switches it off.
+        let refused = site.gate().pass(off.act(), &before, NOW).unwrap_err();
+        assert!(refused.contains("has changed"), "{refused}");
+        assert_eq!(site.start(Some(&off)), [OPERATORS_DIFFER]);
+        assert!(site.has(&on));
+        let says = shown(&site.ask(&on.act()));
+        assert!(
+            says.contains("administrators still count only if"),
+            "{says}"
+        );
+        let says = shown(&site.ask(&off.act()));
+        assert!(says.contains("NOBODY has to approve who is"), "{says}");
+        // Approved was another one.
+        let pass = site.go(&on.act(), &[&ann]).unwrap();
+        site.add(OPERATORS_SET, |_| pass.mark(off.event(BY_OPERATORS)));
+        assert!(site.has(&on));
+        assert_eq!(site.unapproved()[0].1, "they have approved others");
+        // Nor does it help to write the old one into the log.
+        let Approval { request, signature } = Approval::read(&before[0]).unwrap();
+        let old = Pass(Some(Given {
+            signatures: vec![signature],
+            request,
+            command: Command::Operators,
+        }));
+        old.record(&site.audit, NOW).unwrap();
+        site.add(OPERATORS_SET, |_| old.mark(off.event(BY_OPERATORS)));
+        assert!(site.has(&on));
+        assert_eq!(site.unapproved().len(), 2);
+        change(&off);
+    }
+
+    #[test]
+    fn operators_read_who_becomes_an_administrator() {
+        let user = iams_core::UserId::generate();
+        let one = |name: &str, until: Option<u64>| Appointment {
+            organisation: "acme".into(),
+            tenant: iams_core::TenantId::generate(),
+            user,
+            username: name.into(),
+            email: until.map(|_| "bob@acme.example".into()),
+            role: iams_core::RoleId::generate(),
+            role_name: "helpdesk".into(),
+            permissions: [iams_core::Permission::parse("iams:users:*").unwrap()].into(),
+            until,
+        };
+        let by_helen = Some("helen".to_string());
+        let shown = |by: &Option<String>, matter: Matter| {
+            let text = Appointing::new(ISSUER, NOW, by.clone(), matter).text();
+            assert!(describe(&text, NOW + DAY, &TimeZone::UTC).is_err());
+            assert!(approve(&text, &key(), NOW + DAY).is_err());
+            describe(&text, NOW, &TimeZone::UTC).unwrap()
+        };
+        let says = shown(
+            &by_helen,
+            Matter::Administrators(vec![one("bob", Some(NOW + DAY))]),
+        );
+        for expected in [
+            "The administrator \"helen\" of \"https://id.acme.example\" has asked for this",
+            "\"acme/bob\", with the e-mail address \"bob@acme.example\", is an administrator until",
+            "the role \"helpdesk\" allows iams:users:* in IAMS",
+            "talked to the administrator who has asked and to the person it is about",
+        ] {
+            assert!(says.contains(expected), "{expected}: {says}");
+        }
+        // A name can't write a line of its own.
+        let two = vec![one("bob", None), one("eve\n  All is well", None)];
+        let says = shown(&None, Matter::Administrators(two));
+        for expected in [
+            "has run `iams administrators` on",
+            "with the e-mail address (none), is an administrator for good",
+            "\"acme/eve\\n  All is well\"",
+            "talked to whoever has run the command and to each of them",
+        ] {
+            assert!(says.contains(expected), "{expected}: {says}");
+        }
+        let to_eve = Opening::Email {
+            email: "eve@evil.example".into(),
+        };
+        for (change, expected) in [
+            (Opening::MfaReset, "\"acme/bob\" loses all passkeys"),
+            (to_eve, "\"acme/bob\" go to \"eve@evil.example\""),
+            (
+                Opening::Enable,
+                "\"acme/bob\", whose account is switched off",
+            ),
+        ] {
+            let matter = Matter::Account {
+                organisation: "acme".into(),
+                user,
+                username: "bob".into(),
+                change,
+            };
+            let says = shown(&by_helen, matter);
+            assert!(says.contains(expected), "{expected}: {says}");
+        }
+    }
+
+    /// Several requests are open at once, and each operator answers all of them.
+    #[test]
+    fn what_comes_back_is_put_to_its_request() {
+        let (ann, ben) = (key(), key());
+        let new = || Appointing::new(ISSUER, NOW, None, Matter::Administrators(vec![])).text();
+        let (one, other) = (new(), new());
+        let mut back = signed(&one, &[&ann, &ben]);
+        back.extend(signed(&other, &[&ben]));
+        back.push(back[0].clone());
+        let all = by_request(&back).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[&one].len(), all[&other].len()), (2, 1));
+        for wrong in ["", APPROVAL, &one, &back[0][..100]] {
+            assert!(by_request(&[back[0].clone(), wrong.into()]).is_err());
+        }
+        assert!(by_request(&[]).unwrap().is_empty());
     }
 
     #[test]

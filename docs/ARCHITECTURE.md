@@ -1189,6 +1189,43 @@ be remembered for that.
 In the store, a request is also there in the clear (`ChangeRequest`), for the list.
 That part decides nothing.
 
+## Administrators whom operators approve
+
+```text
+administrator ─► POST /users/{id}/roles ─► authority: sealed request, with a text for the operators ─► store
+three operators, each on their own computer ─► read the text, sign it
+administrator ─► POST /approvals/{id}/approve + signatures ─► authority: enough of them? ─► signed account, which keeps them
+every use of the role ─► authority: signatures in the account ─► good for this account, role, power and end?
+```
+
+With `operators.administrators`, being an administrator isn't something that the master key can say. The text
+(`Appointing`, in `authority/appointed.rs`) has the issuer, the organisation, the IDs and names of the account and the
+role, its permissions in IAMS, the end, the time and a random number. The signatures are over the text, and both go into the
+account together (`User::appointments`), under the signature of the record. `Appointers::who_approved` asks four
+questions about them, with nothing but the public keys from the audit log:
+
+- **Is it this account, with this role?** By ID, so another name or address doesn't matter.
+- **Is it here?** The text has the `issuer`. A copy of the installation has the same IDs.
+- **Is it no more than they have approved?** Every permission in IAMS that the role has *now* has to be covered by one of
+  those in the text, and the role must not end later. A role that was made more powerful since then counts for nothing until they
+  have approved it again; one with less still counts.
+- **Is it newer than the last time that the role was taken away?** The key keeper knows that from the audit log, also of
+  other instances. So an approval can't be put back.
+
+`check_caller` takes every role away for which that isn't so (`with_what_counts`) before it looks at anything else, and the
+server does the same with what it has, for better messages. `takes_operators` says which changes need them, and
+`Proof::Token` alone is refused for those. The server never decides which text belongs to a change: the authority writes it
+and seals it with the request, and looks it up there when the signatures arrive.
+
+`Matter` keeps the two kinds of text apart, and neither can be read as a request of a command (`Request`), nor the other way
+round: both refuse fields that they don't know. An approval for resetting a second factor says nothing about roles.
+
+`iams administrators` puts approvals into accounts that have the role already (`LocalAuthority::appoint`). It works before a
+server is there, and it can't give anybody a role. Each approval is in the audit log as `system.administrator_approved`,
+with the text and the signatures, so that anybody can check them who has the public keys. The names of organisations aren't
+signed, and people go by them. So the key keeper remembers which ID each name had
+(`name_organisation`), as it does for their policies.
+
 ## Roles that end
 
 `User::role_ends` says when some of the `roles` end. It is part of what the key keeper signs, and

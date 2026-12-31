@@ -1,7 +1,7 @@
 //! The authority itself. It runs in the key keeper, or in the server where
 //! there is none.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -17,7 +17,7 @@ use iams_core::password::{PasswordHasher, Sealed};
 use iams_core::permission::builtin;
 use iams_core::policy::{PasswordPolicy, PasswordProblem};
 use iams_core::store::RecordKind;
-use iams_core::{Clock, Contents, Permission, RoleId, UserId, rbac, validate};
+use iams_core::{Clock, Contents, Permission, RoleId, TenantId, UserId, rbac, validate};
 use iams_crypto::client_key::{self, ClientKey};
 use iams_crypto::dpop::{self, DpopError};
 use iams_crypto::issued::Kind;
@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use super::aftermath;
 use super::alarms::{Alarm, Alarms, HoldRules, LONGEST_HOLD_SECS};
+use super::appointed::Appointers;
 use super::compared::{FINGERPRINT, NAME, UNMARKED};
 use super::configured::Configured;
 use super::decoy::{Decoys, Place};
@@ -82,6 +83,7 @@ use crate::{
 };
 use iams_crypto::keeper::{KeeperKey, KeeperSecret};
 
+mod appointing;
 mod external;
 mod sessions;
 
@@ -136,6 +138,11 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// The address of the installation.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
     /// The part of `config` that matters here. `recheck` says whether there is
     /// a list of leaked passwords, `admin_changes` how many changes the server
     /// lets an administrator make in an hour.
@@ -357,6 +364,9 @@ struct Asked {
     /// The same for the account of whoever asked.
     by_serial: u64,
     at: u64,
+    /// What operators get to see, if it takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_operators: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -808,6 +818,10 @@ pub struct LocalAuthority {
     heard_at: Mutex<Option<u64>>,
     /// See [`Self::with_operators`].
     has_operators: bool,
+    /// See [`Self::with_appointers`].
+    appointers: Option<Appointers>,
+    /// What organisations are called.
+    organisations: Mutex<HashMap<TenantId, String>>,
     /// Backups that a command makes.
     noted: Mutex<Noted>,
     /// Whether the security contacts have got mail, and when.
@@ -886,6 +900,8 @@ impl LocalAuthority {
             is_alone: false,
             heard_at: Mutex::default(),
             has_operators: false,
+            appointers: None,
+            organisations: Mutex::default(),
             noted: Mutex::default(),
             mailed_at: OnceLock::new(),
             collector: None,
@@ -3580,7 +3596,7 @@ impl LocalAuthority {
             self.genuine_role(role)?;
         }
         let caller = Caller {
-            user,
+            user: self.with_what_counts(user, &caller.roles),
             ..caller.clone()
         };
         Ok((caller, claims))
@@ -3933,6 +3949,9 @@ impl LocalAuthority {
                 self.check_possession(caller, claims, &about, &said)?;
                 let may = self.may_administrate(user, changes, caller, claims);
                 self.unless_over(proof, may)?;
+                if self.takes_operators(user, changes, caller)? {
+                    return Err(Refusal::forbidden("do without the operators"));
+                }
                 if self.rules.read().admin_requires_approval
                     && changes.iter().any(Change::opens_a_door)
                 {
@@ -3944,6 +3963,7 @@ impl LocalAuthority {
                 request,
                 asked_by,
                 approved_by: caller,
+                signatures,
             } => {
                 let (caller, claims) = &self.check_caller(caller)?;
                 let request: Asked = self
@@ -3954,9 +3974,8 @@ impl LocalAuthority {
                 self.check_possession(caller, claims, &About::Approval(&request.id), &said)?;
                 let may = self.may_administrate(user, changes, caller, claims);
                 self.unless_over(proof, may)?;
-                if request.by == claims.sub {
-                    return Err(Refusal::forbidden("have only one administrator"));
-                }
+                let needs = self.takes_operators(user, changes, caller)?;
+                self.is_approved(&request, signatures, needs, request.by == claims.sub)?;
                 self.check_request(&request, asked_by, user, after, changes)?;
                 Ok(By::administrator(claims.sub))
             }
@@ -4172,6 +4191,7 @@ impl LocalAuthority {
         let mut asked_by = None;
         let mut takes_away = false;
         let mut about_admin = None;
+        let mut approval = None;
         let made_from = before.clone();
         let (by, what) = if let Some(shown) = before {
             // Saving it may have failed the last time, and the server makes the
@@ -4186,6 +4206,7 @@ impl LocalAuthority {
                 *after = self.without_session(&before, session)?;
             }
             after.card = before.card.clone();
+            after.appointments.clone_from(&before.appointments);
             records::set_times(&before, &mut after, now, 0);
             let changes = records::changes(&before, &after, now).map_err(Refusal::forbidden)?;
             if is_behind && matches!(proof, Proof::Provisioning { .. }) {
@@ -4208,6 +4229,8 @@ impl LocalAuthority {
                 }
                 _ => no,
             })?;
+            approval = self.approval_of(&proof);
+            after.appointments = Self::appointments(&before, &after, approval.as_ref());
             if changes.contains(&Change::Password) && !matches!(proof, Proof::Setup) {
                 // Whoever knew the old one is there. What was tried before says nothing
                 // about them any more, and the server has lifted the lockout.
@@ -4297,6 +4320,9 @@ impl LocalAuthority {
         if let Some(previous) = &mut after.previous_password {
             self.seal_hash(&context, &mut previous.hash, is_setup)?;
         }
+        if let Some((approved, _)) = &approval {
+            self.record_approval(approved, &by, &after)?;
+        }
         self.sign_user(&mut after)?;
         self.log_change_for(by, asked_by, &*after, &what)?;
         if let Some(event) = about_admin {
@@ -4365,7 +4391,17 @@ impl LocalAuthority {
             None => event,
         };
         Some(match proof {
-            Proof::Approval { asked_by, .. } => event.detail("asked_by", &asked_by.username),
+            Proof::Approval {
+                asked_by,
+                signatures,
+                ..
+            } => {
+                let event = event.detail("asked_by", &asked_by.username);
+                match signatures.len() {
+                    0 => event,
+                    many => event.detail("operators", many),
+                }
+            }
             _ => event,
         })
     }
@@ -4576,6 +4612,10 @@ impl LocalAuthority {
         let may = self.may_administrate(&user, &changes, &caller, &claims);
         self.unless_over(&proof, may)?;
         self.look_out_for_decoys(&user, &claims.sub.to_string())?;
+        let for_operators = match self.takes_operators(&user, &changes, &caller)? {
+            true => Some(self.ask_operators(&user, &after, &change, &caller)?),
+            false => None,
+        };
         let asked = Asked {
             id: b64::encode(*random::bytes::<16>()),
             user: user.id,
@@ -4584,6 +4624,7 @@ impl LocalAuthority {
             by: claims.sub,
             by_serial: caller.user.card.serial,
             at: now,
+            for_operators,
         };
         Ok(ChangeRequest {
             id: asked.id.clone(),
@@ -4595,6 +4636,7 @@ impl LocalAuthority {
             expires_at: now + APPROVAL_TTL_SECS,
             serials: (asked.serial, asked.by_serial),
             sealed: self.seal(APPROVAL, &asked),
+            for_operators: asked.for_operators,
         })
     }
 
@@ -4831,21 +4873,8 @@ impl LocalAuthority {
         again: bool,
     ) -> Result<(), Refusal> {
         self.is_starting()?;
-        // Nobody signs the names of organisations. Whoever can write to the store could
-        // have two of them change places, and their rules with them.
-        let (name, id) = (
-            format!("policies of {organisation}"),
-            policy.tenant.to_string(),
-        );
-        let mut configured = self.configured.lock();
-        if !again && configured.last_of(&name).is_some_and(|before| before != id) {
-            return Err(Refusal::Failed(format!(
-                "{organisation} is another organisation in the store than when its policies \
-                 were read before; if that is right, run `iams sign-records --accept`"
-            )));
-        }
-        let noted = configured.note(&name, &id);
-        noted.map_err(|e| Refusal::Failed(e.to_string()))?;
+        // Their rules would change places with them.
+        self.is_the_same("policies", &organisation, policy.tenant, again)?;
         self.policies.lock().add(policy)
     }
 

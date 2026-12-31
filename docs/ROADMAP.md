@@ -97,6 +97,8 @@ property ships with a test proving it.
   instance that has had an alarm can take itself out of service.
 - **v0.3, operators**: commands that give power away take the signature of people on other computers, and so do new
   recovery keys and whatever the configuration file adds. If somebody gets around that, it shows.
+- **v0.3, three of five people say who is an administrator**, if you like: with keys on computers of their own, so
+  that somebody who has every key on the servers can't make one.
 - **v0.3, a stolen master key gives itself away**: whatever IAMS makes has a mark that takes a key from the memory of a running
   instance. Accounts, tokens and links that were made with a copy of the keys count for nothing, and are an alarm.
 - **v0.3, a filter in front of the porter**, if you like: a process without keys and settings that lets only

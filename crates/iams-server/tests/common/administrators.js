@@ -2,8 +2,9 @@
 // enough of a page for `page.js`. Everything it sends is genuine, so the key keeper says
 // whether what the page signs is what it asks for.
 "use strict";
-const { console: address, issuer, password } = JSON.parse(require("fs").readFileSync(0));
+const { console: address, issuer, password, operators } = JSON.parse(require("fs").readFileSync(0));
 const { webcrypto } = require("crypto");
+const { execFileSync } = require("child_process");
 
 class Element {
   constructor(tag) {
@@ -70,8 +71,9 @@ class Element {
     const root = (e) => (e.parent ? root(e.parent) : e);
     return root(this).all("label").filter((l) => l.attributes.for === this.id);
   }
-  querySelector() {
-    return this.all("h1")[0] || this.all("h2")[0];
+  querySelector(tags) {
+    const each = tags.split(",").map((tag) => this.all(tag.trim())[0]);
+    return each.find(Boolean);
   }
   querySelectorAll(tag) {
     return this.all(tag);
@@ -269,7 +271,58 @@ class Administrator {
   }
 }
 
+/** Helen makes an administrator of Alice, which takes people with keys of their own. */
+async function withOperators() {
+  const helen = new Administrator("helen");
+  await helen.load(address + "/acme");
+  await helen.go("#/people");
+  const page = helen.main.textContent;
+  if (!operators.approved) {
+    // She has the role, and nothing else.
+    if (page.includes("alice") || !page.includes("operators haven't approved")) throw new Error(page);
+    return { page };
+  }
+  const alice = helen.main.all("a").find((a) => a.textContent.includes("alice")).attributes.href;
+  const role = { role: "iam-admin", hours: "8" };
+  const said = await helen.deed(alice + "/role", role, "3 of the operators (");
+  if (!said.includes("iams operator approve")) throw new Error(said);
+  const asked = helen.main.all("output")[0].textContent;
+  await helen.go("#/requests");
+  const part = helen.main.all("section").find((s) => s.all("h2", "Roles").length);
+  if (part.all("button", "Approve").length) throw new Error("an administrator can approve it");
+  const text = part.all("output")[0].textContent;
+  if (text !== asked || !part.textContent.includes("alice")) throw new Error(part.textContent);
+
+  // Each of them on a computer of their own.
+  const approve = (key) => {
+    const input = text + "\nyes\n";
+    return execFileSync(operators.program, ["operator", "approve", "--key", key], { input, stdio: "pipe" });
+  };
+  const all = operators.keys.map((key) => "Here it is:\n " + approve(key).toString() + "\nBye");
+  const handIn = async (sent) => {
+    part.all("textarea")[0].value = sent.join("\n");
+    part.all("button", "Hand in")[0].dispatch("click");
+    const done = () => part.all("button", "Hand in").every((b) => !b.disabled);
+    await until("answer", done);
+    return part.textContent;
+  };
+  for (const [sent, expected] of [
+    [[], "0 of 3 operators"],
+    [["nothing of the kind"], "0 of 3 operators"],
+    [all.slice(0, 2), "2 of 3 operators"],
+    [all.slice(0, 3), "Approved, and done."],
+  ]) {
+    const says = await handIn(sent);
+    if (!says.includes(expected)) throw new Error(says);
+  }
+  return { request: text };
+}
+
 (async () => {
+  if (operators) {
+    console.log(JSON.stringify(await withOperators()));
+    process.exit(0);
+  }
   const helen = new Administrator("helen");
   const greg = new Administrator("greg");
   await helen.load(address + "/acme");

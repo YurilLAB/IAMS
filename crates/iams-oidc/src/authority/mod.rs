@@ -31,7 +31,7 @@ use iams_core::breached::Near;
 use iams_core::model::{ChangeRequest, KnownDevice, LastUse, OAuthClient, Opening, Role, User};
 use iams_core::policy::PasswordProblem;
 use iams_core::store::RecordKind;
-use iams_core::{Contents, UserId};
+use iams_core::{Contents, TenantId, UserId};
 use iams_crypto::Secret;
 use iams_crypto::dpop::{self, DpopError};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ use crate::seen::Full;
 
 pub mod aftermath;
 mod alarms;
+pub mod appointed;
 mod browsers;
 pub mod compared;
 mod configured;
@@ -247,8 +248,10 @@ pub enum Proof {
         request: String,
         /// Who asked.
         asked_by: Box<User>,
-        /// Who approves.
+        /// Who approves. If operators have to, whoever hands in what they have signed.
         approved_by: Box<Caller>,
+        /// Of the operators, if it takes them: see [`appointed`].
+        signatures: Vec<String>,
     },
     /// The link from an alert, and a ticket for the password if there is one.
     Link {
@@ -905,6 +908,14 @@ questions! {
     /// Only while nobody can reach the server yet. `again` if it may be another
     /// organisation than the last one of that name.
     AddPolicy = add_policy(policy: Policy, organisation: String, again: bool) -> ();
+
+    /// What the organisation with this ID is called, for operators, who have to know which
+    /// one it is. The rest as with [`Ask::AddPolicy`].
+    NameOrganisation = name_organisation(
+        tenant: TenantId,
+        organisation: String,
+        again: bool,
+    ) -> ();
 
     /// Which of them does this token belong to, if it is good at that address?
     SourceOf = source_of(token: String, from: Option<String>) -> Option<Source>;
