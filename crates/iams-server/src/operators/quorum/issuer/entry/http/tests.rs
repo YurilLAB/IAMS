@@ -127,6 +127,8 @@ async fn discovery_and_key_release_are_public_only_while_the_profile_is_live() {
         get_json(&expired, path, StatusCode::SERVICE_UNAVAILABLE).await;
     }
     worker.abort();
+    // The last answer is good for a second.
+    tokio::time::sleep(std::time::Duration::from_millis(1_050)).await;
     get_json(&router, "/readyz", StatusCode::SERVICE_UNAVAILABLE).await;
     iams_core::conformance::observed("issuer-http");
 }

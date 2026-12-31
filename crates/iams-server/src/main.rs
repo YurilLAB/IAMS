@@ -53,7 +53,7 @@ use iams_server::plain::plain;
 use iams_server::runtime::{Found, Held, StartupError};
 use iams_server::sending::{self, Way};
 use iams_server::{
-    admin_router, administrators, collector, files, find, keystore, router, runtime, stock,
+    admin_router, administrators, collector, files, find, keystore, ready, router, runtime, stock,
     takeback,
 };
 use jiff::tz::TimeZone;
@@ -2609,9 +2609,23 @@ async fn run_server(
             let _ = stopped.wait_for(|s| *s).await;
         })
     };
+    let looking = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(ready::LOOKS_EVERY);
+        loop {
+            tick.tick().await;
+            looking.ready.look(&looking.provider).await;
+        }
+    });
     let leaving = state.clone();
+    let leaves_after = Duration::from_secs(cfg.server.leave_secs);
     tokio::spawn(async move {
         asked_to_stop.await;
+        leaving.ready.leave();
+        if !leaves_after.is_zero() {
+            tracing::info!(seconds = leaves_after.as_secs(), "asked to stop, soon");
+            tokio::time::sleep(leaves_after).await;
+        }
         tracing::info!("shutting down");
         #[cfg(target_os = "linux")]
         iams_server::pulse::ends_within(ENDS_WITHIN, "the server");

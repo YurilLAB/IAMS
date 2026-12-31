@@ -210,8 +210,9 @@ async fn old_answers_do_not_stay_in_memory() {
     h.p.purge_expired().await.unwrap();
     assert!(held().contains("accounts: 1"), "{}", held());
     h.clock.advance(DAY);
-    // The authorization code of that sign-in has expired as well.
-    assert_eq!(h.p.purge_expired().await.unwrap(), 1);
+    // The authorization code of that sign-in has expired as well, and nobody has to remember
+    // any longer that its page was used.
+    assert_eq!(h.p.purge_expired().await.unwrap(), 2);
     assert!(held().contains("accounts: 0"), "{}", held());
 }
 

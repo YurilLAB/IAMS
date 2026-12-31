@@ -2340,6 +2340,10 @@ impl LocalAuthority {
         Ok(self.audit.tally())
     }
 
+    pub(super) fn can_record(&self) -> Result<bool, Refusal> {
+        Ok(self.audit.can_record(self.now()))
+    }
+
     pub(super) fn notices(&self) -> Result<Vec<iams_audit::Bundle>, Refusal> {
         self.remind();
         self.look_for_made_up_marks();

@@ -54,7 +54,7 @@ use iams_oidc::defence::{
     LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN,
     OPERATORS_DIFFER, OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE,
     RECORDS_UNCLEAR, RESTARTED, RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
+    SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, UNRECORDED,
 };
 use rustix::io::Errno;
 use rustix::net::{
@@ -108,7 +108,7 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 51] = [
+const NOT_FOR_THE_SERVER: [&str; 52] = [
     ACCOUNT_ENABLED,
     ADMINISTRATOR_APPROVED,
     "system.stop",
@@ -132,6 +132,7 @@ const NOT_FOR_THE_SERVER: [&str; 51] = [
     SETTINGS_CHANGED,
     LONG_SILENCE,
     RESTARTED,
+    UNRECORDED,
     MASTER_KEY_REPLACED,
     RECORDS_FORGED,
     RECORDS_FOUND,
@@ -1675,6 +1676,7 @@ mod tests {
             "system.store_accepted",
             "system.store_older",
             "system.taken_back",
+            "system.unrecorded",
         ];
         let is_tried = |action: &&str| nobody_elses.contains(action);
         assert!(NOT_FOR_THE_SERVER.iter().all(is_tried));

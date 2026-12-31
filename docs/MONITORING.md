@@ -24,7 +24,7 @@ send. The numbers would tell attackers whether they have been noticed. On `127.0
 The token is sent as it is, so keep this address inside your own network.
 
 [deploy/prometheus-rules.yml](../deploy/prometheus-rules.yml) has alarms for the server or its store not
-answering, an attack, somebody using a decoy or a stolen token, an alarm that nobody has looked
+answering, an audit log that can't be written, [a crash or a mistake in IAMS](OUTAGES.md), more requests than it can answer, an attack, somebody using a decoy or a stolen token, an alarm that nobody has looked
 into, a new administrator, mail that doesn't go out, an instance that the others don't hear any more, an audit log that doesn't get to its
 collector, and **an audit log with fewer records than before**. To use it, call the job
 `iams`.
@@ -36,7 +36,9 @@ collector, and **an audit log with fewer records than before**. To use it, call 
 | `iams_audit_log_waiting`, `iams_audit_log_outside_timestamp_seconds` | How many records the [collector](#keep-the-audit-log-where-an-intruder-cant-reach-it) hasn't confirmed, and when it last had all of them. Only there if you have one |
 | `iams_under_attack`, `iams_paused_networks` | What IAMS [does by itself](ATTACKS.md#when-somebody-attacks) right now |
 | `iams_alarm_open` | 1 if there was an [alarm of the key keeper](RECOVERY.md#after-an-alarm-nobody-new-gets-in), here or at another instance, that nobody has looked into |
-| `iams_store_up` | Whether the store answers |
+| `iams_store_up`, `iams_audit_log_up` | Whether the store answers and takes changes, and whether events can be recorded. If either is 0, `/readyz` says `503` |
+| `iams_store_waiting{kind}`, `iams_store_refused_total{kind}` | How many requests wait for the store, and how many were told to [come back later](OUTAGES.md#too-many-requests). The kinds are `opening`, `signing_in`, `applications` and `accounts` |
+| `iams_started_timestamp_seconds` | When this server has started |
 | `iams_keeper_quorum_enforced` | Whether this running service enforces keeper approvals. Always 0 in this build |
 | `iams_scanner_pending`, `iams_scanner_peak`, `iams_scanner_busy_total` | Current and maximum outstanding requests and overload refusals on a local screened connection. Absent on a remote front |
 | `iams_instances` | How many instances with the same database this one hears of, with itself |

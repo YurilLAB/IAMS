@@ -73,6 +73,8 @@ async fn they_say_what_has_happened() {
     assert_eq!(before[&event("decoy.used", "denied")], 0.0);
     assert_eq!(before[&event("auth.login", "success")], 0.0);
     assert_eq!(before["iams_store_up"], 1.0);
+    assert_eq!(before["iams_audit_log_up"], 1.0);
+    assert!(before["iams_started_timestamp_seconds"] > 1.7e9);
     assert_eq!(before["iams_keeper_quorum_enforced"], 0.);
     assert!(!before.contains_key("iams_scanner_pending"));
     assert_eq!(before["iams_instances"], 1.0);
@@ -170,7 +172,9 @@ async fn they_say_so_if_the_store_is_gone() {
         s
     })
     .await;
-    assert_eq!(numbers(&t).await["iams_store_up"], 0.0);
+    let numbers = numbers(&t).await;
+    assert_eq!(numbers["iams_store_up"], 0.0);
+    assert_eq!(numbers["iams_audit_log_up"], 1.0);
 }
 
 #[cfg(target_os = "linux")]
@@ -203,7 +207,11 @@ const OUTSIDE: &str = "iams_audit_log_outside_timestamp_seconds";
 /// Whoever renames something here would switch off somebody's alarm.
 #[tokio::test]
 async fn the_alert_rules_ask_for_what_there_is() {
-    let t = setup_with(|s| s).await;
+    let t = setup_with(|mut s| {
+        s.places = Some(iams_server::lanes::Places::new(10));
+        s
+    })
+    .await;
     let numbers = numbers(&t).await;
     let rules = include_str!("../../../deploy/prometheus-rules.yml");
     let known = |name: &str| {

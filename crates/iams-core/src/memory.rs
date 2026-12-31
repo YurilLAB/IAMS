@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use iams_fault::{Mutex, RwLock};
@@ -192,6 +193,8 @@ pub struct MemoryStore {
     durable: RwLock<Durable>,
     ephemeral: Mutex<Ephemeral>,
     snapshot: Option<PathBuf>,
+    /// The last time, the file could not be written.
+    is_stuck: AtomicBool,
     most_pending: usize,
     /// Simulated latency for durable writes (tests of timing side channels).
     #[cfg(any(test, feature = "test-util"))]
@@ -204,6 +207,7 @@ impl Default for MemoryStore {
             durable: RwLock::default(),
             ephemeral: Mutex::default(),
             snapshot: None,
+            is_stuck: AtomicBool::new(false),
             most_pending: MOST_PENDING,
             #[cfg(any(test, feature = "test-util"))]
             write_delay: None,
@@ -268,7 +272,9 @@ impl MemoryStore {
             Some(path) => {
                 let mut next = d.clone();
                 let out = f(&mut next)?;
-                persist(path, &next)?;
+                let written = persist(path, &next);
+                self.is_stuck.store(written.is_err(), Ordering::Relaxed);
+                written?;
                 *d = next;
                 Ok(out)
             }
@@ -294,7 +300,9 @@ impl MemoryStore {
 }
 
 fn persist(path: &Path, d: &Durable) -> Result<(), StoreError> {
-    let backend = |e: std::io::Error| StoreError::Backend(format!("snapshot write failed: {e}"));
+    // A full disk may have room again in a moment.
+    let backend =
+        |e: std::io::Error| StoreError::Unavailable(format!("snapshot write failed: {e}"));
     let bytes = serde_json::to_vec(d).map_err(|e| StoreError::Backend(e.to_string()))?;
     let tmp = path.with_extension("tmp");
     let mut opts = OpenOptions::new();
@@ -1057,7 +1065,11 @@ impl Store for MemoryStore {
     }
 
     async fn ping(&self) -> Result<(), StoreError> {
-        Ok(())
+        // Nobody else may try as long as this says that nothing works.
+        match self.is_stuck.load(Ordering::Relaxed) {
+            true => self.mutate(|_| Ok(())),
+            false => Ok(()),
+        }
     }
 }
 
@@ -1414,7 +1426,7 @@ mod tests {
         fs::remove_dir_all(&sub).unwrap();
         assert!(matches!(
             s.create_tenant(tenant("globex")).await,
-            Err(StoreError::Backend(_))
+            Err(StoreError::Unavailable(_))
         ));
         assert!(
             s.tenant_by_slug("globex").await.unwrap().is_none(),
@@ -1423,8 +1435,20 @@ mod tests {
         // This one has nothing to change, and writes all the same.
         assert!(matches!(
             s.count_for_nobody(0).await,
-            Err(StoreError::Backend(_))
+            Err(StoreError::Unavailable(_))
         ));
+        // Whoever asks hears it as well, until it works again. Nobody has to change anything
+        // for that.
+        for _ in 0..2 {
+            assert!(matches!(s.ping().await, Err(StoreError::Unavailable(_))));
+        }
+        fs::create_dir(&sub).unwrap();
+        s.ping().await.unwrap();
+        let again = MemoryStore::open(&sub.join("store.json")).unwrap();
+        assert!(again.tenant_by_slug("acme").await.unwrap().is_some());
+        fs::remove_dir_all(&sub).unwrap();
+        s.ping().await.unwrap();
+        assert!(!sub.exists(), "nothing is written as long as all is well");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

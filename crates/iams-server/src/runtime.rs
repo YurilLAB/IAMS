@@ -22,6 +22,7 @@ use iams_oidc::defence::{
     OPERATORS_SET, SHARED, TAKEN_BACK, Watch, kind_of,
 };
 use iams_oidc::logout::SignOuts;
+use iams_oidc::pages::Pages;
 use iams_oidc::queue::Queues;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig, SameNetwork};
 use iams_store_postgres::{PostgresOptions, PostgresStore};
@@ -35,6 +36,7 @@ use crate::confine::store_dir;
 use crate::hibp::PwnedPasswords;
 use crate::isolation::Outside;
 use crate::keystore::{MasterKeyFrom, Signs};
+use crate::lanes::{Lanes, Places};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
 use crate::operators::{self, Operators, Pass, Standing};
@@ -63,6 +65,8 @@ const BY_COMMANDS: [&str; 6] = [
 /// For the database, see [`PostgresOptions::patience`]. No question of ours waits longer for
 /// an answer.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// So many ask the file store at once. It has all answers in memory.
+const AT_THE_FILE: usize = 8;
 /// A database that isn't there at the start is looked for at least this often.
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
@@ -1113,6 +1117,11 @@ pub async fn build(
         screen,
         mailer,
     } = outside.open(cfg, &held.audit, &clock).await?;
+    let places = Places::new(match cfg.storage.backend {
+        Backend::Postgres => usize::try_from(cfg.storage.max_connections).unwrap_or(1),
+        Backend::File => AT_THE_FILE,
+    });
+    let raw: Arc<dyn Store> = Arc::new(Lanes::new(raw, places.clone()));
     #[cfg(target_os = "linux")]
     let is_told_here = porter.is_none();
     #[cfg(not(target_os = "linux"))]
@@ -1175,14 +1184,16 @@ pub async fn build(
     }
     // Several instances can have the same database.
     let has_others = cfg.storage.backend == Backend::Postgres;
+    let shared = authority.watch_key();
+    let shared = shared.map_err(|e| StartupError::Other(e.to_string()))?;
     let watch = if has_others {
-        let key = authority.watch_key();
-        Watch::among_others(key.map_err(|e| StartupError::Other(e.to_string()))?)
+        Watch::among_others(shared)
     } else {
         Watch::default()
     };
     let provider = Provider {
         watch: Arc::new(watch),
+        pages: Some(Arc::new(Pages::new(&shared))),
         breached: screen,
         screened: Arc::default(),
         key_keepers: Arc::default(),
@@ -1208,6 +1219,7 @@ pub async fn build(
     if has_others {
         state = state.among_others();
     }
+    state.places = Some(places);
     state.admin_budget = (sec.admin_changes_per_hour > 0).then_some(sec.admin_changes_per_hour);
     state.separate_admin = cfg.server.admin_bind.is_some();
     state.console = cfg.console.as_ref().map(|c| c.url.clone());

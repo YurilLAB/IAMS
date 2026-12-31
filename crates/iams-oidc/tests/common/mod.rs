@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iams_audit::{AuditLog, MemorySink, outside};
-use iams_core::model::{ClientKind, OAuthClient, Tenant, User};
+use iams_core::model::{ClientKind, OAuthClient, PendingAuthorization, Tenant, User};
 use iams_core::password::PasswordHasher;
 use iams_core::{Clock, ManualClock, MemoryStore, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, b64, hash, hpke};
@@ -16,6 +16,7 @@ use iams_oidc::authority::{
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, kind_of};
 use iams_oidc::login::{LoginOutcome, PasswordForm};
+use iams_oidc::pages::Pages;
 use iams_oidc::token::{BasicCredentials, TokenError, TokenRequest, TokenResponse};
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 
@@ -59,6 +60,28 @@ pub async fn harness_with_store(hasher: PasswordHasher, store: MemoryStore) -> H
 }
 
 impl H {
+    /// What the first page brings back.
+    fn brought_back(&self, page: &str) -> Option<PendingAuthorization> {
+        self.p.pages.as_ref().and_then(|p| p.read(page))
+    }
+
+    /// The ID of the sign-in that this page belongs to.
+    pub fn id_of(&self, page: &str) -> String {
+        let first = self.brought_back(page);
+        first.map_or_else(|| page.to_string(), |p| p.id)
+    }
+
+    /// That sign-in, if the store has it.
+    pub async fn stored(&self, page: &str) -> Option<PendingAuthorization> {
+        self.raw.pending(&self.id_of(page)).await.unwrap()
+    }
+
+    /// The same, or else what the page brings back.
+    pub async fn flow(&self, page: &str) -> PendingAuthorization {
+        let stored = self.stored(page).await;
+        stored.or_else(|| self.brought_back(page)).unwrap()
+    }
+
     /// Have the authority go by the settings of `p`, after changing them.
     pub fn apply_settings(&self) {
         let recheck = self.p.breached.is_some();
@@ -390,6 +413,7 @@ pub async fn harness_before(
     ask(&authority).open_for_business().unwrap();
     let p = Provider {
         watch: Arc::default(),
+        pages: Some(Arc::new(Pages::new(&ask(&authority).watch_key().unwrap()))),
         store,
         authority: authority.clone(),
         keys,
@@ -451,13 +475,13 @@ pub async fn start(
         .unwrap()
     {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             client_name,
             ..
         } => {
             assert!(client_name.starts_with("Acme"));
-            (pending.id, flow_secret)
+            (page, flow_secret)
         }
         other => panic!("expected login, got {other:?}"),
     }

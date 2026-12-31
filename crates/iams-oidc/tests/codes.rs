@@ -103,13 +103,13 @@ async fn begin(h: &H) -> Flow {
     let params = params("web", WEB_REDIRECT, "openid", &challenge);
     match h.p.authorize(params).await.unwrap() {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             passkey,
             typing,
             ..
         } => Flow {
-            id: pending.id,
+            id: page,
             cookie: flow_secret,
             challenge: passkey.map(|p| p.challenge),
             typing,
@@ -202,7 +202,7 @@ async fn a_code_that_was_not_sent_is_not_promised() {
         "{page:?}"
     );
     // Nobody can go on there and guess the code that nobody has got.
-    assert!(h.p.store.pending(&f.id).await.unwrap().is_none());
+    assert!(h.stored(&f.id).await.is_none());
     assert!(!is_in(
         &enter_code(&h, &f, "00000000", from(SOMEWHERE, "new")).await
     ));
@@ -281,12 +281,12 @@ async fn during_an_attack_no_page_tells_that_there_is_no_code() {
         let f = begin(&h).await;
         let who = || from(&format!("198.51.100.{n}"), &format!("thief {n}"));
         let mut pages = vec![enter(&h, &f, name, password, who()).await];
-        while h.p.store.pending(&f.id).await.unwrap().is_some() {
+        while h.stored(&f.id).await.is_some() {
             pages.push(enter_code(&h, &f, "00000000", who()).await);
         }
         // Everything but what is random on every page.
         let as_text = |page: &LoginOutcome| {
-            let text = format!("{page:?}").replace(&f.id, "PENDING");
+            let text = format!("{page:?}").replace(&h.id_of(&f.id), "PENDING");
             match page {
                 LoginOutcome::UndisclosedForm {
                     passkey: Some(p), ..

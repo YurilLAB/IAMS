@@ -43,6 +43,8 @@ use socket2::{Domain, Socket, Type};
 mod certificate;
 #[path = "isolation/halts.rs"]
 mod halts;
+#[path = "isolation/leaving.rs"]
+mod leaving;
 #[path = "../../iams-store-postgres/tests/common/line.rs"]
 mod line;
 #[path = "common/old_kernel.rs"]
@@ -401,6 +403,26 @@ impl Site {
             limited.uid(ORDINARY_USER).gid(ORDINARY_USER);
         }
         limited.spawn().unwrap()
+    }
+
+    /// The same, as a server.
+    fn start_on_a_full_disk(&self, kilobytes: u32) -> Running {
+        let mut child = self.on_a_full_disk(&["serve"], kilobytes);
+        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let log = self.file("log", "");
+        let mut to = File::options().append(true).open(&log).unwrap();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                writeln!(to, "{line}").unwrap();
+            }
+        });
+        let mut running = Running {
+            child,
+            log,
+            front: None,
+        };
+        running.is_ready("IAMS listening");
+        running
     }
 
     fn events(&self) -> Vec<Value> {
@@ -2476,16 +2498,7 @@ fn the_server_does_not_have_the_system_log() {
 fn a_full_disk_does_not_break_the_audit_log() {
     const LIMIT: u32 = 8;
     let site = Site::new("", &format!("{QUICK}\nrate_limit_per_minute = 0"));
-    let mut child = site.on_a_full_disk(&["serve"], LIMIT);
-    let lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let mut lines = lines.map_while(Result::ok);
-    assert!(lines.any(|l| l.contains("IAMS listening")));
-    std::thread::spawn(move || lines.for_each(drop));
-    let running = Running {
-        child,
-        log: site.file("log", ""),
-        front: None,
-    };
+    let running = site.start_on_a_full_disk(LIMIT);
     let audit = site.data().join("audit.jsonl");
     let size = || fs::metadata(&audit).unwrap().len();
     for n in 0.. {

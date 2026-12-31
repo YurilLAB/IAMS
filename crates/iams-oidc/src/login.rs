@@ -148,6 +148,8 @@ fn in_words(browser: Browser) -> &'static str {
 
 /// Retries for optimistic-concurrency conflicts on a single flow.
 pub(crate) const FLOW_RETRIES: usize = 8;
+/// So long, one request waits for another one that has put the same page into the store.
+const ON_ITS_WAY: Duration = Duration::from_millis(40);
 
 /// Password form submission.
 #[derive(Debug, Clone, Deserialize)]
@@ -367,12 +369,35 @@ pub(crate) struct Attempt {
 impl Provider {
     pub(crate) async fn load_flow(
         &self,
-        id: &str,
+        page: &str,
         flow_cookie: Option<&str>,
     ) -> Result<Option<PendingAuthorization>, ProviderError> {
-        let Some(p) = self.store.pending(id).await? else {
-            return Ok(None);
+        let Some(first) = self.pages.as_ref().and_then(|p| p.read(page)) else {
+            let stored = self.store.pending(page).await?;
+            return Ok(stored.filter(|p| self.is_theirs(p, flow_cookie)));
         };
+        if !self.is_theirs(&first, flow_cookie) {
+            return Ok(None);
+        }
+        // Until now, nobody has heard of it.
+        let once = format!("page:{}", first.id);
+        if self.is_first(&once, first.expires_at).await? {
+            self.store.create_pending(first.clone()).await?;
+            return Ok(Some(first));
+        }
+        // They have pressed the button twice, or gone back to the first page. In the first
+        // case, it is on its way into the store.
+        for _ in 0..FLOW_RETRIES {
+            if let Some(flow) = self.store.pending(&first.id).await? {
+                return Ok(Some(flow).filter(|p| self.is_theirs(p, flow_cookie)));
+            }
+            tokio::time::sleep(ON_ITS_WAY).await;
+        }
+        Ok(None)
+    }
+
+    /// Whether this browser can still go on with it.
+    fn is_theirs(&self, p: &PendingAuthorization, flow_cookie: Option<&str>) -> bool {
         let cookie_ok = flow_cookie.is_some_and(|c| {
             hash::ct_eq(
                 hash::fingerprint(c).as_bytes(),
@@ -380,10 +405,32 @@ impl Provider {
             )
         });
         // Sign-ins begun before an update that sealed requests have none.
-        if p.expires_at <= self.now() || !cookie_ok || p.request.is_empty() {
-            return Ok(None);
+        p.expires_at > self.now() && cookie_ok && !p.request.is_empty()
+    }
+
+    /// What the first page brings back.
+    pub(crate) async fn first_page(
+        &self,
+        flow: &PendingAuthorization,
+    ) -> Result<String, ProviderError> {
+        if let Some(pages) = &self.pages {
+            let page = pages.send(flow);
+            return page.map_err(|e| ProviderError::Internal(e.to_string()));
         }
-        Ok(Some(p))
+        self.store.create_pending(flow.clone()).await?;
+        Ok(flow.id.clone())
+    }
+
+    /// The same as [`Self::load_flow`], if that isn't to leave anything in the store yet.
+    async fn look_at_flow(
+        &self,
+        page: &str,
+        flow_cookie: Option<&str>,
+    ) -> Result<Option<PendingAuthorization>, ProviderError> {
+        match self.pages.as_ref().and_then(|p| p.read(page)) {
+            Some(first) => Ok(Some(first).filter(|p| self.is_theirs(p, flow_cookie))),
+            None => self.load_flow(page, flow_cookie).await,
+        }
     }
 
     pub(crate) async fn client_name(&self, client_id: &str) -> Result<String, ProviderError> {
@@ -398,19 +445,19 @@ impl Provider {
     /// WebAuthn challenge the browser was given.
     pub(crate) async fn reserve_flow_attempt(
         &self,
-        id: &str,
+        page: &str,
         flow_cookie: Option<&str>,
         expect: Expect,
     ) -> Result<Result<Attempt, &'static str>, ProviderError> {
         for _ in 0..FLOW_RETRIES {
-            let Some(mut p) = self.load_flow(id, flow_cookie).await? else {
+            let Some(mut p) = self.load_flow(page, flow_cookie).await? else {
                 return Ok(Err(MSG_EXPIRED));
             };
             if !expect.valid_in(&p.stage) {
                 return Ok(Err(MSG_EXPIRED));
             }
             if p.attempts >= self.config.max_attempts_per_login {
-                self.store.take_pending(id).await?;
+                self.store.take_pending(&p.id).await?;
                 return Ok(Err(MSG_TOO_MANY));
             }
             p.attempts += 1;
@@ -644,7 +691,8 @@ impl Provider {
         flow_cookie: Option<&str>,
         visitor: &Visitor,
     ) -> Result<(Result<Turn, LoginOutcome>, Duration), ProviderError> {
-        let Some(flow) = self.load_flow(&form.pending, flow_cookie).await? else {
+        // If there are too many others, nothing was begun.
+        let Some(flow) = self.look_at_flow(&form.pending, flow_cookie).await? else {
             let page = LoginOutcome::Failed(MSG_EXPIRED);
             return Ok((Err(page), Duration::ZERO));
         };

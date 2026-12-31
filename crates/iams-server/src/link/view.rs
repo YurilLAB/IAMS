@@ -21,6 +21,7 @@ const SEEN: &[(&str, &[&str])] = &[
             "managed_device_header",
             "isolation",
             "app_ports",
+            "leave_secs",
         ],
     ),
     (

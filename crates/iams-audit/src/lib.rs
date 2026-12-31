@@ -439,6 +439,9 @@ const MOST_COUNTED: usize = 500;
 /// What actions are counted as that there is no more room for.
 pub const OTHER: &str = "other";
 
+/// For some time, nothing could be recorded, and so nothing came of what it was about.
+pub const UNRECORDED: &str = "system.unrecorded";
+
 /// How many records there are.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tally {
@@ -466,10 +469,41 @@ struct Here {
     shared: &'static [&'static str],
     /// How often everything has happened since the start.
     counted: Mutex<BTreeMap<(String, Outcome), u64>>,
+    /// Since when something could not be recorded, and how often that was.
+    unrecorded: Mutex<Option<(u64, u64)>>,
 }
 
 impl Here {
     fn record(&self, ts: u64, event: Event) -> Result<Record, AuditError> {
+        let done = self.append(ts, event);
+        if done.is_err() {
+            let mut unrecorded = self.unrecorded.lock();
+            unrecorded.get_or_insert((ts, 0)).1 += 1;
+        }
+        done
+    }
+
+    fn can_record(&self, now: u64) -> bool {
+        // Whoever holds this lock doesn't wait for that of the log.
+        let unrecorded = *self.unrecorded.lock();
+        let Some((since, before)) = unrecorded else {
+            return true;
+        };
+        let event = Event::new("system", UNRECORDED, Outcome::Failure)
+            .detail("since", since)
+            .detail("times", before);
+        if self.append(now, event).is_err() {
+            return false;
+        }
+        let mut unrecorded = self.unrecorded.lock();
+        // Something else may have gone wrong in between.
+        *unrecorded = unrecorded
+            .filter(|(_, times)| *times > before)
+            .map(|(_, times)| (now, times - before));
+        unrecorded.is_none()
+    }
+
+    fn append(&self, ts: u64, event: Event) -> Result<Record, AuditError> {
         let mut state = self.state.lock();
         let mut record = Record {
             seq: state.next_seq,
@@ -569,6 +603,7 @@ impl AuditLog {
             to_share: Mutex::default(),
             shared: &[],
             counted: Mutex::default(),
+            unrecorded: Mutex::default(),
         })))
     }
 
@@ -685,6 +720,16 @@ impl AuditLog {
     /// each record, so that events can't be dated back.
     pub fn held_elsewhere(recorder: Box<dyn Recorder>) -> Self {
         Self(Log::Elsewhere(recorder))
+    }
+
+    /// Whether events can be recorded, or true where another process writes the log. If the last
+    /// one couldn't be, because the disk was full for example, this tries it with a record that
+    /// says so.
+    pub fn can_record(&self, now: u64) -> bool {
+        match &self.0 {
+            Log::Here(here) => here.can_record(now),
+            Log::Elsewhere(_) => true,
+        }
     }
 
     /// Append an event. The chain only advances if the sink accepted it.
@@ -983,6 +1028,53 @@ mod tests {
         let other = Outline::of(&sink.records());
         assert_eq!(other.fits(&ends[2]), Fit::AnotherLog);
         assert_eq!(Outline::default().fits(&ends[2]), Fit::AnotherLog);
+    }
+
+    /// Has room for so many more records.
+    #[derive(Clone)]
+    struct Disk(Arc<MemorySink>, Arc<Mutex<usize>>);
+
+    impl Sink for Disk {
+        fn write(&self, record: &Record) -> io::Result<()> {
+            let room = &mut *self.1.lock();
+            *room = room.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+            self.0.write(record)
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_recorded_is_on_record_afterwards() {
+        let disk = Disk(Arc::default(), Arc::new(Mutex::new(1)));
+        let log = AuditLog::new(KEY, Box::new(disk.clone()), None).watching(&[UNRECORDED]);
+        let add = |ts| {
+            log.record(
+                ts,
+                Event::new("somebody", "did.something", Outcome::Success),
+            )
+        };
+        add(1000).unwrap();
+        assert!(log.can_record(1001));
+        assert_eq!(disk.0.records().len(), 1, "nobody writes only to try");
+        for ts in 1010..1013 {
+            assert!(matches!(add(ts), Err(AuditError::Io(_))));
+        }
+        for _ in 0..3 {
+            assert!(!log.can_record(1020));
+        }
+        *disk.1.lock() = 10;
+        // Even if something else comes first.
+        add(1030).unwrap();
+        assert!(log.can_record(1031) && log.can_record(1032));
+        let records = disk.0.records();
+        verify(&KEY, &records).unwrap();
+        assert_eq!(records.len(), 3);
+        let said = &records[2];
+        assert_eq!((said.action.as_str(), said.ts), (UNRECORDED, 1031));
+        assert_eq!(
+            (&*said.details["since"], &*said.details["times"]),
+            ("1010", "3")
+        );
+        assert_eq!(log.take_notable().len(), 1);
     }
 
     #[test]

@@ -61,6 +61,9 @@ isolation = "on"
 # backchannel_logout_uri below). IAMS can connect to no others. With [], it tells
 # nobody.
 # app_ports = [443]
+# With a load balancer in front of several instances: how long it needs to notice at
+# /readyz that this one is about to stop. Until then, IAMS goes on as before.
+# leave_secs = 15
 # EdDSA (Ed25519, default) or ES256 (P-256) for newly generated signing keys.
 signing_alg = "EdDSA"
 # fsync the audit log after every record.

@@ -934,6 +934,9 @@ questions! {
     /// How many records the audit log has, and of what.
     Tally = tally() -> Tally;
 
+    /// Whether anything can be recorded. If the last thing couldn't be, this tries again.
+    CanRecord = can_record() -> bool;
+
     /// Where the audit log ends now, if there is anything in it. Whoever asks keeps
     /// it somewhere else.
     AuditEnd = audit_end() -> Option<KeptEnd>;

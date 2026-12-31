@@ -36,12 +36,12 @@ async fn open(h: &H) -> Page {
     let params = params("web", WEB_REDIRECT, "openid", &challenge);
     match h.p.authorize(params).await.unwrap() {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             typing,
             ..
         } => Page {
-            pending: pending.id,
+            pending: page,
             cookie: flow_secret,
             typing,
         },

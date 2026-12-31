@@ -1,13 +1,16 @@
 # When something fails
 
-What IAMS does by itself when the database is gone, a process stands still or a machine is lost, and what you
-have to prepare for it.
+What IAMS does by itself when the database is gone, a process stands still, a machine is lost or somebody floods it
+with requests, and what you have to prepare for it.
 
 - [What happens by itself](#what-happens-by-itself)
 - [The database](#the-database)
 - [A process that stands still](#a-process-that-stands-still)
 - [A crash](#a-crash)
 - [A mistake in IAMS itself](#a-mistake-in-iams-itself)
+- [A full disk](#a-full-disk)
+- [Too many requests](#too-many-requests)
+- [Several instances](#several-instances)
 - [Look into it](#look-into-it)
 
 IAMS never lets anybody in because something is broken. Whoever can keep it from its database would otherwise
@@ -25,6 +28,8 @@ it, telling people the truth, holding up nobody for longer than necessary, and c
 | A request makes IAMS stumble, because of a mistake in its program | Whoever sent it gets an error (500) | At once: nobody else notices |
 | A process of IAMS crashes | Requests in progress fail | The service manager starts IAMS again within a second or two |
 | A process of IAMS stands still | Whoever asks waits | The others notice within half a minute, and the service manager starts IAMS again |
+| The disk is full | "Try again in a few seconds" (503) | Within about five seconds after there is room again |
+| Somebody sends more requests than IAMS can answer | Whoever does something else hardly notices. The others wait up to three seconds, and then hear that they should try again (503) | When the flood is over |
 
 Applications with tokens that they check by themselves (with the keys at `/jwks.json`) don't notice any of this until
 the tokens end. Those that ask IAMS about every token do.
@@ -105,10 +110,63 @@ You hear of either: the audit log has a `system.mistake` with the place in the p
 [report](../SECURITY.md) it with that place. What was in the request is written nowhere, because it could
 have been a password.
 
+## A full disk
+
+Nothing happens in IAMS that isn't on record. If the audit log can't be written, everything that would have to be in it
+is refused, so nobody can sign in. With the file store, the same goes for the store. IAMS tries again every
+five seconds. Once there is room, the audit log gets a `system.unrecorded` that says since when nothing could be
+written and how many things were refused, and the `security_contacts` get mail. An incomplete line that is left in
+the log does no harm.
+
+Keep the data folder on a file system of its own, so that nothing else can fill it, and watch how full it is.
+
+## Too many requests
+
+Whoever wants to keep people out sends more requests than IAMS can answer, or a few that cost it a lot.
+There is a limit for everything that costs something:
+
+| What somebody does | What it costs IAMS |
+| --- | --- |
+| Opens connections and leaves them open | [Those that do nothing](DEPLOYMENT.md#many-connections) are closed when there are too many |
+| Tries passwords, which take memory and time on purpose | Only as many are checked at once as the machine can take. Those who sign in with a browser that their account knows have a queue of their own |
+| Opens the sign-in page again and again | Nothing is stored until somebody has entered something. The page has all of it, encrypted |
+| Sends requests of one kind until the database can't keep up | There is a queue for each kind: opening pages, signing in, applications with their tokens, and administrators with everything about accounts. They take turns, so a flood in one holds up nobody in the others. What IAMS has to do itself goes first |
+| Sends more than can be answered at all | What can't be answered within three seconds is refused before it has cost anything. What has begun gets done |
+| Sends many requests from one address | It gets 60 a minute (`rate_limit_per_minute`) that cost something |
+| Looks for a request that makes IAMS crash or stand still | [One answer](#a-mistake-in-iams-itself), or a [restart](#a-crash) within seconds, and you hear of it |
+
+If your line to the internet is full, nothing gets as far as IAMS, and nothing in here helps. For that, you need a
+provider or a proxy in front that can take more than whoever sends it. Then set
+[`trusted_proxies`](GETTING_STARTED.md#before-real-people-use-it), or all requests seem to come from one address.
+
+## Several instances
+
+With PostgreSQL, [several instances](GETTING_STARTED.md#several-instances) can do the same work, so that one can fail, or be
+updated, and nobody notices.
+
+- **Have the load balancer ask `/readyz`,** every five seconds for example, and send nobody to an instance that
+  answers with `503`. It does so if its database, its key keeper or its audit log doesn't work. However many ask, the
+  database hears of it once a second at most.
+- **Give it time to notice when you stop one:**
+
+  ```toml
+  [server]
+  leave_secs = 15     # longer than two of those questions
+  ```
+
+  When it is asked to stop, `/readyz` says `503` at once, and everything else goes on as before for that long. Then
+  IAMS finishes what it has begun and ends. The service manager has to wait for both: IAMS needs up to 45 seconds after
+  `leave_secs`, so set `TimeoutStopSec=60` for this example.
+- **Each of them protects itself.** The queues and limits above are for one instance, and
+  what it notices about [attacks](ATTACKS.md) is known to the others within seconds. If one comes to a halt in the middle of something, the
+  database [lets go of it](#the-database) after ten seconds.
+- **Don't let the load balancer ask for anything else** to find out whether IAMS works. A sign-in page is no
+  sign of that.
+
 ## Look into it
 
-- `/healthz` says whether the server answers at all, `/readyz` whether it can work. A load balancer should go by
-  `/readyz`.
+- `/healthz` says whether the server answers at all, `/readyz` whether it can work. The log says once what is wrong
+  (`IAMS can't do its work`), and once that it is over.
 - The log has one line when the store is gone (`the store is gone`), with the reason, and one when it is back
   (`the store can be reached again`), and how long it took.
 - [Metrics and alarms](MONITORING.md#let-a-monitoring-system-watch) tell you before people do.

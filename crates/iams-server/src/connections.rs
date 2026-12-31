@@ -598,9 +598,13 @@ mod tests {
     async fn a_connection_that_fails_costs_nobody_else_theirs() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = listener.local_addr().unwrap();
+        let mistake = async || {
+            assert!(!iams_fault::is_contained(), "on purpose");
+            "this would have ended IAMS"
+        };
         let app = Router::new()
             .route("/", get(|| async { "hello" }))
-            .route("/mistake", get(async || -> &str { panic!("on purpose") }));
+            .route("/mistake", get(mistake));
         let connections = Connections::new(listener, limits(4));
         let room = connections.room();
         let (stop, stopped) = oneshot::channel::<()>();

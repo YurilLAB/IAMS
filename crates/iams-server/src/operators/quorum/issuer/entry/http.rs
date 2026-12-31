@@ -8,6 +8,7 @@ use crate::{
     connections::{Connections, Limits},
     errands,
     operators::quorum::{readiness::Profile, wire::channels},
+    ready::Readiness,
     routes::oidc,
     sites,
 };
@@ -151,6 +152,8 @@ fn application(
         hasher: PasswordHasher::recommended(),
         config: config(&plan.policy.issuer)?,
         watch: Arc::default(),
+        // Whatever this may put into the store is laid down.
+        pages: None,
         queues: Arc::default(),
         breached: None,
         screened: Arc::default(),
@@ -160,6 +163,7 @@ fn application(
     let mut state = AppState::new(provider).with_rate_limit(60, 20);
     // There is nobody here who could sign that an account knows a browser.
     state.knows_browsers = false;
+    state.ready = Readiness::of_the_store();
     Ok(Arc::new(state))
 }
 

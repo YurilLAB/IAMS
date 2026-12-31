@@ -56,12 +56,12 @@ async fn begin(h: &H) -> Flow {
         .unwrap()
     {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             passkey,
             ..
         } => Flow {
-            id: pending.id,
+            id: page,
             cookie: flow_secret,
             challenge: passkey.map(|p| {
                 assert_eq!(p.rp_id, "id.acme.example");
@@ -835,7 +835,7 @@ async fn switching_passkeys_off_does_not_weaken_accounts_that_have_one() {
 
     // Posting the passwordless form by hand is refused.
     let f = begin(&h).await;
-    let stored = h.p.store.pending(&f.id).await.unwrap().unwrap();
+    let stored = h.flow(&f.id).await;
     assert_eq!(stored.stage, LoginStage::Password);
     use_passkey(&h, &f, &a, &stored.webauthn_challenge).await;
     assert_eq!(failures(&h, "auth.passkey"), ["passwordless_disabled"]);
@@ -859,10 +859,11 @@ async fn flows_started_before_an_upgrade_have_no_usable_challenge() {
     // Such a record has an empty challenge; an equally empty one from the
     // client must not match it.
     let (h, a) = with_passkey(PasskeyPolicy::Offer).await;
-    let f = begin(&h).await;
-    let mut p = h.p.store.pending(&f.id).await.unwrap().unwrap();
+    let mut f = begin(&h).await;
+    let mut p = h.flow(&f.id).await;
     p.webauthn_challenge = String::new();
-    h.p.store.update_pending(p).await.unwrap();
+    f.id = p.id.clone();
+    h.p.store.create_pending(p).await.unwrap();
     use_passkey(&h, &f, &a, "").await;
     assert_eq!(failures(&h, "auth.passkey"), ["challenge_mismatch"]);
 }

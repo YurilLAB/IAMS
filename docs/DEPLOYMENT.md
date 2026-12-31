@@ -250,10 +250,10 @@ with IAMS. IAMS checks only as many at once as there are processor cores and as
 fit in a quarter of the memory; the others wait for their turn. So a flood of
 sign-ins makes a small machine slow, but doesn't bring it down.
 
-IAMS remembers 50,000 sign-ins that nobody has finished, which takes 200 MB at the very
-most with the file store. If there are more, the oldest of those go that are as far as most
-of them are: when somebody opens the page a million times, that is pages where nothing
-was entered, and not the people who are looking for their phone.
+A sign-in page that is only open takes up nothing at all. Of those where somebody has entered something, IAMS
+remembers 50,000 that nobody has finished, which takes 200 MB at the very most with the file store. If there are
+more, the oldest of those go that are as far as most of them are: when somebody enters nonsense a million times,
+that is pages where something wrong was entered, and not the people who are looking for their phone.
 
 ## Many connections
 
@@ -263,6 +263,8 @@ one is closed after two and a half minutes. When there are too many, those are c
 have kept IAMS waiting longest, and whoever comes next gets in. One address can have a
 quarter of them. For proxies in `trusted_proxies`, that limit doesn't apply, and they decide
 themselves how long to keep a connection.
+
+The other limits are in [Too many requests](OUTAGES.md#too-many-requests).
 
 How many there can be depends on the machine: up to 10,000, with 64 KiB of memory for each
 and an eighth of the memory at most, and three quarters of the files that IAMS may open. A

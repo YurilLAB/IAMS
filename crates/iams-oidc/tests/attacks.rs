@@ -93,12 +93,12 @@ async fn begin(h: &H) -> Flow {
     let params = params("web", WEB_REDIRECT, "openid offline_access", &challenge);
     match h.p.authorize(params).await.unwrap() {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             typing,
             ..
         } => Flow {
-            id: pending.id,
+            id: page,
             cookie: flow_secret,
             verifier,
             typing,
@@ -297,7 +297,7 @@ async fn the_store_does_not_give_the_code_away() {
     let f = begin(&h).await;
     enter(&h, &f, "alice", PASSWORD, from(HOME, "laptop")).await;
     let code = inbox.code();
-    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let pending = h.flow(&f.id).await;
     assert!(matches!(pending.stage, LoginStage::EmailCode { .. }));
     let all = serde_json::to_string(&pending).unwrap();
     assert!(!all.contains(&code) && !all.contains(&f.cookie));
@@ -1001,7 +1001,7 @@ async fn use_passkey_of(
     key: &Authenticator,
     who: Visitor,
 ) -> LoginOutcome {
-    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let pending = h.flow(&f.id).await;
     let got = key.get(&pending.webauthn_challenge);
     let form = PasskeyForm {
         pending: f.id.clone(),
@@ -1043,7 +1043,7 @@ async fn wait(h: &H, secs: u64) {
 
 /// Everything that a page shows, but not what is random on every page.
 fn shown(h: &H, f: &Flow, outcome: &LoginOutcome) -> String {
-    let mut text = format!("{outcome:?}").replace(&f.id, "PENDING");
+    let mut text = format!("{outcome:?}").replace(&h.id_of(&f.id), "PENDING");
     if let LoginOutcome::UndisclosedForm {
         passkey: Some(p), ..
     }
@@ -1159,7 +1159,7 @@ async fn a_restart_does_not_say_which_passwords_were_right() {
         let (f, who) = (begin(&h).await, || from(&address(n), &device));
         let r = enter(&h, &f, "alice", password, who()).await;
         assert!(says_nothing(&r), "{r:?}");
-        let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+        let pending = h.flow(&f.id).await;
         let LoginStage::Undisclosed { ticket, .. } = pending.stage else {
             panic!("{:?}", pending.stage)
         };
@@ -1193,7 +1193,7 @@ async fn a_restart_does_not_say_which_passwords_were_right() {
     h.clock.advance(h.p.config.lockout.lock_secs);
     let (f, who) = (begin(&h).await, || from(HOME, "new"));
     enter(&h, &f, "alice", PASSWORD, who()).await;
-    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let pending = h.flow(&f.id).await;
     let LoginStage::Undisclosed { ticket, .. } = pending.stage else {
         panic!("{:?}", pending.stage)
     };

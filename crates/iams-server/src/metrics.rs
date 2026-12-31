@@ -22,6 +22,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use iams_audit::{Outcome, Tally};
+use iams_core::{Clock, SystemClock};
 use iams_crypto::b64;
 use iams_crypto::hash::{ct_eq, sha256};
 use iams_fault::Mutex;
@@ -36,8 +37,6 @@ use crate::http::authorization;
 /// Upper ends, in milliseconds. A sign-in takes 400 on purpose, unless that has
 /// been changed.
 const BUCKETS: [u64; 10] = [5, 25, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000];
-/// The store has to say within this time that it is there.
-const STORE_ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 /// Events that somebody may want to be woken up by.
 const ALWAYS_THERE: [(&[&str], &[Outcome]); 2] = [
     (
@@ -54,8 +53,9 @@ const NOWHERE: &str = "none";
 
 /// What this process counts itself. The key keeper counts the records of the
 /// audit log.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Metrics {
+    started: u64,
     /// By route, as it is in the code, and by status.
     requests: Mutex<HashMap<String, BTreeMap<u16, u64>>>,
     /// How many took no longer than that, and longer than the one before.
@@ -63,6 +63,19 @@ pub struct Metrics {
     took_longer: AtomicU64,
     took_micros: AtomicU64,
     rooms: OnceLock<Vec<(&'static str, Weak<Room>)>>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            started: SystemClock.now(),
+            requests: Mutex::default(),
+            took: Default::default(),
+            took_longer: AtomicU64::default(),
+            took_micros: AtomicU64::default(),
+            rooms: OnceLock::default(),
+        }
+    }
 }
 
 impl Metrics {
@@ -171,10 +184,28 @@ pub async fn page(s: &Shared) -> String {
             full,
         );
     }
-    let answer = tokio::time::timeout(STORE_ANSWERS_WITHIN, p.store.ping()).await;
-    let is_up = matches!(answer, Ok(Ok(())));
-    let help = "Whether the store answers.";
-    page.one("iams_store_up", "gauge", help, u8::from(is_up));
+    let help = "When this server has started, in Unix time.";
+    page.one("iams_started_timestamp_seconds", "gauge", help, m.started);
+    let health = s.ready.look(p).await;
+    let help = "Whether the store answers and takes changes.";
+    page.one("iams_store_up", "gauge", help, u8::from(health.store));
+    let help = "Whether events can be recorded. If not, nobody can sign in.";
+    let is_up = u8::from(health.audit_log);
+    page.one("iams_audit_log_up", "gauge", help, is_up);
+    if let Some(places) = &s.places {
+        let lanes = places.pressure();
+        let name = "iams_store_waiting";
+        page.metric(name, "gauge", "Requests that wait for the store, by kind.");
+        for (lane, waiting, _) in lanes {
+            page.sample(name, &[("kind", &lane)], waiting);
+        }
+        let name = "iams_store_refused_total";
+        let help = "Requests that were told to come back later, because of too many others.";
+        page.metric(name, "counter", help);
+        for (lane, _, refused) in lanes {
+            page.sample(name, &[("kind", &lane)], refused);
+        }
+    }
 
     // If it doesn't answer, this server is about to end.
     let authority = p.authority.clone();

@@ -1287,6 +1287,8 @@ pub const LONG_SILENCE: &str = "system.long_silence";
 pub const RESTARTED: &str = "system.restarted";
 /// Somebody got no answer because of a mistake in IAMS itself.
 pub const MISTAKE: &str = "system.mistake";
+/// For some time, nothing could be recorded.
+pub const UNRECORDED: &str = iams_audit::UNRECORDED;
 /// Somebody else has changed the file of the audit log while it was in use.
 pub const AUDIT_LOG_TOUCHED: &str = "system.audit_log_touched";
 /// Nothing gets to the collector of the audit log. The key keeper writes this and the
@@ -1374,6 +1376,7 @@ pub const NOTABLE: &[&str] = &[
     LONG_SILENCE,
     RESTARTED,
     MISTAKE,
+    UNRECORDED,
     COLLECTOR_CHANGED,
     MESSAGES_MISSING,
     RECORDS_GONE,

@@ -724,6 +724,29 @@ mod tests {
         iams_core::conformance::run(|| async { Arc::new(connected().0) as Arc<dyn Store> }).await;
     }
 
+    /// Even if there is nothing else to ask. Otherwise its silence would mean nothing.
+    #[tokio::test(start_paused = true)]
+    async fn the_porter_is_asked_now_and_then_whether_it_is_still_there() {
+        #[derive(Debug, Default)]
+        struct Counts(AtomicU64);
+        #[async_trait]
+        impl Errands for Counts {
+            async fn run(&self, name: &str, _: &[u8]) -> Option<Bytes> {
+                assert_eq!(name, "ready");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                result(&Ok::<_, StoreError>(()))
+            }
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let counts = Arc::new(Counts::default());
+        tokio::spawn(serve(theirs, counts.clone()));
+        let client = Client::new(ours, |_| ());
+        client.keep_in_touch(|| ()).unwrap();
+        tokio::time::sleep(BEAT_EVERY * 10).await;
+        let times = counts.0.load(Ordering::SeqCst);
+        assert!((3..=11).contains(&times), "{times}");
+    }
+
     /// Nobody waits for an answer that never comes, and nobody takes it for one.
     #[tokio::test]
     async fn a_mistake_in_the_porter_costs_one_answer() {
@@ -739,7 +762,8 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         tokio::spawn(serve(theirs, Arc::new(Clumsy)));
         let client = Client::new(ours, |_| ());
-        let lost = client.list_tenants().await.unwrap_err();
+        let lost = tokio::time::timeout(Duration::from_secs(20), client.list_tenants());
+        let lost = lost.await.expect("it says so").unwrap_err();
         assert!(lost.to_string().contains("mistake"), "{lost}");
         assert!(client.purge_expired(1).await.is_err());
         assert!(client.run::<()>("drain", &1).await.is_err());

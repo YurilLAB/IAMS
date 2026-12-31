@@ -46,6 +46,7 @@ pub mod introspect;
 pub mod invite;
 pub mod login;
 pub mod logout;
+pub mod pages;
 pub mod passkey;
 pub mod provisioning;
 pub mod queue;
@@ -339,7 +340,7 @@ impl ProviderError {
     pub fn is_passing(&self) -> bool {
         match self {
             Self::Store(e) => e.is_passing(),
-            Self::Busy => true,
+            Self::Busy | Self::Audit(AuditError::Io(_)) => true,
             Self::Audit(_) | Self::Refused(_) | Self::Internal(_) => false,
         }
     }
@@ -398,6 +399,8 @@ pub struct Provider {
     pub screened: Arc<screened::Screened>,
     /// Notices attacks on many accounts at once.
     pub watch: Arc<defence::Watch>,
+    /// For pages on which nobody has entered anything yet. Without it, they are in the store.
+    pub pages: Option<Arc<pages::Pages>>,
     /// Where security alerts go, if anywhere.
     pub alerts: Option<Arc<dyn alert::AlertSink>>,
     /// Settings.

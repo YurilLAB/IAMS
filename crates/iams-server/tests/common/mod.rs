@@ -18,6 +18,7 @@ use iams_core::{Clock, ManualClock, Permission, RoleId, Store, TenantId};
 use iams_crypto::{Algorithm, KeyRing, SealKey, SigningKey, hash, random};
 use iams_oidc::authority::{Authority, GuardedStore, Keys, LocalAuthority, Proof, Rules, Source};
 use iams_oidc::defence::{NOTABLE, NewBrowserCode, SHARED, kind_of};
+use iams_oidc::pages::Pages;
 use iams_oidc::{PasskeyPolicy, Provider, ProviderConfig};
 use iams_server::{AppState, admin_router, router};
 use serde_json::Value;
@@ -377,6 +378,7 @@ pub(crate) fn instance_with(
     let store = guarded(&raw, &authority, service_clock.clone(), &log);
     let provider = Provider {
         watch: Arc::default(),
+        pages: Some(Arc::new(Pages::new(&ask(&authority).watch_key().unwrap()))),
         store: store.clone(),
         authority: authority.clone(),
         keys: keys.clone(),

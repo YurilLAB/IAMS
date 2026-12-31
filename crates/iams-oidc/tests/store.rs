@@ -47,12 +47,12 @@ async fn page(h: &H) -> Page {
     let request = params("web", WEB_REDIRECT, "openid offline_access", &challenge);
     match h.p.authorize(request).await.unwrap() {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             passkey,
             ..
         } => Page {
-            id: pending.id,
+            id: page,
             cookie: flow_secret,
             challenge: passkey.map(|p| p.challenge).unwrap_or_default(),
         },
@@ -97,11 +97,12 @@ async fn nobody_registers_a_passkey_with_a_ticket_from_the_store() {
     );
 
     // From here on, only the store and a browser.
-    let seen = h.raw.pending(&theirs.id).await.unwrap().unwrap();
-    let mine = page(&h).await;
-    let mut row = h.raw.pending(&mine.id).await.unwrap().unwrap();
+    let seen = h.stored(&theirs.id).await.unwrap();
+    let mut mine = page(&h).await;
+    let mut row = h.flow(&mine.id).await;
     row.stage = seen.stage;
-    h.raw.update_pending(row).await.unwrap();
+    mine.id = row.id.clone();
+    h.raw.create_pending(row).await.unwrap();
     let made = Authenticator::new(ISSUER).create(&mine.challenge);
     let form = PasskeySetupForm {
         pending: mine.id.clone(),
@@ -168,7 +169,7 @@ fn texts(value: &serde_json::Value) -> Vec<String> {
 async fn the_store_does_not_give_the_code_from_the_mail_away() {
     let (h, mail, mine) = asked_for_a_code().await;
     let code = mail.0.lock().pop().unwrap();
-    let row = h.raw.pending(&mine.id).await.unwrap().unwrap();
+    let row = h.stored(&mine.id).await.unwrap();
     let ticket = match &row.stage {
         LoginStage::EmailCode { ticket, .. } => ticket.clone(),
         other => panic!("{other:?}"),
@@ -198,7 +199,7 @@ async fn the_store_does_not_give_the_code_from_the_mail_away() {
 #[tokio::test]
 async fn the_code_from_the_mail_cannot_be_skipped() {
     let (h, _, mine) = asked_for_a_code().await;
-    let row = h.raw.pending(&mine.id).await.unwrap().unwrap();
+    let row = h.stored(&mine.id).await.unwrap();
     let LoginStage::EmailCode {
         user_id,
         password_at,

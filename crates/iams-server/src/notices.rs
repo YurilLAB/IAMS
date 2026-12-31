@@ -25,7 +25,7 @@ use iams_oidc::defence::{
     LONG_SILENCE, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
     OPERATORS_SET, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED,
     SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
-    TOO_MANY_LEFT, is_bait, sign,
+    TOO_MANY_LEFT, UNRECORDED, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -113,7 +113,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 57] = [
+const BY_WEIGHT: [&str; 58] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -140,6 +140,7 @@ const BY_WEIGHT: [&str; 57] = [
     LONG_SILENCE,
     MISTAKE,
     RESTARTED,
+    UNRECORDED,
     ACCOUNT_ENABLED,
     AUDIT_LOG_NOT_OUTSIDE,
     "system.records_signed",
@@ -212,6 +213,7 @@ fn subject(worst: &Record) -> String {
         LONG_SILENCE => "IAMS is back after a long time",
         RESTARTED => "IAMS has ended without being asked to",
         MISTAKE => "there is a mistake in IAMS itself",
+        UNRECORDED => "the audit log could not be written",
         RECORDS_FORGED => "somebody has signed something with a copy of the keys",
         RECORDS_GONE => "something is missing in the store",
         RECORDS_UNCLEAR => "nobody knows who has signed something in the store",
@@ -684,6 +686,14 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 "1" => String::new(),
                 times => format!("It has happened {times} times within a day. "),
             },
+        ),
+        UNRECORDED => format!(
+            "From {} until now, IAMS could not write its audit log, most likely because the disk \
+             was full. Nothing happens in IAMS that isn't on record, so {} thing(s) were refused, \
+             and nobody could sign in. It works again. If you don't know what has filled the \
+             disk, find out: somebody may have done it to keep people out.",
+            date("since"),
+            detail("times"),
         ),
         RECORDS_GONE => format!(
             "The store doesn't have {} record(s) any more that were there ({}): {}. The audit log \
@@ -1542,6 +1552,15 @@ mod tests {
             let text = mistake(made_up, 1);
             assert!(text.contains("at an unknown place."), "{text}");
         }
+    }
+
+    #[test]
+    fn a_full_disk_is_worth_a_look_afterwards() {
+        let full = event(UNRECORDED).detail("since", 1_800_000_000);
+        let (subject, text) = in_words(after([full.detail("times", 17)]));
+        assert!(subject.contains("could not be written"), "{subject}");
+        assert!(text.contains("From 15 January"), "{text}");
+        assert!(text.contains("17 thing(s) were refused"), "{text}");
     }
 
     #[test]

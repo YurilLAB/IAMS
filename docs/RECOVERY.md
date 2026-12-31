@@ -354,6 +354,7 @@ anything has been taken out, or less often if that takes long:
 | `system.record_outdated` | The same for one account |
 | `system.mistake` | [A mistake in IAMS itself](OUTAGES.md#a-mistake-in-iams-itself) has cost somebody an answer |
 | `system.restarted` | IAMS has ended [without being asked to](OUTAGES.md#a-crash), and has started again |
+| `system.unrecorded` | For some time, the audit log [couldn't be written](OUTAGES.md#a-full-disk), and so many things were refused |
 | `system.long_silence` | The last line of the audit log is more than a day old. If the machine was switched off, that is all. If it goes on from an old snapshot, everything since then is undone, and nothing else in it says so |
 
 If there is [something in it that no instance has signed](ATTACKS.md#when-somebody-uses-a-copy-of-the-keys), it says that as well.

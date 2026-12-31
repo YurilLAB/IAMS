@@ -98,6 +98,12 @@ pub fn is_critical() -> bool {
     CRITICAL.with(Cell::get) > 0
 }
 
+/// Whether a panic here would cost one answer, and not the whole process.
+#[must_use]
+pub fn is_contained() -> bool {
+    ANSWERING.with(Cell::get) && !is_critical()
+}
+
 /// See to it that this process keeps to the rule. Call it before anything else.
 pub fn install() {
     std::panic::set_hook(Box::new(happened));
@@ -107,8 +113,7 @@ fn happened(panic: &PanicHookInfo<'_>) {
     let at = panic
         .location()
         .map_or_else(String::new, ToString::to_string);
-    let is_contained = ANSWERING.with(Cell::get) && !is_critical();
-    if is_contained {
+    if is_contained() {
         TIMES.fetch_add(1, Ordering::Relaxed);
         note(&mut FOUND.lock(), at);
         return;
@@ -279,7 +284,8 @@ mod tests {
     fn whoever_nobody_waits_for_must_not_be_missing() {
         let (is_there, said) = on_its_own("whoever_nobody_waits_for_must_not_be_missing", || {
             runtime().block_on(async {
-                let _ = here(|| ());
+                // The same thread has answered somebody before.
+                let _ = tokio::spawn(contained(async { assert!(is_contained()) })).await;
                 let _ = tokio::spawn(async { mistake() }).await;
             });
         });
@@ -293,6 +299,18 @@ mod tests {
             let half = Mutex::new(());
             let _ = here(|| {
                 let _half = half.lock();
+                mistake();
+            });
+        });
+        assert!(!is_there && said.contains("this process ends"), "{said}");
+    }
+
+    #[test]
+    fn the_same_for_what_others_can_read() {
+        let (is_there, said) = on_its_own("the_same_for_what_others_can_read", || {
+            let half = RwLock::new(());
+            let _ = here(|| {
+                let _half = half.write();
                 mistake();
             });
         });

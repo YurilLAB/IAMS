@@ -121,7 +121,8 @@ pub async fn authorize(
     };
     match s.provider.authorize_from(params, &visitor).await {
         Ok(AuthorizeOutcome::Login {
-            pending,
+            pending: _,
+            page,
             flow_secret,
             client_name,
             passkey,
@@ -131,7 +132,7 @@ pub async fn authorize(
         }) => {
             let (passkey, known_as) = (passkey.as_ref(), known_as.as_deref());
             let why = not_allowed.as_deref();
-            let page = html::login(&client_name, &pending.id, why, passkey, &typing, known_as);
+            let page = html::login(&client_name, &page, why, passkey, &typing, known_as);
             let mut res = Html(page).into_response();
             res.headers_mut().insert(
                 header::SET_COOKIE,
@@ -614,17 +615,12 @@ pub async fn introspect(
     }
 }
 
-/// `GET /readyz`: 200 when storage answers, 503 otherwise.
+/// `GET /readyz`: 200 if IAMS can do its work, 503 otherwise. Strangers can ask as well, so it
+/// doesn't say why.
 pub async fn readyz(State(s): State<Shared>) -> Response {
-    match s.provider.store.ping().await {
-        Ok(()) => Json(json!({ "status": "ready" })).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "readiness check failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "status": "unavailable" })),
-            )
-                .into_response()
-        }
-    }
+    let (status, says) = match s.ready.is_ready(&s.provider).await {
+        true => (StatusCode::OK, "ready"),
+        false => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    (status, Json(json!({ "status": says }))).into_response()
 }

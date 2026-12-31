@@ -55,8 +55,10 @@ pub enum AuthorizeOutcome {
     /// Show the sign-in form. `flow_secret` must be set as an HttpOnly cookie
     /// so the form can only be completed by this browser.
     Login {
-        /// The stored flow.
+        /// What somebody is about to do.
         pending: Box<PendingAuthorization>,
+        /// What the form has to bring back.
+        page: String,
         /// Cookie value.
         flow_secret: String,
         /// Client display name.
@@ -279,8 +281,8 @@ impl Provider {
                 fail("login_required", "nobody is signed in")
             };
         }
-        self.store.create_pending(pending.clone()).await?;
         Ok(AuthorizeOutcome::Login {
+            page: self.first_page(&pending).await?,
             passkey: self.passwordless_request(&pending),
             typing: self.typing(&pending)?,
             pending: Box::new(pending),

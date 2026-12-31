@@ -120,6 +120,9 @@ copies of `master.key` and `signing/`, and nothing else in it. Each keeps its ow
 Start the first one alone: it creates what is in the configuration file. An instance that
 finds a database in use creates and signs nothing.
 
+A load balancer in front of them should [ask each at `/readyz`](OUTAGES.md#several-instances) whether it can work, so that nobody
+notices when you update them one by one.
+
 They defend themselves as one, with nothing to set up:
 
 - **At once, through the database:** a code, a page, a proof of an application with a key and

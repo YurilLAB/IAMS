@@ -78,7 +78,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Authority | NewPassword Invitation OpenInvitation FirstPassword NewTotp ChangeUser AskForChange Saved Unsaved NewRole ChangeClient SealTotp AlertLink OpenAlertLink | Account, invitation, factor, change approval, client and role writes or capability release |
 | Authority | Decoy Bait DecoyClient DecoyAccount TokenOrigin AddSource AddPolicy NameOrganisation WatchKey OpenAlarm NothingToSign WasCreated NoteCreated Open | Operator policy, initialization, alarms and key use. Only immediate local refusals are exempt |
 | Authority | SourceOf Notices ListStore LookAt OutsideLog Instances CountedSince SwitchedOffAt WhichChanged AsItIs | Privileged read, or strictly internal evidence with no release |
-| Authority | Exchange Tally AuditEnd CheckAuditEnds TellKeepers HearKeepers | Authenticated bounded control, receipts or evidence only |
+| Authority | Exchange Tally CanRecord AuditEnd CheckAuditEnds TellKeepers HearKeepers | Authenticated bounded control, receipts or evidence only |
 | Authority | Parcel ParcelAnswered SayGoodbye LogoutToken MailCode | Outbound delivery, logout signing and protected messaging |
 | Store | create_tenant create_user update_user create_role update_role create_client update_client create_change_request delete_change_request | Tenant and account changes including CLI, bootstrap, SCIM and admin |
 | Store | tenant tenant_by_slug list_tenants user user_by_username list_users find_users idle_users role_by_name list_roles client list_clients change_request list_change_requests list_records | Privileged reads including backup, reports and provisioning |

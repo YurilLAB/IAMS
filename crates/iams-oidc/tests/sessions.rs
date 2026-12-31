@@ -295,7 +295,7 @@ async fn a_passkey_counts_for_applications_that_want_one() {
     h.put_user(user).await;
     let (verifier, challenge) = pkce();
     let (pending, cookie) = start(&h, "web", WEB_REDIRECT, "openid", &challenge).await;
-    let flow = h.raw.pending(&pending).await.unwrap().unwrap();
+    let flow = h.flow(&pending).await;
     let got = key.get(&flow.webauthn_challenge);
     let form = iams_oidc::passkey::PasskeyForm {
         pending,
@@ -816,13 +816,13 @@ async fn a_program_on_the_computer_never_gets_a_code_by_itself() {
     assert_eq!(open(&h, quietly, &visitor).await, "interaction_required");
     let begin = async || match h.p.authorize_from(spa(), &visitor).await.unwrap() {
         AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret,
             known_as,
             ..
         } => {
             assert_eq!(known_as.as_deref(), Some("alice"));
-            (pending.id, flow_secret)
+            (page, flow_secret)
         }
         other => panic!("{other:?}"),
     };

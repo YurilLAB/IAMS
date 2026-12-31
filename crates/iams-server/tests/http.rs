@@ -4,10 +4,14 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine;
 use common::*;
+use iams_core::{Clock, ManualClock};
 use iams_crypto::{b64, hpke};
 use iams_mfa::totp;
 use serde_json::json;
@@ -24,6 +28,59 @@ async fn a_connection_ends_after_a_submission() {
         let r = send(&t, Request::get(path).body(Body::empty()).unwrap()).await;
         assert!(!closes(r), "{path}");
     }
+}
+
+/// A clock that can have a mistake in it. Everything needs one.
+#[derive(Debug)]
+struct Stumbles(Arc<ManualClock>, Arc<AtomicBool>);
+
+impl Clock for Stumbles {
+    fn now(&self) -> u64 {
+        let does = self.1.load(Ordering::SeqCst);
+        // Tests go on after any of them. IAMS only does after these.
+        assert!(!does || !iams_fault::is_contained(), "on purpose");
+        self.0.now()
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_iams_stumbles_over_costs_one_answer() {
+    let t = setup().await;
+    let does = Arc::new(AtomicBool::new(false));
+    let clock = Stumbles(t.clock.clone(), does.clone());
+    let t = another(&t, |mut s| {
+        s.provider.clock = Arc::new(clock);
+        s
+    });
+    let flow = start_flow(&t, "openid").await;
+
+    does.store(true, Ordering::SeqCst);
+    let pending = [("pending", &*flow.pending), ("username", "bob")];
+    let login = form(&[pending[0], pending[1], ("password", PASSWORD)]);
+    let person = [
+        (header::COOKIE, flow.cookie.clone()),
+        (header::ACCEPT, "text/html,*/*".into()),
+    ];
+    let page = send(&t, post_form("/login", login, &person)).await;
+    assert_eq!(page.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(page.body.contains("<html"), "{}", page.body);
+    let refresh = form(&[
+        ("grant_type", "refresh_token"),
+        ("client_id", "portal"),
+        ("refresh_token", "x"),
+    ]);
+    let token = send(&t, post_form("/token", refresh, &[])).await;
+    assert_eq!(token.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(token.json().is_object());
+    for answer in [page, token] {
+        assert!(!answer.body.contains("purpose"), "{}", answer.body);
+        // What is around the pages is still there.
+        assert_eq!(answer.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    }
+
+    does.store(false, Ordering::SeqCst);
+    let done = submit_password(&t, &flow, "bob", PASSWORD).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
 }
 
 #[tokio::test]

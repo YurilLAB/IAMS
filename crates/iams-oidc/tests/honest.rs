@@ -86,7 +86,7 @@ async fn begin(h: &H) -> Flow {
     let (_, challenge) = pkce();
     let params = params("web", WEB_REDIRECT, "openid", &challenge);
     let AuthorizeOutcome::Login {
-        pending,
+        page,
         flow_secret: cookie,
         typing,
         ..
@@ -95,7 +95,7 @@ async fn begin(h: &H) -> Flow {
         panic!("no page");
     };
     Flow {
-        pending: pending.id,
+        pending: page,
         cookie,
         typing,
     }

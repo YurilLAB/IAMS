@@ -465,8 +465,9 @@ sequenceDiagram
     A->>B: redirect to /authorize (client_id, redirect_uri, scope, state, nonce, S256 challenge)
     B->>I: GET /authorize
     I->>I: validate client + exact redirect_uri, scopes, PKCE
-    I->>B: login page + HttpOnly flow cookie
-    B->>I: POST /login (pending, username, encrypted password) + cookie
+    I->>B: login page (with the request in it, sealed) + HttpOnly flow cookie
+    B->>I: POST /login (the sealed request, username, encrypted password) + cookie
+    I->>I: the first time: store it
     alt TOTP enrolled
         I->>B: second-factor page
         B->>I: POST /login/mfa (code) + cookie
@@ -835,6 +836,11 @@ pinned down by `iams_core::conformance`, a suite every backend must pass:
   Older ones are recognised by their beginning: the first 16 bytes are the same in
   all tokens of a family, the other 16 are random, and the family knows a hash of the
   beginning (`mark`). Somebody who has it can only end the sign-in, not use it.
+- **A page that is only open is not in the store** (`iams-oidc/src/pages.rs`). Everybody can open one,
+  a thousand times a second. So the first page carries its `PendingAuthorization` itself, sealed with a key that is
+  derived from the master key, and any instance can open it. With what somebody enters, it comes
+  back, and is stored if it does so for the first time (`first_time`). Whoever sends it again goes on with
+  what is stored, and has no more tries for it.
 - Unfinished sign-ins are limited (`MOST_PENDING`). There are four steps
   (`PendingAuthorization::progress`): nothing entered, something wrong entered, the page that
   follows any password during an attack, password right. If there are too many, 1 % go: the
@@ -889,8 +895,23 @@ only while that has not ended. The others end themselves when they miss somebody
 - `patience.rs` is around the store of the porter. A question has ten seconds. If it was in vain, one task looks once a second
   whether the store is back, and until then everybody else hears at once that it isn't. When it is back,
   the porter compares it with the audit log at once, because it may be a copy that lacks the last moments.
+- With the file store, a file that can't be written is tried again by `ping`.
 - `StoreError::{Unavailable, ReadOnly, Busy}` are the errors that pass. They become 503 with `Retry-After`,
   and `temporarily_unavailable` for applications.
+
+**The audit log.** What can't be recorded doesn't happen, and `AuditLog` remembers since when that is so, and how
+often. `can_record` then tries it with a record that says so (`system.unrecorded`).
+
+**Too many requests** (`lanes.rs`). The server has as many places at the store as the store has connections, and whoever
+asks something needs one. `lanes::keep` notes for each request what kind it is, and each kind has a queue. When a place is
+free, it goes to the kind that has the fewest at that moment, and what IAMS does for itself goes before all of them. No kind gets more
+than four fifths of the places, because some questions take long. In a queue, the oldest request goes first, with
+every question that it has. So what has begun gets done, and what can't be done waits for three seconds with its first question, and ends
+there. That is better than many who all wait for long, and give up before it is their turn.
+
+**Readiness** (`ready.rs`). `/readyz` asks the store and the key keeper, and the answer is good for a second. Whoever comes
+in the meantime waits for the same answer. The server asks itself every five seconds, so that it tries again
+what didn't work, even if a load balancer sends nobody any more.
 
 ## Request handling
 

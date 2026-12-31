@@ -105,7 +105,7 @@ async fn code_in(h: &H, f: &Flow, code: &str, device: &str) -> LoginOutcome {
 }
 
 async fn use_passkey(h: &H, f: &Flow, key: &Authenticator, device: &str) -> LoginOutcome {
-    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let pending = h.flow(&f.id).await;
     let got = key.get(&pending.webauthn_challenge);
     let form = PasskeyForm {
         pending: f.id.clone(),
@@ -125,7 +125,7 @@ fn is_offer(page: &LoginOutcome) -> bool {
 
 /// What it said about the passkey: the codes, and when it begins to work.
 async fn add_passkey(h: &H, f: &Flow, key: &Authenticator, device: &str) -> LoginOutcome {
-    let pending = h.raw.pending(&f.id).await.unwrap().unwrap();
+    let pending = h.flow(&f.id).await;
     let made = key.create(&pending.webauthn_challenge);
     let form = PasskeySetupForm {
         pending: f.id.clone(),
@@ -888,7 +888,7 @@ async fn during_an_attack_it_does_not_say_which_password_was_right() {
         let request = params("web", WEB_REDIRECT, "openid", &challenge);
         let page = h.p.authorize(request).await.unwrap();
         let AuthorizeOutcome::Login {
-            pending,
+            page,
             flow_secret: cookie,
             typing,
             ..
@@ -896,10 +896,7 @@ async fn during_an_attack_it_does_not_say_which_password_was_right() {
         else {
             panic!("no sign-in page")
         };
-        let f = Flow {
-            id: pending.id,
-            cookie,
-        };
+        let f = Flow { id: page, cookie };
         let form = PasswordForm {
             pending: f.id.clone(),
             username: "alice".into(),
@@ -1033,14 +1030,7 @@ async fn a_network_from_a_minute_ago_is_not_a_known_one() {
     let page = h.p.submit_password(form, Some(&cookie), elsewhere()).await;
     assert!(is_offer(&page.unwrap()));
     let key = Authenticator::new(ISSUER);
-    let made = key.create(
-        &h.raw
-            .pending(&id)
-            .await
-            .unwrap()
-            .unwrap()
-            .webauthn_challenge,
-    );
+    let made = key.create(&h.flow(&id).await.webauthn_challenge);
     let form = PasskeySetupForm {
         pending: id,
         client_data: b64::encode(made.client_data),

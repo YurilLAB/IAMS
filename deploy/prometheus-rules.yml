@@ -23,6 +23,37 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: The store of IAMS at {{ $labels.instance }} doesn't answer; nobody can sign in.
+      - alert: IamsAuditLogStuck
+        # IAMS writes mail about it once it is over.
+        expr: iams_audit_log_up == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: IAMS at {{ $labels.instance }} can't write its audit log; nobody can sign in.
+          description: Most likely the disk is full. Look for what has filled it.
+      - alert: IamsRestarted
+        # Mail about it is only there for the first, third, tenth time and so on within a day.
+        expr: >-
+          iams_events_total{action="system.restarted", outcome="failure"} > 0
+          and on (instance) time() - iams_started_timestamp_seconds < 900
+        labels: { severity: warning }
+        annotations:
+          summary: IAMS at {{ $labels.instance }} has ended without being asked to, and is back.
+          description: >-
+            If the machine hasn't lost its power, somebody may know how to make IAMS crash. See
+            "A crash" in docs/OUTAGES.md.
+      - alert: IamsMistake
+        expr: increase(iams_events_total{action="system.mistake", outcome="failure"}[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "IAMS at {{ $labels.instance }} has run into a mistake of its own: see its audit log."
+          description: Please report the place that it names, as SECURITY.md says.
+      - alert: IamsOverloaded
+        # People are told to come back later. The kind says who is behind it.
+        expr: increase(iams_store_refused_total[5m]) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: "IAMS at {{ $labels.instance }} gets more requests than its store can answer ({{ $labels.kind }})."
       - alert: IamsAuditLogCutOff
         # Longer than any pause between two starts, and than most repairs.
         expr: iams_audit_log_records < max_over_time(iams_audit_log_records[7d])

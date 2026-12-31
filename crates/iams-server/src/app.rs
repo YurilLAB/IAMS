@@ -26,9 +26,11 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::created::NewAccounts;
 use crate::http::{ApiError, Begun};
+use crate::lanes::{self, Places};
 use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
 use crate::policies::{ManagedHeader, PolicySeed};
+use crate::ready::Readiness;
 use crate::routes::{account, admin, decoys, invitation, oidc, scim, security, session};
 use crate::{html, http, sites};
 
@@ -75,6 +77,10 @@ pub struct AppState {
     pub sources: Vec<Source>,
     /// Requests that got an answer.
     pub metrics: Metrics,
+    /// Who waits for the store, if there are places at it.
+    pub places: Option<Arc<Places>>,
+    /// Whether it can do its work.
+    pub ready: Readiness,
     /// The process that has the store, if that is another one.
     #[cfg(target_os = "linux")]
     pub porter: Option<crate::errands::Client>,
@@ -103,6 +109,8 @@ impl AppState {
             managed_header: None,
             policies: Vec::new(),
             metrics: Metrics::default(),
+            places: None,
+            ready: Readiness::default(),
             #[cfg(target_os = "linux")]
             porter: None,
         }
@@ -290,6 +298,7 @@ pub(crate) fn finish(routes: Router<Shared>, state: Shared) -> Router {
         .route("/readyz", get(oidc::readyz))
         .fallback(decoys::nowhere)
         .layer(middleware::from_fn(http::contain))
+        .layer(middleware::from_fn(lanes::keep))
         .layer(middleware::map_response_with_state(
             state.clone(),
             http::security_headers,
@@ -335,9 +344,14 @@ mod tests {
     /// Whatever it is that somebody has sent.
     #[tokio::test]
     async fn a_mistake_costs_one_answer() {
+        // Tests go on after any of them. IAMS only does after these.
+        fn on_purpose() {
+            assert!(!iams_fault::is_contained(), "on purpose");
+        }
         async fn mistake() -> &'static str {
             tokio::task::yield_now().await;
-            panic!("on purpose")
+            on_purpose();
+            "this would have ended IAMS"
         }
         let begun = Begun::default();
         let inside = Router::new()
@@ -348,8 +362,9 @@ mod tests {
         // Something around the pages may have a mistake in it, too.
         let around = Router::new()
             .route("/", axum::routing::post(|| async { "ok" }))
-            .layer(middleware::map_response(async |_: Response| -> Response {
-                panic!("on purpose")
+            .layer(middleware::map_response(async |res: Response| {
+                on_purpose();
+                res
             }));
         let around = answer_within(TIME_LIMIT, around, begun.clone());
         let ask = async |app: &Router, method: Method, uri, accept| {

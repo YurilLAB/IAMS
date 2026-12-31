@@ -169,7 +169,11 @@ async fn realm(
         config,
         (setup, prior.clock),
         authority,
-        |s| s,
+        |mut s| {
+            // As in the program: whatever this may put into the store is laid down.
+            s.provider.pages = None;
+            s
+        },
     );
     assert!(t.keys.active().verification_only());
     Realm {

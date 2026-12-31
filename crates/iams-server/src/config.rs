@@ -454,6 +454,10 @@ pub struct ServerConfig {
     /// out. An empty list means that nobody is.
     #[serde(default = "default_app_ports")]
     pub app_ports: Vec<u16>,
+    /// When asked to stop, go on for so long, and say at `/readyz` that nobody else should
+    /// come. A load balancer has to notice within this time.
+    #[serde(default)]
+    pub leave_secs: u64,
 }
 
 /// `[security]`
@@ -889,6 +893,9 @@ pub struct ClientSeed {
 fn default_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8080))
 }
+/// Whoever wants IAMS to end doesn't wait for ever.
+const LONGEST_LEAVE: u64 = 60;
+
 fn default_app_ports() -> Vec<u16> {
     vec![443]
 }
@@ -1337,6 +1344,11 @@ impl Config {
                 Ok(_) => continue,
             };
             return bad(&format!("client {}: {problem}", client.client_id));
+        }
+        if self.server.leave_secs > LONGEST_LEAVE {
+            return bad(&format!(
+                "server.leave_secs must be {LONGEST_LEAVE} at most"
+            ));
         }
         if let Some(header) = &self.server.managed_device_header {
             if ManagedHeader::parse(header).is_none() {
