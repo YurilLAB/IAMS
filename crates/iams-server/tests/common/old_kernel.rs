@@ -1,4 +1,4 @@
-//! A kernel without Landlock, for tests on newer ones.
+//! Kernels that don't have everything, for tests on newer ones.
 
 use seccompiler::{SeccompAction, SeccompFilter, TargetArch, apply_filter};
 
@@ -6,11 +6,22 @@ use seccompiler::{SeccompAction, SeccompFilter, TargetArch, apply_filter};
 /// never heard of Landlock, such as the one of RHEL 8 or Ubuntu 20.04.
 pub fn hide_landlock() {
     // Creating a set of rules, adding to it, applying it.
-    let calls = [444, 445, 446].map(|call| (call, vec![]));
+    refuse(&[444, 445, 446], 38);
+}
+
+/// The same with handles of processes. This is what the service manager of RHEL 8 says about
+/// everything that it doesn't know.
+#[allow(dead_code, reason = "not all tests need both")]
+pub fn refuse_handles() {
+    // Opening one, sending a signal through it.
+    refuse(&[434, 424], 1);
+}
+
+fn refuse(calls: &[i64], error: u32) {
     let filter = SeccompFilter::new(
-        calls.into(),
+        calls.iter().map(|call| (*call, vec![])).collect(),
         SeccompAction::Allow,
-        SeccompAction::Errno(38),
+        SeccompAction::Errno(error),
         TargetArch::try_from(std::env::consts::ARCH).unwrap(),
     );
     let program: seccompiler::BpfProgram = filter.unwrap().try_into().unwrap();

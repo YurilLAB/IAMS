@@ -71,6 +71,13 @@ fn a_server_that_stands_still_is_ended() {
 }
 
 #[test]
+fn an_older_system_lets_it_be_ended_as_well() {
+    let (site, log) = stop("server", |site| site.without_handles = true);
+    assert!(log.contains("the server doesn't do anything"), "{log}");
+    assert_eq!(how_it_ended(&site), "came to a halt");
+}
+
+#[test]
 fn a_porter_that_stands_still_is_the_end() {
     let (site, log) = stop("porter", |_| ());
     assert!(log.contains("lost the porter (it doesn't answer"), "{log}");

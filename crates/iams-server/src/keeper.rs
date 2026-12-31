@@ -56,11 +56,12 @@ use iams_oidc::defence::{
     RECORDS_UNCLEAR, RESTARTED, RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED,
     SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
 };
+use rustix::io::Errno;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
-use rustix::process::{PidfdFlags, Signal};
+use rustix::process::{Pid, PidfdFlags, Signal, getppid, kill_process, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -902,25 +903,45 @@ struct Keeper {
 }
 
 /// The process that has started this one.
-struct Server(Option<OwnedFd>);
+struct Server {
+    /// None if it has ended already.
+    number: Option<Pid>,
+    /// To this one, and never to anybody who gets its number later. Older kernels have no such
+    /// handles, and older service managers refuse to let anybody ask for them.
+    handle: Option<OwnedFd>,
+}
 
 impl Server {
     /// Whoever has made this line, if it is still there. If not, this process belongs to
-    /// the service manager by now, which must not be ended. Older systems can't say.
+    /// the service manager by now, which must not be ended.
     fn at_the_other_end_of(line: &UnixStream) -> Self {
         let server = rustix::net::sockopt::socket_peercred(line).ok();
         let server = server.map(|s| s.pid);
         let open = |id| rustix::process::pidfd_open(id, PidfdFlags::empty()).ok();
         let handle = server.and_then(open);
         // Asked now, because then nobody else can have had its number when it was opened.
-        Self(handle.filter(|_| rustix::process::getppid() == server))
+        let number = server.filter(|_| getppid() == server);
+        let handle = handle.filter(|_| number.is_some());
+        Self { number, handle }
+    }
+
+    /// What this process has to be allowed to end by its number.
+    fn only_by_number(&self) -> Option<Pid> {
+        self.number.filter(|_| self.handle.is_none())
     }
 
     /// Whoever has taken it over would go on answering people in its place. In a
     /// container where it is the first process, the system doesn't let anybody do this.
     fn end(&self) {
-        if let Some(server) = &self.0 {
-            let _ = rustix::process::pidfd_send_signal(server, Signal::KILL);
+        let ended = match (&self.handle, self.number) {
+            (Some(server), _) => pidfd_send_signal(server, Signal::KILL),
+            // As long as it is the parent of this process, nobody else has its number.
+            (None, Some(server)) if getppid() == self.number => kill_process(server, Signal::KILL),
+            _ => return,
+        };
+        match ended {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(e) => tracing::error!(error = %e, "cannot end the server"),
         }
     }
 }
@@ -975,7 +996,11 @@ pub fn run() -> Result<(), String> {
             keeper.expect_porter();
         }
         keeper.front.expected.store(around.front, Ordering::SeqCst);
-        let limits = confine::confine(&Needs::of_keeper()).map_err(StartupError::Other)?;
+        let needs = Needs {
+            ends: server.only_by_number(),
+            ..Needs::of_keeper()
+        };
+        let limits = confine::confine(&needs).map_err(StartupError::Other)?;
         Ok((Arc::new(keeper), limits))
     });
     let (keeper, limits) = match ready {
@@ -1770,7 +1795,9 @@ mod tests {
     #[test]
     fn it_ends_nobody_but_the_server() {
         let (line, _other) = UnixStream::pair().unwrap();
-        assert!(Server::at_the_other_end_of(&line).0.is_none());
+        let nobody = Server::at_the_other_end_of(&line);
+        assert_eq!(nobody.only_by_number(), None);
+        assert!(nobody.number.is_none() && nobody.handle.is_none());
     }
 
     /// If the settings say so, the server gets no answer after an alarm, whoever has raised

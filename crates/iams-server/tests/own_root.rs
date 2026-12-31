@@ -131,6 +131,7 @@ mod linux {
             write: all(write),
             connect: Vec::new(),
             services: Vec::new(),
+            ends: None,
         }
     }
 

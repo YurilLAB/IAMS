@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
+use rustix::process::Pid;
 use rustix::thread::CapabilitySet;
 
 use crate::config::{Backend, BreachedPasswordsMode, Config, EmailConfig};
@@ -73,6 +74,8 @@ pub struct Needs {
     /// Folders with the sockets of services on this machine that it connects to.
     /// Usually there are none.
     pub services: Vec<PathBuf>,
+    /// A process that the key keeper ends by its number, because the system has no handles.
+    pub ends: Option<Pid>,
 }
 
 /// What the C library and TLS read while the porter runs: name service
@@ -156,6 +159,7 @@ impl Needs {
             write: Vec::new(),
             connect: Vec::new(),
             services: Vec::new(),
+            ends: None,
         }
     }
 
@@ -225,6 +229,7 @@ impl Needs {
             write,
             connect,
             services,
+            ends: None,
         }
     }
 

@@ -112,6 +112,8 @@ SystemCallFilter=capset seccomp
 SystemCallFilter=landlock_create_ruleset
 SystemCallFilter=landlock_add_rule
 SystemCallFilter=landlock_restrict_self
+SystemCallFilter=pidfd_open
+SystemCallFilter=pidfd_send_signal
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 # Kernels older than 5.13, and those without Landlock, limit files this way. If

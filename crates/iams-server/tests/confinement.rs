@@ -71,6 +71,7 @@ fn porter() -> Needs {
         write: Vec::new(),
         connect: Vec::new(),
         services: Vec::new(),
+        ends: None,
     }
 }
 
@@ -335,6 +336,29 @@ fn only_the_keeper_can_end_another_process() {
         }
         other.wait().unwrap();
     }
+}
+
+/// Where the system has no such handles, it is one process, by its number.
+#[test]
+fn without_a_handle_it_is_only_that_process() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let sleep = || std::process::Command::new("sleep").arg("60").spawn();
+    let [mut server, mut other] = [sleep().unwrap(), sleep().unwrap()];
+    let [first, second] = [&server, &other].map(Pid::from_child);
+    let needs = Needs {
+        ends: Some(first),
+        ..Needs::of_keeper()
+    };
+    confined(needs, move || {
+        let send = |to, signal| Ok(kill_process(to, signal)?);
+        no_such_call(send(second, Signal::KILL));
+        no_such_call(send(first, Signal::STOP));
+        send(first, Signal::KILL).unwrap();
+    });
+    assert!(!server.wait().unwrap().success());
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
 }
 
 /// Databases, message queues, the service manager. Landlock doesn't know them.

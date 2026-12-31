@@ -876,7 +876,8 @@ mistakes, too.
 **A process that stands still** (`pulse.rs`). A thread that does nothing else counts the seconds in which there was no sign of
 life: from the server and the porter over the connections that they have anyway, and from the async runtime of
 its own process. The keeper can end the server, and nobody else, through a handle to that process
-that it got at the start. The others end themselves when they miss somebody.
+that it got at the start. Older systems, such as RHEL 8, have no such handles. There, it is by the server's number, and
+only while that has not ended. The others end themselves when they miss somebody.
 
 **The database** (`iams-store-postgres`, `patience.rs`).
 

@@ -279,6 +279,11 @@ fn conditional(rules: &mut Rules, needs: &Needs) -> Result<(), BackendError> {
         // process that it has a handle for.
         let end = i64::from(libc::SIGKILL);
         when(rules, libc::SYS_pidfd_send_signal, [b.is(end)])?;
+        // Unless the system has no handles.
+        if let Some(server) = needs.ends {
+            let server = i64::from(server.as_raw_nonzero().get());
+            when(rules, libc::SYS_kill, [a.is(server), b.is(end)])?;
+        }
         return Ok(());
     }
 

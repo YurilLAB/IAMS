@@ -79,6 +79,8 @@ struct Site {
     as_root: bool,
     /// Start everything as if this kernel had no Landlock.
     old_kernel: bool,
+    /// The same without handles of processes.
+    without_handles: bool,
     /// How many files it can open.
     files: Option<u32>,
     /// The configuration file says just `data`.
@@ -151,6 +153,7 @@ impl Site {
             env: BTreeMap::new(),
             as_root: false,
             old_kernel: false,
+            without_handles: false,
             files: None,
             relative_data: false,
             started_in: None,
@@ -316,11 +319,16 @@ impl Site {
 
     /// What a thread starts gets its kernel.
     fn on_its_kernel<T: Send>(&self, start: impl FnOnce() -> T + Send) -> T {
-        if !self.old_kernel {
+        if !self.old_kernel && !self.without_handles {
             return start();
         }
         let start = || {
-            old_kernel::hide_landlock();
+            if self.old_kernel {
+                old_kernel::hide_landlock();
+            }
+            if self.without_handles {
+                old_kernel::refuse_handles();
+            }
             start()
         };
         std::thread::scope(|s| s.spawn(start).join().unwrap())
