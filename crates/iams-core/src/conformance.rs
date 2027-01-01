@@ -1255,6 +1255,15 @@ async fn keepers(s: S) {
     assert_eq!(there().await, ["one at 7", "two at 6"]);
     s.purge_expired(KEEPERS_KEPT_SECS + 6).await.unwrap();
     assert_eq!(there().await, ["one at 7"]);
+
+    assert!(s.orders(5).await.unwrap().is_empty());
+    for n in 1..=3 {
+        s.give_order(&format!("order {n}"), n).await.unwrap();
+    }
+    assert_eq!(s.orders(2).await.unwrap(), ["order 3", "order 2"]);
+    // An instance may come back after years.
+    s.purge_expired(100 * KEEPERS_KEPT_SECS).await.unwrap();
+    assert_eq!(s.orders(5).await.unwrap().len(), 3);
 }
 
 /// At several instances in the same moment.

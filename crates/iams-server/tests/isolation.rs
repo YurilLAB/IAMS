@@ -43,6 +43,8 @@ use socket2::{Domain, Socket, Type};
 mod certificate;
 #[path = "isolation/halts.rs"]
 mod halts;
+#[path = "isolation/instances.rs"]
+mod instances;
 #[path = "isolation/leaving.rs"]
 mod leaving;
 #[path = "../../iams-store-postgres/tests/common/line.rs"]

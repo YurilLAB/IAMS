@@ -167,6 +167,8 @@ deployment risks. Production activation is blocked.
 | The same with an excuse: the end of the audit log is missing, an instance has crashed, or the date is from before there were fingerprints | It counts for nothing either until somebody at the machine has looked at it (`system.records_unclear`) | yes |
 | Making an access token or a link with copied keys | They have no mark. Trying one out sets off an alarm. Only applications that check access tokens by themselves don't know (see [Known gaps](#known-gaps)) | yes |
 | Taking the mark of something genuine for something else, or saying in the name of an instance what it has signed | The mark is a signature over all of it, and so is that of a message between key keepers | yes |
+| Starting an instance of one's own with a copy of the master key, the keys for tokens and the password of the database | With `instances = true` in `[operators]`, only those count that people on other computers have approved, by a key that each instance has for itself. What others sign or say counts for nothing, and the `security_contacts` get mail | yes (also with real programs: with the settings of an instance, without them, with an old approval, after a restored backup) |
+| Keeping an instance that was removed, or taking the order out of the database that removes it | The others stop believing it within five seconds of the order, and it ends. Each says which order it goes by, so a missing one shows. An order counts for one installation, and an older one never again | yes (also with real programs) |
 | Pretending to be an instance of an earlier version, which marks nothing | That counts for a day after an update, and for a week if it was there by then. The first instance of an installation knows that there is none | yes |
 | Signing an account, a role or an application with a copied master key, in a backup or with a date from long ago | The log has a fingerprint of everything that was signed. `iams backup check` names what isn't in there, `restore` only brings it back if it is told to, and `--intruder-since` switches it off or leaves it out. The log also says when the store had it for the first time | yes (with a copied key) |
 | Using `iams let-in`, `take-back`, `sign-records` or `enable-account` on the machine, or getting somebody there to do it | With `[operators]`, each of them takes the signature of people on other computers, for exactly this command, account, installation and day, and once. The request says in plain words what it is about. A server that was taken over can't start any of them, with or without operators | yes (every option changed, too few, the wrong ones, used twice, for something else, too old) |
@@ -812,10 +814,13 @@ Tracked in the roadmap:
   configuration file until somebody uses or changes it: if one is deleted before that while IAMS isn't running, that is
   `system.record_missing`.
 - **Membership of a shared store.** By default, a new keeper with the shared keys and database
-  access is reported and trusted. Single-instance deployments can set `only_instance = true`.
-  With [operator-approved keepers](DEPLOYMENT.md#approve-the-key-keepers-that-share-a-database),
+  access is reported and trusted. Single-instance deployments can set `only_instance = true`, and all others
+  should have their operators [approve each instance](DEPLOYMENT.md#approve-each-new-instance): that takes one approval for all of
+  them, and a removed one loses its trust within seconds. Whoever has the folder `signing` can still make tokens
+  for applications that check them by themselves, because these don't know who is an instance.
+  With [a list in the configuration file](DEPLOYMENT.md#approve-the-key-keepers-that-share-a-database),
   a fresh identity needs approval on each existing backend before it can introduce runs or
-  participate in the message exchange. A removed identity loses that trust after coordinated
+  participate in the message exchange, and a removed identity loses that trust after coordinated
   restart. Operators must verify the initial list and any restored configuration separately.
   This does not exclude a compromised approved host, revoke earlier database changes or protect
   shared secrets from root on the keeper machine. A copied local identity still represents that

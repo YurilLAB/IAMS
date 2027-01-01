@@ -78,24 +78,25 @@ inventory check requires explicit review when a dispatch name changes.
 | Authority | NewPassword Invitation OpenInvitation FirstPassword NewTotp ChangeUser AskForChange Saved Unsaved NewRole ChangeClient SealTotp AlertLink OpenAlertLink | Account, invitation, factor, change approval, client and role writes or capability release |
 | Authority | Decoy Bait DecoyClient DecoyAccount TokenOrigin AddSource AddPolicy NameOrganisation WatchKey OpenAlarm NothingToSign WasCreated NoteCreated Open | Operator policy, initialization, alarms and key use. Only immediate local refusals are exempt |
 | Authority | SourceOf Notices ListStore LookAt OutsideLog Instances CountedSince SwitchedOffAt WhichChanged AsItIs | Privileged read, or strictly internal evidence with no release |
-| Authority | Exchange Tally CanRecord AuditEnd CheckAuditEnds TellKeepers HearKeepers | Authenticated bounded control, receipts or evidence only |
+| Authority | Exchange Tally CanRecord AuditEnd CheckAuditEnds TellKeepers HearKeepers HearOrders | Authenticated bounded control, receipts or evidence only |
 | Authority | Parcel ParcelAnswered SayGoodbye LogoutToken MailCode | Outbound delivery, logout signing and protected messaging |
 | Store | create_tenant create_user update_user create_role update_role create_client update_client create_change_request delete_change_request | Tenant and account changes including CLI, bootstrap, SCIM and admin |
 | Store | tenant tenant_by_slug list_tenants user user_by_username list_users find_users idle_users role_by_name list_roles client list_clients change_request list_change_requests list_records | Privileged reads including backup, reports and provisioning |
 | Store | create_pending pending update_pending take_pending put_code redeem_code put_refresh refresh consume_refresh family_marked | Pending flow, code and refresh state including one-use consumption |
 | Store | revoke_family revoke_user_tokens purge_expired | Immediate local block, protected shared mutation |
 | Store | reserve_login_attempt fail_login_attempt release_login_attempt count_for_nobody hold_back record_login_success first_time spend | Local restrictions immediately. Shared writes and any release require exact authorization |
-| Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers ping | Typed control only. Only minimal health is public |
+| Store | tell_instances told_instances keep_audit_end audit_ends tell_keepers told_keepers show_keeper keepers give_order orders ping | Typed control only. Only minimal health is public |
 | Porter | ready open show near edition | Startup, evidence and private checks only |
 | Porter | unused swap_counts deliver drain | Worker and outbound policy, destination and payload check |
-| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter EvidencePorter IssuerVerifier FamilyHolds Porter | Startup fence and all downstream checks |
+| Command | Serve Console Front Cable Keeper Scanner Voter VoteRelay QuorumSigner GrantOrderer TokenOrderer CredentialPorter EvidencePorter IssuerVerifier FamilyHolds Porter Enter | Startup fence and all downstream checks |
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | QuorumJournal | Offline, and only while the voter is stopped. Its own key signs the new beginning, every vote that can still count stays, and whoever starts it has to keep the new checkpoint |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
 | Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack Administrators | Privileged writes and recovery, including changes accepted from the audit log |
 | Command | QuorumStatus CheckConfig CheckIsolation CheckHardware Attempt FindSecrets | Only fixed public status is exempt. Protect diagnostics that reveal configuration or records |
-| Command | Keys Decoy Audit Backup Operator | Subcommands below |
+| Command | Keys Decoy Audit Backup Operator Instance | Subcommands below |
 | OperatorCommand | NewKey Approve List Change | Human authorization, roster replacement and policy |
+| InstanceCommand | Key List Add Remove | Human authorization and roster replacement. The first two only read |
 | BackupCommand | NewKey Create Check Restore | Protected exports and offline recovery |
 | KeysCommand | Rotate | Trusted signing key change |
 | DecoyCommand | Secret Accounts | Protected secret release and seeded records |

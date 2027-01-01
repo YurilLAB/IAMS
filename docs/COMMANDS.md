@@ -32,13 +32,15 @@ iams backup restore   -c iams.toml FILE --key KEY --digest SHA256   go on from a
 iams operator new-key FILE           a key for somebody who approves commands, on their own computer
 iams operator approve --key KEY      read what somebody wants to do on the server, and approve it
 iams operator list | change          -c iams.toml   who approves commands, and go by others from now on
+iams instance key | list             -c iams.toml   the key of this instance, and which ones the operators have approved
+iams instance add | remove KEY...    -c iams.toml   another one counts, or one doesn't any more, at all instances within seconds
 iams take-back        -c iams.toml --intruder-since TIME   after a break-in: list what was changed since, and undo it with --accept (IAMS must be stopped)
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit
 iams find-secrets     PATH...        look for API keys, tokens and passwords in files
 iams prepare-database -c iams.toml --role ROLE   update the tables, give ROLE only the rights it needs
 iams sign-records     -c iams.toml   show what is in the store without a signature, and what is missing (--accept: sign and create it)
-iams keeper-key       FILE           an identity for the key keeper of this instance, if several share a database
+iams keeper-key       FILE           an identity for this instance, if it isn't to be in its data folder
 ```
 
 Only for the [experiment with several key keepers](QUORUM.md):

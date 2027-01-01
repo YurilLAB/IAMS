@@ -130,6 +130,8 @@ with a copy, counts for nothing, and gives the thief away:
 | `system.records_forged` | The store has an account, a role or an application that no instance has signed. Nobody can use it, and an account not even with the right password | The same |
 | `system.records_unclear` | The same, but there may be another reason: the last lines of the audit log are missing, an instance has ended a moment after its first start, or somebody has put back a very old copy of the store | If one of these is true, look at `iams sign-records`, and sign what is right with `--accept`. If not, take it as forged |
 | `system.instance_joined` | An instance uses the database that this one has never heard of | If it isn't yours, the same as for forged ones |
+| `system.instance_refused` | Somebody has the keys and the password of the database, and isn't on the [list of instances](DEPLOYMENT.md#approve-each-new-instance). Nobody believes them | If it isn't an instance of yours that still has to be approved or stopped, the same as for forged ones |
+| `system.orders_missing` | The operators have said something about the instances, and this one hasn't got it | Run `iams instance list` at each. If the operators are the same everywhere, somebody has taken it out of the database: run the last `iams instance add` or `remove` again, and change the password of the database |
 | `system.instance_twice` | Two instances have the same audit log: somebody has copied a whole data folder | The same |
 
 - **The owner of a forged account can't get in either** until that is put right: nobody knows what else the thief has changed. A backup has

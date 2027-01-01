@@ -244,7 +244,9 @@ iams backup restore iams-20261228-020000.backup --key recovery-1.key \
   you know where all of them come from, add `--keep-unexplained`.
 - **Everybody has to sign in again.**
 - **If there are several instances**, stop all of them first, restore at one of them, and start the others again. What
-  is restored is newer to them than anything they remember, so nobody is turned away.
+  is restored is newer to them than anything they remember, so nobody is turned away. If the operators [approve each
+  instance](DEPLOYMENT.md#approve-each-new-instance), only the one where you have restored it is on the list from then on: add
+  the others again.
 - **If there was an alarm** in the last hours before the end, [nobody new gets in](#after-an-alarm-nobody-new-gets-in)
   at the new place either, and the command says until when. `iams enable-account` works all the same.
 - **If it is interrupted**, run the same command again. IAMS doesn't start with half of a backup.
@@ -304,7 +306,8 @@ and passkeys. What else happens:
 - **Everything else that comes from the master key is new, too.** Whoever has written down a certificate or a public
   key of IAMS needs the new one. Applications that use OpenID Connect fetch it by themselves.
 - **If there are several instances**, set the others up anew with the new `master.key` and the folder `signing`. One that
-  still has the old key doesn't start with this store, and says why.
+  still has the old key doesn't start with this store, and says why. If the operators [approve each
+  instance](DEPLOYMENT.md#approve-each-new-instance), each of them waits for that.
 - **No browser is known any more**, so [policies](ADMINISTRATION.md#rules-who-when-from-where-and-how) with `device = "known"` keep people
   out for a day, and those with `device = "confirmed"` until the browser is confirmed again. The command names them.
   Make an exception for whoever has to get in before that.

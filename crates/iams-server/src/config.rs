@@ -1167,6 +1167,17 @@ impl Config {
         .into_iter()
         .filter_map(|(is_weak, what)| is_weak.then_some(what))
         .collect();
+        if let Some(operators) = &self.operators
+            && !self.storage.is_alone()
+            && operators.keepers().is_empty()
+            && !operators.approve_instances()
+        {
+            found.push(
+                "[operators] without instances = true; whoever has copied the master key and the \
+                 password of the database can add an instance of their own"
+                    .into(),
+            );
+        }
         for t in &self.tenants {
             let users = t.users.iter().map(|u| (&u.username, &u.password_hash));
             let clients = t.clients.iter().map(|c| (&c.client_id, &c.secret_hash));
@@ -1278,8 +1289,21 @@ impl Config {
             .operators
             .as_ref()
             .is_some_and(|o| !o.keepers().is_empty());
-        if self.server.keeper_key.is_some() != roster {
-            return bad("server.keeper_key and operators.keepers must be set together");
+        let approves = self
+            .operators
+            .as_ref()
+            .is_some_and(Operators::approve_instances);
+        if self.server.keeper_key.is_some() != roster && !approves {
+            return bad(
+                "server.keeper_key goes with operators.keepers or operators.instances = true, and \
+                 operators.keepers with server.keeper_key",
+            );
+        }
+        if approves && self.storage.is_alone() {
+            return bad(
+                "operators.instances = true is for several instances that share a PostgreSQL \
+                 database, without only_instance",
+            );
         }
         if let Some(path) = &self.server.keeper_key {
             if !path.is_absolute() && path != Path::new(crate::keystore::FROM_MANAGER) {

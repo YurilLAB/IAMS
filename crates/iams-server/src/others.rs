@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use iams_core::model::User;
 use iams_core::store::InstanceMessage;
 use iams_core::{Clock, Store, StoreError, SystemClock, UserId};
+use iams_oidc::authority::orders::{HeardOrders, LONGEST_ORDER, MOST_ORDERS};
 use iams_oidc::authority::{Authority, ForKeepers, HeardKeepers, LONGEST_MESSAGE, LocalAuthority};
 
 use crate::config::Config;
@@ -42,6 +43,8 @@ pub trait AmongKeepers {
         messages: Vec<String>,
         signs: Option<Vec<String>>,
     ) -> Result<HeardKeepers, String>;
+    /// These are all orders of the operators that the store has, the newest first.
+    fn obey(&self, orders: Vec<String>) -> Result<HeardOrders, String>;
 }
 
 impl AmongKeepers for &dyn Authority {
@@ -57,6 +60,10 @@ impl AmongKeepers for &dyn Authority {
         self.hear_keepers(messages, signs)
             .map_err(|e| e.to_string())
     }
+
+    fn obey(&self, orders: Vec<String>) -> Result<HeardOrders, String> {
+        self.hear_orders(orders).map_err(|e| e.to_string())
+    }
 }
 
 /// Where this instance is with it.
@@ -66,6 +73,9 @@ pub struct Others {
     got: Option<u64>,
     shown_at: Option<u64>,
     read: Read,
+    /// The orders that the keeper has heard, as the store has them.
+    orders: Option<Vec<String>>,
+    ends: Option<String>,
     fails: bool,
     warned: bool,
 }
@@ -195,7 +205,28 @@ impl Saved {
     }
 }
 
+/// Orders that the store has, as many of the newest as the key keeper takes at once.
+pub(crate) async fn orders_in(store: &dyn Store) -> Result<Vec<String>, StoreError> {
+    let mut orders = store.orders(MOST_ORDERS).await?;
+    // Nobody has given any of that length.
+    orders.retain(|order| order.len() <= LONGEST_ORDER);
+    let mut size = 0;
+    let fits = orders.iter().take_while(|order| {
+        size += order.len();
+        size <= LONGEST_MESSAGE
+    });
+    let fits = fits.count();
+    orders.truncate(fits);
+    Ok(orders)
+}
+
 impl Others {
+    /// Why this instance has to end, if the operators have said so. Where the key keeper is
+    /// a process of its own, it ends by itself.
+    pub fn ends(&self) -> Option<&str> {
+        self.ends.as_deref()
+    }
+
     /// To be called every few seconds. If the store doesn't take part now, nothing
     /// is lost.
     pub async fn go(
@@ -235,6 +266,18 @@ impl Others {
     ) -> Result<(), String> {
         let text = |e: StoreError| e.to_string();
         let mut to_show = self.shown_at.is_none_or(|at| now >= at + SHOWN_EVERY_SECS);
+        // First of all: whoever isn't an instance any more has nothing to say.
+        let orders = orders_in(store).await.map_err(text)?;
+        if self.orders.as_ref() != Some(&orders) {
+            let HeardOrders { is_new, ends } = keeper.obey(orders.clone())?;
+            self.orders = Some(orders);
+            // Whoever has given it waits for that.
+            to_show |= is_new;
+            if ends.is_some() {
+                self.ends = ends;
+                return Ok(());
+            }
+        }
         for _ in 0..MOST_TOLD {
             let told = keeper.tell(self.got, std::mem::take(&mut saved))?;
             let ForKeepers {
@@ -317,6 +360,7 @@ mod tests {
     #[derive(Default)]
     struct Keeper {
         heard: Mutex<Vec<String>>,
+        orders: Mutex<Vec<Vec<String>>>,
         signs: Mutex<usize>,
         got: Mutex<u64>,
     }
@@ -342,6 +386,11 @@ mod tests {
             self.heard.lock().extend(messages);
             *self.signs.lock() += signs.map_or(0, |s| s.len());
             Ok(HeardKeepers::default())
+        }
+
+        fn obey(&self, orders: Vec<String>) -> Result<HeardOrders, String> {
+            self.orders.lock().push(orders);
+            Ok(HeardOrders::default())
         }
     }
 

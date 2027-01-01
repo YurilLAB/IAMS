@@ -41,6 +41,7 @@ use iams_crypto::{KeyRing, SealKey, SigningKey, VerifyingKey};
 use iams_fault::{Condvar, Critical, Mutex};
 use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::authority::compared::{RECORDS_FOUND, STORE_ACCEPTED};
+use iams_oidc::authority::orders::HeardOrders;
 use iams_oidc::authority::{
     Ask, Authority, BACKUP_MADE, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply,
     Signed, StoreList,
@@ -50,11 +51,12 @@ use iams_oidc::defence::{
     ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPROVED, AUDIT_LOG_BEGUN, AUDIT_LOG_CUT,
     AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE, AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED,
     BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_CONFIRMED, BROWSER_SWAPPED, COLLECTOR_CHANGED,
-    FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN,
-    LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN,
-    OPERATORS_DIFFER, OPERATORS_SET, POLICY_REFUSED, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE,
-    RECORDS_UNCLEAR, RESTARTED, RUN_BEGAN, RUN_ELSEWHERE, SENT, SESSION_OVERUSED, SETTINGS_CHANGED,
-    SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, UNRECORDED,
+    FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_REFUSED, INSTANCE_TWICE,
+    LET_IN, LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, MISTAKE, NOT_APPROVED,
+    NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, ORDERS_MISSING, POLICY_REFUSED, RECORD_OUTDATED,
+    RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED, RUN_BEGAN, RUN_ELSEWHERE, SENT,
+    SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
+    UNRECORDED,
 };
 use rustix::io::Errno;
 use rustix::net::{
@@ -108,7 +110,7 @@ const OF_THE_BACK: [&str; 3] = [FRONT_CONNECTED, FRONT_GONE, FRONT_REFUSED];
 
 /// Events that only the authority or this process can know of, whatever became of
 /// them.
-const NOT_FOR_THE_SERVER: [&str; 52] = [
+const NOT_FOR_THE_SERVER: [&str; 54] = [
     ACCOUNT_ENABLED,
     ADMINISTRATOR_APPROVED,
     "system.stop",
@@ -116,7 +118,9 @@ const NOT_FOR_THE_SERVER: [&str; 52] = [
     FRONT_GONE,
     FRONT_REFUSED,
     INSTANCE_JOINED,
+    INSTANCE_REFUSED,
     INSTANCE_TWICE,
+    ORDERS_MISSING,
     RUN_BEGAN,
     RUN_ELSEWHERE,
     ALARM_ELSEWHERE,
@@ -201,6 +205,8 @@ enum Question {
     TellKeepers(Option<u64>, Vec<(UserId, u64)>),
     /// Only from the porter: what those had to say.
     HearKeepers(Vec<String>, Option<Vec<String>>),
+    /// The porter found these orders in the store.
+    HearOrders(Vec<String>),
     /// Only from the porter: something by which this application knows that this
     /// person was signed out, and of which session if it isn't all of them.
     LogoutToken(Box<User>, Box<OAuthClient>, Option<String>),
@@ -235,6 +241,7 @@ enum Answer {
     IsUrgent(bool),
     ForKeepers(ForKeepers),
     HeardKeepers(HeardKeepers),
+    HeardOrders(HeardOrders),
     Strange(Vec<(RecordKind, String)>),
     LogoutToken(Result<String, Refusal>),
     Alive,
@@ -817,6 +824,13 @@ impl AmongKeepers for Reporter {
             other => Err(no_answer(other)),
         }
     }
+
+    fn obey(&self, orders: Vec<String>) -> Result<HeardOrders, String> {
+        match self.0.ask(&Question::HearOrders(orders)) {
+            Answer::HeardOrders(heard) => Ok(heard),
+            other => Err(no_answer(other)),
+        }
+    }
 }
 
 impl Signer for Reporter {
@@ -1069,7 +1083,9 @@ pub fn run() -> Result<(), String> {
     // what is left of an intruder who ran into the limits of the server.
     let stopped = keeper.hangs_up();
     let crashed = !stopped && !keeper.closed.load(Ordering::SeqCst);
-    let how = if stopped {
+    let how = if keeper.authority.ends().is_some() {
+        "stopped by the operators"
+    } else if stopped {
         "stopped after an alarm"
     } else if keeper.has_stopped.load(Ordering::SeqCst) {
         crashes::HALTED
@@ -1082,10 +1098,13 @@ pub fn run() -> Result<(), String> {
         Ok(())
     };
     if stopped {
-        tracing::error!(
-            "IAMS ends because of this alarm, and doesn't start again until somebody has looked \
-             into it and set security.alarms_since"
-        );
+        match keeper.authority.ends() {
+            Some(why) => tracing::error!("IAMS ends: {why}"),
+            None => tracing::error!(
+                "IAMS ends because of this alarm, and doesn't start again until somebody has \
+                 looked into it and set security.alarms_since"
+            ),
+        }
         // The real one would end by itself.
         server.end();
     }
@@ -1172,10 +1191,10 @@ impl Keeper {
         })
     }
 
-    /// After an alarm, the server gets no more answers, if the settings say so.
-    /// Whether that is so.
+    /// After an alarm, the server gets no more answers, if the settings say so, and none if
+    /// the operators have said that this instance has to end. Whether that is so.
     fn hangs_up(&self) -> bool {
-        if self.authority.must_stop().is_none() {
+        if self.authority.ends().is_none() && self.authority.must_stop().is_none() {
             return false;
         }
         self.hang_up();
@@ -1372,6 +1391,11 @@ impl Keeper {
                     Ok(_) => Answer::Refused,
                 }
             }
+            Question::HearOrders(given) => match self.authority.ask(Ask::HearOrders { given }) {
+                Ok(Reply::HearOrders(heard)) => Answer::HeardOrders(heard),
+                Err(e) => Answer::Failed(e.to_string()),
+                Ok(_) => Answer::Refused,
+            },
             Question::LogoutToken(user, client, session) => {
                 let ask = Ask::LogoutToken {
                     user,
@@ -1460,6 +1484,7 @@ impl Keeper {
             | Question::IsUrgent
             | Question::TellKeepers(..)
             | Question::HearKeepers(..)
+            | Question::HearOrders(..)
             | Question::LogoutToken(..) => {
                 self.authority.alarm("pretend to be the porter");
                 Answer::Refused
@@ -1481,6 +1506,7 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
             Some("come between the audit log and its collector")
         }
         Ask::TellKeepers { .. } | Ask::HearKeepers { .. } => Some("come between the key keepers"),
+        Ask::HearOrders { .. } => Some("come between the operators and the key keeper"),
         Ask::LogoutToken { .. } => Some("speak to an application in the name of IAMS"),
         _ => None,
     }
@@ -1654,6 +1680,7 @@ mod tests {
             "system.keeper_alarm_elsewhere",
             "system.keeper_alarm_open",
             "system.instance_joined",
+            "system.instance_refused",
             "system.instance_twice",
             "system.let_in",
             "system.long_silence",
@@ -1662,6 +1689,7 @@ mod tests {
             "system.not_approved",
             "system.operators_differ",
             "system.operators_set",
+            "system.orders_missing",
             "system.record_outdated",
             "system.records_forged",
             "system.records_found",
@@ -1924,7 +1952,7 @@ mod tests {
     fn what_keepers_tell_each_other_goes_past_the_server() {
         let (k, dir) = keeper();
         k.expect_porter();
-        let (tell, hear) = (
+        let (tell, hear, obey) = (
             Ask::TellKeepers {
                 got: None,
                 saved: vec![],
@@ -1933,18 +1961,27 @@ mod tests {
                 messages: vec![],
                 signs: None,
             },
+            Ask::HearOrders { given: vec![] },
         );
-        for ask in [tell, hear] {
+        for ask in [tell, hear, obey] {
             assert!(matches!(
                 k.answer(Question::Ask(Box::new(ask))),
                 Answer::Refused
             ));
         }
         let tell = || Question::TellKeepers(None, vec![]);
-        for question in [tell(), Question::HearKeepers(vec![], None)] {
+        for question in [
+            tell(),
+            Question::HearKeepers(vec![], None),
+            Question::HearOrders(vec![]),
+        ] {
             assert!(matches!(k.answer(question), Answer::Refused));
         }
-        let tried = ["come between the key keepers", "pretend to be the porter"];
+        let tried = [
+            "come between the key keepers",
+            "come between the operators and the key keeper",
+            "pretend to be the porter",
+        ];
         assert_eq!(alarms(&dir), tried);
         assert!(matches!(k.answer_porter(tell()), Answer::ForKeepers(_)));
         // How many there are is no secret.

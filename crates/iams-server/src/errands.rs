@@ -685,6 +685,8 @@ macro_rules! store_functions {
             told_keepers(after: i64, most: u32) -> Vec<InstanceMessage> = [i64, u32](after, most);
             show_keeper(name: &str, body: &str, now: u64) -> () = [String, String, u64](&name, &body, now);
             keepers() -> Vec<String> = []();
+            give_order(body: &str, now: u64) -> () = [String, u64](&body, now);
+            orders(most: u32) -> Vec<String> = [u32](most);
             purge_expired(now: u64) -> usize = [u64](now);
             ping() -> () = []();
         }
@@ -789,6 +791,8 @@ mod tests {
                         | "told_keepers"
                         | "show_keeper"
                         | "keepers"
+                        | "give_order"
+                        | "orders"
                 );
                 if crate::scanner::schema(name, arguments) == private {
                     self.1.lock().insert(format!("wrong decision for {name}"));

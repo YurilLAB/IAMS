@@ -73,6 +73,14 @@ const LONGEST_LIST: usize = 2_200;
 pub const WAYS_IN: &str = "sign_in_methods";
 /// In a record or request about operators: whether it takes them to be an administrator.
 const ADMINISTRATORS: &str = "administrators";
+/// In a record or request about instances: the how-manyth it is.
+const NUMBER: &str = "number";
+/// In a record about them: which request that was.
+const ORDER: &str = "order";
+/// In a request about instances: which there were before.
+const BEFORE: &str = "before";
+/// In both: for which master key. No other installation has it.
+const INSTALLATION: &str = "installation";
 /// They are gone.
 pub const WAYS_IN_TAKEN: &str = "taken away";
 /// Other instances that haven't been there for so long are gone.
@@ -88,8 +96,23 @@ pub struct Operators {
     recovery: BTreeSet<String>,
     /// Empty only if the installation doesn't use keeper identities.
     keepers: BTreeSet<KeeperKey>,
+    /// Which order the list of these comes from, see [`crate::orders`].
+    order: OrderId,
     /// Whether it takes them to be an administrator.
     administrators: bool,
+    /// Only in the settings: whether it takes them for a new instance. The list is on
+    /// record then, and not in the file.
+    instances: bool,
+}
+
+/// An order of the operators, by its number. If there are two with the same, every instance
+/// goes by the same one of them, and so by the larger.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OrderId {
+    /// 0 if nobody has given any.
+    pub number: u64,
+    /// Tells them apart.
+    pub id: String,
 }
 
 /// `[operators]`
@@ -102,6 +125,8 @@ struct Settings {
     keepers: Option<Vec<String>>,
     #[serde(default)]
     administrators: bool,
+    #[serde(default)]
+    instances: bool,
 }
 
 /// For the process that has the keys.
@@ -116,8 +141,12 @@ struct Sent {
         deserialize_with = "present_keys"
     )]
     keepers: Option<Vec<String>>,
+    #[serde(default)]
+    order: OrderId,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     administrators: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    instances: bool,
 }
 
 // Only a missing list means no restriction. A null value isn't a list.
@@ -132,8 +161,17 @@ fn one() -> usize {
 /// Read `[operators]`. Without the recovery keys, which are in another section.
 pub fn from_settings<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Operators>, D::Error> {
     let settings = Settings::deserialize(from)?;
+    if settings.instances && settings.keepers.is_some() {
+        return Err(serde::de::Error::custom(
+            "operators.instances = true keeps the list of instances on record (see `iams instance \
+             list`), so take operators.keepers out",
+        ));
+    }
     let all = Operators::read_keys(&settings.keys, settings.needed, settings.keepers);
-    let all = all.map(|all| all.for_administrators(settings.administrators));
+    let all = all.map(|all| Operators {
+        instances: settings.instances,
+        ..all.for_administrators(settings.administrators)
+    });
     all.map(Some).map_err(serde::de::Error::custom)
 }
 
@@ -143,6 +181,8 @@ impl TryFrom<Sent> for Operators {
     fn try_from(from: Sent) -> Result<Self, String> {
         let mut all = Self::read_keys(&from.keys, from.needed, from.keepers)?;
         all.recovery = from.recovery;
+        all.order = from.order;
+        all.instances = from.instances;
         Ok(all.for_administrators(from.administrators))
     }
 }
@@ -154,7 +194,9 @@ impl From<Operators> for Sent {
             needed: all.needed,
             keepers: (!all.keepers.is_empty()).then(|| all.keeper_names()),
             recovery: all.recovery,
+            order: all.order,
             administrators: all.administrators,
+            instances: all.instances,
         }
     }
 }
@@ -193,8 +235,64 @@ impl Operators {
             needed,
             recovery: BTreeSet::new(),
             keepers: BTreeSet::new(),
+            order: OrderId::default(),
             administrators: false,
+            instances: false,
         })
+    }
+
+    /// Whether it takes them for a new instance, going by the settings.
+    pub fn approve_instances(&self) -> bool {
+        self.instances
+    }
+
+    /// The same with this list of instances, which comes from that order.
+    #[must_use]
+    pub fn with_instances(self, keepers: BTreeSet<KeeperKey>, order: OrderId) -> Self {
+        Self {
+            keepers,
+            order,
+            instances: false,
+            ..self
+        }
+    }
+
+    /// After a backup was restored, there are these instances only. Orders from before must
+    /// not count any more, and there may have been some since that backup was made. None of
+    /// them has as high a number as the time, in seconds.
+    #[must_use]
+    pub fn only_here(self, keepers: BTreeSet<KeeperKey>, now: u64) -> Self {
+        let order = OrderId {
+            number: now.max(self.order.number + 1),
+            id: String::new(),
+        };
+        self.with_instances(keepers, order)
+    }
+
+    /// What the settings say, as it is compared with what is on record (`there`): which
+    /// instances there are is for the record to say, if it takes the operators for that.
+    #[must_use]
+    pub fn beside(self, there: Option<&Self>) -> Self {
+        let order = there.map(|t| t.order.clone()).unwrap_or_default();
+        let keepers = match self.instances {
+            true => there.map(|t| t.keepers.clone()).unwrap_or_default(),
+            false => self.keepers.clone(),
+        };
+        self.with_instances(keepers, order)
+    }
+
+    /// Which order the list of instances comes from.
+    pub fn order(&self) -> &OrderId {
+        &self.order
+    }
+
+    /// Whether all but the instances is the same.
+    fn are_the_same_people(&self, other: &Self) -> bool {
+        let without = |all: &Self| {
+            all.clone()
+                .with_instances(BTreeSet::new(), OrderId::default())
+        };
+        without(self) == without(other)
     }
 
     /// The same, and whether it takes them to be an administrator.
@@ -278,6 +376,10 @@ impl Operators {
         if self.administrators {
             details.push((ADMINISTRATORS, true.to_string()));
         }
+        if self.order.number > 0 {
+            details.push((NUMBER, self.order.number.to_string()));
+            details.push((ORDER, self.order.id.clone()));
+        }
         details
     }
 
@@ -291,6 +393,12 @@ impl Operators {
         if let Some(keys) = about.get("keepers") {
             all.keepers = keeper_keys(keys.split(' ')).ok()?;
         }
+        if let Some(number) = about.get(NUMBER) {
+            all.order = OrderId {
+                number: number.parse().ok()?,
+                id: about.get(ORDER).cloned().unwrap_or_default(),
+            };
+        }
         let administrators = about.get(ADMINISTRATORS).map(String::as_str);
         Some(all.for_administrators(administrators == Some("true")))
     }
@@ -300,6 +408,84 @@ impl Operators {
         let act = Act::new(Command::Operators);
         let details = self.details().into_iter();
         details.fold(act, |act, (name, value)| act.about(name, value))
+    }
+
+    /// That from now on, there are these instances, and no others.
+    pub fn act_on_instances(
+        &self,
+        keepers: BTreeSet<KeeperKey>,
+        installation: &str,
+    ) -> Result<Act, String> {
+        if keepers.len() > MOST_KEEPERS {
+            return Err(format!("there can be {MOST_KEEPERS} instances at most"));
+        }
+        let before = self.keeper_names().join(" ");
+        let next = OrderId {
+            number: self.order.number + 1,
+            id: String::new(),
+        };
+        let new = self.clone().with_instances(keepers, next);
+        let details = new.details().into_iter();
+        let details = details.filter(|(name, _)| *name != ORDER);
+        let act = details.fold(Act::new(Command::Instances), |act, (name, value)| {
+            act.about(name, value)
+        });
+        Ok(act.about(BEFORE, before).about(INSTALLATION, installation))
+    }
+
+    /// What this request makes of them, if it is one about instances that comes after all
+    /// that they have gone by.
+    fn after(&self, request: &Request, id: String) -> Option<Self> {
+        self.after_act(&request.act, id)
+    }
+
+    fn after_act(&self, act: &Act, id: String) -> Option<Self> {
+        let about = &act.about;
+        let mut new = Self::read(about).filter(|_| act.command == Command::Instances)?;
+        new.order.id = id;
+        // If this is the very next one, whoever has approved it must have seen what there was.
+        // An instance that has no list yet can't tell.
+        let has_shown = about.get(BEFORE) == Some(&self.keeper_names().join(" "));
+        let is_next = new.order.number == self.order.number + 1 && !self.keepers.is_empty();
+        let fits = new.order > self.order
+            && self.are_the_same_people(&new)
+            && !new.keepers.is_empty()
+            && (has_shown || !is_next);
+        fits.then_some(new)
+    }
+
+    /// The last of these orders, if it comes after all that they have gone by, and if they
+    /// have given it for this installation. What they want from then on, and the order.
+    pub fn follow(
+        &self,
+        orders: &[String],
+        issuer: &str,
+        installation: &str,
+    ) -> Option<(Self, Pass)> {
+        let orders = orders.iter().filter_map(|order| {
+            let Order {
+                request: text,
+                signatures,
+            } = serde_json::from_str(order).ok()?;
+            let request = Request::read(&text).ok()?;
+            let is_here = request.issuer == issuer
+                && request.act.about.get(INSTALLATION).map(String::as_str) == Some(installation);
+            let new = self.after(&request, id_of(&text)).filter(|_| is_here)?;
+            let all = signatures.iter().map(String::as_str);
+            self.have_approved(&text, all).ok()?;
+            let given = Given {
+                request: text,
+                signatures,
+                command: Command::Instances,
+            };
+            Some((new, Pass(Some(given))))
+        });
+        orders.max_by(|(a, _), (b, _)| a.order.cmp(&b.order))
+    }
+
+    /// Record that there are these instances from now on, as the operators have said.
+    pub fn instances_event(&self, pass: &Pass, installation: &str) -> Event {
+        pass.mark(self.event(BY_OPERATORS).detail(INSTALLATION, installation))
     }
 
     /// The same as [`describe`](Self::describe), and who can open the backups.
@@ -418,6 +604,8 @@ pub enum Command {
     EnableAccount,
     /// `iams operator change`
     Operators,
+    /// `iams instance add` and `iams instance remove`. Goes for every instance.
+    Instances,
 }
 
 impl Command {
@@ -440,6 +628,7 @@ impl Command {
             Self::SignRecords => "iams sign-records",
             Self::EnableAccount => "iams enable-account",
             Self::Operators => "iams operator change",
+            Self::Instances => "iams instance",
         }
     }
 }
@@ -493,6 +682,14 @@ impl Act {
     }
 }
 
+/// An order of the operators, as the store has it for every instance.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Order {
+    request: String,
+    signatures: Vec<String>,
+}
+
 /// What people on other computers are asked to approve.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -535,6 +732,10 @@ impl Request {
             if new.administrators && request.previous_administrators.is_none() {
                 return Err("what it says about administrators doesn't fit the request".into());
             }
+        } else if request.act.command == Command::Instances
+            && Operators::read(&request.act.about).is_none_or(|new| new.keepers.is_empty())
+        {
+            return Err("the request names no valid instances".into());
         } else if request.previous_keepers.is_some() || request.previous_administrators.is_some() {
             return Err("this command can't change key keepers or administrators".into());
         }
@@ -608,6 +809,8 @@ pub struct Standing {
     pub operators: Option<Operators>,
     /// Which record says so.
     pub since: Option<usize>,
+    /// For which installation the orders about instances are.
+    installation: Option<String>,
     /// What was done without them.
     pub unapproved: Vec<Unapproved>,
 }
@@ -635,14 +838,27 @@ impl Standing {
                 };
                 let signatures = by.unwrap_or_default().split(' ');
                 let request = Request::read(text).ok().filter(|r| {
-                    Some(&r.log) == name.as_ref()
-                        && operators.previous_keepers(&r.act) == r.previous_keepers
-                        && operators.previous_administrators(&r.act) == r.previous_administrators
-                        && r.is_good_at(record.ts).is_ok()
-                        && operators.have_approved(text, signatures).is_ok()
+                    let fits = match r.act.command {
+                        // It may have been given at another instance, and long ago.
+                        Command::Instances => {
+                            let its = r.act.about.get(INSTALLATION);
+                            let here = all.installation.as_ref().or(its);
+                            let is_here = its.is_some() && its == here;
+                            is_here && operators.after(r, id_of(text)).is_some()
+                        }
+                        _ => {
+                            Some(&r.log) == name.as_ref()
+                                && operators.previous_keepers(&r.act) == r.previous_keepers
+                                && operators.previous_administrators(&r.act)
+                                    == r.previous_administrators
+                                && r.is_good_at(record.ts).is_ok()
+                        }
+                    };
+                    fits && operators.have_approved(text, signatures).is_ok()
                 });
                 if let Some(request) = request
-                    && used.insert(id_of(text))
+                    // Its number sees to that.
+                    && (used.insert(id_of(text)) || request.act.command == Command::Instances)
                 {
                     approved.insert(id_of(text), request.act);
                 }
@@ -653,12 +869,21 @@ impl Standing {
                     || is_first_start && command == Command::SignRecords
                     || is_of_operators && is_by_restore(log, at);
                 let act = detail("request").and_then(|id| approved.get(id));
+                let its = act.and_then(|act| act.about.get(INSTALLATION)).cloned();
                 let fits = match act {
                     _ if is_of_operators && new.is_none() => {
                         Err("invalid operators or key keepers")
                     }
                     _ if is_free => Ok(()),
                     None => Err("nobody has approved it"),
+                    Some(act) if is_of_operators && act.command == Command::Instances => {
+                        let now = all.operators.as_ref();
+                        let id = detail("request").unwrap_or_default().to_string();
+                        let wanted = now.and_then(|now| now.after_act(act, id));
+                        (wanted == new)
+                            .then_some(())
+                            .ok_or("they have approved others")
+                    }
                     Some(act) if act.command != command => Err("they have approved something else"),
                     Some(act) if is_of_operators => (Operators::read(&act.about) == new)
                         .then_some(())
@@ -676,6 +901,9 @@ impl Standing {
                 }
                 match fits {
                     Ok(()) if new.is_some() => {
+                        // With a new master key, it is another one.
+                        let is_restored = detail("by") == Some(BY_RESTORE);
+                        all.installation = its.or(all.installation.filter(|_| !is_restored));
                         is_first_start = all.operators.is_none() && detail("by") == Some(FIRST);
                         (all.operators, all.since) = (new, Some(at));
                     }
@@ -916,11 +1144,29 @@ fn differs(approved: &Act, now: &Act) -> String {
 }
 
 impl Pass {
+    /// For the store, so that every instance hears of it. Nothing if nobody had to approve
+    /// it.
+    pub fn order(&self) -> Option<String> {
+        let given = self.0.as_ref()?;
+        let order = Order {
+            request: given.request.clone(),
+            signatures: given.signatures.clone(),
+        };
+        Some(serde_json::to_string(&order).expect("nothing in it can fail"))
+    }
+
     /// Put it on record, before anything is done. From then on, it is used.
     pub fn record(&self, audit: &AuditLog, now: u64) -> Result<(), String> {
-        let Some(given) = &self.0 else {
+        let Some(event) = self.event() else {
             return Ok(());
         };
+        let recorded = audit.record(now, event);
+        recorded.map(drop).map_err(|e| e.to_string())
+    }
+
+    /// The same, for somebody else to record. Nothing if nobody had to approve it.
+    pub fn event(&self) -> Option<Event> {
+        let given = self.0.as_ref()?;
         let names = given.signatures.iter();
         let names: Vec<_> = names.filter_map(|s| s.split(':').next()).collect();
         let event = Event::new("system", APPROVED, Outcome::Success)
@@ -929,8 +1175,7 @@ impl Pass {
             .detail("request", id_of(&given.request))
             .detail("request_text", &given.request)
             .detail("signatures", given.signatures.join(" "));
-        let recorded = audit.record(now, event);
-        recorded.map(drop).map_err(|e| e.to_string())
+        Some(event)
     }
 
     /// Say in the record of what was done whose approval it had.
@@ -1122,6 +1367,35 @@ pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, Stri
                 ),
             };
         }
+        Command::Instances => {
+            let new = Operators::read(&request.act.about);
+            let new = new.ok_or("the request names no valid instances")?;
+            let before = about(BEFORE).split_whitespace();
+            let before: BTreeSet<_> = before.filter_map(|key| key.parse().ok()).collect();
+            let mut list = |what: &str, keys: Vec<&KeeperKey>| {
+                if !keys.is_empty() {
+                    let _ = writeln!(says, "  {what}");
+                    keys.iter().for_each(|key| {
+                        let _ = writeln!(says, "    {key}");
+                    });
+                }
+            };
+            list(
+                "A NEW INSTANCE of IAMS, which counts as much as all others from then on: it signs \
+                 accounts, and decides who is let in. Compare the key with what `iams instance \
+                 key` says at that machine:",
+                new.keepers.difference(&before).collect(),
+            );
+            list(
+                "NO INSTANCE ANY MORE: the others don't believe anything that it says or signs from \
+                 then on, and it ends.",
+                before.difference(&new.keepers).collect(),
+            );
+            list(
+                "As before, going by what that machine says:",
+                new.keepers.intersection(&before).collect(),
+            );
+        }
         Command::Operators => {
             let new = Operators::read(&request.act.about);
             let new = new.ok_or("the request names no operators")?;
@@ -1311,21 +1585,25 @@ pub fn read_key(
 /// `iams operator change`: go by those in the settings. Says what has come of it.
 pub fn change(cfg: &Config, key: MasterKeyFrom, approvals: &[String]) -> Result<String, String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
-    let Some(new) = &cfg.operators() else {
+    let Some(new) = cfg.operators() else {
         return Err(
             "the configuration file has no [operators]. Without any, whoever is at the machine \
              could use every command, so there is no way to go back to that"
                 .into(),
         );
     };
-    if let Some(path) = &keystore::keeper_key(&cfg.server) {
-        keystore::keeper_secret(path, Some(new)).map_err(|e| text(&e))?;
+    if let Some(path) = &keystore::keeper_key(&cfg.server)
+        && !new.approve_instances()
+    {
+        keystore::keeper_secret(path, Some(&new)).map_err(|e| text(&e))?;
     }
     let opened = runtime::open_for_change(KeySettings::of_a_command(cfg, key));
     let held = opened.map_err(|e| text(&e))?;
     let log = iams_audit::read_jsonl(&runtime::audit_path(&cfg.server.data_dir));
     let (log, now) = (log.map_err(|e| text(&e))?.0, SystemClock.now());
     let gate = Gate::new(&log, &cfg.server.issuer);
+    // Which instances there are is not for this command.
+    let new = &new.beside(gate.operators());
     if gate.operators() == Some(new) {
         return Ok(format!(
             "these are on record already: {}; nothing was changed",
@@ -2158,6 +2436,297 @@ mod tests {
         assert!(site.has(&on));
         assert_eq!(site.unapproved().len(), 2);
         change(&off);
+    }
+
+    const HERE: &str = "this installation";
+
+    fn keepers<const N: usize>(all: [&KeeperKey; N]) -> BTreeSet<KeeperKey> {
+        all.into_iter().cloned().collect()
+    }
+
+    fn keeper() -> KeeperKey {
+        iams_crypto::keeper::KeeperSecret::generate().public()
+    }
+
+    /// What a command gives the store after `keys` have approved that `now` has these
+    /// instances.
+    fn order(
+        site: &Site,
+        now: &Operators,
+        list: BTreeSet<KeeperKey>,
+        keys: &[&OperatorSecret],
+    ) -> String {
+        let act = now.act_on_instances(list, HERE).unwrap();
+        let approvals = signed(&site.ask(&act), keys);
+        let pass = site.gate().pass(act, &approvals, NOW).unwrap();
+        pass.order().unwrap()
+    }
+
+    /// An instance that hears these: who counts from then on, and what is on record.
+    fn hears(site: &Site, orders: &[String]) -> Option<Operators> {
+        let now = Standing::of(&site.log()).operators.unwrap();
+        let (new, pass) = now.follow(orders, ISSUER, HERE)?;
+        site.audit.record(NOW, pass.event().unwrap()).unwrap();
+        let event = new.instances_event(&pass, HERE);
+        site.audit.record(NOW, event).unwrap();
+        Some(new)
+    }
+
+    #[test]
+    fn every_instance_goes_by_what_the_operators_say_about_all() {
+        let (ann, ben) = (key(), key());
+        let (one, two, three) = (keeper(), keeper(), keeper());
+        let people = of(&[&ann, &ben], 2);
+        let of_one = people
+            .clone()
+            .with_instances(keepers([&one]), OrderId::default());
+        let (first, second) = (Site::with(&of_one), Site::with(&people));
+
+        // The second has no list yet. Both hear it at the same time.
+        let added = order(&first, &of_one, keepers([&one, &two]), &[&ann, &ben]);
+        for site in [&first, &second] {
+            let now = hears(site, std::slice::from_ref(&added)).unwrap();
+            assert_eq!(now.keepers(), &keepers([&one, &two]));
+            assert_eq!(now.order().number, 1);
+            assert!(site.has(&now));
+            assert_eq!(site.unapproved(), []);
+            // It counts once, and a start changes nothing.
+            assert_eq!(hears(site, std::slice::from_ref(&added)), None);
+            let settings = Operators {
+                instances: true,
+                ..people.clone()
+            };
+            let started = site.start(Some(&settings.beside(Some(&now))));
+            assert_eq!(started, [""; 0]);
+            assert!(site.has(&now));
+        }
+
+        // One that was off for two of them goes by the last, whatever comes first.
+        let now = Standing::of(&first.log()).operators.unwrap();
+        let with_three = order(&first, &now, keepers([&one, &two, &three]), &[&ann, &ben]);
+        let now = hears(&first, std::slice::from_ref(&with_three)).unwrap();
+        let without_two = order(&first, &now, keepers([&one, &three]), &[&ann, &ben]);
+        let now = hears(&first, std::slice::from_ref(&without_two)).unwrap();
+        let all = [with_three.clone(), without_two, added.clone()];
+        assert_eq!(hears(&second, &all), Some(now.clone()));
+        assert_eq!(second.unapproved(), []);
+        // Whoever puts the old ones there again changes nothing.
+        assert_eq!(hears(&second, &[with_three, added]), None);
+        assert!(second.has(&now));
+    }
+
+    #[test]
+    fn an_order_counts_only_if_enough_operators_have_given_it_for_this_very_list() {
+        let (ann, ben, eve) = (key(), key(), key());
+        let (one, two, thief) = (keeper(), keeper(), keeper());
+        let people = of(&[&ann, &ben], 2);
+        let now = people
+            .clone()
+            .with_instances(keepers([&one]), OrderId::default());
+        let site = Site::with(&now);
+        let good = order(&site, &now, keepers([&one, &two]), &[&ann, &ben]);
+        let read = |order: &str| serde_json::from_str::<Order>(order).unwrap();
+        let write = |order: &Order| serde_json::to_string(order).unwrap();
+        let follows = |order: String| now.follow(&[order], ISSUER, HERE).is_some();
+        assert!(follows(good.clone()));
+
+        // At another installation, or with another address.
+        let orders = [good.clone()];
+        assert!(now.follow(&orders, ISSUER, "another").is_none());
+        assert!(now.follow(&orders, "https://evil.example", HERE).is_none());
+
+        // With too few, twice the same, or somebody else.
+        let Order {
+            request,
+            signatures,
+        } = read(&good);
+        let with = |signatures: Vec<String>| {
+            write(&Order {
+                request: request.clone(),
+                signatures,
+            })
+        };
+        assert!(follows(with(signatures.clone())));
+        assert!(!follows(with(vec![])));
+        assert!(!follows(with(signatures[..1].to_vec())));
+        assert!(!follows(with(vec![signatures[0].clone(); 2])));
+        let by_eve = eve.sign_by_name(request.as_bytes());
+        assert!(!follows(with(vec![signatures[0].clone(), by_eve])));
+
+        // Somebody has put themselves on the list that the operators have approved.
+        let mut changed = Request::read(&request).unwrap();
+        let list = keepers([&one, &two, &thief]);
+        let list: Vec<_> = list.iter().map(ToString::to_string).collect();
+        changed.act = changed.act.about("keepers", list.join(" "));
+        assert!(!follows(write(&Order {
+            request: changed.text(),
+            signatures: signatures.clone(),
+        })));
+        for broken in ["", "{}", "[]", "x"] {
+            assert!(!follows(broken.into()));
+        }
+
+        // The request said that the thief is an instance already, and the operators believed it.
+        let lie = people
+            .clone()
+            .with_instances(keepers([&one, &thief]), OrderId::default());
+        let lie = order(&site, &lie, keepers([&one, &thief, &two]), &[&ann, &ben]);
+        assert!(!follows(lie));
+        // It is about other operators, too.
+        let others = of(&[&ann, &ben], 1).with_instances(keepers([&one]), OrderId::default());
+        let others = order(&site, &others, keepers([&one, &two]), &[&ann, &ben]);
+        assert!(!follows(others));
+        // Nobody would be left.
+        let nobody = now.act_on_instances(BTreeSet::new(), HERE).unwrap();
+        assert!(now.after_act(&nobody, String::new()).is_none());
+        // What is approved for something else is no order.
+        let act = let_in("bob");
+        let pass = site.gate();
+        let pass = pass.pass(act.clone(), &signed(&site.ask(&act), &[&ann, &ben]), NOW);
+        assert!(pass.unwrap().order().is_none_or(|order| !follows(order)));
+    }
+
+    /// Whoever has the keys can write this into a log of their own, and hand over that one.
+    #[test]
+    fn a_list_of_instances_that_nobody_has_approved_is_found_out() {
+        let (ann, eve) = (key(), key());
+        let (one, thief) = (keeper(), keeper());
+        let now = of(&[&ann], 1).with_instances(keepers([&one]), OrderId::default());
+        let next = |list, number| {
+            now.clone().with_instances(
+                list,
+                OrderId {
+                    number,
+                    id: "x".into(),
+                },
+            )
+        };
+        let site = Site::with(&now);
+        let forged = next(keepers([&one, &thief]), 1);
+        site.add(OPERATORS_SET, |_| forged.event(BY_OPERATORS));
+        assert_eq!(site.unapproved().len(), 1);
+        assert!(site.has(&now));
+
+        // The same with an approval for another list, by the operators or by somebody else.
+        for by in [&ann, &eve] {
+            let site = Site::with(&now);
+            let act = now
+                .act_on_instances(keepers([&one, &keeper()]), HERE)
+                .unwrap();
+            let request = site.ask(&act);
+            let given = Pass(Some(Given {
+                signatures: vec![by.sign_by_name(request.as_bytes())],
+                request,
+                command: Command::Instances,
+            }));
+            site.audit.record(NOW, given.event().unwrap()).unwrap();
+            let event = forged.instances_event(&given, HERE);
+            site.audit.record(NOW, event).unwrap();
+            assert_eq!(site.unapproved().len(), 1);
+            assert!(site.has(&now));
+        }
+
+        // An order that was for another installation with the same operators.
+        let (site, other) = (Site::with(&now), Site::with(&now));
+        let added = order(&site, &now, keepers([&one, &thief]), &[&ann]);
+        let (new, pass) = now.follow(&[added], ISSUER, HERE).unwrap();
+        let second = new.act_on_instances(keepers([&one]), "another").unwrap();
+        site.audit.record(NOW, pass.event().unwrap()).unwrap();
+        let event = new.instances_event(&pass, HERE);
+        site.audit.record(NOW, event).unwrap();
+        assert!(site.has(&new));
+        let approvals = signed(&other.ask(&second), &[&ann]);
+        let pass = other.gate().pass(second, &approvals, NOW);
+        let elsewhere = pass.unwrap().order().unwrap();
+        let (moved, pass) = new.follow(&[elsewhere], ISSUER, "another").unwrap();
+        site.audit.record(NOW, pass.event().unwrap()).unwrap();
+        let event = moved.instances_event(&pass, HERE);
+        site.audit.record(NOW, event).unwrap();
+        assert!(site.has(&new));
+        assert_eq!(site.unapproved().len(), 1);
+    }
+
+    /// Who the operators are, and which instances there are, are two things.
+    #[test]
+    fn other_operators_find_the_same_instances() {
+        let (ann, ben) = (key(), key());
+        let (one, two, three) = (keeper(), keeper(), keeper());
+        let now = of(&[&ann], 1).with_instances(keepers([&one]), OrderId::default());
+        let site = Site::with(&now);
+        let added = order(&site, &now, keepers([&one, &two]), &[&ann]);
+        let now = hears(&site, std::slice::from_ref(&added)).unwrap();
+
+        let settings = Operators {
+            instances: true,
+            ..of(&[&ben], 1)
+        };
+        let new = settings.clone().beside(Some(&now));
+        assert_eq!(new.keepers(), now.keepers());
+        let act = new.act();
+        // Another order comes in between. They haven't seen that one.
+        let early = signed(&site.ask(&act), &[&ann]);
+        let more = order(&site, &now, keepers([&one, &two, &three]), &[&ann]);
+        let now = hears(&site, &[more]).unwrap();
+        assert!(site.gate().pass(act, &early, NOW).is_err());
+        let new = settings.beside(Some(&now));
+        let pass = site.go(&new.act(), &[&ann]).unwrap();
+        site.add(OPERATORS_SET, |_| pass.mark(new.event(BY_OPERATORS)));
+        assert!(site.has(&new));
+        assert_eq!(site.unapproved(), []);
+
+        // Only the new ones give orders now.
+        let list = || keepers([&one, &three]);
+        let late = Site::with(&now);
+        let by_ann = order(&late, &now, list(), &[&ann]);
+        assert_eq!(hears(&site, &[by_ann]), None);
+        let by_ben = order(&site, &new, list(), &[&ben]);
+        assert_eq!(hears(&site, &[by_ben]).unwrap().keepers(), &list());
+        assert_eq!(site.unapproved(), []);
+    }
+
+    #[test]
+    fn after_a_restore_no_order_from_before_counts() {
+        let ann = key();
+        let (one, two, new) = (keeper(), keeper(), keeper());
+        let now = of(&[&ann], 1).with_instances(keepers([&one]), OrderId::default());
+        let site = Site::with(&now);
+        let mut before = vec![order(&site, &now, keepers([&one, &two]), &[&ann])];
+        let later = hears(&site, &before).unwrap();
+        before.push(order(&site, &later, keepers([&one]), &[&ann]));
+
+        // The backup is from before all that.
+        let restored = Site::with(&now);
+        let only = now.only_here(keepers([&new]), NOW);
+        restored.add(BACKUP_RESTORED, |e| e);
+        restored.add(OPERATORS_SET, |_| set_by_restore(&only));
+        assert!(restored.has(&only));
+        assert_eq!(hears(&restored, &before), None);
+        before.push(order(&restored, &only, keepers([&new, &two]), &[&ann]));
+        let now = hears(&restored, &before).unwrap();
+        assert_eq!(now.keepers(), &keepers([&new, &two]));
+        assert_eq!(restored.unapproved(), []);
+    }
+
+    #[test]
+    fn operators_read_which_instances_come_and_go() {
+        let ann = key();
+        let (one, two, three) = (keeper(), keeper(), keeper());
+        let now = of(&[&ann], 1).with_instances(keepers([&one, &two]), OrderId::default());
+        let site = Site::with(&now);
+        let act = now.act_on_instances(keepers([&one, &three]), HERE).unwrap();
+        let says = describe(&site.ask(&act), NOW, &TimeZone::UTC).unwrap();
+        let at = |what: &str| says.find(what).unwrap_or_else(|| panic!("{what}: {says}"));
+        let (new, gone, left) = (at("A NEW INSTANCE"), at("NO INSTANCE"), at("As before"));
+        let [one, two, three] = [one, two, three].map(|key| at(&key.to_string()));
+        assert!(new < three && three < gone && gone < two && two < left && left < one);
+        // A command that changes the operators can't do that as well.
+        let act = Act::new(Command::Operators);
+        let all = now.clone().beside(None);
+        let act = all
+            .details()
+            .into_iter()
+            .fold(act, |a, (n, v)| a.about(n, v));
+        assert!(!act.about.contains_key(NUMBER));
     }
 
     #[test]

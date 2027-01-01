@@ -107,13 +107,14 @@ property ships with a test proving it.
   that end after a week, and an identity of the key keeper that a TPM chip can encrypt.
 - **v0.3, keeper identities and operator approval** for shared PostgreSQL deployments. Each keeper can
   sign messages independently. Operators approve changes to the list on each instance.
+- **After v0.3, operators approve each new instance**, once for all of them and while they go on. Copies of the keys and
+  the password of the database aren't enough any more to add one, and one that is removed counts for nothing within seconds.
 
 ## Next, in this order
 
 What protects the most people for the least risk comes first.
 
-1. **Coordinate keeper membership across instances.** Check that the approved lists agree and
-   distribute revocations without a coordinated restart. The [five-keeper
+1. **Keys that no single machine has.** The [five-keeper
    experiment](QUORUM.md) includes a supervised Linux grant service,
    session holds, signed revocation receipts, joint epoch changes and
    [a restricted OIDC listener with family holds and approved termination](QUORUM-OIDC.md).

@@ -18,6 +18,7 @@ use iams_core::password::{HashError, PasswordHasher};
 use iams_core::policy::PasswordPolicy;
 use iams_core::{Clock, SystemClock, validate};
 use iams_crypto::issued::Kind;
+use iams_crypto::keeper::KeeperKey;
 use iams_crypto::locked::PublicHalf;
 use iams_crypto::{client_key, hash};
 use iams_oidc::authority::decoy::{Decoys, LONGEST_PLACE, Place};
@@ -34,6 +35,7 @@ use iams_server::confine::attempts::{Attempt, Service};
 use iams_server::confine::{self, Needs, Role};
 use iams_server::connections::{self, Connections, Limits};
 use iams_server::console::{self, Settings};
+use iams_server::enroll::{self, Change};
 use iams_server::harden::{self, Protection};
 use iams_server::hardware::{self, Machine, Timing};
 use iams_server::hibp::{self, DownloadOptions};
@@ -121,6 +123,19 @@ enum Command {
     LinkKey {
         /// The file with the private part.
         file: PathBuf,
+    },
+    /// Which instances of IAMS there are, if several use one database. With `instances =
+    /// true` in `[operators]`, only those count that the operators have approved: whoever has
+    /// the master key and the password of the database can't add one of their own.
+    Instance {
+        #[command(subcommand)]
+        command: InstanceCommand,
+    },
+    /// Wait until the operators have approved this instance. `serve` starts it.
+    #[command(hide = true)]
+    Enter {
+        #[arg(short, long)]
+        config: PathBuf,
     },
     /// The process that has this connection, started by `front`.
     #[command(hide = true)]
@@ -543,6 +558,49 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum InstanceCommand {
+    /// Show the key of this instance, which the operators get to see. Makes one if there is
+    /// none. The private half stays on this machine.
+    Key {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+    },
+    /// Which instances the operators have approved, and which of them are there and go by the
+    /// last order.
+    List {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+    },
+    /// Approve one more, or several. Run this at an instance that counts already, which can go
+    /// on in the meantime. All of them hear of it within seconds.
+    Add {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// What `iams instance key` says at the new one.
+        #[arg(required = true)]
+        keys: Vec<KeeperKey>,
+        /// What an operator has sent back. Can be given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+    },
+    /// The others stop believing what this one says and signs, within seconds, and it ends.
+    Remove {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// Its key, as `iams instance list` shows it.
+        #[arg(required = true)]
+        keys: Vec<KeeperKey>,
+        /// What an operator has sent back. Can be given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum OperatorCommand {
     /// Make a key for an operator, on their own computer: never on the machine that IAMS
     /// runs on, which only needs the public half. That is printed. Asks for a passphrase,
@@ -863,6 +921,9 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             let metrics = cfg.metrics.as_ref();
             let token = metrics.map(|m| Token::configured(m, with_porter, is_set));
             let token = token.transpose().map_err(|e| e.to_string())?.flatten();
+            if !with_porter && enroll::is_needed(&cfg) {
+                enroll::wait(&config)?;
+            }
             #[cfg(target_os = "linux")]
             if cfg.server.isolation != Isolation::Off && !with_porter {
                 if cfg.back.is_none() {
@@ -897,6 +958,14 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             keystore::write_private(&file, key.to_text().as_bytes()).map_err(|e| e.to_string())?;
             println!("{}", key.public());
             Ok(())
+        }
+        Command::Instance { command } => run_instance(command),
+        Command::Enter { config } => {
+            #[cfg(target_os = "linux")]
+            iams_server::enroll::end_with_the_parent()?;
+            let cfg = load(&config)?;
+            let from = master_key(&cfg)?;
+            block_on(enroll::enter(&cfg, &from))
         }
         Command::LinkKey { file } => {
             let folder = file.parent().filter(|f| !f.as_os_str().is_empty());
@@ -1385,7 +1454,12 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
             for policy in cfg.tenants.iter().flat_map(|t| &t.policies) {
                 println!("{}", policy.describe(SystemClock.now()));
             }
-            if let Some(path) = &keystore::keeper_key(&cfg.server) {
+            if enroll::is_needed(&cfg) {
+                println!(
+                    "instances: only those that the operators have approved (see `iams instance \
+                     list`)"
+                );
+            } else if let Some(path) = &keystore::keeper_key(&cfg.server) {
                 // The service has to be able to read it, and root could read any.
                 let data = Some(&*cfg.server.data_dir).filter(|data| data.exists());
                 if let Some(folder) = data.or(path.parent()) {
@@ -1700,6 +1774,52 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
     }
 }
 
+fn run_instance(command: InstanceCommand) -> Result<(), String> {
+    let (config, change) = match command {
+        InstanceCommand::Key { config } => {
+            println!("{}", enroll::identity(&load_for_data(&config)?)?);
+            return Ok(());
+        }
+        InstanceCommand::List { config } => {
+            let cfg = load_for_data(&config)?;
+            let from = master_key(&cfg)?;
+            show(&block_on(enroll::list(&cfg, &from))?);
+            return Ok(());
+        }
+        InstanceCommand::Add {
+            config,
+            keys,
+            approval,
+        } => {
+            let add = keys.into_iter().collect();
+            let change = Change {
+                add,
+                approvals: approval,
+                ..Change::default()
+            };
+            (config, change)
+        }
+        InstanceCommand::Remove {
+            config,
+            keys,
+            approval,
+        } => {
+            let remove = keys.into_iter().collect();
+            let change = Change {
+                remove,
+                approvals: approval,
+                ..Change::default()
+            };
+            (config, change)
+        }
+    };
+    let cfg = load_for_data(&config)?;
+    let from = master_key(&cfg)?;
+    block_on(enroll::change(&cfg, &from, &change, &mut |line| {
+        show(&line)
+    }))
+}
+
 fn run_operator(command: OperatorCommand) -> Result<(), String> {
     let (now, zone) = (SystemClock.now(), TimeZone::system());
     match command {
@@ -1754,7 +1874,9 @@ fn run_operator(command: OperatorCommand) -> Result<(), String> {
                 |all: Option<&Operators>| all.map_or_else(|| "none".into(), Operators::in_full);
             let standing = Standing::of(&log);
             println!("on record:     {}", of(standing.operators.as_ref()));
-            println!("in the file:   {}", of(cfg.operators().as_ref()));
+            let wanted = cfg.operators();
+            let wanted = wanted.map(|wanted| wanted.beside(standing.operators.as_ref()));
+            println!("in the file:   {}", of(wanted.as_ref()));
             Ok(())
         }
         OperatorCommand::Change { config, approval } => {
@@ -2515,6 +2637,10 @@ async fn run_server(
                 if p.watch.has_others() {
                     // Whether the store has got a version is for a porter to say.
                     others.go(&&*p.authority, store, vec![], now).await;
+                    if let Some(why) = others.ends() {
+                        tracing::error!("IAMS ends: {why}");
+                        std::process::exit(1);
+                    }
                 }
             }
             watching.new_accounts.tell(&watching.provider, false).await;

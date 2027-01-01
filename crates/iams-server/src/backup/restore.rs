@@ -25,7 +25,7 @@ use crate::confine::store_dir;
 use crate::keystore::{self, MasterKeyFrom};
 use crate::operators::{Operators, Standing, set_by_restore};
 use crate::runtime::{self, KeySettings, RESTORING};
-use crate::{administrators, when};
+use crate::{administrators, enroll, when};
 
 /// A new disk has this folder, and nothing in it.
 const LOST_AND_FOUND: &str = "lost+found";
@@ -61,7 +61,11 @@ pub async fn restore(
             (configured, is_same)
         }
     };
-    let operators = whose_approval(backup, cfg, how)?;
+    let mut operators = whose_approval(backup, cfg, how)?;
+    if enroll::is_needed(cfg) && cfg.server.keeper_key.is_some() {
+        // Better now than in the middle of it.
+        enroll::identity(cfg)?;
+    }
     let begun = Begun::here(backup, data, how)?;
     if let Some(new) = &how.new_master_key {
         new.check(begun.is_there)?;
@@ -151,6 +155,13 @@ pub async fn restore(
     }
     let recorded = held.audit.record(SystemClock.now(), event);
     recorded.map_err(|e| e.to_string())?;
+    if enroll::is_needed(cfg) {
+        // Those from before are gone, and the key of this one is new. Whoever restores a
+        // backup has everything anyway.
+        let only = BTreeSet::from([enroll::identity(cfg)?]);
+        operators = operators.or_else(|| cfg.operators());
+        operators = operators.map(|all| all.only_here(only, SystemClock.now()));
+    }
     let mut to_do = None;
     if let Some(operators) = operators {
         // Right after that. Nowhere else it would count without an approval.
@@ -182,7 +193,8 @@ fn whose_approval(backup: &Backup, cfg: &Config, how: &How) -> Result<Option<Ope
     let before = |r: &&Record| how.intruder_since.is_none_or(|since| r.ts < since);
     let until: Vec<_> = log.iter().take_while(before).cloned().collect();
     let (then, now) = (Standing::of(&until).operators, Standing::of(log).operators);
-    let wanted = cfg.operators();
+    // Which instances there are changes in any case, see above.
+    let wanted = cfg.operators().map(|wanted| wanted.beside(then.as_ref()));
     let of = |all: Option<&Operators>| all.map_or_else(|| "none".into(), Operators::in_full);
     if wanted != then && !how.operators_anew {
         return Err(format!(

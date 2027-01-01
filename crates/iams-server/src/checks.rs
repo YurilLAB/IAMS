@@ -201,6 +201,7 @@ impl Checks {
             "tell_keepers" | "told_keepers" | "show_keeper" | "keepers" => {
                 Err("come between the key keepers")
             }
+            "give_order" | "orders" => Err("come between the operators and the key keeper"),
             _ if !self.is_open.load(Ordering::SeqCst) => Ok(()),
             "list_users" | "list_clients" | "list_change_requests" => {
                 arguments(json).map_or(Ok(()), |(tenant,)| self.lists(tenant))
@@ -635,6 +636,9 @@ mod tests {
         assert!(!site.allows("told_keepers", &(0, 10)) && !site.allows("keepers", &()));
         assert!(!site.allows("tell_keepers", &("sealed", now)));
         assert!(!site.allows("show_keeper", &("name", "sealed", now)));
+        // And these, of one that takes another instance off the list.
+        assert!(!site.allows("orders", &(10,)));
+        assert!(!site.allows("give_order", &("sealed", now)));
     }
 
     #[tokio::test]

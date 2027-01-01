@@ -168,7 +168,7 @@ pub(crate) fn schema(name: &str, args: &[u8]) -> bool {
             validate::redirect_uri(&code.redirect_uri).is_ok()
         }),
         "list_records" | "keep_audit_end" | "audit_ends" | "tell_keepers" | "told_keepers"
-        | "show_keeper" | "keepers" => false,
+        | "show_keeper" | "keepers" | "give_order" | "orders" => false,
         _ => errands::store_schema(name, args),
     }
 }

@@ -46,6 +46,7 @@ use super::losses::{Losses, StoreList};
 use super::membership::Membership;
 use super::newest::{Newest, SIGNED, on_top_of};
 use super::noted::Noted;
+use super::orders::{self, HEARD_WITHIN_SECS, HeardOrders, Orders};
 use super::outside::ToCollector;
 use super::policies::{Computer, Device, Missing, Policies, Policy, Visit};
 use super::records::{self, Change, Record, check_nobody, is_genuine};
@@ -70,8 +71,8 @@ use crate::authorize::scopes_allowed;
 use crate::claims::{AccessClaims, Confirmation, IdClaims};
 use crate::defence::{
     ADMINISTRATOR_ADDED, ADMINISTRATOR_LEFT, ALARM, APPLICATION_ACCESS, AUDIT_LOG_CUT,
-    AUDIT_LOG_TOUCHED, BROWSER_CONFIRMED, BROWSER_SWAPPED, NOT_AS_SHOWN, POLICY_REFUSED,
-    RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
+    AUDIT_LOG_TOUCHED, BROWSER_CONFIRMED, BROWSER_SWAPPED, INSTANCE_REFUSED, NOT_AS_SHOWN,
+    ORDERS_MISSING, POLICY_REFUSED, RECORD_OUTDATED, SOURCE_ELSEWHERE, SOURCE_ENDS,
 };
 use crate::invite::INVITATION_TTL_SECS;
 use crate::logout::{self, LogoutClaims};
@@ -766,6 +767,16 @@ pub struct Keys {
     pub decoys: Shielded,
 }
 
+/// The last order that another instance goes by.
+#[derive(Debug, Default)]
+struct Behind {
+    order: u64,
+    /// Since when this one should have it, too.
+    since: Option<u64>,
+    /// People have heard that this one is missing.
+    told: u64,
+}
+
 /// Decides on its own keys.
 #[derive(Debug)]
 pub struct LocalAuthority {
@@ -818,6 +829,12 @@ pub struct LocalAuthority {
     heard_at: Mutex<Option<u64>>,
     /// See [`Self::with_operators`].
     has_operators: bool,
+    /// See [`Self::with_orders`].
+    orders: Option<Arc<dyn Orders>>,
+    /// What others say about them.
+    behind: Mutex<Behind>,
+    /// The operators have said that this instance has to end, and why.
+    over: OnceLock<String>,
     /// See [`Self::with_appointers`].
     appointers: Option<Appointers>,
     /// What organisations are called.
@@ -900,6 +917,9 @@ impl LocalAuthority {
             is_alone: false,
             heard_at: Mutex::default(),
             has_operators: false,
+            orders: None,
+            behind: Mutex::default(),
+            over: OnceLock::new(),
             appointers: None,
             organisations: Mutex::default(),
             noted: Mutex::default(),
@@ -931,6 +951,24 @@ impl LocalAuthority {
         self.keepers.lock().membership = membership.clone();
         self.runs.lock().membership = membership;
         Ok(self)
+    }
+
+    /// Hear what the operators want of all instances.
+    #[must_use]
+    pub fn with_orders(self, orders: Arc<dyn Orders>) -> Self {
+        Self {
+            orders: Some(orders),
+            ..self
+        }
+    }
+
+    /// Why this instance has to end, if the operators have said so.
+    pub fn ends(&self) -> Option<&str> {
+        self.over.get().map(String::as_str)
+    }
+
+    fn order(&self) -> u64 {
+        self.orders.as_ref().map_or(0, |orders| orders.number())
     }
 
     /// Whether commands take the approval of operators here.
@@ -2219,7 +2257,50 @@ impl LocalAuthority {
             }
         }
         keepers.add_alarms(self.memory.lock().alarms.untold());
-        Ok(keepers.tell(&self.seal, (runs, me), got, self.now()))
+        let who = (&*runs, me, self.order());
+        Ok(keepers.tell(&self.seal, who, got, self.now()))
+    }
+
+    pub(super) fn hear_orders(&self, given: Vec<String>) -> Result<HeardOrders, Refusal> {
+        let Some(orders) = &self.orders else {
+            return Ok(HeardOrders::default());
+        };
+        let (before, now) = (orders.number(), self.now());
+        let given = orders::opened(&self.seal, &given);
+        let obeyed = orders.obey(&given, now, &mut |event| self.record(event))?;
+        if let Some(keepers) = &obeyed.keepers {
+            self.runs.lock().membership.allow(keepers);
+            self.runs.lock().are_others(now);
+            self.keepers.lock().are_others();
+        }
+        if let Some(why) = obeyed.ends {
+            let _ = self.over.set(why);
+        }
+        Ok(HeardOrders {
+            is_new: orders.number() != before,
+            ends: self.ends().map(str::to_owned),
+        })
+    }
+
+    /// Another instance goes by a later order than this one, and has done so for a while.
+    /// The store should have it.
+    fn is_an_order_missing(&self) -> Result<(), Refusal> {
+        let (own, now) = (self.order(), self.now());
+        let mut behind = self.behind.lock();
+        if behind.order <= own {
+            behind.since = None;
+            return Ok(());
+        }
+        let since = *behind.since.get_or_insert(now);
+        if now < since.saturating_add(HEARD_WITHIN_SECS) || behind.told == behind.order {
+            return Ok(());
+        }
+        let event = Event::new("system", ORDERS_MISSING, Outcome::Failure)
+            .detail("here", own)
+            .detail("elsewhere", behind.order);
+        self.record(event)?;
+        behind.told = behind.order;
+        Ok(())
     }
 
     pub(super) fn hear_keepers(
@@ -2240,6 +2321,23 @@ impl LocalAuthority {
         }
         for event in heard.missing_events() {
             self.record(event)?;
+        }
+        for stranger in &heard.strangers {
+            let event = Event::new("system", INSTANCE_REFUSED, Outcome::Denied);
+            self.record(match stranger {
+                Some(keeper) => event.detail("keeper", keeper),
+                None => event,
+            })?;
+        }
+        {
+            let mut behind = self.behind.lock();
+            if heard.order > behind.order {
+                // This one may have heard of those before.
+                (behind.order, behind.since) = (heard.order, None);
+            }
+        }
+        if signs.is_some() {
+            self.is_an_order_missing()?;
         }
         self.hear_who_began(&heard.began)?;
         for name in &heard.older {

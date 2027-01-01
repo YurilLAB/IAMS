@@ -56,6 +56,7 @@ mod losses;
 mod membership;
 mod newest;
 mod noted;
+pub mod orders;
 mod outside;
 pub mod policies;
 pub mod records;
@@ -108,6 +109,7 @@ pub use keepers::{ForKeepers, HeardKeepers};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
 pub use losses::StoreList;
 pub use noted::{BACKUP_MADE, BackupMade, Noted};
+use orders::HeardOrders;
 pub use outside::{OutsideLog, URGENT};
 pub use policies::Policy;
 pub use restart::Journal;
@@ -973,6 +975,10 @@ questions! {
     /// This is what the store has from other key keepers. If there are `signs`,
     /// there are no other messages in it.
     HearKeepers = hear_keepers(messages: Vec<String>, signs: Option<Vec<String>>) -> HeardKeepers;
+
+    /// These are the orders that the store has, which should be from the operators. See
+    /// [`orders`].
+    HearOrders = hear_orders(given: Vec<String>) -> HeardOrders;
 
     /// How many instances there are, as far as this one knows.
     Instances = count_instances() -> usize;

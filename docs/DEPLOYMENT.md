@@ -16,6 +16,7 @@ How IAMS is locked in on a server, and what you can put between it and an intrud
 - [Replace the key for tokens](#replace-the-key-for-tokens)
 - [Get the master key from a KMS, an HSM or a vault](#get-the-master-key-from-a-kms-an-hsm-or-a-vault)
 - [Keep the key for tokens in an HSM](#keep-the-key-for-tokens-in-an-hsm)
+- [Approve each new instance](#approve-each-new-instance)
 - [Approve the key keepers that share a database](#approve-the-key-keepers-that-share-a-database)
 
 ## Limit what a break-in gets
@@ -311,7 +312,7 @@ chip, `--with-key=host` in the same place still keeps the key out of the data
 folder and its backups. Somebody who is root on the running machine gets at the
 key either way.
 
-The identity of a [key keeper](#approve-the-key-keepers-that-share-a-database) can go the same way, as the
+The identity of an [instance](#approve-each-new-instance) can go the same way, as the
 credential `iams.keeper-key`:
 
 ```toml
@@ -411,7 +412,69 @@ SSH_AUTH_SOCK=/run/iams-agent/agent.sock ssh-add -s $LIB     # asks for the PIN
 Accounts, roles and the audit log are signed and sealed with keys that come from the master key, not
 from the HSM. Tried with OpenSSH 9.6 and SoftHSM, not with an HSM that you can touch.
 
+## Approve each new instance
+
+Several instances share a database, a `master.key` and the keys for tokens. Somebody who has copied all that from one of
+them could start an instance of their own, and the others would believe what it signs. With this, that isn't enough:
+each instance has a key of its own that never leaves its machine, and
+[operators](ADMINISTRATION.md#commands-that-need-the-approval-of-somebody-elsewhere) say, with keys on their own computers, which
+of them count.
+
+```toml
+# iams.toml, the same at every instance
+[operators]
+keys = ["iams_operator_...", "iams_operator_..."]
+needed = 1
+instances = true
+```
+
+**The first instance** is the first on the list. It needs nobody's approval, and makes its key at the start
+(`keeper.key` in the data folder). Everything else goes like this:
+
+1. Set up the new machine [as always](GETTING_STARTED.md#several-instances), with copies of `master.key` and `signing/`, but never of
+   `keeper.key`. Start IAMS there. It opens nothing and listens to nobody, and says in its log which key it has, and that it waits
+   for an approval. `iams instance key` shows it, too.
+2. At an instance that counts already, run `iams instance add iams_keeper_...`. IAMS can go on there. The command prints a
+   request for the operators. Each of them runs `iams operator approve`, and compares the key with what the new machine says.
+3. Run the same command again with `--approval` and what they have sent back.
+
+That is all. Every instance hears it within seconds, and the new one goes on by itself. The command says who goes by it.
+
+```sh
+iams instance list                          # which ones count, and which of them are there
+iams instance add iams_keeper_...           # one more, or several at once
+iams instance remove iams_keeper_...        # the others stop believing it within seconds, and it ends
+```
+
+- **Give up a machine, or has somebody been on it?** `iams instance remove` at any other one. Whatever it has made counts
+  for nothing from then on, and people who signed in there sign in again. It still knows the password of the database, so
+  change that. If somebody may have copied the `master.key`, too, see [if somebody had a whole
+  machine](#if-somebody-had-a-whole-machine): with the folder `signing`, they can make tokens that other applications
+  believe, without asking IAMS.
+- **IAMS is running with several instances already?** Put `instances = true` into every configuration file, and restart each.
+  Nothing changes yet. Then run `iams instance add` at one of them with the keys of all others. The list counts from the next
+  start of each instance on: restart all of them, soon after one another, because those with the list and those without it
+  don't understand each other. Everybody has to sign in once more.
+- **Is there only one so far?** If it has had operators before, approve it with its own key: `iams instance add` with what `iams
+  instance key` says. The next start goes by it.
+- **Has an instance lost its key, or has somebody copied it?** Remove the old one. Delete `keeper.key` there, and start it: it
+  makes another one, and waits for its approval. A whole copy of a machine has the key of that machine. IAMS
+  notices if both are there ([`system.instance_twice`](ATTACKS.md#when-somebody-uses-a-copy-of-the-keys)).
+- **With other operators** (`iams operator change`), do that at every instance. One that still has the old ones doesn't
+  follow what the new ones say, and you get a mail about it (`system.orders_missing`).
+- **After restoring a backup**, only the machine where you have done that is on the list. Add the others again. What the
+  operators have said before counts for nothing then.
+
+What the operators say is called an order, has a number, and stays in the database. Each instance checks the signatures by
+itself and writes it into its audit log before it goes by it. So somebody who can write to the database can't make
+one, and an old one doesn't count again. If they take one away, the others notice that one of them doesn't have it
+(`system.orders_missing`). Whoever has the keys, isn't on the list and writes to the database anyway is a mail as well
+(`system.instance_refused`), ten minutes after a start at the earliest, because others may be restarting at the same time.
+
 ## Approve the key keepers that share a database
+
+The older way to do that has the list in the configuration file of each machine, and every change of it takes a stop of
+all of them. It is still there. For anything new, take [the section before](#approve-each-new-instance): both together don't work.
 
 For several PostgreSQL backends, give each keeper a private identity independent of the shared
 master key. The operators decide which public identities can introduce keeper runs and send

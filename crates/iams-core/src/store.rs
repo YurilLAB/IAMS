@@ -416,6 +416,12 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// What all of them have to say.
     async fn keepers(&self) -> Result<Vec<String>, StoreError>;
 
+    /// Leave an order of the operators for all instances. It stays there for good: some
+    /// of them may be off for a long time.
+    async fn give_order(&self, body: &str, now: u64) -> Result<(), StoreError>;
+    /// The last orders that there were, `most` of them at most, the newest first.
+    async fn orders(&self, most: u32) -> Result<Vec<String>, StoreError>;
+
     // ---- housekeeping --------------------------------------------------
     /// Drop expired flows, codes, tokens, requests and messages. Returns how many
     /// were removed.

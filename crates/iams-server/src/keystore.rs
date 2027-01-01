@@ -9,6 +9,9 @@
 //!   unused.since        (0600) since when unused days are counted
 //!   guesses             (0600) recent wrong passwords and used codes, for a restart
 //!   backups.made        (0600) backups that the audit log is to have, if it doesn't yet
+//!   keeper.key          (0600) who this instance is among the others, if operators approve
+//!                              each of them. No other instance and no backup has it
+//!   instances.order     (0600) what the operators have said about them last
 //! ```
 //!
 //! The newest signing key is active. As soon as it is, older ones lose the half
@@ -270,6 +273,33 @@ pub fn keeper_secret(
     Ok(secret)
 }
 
+/// The identity of this instance, if the settings don't say where it is. `make` one if there
+/// is none.
+pub fn own_identity(data_dir: &Path, make: bool) -> Result<Option<KeeperSecret>, KeystoreError> {
+    let path = data_dir.join("keeper.key");
+    if !path.try_exists().map_err(io(&path))? {
+        if !make {
+            return Ok(None);
+        }
+        ensure_private_dir(data_dir)?;
+        write_private(&path, KeeperSecret::generate().to_text().as_bytes())?;
+    }
+    keeper_identity(&path).map(Some)
+}
+
+/// Take this file away, if it is there.
+pub(crate) fn remove_private(path: &Path) -> Result<(), KeystoreError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(path)(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Where an instance that waits for its approval leaves the order with it for the key keeper.
+pub fn order_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("instances.order")
+}
+
 /// Name of the systemd credential that holds the master key, in the same form
 /// as `master.key`.
 pub const CREDENTIAL: &str = "iams.master-key";
@@ -456,6 +486,11 @@ pub fn existing_master_key(
 }
 
 impl Secrets {
+    /// What the installation is called that has this master key, for orders of the operators.
+    pub fn installation(&self) -> String {
+        installation(self.records.verifying_key())
+    }
+
     /// All keys that come from this master key.
     pub fn derive(master: &[u8]) -> Result<Self, KeystoreError> {
         let records = derive_key(master, "iams/records/v1");
@@ -468,6 +503,12 @@ impl Secrets {
             audit_key: derive_key(master, "iams/audit/v1").into(),
         })
     }
+}
+
+/// See [`Secrets::installation`].
+pub fn installation(records: &VerifyingKey) -> String {
+    let key = [&b"iams: installation\0"[..], &records.to_bytes()].concat();
+    b64::encode(&iams_crypto::hash::sha256(&key)[..16])
 }
 
 /// Open the file that says whether the records in the store have been signed

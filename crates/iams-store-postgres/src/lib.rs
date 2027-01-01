@@ -60,6 +60,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("../migrations/0004_instances.sql")),
     (5, include_str!("../migrations/0005_audit_ends.sql")),
     (6, include_str!("../migrations/0006_keepers.sql")),
+    (7, include_str!("../migrations/0007_orders.sql")),
 ];
 
 /// What a running server does with each table.
@@ -81,6 +82,8 @@ const RIGHTS: &[(&str, &str)] = &[
     ("audit_ends", "SELECT, INSERT, UPDATE"),
     ("keeper_messages", "SELECT, INSERT, DELETE"),
     ("keepers", "SELECT, INSERT, UPDATE, DELETE"),
+    // They only ever get more.
+    ("orders", "SELECT, INSERT"),
 ];
 
 /// Authorization codes are kept this long past expiry so a late replay is
@@ -1516,6 +1519,24 @@ impl Store for PostgresStore {
     async fn keepers(&self) -> Result<Vec<String>, StoreError> {
         query_scalar("SELECT body FROM keepers ORDER BY seen_at DESC LIMIT $1")
             .bind(i64::from(MOST_KEEPERS))
+            .fetch_all(&mut *self.conn().await?)
+            .await
+            .map_err(db)
+    }
+
+    async fn give_order(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        query("INSERT INTO orders (given_at, body) VALUES ($1, $2)")
+            .bind(ts(now))
+            .bind(body)
+            .execute(&mut *self.conn().await?)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn orders(&self, most: u32) -> Result<Vec<String>, StoreError> {
+        query_scalar("SELECT body FROM orders ORDER BY id DESC LIMIT $1")
+            .bind(i64::from(most))
             .fetch_all(&mut *self.conn().await?)
             .await
             .map_err(db)

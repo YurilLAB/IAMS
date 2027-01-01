@@ -168,6 +168,9 @@ struct Ephemeral {
     keeper_messages: VecDeque<InstanceMessage>,
     /// By name, with what they say and when they did.
     keepers: HashMap<String, (u64, String)>,
+    /// What the operators want of all instances. They don't last longer than this either:
+    /// nobody else uses this store.
+    orders: VecDeque<String>,
 }
 
 impl Ephemeral {
@@ -1023,6 +1026,20 @@ impl Store for MemoryStore {
     async fn keepers(&self) -> Result<Vec<String>, StoreError> {
         let keepers = &self.ephemeral.lock().keepers;
         Ok(keepers.values().map(|(_, body)| body.clone()).collect())
+    }
+
+    async fn give_order(&self, body: &str, _now: u64) -> Result<(), StoreError> {
+        let orders = &mut self.ephemeral.lock().orders;
+        if orders.len() >= MOST_MESSAGES {
+            orders.pop_front();
+        }
+        orders.push_back(body.to_string());
+        Ok(())
+    }
+
+    async fn orders(&self, most: u32) -> Result<Vec<String>, StoreError> {
+        let orders = &self.ephemeral.lock().orders;
+        Ok(orders.iter().rev().take(most as usize).cloned().collect())
     }
 
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {

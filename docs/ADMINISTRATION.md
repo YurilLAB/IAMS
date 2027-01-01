@@ -205,8 +205,8 @@ Run the same command again with `--approval` and what they send back.
 - **With several instances**, each has an audit log of its own. So change the operators at each of them, and use the other
   commands where the request came from. The commands change nothing at an instance without operators if another one with the
   same database has some: put the same `[operators]` into every configuration file. Whoever has the keys and the password of
-  the database can still set up an instance with operators of their own. To restrict who can
-  introduce keeper runs, [approve the keepers](DEPLOYMENT.md#approve-the-key-keepers-that-share-a-database).
+  the database could still set up an instance with operators of their own, unless the operators [approve each
+  instance](DEPLOYMENT.md#approve-each-new-instance), too. They should.
 - **Has everybody lost their key?** Whoever has a recovery key can restore a backup and name others there, with
   `--operators-anew`. There is no way back to having none.
 

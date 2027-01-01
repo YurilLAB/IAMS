@@ -1336,6 +1336,11 @@ pub const RUN_ELSEWHERE: &str = "system.run_elsewhere";
 pub const INSTANCE_JOINED: &str = "system.instance_joined";
 /// It says that it is this one.
 pub const INSTANCE_TWICE: &str = "system.instance_twice";
+/// The operators have said which instances there are, and this is none of them. But it has
+/// the keys. See `authority/orders.rs`.
+pub const INSTANCE_REFUSED: &str = "system.instance_refused";
+/// Another instance goes by an order of the operators that the store doesn't have any more.
+pub const ORDERS_MISSING: &str = "system.orders_missing";
 /// The store has versions with a good signature that no instance has signed. See
 /// `authority/doubts.rs`.
 pub const RECORDS_FORGED: &str = "system.records_forged";
@@ -1395,6 +1400,8 @@ pub const NOTABLE: &[&str] = &[
     FRONT_REFUSED,
     INSTANCE_JOINED,
     INSTANCE_TWICE,
+    INSTANCE_REFUSED,
+    ORDERS_MISSING,
     RECORDS_FORGED,
     RECORDS_UNCLEAR,
     "admin.approval_refused",
@@ -1452,6 +1459,7 @@ pub fn kind_of(record: &Record) -> String {
         "emergency.used" => and(record.target.as_deref()),
         RECORDS_GONE | RECORDS_FORGED | RECORDS_UNCLEAR => and(detail("kind")),
         INSTANCE_JOINED | INSTANCE_TWICE => and(detail("instance")),
+        INSTANCE_REFUSED => and(detail("keeper")),
         "logout.failed" => and(detail("client_id")),
         "attack.methods_added" => and(record.source_ip.as_deref()),
         ACCOUNT_ENABLED

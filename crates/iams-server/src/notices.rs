@@ -21,11 +21,11 @@ use iams_oidc::defence::{
     AFTER_A_RESTART, ALARM, ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
     AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED,
-    COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_TWICE, LET_IN,
-    LONG_SILENCE, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
-    OPERATORS_SET, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED,
-    SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK,
-    TOO_MANY_LEFT, UNRECORDED, is_bait, sign,
+    COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_REFUSED, INSTANCE_TWICE,
+    LET_IN, LONG_SILENCE, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
+    OPERATORS_SET, ORDERS_MISSING, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR,
+    RESTARTED, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
+    TAKEN_BACK, TOO_MANY_LEFT, UNRECORDED, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -113,7 +113,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 58] = [
+const BY_WEIGHT: [&str; 60] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -161,8 +161,10 @@ const BY_WEIGHT: [&str; 58] = [
     "decoy.used",
     RECORD_OUTDATED,
     MESSAGES_MISSING,
+    ORDERS_MISSING,
     INSTANCE_TWICE,
     INSTANCE_JOINED,
+    INSTANCE_REFUSED,
     COLLECTOR_CHANGED,
     AUDIT_LOG_TOUCHED,
     AUDIT_LOG_DIFFERS,
@@ -226,6 +228,8 @@ fn subject(worst: &Record) -> String {
         COLLECTOR_CHANGED => "the collector of the audit log can't be trusted",
         INSTANCE_JOINED => "there is another instance of IAMS",
         INSTANCE_TWICE => "an instance of IAMS is there twice",
+        INSTANCE_REFUSED => "something that isn't an approved instance has the keys",
+        ORDERS_MISSING => "somebody has removed an order of the operators",
         MESSAGES_MISSING => "somebody has removed messages from the database",
         RECORD_OUTDATED => "the database has an older version of an account",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
@@ -858,6 +862,38 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              somebody else has copied it. Then stop every instance, and see \"After a break-in\" \
              in docs/RECOVERY.md: IAMS needs a new master key.",
             detail("instance"),
+        ),
+        INSTANCE_REFUSED => {
+            let mut text = String::from(
+                "Something uses the same database and the same master.key as IAMS, and isn't \
+                 among the instances that the operators have approved. No instance believes \
+                 anything it says. ",
+            );
+            text += &match record.details.get("keeper") {
+                Some(keeper) => format!(
+                    "It shows the identity {keeper}. If that is an instance that you have taken \
+                     off the list, or are setting up, stop it until the operators have approved \
+                     it (`iams instance add`). "
+                ),
+                None => String::from(
+                    "It shows no identity. If one of your instances hasn't been started again \
+                     since the operators have approved the list, start it again. ",
+                ),
+            };
+            text += "If it is none of yours, somebody has a copy of the keys and the password of \
+                     the database: see \"After a break-in\" in docs/RECOVERY.md. IAMS needs a new \
+                     master key.";
+            text
+        }
+        ORDERS_MISSING => format!(
+            "The operators have said which instances of IAMS there are. Another instance has \
+             heard order number {} from them, and this one, which goes by number {}, can't find \
+             it in the database. If you have restored a backup of the database, that is why: \
+             `iams instance list` at the other instance says what it is, and giving it again \
+             settles it. If not, somebody has removed it who can write to the database, perhaps \
+             to keep an instance that was taken off the list.",
+            detail("elsewhere"),
+            detail("here"),
         ),
         ALARM => {
             let mut text = match has_copied_keys(record) {

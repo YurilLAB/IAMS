@@ -23,6 +23,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use iams_audit::{Event, Outcome, Record};
 use iams_core::UserId;
 use iams_core::store::KEEPER_MESSAGES_KEPT_SECS;
+use iams_crypto::keeper::KeeperKey;
 use iams_crypto::{SealKey, b64, random};
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +31,9 @@ use super::alarms::{self, Alarm};
 use super::compared::FINGERPRINT;
 use super::doubts::Company;
 use super::losses::in_short;
-use super::membership::Membership;
+use super::membership::{Listed, Membership};
 use super::newest::{ELSEWHERE, SIGNED, matters_elsewhere};
+use super::orders::There;
 use super::runs::{Began, Runs};
 use crate::defence::MESSAGES_MISSING;
 
@@ -57,6 +59,11 @@ const MOST_UNTOLD: usize = 100_000;
 const MOST_OTHERS: usize = 10_000;
 /// A message may turn up a little later than a sign that speaks of it.
 const LATE_SECS: u64 = 15;
+/// An instance that isn't on the list may be one that hasn't started again since there is
+/// a list. People hear of it if it is still there by then.
+const STRANGE_AFTER_SECS: u64 = 10 * 60;
+/// So many of them.
+const MOST_STRANGERS: usize = 100;
 /// Whatever was signed so shortly before the end may not have been told.
 const LAST_SECS: u64 = 10 * 60;
 
@@ -191,6 +198,14 @@ struct Sign {
     /// The one that says this. Earlier versions of IAMS mark nothing, and leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     began: Option<Began>,
+    /// The order of the operators that it goes by, if there was one.
+    #[serde(default, skip_serializing_if = "is_none_yet")]
+    order: u64,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde asks like this")]
+fn is_none_yet(order: &u64) -> bool {
+    *order == 0
 }
 
 /// What was heard of another keeper.
@@ -205,6 +220,8 @@ struct Other {
     missing_since: Option<u64>,
     /// Which instance that is. Nothing if it is one of an earlier version.
     instance: Option<String>,
+    /// The identity that has signed what it says, if there is a list.
+    keeper: Option<String>,
     /// By its own clock.
     wrote_at: u64,
 }
@@ -266,6 +283,11 @@ pub(super) struct Heard {
     pub missing: Vec<(String, u64)>,
     /// What no keeper with this `master.key` has written.
     pub strange: usize,
+    /// They have the `master.key`, and aren't on the list: which identity they have shown,
+    /// if any.
+    pub strangers: BTreeSet<Option<String>>,
+    /// The last order that one of them goes by.
+    pub order: u64,
 }
 
 impl Heard {
@@ -277,6 +299,13 @@ impl Heard {
                 .detail("missing", missing)
         })
     }
+}
+
+/// Somebody who has the keys, and isn't on the list.
+struct Stranger {
+    /// Who they say they are, and have shown it.
+    keeper: Option<String>,
+    is_late: bool,
 }
 
 /// This keeper among the others.
@@ -296,6 +325,8 @@ pub(super) struct Keepers {
     others: HashMap<String, Other>,
     /// Instances that the store knew of at the start, and when each was there.
     before: HashMap<String, u64>,
+    /// People have heard of these.
+    strangers: BTreeSet<Option<String>>,
 }
 
 impl Keepers {
@@ -313,6 +344,46 @@ impl Keepers {
             told: VecDeque::new(),
             others: HashMap::new(),
             before: HashMap::new(),
+            strangers: BTreeSet::new(),
+        }
+    }
+
+    /// Others are on the list now. What those have said that aren't any more is over, and
+    /// nothing of it is missing.
+    pub(super) fn are_others(&mut self) {
+        let membership = &self.membership;
+        self.others
+            .retain(|_, other| membership.admits(other.keeper.as_deref()));
+        let is_out = |name: &Option<String>| !membership.admits(name.as_deref());
+        self.strangers.retain(is_out);
+    }
+
+    /// Somebody has written this who isn't on the list. Whether they have the keys, too.
+    fn is_stranger(&mut self, key: &SealKey, context: &[u8], text: &str) -> Option<Stranger> {
+        let (keeper, sealed) = self.membership.stranger(context, text)?;
+        let json = key.open(context, sealed).ok()?;
+        let at = match context {
+            SIGN => serde_json::from_slice::<Sign>(&json).ok()?.numbers.at,
+            _ => serde_json::from_slice::<Message>(&json).ok()?.at,
+        };
+        let is_late = at >= self.began.saturating_add(STRANGE_AFTER_SECS);
+        Some(Stranger {
+            keeper: keeper.map(|key| key.to_string()),
+            is_late,
+        })
+    }
+
+    /// What nobody on the list has written.
+    fn look_at_strange(&mut self, heard: &mut Heard, key: &SealKey, context: &[u8], text: &str) {
+        heard.strange += 1;
+        let Some(stranger) = self.is_stranger(key, context, text) else {
+            return;
+        };
+        if stranger.is_late
+            && self.strangers.len() < MOST_STRANGERS
+            && self.strangers.insert(stranger.keeper.clone())
+        {
+            heard.strangers.insert(stranger.keeper);
         }
     }
 
@@ -380,12 +451,13 @@ impl Keepers {
         self.began_before.extend(began);
     }
 
-    /// What there is for the others from the one that is called `me` there and marks things
-    /// as `runs` does. The store has `got` the message with that number.
+    /// What there is for the others from the one that is called `me` there, marks things
+    /// as `runs` does, and goes by the `order`. The store has `got` the message with that
+    /// number.
     pub(super) fn tell(
         &mut self,
         key: &SealKey,
-        (runs, me): (&Runs, Option<String>),
+        (runs, me, order): (&Runs, Option<String>, u64),
         got: Option<u64>,
         now: u64,
     ) -> ForKeepers {
@@ -433,6 +505,7 @@ impl Keepers {
                 at: now,
             },
             began,
+            order,
         };
         ForKeepers {
             name: self.me.clone(),
@@ -460,9 +533,10 @@ impl Keepers {
         let mut heard = Heard::default();
         for message in messages {
             let Some((sender, message)) = self.membership.verify(MESSAGE, message) else {
-                heard.strange += 1;
+                self.look_at_strange(&mut heard, key, MESSAGE, message);
                 continue;
             };
+            let sender = sender.map(str::to_owned);
             let json = key.open(MESSAGE, message).ok();
             let opened = json.and_then(|json| Some((serde_json::from_slice(&json).ok()?, json)));
             let Some((message, json)) = opened else {
@@ -479,7 +553,7 @@ impl Keepers {
                 versions,
             } = message;
             for run in &mut began {
-                run.keeper = sender.map(str::to_owned);
+                run.keeper.clone_from(&sender);
             }
             if at.saturating_add(KEEPER_MESSAGES_KEPT_SECS) < now {
                 continue;
@@ -493,6 +567,7 @@ impl Keepers {
                 continue;
             }
             other.wrote_at = other.wrote_at.max(at);
+            other.keeper = sender;
             if let Some(one) = began.first() {
                 other.instance = Some(one.instance().into());
             }
@@ -519,20 +594,22 @@ impl Keepers {
         };
         for sign in signs {
             let Some((sender, sign)) = self.membership.verify(SIGN, sign) else {
-                heard.strange += 1;
+                self.look_at_strange(&mut heard, key, SIGN, sign);
                 continue;
             };
+            let sender = sender.map(str::to_owned);
             let Some(Sign {
                 from,
                 numbers,
                 mut began,
+                order,
             }) = open(key, SIGN, sign)
             else {
                 heard.strange += 1;
                 continue;
             };
             if let Some(run) = &mut began {
-                run.keeper = sender.map(str::to_owned);
+                run.keeper.clone_from(&sender);
             }
             if numbers.at.saturating_add(SIGNS_KEPT_SECS) < now {
                 continue;
@@ -548,6 +625,8 @@ impl Keepers {
                     other.says.is_some() || numbers.at.saturating_add(IS_THERE_SECS) >= now;
                 other.seen_at = if is_there { now } else { numbers.at };
                 other.says = Some(numbers);
+                other.keeper = sender;
+                heard.order = heard.order.max(order);
                 other.instance = began.as_ref().map(|b| b.instance().into());
                 heard.began.extend(began);
             }
@@ -619,6 +698,50 @@ impl Keepers {
     }
 }
 
+/// Which of these are there, going by their signs of life.
+pub(super) fn who_is_there(
+    key: &SealKey,
+    listed: &Listed,
+    signs: &[String],
+    now: u64,
+) -> Vec<There> {
+    let signs = signs.iter().filter_map(|sign| {
+        let (keeper, sign) = listed.verify(SIGN, sign)?;
+        let sign: Sign = open(key, SIGN, sign)?;
+        let is_there = sign.numbers.at.saturating_add(IS_THERE_SECS) > now;
+        is_there.then(|| There {
+            keeper: keeper.clone(),
+            instance: sign.began.map_or_else(String::new, |b| b.instance().into()),
+            at: sign.numbers.at,
+            order: sign.order,
+        })
+    });
+    // One that has started again has left a sign of the last time.
+    let mut last: HashMap<KeeperKey, There> = HashMap::new();
+    for there in signs {
+        let is_later = last.get(&there.keeper).is_none_or(|t| t.at <= there.at);
+        if is_later {
+            last.insert(there.keeper.clone(), there);
+        }
+    }
+    let mut all: Vec<_> = last.into_values().collect();
+    all.sort_by(|a, b| a.keeper.cmp(&b.keeper));
+    all
+}
+
+/// How many are there without any list.
+pub(super) fn how_many_are_there(key: &SealKey, signs: &[String], now: u64) -> usize {
+    let signs = signs
+        .iter()
+        .filter_map(|sign| open::<Sign>(key, SIGN, sign));
+    let there = signs.filter(|sign| sign.numbers.at.saturating_add(IS_THERE_SECS) > now);
+    // One that has started again has left a sign of the last time.
+    let logs: BTreeSet<_> = there
+        .map(|sign| sign.began.map_or(sign.from, |b| b.instance().into()))
+        .collect();
+    logs.len()
+}
+
 fn seal(key: &SealKey, context: &[u8], what: &impl Serialize) -> String {
     let json = serde_json::to_vec(what).expect("plain structs serialize");
     key.seal(context, &json)
@@ -646,7 +769,7 @@ mod tests {
     impl Keepers {
         /// What there is to tell, from one without a name.
         fn said(&mut self, got: Option<u64>, now: u64) -> ForKeepers {
-            self.tell(&key(), (&Runs::new(NOW), None), got, now)
+            self.tell(&key(), (&Runs::new(NOW), None, 0), got, now)
         }
     }
 
@@ -1019,7 +1142,7 @@ mod tests {
             let mut one = Keepers::new(NOW);
             one.me = "one".into();
             let me = me.map(String::from);
-            one.tell(&key(), (&runs, me), None, at).sign
+            one.tell(&key(), (&runs, me, 0), None, at).sign
         };
         let mut two = Keepers::new(NOW);
         let mut hear = |sign: &String, now| {
@@ -1042,7 +1165,7 @@ mod tests {
         one.add_earlier(vec![earlier.clone()]);
         let mut tell = |got| {
             let me = Some("log 1".to_string());
-            one.tell(&key(), (&runs, me), got, NOW).message
+            one.tell(&key(), (&runs, me, 0), got, NOW).message
         };
         let (number, message) = tell(None).unwrap();
         let heard = two.hear(&key(), &[message], None, NOW);
@@ -1104,7 +1227,7 @@ mod tests {
     #[test]
     fn it_knows_who_is_gone_and_since_when() {
         let sign = |instance: &str, at: u64| {
-            let runs = (&Runs::new(at), Some(instance.to_string()));
+            let runs = (&Runs::new(at), Some(instance.to_string()), 0);
             Keepers::new(at).tell(&key(), runs, None, at).sign
         };
         let mut one = Keepers::new(NOW);
@@ -1137,7 +1260,7 @@ mod tests {
         // Whoever has only left a message was there when they wrote it.
         let mut four = Keepers::new(NOW);
         four.add(signed(1));
-        let runs = (&Runs::new(NOW), Some("four".to_string()));
+        let runs = (&Runs::new(NOW), Some("four".to_string()), 0);
         let (_, message) = four.tell(&key(), runs, None, later + 5).message.unwrap();
         one.hear(&key(), &[message], None, later + 9);
         let gone = one.company(Some("one"), None, later + 9).gone;

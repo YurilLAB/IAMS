@@ -152,6 +152,8 @@ struct Known {
     key: VerifyingKey,
     /// It was one of this instance.
     is_ours: bool,
+    /// Whose it is, if there is a list.
+    keeper: Option<String>,
 }
 
 /// All key keepers that are known.
@@ -193,6 +195,7 @@ impl Runs {
         let own = Known {
             key: public,
             is_ours: true,
+            keeper: None,
         };
         Self {
             membership: Membership::default(),
@@ -299,8 +302,28 @@ impl Runs {
             return false;
         }
         self.strange.remove(&id);
-        self.known.insert(id, Known { key, is_ours });
+        let keeper = began.keeper.clone();
+        self.known.insert(
+            id,
+            Known {
+                key,
+                is_ours,
+                keeper,
+            },
+        );
         true
+    }
+
+    /// Others are on the list now. What those have made that aren't any more is good for
+    /// nothing, and nobody has to have a copy of the keys to show some of it.
+    pub(super) fn are_others(&mut self, now: u64) {
+        let before = self.known.len();
+        let membership = &self.membership;
+        self.known
+            .retain(|_, known| known.is_ours || membership.admits(known.keeper.as_deref()));
+        if self.known.len() < before {
+            self.knows_since = now;
+        }
     }
 
     /// The key that goes with this mark, if it is one of a key keeper that counts.

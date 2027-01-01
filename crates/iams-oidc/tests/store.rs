@@ -966,6 +966,12 @@ impl Store for Swapped {
     ) -> Result<Vec<InstanceMessage>, StoreError> {
         self.inner.told_keepers(after, most).await
     }
+    async fn give_order(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        self.inner.give_order(body, now).await
+    }
+    async fn orders(&self, most: u32) -> Result<Vec<String>, StoreError> {
+        self.inner.orders(most).await
+    }
     async fn show_keeper(&self, name: &str, body: &str, now: u64) -> Result<(), StoreError> {
         self.inner.show_keeper(name, body, now).await
     }

@@ -7,6 +7,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::*;
 use iams_audit::{AuditLog, Event, MemorySink, Outcome, Record};
@@ -14,7 +15,9 @@ use iams_core::model::{Card, OAuthClient, Role, User, UserStatus};
 use iams_core::permission::{Permission, builtin};
 use iams_core::store::RecordKind;
 use iams_core::{Clock, Contents, RoleId};
+use iams_crypto::keeper::{KeeperKey, KeeperSecret};
 use iams_crypto::{SealKey, jwt};
+use iams_oidc::authority::orders::{Obeyed, Orders, sealed, who_is_there};
 use iams_oidc::authority::{
     COPIED_KEYS, Caller, LocalAuthority, Proof, Refusal, Rules, StoreList, TokenOrigin,
 };
@@ -1013,9 +1016,6 @@ async fn an_only_instance_believes_nobody() {
 /// Even instances sharing a database and deployment keys need separate approval.
 #[tokio::test]
 async fn only_enrolled_keepers_introduce_runs_and_removal_survives_restart() {
-    use iams_crypto::keeper::{KeeperKey, KeeperSecret};
-    use std::collections::BTreeSet;
-
     no_waiting();
     let mut h = harness().await;
     let local = KeeperSecret::generate();
@@ -1084,19 +1084,12 @@ async fn only_enrolled_keepers_introduce_runs_and_removal_survives_restart() {
 }
 
 /// IAMS after a start with a list of approved keepers, this one among them.
-async fn enrolled(
-    h: &mut H,
-    me: &iams_crypto::keeper::KeeperSecret,
-    trusted: &[iams_crypto::keeper::KeeperKey],
-) -> Arc<LocalAuthority> {
-    let rules = Rules::new(&h.p.config, false, None);
-    let (keys, hasher) = (h.p.keys.clone(), h.p.hasher.clone());
-    let (clock, audit) = (h.clock.clone(), h.p.audit.clone());
-    let me = iams_crypto::keeper::KeeperSecret::from_text(&me.to_text()).unwrap();
-    let authority = LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
-        .with_membership(me, &trusted.iter().cloned().collect())
-        .unwrap()
-        .with_history(&h.audit.records());
+async fn enrolled(h: &mut H, me: &KeeperSecret, trusted: &[KeeperKey]) -> Arc<LocalAuthority> {
+    let authority = h.enrolling(me, trusted);
+    begun(h, authority).await
+}
+
+async fn begun(h: &mut H, authority: LocalAuthority) -> Arc<LocalAuthority> {
     authority.has_begun().unwrap();
     ask(&authority).open_for_business().unwrap();
     let authority = Arc::new(authority);
@@ -1105,8 +1098,24 @@ async fn enrolled(
     authority
 }
 
+impl H {
+    fn enrolling(&self, me: &KeeperSecret, trusted: &[KeeperKey]) -> LocalAuthority {
+        let rules = Rules::new(&self.p.config, false, None);
+        let (keys, hasher) = (self.p.keys.clone(), self.p.hasher.clone());
+        let (clock, audit) = (self.clock.clone(), self.p.audit.clone());
+        LocalAuthority::new(test_keys(keys), hasher, rules, clock, audit)
+            .with_membership(same(me), &trusted.iter().cloned().collect())
+            .unwrap()
+            .with_history(&self.audit.records())
+    }
+}
+
+fn same(key: &KeeperSecret) -> KeeperSecret {
+    KeeperSecret::from_text(&key.to_text()).unwrap()
+}
+
 /// The operators have approved these keepers, while IAMS was stopped.
-fn approved(h: &H, keepers: &[iams_crypto::keeper::KeeperKey]) {
+fn approved(h: &H, keepers: &[KeeperKey]) {
     h.clock.advance(1);
     let keepers: Vec<_> = keepers.iter().map(ToString::to_string).collect();
     let list = Event::new("system", "system.operators_set", Outcome::Success);
@@ -1129,7 +1138,6 @@ async fn some_minutes(h: &H, authority: &LocalAuthority) {
 /// good for nothing any more, but nobody has a copy of the keys because of that.
 #[tokio::test]
 async fn what_is_from_before_the_list_of_keepers_is_no_sign_of_a_copy() {
-    use iams_crypto::keeper::KeeperSecret;
     no_waiting();
     let mut h = harness().await;
     started(&mut h, false).await;
@@ -1154,7 +1162,6 @@ async fn what_is_from_before_the_list_of_keepers_is_no_sign_of_a_copy() {
 /// nothing, and what it makes from then on is an alarm.
 #[tokio::test]
 async fn what_is_from_a_removed_keeper_is_no_sign_of_a_copy() {
-    use iams_crypto::keeper::KeeperSecret;
     no_waiting();
     let mut h = harness().await;
     let (me, other) = (KeeperSecret::generate(), KeeperSecret::generate());
@@ -1183,7 +1190,6 @@ async fn what_is_from_a_removed_keeper_is_no_sign_of_a_copy() {
 /// Neither a restart nor other operators change who was there.
 #[tokio::test]
 async fn a_restart_with_the_same_list_does_not_hide_a_copy() {
-    use iams_crypto::keeper::KeeperSecret;
     no_waiting();
     let mut h = harness().await;
     let me = KeeperSecret::generate();
@@ -1203,7 +1209,6 @@ async fn a_restart_with_the_same_list_does_not_hide_a_copy() {
 /// belong to people who have done nothing wrong.
 #[tokio::test]
 async fn accounts_from_before_the_list_of_keepers_stay_good() {
-    use iams_crypto::keeper::KeeperSecret;
     no_waiting();
     let mut h = harness().await;
     let one = started(&mut h, false).await;
@@ -1229,4 +1234,211 @@ async fn accounts_from_before_the_list_of_keepers_stay_good() {
     some_minutes(&h, &authority).await;
     assert_eq!(h.alarms(), [""; 0]);
     assert!(signs_in(&h, THEIRS).await);
+}
+
+/// The operators, as a key keeper sees them: the last thing that they say counts.
+#[derive(Debug)]
+struct Operators {
+    me: KeeperKey,
+    number: AtomicU64,
+}
+
+impl Orders for Operators {
+    fn obey(
+        &self,
+        orders: &[String],
+        _now: u64,
+        record: &mut dyn FnMut(Event) -> Result<(), Refusal>,
+    ) -> Result<Obeyed, Refusal> {
+        let known = self.number() as usize;
+        let Some(last) = orders.last().filter(|_| orders.len() > known) else {
+            return Ok(Obeyed::default());
+        };
+        let list: BTreeSet<_> = last.split(' ').map(|key| key.parse().unwrap()).collect();
+        let event = Event::new("system", "system.operators_set", Outcome::Success);
+        record(event.detail("keepers", last))?;
+        self.number.store(orders.len() as u64, Ordering::Relaxed);
+        Ok(Obeyed {
+            ends: (!list.contains(&self.me)).then(|| "not on the list".into()),
+            keepers: Some(list),
+        })
+    }
+
+    fn number(&self) -> u64 {
+        self.number.load(Ordering::Relaxed)
+    }
+}
+
+fn operators(me: &KeeperSecret) -> Arc<dyn Orders> {
+    Arc::new(Operators {
+        me: me.public(),
+        number: AtomicU64::new(0),
+    })
+}
+
+/// What they want, for the store.
+fn order(keepers: &[&KeeperSecret]) -> String {
+    let keepers: Vec<_> = keepers.iter().map(|k| k.public().to_string()).collect();
+    sealed(&SealKey::new(&[9; 32]), &keepers.join(" "))
+}
+
+/// An instance with a list, which hears what the operators want later on.
+async fn led(h: &mut H, me: &KeeperSecret, trusted: &[KeeperKey]) -> Arc<LocalAuthority> {
+    approved(h, trusted);
+    let authority = h.enrolling(me, trusted).with_orders(operators(me));
+    begun(h, authority).await
+}
+
+/// Another one with the same keys.
+fn elsewhere(h: &H, me: &KeeperSecret, trusted: &[KeeperKey]) -> LocalAuthority {
+    let other = Arc::try_unwrap(h.thief()).unwrap();
+    let other = other.with_membership(same(me), &trusted.iter().cloned().collect());
+    other.unwrap().with_orders(operators(me))
+}
+
+/// Somebody has a copy of the disk and the password of the database, or an old machine is sold.
+#[tokio::test]
+async fn an_instance_that_is_removed_counts_for_nothing_at_once() {
+    no_waiting();
+    let mut h = harness().await;
+    let (me, other) = (KeeperSecret::generate(), KeeperSecret::generate());
+    let both = [me.public(), other.public()];
+    let one = led(&mut h, &me, &both).await;
+    let two = elsewhere(&h, &other, &both);
+    let (own, claims) = genuine(&h).await;
+    exchange(&two, &one);
+    let theirs = two.token_for_tests(&claims).unwrap();
+    assert!(h.takes(&theirs).await);
+
+    let orders = vec![order(&[&me])];
+    let heard = ask(&one).hear_orders(orders.clone()).unwrap();
+    assert!(heard.is_new && heard.ends.is_none());
+    assert!(!h.takes(&theirs).await);
+    assert!(h.takes(&own).await);
+    let again = ask(&one).hear_orders(orders.clone()).unwrap();
+    assert!(!again.is_new);
+    some_minutes(&h, &one).await;
+    // People have things of it, and nobody has done anything wrong.
+    assert_eq!(h.alarms(), [""; 0]);
+    assert_eq!(h.count("system.instance_refused"), 0);
+
+    // That one hears it, too. If it doesn't want to, nobody listens, and people hear of it.
+    let heard = ask(&two).hear_orders(orders).unwrap();
+    assert_eq!(heard.ends.as_deref(), Some("not on the list"));
+    assert_eq!(two.ends(), Some("not on the list"));
+    h.clock.advance(10 * MINUTE);
+    for _ in 0..2 {
+        exchange(&two, &one);
+    }
+    let records = h.audit.records();
+    let key = other.public().to_string();
+    assert_eq!(
+        details(&records, "system.instance_refused", "keeper"),
+        [key]
+    );
+    let (_, claims) = genuine(&h).await;
+    assert!(!h.takes(&two.token_for_tests(&claims).unwrap()).await);
+
+    // The list stays after a start.
+    let one = led(&mut h, &me, &[me.public()]).await;
+    exchange(&two, &one);
+    assert!(!h.takes(&theirs).await);
+}
+
+#[tokio::test]
+async fn an_instance_that_is_added_counts_at_once() {
+    no_waiting();
+    let mut h = harness().await;
+    let (me, other) = (KeeperSecret::generate(), KeeperSecret::generate());
+    let one = led(&mut h, &me, &[me.public()]).await;
+    let (_, claims) = genuine(&h).await;
+    let two = elsewhere(&h, &other, &[me.public(), other.public()]);
+    exchange(&two, &one);
+    let theirs = two.token_for_tests(&claims).unwrap();
+    let origin = |token: &str| ask(&one).origin_of_token(token.into()).unwrap();
+    assert_eq!(origin(&theirs), TokenOrigin::Unknown);
+    let heard = ask(&one).hear_orders(vec![order(&[&me, &other])]).unwrap();
+    assert!(heard.is_new && heard.ends.is_none());
+    exchange(&two, &one);
+    assert!(h.takes(&theirs).await);
+    assert_eq!(h.alarms(), [""; 0]);
+
+    // Whoever asks hears which instance goes by what.
+    let signs = [&one, &two].map(|k| ask(k).tell_keepers(None, vec![]).unwrap().sign);
+    let all = BTreeSet::from([me.public(), other.public()]);
+    let seal = SealKey::new(&[9; 32]);
+    let there = |now| who_is_there(&seal, &all, &signs, now);
+    let order_of = |key: &KeeperSecret| {
+        let there = there(h.clock.now());
+        let there = there.iter().find(|one| one.keeper == key.public());
+        there.map(|one| one.order)
+    };
+    assert_eq!((order_of(&me), order_of(&other)), (Some(1), Some(0)));
+    assert!(there(h.clock.now() + HOUR).is_empty());
+    let only = BTreeSet::from([me.public()]);
+    assert_eq!(who_is_there(&seal, &only, &signs, h.clock.now()).len(), 1);
+}
+
+/// Without an identity of its own, it isn't on any list. During an update, it may be one that
+/// has not started again yet.
+#[tokio::test]
+async fn people_hear_of_somebody_with_the_keys_who_is_on_no_list() {
+    no_waiting();
+    let mut h = harness().await;
+    let me = KeeperSecret::generate();
+    let one = led(&mut h, &me, &[me.public()]).await;
+    let thief = h.thief();
+    exchange(&thief, &one);
+    h.clock.advance(9 * MINUTE);
+    exchange(&thief, &one);
+    assert_eq!(h.count("system.instance_refused"), 0);
+    // Whoever can only write to the store doesn't have the keys, and is no instance.
+    let strange = vec!["made up".to_string()];
+    h.clock.advance(2 * MINUTE);
+    ask(&one)
+        .hear_keepers(strange.clone(), Some(strange))
+        .unwrap();
+    assert_eq!(h.count("system.instance_refused"), 0);
+    for _ in 0..3 {
+        exchange(&thief, &one);
+    }
+    assert_eq!(h.count("system.instance_refused"), 1);
+}
+
+/// Somebody has taken an order out of the store before every instance had it.
+#[tokio::test]
+async fn people_hear_of_an_order_that_an_instance_has_not_got() {
+    no_waiting();
+    let mut h = harness().await;
+    let (me, other) = (KeeperSecret::generate(), KeeperSecret::generate());
+    let both = [me.public(), other.public()];
+    let one = led(&mut h, &me, &both).await;
+    let two = elsewhere(&h, &other, &both);
+    let orders = vec![order(&[&me, &other])];
+    ask(&two).hear_orders(orders.clone()).unwrap();
+    exchange(&two, &one);
+    h.clock.advance(50);
+    exchange(&two, &one);
+    assert_eq!(h.count("system.orders_missing"), 0);
+    h.clock.advance(20);
+    for _ in 0..3 {
+        exchange(&two, &one);
+    }
+    assert_eq!(h.count("system.orders_missing"), 1);
+    let records = h.audit.records();
+    assert_eq!(
+        details(&records, "system.orders_missing", "elsewhere"),
+        ["1"]
+    );
+    assert_eq!(details(&records, "system.orders_missing", "here"), ["0"]);
+    // It turns up later, and the next one is missing again.
+    ask(&one).hear_orders(orders.clone()).unwrap();
+    let next = [&orders[..], &[order(&[&other, &me])]].concat();
+    ask(&two).hear_orders(next).unwrap();
+    h.clock.advance(1);
+    exchange(&two, &one);
+    assert_eq!(h.count("system.orders_missing"), 1);
+    h.clock.advance(MINUTE + 1);
+    exchange(&two, &one);
+    assert_eq!(h.count("system.orders_missing"), 2);
 }

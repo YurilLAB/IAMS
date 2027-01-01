@@ -11,9 +11,11 @@ use iams_core::breached::{BreachedPasswords, PasswordScreen};
 use iams_core::password::PasswordHasher;
 use iams_core::policy::{LockoutPolicy, PasswordPolicy};
 use iams_core::{Clock, MemoryStore, Store, StoreError, SystemClock, TenantId};
+use iams_crypto::keeper::KeeperSecret;
 use iams_crypto::{Algorithm, KeyRing, SealKey, Shielded, SigningKey, VerifyingKey, random};
 use iams_oidc::authority::appointed::Appointers;
 use iams_oidc::authority::compared::RECORDS_SIGNED;
+use iams_oidc::authority::orders::Orders;
 use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
 };
@@ -39,7 +41,8 @@ use crate::keystore::{MasterKeyFrom, Signs};
 use crate::lanes::{Lanes, Places};
 use crate::logout::{Here, Messenger};
 use crate::mail::{Mailer, Post};
-use crate::operators::{self, Operators, Pass, Standing};
+use crate::operators::{self, Operators, OrderId, Pass, Standing};
+use crate::orders::{Following, Left, Site};
 use crate::others::Teller;
 use crate::patience::Patient;
 use crate::policies::{self, ManagedHeader, PolicySeed};
@@ -361,16 +364,20 @@ fn open_authority(
         audit_fsync,
         ..
     } = &settings;
+    // Whether the operators approve each instance, and the list of them is on record.
+    let approves = settings
+        .operators
+        .as_ref()
+        .is_some_and(Operators::approve_instances);
     // Validate the local identity before the first start records a roster.
-    let identity = if enforce_roster {
-        settings
-            .keeper_key
-            .as_deref()
-            .map(|path| keystore::keeper_secret(path, settings.operators.as_ref()))
-            .transpose()?
-    } else {
-        None
+    let identity = match &settings.keeper_key {
+        _ if !enforce_roster => None,
+        Some(path) if approves => Some(keystore::keeper_identity(path)?),
+        Some(path) => Some(keystore::keeper_secret(path, settings.operators.as_ref())?),
+        None if approves => keystore::own_identity(data, settings.may_make_keys)?,
+        None => None,
     };
+    let me = identity.as_ref().map(KeeperSecret::public);
     let load = if settings.may_make_keys {
         keystore::load_secrets
     } else {
@@ -431,9 +438,29 @@ fn open_authority(
         let recorded = audit.record(SystemClock.now(), event);
         recorded.map_err(|e| StartupError::Other(e.to_string()))?;
     }
+    // See `enroll::enter`.
+    let left = match approves && enforce_roster && settings.may_make_keys {
+        true => Left::read(data)?,
+        false => None,
+    };
+    let site = Site {
+        issuer: settings.rules.issuer().into(),
+        installation: secrets.installation(),
+    };
     let has_operators = match settings.may_make_keys {
         true => {
-            let wanted = (settings.operators.as_ref(), &*settings.fingerprint);
+            let there = Standing::of(&log).operators;
+            let wanted = settings.operators.clone().map(|o| o.beside(there.as_ref()));
+            // The very first instance is the first on the list, and needs nobody for that. It
+            // is as if the settings said so, which count as long as there are no operators.
+            let is_first = there.is_none() && left == Some(Left::First);
+            let wanted = match (&me, wanted) {
+                (Some(me), Some(wanted)) if is_first => {
+                    Some(wanted.with_instances(BTreeSet::from([me.clone()]), OrderId::default()))
+                }
+                (_, wanted) => wanted,
+            };
+            let wanted = (wanted.as_ref(), &*settings.fingerprint);
             let now = SystemClock.now();
             let before = operators::at_start(&audit, &mut log, wanted, now);
             before.map_err(|e| StartupError::Other(e.to_string()))?
@@ -442,6 +469,18 @@ fn open_authority(
         false => Standing::of(&log).operators,
     }
     .is_some();
+    if let Some(Left::Order(order)) = left
+        && let Some(there) = Standing::of(&log).operators
+    {
+        let following = Following::new(site.clone(), there, me.clone());
+        let now = SystemClock.now();
+        let obeyed = following.obey(&[order], now, &mut |event| {
+            let recorded = audit.record(now, event);
+            log.push(recorded.map_err(|e| Refusal::Failed(e.to_string()))?);
+            Ok(())
+        });
+        obeyed.map_err(|e| StartupError::Other(e.to_string()))?;
+    }
 
     let (keys, audit) = (Arc::new(keys), Arc::new(audit));
     if let Some(agent) = agent {
@@ -494,12 +533,18 @@ fn open_authority(
         .filter(|k| !k.is_empty());
     let requested = settings
         .operators
+        .clone()
+        .map(|wanted| wanted.beside(standing.as_ref()));
+    let requested = requested
         .as_ref()
         .map(Operators::keepers)
         .filter(|k| !k.is_empty());
     if enforce_roster && allowed != requested {
         return Err(StartupError::Other(
-            "operators.keepers differs from the approved list. Restore the approved settings or run iams operator change".into()
+            "the operators have approved other instances than operators.keepers has. If they \
+             approve each one on its own, set instances = true under [operators] instead (see `iams \
+             instance --help`). Otherwise, put back what was there, or run `iams operator change`"
+                .into(),
         ));
     }
     let authority = LocalAuthority::new(
@@ -518,13 +563,34 @@ fn open_authority(
     .with_operators(standing.is_some());
     let authority = authority.with_appointers(appointers.clone());
     let authority = if enforce_roster && let Some(allowed) = allowed {
-        let key =
-            identity.ok_or_else(|| StartupError::Other("missing server.keeper_key".into()))?;
+        let key = identity.ok_or_else(|| {
+            StartupError::Other(
+                "only the instances count here that the operators have approved: set instances = \
+                 true under [operators] in the configuration file"
+                    .into(),
+            )
+        })?;
+        if approves && !allowed.contains(&key.public()) {
+            return Err(StartupError::Other(format!(
+                "the operators haven't approved this instance. At one that they have, run `iams \
+                 instance add {}`",
+                key.public()
+            )));
+        }
         authority
             .with_membership(key, allowed)
             .map_err(StartupError::Other)?
     } else {
         authority
+    };
+    // With a list in the file, that is the one that counts.
+    let is_in_file = settings.keeper_key.is_some() && !approves;
+    let authority = match standing
+        .clone()
+        .filter(|_| !settings.is_alone && !is_in_file)
+    {
+        Some(operators) => authority.with_orders(Arc::new(Following::new(site, operators, me))),
+        None => authority,
     };
     let authority = authority
         .with_mark(mark)
@@ -723,7 +789,7 @@ pub fn rules(cfg: &Config) -> Rules {
 
 /// Whether somebody uses the store already. If the organisations are gone,
 /// there may still be accounts.
-async fn is_in_use(raw: &dyn Store) -> Result<bool, StoreError> {
+pub(crate) async fn is_in_use(raw: &dyn Store) -> Result<bool, StoreError> {
     let accounts = raw.idle_users(u64::MAX, None, 1).await?;
     Ok(accounts.last.is_some() || !raw.list_tenants().await?.is_empty())
 }

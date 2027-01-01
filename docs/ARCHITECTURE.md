@@ -694,7 +694,33 @@ decoy used ─► keeper: decoy.used ─► audit log ─► notices ─► secu
 
 ## Several instances
 
-With `operators.keepers`, each backend has a separate Ed25519 identity loaded in the keeper
+```text
+operators ─ sign the whole list, number 8 ─► iams instance add ─► orders ─► porter ─► keeper of each instance
+                                              (any instance)     (store)             checks, records, goes by it
+```
+
+With `operators.instances`, each instance has an Ed25519 identity of its own (`data/keeper.key`), and the operators say
+which of them count. What they sign is an *order* (`iams-oidc/src/authority/orders.rs`, `iams-server/src/orders.rs`): the complete list
+from then on, the one before, a number, and a fingerprint of the public key that signs records, so that it is for this
+installation only. It is sealed and put into a table of the store that nothing is deleted from.
+
+- **Every porter looks there every five seconds** and passes on what has changed. The keeper follows the last order that has a
+  higher number than the one it goes by, if enough of the operators on record have signed it. If it is the very next one, the
+  list before has to be the one that this keeper has: whoever asks the operators could tell them something wrong about it.
+- **First on record, then in force**: `system.approved` with the signatures and `system.operators_set` with the list. So
+  the list doesn't depend on the store after that, and `iams audit verify` checks all of them again.
+- **While it runs**, the keeper swaps the list, forgets the keys of runs of those that were removed, and takes
+  what they have made for something from before, which is no alarm. One that isn't on the list ends with an error.
+- **Each sign of life says which order its keeper goes by.** That is how the command knows who has heard it, and how a
+  keeper notices that the store is keeping one from it (`system.orders_missing`, after a minute).
+- **Before the start**, `iams serve` has a child process ask the store (`enroll.rs`): is this instance on the list, or is there an
+  order with its key? If not, it asks again every five seconds. Nothing else runs until then. It leaves the order in
+  a file for the keeper, which checks it like any other. If neither the store nor the audit log know of another instance, this
+  one is the first, and records itself along with the operators.
+- **After a restore**, the list is the machine where that was done, and the number is the time in seconds. So no order from before
+  can come after it, whoever puts it back.
+
+With `operators.keepers`, the list is in the configuration file instead. Each backend has a separate Ed25519 identity loaded in the keeper
 before confinement. The configured public keys must match the set on the local operator record.
 Each approval binds the proposed set and the digest of the previous set to the operation.
 Only the key file path goes through startup IPC. The front settings omit it.
