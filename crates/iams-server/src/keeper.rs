@@ -44,7 +44,7 @@ use iams_oidc::authority::compared::{RECORDS_FOUND, STORE_ACCEPTED};
 use iams_oidc::authority::orders::HeardOrders;
 use iams_oidc::authority::{
     Ask, Authority, BACKUP_MADE, ForKeepers, HeardKeepers, KeptEnd, LocalAuthority, Refusal, Reply,
-    Signed, StoreList,
+    Signed, StoreList, on_behalf_of,
 };
 use iams_oidc::defence::{
     ACCOUNT_ENABLED, ADMINISTRATOR_ADDED, ADMINISTRATOR_APPROVED, ADMINISTRATOR_LEFT,
@@ -69,6 +69,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::confine::{self, Confinement, Needs};
+use crate::link::{self, Peer};
 use crate::logout::Signer;
 use crate::mistakes::Mistakes;
 use crate::others::AmongKeepers;
@@ -80,6 +81,8 @@ use crate::{checks, crashes, output, pulse};
 
 /// More than any question or answer needs.
 const MAX_MESSAGE: u32 = 1024 * 1024;
+/// The same with a byte in front that says who has asked.
+const MAX_RELAYED: u32 = MAX_MESSAGE + 1;
 /// Longer than it takes for its last mail (see [`crate::porter`]).
 const PORTER_ENDS_WITHIN: Duration = Duration::from_secs(7);
 /// How long this process has when the server is gone. It is more than it waits for the others.
@@ -176,7 +179,11 @@ enum Question {
     Record(Event),
     /// Only from the porter: the server wants something that it has no business
     /// wanting.
-    Alarm(String),
+    /// Which machine has the server, if it is one in front of this one.
+    Alarm(String, Option<u8>),
+    /// Only from the process that machines in front of this one connect to: the one with this
+    /// number has, and its server knows nothing yet.
+    Arrives(u8),
     /// Only from the porter, and only once: what the codes in e-mails are sealed
     /// with.
     MailKey,
@@ -218,13 +225,13 @@ enum Question {
 }
 
 /// Who else there is.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Around {
     /// A porter.
     porter: bool,
-    /// The server is on another machine (see [`crate::link`]). It gets the lines of the
+    /// The servers are on these other machines (see [`crate::link`]). They get the lines of the
     /// process that has started this one, as soon as that has nothing left to set up.
-    front: bool,
+    fronts: Vec<Peer>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -289,12 +296,17 @@ pub(crate) fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Res
 
 /// The same, whatever is in it.
 pub(crate) fn send_bytes(stream: &mut UnixStream, json: &[u8], longest: u32) -> io::Result<()> {
-    let len = u32::try_from(json.len()).ok().filter(|n| *n <= longest);
+    send_parts(stream, &[json], longest)
+}
+
+fn send_parts(stream: &mut UnixStream, parts: &[&[u8]], longest: u32) -> io::Result<()> {
+    let len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut frame = Zeroizing::new(Vec::with_capacity(len + 4));
+    let len = u32::try_from(len).ok().filter(|n| *n <= longest);
     let len = len.ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "message too long"))?;
     // In one piece, or the other side wakes up twice.
-    let mut frame = Zeroizing::new(Vec::with_capacity(json.len() + 4));
     frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(json);
+    parts.iter().for_each(|part| frame.extend_from_slice(part));
     stream.write_all(&frame)
 }
 
@@ -392,9 +404,9 @@ impl Line {
     }
 }
 
-/// Pass on a question that somebody else has asked, and get the answer for them.
-fn pass_on_question(stream: &mut UnixStream, question: &[u8]) -> Zeroizing<Vec<u8>> {
-    let asked = send_bytes(stream, question, MAX_MESSAGE);
+/// Pass on a question that this `front` has asked, and get the answer for it.
+fn pass_on_question(stream: &mut UnixStream, front: u8, question: &[u8]) -> Zeroizing<Vec<u8>> {
+    let asked = send_parts(stream, &[&[link::asked_by(front)], question], MAX_RELAYED);
     match asked.and_then(|()| receive_bytes(stream, MAX_MESSAGE)) {
         Ok(Some(answer)) => answer,
         Ok(None) => lost(KEEPER, "it has ended"),
@@ -527,14 +539,15 @@ pub struct Porter {
     pub line: UnixStream,
 }
 
-/// Start the keeper of this program, and have it open the keys and the log. If there is
-/// a machine in front of this one, the caller is only the server until it has set up
+/// Start the keeper of this program, and have it open the keys and the log. If there are
+/// machines in front of this one, the caller is only the server until it has set up
 /// everything.
 pub fn hire(
     settings: &KeySettings,
     porter: Option<Porter>,
-    has_front: bool,
+    fronts: &[Peer],
 ) -> Result<Hired, HireError> {
+    let has_front = !fronts.is_empty();
     let pair = || -> io::Result<(UnixStream, Stdio)> {
         let (ours, theirs) = UnixStream::pair()?;
         Ok((ours, OwnedFd::from(theirs).into()))
@@ -559,7 +572,7 @@ pub fn hire(
 
     let around = Around {
         porter: porter.is_some(),
-        front: has_front,
+        fronts: fronts.to_vec(),
     };
     let start = Question::Start(Box::new(settings.clone()), around);
     send(&mut keys, &start)?;
@@ -702,10 +715,10 @@ impl Client {
         self.passwords.all
     }
 
-    /// Ask what a server on another machine wants to know. Nobody has looked at it, and
+    /// Ask what the server on this other machine wants to know. Nobody has looked at it, and
     /// this waits for the answer.
-    pub(crate) fn pass_on(&self, lane: Lane, question: &[u8]) -> Zeroizing<Vec<u8>> {
-        let ask = |line: &mut UnixStream| pass_on_question(line, question);
+    pub(crate) fn pass_on(&self, front: u8, lane: Lane, question: &[u8]) -> Zeroizing<Vec<u8>> {
+        let ask = |line: &mut UnixStream| pass_on_question(line, front, question);
         match lane {
             Lane::Keys => ask(&mut self.keys.0.lock()),
             Lane::Log => ask(&mut self.log.0.lock()),
@@ -727,7 +740,17 @@ impl Reporter {
     /// Say that somebody seems to have taken over the server: it `tried_to` do
     /// something.
     pub fn alarm(&self, tried_to: &str) {
-        self.0.ask(&Question::Alarm(tried_to.into()));
+        self.alarm_by(None, tried_to);
+    }
+
+    /// The same about the server on the machine with this number, if it is one of those in front.
+    pub(crate) fn alarm_by(&self, front: Option<u8>, tried_to: &str) {
+        self.0.ask(&Question::Alarm(tried_to.into(), front));
+    }
+
+    /// The machine with this number has connected. Its server has just started.
+    pub(crate) fn arrives(&self, front: u8) {
+        self.0.ask(&Question::Arrives(front));
     }
 
     /// What the codes in e-mails are sealed with. The keeper says so once.
@@ -904,7 +927,7 @@ struct Keeper {
     /// It has ended, and that is on record.
     over: AtomicBool,
     /// Who has the other ends of the lines.
-    front: Front,
+    fronts: Fronts,
     /// There is one.
     has_porter: AtomicBool,
     /// For the porter, until that has it.
@@ -962,16 +985,22 @@ impl Server {
     }
 }
 
-/// Whether the server is on another machine, and has been let in.
+/// The machines that have a server each, if it isn't on this one, and whether they have been let
+/// in.
 #[derive(Debug, Default)]
-struct Front {
-    expected: AtomicBool,
+struct Fronts {
+    expected: Vec<String>,
     let_in: AtomicBool,
 }
 
-impl Front {
-    fn is_in(&self) -> bool {
-        self.expected.load(Ordering::SeqCst) && self.let_in.load(Ordering::SeqCst)
+impl Fronts {
+    fn are_in(&self) -> bool {
+        !self.expected.is_empty() && self.let_in.load(Ordering::SeqCst)
+    }
+
+    /// What the one with this number is called.
+    fn name(&self, number: u8) -> Option<&str> {
+        self.expected.get(usize::from(number)).map(String::as_str)
     }
 }
 
@@ -1004,14 +1033,15 @@ pub fn run() -> Result<(), String> {
     } else {
         None
     };
-    let of_the_back = around.front.then(|| passed.next()).flatten();
+    let has_front = !around.fronts.is_empty();
+    let of_the_back = has_front.then(|| passed.next()).flatten();
     ignore_signals()?;
 
-    let ready = Keeper::open(*settings).and_then(|keeper| {
+    let ready = Keeper::open(*settings).and_then(|mut keeper| {
         if around.porter {
             keeper.expect_porter();
         }
-        keeper.front.expected.store(around.front, Ordering::SeqCst);
+        keeper.expect_fronts(&around.fronts);
         let needs = Needs {
             ends: server.only_by_number(),
             ..Needs::of_keeper()
@@ -1182,7 +1212,7 @@ impl Keeper {
             in_use: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             over: AtomicBool::new(false),
-            front: Front::default(),
+            fronts: Fronts::default(),
             has_porter: AtomicBool::new(false),
             mail_key: Mutex::default(),
             lines: Mutex::default(),
@@ -1235,6 +1265,10 @@ impl Keeper {
         *self.mail_key.lock() = Some(key);
     }
 
+    fn expect_fronts(&mut self, fronts: &[Peer]) {
+        self.fronts.expected = fronts.iter().map(Peer::to_string).collect();
+    }
+
     fn introduce(&self, limits: &Confinement) -> Started {
         Started {
             gaps: limits.gaps().into_iter().map(str::to_string).collect(),
@@ -1244,15 +1278,20 @@ impl Keeper {
 
     /// Answer until the server is gone.
     fn serve(&self, stream: &mut UnixStream) {
-        while let Ok(Some(json)) = receive_bytes(stream, MAX_MESSAGE) {
-            let answer = match serde_json::from_slice(&json) {
+        while let Ok(Some(message)) = receive_bytes(stream, MAX_RELAYED) {
+            let (front, json) = link::who_asks(&message);
+            if front.is_some_and(|number| self.fronts.name(number).is_none()) {
+                // There is no such machine.
+                break;
+            }
+            let answer = match serde_json::from_slice(json) {
                 Ok(question) if !self.closed.load(Ordering::SeqCst) => {
-                    self.contained(|| self.answer(question))
+                    self.contained(|| self.on_behalf_of(front, || self.answer_to(front, question)))
                 }
                 // On another machine, this would do nothing to an intruder, and keep the
                 // others out.
-                Err(_) if self.front.is_in() => {
-                    self.authority.alarm("confuse the key keeper");
+                Err(_) if self.fronts.are_in() => {
+                    self.on_behalf_of(front, || self.authority.alarm("confuse the key keeper"));
                     Answer::Refused
                 }
                 // Anything unreadable ends the conversation, and with it the server.
@@ -1269,6 +1308,12 @@ impl Keeper {
                 break;
             }
         }
+    }
+
+    /// An alarm says which machine it was, if there is one in front of this.
+    fn on_behalf_of<T>(&self, front: Option<u8>, answer: impl FnOnce() -> T) -> T {
+        let machine = front.and_then(|number| self.fronts.name(number));
+        on_behalf_of(machine, answer)
     }
 
     /// A mistake in here costs one answer. If something may be half changed, it is the end of
@@ -1298,8 +1343,12 @@ impl Keeper {
             Question::Record(event) if OF_THE_BACK.contains(&event.action.as_str()) => {
                 self.record(event)
             }
-            Question::Alarm(tried_to) => {
-                self.authority.alarm(&tried_to);
+            Question::Alarm(tried_to, front) => {
+                self.on_behalf_of(front, || self.authority.alarm(&tried_to));
+                Answer::Goodbye
+            }
+            Question::Arrives(front) => {
+                self.authority.server_arrives(front);
                 Answer::Goodbye
             }
             Question::Goodbye => self.farewell(),
@@ -1337,8 +1386,8 @@ impl Keeper {
             {
                 self.record(event)
             }
-            Question::Alarm(tried_to) => {
-                self.authority.alarm(&tried_to);
+            Question::Alarm(tried_to, front) => {
+                self.on_behalf_of(front, || self.authority.alarm(&tried_to));
                 Answer::Goodbye
             }
             Question::MailKey if self.mail_key.lock().is_some() => {
@@ -1423,7 +1472,13 @@ impl Keeper {
         }
     }
 
+    #[cfg(test)]
     fn answer(&self, question: Question) -> Answer {
+        self.answer_to(None, question)
+    }
+
+    /// The answer to the server, which may be on one of several other machines.
+    fn answer_to(&self, front: Option<u8>, question: Question) -> Answer {
         match question {
             Question::Ask(ask) => {
                 if let Some(tried_to) = only_for_a_porter(&ask)
@@ -1434,9 +1489,16 @@ impl Keeper {
                 }
                 // Whoever asks next may be on another machine.
                 let opens = matches!(*ask, Ask::Open {});
-                let reply = self.authority.ask(*ask);
+                let reply = match (*ask, front) {
+                    // Each of them has to hear the others.
+                    (Ask::Exchange { say, heard }, Some(front)) => {
+                        let told = self.authority.exchange_with(front, say, heard);
+                        told.map(Reply::Exchange)
+                    }
+                    (ask, _) => self.authority.ask(ask),
+                };
                 if opens && reply.is_ok() {
-                    self.front.let_in.store(true, Ordering::SeqCst);
+                    self.fronts.let_in.store(true, Ordering::SeqCst);
                 }
                 Answer::Reply(Box::new(reply))
             }
@@ -1450,7 +1512,7 @@ impl Keeper {
                     self.has_porter.load(Ordering::SeqCst) && SENT.contains(&event.action.as_str());
                 // The one start that there was is on record already.
                 let is_start = event.action == "system.start";
-                if its_own || of_the_porter || is_start && self.front.is_in() {
+                if its_own || of_the_porter || is_start && self.fronts.are_in() {
                     self.authority.alarm("record what did not happen");
                     return Answer::Refused;
                 }
@@ -1460,19 +1522,20 @@ impl Keeper {
                 self.record(event)
             }
             // It would be the end of everybody else, too.
-            Question::Goodbye if self.front.is_in() => {
+            Question::Goodbye if self.fronts.are_in() => {
                 self.authority.alarm("send the key keeper away");
                 Answer::Refused
             }
             Question::Goodbye => self.farewell(),
             // It can't speak for the process that has started this one.
-            Question::Alive if self.front.is_in() => Answer::Refused,
+            Question::Alive if self.fronts.are_in() => Answer::Refused,
             Question::Alive => self.is_alive(),
             Question::Start(..) => {
                 self.authority.alarm("start again");
                 Answer::Refused
             }
-            Question::Alarm(_)
+            Question::Alarm(..)
+            | Question::Arrives(_)
             | Question::MailKey
             | Question::Notices
             | Question::AuditEnd
@@ -1513,12 +1576,13 @@ fn only_for_a_porter(ask: &Ask) -> Option<&'static str> {
     }
 }
 
-/// The lines to a keeper in the same process that expects a server on another machine, and
+/// The lines to a keeper in the same process that expects servers on these other machines, and
 /// what whoever starts that may have.
 #[cfg(test)]
-pub(crate) fn behind_a_front(settings: KeySettings) -> (Client, Held) {
-    let keeper = Arc::new(Keeper::open(settings).unwrap());
-    keeper.front.expected.store(true, Ordering::SeqCst);
+pub(crate) fn behind(fronts: &[Peer], settings: KeySettings) -> (Client, Held) {
+    let mut keeper = Keeper::open(settings).unwrap();
+    keeper.expect_fronts(fronts);
+    let keeper = Arc::new(keeper);
     let held = keeper.introduce(&Confinement::NONE);
     let serve = |keeper: &Arc<Keeper>| {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
@@ -1539,15 +1603,34 @@ pub(crate) fn behind_a_front(settings: KeySettings) -> (Client, Held) {
     (client, held)
 }
 
+#[cfg(test)]
+impl Client {
+    /// The same with these lines for passwords.
+    pub(crate) fn with_passwords(self, lines: Vec<UnixStream>) -> Self {
+        Self {
+            passwords: Arc::new(Lines::new(lines)),
+            ..self
+        }
+    }
+}
+
 /// What a server says at its end.
 #[cfg(test)]
 pub(crate) const GOODBYE: &[u8] = b"\"Goodbye\"";
 
+/// The only machine in front of the next one.
+#[cfg(test)]
+pub(crate) fn a_front() -> Peer {
+    let key = format!("iams-link:{}", "A".repeat(43));
+    Peer::try_from(key).unwrap()
+}
+
 /// A keeper that listens to a porter in the same process, and what it holds.
 #[cfg(test)]
 pub(crate) fn beside_a_porter(settings: KeySettings) -> (Reporter, Arc<LocalAuthority>, Held) {
-    let keeper = Keeper::open(settings.clone()).unwrap();
+    let mut keeper = Keeper::open(settings.clone()).unwrap();
     keeper.expect_porter();
+    keeper.expect_fronts(&[a_front()]);
     let authority = keeper.authority.clone();
     let held = Held {
         keys: keeper.held.keys.clone(),
@@ -1571,13 +1654,14 @@ pub(crate) fn beside_a_porter(settings: KeySettings) -> (Reporter, Arc<LocalAuth
 mod tests {
     use super::*;
     use crate::keystore::MasterKeyFrom;
+    use crate::link::LinkKey;
     use iams_core::UserId;
     use iams_core::model::User;
     use iams_core::password::PasswordHasher;
     use iams_crypto::{Algorithm, jwt};
     use iams_oidc::ProviderConfig;
     use iams_oidc::authority::records::is_genuine;
-    use iams_oidc::authority::{Proof, Rules, Shown, Which};
+    use iams_oidc::authority::{Proof, Rules, Shown, Told, Which};
     use std::num::NonZeroUsize;
 
     const ISSUER: &str = "https://id.example.com";
@@ -1726,7 +1810,8 @@ mod tests {
     #[test]
     fn a_server_on_another_machine_starts_and_ends_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let (client, held) = behind_a_front(settings(&dir));
+        let fronts = [(); 2].map(|()| LinkKey::generate().public());
+        let (client, held) = behind(&fronts, settings(&dir));
         let start = || Event::new("system", "system.start", Outcome::Success);
         // Until it is let in, that is this machine.
         held.audit.record(1, start()).unwrap();
@@ -1734,7 +1819,7 @@ mod tests {
         assert!(alarms(&dir).is_empty());
 
         let ask = |lane, question: &[u8]| {
-            let answer = client.pass_on(lane, question);
+            let answer = client.pass_on(1, lane, question);
             String::from_utf8(answer.to_vec()).unwrap()
         };
         let record = |event| serde_json::to_vec(&Question::Record(event)).unwrap();
@@ -1743,23 +1828,116 @@ mod tests {
         assert_eq!(ask(Lane::Log, &record(start())), refused);
         assert_eq!(ask(Lane::Keys, b"no question"), refused);
         assert_eq!(ask(Lane::Passwords, b""), refused);
+        // That only the machine behind it may say, of this one and of the other one.
+        for not_its_own in [Question::Arrives(0), Question::Alarm("x".into(), Some(0))] {
+            let question = serde_json::to_vec(&not_its_own).unwrap();
+            assert_eq!(ask(Lane::Keys, &question), refused);
+        }
         let tried = [
             "send the key keeper away",
             "record what did not happen",
             "confuse the key keeper",
+            "pretend to be the porter",
         ];
         assert_eq!(alarms(&dir), tried);
+        // Each of them says which machine that was.
+        let all = records(&dir);
+        let named = all.iter().filter_map(|r| r.details.get("front"));
+        let second = fronts[1].to_string();
+        assert_eq!(named.collect::<Vec<_>>(), [&second; 4]);
         // The others are still served.
         let real = Event::new("alice", "auth.password", Outcome::Failure);
         for lane in [Lane::Log, Lane::Keys, Lane::Passwords, Lane::Passwords] {
             assert!(ask(lane, &record(real.clone())).starts_with("{\"Recorded\""));
         }
+        // Who has asked comes on top of the longest that there may be.
+        let mut longest = record(real);
+        longest.resize(MAX_MESSAGE as usize, b' ');
+        assert!(ask(Lane::Keys, &longest).starts_with("{\"Recorded\""));
         let starts = records(&dir);
         let starts = starts.iter().filter(|r| r.action == "system.start");
         assert_eq!(starts.count(), 1);
 
         client.goodbye();
         assert_eq!(records(&dir).pop().unwrap().action, "system.stop");
+    }
+
+    /// Nobody would know whom to blame.
+    #[test]
+    fn a_machine_that_there_is_not_gets_no_answer() {
+        let (mut k, dir) = keeper();
+        k.expect_fronts(&[a_front()]);
+        let keeper = Arc::new(k);
+        let event = Event::new("alice", "auth.password", Outcome::Failure);
+        let question = serde_json::to_vec(&Question::Record(event)).unwrap();
+        let asks = |number| {
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            let keeper = keeper.clone();
+            std::thread::spawn(move || keeper.serve(&mut theirs));
+            let parts = [&[link::asked_by(number)], &question[..]];
+            send_parts(&mut ours, &parts, MAX_RELAYED).unwrap();
+            receive_bytes(&mut ours, MAX_MESSAGE).unwrap().is_some()
+        };
+        assert_eq!([0, 1, 127].map(asks), [true, false, false]);
+        let all = records(&dir);
+        assert_eq!(all.iter().filter(|r| r.actor == "alice").count(), 1);
+    }
+
+    /// One thread answers several of them, and does things of its own.
+    #[test]
+    fn an_alarm_names_a_machine_only_while_it_is_answered() {
+        let (k, dir) = keeper();
+        on_behalf_of(Some("one"), || {
+            on_behalf_of(Some("two"), || k.authority.alarm("do this"));
+            k.authority.alarm("do that");
+        });
+        k.authority.alarm("do something else");
+        let all = records(&dir);
+        let alarms = all.iter().filter(|r| r.action == "system.keeper_alarm");
+        let named: Vec<_> = alarms.map(|r| r.details.get("front").cloned()).collect();
+        assert_eq!(named, [Some("two".into()), Some("one".into()), None]);
+    }
+
+    /// Or each of them would report the same attack. What has been recorded, the key keeper hands
+    /// out once, and not always to the one that had it recorded.
+    #[test]
+    fn all_servers_hear_what_one_of_them_has_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let fronts = [(); 2].map(|()| LinkKey::generate().public());
+        let (client, held) = behind(&fronts, settings(&dir));
+        held.authority.open_for_business().unwrap();
+        let exchange = |front, heard: Vec<String>| {
+            let ask = Ask::Exchange { say: None, heard };
+            let question = serde_json::to_vec(&Question::Ask(Box::new(ask))).unwrap();
+            let answer = client.pass_on(front, Lane::Keys, &question);
+            match serde_json::from_slice(&answer).unwrap() {
+                Answer::Reply(reply) => match *reply {
+                    Ok(Reply::Exchange(exchanged)) => exchanged,
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        };
+        let has_recorded = |front| {
+            let started = Event::new("system", "attack.started", Outcome::Failure);
+            let question = serde_json::to_vec(&Question::Record(started)).unwrap();
+            client.pass_on(front, Lane::Log, &question);
+        };
+        // As long as there is only one, nobody else can have done it.
+        has_recorded(0);
+        assert!(exchange(0, Vec::new()).heard.is_empty());
+        assert!(exchange(1, Vec::new()).heard.is_empty());
+        has_recorded(1);
+        let reported = |heard: &[Told]| {
+            let all = heard.iter().flat_map(|told| &told.reported);
+            all.map(|r| r.action.clone()).collect::<Vec<_>>()
+        };
+        let first = exchange(0, Vec::new());
+        assert_eq!(reported(&first.heard), ["attack.started"]);
+        let told = vec![first.to_tell.unwrap()];
+        let second = exchange(1, told.clone());
+        assert_eq!(reported(&second.heard), ["attack.started"]);
+        assert!(exchange(0, told).heard.is_empty());
     }
 
     /// Strangers can reach it before anybody knows who they are.
@@ -1788,10 +1966,10 @@ mod tests {
     /// come to a halt.
     #[test]
     fn a_front_does_not_speak_for_the_one_behind_it() {
-        let (k, dir) = keeper();
-        k.front.expected.store(true, Ordering::SeqCst);
+        let (mut k, dir) = keeper();
+        k.expect_fronts(&[LinkKey::generate().public()]);
         assert!(matches!(k.answer(Question::Alive), Answer::Alive));
-        k.front.let_in.store(true, Ordering::SeqCst);
+        k.fronts.let_in.store(true, Ordering::SeqCst);
         assert!(matches!(k.answer(Question::Alive), Answer::Refused));
         assert!(matches!(k.answer_back(Question::Alive), Answer::Alive));
         assert!(alarms(&dir).is_empty());
@@ -1865,7 +2043,7 @@ mod tests {
             keeper.lines.lock().push(line.try_clone().unwrap());
             idle.set_read_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
-            let alarm = Question::Alarm("do something else".into());
+            let alarm = Question::Alarm("do something else".into(), None);
             assert!(matches!(ask(&mut porter, alarm), Some(Answer::Goodbye)));
             assert_eq!(alarms(&dir), ["do something else"]);
             // Whoever waits in there without a question hears of it as well.

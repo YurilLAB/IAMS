@@ -40,6 +40,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use crate::link;
 use crate::mail::Sent;
 use crate::notices::UnusedAccounts;
 use crate::pulse::{BEAT_EVERY, Pulse};
@@ -305,7 +306,7 @@ impl Client {
     /// Have something done for a server on another machine: `question` is what it sent,
     /// without the number. A screened request occupies its slot until the
     /// reply arrives, even if the remote client disconnects in the meantime.
-    pub(crate) async fn pass_on(&self, question: &[u8]) -> io::Result<Bytes> {
+    pub(crate) async fn pass_on(&self, front: Option<u8>, question: &[u8]) -> io::Result<Bytes> {
         struct Waiting<'a>(&'a Inner, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -315,7 +316,8 @@ impl Client {
             }
         }
         let seat = self.seat().await?;
-        let (number, answer) = self.enqueue(&[question], seat)?;
+        let asked_by = front.map(link::asked_by);
+        let (number, answer) = self.enqueue(&[asked_by.as_slice(), question], seat)?;
         let _waiting = Waiting(&self.0, number);
         answer.await.map_err(io::Error::other)
     }
@@ -450,6 +452,16 @@ impl PasswordScreen for Client {
 // The porter's side
 // ---------------------------------------------------------------------------
 
+tokio::task_local! {
+    /// Which of the machines in front of this one wants something, if it is one of those.
+    static ASKED_BY: Option<u8>;
+}
+
+/// The same, for whoever is doing it.
+pub(crate) fn asked_by() -> Option<u8> {
+    ASKED_BY.try_with(|front| *front).ok().flatten()
+}
+
 /// Whoever does what the server asks for.
 #[async_trait]
 pub trait Errands: Send + Sync + 'static {
@@ -474,8 +486,12 @@ pub fn result(result: &impl Serialize) -> Option<Bytes> {
         .ok()
 }
 
-/// Whether this has the form of a question, which begins with the name of the errand.
+/// Whether this has the form of a question, which begins with the name of the errand. Who has
+/// asked is for others to say.
 pub(crate) fn is_question(question: &[u8]) -> bool {
+    let (None, question) = link::who_asks(question) else {
+        return false;
+    };
     let named = question.split_first();
     let name = named.and_then(|(len, rest)| rest.get(..usize::from(*len)));
     name.is_some_and(|name| str::from_utf8(name).is_ok())
@@ -515,7 +531,8 @@ pub(crate) async fn serve_scoped(
             if number != expected {
                 return Err(invalid());
             }
-            let (&len, rest) = question.split_first().ok_or_else(invalid)?;
+            let (_, asked) = link::who_asks(&question);
+            let (&len, rest) = asked.split_first().ok_or_else(invalid)?;
             let (name, args) = rest.split_at_checked(len.into()).ok_or_else(invalid)?;
             let name = str::from_utf8(name).map_err(|_| invalid())?;
             let result = errands.run(name, args).await.ok_or_else(invalid)?;
@@ -544,15 +561,17 @@ pub async fn serve(line: UnixStream, errands: Arc<impl Errands>) -> io::Result<(
         let mut from = tokio::io::BufReader::new(from);
         let nonsense = || io::Error::new(io::ErrorKind::InvalidData, "not a question");
         while let Some((number, question)) = receive(&mut from, LONGEST_QUESTION).await? {
-            let (len, rest) = question.split_first().ok_or_else(nonsense)?;
-            let (name, _) = rest.split_at_checked(*len as usize).ok_or_else(nonsense)?;
+            let (front, asked) = link::who_asks(&question);
+            let (len, rest) = asked.split_first().ok_or_else(nonsense)?;
+            let (name, arguments) = rest.split_at_checked(*len as usize).ok_or_else(nonsense)?;
             let name = String::from_utf8(name.to_vec()).map_err(|_| nonsense())?;
+            let arguments = question.len() - arguments.len()..;
             let seat = room.clone().acquire_owned().await;
             let (errands, answers) = (errands.clone(), answers.clone());
             while under_way.try_join_next().is_some() {}
             under_way.spawn(async move {
-                let arguments = &question[1 + name.len()..];
-                let done = iams_fault::contained(errands.run(&name, arguments)).await;
+                let done = errands.run(&name, &question[arguments]);
+                let done = ASKED_BY.scope(front, iams_fault::contained(done)).await;
                 let done = done.unwrap_or_else(|_| Some(Zeroizing::new(MISTAKE.to_vec())));
                 if let Some(result) = done
                     && let Ok(answer) = frame(number, &[&result])

@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 
 use iams_core::MemoryStore;
 
-use crate::config::{Config, Isolation};
+use crate::config::{BackConfig, Config, Isolation};
 use crate::confine::{self, Confinement, Needs};
 use crate::keystore::MasterKeyFrom;
 use crate::runtime::{self, Held, KeySettings, StartupError};
@@ -92,7 +92,8 @@ pub fn open(
             }
             None => (None, None),
         };
-        match keeper::hire(&settings, for_keeper, cfg.back.is_some()) {
+        let fronts = cfg.back.as_ref().map(BackConfig::all).unwrap_or_default();
+        match keeper::hire(&settings, for_keeper, &fronts) {
             Ok(hired) => {
                 // If the next lines fail, this tells the keeper.
                 let farewell = Farewell(Some(hired.client));

@@ -106,7 +106,7 @@ pub use ends::KeptEnd;
 pub use guarded::GuardedStore;
 pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Reported, Told};
 pub use keepers::{ForKeepers, HeardKeepers};
-pub use local::{Keys, LocalAuthority, Mark, Rules, Signed};
+pub use local::{Keys, LocalAuthority, Mark, Rules, Signed, on_behalf_of};
 pub use losses::StoreList;
 pub use noted::{BACKUP_MADE, BackupMade, Noted};
 use orders::HeardOrders;

@@ -125,8 +125,9 @@ deployment risks. Production activation is blocked.
   the store and makes connections. See [below](#if-the-server-itself-is-taken-over).
 - **Porter ↔ key keeper**: the porter reads what other machines answer, so it is not trusted
   with keys, passwords or sign-ins, either.
-- **Front machine ↔ back machine** (if there are two): the one that answers the internet is trusted as little
+- **Front machine ↔ back machine** (if there are two or more): one that answers the internet is trusted as little
   as the server process, whoever is root there, and from its first moment on. They know each other by their keys alone.
+  Several fronts don't talk to each other.
 - **Store ↔ IAMS**: the file or database is *not* trusted to say who somebody
   is. Accounts, roles, applications and the browsers that an account knows are signed,
   and count for nothing if somebody else has written or changed them.
@@ -485,7 +486,10 @@ What the back machine does about a front machine that may have been taken over:
 | Doing what only a start may do: signing records without a reason, creating accounts | The back machine does the start itself, and lets the front in when that is over | yes |
 | Sending the key keeper away, so that everything it has counted is forgotten | It doesn't go on the word of a front (`system.keeper_alarm`), and neither do questions that make no sense end it, as they do on one machine | yes |
 | Writing into the audit log that it started, stopped, connected or went | Only the back machine writes that | yes |
-| Being two machines at once, or opening more lines for more guesses | One front at a time, and each line once. A second machine with the same key is on record, and the security contacts hear of it | yes |
+| Being two machines at once, or opening more lines for more guesses | One session for each key, and each line once. A second machine with the same key is on record, and the security contacts hear of it | yes |
+| Asking in the name of another front, or using its session | The back machine says with each question whose it is, and a session is only for the key that it began with | yes |
+| Keeping the other fronts from working | Each has its own lines, passwords are checked in the order in which they come, and a question that makes no sense ends only the connection of whoever sent it. It can still [slow them down](#known-gaps) | yes |
+| Having more guesses by asking several fronts | What the key keeper counts, it counts for all. The limits for requests reach the others within a second or two | yes |
 | Ending the porter with something that it can't read | The process at the end of the connection reads the frame of every question before it passes it on | yes |
 | Going on from another machine with the key of the front | Works until the key is replaced in `[back]`, but not at the same time as the real one | yes (the second half) |
 | Strangers who reach the port | TLS 1.3 with one key at each end (RFC 7250), and no other name or authority counts. At most one record a minute, with the number of attempts, so that they can't fill the audit log | yes |
@@ -767,7 +771,10 @@ Tracked in the roadmap:
   command](RECOVERY.md#a-stolen-master-key) at any instance has all of them stop trusting the master key. Two machines move
   the internet away from it. They don't help against somebody who comes from the inside.
 - **Two machines share a line.** Whoever has the front machine can keep the key keeper busy with questions, up to the limits
-  that a server has, and can cut the connection. Then nobody can sign in, which was so before.
+  that a server has, and can cut the connection. Then nobody can sign in, which was so before. With several fronts, the others
+  go on, but whoever has one of them can take up its share of the key keeper and of the database all the time, can tell the
+  others of attacks that there aren't, so that they pause addresses, and can raise alarms, which hold some things
+  up for everybody. The audit log shows that, and removing its key ends it.
   TLS between the two isn't safe against somebody who records it for a quantum computer; typed passwords in it
   are encrypted once more, but no better in that respect.
 - **With a collector, some things remain.** What happens in the last second before somebody takes over the

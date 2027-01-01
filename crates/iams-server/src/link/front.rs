@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use iams_core::{Clock, SystemClock};
 use rustix::net::RecvFlags;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -63,6 +64,15 @@ pub struct FrontConfig {
     /// the folder of this file.
     #[serde(default = "default_key_file")]
     pub key_file: PathBuf,
+    /// Listen here instead of at the address that the back machine has for all of them
+    /// (`server.bind`).
+    pub bind: Option<SocketAddr>,
+    /// The same for `server.admin_bind`, if it has one,
+    pub admin_bind: Option<SocketAddr>,
+    /// for the numbers (`metrics.bind`),
+    pub metrics_bind: Option<SocketAddr>,
+    /// and for the administrator console (`console.bind`).
+    pub console_bind: Option<SocketAddr>,
 }
 
 fn default_key_file() -> PathBuf {
@@ -78,6 +88,29 @@ impl FrontConfig {
         let folder = path.parent().unwrap_or(Path::new(""));
         cfg.key_file = folder.join(&cfg.key_file);
         Ok(cfg)
+    }
+
+    /// What the back machine has said, with the addresses of this one.
+    fn here(&self, view: Value) -> Result<Value, String> {
+        let mut view = view;
+        for (section, setting, name, here) in [
+            ("server", "bind", "bind", self.bind),
+            ("server", "admin_bind", "admin_bind", self.admin_bind),
+            ("metrics", "bind", "metrics_bind", self.metrics_bind),
+            ("console", "bind", "console_bind", self.console_bind),
+        ] {
+            let Some(here) = here else {
+                continue;
+            };
+            let there = view.get_mut(section).and_then(Value::as_object_mut);
+            // Without any, everything is at `bind`, and it can't be this machine that changes it.
+            let there = there.filter(|s| setting != "admin_bind" || s.contains_key(setting));
+            let there = there.ok_or_else(|| {
+                format!("{name} is set here, and the back machine has no {section}.{setting}")
+            })?;
+            there.insert(setting.into(), here.to_string().into());
+        }
+        Ok(view)
     }
 }
 
@@ -122,6 +155,7 @@ impl Cable {
 /// Connect to the back machine. Call it while there is only one thread.
 pub fn connect(file: &Path) -> Result<Arrived, String> {
     let text = |e: io::Error| e.to_string();
+    let here = FrontConfig::load(file)?;
     let (mut line, theirs) = UnixStream::pair().map_err(text)?;
     let kept = |(name, _): &(_, _)| HARMLESS.iter().any(|h| name == h);
     // This very program, even if a newer one has been put in its place.
@@ -159,7 +193,7 @@ pub fn connect(file: &Path) -> Result<Arrived, String> {
     let client = keeper::Client::from_afar(keys, log, passwords).map_err(text)?;
     let same_to_porter = to_porter.try_clone().map_err(text)?;
     Ok(Arrived {
-        cfg: Config::from_view(welcome.config).map_err(|e| e.to_string())?,
+        cfg: Config::from_view(here.here(welcome.config)?).map_err(|e| e.to_string())?,
         metrics: welcome.metrics.as_deref().and_then(Token::of_hash),
         held: client.held(&welcome.started)?,
         porter: porter::Hired::from_afar(to_porter),
@@ -322,7 +356,7 @@ fn what_failed(e: &io::Error) -> Trouble {
             AlertDescription::AccessDenied | AlertDescription::BadCertificate,
         )) => Trouble::Never(
             "the back machine doesn't know the key of this one: write what `iams link-key` \
-             shows here into back.front there"
+             shows here into its section [back], as front, or into the list fronts"
                 .into(),
         ),
         Some(other) => Trouble::Never(format!("there is no IAMS at the other end: {other}")),
@@ -450,6 +484,54 @@ async fn signs_of_life(control: &mut Stream) -> String {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return e.to_string(),
             Err(_) => return "nothing was heard of it any more".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iams_crypto::b64;
+
+    use super::*;
+    use crate::link::view;
+
+    /// Each of several machines has addresses of its own, and everything else from the same file.
+    #[test]
+    fn a_front_machine_can_have_addresses_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("front.toml");
+        let key = b64::encode([7; 32]);
+        let here = |lines: &str| {
+            let text = format!("back = \"b:1\"\nback_key = \"iams-link:{key}\"\n{lines}");
+            std::fs::write(&file, text).unwrap();
+            FrontConfig::load(&file).unwrap()
+        };
+        let all = "[server]\nissuer = \"https://id.example.com\"\nbind = \"10.0.0.1:443\"\n\
+                   admin_bind = \"10.0.0.1:444\"\nadmin_url = \"https://admin.example.com\"\n\
+                   [metrics]\nbind = \"127.0.0.1:9000\"";
+        let view = |file: &str| view::of(file, 2).unwrap();
+        let with = |lines: &str, file: &str| {
+            let view = here(lines).here(view(file))?;
+            Config::from_view(view).map_err(|e| e.to_string())
+        };
+        let cfg = with("", all).unwrap();
+        assert_eq!(cfg.server.bind.to_string(), "10.0.0.1:443");
+        let own = "bind = \"10.0.0.2:443\"\nadmin_bind = \"10.0.0.2:444\"\n\
+                   metrics_bind = \"127.0.0.1:9001\"";
+        let cfg = with(own, all).unwrap();
+        assert_eq!(cfg.server.bind.to_string(), "10.0.0.2:443");
+        assert_eq!(cfg.server.admin_bind.unwrap().to_string(), "10.0.0.2:444");
+        assert_eq!(cfg.metrics.unwrap().bind.to_string(), "127.0.0.1:9001");
+        // What there is, the back machine says.
+        let small = "[server]\nissuer = \"https://id.example.com\"";
+        assert!(with("bind = \"10.0.0.2:443\"", small).is_ok());
+        for (line, missing) in [
+            ("admin_bind", "server.admin_bind"),
+            ("metrics_bind", "metrics.bind"),
+            ("console_bind", "console.bind"),
+        ] {
+            let refused = with(&format!("{line} = \"10.0.0.2:5\""), small).unwrap_err();
+            assert!(refused.contains(missing), "{refused}");
         }
     }
 }

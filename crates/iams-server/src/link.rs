@@ -60,7 +60,7 @@ pub mod votes;
 /// Both sides have to speak the same language, and take the same questions for the
 /// same thing. Goes up with every change to either.
 #[cfg(target_os = "linux")]
-const LANGUAGE: u32 = 1;
+const LANGUAGE: u32 = 2;
 #[cfg(target_os = "linux")]
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -73,6 +73,28 @@ const SILENCE: Duration = Duration::from_secs(10);
 /// The porter takes no other time than its own, give or take some minutes.
 #[cfg(target_os = "linux")]
 const CLOCKS_SECS: u64 = 60;
+
+/// Machines that one back can have in front of it. All of them wait for the same key keeper, and
+/// nobody waits for it forever.
+pub const MOST_FRONTS: usize = 8;
+
+/// The back machine puts one byte in front of every question that it passes on, which says who
+/// has asked. No question begins with one of these by itself: in JSON, and as the length of a
+/// name, that would be nonsense.
+const ASKED_BY: u8 = 0x80;
+
+/// That byte for the front with this number.
+pub(crate) fn asked_by(front: u8) -> u8 {
+    ASKED_BY | front
+}
+
+/// Who has asked this, if that is a machine in front of this one, and what.
+pub(crate) fn who_asks(question: &[u8]) -> (Option<u8>, &[u8]) {
+    match question.split_first() {
+        Some((first, rest)) if first & ASKED_BY != 0 => (Some(first & !ASKED_BY), rest),
+        _ => (None, question),
+    }
+}
 
 /// What a front says first on each connection.
 #[cfg(target_os = "linux")]
@@ -241,21 +263,26 @@ fn spki(peer: Peer) -> Vec<u8> {
     [&PUBLIC[..], &peer.0].concat()
 }
 
-/// Lets in whoever has one key, and nobody else.
+/// Which of them has shown this.
+fn whose(peers: &[Peer], shown: &CertificateDer<'_>) -> Option<usize> {
+    let is_theirs = |peer: &Peer| hash::ct_eq(shown.as_ref(), &spki(*peer));
+    peers.iter().position(is_theirs)
+}
+
+/// Lets in whoever has one of these keys, and nobody else.
 #[derive(Debug)]
 struct Only {
-    peer: Peer,
+    peers: Vec<Peer>,
     provider: Arc<CryptoProvider>,
 }
 
 impl Only {
     fn check(&self, shown: &CertificateDer<'_>) -> Result<(), Error> {
-        if hash::ct_eq(shown.as_ref(), &spki(self.peer)) {
-            Ok(())
-        } else {
-            Err(Error::InvalidCertificate(
+        match whose(&self.peers, shown) {
+            Some(_) => Ok(()),
+            None => Err(Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
-            ))
+            )),
         }
     }
 
@@ -370,11 +397,11 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// For the back machine: only this front gets in.
-pub fn accepts(key: &LinkKey, front: Peer) -> Result<ServerConfig, Error> {
+/// For the back machine: only these fronts get in.
+pub fn accepts(key: &LinkKey, fronts: &[Peer]) -> Result<ServerConfig, Error> {
     let provider = provider();
     let only = Arc::new(Only {
-        peer: front,
+        peers: fronts.to_vec(),
         provider: provider.clone(),
     });
     let resolver = rustls::server::AlwaysResolvesServerRawPublicKeys::new(key.certified()?);
@@ -392,7 +419,7 @@ pub fn accepts(key: &LinkKey, front: Peer) -> Result<ServerConfig, Error> {
 pub fn connects(key: &LinkKey, back: Peer) -> Result<ClientConfig, Error> {
     let provider = provider();
     let only = Arc::new(Only {
-        peer: back,
+        peers: vec![back],
         provider: provider.clone(),
     });
     let resolver = rustls::client::AlwaysResolvesClientRawPublicKeys::new(key.certified()?);
@@ -447,7 +474,7 @@ mod tests {
     #[tokio::test]
     async fn both_ends_accept_one_key_only() {
         let [back, front, eve] = [(); 3].map(|()| LinkKey::generate());
-        let accepts = |key: &LinkKey| super::accepts(&back, key.public()).unwrap();
+        let accepts = |key: &LinkKey| super::accepts(&back, &[key.public()]).unwrap();
         let connects = |key: &LinkKey, to: &LinkKey| super::connects(key, to.public()).unwrap();
         meet(accepts(&front), connects(&front, &back))
             .await

@@ -7,6 +7,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::config::StorageConfig;
+
 /// What a server needs. These sections have nothing in them that would help somebody
 /// who has the front machine.
 const SEEN: &[(&str, &[&str])] = &[
@@ -69,7 +71,7 @@ const SEEN: &[(&str, &[&str])] = &[
             "argon2_parallelism",
         ],
     ),
-    ("storage", &["backend"]),
+    ("storage", &["backend", "max_connections"]),
     ("email", &["sign_in_alerts", "time_zone"]),
     ("metrics", &["bind"]),
     ("console", &["bind", "url"]),
@@ -104,15 +106,7 @@ const KEPT: &[(&str, &[&str])] = &[
             "stop_after_alarm",
         ],
     ),
-    (
-        "storage",
-        &[
-            "database_url_env",
-            "max_connections",
-            "schema",
-            "only_instance",
-        ],
-    ),
+    ("storage", &["database_url_env", "schema", "only_instance"]),
     (
         "email",
         &[
@@ -139,8 +133,8 @@ fn only(section: &Value, seen: &[&str]) -> Map<String, Value> {
     known.map(|(n, v)| (n.clone(), v.clone())).collect()
 }
 
-/// The part of this configuration file (TOML) that a front machine gets.
-pub fn of(file: &str) -> Result<Value, toml::de::Error> {
+/// The part of this configuration file (TOML) that each of so many front machines gets.
+pub fn of(file: &str, fronts: usize) -> Result<Value, toml::de::Error> {
     let all: Map<String, Value> = toml::from_str(file)?;
     let mut view = Map::new();
     for (name, seen) in SEEN {
@@ -159,6 +153,16 @@ pub fn of(file: &str) -> Result<Value, toml::de::Error> {
         .is_some_and(|s| s.get("breached_passwords_file").is_some());
     if has_list && let Some(Value::Object(security)) = view.get_mut("security") {
         security.insert("breached_passwords".into(), json!("online"));
+    }
+    // Each of them decides for itself which requests may ask the database next. Together they
+    // must not ask for more than it answers at the same time, or all would wait in one queue.
+    if fronts > 1
+        && let Some(Value::Object(storage)) = view.get_mut("storage")
+    {
+        let all = storage.get("max_connections").and_then(Value::as_u64);
+        let all = all.unwrap_or(StorageConfig::default().max_connections.into());
+        let share = all / u64::try_from(fronts).unwrap_or(1);
+        storage.insert("max_connections".into(), json!(share.max(1)));
     }
     // Nobody there sends mail, but it has to look as if.
     if let Some(Value::Object(email)) = view.get_mut("email") {
@@ -257,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_front_machine_sees_no_secrets_and_the_same_rules() {
-        let view = of(FILE).unwrap();
+        let view = of(FILE, 1).unwrap();
         let text = view.to_string();
         assert!(!text.to_lowercase().contains("secret"), "{text}");
         let cfg = Config::from_view(view).unwrap();
@@ -277,8 +281,25 @@ mod tests {
         assert_eq!(cfg.tenants[0].slug, "acme");
         assert!(cfg.back.is_none() && cfg.backup.is_none());
 
-        let small = of("[server]\nissuer = \"https://id.example.com\"").unwrap();
+        let small = of("[server]\nissuer = \"https://id.example.com\"", 1).unwrap();
         let cfg = Config::from_view(small).unwrap();
         assert!(cfg.email.is_none() && cfg.metrics.is_none() && cfg.console.is_none());
+    }
+
+    #[test]
+    fn several_front_machines_share_the_database() {
+        let share = |file: &str, fronts| {
+            let cfg = Config::from_view(of(file, fronts).unwrap()).unwrap();
+            cfg.storage.max_connections
+        };
+        let most = |n| {
+            FILE.replace(
+                "database_url_env",
+                &format!("max_connections = {n}\ndatabase_url_env"),
+            )
+        };
+        assert_eq!((share(FILE, 1), share(FILE, 2)), (10, 5));
+        assert_eq!((share(&most(50), 1), share(&most(50), 3)), (50, 16));
+        assert_eq!(share(&most(3), 8), 1, "without any, it could do nothing");
     }
 }

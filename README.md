@@ -89,7 +89,8 @@ On Linux, IAMS splits itself into three processes that don't trust each other:
 
 So a hole in the part that faces the internet isn't yet a hole in your accounts: there are no keys in there, no
 stored passwords and no way out. What the server is allowed to ask, the key keeper checks itself. The server
-can also have [a machine of its own](docs/DEPLOYMENT.md#give-the-internet-a-machine-of-its-own). The
+can also have [a machine of its own](docs/DEPLOYMENT.md#give-the-internet-a-machine-of-its-own), or several that
+share one set of keys. The
 [threat model](docs/THREAT_MODEL.md#if-the-server-itself-is-taken-over) says what an intruder still gets in each case.
 
 ## Quick start

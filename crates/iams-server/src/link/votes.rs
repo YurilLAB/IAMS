@@ -318,7 +318,7 @@ pub async fn relay(
     pin: Peer,
     mut private: UnixStream,
 ) -> io::Result<()> {
-    let mut tls = accepts(local, pin).map_err(|_| invalid())?;
+    let mut tls = accepts(local, &[pin]).map_err(|_| invalid())?;
     tls.alpn_protocols = vec![PROTOCOL.to_vec(), STATUS.to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let (send, mut queue) = mpsc::channel::<Call>(WAITING);

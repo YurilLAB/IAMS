@@ -2425,8 +2425,8 @@ fn launch_console(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// `iams serve` with a section `[back]`: do the start, and leave the rest to a server on
-/// another machine.
+/// `iams serve` with a section `[back]`: do the start, and leave the rest to servers on
+/// other machines.
 #[cfg(target_os = "linux")]
 fn serve_front(
     config: &Path,
@@ -2444,7 +2444,8 @@ fn serve_front(
     };
     warn_of(cfg, protection);
     let view = std::fs::read_to_string(config).map_err(|e| text(&e))?;
-    let view = view::of(&view).map_err(|e| text(&e))?;
+    let fronts = settings.all();
+    let view = view::of(&view, fronts.len()).map_err(|e| text(&e))?;
     let at = settings.listen;
     let listener = std::net::TcpListener::bind(at);
     let listener = listener.map_err(|e| format!("cannot bind {at}: {e}"))?;
@@ -2453,12 +2454,19 @@ fn serve_front(
     harden::open_more_files();
     let mut opened = isolation::open(cfg, at_once, true).map_err(|e| text(&e))?;
     let key = LinkKey::open(&key_file(&cfg.server.data_dir)).map_err(|e| text(&e))?;
+    if fronts.contains(&key.public()) {
+        return Err(
+            "[back] has the key of this machine itself. It needs those of the machines in front \
+             of it, which `iams link-key` shows there"
+                .into(),
+        );
+    }
     isolation::enter(cfg, &mut opened).map_err(|e| text(&e))?;
     let keeper = opened.farewell.keeper().cloned();
     let keeper = keeper.ok_or("a back machine needs a key keeper, and there is none")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(machine.cores.get())
-        .max_blocking_threads(back::waiting_threads(at_once.get()))
+        .max_blocking_threads(back::waiting_threads(at_once.get(), fronts.len()))
         .enable_all()
         .build()
         .map_err(|e| text(&e))?;
@@ -2478,23 +2486,16 @@ fn serve_front(
             issuer = %cfg.server.issuer,
             listen = %at,
             key = %key.public(),
+            fronts = fronts.len(),
             "waiting for the machine in front of this one"
         );
         let notes = Notes {
             config: view,
             metrics: metrics_token.map(Token::hash),
-            found,
+            found: found.for_servers(fronts.len()),
         };
         let workers = (Workers { keeper, porter }, &held);
-        back::serve(
-            listener,
-            &key,
-            settings.front,
-            workers,
-            notes,
-            asked_to_stop,
-        )
-        .await
+        back::serve(listener, &key, &fronts, workers, notes, asked_to_stop).await
     });
     drop(runtime);
     drop(opened.farewell);

@@ -337,7 +337,7 @@ pub(super) fn says(
     }
     if cfg.back.is_some() {
         say(
-            "The connection to the machine in front has a new key as well. `iams link-key \
+            "The connection to each machine in front has a new key as well. `iams link-key \
              data/link.key` shows it: put it into front.toml there."
                 .into(),
         );

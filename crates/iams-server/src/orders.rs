@@ -54,6 +54,15 @@ impl Following {
         }
     }
 
+    /// The same before this instance does anything. A list that it gets now counts at once.
+    #[must_use]
+    pub fn at_start(self) -> Self {
+        Self {
+            has_list: true,
+            ..self
+        }
+    }
+
     fn is_on(&self, list: &BTreeSet<KeeperKey>) -> bool {
         self.me.as_ref().is_some_and(|me| list.contains(me))
     }

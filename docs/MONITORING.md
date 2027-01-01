@@ -47,6 +47,9 @@ collector, and **an audit log with fewer records than before**. To use it, call 
 
 There are no names, addresses or organisations among them.
 
+With [several front machines](DEPLOYMENT.md#several-machines-behind-a-load-balancer), each has these numbers. What is about
+the audit log is the same at all of them, because they share it, so don't add that up.
+
 ## Notice when somebody cuts off the audit log
 
 Nobody can change, add or remove a record in the middle of the audit log without the master key: IAMS

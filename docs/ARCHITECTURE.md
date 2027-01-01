@@ -213,6 +213,11 @@ has the key and passes on bytes.
 - **Signs of life** go both ways every two seconds. After ten without one, the front ends, and the back is ready for
   the next.
 - The key keeper takes `front.*` records only from the back process, over a line of its own, which can do nothing else.
+- **With several fronts**, each has a session and lines of its own, and the back process puts a byte in front of
+  every question that says which one has asked. No question can begin with such a byte by itself, so nobody can ask in the name of
+  another one. Key keeper and porter use it to say in an alarm which machine it was. The key keeper also keeps
+  apart what each server has [heard from the others](#several-instances), who are instances to it in every other way,
+  only that they have one audit log and one mail queue between them.
 
 ### The console
 

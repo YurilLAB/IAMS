@@ -632,7 +632,7 @@ impl Errands for Porter {
         let done = self.errand(name, json).await;
         let done = done.and_then(|result| result.ok_or("have the porter do something else"));
         // An honest server never gets here, so nobody waits for an answer.
-        done.inspect_err(|tried_to| self.keeper.alarm(tried_to))
+        done.inspect_err(|tried_to| self.keeper.alarm_by(errands::asked_by(), tried_to))
             .ok()
     }
 }
@@ -647,7 +647,7 @@ mod tests {
     use iams_oidc::authority::Proof;
     use serde_json::json;
 
-    use crate::keeper::beside_a_porter;
+    use crate::keeper::{a_front, beside_a_porter};
     use crate::keystore::MasterKeyFrom;
     use crate::runtime::{Held, KeySettings};
 
@@ -678,6 +678,34 @@ mod tests {
         let records = iams_audit::read_jsonl(&path).unwrap().0;
         let alarms = records.iter().filter(|r| r.action == "system.keeper_alarm");
         alarms.map(|r| r.details["tried_to"].clone()).collect()
+    }
+
+    /// Somebody has to know which of several machines to take off the network.
+    #[tokio::test]
+    async fn an_alarm_says_which_machine_has_asked() {
+        let (porter, _held, folder) = porter().await;
+        assert!(ask(&porter, "ready", json!(null)).await);
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(errands::serve(theirs, Arc::new(porter)));
+        let client = errands::Client::new(ours, |_| ());
+        for (name, front) in [
+            ("something", Some(0)),
+            ("list_records", None),
+            // There is no such machine.
+            ("keep_audit_end", Some(5)),
+        ] {
+            let len = u8::try_from(name.len()).unwrap();
+            let question = [&[len], name.as_bytes(), b"null"].concat();
+            // Nobody gets an answer to that.
+            let asked = client.pass_on(front, &question);
+            let asked = tokio::time::timeout(Duration::from_millis(500), asked).await;
+            assert!(asked.is_err());
+        }
+        let path = runtime::audit_path(&folder.path().join("data"));
+        let records = iams_audit::read_jsonl(&path).unwrap().0;
+        let alarms = records.iter().filter(|r| r.action == "system.keeper_alarm");
+        let named: Vec<_> = alarms.map(|r| r.details.get("front").cloned()).collect();
+        assert_eq!(named, [Some(a_front().to_string()), None, None]);
     }
 
     /// Somebody has taken over the server, and asks for things that it never

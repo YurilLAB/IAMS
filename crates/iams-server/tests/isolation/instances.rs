@@ -401,6 +401,9 @@ fn a_new_instance_gets_its_keys_once_an_operator_has_approved_it() {
     assert!(soon_in(|| takes(&two, &token).then_some(true)));
     let at_two = two.sign_in(PASSWORD, None).unwrap();
     assert!(soon_in(|| takes(&one, &at_two).then_some(true)));
+    // Nobody has to start it again for that.
+    let log = second.log();
+    assert!(!log.contains("from the next start on"), "{log}");
     let key = |site: &Site| fs::read(site.data().join("master.key")).unwrap();
     assert_eq!(key(&one), key(&two));
 

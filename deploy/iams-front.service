@@ -1,5 +1,6 @@
 # The server of IAMS on a machine of its own, without any keys. Everything else runs on
-# another one (iams.service there, with a section [back] in iams.toml).
+# another one (iams.service there, with a section [back] in iams.toml). There can be several of these
+# machines, each with a key of its own.
 #
 #   sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin iams
 #   sudo install -m 755 target/release/iams /usr/local/bin/

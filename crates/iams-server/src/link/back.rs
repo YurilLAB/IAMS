@@ -5,9 +5,14 @@
 //! they have to cope with everything that somebody may ask who has taken over a server.
 //! This process only sees to it that
 //!
-//! * nobody else gets in, and the front once;
+//! * nobody else gets in, and each front once;
 //! * only whole questions get there, and whoever leaves in the middle leaves nothing
-//!   behind that would confuse the next one.
+//!   behind that would confuse the next one;
+//! * key keeper and porter know which front it is that asks.
+//!
+//! Several fronts take turns, so that one which was taken over can't keep the others waiting for
+//! longer than it takes to answer what it has asked already. It gets no more lines because there
+//! are others.
 //!
 //! Key keeper and porter stay when a front goes, so nobody gets another try at anything
 //! by connecting once more.
@@ -78,20 +83,26 @@ pub struct Workers {
 }
 
 struct Office {
-    front: Peer,
+    fronts: Vec<Peer>,
     notes: Notes,
     started: keeper::Started,
     workers: Workers,
     own: Reporter,
     /// Lines for these.
     passwords: usize,
-    session: Mutex<Option<Arc<Session>>>,
+    /// Those with such a question wait here, and get their turn in the order in which they came.
+    /// The lines to the key keeper are for whoever is quickest.
+    turns: Arc<Semaphore>,
+    /// One for each of them, while it is there.
+    sessions: Mutex<Vec<Option<Arc<Session>>>>,
     strangers: Mutex<Strangers>,
 }
 
 /// A front that is connected.
 #[derive(Debug)]
 struct Session {
+    /// Which of them.
+    front: u8,
     token: String,
     from: SocketAddr,
     over: watch::Sender<bool>,
@@ -124,18 +135,18 @@ impl fmt::Debug for Office {
 }
 
 /// Threads that may be waiting for the key keeper at the same time.
-pub fn waiting_threads(at_once: usize) -> usize {
-    // Two more lines, those of a front that has just gone, and what this process itself
-    // has to say.
-    2 * (at_once + 2) + 16
+pub fn waiting_threads(at_once: usize, fronts: usize) -> usize {
+    // For each front two more lines, those of the one before it, which has just gone, and what
+    // this process itself has to say.
+    at_once + 4 * fronts + 16
 }
 
-/// Serve this `front` until somebody asks to stop. Everything that belongs to a start
+/// Serve these `fronts` until somebody asks to stop. Everything that belongs to a start
 /// has to be over.
 pub async fn serve(
     listener: std::net::TcpListener,
     key: &LinkKey,
-    front: Peer,
+    fronts: &[Peer],
     (workers, held): (Workers, &crate::runtime::Held),
     notes: Notes,
     stop: impl Future<Output = ()>,
@@ -143,18 +154,20 @@ pub async fn serve(
     let text = |e: io::Error| e.to_string();
     let own = workers.keeper.own().cloned();
     let own = own.ok_or("the key keeper expects no other machines")?;
-    let tls = super::accepts(key, front).map_err(|e| e.to_string())?;
+    let tls = super::accepts(key, fronts).map_err(|e| e.to_string())?;
     let tls = TlsAcceptor::from(Arc::new(tls));
     listener.set_nonblocking(true).map_err(text)?;
     let listener = TcpListener::from_std(listener).map_err(text)?;
+    let passwords = workers.keeper.hard_at_once();
     let office = Arc::new(Office {
-        front,
+        fronts: fronts.to_vec(),
         notes,
         started: keeper::Started::of(held),
-        passwords: workers.keeper.hard_at_once(),
+        passwords,
+        turns: Arc::new(Semaphore::new(passwords)),
         workers,
         own,
-        session: Mutex::default(),
+        sessions: Mutex::new(vec![None; fronts.len()]),
         strangers: Mutex::default(),
     });
     let room = Arc::new(Semaphore::new(MOST_STRANGERS));
@@ -179,26 +192,26 @@ pub async fn serve(
             let _ = tcp.set_nodelay(true);
             let introduced = timeout(INTRODUCED_WITHIN, office.introduced(&tls, tcp, from)).await;
             drop(seat);
-            if let Ok(Some((opening, stream))) = introduced {
-                office.receive(opening, stream, from).await;
+            if let Ok(Some((front, opening, stream))) = introduced {
+                office.receive(front, opening, stream, from).await;
             }
         });
     }
     tracing::info!("shutting down");
-    if let Some(session) = office.session.lock().take() {
+    for session in office.sessions.lock().iter_mut().filter_map(Option::take) {
         session.over.send_replace(true);
     }
     Ok(())
 }
 
 impl Office {
-    /// Who that is, and what they want. Whoever isn't the front hears nothing.
+    /// Who that is, and what they want. Whoever isn't one of the fronts hears nothing.
     async fn introduced(
         self: &Arc<Self>,
         tls: &TlsAcceptor,
         tcp: TcpStream,
         from: SocketAddr,
-    ) -> Option<(Opening, Stream)> {
+    ) -> Option<(u8, Opening, Stream)> {
         let mut stream = match tls.accept(tcp).await {
             Ok(stream) => stream,
             Err(e) => {
@@ -211,25 +224,36 @@ impl Office {
                         }
                         _ => "did not show who it is",
                     };
-                    self.refused(from.ip(), why).await;
+                    self.refused(None, from.ip(), why).await;
                 }
                 return None;
             }
         };
+        let shown = stream.get_ref().1.peer_certificates()?.first()?;
+        let front = u8::try_from(super::whose(&self.fronts, shown)?).ok()?;
         let opening = hear(&mut stream, frames::LONGEST).await.ok()?;
-        Some((opening, stream))
+        Some((front, opening, stream))
     }
 
-    async fn refused(self: &Arc<Self>, from: IpAddr, why: &str) {
+    /// What this one is called.
+    fn name(&self, front: u8) -> String {
+        let peer = self.fronts.get(usize::from(front));
+        peer.map_or_else(String::new, Peer::to_string)
+    }
+
+    async fn refused(self: &Arc<Self>, front: Option<u8>, from: IpAddr, why: &str) {
         let times = self.strangers.lock().another(Instant::now());
         let Some(times) = times else {
             return;
         };
         tracing::warn!(%from, "a connection that is only for front machines was refused: it {why}");
-        let event = Event::new("system", FRONT_REFUSED, Outcome::Denied)
+        let mut event = Event::new("system", FRONT_REFUSED, Outcome::Denied)
             .ip(Some(from.to_string()))
             .detail("why", why)
             .detail("times", times);
+        if let Some(front) = front {
+            event = event.target(self.name(front));
+        }
         self.record(event).await;
     }
 
@@ -241,16 +265,22 @@ impl Office {
         }
     }
 
-    async fn alarm(self: &Arc<Self>, tried_to: &'static str) {
+    async fn alarm(self: &Arc<Self>, front: u8, tried_to: &'static str) {
         let office = self.clone();
-        let _ = spawn_blocking(move || office.own.alarm(tried_to)).await;
+        let _ = spawn_blocking(move || office.own.alarm_by(Some(front), tried_to)).await;
     }
 
-    async fn receive(self: &Arc<Self>, opening: Opening, mut stream: Stream, from: SocketAddr) {
+    async fn receive(
+        self: &Arc<Self>,
+        front: u8,
+        opening: Opening,
+        mut stream: Stream,
+        from: SocketAddr,
+    ) {
         match opening {
-            Opening::Hello(hello) => self.session(&hello, stream, from).await,
+            Opening::Hello(hello) => self.session(front, &hello, stream, from).await,
             Opening::Line { session, what } => {
-                let session = self.line(&session, what);
+                let session = self.line(front, &session, what);
                 let known = say(&mut stream, &session.is_some()).await;
                 let (Some(session), Ok(())) = (session, known) else {
                     return;
@@ -258,8 +288,8 @@ impl Office {
                 let mut over = session.over.subscribe();
                 let work = async {
                     match what {
-                        What::Keeper(lane) => self.for_keeper(lane, stream).await,
-                        What::Porter => self.for_porter(stream).await,
+                        What::Keeper(lane) => self.for_keeper(front, lane, stream).await,
+                        What::Porter => self.for_porter(front, stream).await,
                     }
                 };
                 tokio::select! {
@@ -272,8 +302,8 @@ impl Office {
     }
 
     /// The session that this line belongs to, if there may be one more of these.
-    fn line(&self, token: &str, what: What) -> Option<Arc<Session>> {
-        let session = self.session.lock().clone()?;
+    fn line(&self, front: u8, token: &str, what: What) -> Option<Arc<Session>> {
+        let session = self.sessions.lock().get(usize::from(front))?.clone()?;
         if !hash::ct_eq(session.token.as_bytes(), token.as_bytes()) {
             return None;
         }
@@ -307,20 +337,30 @@ impl Office {
         })
     }
 
-    async fn session(self: &Arc<Self>, hello: &Hello, mut stream: Stream, from: SocketAddr) {
+    async fn session(
+        self: &Arc<Self>,
+        front: u8,
+        hello: &Hello,
+        mut stream: Stream,
+        from: SocketAddr,
+    ) {
         if let Some(why) = Self::problem(hello) {
             tracing::warn!(%from, "a front machine can't be let in: {why}");
             let _ = say(&mut stream, &Reception::No(why)).await;
             return;
         }
         let session = Arc::new(Session {
+            front,
             token: random::token(),
             from,
             over: watch::channel(false).0,
             lines: Mutex::default(),
         });
         let there = {
-            let mut current = self.session.lock();
+            let mut sessions = self.sessions.lock();
+            let Some(current) = sessions.get_mut(usize::from(front)) else {
+                return;
+            };
             let there = current.clone();
             current.get_or_insert_with(|| session.clone());
             there
@@ -330,7 +370,10 @@ impl Office {
             self.look_again(&there, from).await;
             return;
         }
-        let front = self.front;
+        let name = self.name(front);
+        let office = self.clone();
+        // Before it can ask anything.
+        let _ = spawn_blocking(move || office.own.arrives(front)).await;
         let welcome = Welcome {
             session: session.token.clone(),
             passwords: self.passwords,
@@ -339,23 +382,23 @@ impl Office {
             found: self.notes.found.clone(),
             started: self.started.clone(),
         };
-        tracing::info!(%from, %front, "a front machine is connected");
+        tracing::info!(%from, front = name, "a front machine is connected");
         let event = Event::new("system", FRONT_CONNECTED, Outcome::Success)
             .ip(Some(from.ip().to_string()))
-            .target(front);
+            .target(&name);
         self.record(event).await;
         let how = match say(&mut stream, &Reception::Welcome(Box::new(welcome))).await {
             Ok(()) => signs_of_life(&mut stream, &session).await,
             Err(_) => "the connection was lost",
         };
         session.over.send_replace(true);
-        self.session
-            .lock()
-            .take_if(|current| Arc::ptr_eq(current, &session));
-        tracing::info!(%from, %front, "a front machine has gone: {how}");
+        if let Some(current) = self.sessions.lock().get_mut(usize::from(front)) {
+            current.take_if(|current| Arc::ptr_eq(current, &session));
+        }
+        tracing::info!(%from, front = name, "a front machine has gone: {how}");
         let event = Event::new("system", FRONT_GONE, Outcome::Success)
             .ip(Some(from.ip().to_string()))
-            .target(front)
+            .target(&name)
             .detail("how", how);
         self.record(event).await;
     }
@@ -370,9 +413,11 @@ impl Office {
         tracing::warn!(
             %from,
             connected = %there.from,
+            front = self.name(there.front),
             "two machines have the key of the front machine; only one can be connected"
         );
         self.refused(
+            Some(there.front),
             from.ip(),
             "showed the key of a front machine that was connected at the same time",
         )
@@ -380,14 +425,25 @@ impl Office {
     }
 
     /// Pass on questions to the key keeper, one after the other.
-    async fn for_keeper(self: &Arc<Self>, lane: keeper::Lane, stream: Stream) -> io::Result<()> {
+    async fn for_keeper(
+        self: &Arc<Self>,
+        front: u8,
+        lane: keeper::Lane,
+        stream: Stream,
+    ) -> io::Result<()> {
         let mut stream = BufReader::new(stream);
         while let Some(question) = frames::whole(&mut stream, frames::LONGEST).await? {
             let office = self.clone();
+            let turn = match lane {
+                keeper::Lane::Passwords => Some(self.turns.clone().acquire_owned().await),
+                // Each of them has one of these.
+                keeper::Lane::Keys | keeper::Lane::Log => None,
+            };
             // Even if the front goes away meanwhile, the keeper gets to say all of it.
             let answer = spawn_blocking(move || {
+                let _until_then = turn;
                 let keeper = &office.workers.keeper;
-                keeper.pass_on(lane, &question)
+                keeper.pass_on(front, lane, &question)
             });
             let answer = answer.await.map_err(io::Error::other)?;
             let taken = timeout(TAKEN_WITHIN, frames::send(&mut stream, &answer)).await;
@@ -397,12 +453,28 @@ impl Office {
     }
 
     /// Pass on what the porter is asked for, many things at the same time.
-    async fn for_porter(self: &Arc<Self>, stream: Stream) -> io::Result<()> {
-        forward_porter(stream, &self.workers.porter, || {
-            self.alarm("confuse the porter")
+    async fn for_porter(self: &Arc<Self>, front: u8, stream: Stream) -> io::Result<()> {
+        let porter = &self.workers.porter;
+        // With a scanner, half of what fits, so that nothing is turned away there.
+        let most = porter.at_once().map_or(MOST_ERRANDS, |n| n / 2);
+        let whose = Share {
+            front,
+            at_once: (most / self.fronts.len()).max(1),
+        };
+        forward_porter(stream, porter, whose, || {
+            self.alarm(front, "confuse the porter")
         })
         .await
     }
+}
+
+/// What one of the fronts gets of the porter.
+#[derive(Debug, Clone, Copy)]
+pub struct Share {
+    /// Its number.
+    pub front: u8,
+    /// How many errands it can have under way at the same time.
+    pub at_once: usize,
 }
 
 /// Forward typed errands on an already authenticated Porter line. The caller
@@ -410,6 +482,7 @@ impl Office {
 pub async fn forward_porter<F: Future<Output = ()>>(
     stream: Stream,
     client: &errands::Client,
+    Share { front, at_once }: Share,
     alarm: impl Fn() -> F,
 ) -> io::Result<()> {
     let (from, to) = tokio::io::split(stream);
@@ -433,9 +506,7 @@ pub async fn forward_porter<F: Future<Output = ()>>(
     // Whatever is still going on when this ends is given up.
     let mut under_way = JoinSet::new();
     let screened = client.screened();
-    // With a scanner, half of what fits, so that nothing is turned away there.
-    let most = client.at_once().map_or(MOST_ERRANDS, |n| n / 2);
-    let room = Arc::new(Semaphore::new(most));
+    let room = Arc::new(Semaphore::new(at_once));
     let (failed, mut failures) = mpsc::channel::<()>(1);
     let reading = async {
         let mut from = BufReader::new(from);
@@ -443,7 +514,9 @@ pub async fn forward_porter<F: Future<Output = ()>>(
         loop {
             let is_little = is_read.wait_for(|n| *n < MOST_UNREAD).await;
             is_little.map_err(io::Error::other)?;
-            let next = errands::receive(&mut from, errands::LONGEST_QUESTION).await?;
+            // It gets longer by what says who has asked. If it were too long then, that would be
+            // the end of the porter.
+            let next = errands::receive(&mut from, errands::LONGEST_QUESTION - 1).await?;
             let Some((number, question)) = next else {
                 return Ok(());
             };
@@ -462,7 +535,7 @@ pub async fn forward_porter<F: Future<Output = ()>>(
             let (answers, unread) = (answers.clone(), unread.clone());
             while under_way.try_join_next().is_some() {}
             under_way.spawn(async move {
-                if let Ok(answer) = porter.pass_on(&question).await
+                if let Ok(answer) = porter.pass_on(Some(front), &question).await
                     && let Ok(answer) = errands::frame(number, &[&answer])
                 {
                     unread.send_modify(|n| *n += answer.len());
@@ -559,22 +632,38 @@ mod tests {
     #[async_trait::async_trait]
     impl errands::Errands for OnlyStore {
         async fn run(&self, name: &str, arguments: &[u8]) -> Option<errands::Bytes> {
+            if name == "who" {
+                return errands::result(&errands::asked_by());
+            }
+            if name == "wait" {
+                std::future::pending::<()>().await;
+            }
             errands::use_store(&self.0, name, arguments).await
         }
     }
 
-    /// Somebody who has the front machine, and with it the key.
+    /// Somebody who has a front machine, and with it the key.
+    #[derive(Clone)]
     struct Intruder {
         at: SocketAddr,
         tls: TlsConnector,
-        dir: tempfile::TempDir,
+        key: Peer,
+        dir: Arc<tempfile::TempDir>,
     }
 
     type Line = tokio_rustls::client::TlsStream<TcpStream>;
 
     impl Intruder {
         async fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let [one, _] = Self::two(|keeper| keeper).await;
+            one
+        }
+
+        /// On two machines in front of the same one.
+        async fn two(change: impl FnOnce(keeper::Client) -> keeper::Client) -> [Self; 2] {
+            let dir = Arc::new(tempfile::tempdir().unwrap());
+            let [back, one, two] = [(); 3].map(|()| LinkKey::generate());
+            let fronts = [one.public(), two.public()];
             let data = dir.path().join("data");
             let cfg = format!(
                 "[server]\nissuer = \"https://id.example.com\"\ndata_dir = {data:?}\n\
@@ -582,16 +671,21 @@ mod tests {
             );
             let cfg = Config::parse(&cfg).unwrap();
             let settings = KeySettings::new(&cfg, MasterKeyFrom::Folder, NonZeroUsize::MIN);
-            let (keeper, held) = keeper::behind_a_front(settings);
+            let (keeper, held) = keeper::behind(&fronts, settings);
             held.authority.open_for_business().unwrap();
+            let keeper = change(keeper);
             let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
             let store = Arc::new(OnlyStore(MemoryStore::new()));
             tokio::spawn(errands::serve(theirs, store));
             let porter = errands::Client::new(ours, |_| ());
-            let [back, front] = [(); 2].map(|()| LinkKey::generate());
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let at = listener.local_addr().unwrap();
-            let tls = connects(&front, back.public()).unwrap();
+            let both = [one, two].map(|front| Self {
+                at,
+                tls: TlsConnector::from(Arc::new(connects(&front, back.public()).unwrap())),
+                key: front.public(),
+                dir: dir.clone(),
+            });
             tokio::spawn(async move {
                 let notes = Notes {
                     config: Value::Null,
@@ -600,13 +694,9 @@ mod tests {
                 };
                 let workers = (Workers { keeper, porter }, &held);
                 let forever = std::future::pending();
-                serve(listener, &back, front.public(), workers, notes, forever).await
+                serve(listener, &back, &fronts, workers, notes, forever).await
             });
-            Self {
-                at,
-                tls: TlsConnector::from(Arc::new(tls)),
-                dir,
-            }
+            both
         }
 
         async fn connect(&self) -> Line {
@@ -655,6 +745,22 @@ mod tests {
     }
 
     const TENANTS: &[u8] = b"\x0clist_tenantsnull";
+
+    /// The answer to one question for the porter.
+    async fn errand(porter: &mut Line, question: &[u8]) -> String {
+        let question = errands::frame(1, &[question]).unwrap();
+        porter.write_all(&question).await.unwrap();
+        // There may be a lot before it that hasn't left yet.
+        porter.flush().await.unwrap();
+        let answer = errands::receive(porter, 1000).await.unwrap().unwrap();
+        String::from_utf8(answer.1.to_vec()).unwrap()
+    }
+
+    /// The answer to one question for the key keeper.
+    async fn question(line: &mut Line, question: Value) -> Value {
+        say(line, &question).await.unwrap();
+        hear(line, frames::LONGEST).await.unwrap()
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn whoever_has_the_front_gets_no_more_lines_than_a_server() {
@@ -767,5 +873,248 @@ mod tests {
         let (_, _control) = intruder.hello().await;
         let (second, _) = intruder.say_hello(VERSION, SystemClock.now()).await;
         assert!(matches!(second, Reception::Taken), "{second:?}");
+    }
+
+    /// As with a load balancer: each of them has all that a server needs, and nobody has to do
+    /// with what becomes of the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_fronts_are_there_at_the_same_time() {
+        let [one, two] = Intruder::two(|keeper| keeper).await;
+        let ((first, _here), (second, mut there)) = (one.hello().await, two.hello().await);
+        let (keys, passwords) = (What::Keeper(Lane::Keys), What::Keeper(Lane::Passwords));
+        // Neither can have lines in the name of the other, even if it knows what to say.
+        assert!(two.line(&first.session, keys).await.is_none());
+        let mut lines = Vec::new();
+        for (front, session) in [(&one, &first.session), (&two, &second.session)] {
+            for what in [keys, What::Porter, passwords, passwords] {
+                lines.push(front.line(session, what).await.expect("a line"));
+            }
+            assert!(front.line(session, passwords).await.is_none());
+        }
+        // Who it is that asks, nobody can say but the machine between them.
+        for (n, whose) in [(1, "0"), (5, "1")] {
+            assert_eq!(errand(&mut lines[n], b"\x03whonull").await, whose);
+        }
+        let connected = one.events(FRONT_CONNECTED);
+        let names = connected.iter().map(|r| r.target.clone().unwrap());
+        let keys = [&one, &two].map(|front| front.key.to_string());
+        assert_eq!(names.collect::<Vec<_>>(), keys);
+
+        // One of them is up to something, and goes.
+        frames::send(&mut lines[0], GOODBYE).await.unwrap();
+        frames::whole(&mut lines[0], 1000).await.unwrap().unwrap();
+        let nonsense = errands::frame(1, &[&[200], b"abc"]).unwrap();
+        lines[1].write_all(&nonsense).await.unwrap();
+        is_over(lines.remove(1)).await;
+        for alarm in one.events("system.keeper_alarm") {
+            assert_eq!(alarm.details["front"], keys[0], "{alarm:?}");
+        }
+        assert_eq!(one.events("system.keeper_alarm").len(), 2);
+        let gone = loop {
+            match one.events(FRONT_GONE).pop() {
+                Some(gone) => break gone,
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        assert_eq!(gone.target.as_ref(), Some(&keys[0]));
+        // The other one doesn't even notice.
+        say(&mut there, &Sign::Here).await.unwrap();
+        hear::<Sign>(&mut there, 100).await.unwrap();
+        assert_eq!(errand(&mut lines[4], b"\x03whonull").await, "1");
+        let (_, _again) = one.hello().await;
+        assert!(matches!(
+            two.say_hello(VERSION, SystemClock.now()).await.0,
+            Reception::Taken
+        ));
+    }
+
+    /// With what says who has asked, it would be longer than the porter takes, and that would be
+    /// the end of everybody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_longest_question_of_one_front_does_not_end_the_porter() {
+        let [one, two] = Intruder::two(|keeper| keeper).await;
+        let (welcome, _control) = two.hello().await;
+        let porter = two.line(&welcome.session, What::Porter).await;
+        let mut others = porter.unwrap();
+        // The number counts as well.
+        for len in [errands::LONGEST_QUESTION - 8, errands::LONGEST_QUESTION - 9] {
+            let (welcome, control) = one.hello().await;
+            let porter = one.line(&welcome.session, What::Porter).await;
+            let mut porter = porter.unwrap();
+            let name = b"\x03who";
+            let question = [&name[..], &vec![b' '; len - name.len()]].concat();
+            if len == errands::LONGEST_QUESTION - 9 {
+                assert_eq!(errand(&mut porter, &question).await, "0");
+                continue;
+            }
+            let question = errands::frame(1, &[&question]).unwrap();
+            // It may be gone before it has got all of it.
+            let _ = porter.write_all(&question).await;
+            is_over(porter).await;
+            is_over(control).await;
+        }
+        assert_eq!(errand(&mut others, b"\x03whonull").await, "1");
+    }
+
+    /// Only this machine says who has asked. Two of these one after the other would be the end of
+    /// the scanner, and of the porter for everybody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_front_does_not_say_by_itself_who_has_asked() {
+        let [one, two] = Intruder::two(|keeper| keeper).await;
+        let (welcome, _control) = two.hello().await;
+        let porter = two.line(&welcome.session, What::Porter).await;
+        let mut others = porter.unwrap();
+        for (tried, by) in [0, 1].into_iter().enumerate() {
+            let (welcome, control) = one.hello().await;
+            let porter = one.line(&welcome.session, What::Porter).await;
+            let mut porter = porter.unwrap();
+            // So long that it could be a name as well.
+            let forged = [&[super::super::asked_by(by)], &b"\x03who"[..], &[b' '; 200]].concat();
+            let forged = errands::frame(1, &[&forged]).unwrap();
+            porter.write_all(&forged).await.unwrap();
+            is_over(porter).await;
+            is_over(control).await;
+            if tried == 0 {
+                let alarm = one.events("system.keeper_alarm").remove(0);
+                assert_eq!(alarm.details["tried_to"], "confuse the porter");
+                assert_eq!(alarm.details["front"], one.key.to_string());
+            }
+        }
+        assert_eq!(errand(&mut others, b"\x03whonull").await, "1");
+
+        // The same at the key keeper.
+        let (welcome, _control) = one.hello().await;
+        let keys = What::Keeper(Lane::Keys);
+        let mut keys = one.line(&welcome.session, keys).await.unwrap();
+        frames::send(&mut keys, b"\x81\"Alive\"").await.unwrap();
+        let answer = frames::whole(&mut keys, 1000).await.unwrap().unwrap();
+        assert_eq!(&answer[..], b"\"Refused\"");
+        let alarms = one.events("system.keeper_alarm");
+        let last = &alarms.last().unwrap().details;
+        assert_eq!(last["tried_to"], "confuse the key keeper");
+        assert_eq!(last["front"], one.key.to_string());
+    }
+
+    /// However much one of them wants, there is room for the others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_front_gets_no_more_of_the_porter_than_its_share() {
+        let [one, two] = Intruder::two(|keeper| keeper).await;
+        let porter = async |front: &Intruder| {
+            let (welcome, control) = front.hello().await;
+            let porter = front.line(&welcome.session, What::Porter).await;
+            (porter.unwrap(), control)
+        };
+        let (mut here, _control) = porter(&one).await;
+        let (mut there, _other_control) = porter(&two).await;
+        for number in 0..MOST_ERRANDS / 2 - 1 {
+            let question = errands::frame(2 + number as u64, &[b"\x04waitnull"]).unwrap();
+            here.write_all(&question).await.unwrap();
+        }
+        assert_eq!(errand(&mut here, b"\x03whonull").await, "0");
+        let last = errands::frame(0, &[b"\x04waitnull"]).unwrap();
+        here.write_all(&last).await.unwrap();
+        let too_many = timeout(
+            Duration::from_millis(500),
+            errand(&mut here, b"\x03whonull"),
+        );
+        assert!(too_many.await.is_err());
+        assert_eq!(errand(&mut there, b"\x03whonull").await, "1");
+    }
+
+    /// Otherwise the limits for strangers would count for each machine, and there would be more
+    /// guesses behind a load balancer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fronts_hear_what_the_others_have_seen() {
+        let [one, two] = Intruder::two(|keeper| keeper).await;
+        let keys = async |front: &Intruder| {
+            let (welcome, control) = front.hello().await;
+            let keys = What::Keeper(Lane::Keys);
+            let line = front.line(&welcome.session, keys).await.unwrap();
+            (line, control)
+        };
+        let (mut here, control) = keys(&one).await;
+        let (mut there, _control) = keys(&two).await;
+        let exchange = |say: Option<&str>, heard: &[&Value]| {
+            let (say, heard) = (say.map(String::from), heard.to_vec());
+            serde_json::json!({ "Ask": { "Exchange": { "say": say, "heard": heard } } })
+        };
+        let exchanged = |answer: Value| answer["Reply"]["Ok"]["Exchange"].clone();
+        let told = question(&mut here, exchange(Some("seen here"), &[])).await;
+        let told = exchanged(told)["to_tell"].clone();
+        assert!(told.is_string());
+        let heard = async |line: &mut Line| {
+            let answer = exchanged(question(line, exchange(None, &[&told])).await);
+            assert_eq!(answer["strange"], 0);
+            let said = answer["heard"].as_array().unwrap().iter();
+            said.map(|t| (t["said"].clone(), t["is_first"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let once = [("seen here".into(), false.into())];
+        assert_eq!(heard(&mut there).await, once);
+        assert_eq!(heard(&mut there).await, []);
+        assert_eq!(heard(&mut here).await, [], "its own");
+        // One that has been started again knows nothing any more.
+        drop(here);
+        is_over(control).await;
+        let (mut here, _control) = keys(&one).await;
+        assert_eq!(heard(&mut here).await, once);
+    }
+
+    /// Checking a password takes long, and there are only a few lines for that. All who wait for
+    /// one would take up the threads that everybody needs.
+    #[test]
+    fn whoever_waits_for_a_password_holds_up_nothing_else() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Two lines, where every answer takes a while.
+        const LONG: Duration = Duration::from_millis(1500);
+        let slow = |_| {
+            let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                while let Ok(Some(_)) = keeper::receive_bytes(&mut theirs, 1024 * 1024) {
+                    std::thread::sleep(LONG);
+                    keeper::send(&mut theirs, &"done").unwrap();
+                }
+            });
+            ours
+        };
+        let lines: Vec<_> = (0..2).map(slow).collect();
+        runtime.block_on(async {
+            let [one, two] = Intruder::two(|keeper| keeper.with_passwords(lines)).await;
+            let mut waiting = JoinSet::new();
+            let (mut keys, mut controls) = (Vec::new(), Vec::new());
+            for front in [&one, &two] {
+                let (welcome, control) = front.hello().await;
+                let line = async |what| front.line(&welcome.session, what).await.unwrap();
+                keys.push(line(What::Keeper(Lane::Keys)).await);
+                for _ in 0..2 {
+                    let mut line = line(What::Keeper(Lane::Passwords)).await;
+                    waiting.spawn(async move {
+                        let answer = question(&mut line, "a password".into()).await;
+                        // Without it, this front would have gone.
+                        (answer, line)
+                    });
+                }
+                controls.push(control);
+            }
+            tokio::time::sleep(LONG / 5).await;
+            let since = Instant::now();
+            for line in &mut keys {
+                let answer = question(line, serde_json::json!({ "Ask": { "WatchKey": {} } }));
+                assert!(answer.await["Reply"]["Ok"].is_object());
+            }
+            assert!(since.elapsed() < LONG / 3, "{:?}", since.elapsed());
+            let mut lines = Vec::new();
+            while let Some(answered) = waiting.join_next().await {
+                let (answer, line) = answered.unwrap();
+                assert_eq!(answer, "done");
+                lines.push(line);
+            }
+            // Two at a time, and no more.
+            assert!(since.elapsed() > LONG, "{:?}", since.elapsed());
+        });
     }
 }

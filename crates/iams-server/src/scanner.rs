@@ -116,8 +116,9 @@ fn bounded(bytes: &[u8]) -> bool {
     depth == 0 && !string
 }
 
-/// What is asked for, and with what.
+/// What is asked for, and with what, whichever machine has asked.
 fn parts(body: &[u8]) -> Option<(&str, &[u8])> {
+    let (_, body) = crate::link::who_asks(body);
     let (&n, rest) = body.split_first()?;
     let (name, args) = rest.split_at_checked(n.into())?;
     Some((str::from_utf8(name).ok()?, args))
@@ -572,6 +573,9 @@ mod tests {
             b"\x04pingnull".as_slice(),
             b"\x05readynull",
             b"\x0dpurge_expired[1]",
+            // From a machine in front of this one.
+            b"\x80\x05readynull",
+            b"\x87\x05readynull",
         ] {
             assert!(valid(body));
         }
@@ -585,6 +589,8 @@ mod tests {
             b"\x04open{}",
             b"\x05ready",
             b"\xff",
+            b"\x80\x80\x05readynull",
+            b"\x80\x04ping[]",
         ] {
             assert!(!valid(bad));
         }

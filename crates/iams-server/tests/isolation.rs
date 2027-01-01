@@ -17,6 +17,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -41,6 +42,8 @@ use socket2::{Domain, Socket, Type};
 
 #[path = "common/certificate.rs"]
 mod certificate;
+#[path = "isolation/fronts.rs"]
+mod fronts;
 #[path = "isolation/halts.rs"]
 mod halts;
 #[path = "isolation/instances.rs"]
@@ -100,6 +103,9 @@ struct Site {
     in_front: Option<u16>,
     /// The server is on another machine, and connects to this port.
     back: Option<u16>,
+    /// There is a second one of these, which answers here. Each request goes to the next one.
+    second: Option<u16>,
+    requests: AtomicUsize,
 }
 
 /// Messages, as they were sent.
@@ -119,7 +125,7 @@ fn soon_in<T>(sign_in: impl Fn() -> Option<T>) -> T {
 struct Running {
     child: Child,
     log: PathBuf,
-    /// The one that answers on another machine.
+    /// The one that answers on another machine, and there, the next one of these.
     front: Option<Box<Running>>,
 }
 
@@ -165,6 +171,8 @@ impl Site {
             said: Mutex::default(),
             in_front: None,
             back: None,
+            second: None,
+            requests: AtomicUsize::new(0),
         };
         site.folder("");
         site
@@ -235,6 +243,28 @@ impl Site {
         let key = self.link_key(&data.join("link.key"));
         let file = format!("back = \"localhost:{port}\"\nback_key = \"{key}\"");
         self.file("front/front.toml", file);
+    }
+
+    /// The same, with two of these machines behind a load balancer.
+    fn split_in_two(&mut self) {
+        self.split();
+        let port = free_port();
+        self.second = Some(port);
+        let key = self.link_key(&self.folder("second").join("link.key"));
+        let one = between(&self.sections, "\nfront = ", "\n").to_string();
+        let both = format!("\nfronts = [{one}, \"{key}\"]");
+        self.sections = self.sections.replace(&format!("\nfront = {one}"), &both);
+        let file = fs::read_to_string(self.path("front/front.toml")).unwrap();
+        // Here, both are on the same machine.
+        let file = format!("{file}\nbind = \"127.0.0.1:{port}\"");
+        self.file("second/front.toml", file);
+    }
+
+    /// Where the next request goes.
+    fn port(&self) -> u16 {
+        let number = self.requests.fetch_add(1, Ordering::SeqCst);
+        let second = self.second.filter(|_| number % 2 == 1);
+        second.unwrap_or(self.port)
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -353,6 +383,11 @@ impl Site {
             running.is_ready("waiting for the machine in front");
             let mut front = self.launch_front("front");
             front.is_ready("IAMS listening");
+            if self.second.is_some() {
+                let mut second = self.launch_front("second");
+                second.is_ready("IAMS listening");
+                front.front = Some(second.into());
+            }
             running.front = Some(front.into());
         } else {
             running.is_ready("IAMS listening");
@@ -442,7 +477,11 @@ impl Site {
     }
 
     fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> Reply {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        self.send_to(self.port(), method, path, headers, body)
+    }
+
+    fn send_to(&self, port: u16, method: &str, path: &str, headers: &str, body: &str) -> Reply {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{headers}\
@@ -691,7 +730,9 @@ impl Running {
     }
 
     fn stop_after_attacks(mut self) -> String {
-        if let Some(mut front) = self.front.take() {
+        let mut next = self.front.take();
+        while let Some(mut front) = next {
+            next = front.front.take();
             let cable = front.process("iams-cable");
             front.signal("-TERM");
             let ended = front.ended();
@@ -836,8 +877,10 @@ fn pwned_passwords(leaked: &str) -> u16 {
 /// Every thread of all three processes has given up what it should.
 fn assert_confined(running: &Running) {
     let mut pids = running.processes().to_vec();
-    if let Some(front) = &running.front {
+    let mut next = &running.front;
+    while let Some(front) = next {
         pids.extend([front.child.id(), front.process("iams-cable")]);
+        next = &front.front;
     }
     for pid in pids {
         let threads: Vec<_> = fs::read_dir(format!("/proc/{pid}/task")).unwrap().collect();
@@ -903,9 +946,9 @@ fn a_day_at_work(site: &Site, inbox: &Inbox) -> String {
     let mut logs = running.stop();
     assert_eq!(site.count("system.start", "success"), 1);
     assert_eq!(site.count("system.stop", "success"), 1);
-    let has_front = usize::from(site.back.is_some());
-    assert_eq!(site.count("front.connected", "success"), has_front);
-    assert_eq!(site.count("front.gone", "success"), has_front);
+    let fronts = usize::from(site.back.is_some()) + usize::from(site.second.is_some());
+    assert_eq!(site.count("front.connected", "success"), fronts);
+    assert_eq!(site.count("front.gone", "success"), fronts);
 
     // The server passed the passwords on, but could not read them.
     let sent: Vec<_> = site
@@ -1978,6 +2021,11 @@ fn everything_works_with_postgres_and_a_local_list() {
 #[test]
 fn everything_works_with_postgres_and_the_server_on_another_machine() {
     with_postgres_and_a_local_list(Site::split);
+}
+
+#[test]
+fn everything_works_with_postgres_and_two_machines_behind_a_load_balancer() {
+    with_postgres_and_a_local_list(Site::split_in_two);
 }
 
 fn with_postgres_and_a_local_list(change: impl FnOnce(&mut Site)) {
@@ -6662,7 +6710,7 @@ fn in_the_place_of_the_server() {
         line.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
     }
-    let around = json!({ "porter": false, "front": false });
+    let around = json!({ "porter": false, "fronts": [] });
     say(&mut keys, json!({ "Start": [settings, around] }));
     let (output, _ours) = std::io::pipe().unwrap();
     let (done, _until_then) = UnixStream::pair().unwrap();

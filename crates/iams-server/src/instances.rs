@@ -11,6 +11,9 @@
 //!
 //! The database gets nothing that it could read or make up: the key keeper seals
 //! what is said, and opens what is heard.
+//!
+//! In the same way, the servers of one instance tell each other, if it has several machines in
+//! front of it (see [`crate::link`]), also if its store is a file.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -18,7 +21,7 @@ use std::time::Duration;
 
 use iams_core::store::{InstanceMessage, MESSAGES_KEPT_SECS};
 use iams_oidc::ProviderError;
-use iams_oidc::authority::LONGEST_MESSAGE;
+use iams_oidc::authority::{LONGEST_MESSAGE, Told};
 use iams_oidc::defence::Sign;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +77,17 @@ impl Said {
             && self.page_requests.is_empty()
             && self.mails.is_empty()
     }
+}
+
+/// What somebody has said, and when.
+fn understood(told: Told) -> Option<(u64, Said)> {
+    let mut said = serde_json::from_str::<Said>(&told.said).ok()?;
+    if !told.is_first {
+        // Whoever sends the mail has counted this already: they do so for all servers of this
+        // instance.
+        said.mails.clear();
+    }
+    Some((told.at, said))
 }
 
 /// This instance's part in it.
@@ -146,10 +160,7 @@ impl Exchange {
                     s.provider.watch.reported(reported.clone(), told.at);
                 }
             }
-            let heard = answer.heard.into_iter().filter_map(|told| {
-                let said = serde_json::from_str::<Said>(&told.said).ok()?;
-                Some((told.at, said))
-            });
+            let heard = answer.heard.into_iter().filter_map(understood);
             self.take_in(s, heard, now).await?;
             if rest.peek().is_none() {
                 break;
@@ -297,6 +308,30 @@ mod tests {
         assert_eq!(read(&[5, 6], 115), ("6".into(), 5));
     }
 
+    /// Several servers of one instance have the same one that sends their mail. If each of them
+    /// told it what the others have said, a mailbox would seem to have got more than it has.
+    #[test]
+    fn mail_counts_once_for_all_servers_of_an_instance() {
+        let say = Said {
+            mails: Sent::longest(3),
+            page_requests: HashMap::from([(IpAddr::from([192, 0, 2, 1]), 5)]),
+            ..Said::default()
+        };
+        let mails = |is_first| {
+            let told = Told {
+                at: 1000,
+                said: serde_json::to_string(&say).unwrap(),
+                reported: Vec::new(),
+                is_first,
+            };
+            let (at, said) = understood(told).unwrap();
+            // Everything else, each of them has to know.
+            assert_eq!((at, said.page_requests), (1000, say.page_requests.clone()));
+            said.mails.len()
+        };
+        assert_eq!((mails(true), mails(false)), (3, 0));
+    }
+
     /// After a start, there may be a lot to pass on. None of it is worth ending for.
     #[test]
     fn whatever_there_is_to_pass_on_at_once_is_short_enough() {
@@ -344,6 +379,7 @@ mod tests {
         };
         let message = serde_json::json!({
             "from": "x".repeat(100),
+            "keeper": "x".repeat(100),
             "number": number,
             "at": number,
             "said": said,

@@ -129,6 +129,9 @@ keys with that. Nobody has to copy any. One that you give up counts for nothing 
 A load balancer in front of them should [ask each at `/readyz`](OUTAGES.md#several-instances) whether it can work, so that nobody
 notices when you update them one by one.
 
+If it is only about more machines that answer the internet, they don't need copies of the keys at all: [several can share one
+machine behind them](DEPLOYMENT.md#several-machines-behind-a-load-balancer) that has everything.
+
 They defend themselves as one, with nothing to set up:
 
 - **At once, through the database:** a code, a page, a proof of an application with a key and

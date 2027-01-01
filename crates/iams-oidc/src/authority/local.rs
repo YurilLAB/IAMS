@@ -1,6 +1,7 @@
 //! The authority itself. It runs in the key keeper, or in the server where
 //! there is none.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -40,7 +41,7 @@ use super::configured::Configured;
 use super::decoy::{Decoys, Place};
 use super::doubts::{Company, Shown as ShownVersion, Worth};
 use super::ends::{self, KeptEnd};
-use super::instances::{self, Exchanged, Instances, Reported};
+use super::instances::{self, Exchanged, Instances, Reported, Told};
 use super::keepers::{ForKeepers, HeardKeepers, Keepers, Letter, News};
 use super::losses::{Losses, StoreList};
 use super::membership::Membership;
@@ -866,6 +867,24 @@ fn used_codes(log: &[iams_audit::Record]) -> impl Iterator<Item = (String, Strin
     used.map(|code| (code.clone(), String::new()))
 }
 
+thread_local! {
+    /// The machine whose question this thread is answering.
+    static ASKED_BY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Answer something that the machine with this name has asked. If that raises an alarm, it says
+/// which one it was.
+pub fn on_behalf_of<T>(machine: Option<&str>, answer: impl FnOnce() -> T) -> T {
+    struct Before(Option<String>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ASKED_BY.set(self.0.take());
+        }
+    }
+    let _before = Before(ASKED_BY.replace(machine.map(Into::into)));
+    answer()
+}
+
 impl LocalAuthority {
     /// `hasher` is for checking passwords.
     pub fn new(
@@ -1151,6 +1170,9 @@ impl LocalAuthority {
         }
         // Recorded first: whoever is behind this may be able to stop the log.
         let mut event = Event::new("system", ALARM, Outcome::Denied).detail("tried_to", attempt);
+        if let Some(machine) = ASKED_BY.with_borrow(Clone::clone) {
+            event = event.detail("front", machine);
+        }
         if let Some(until) = self.held_until() {
             event = event.detail("hold_until", until);
         }
@@ -2831,18 +2853,43 @@ impl LocalAuthority {
         say: Option<String>,
         heard: Vec<String>,
     ) -> Result<Exchanged, Refusal> {
+        self.exchange_with(0, say, heard)
+    }
+
+    /// The server with this number has just started, and has a machine of its own. Not a question:
+    /// only for the process that knows which one that is.
+    pub fn server_arrives(&self, server: u8) {
+        self.instances.lock().arrives(server);
+    }
+
+    /// The answer to [`Ask::Exchange`] for one of several servers, each of
+    /// which hears what the others have said.
+    pub fn exchange_with(
+        &self,
+        server: u8,
+        say: Option<String>,
+        heard: Vec<String>,
+    ) -> Result<Exchanged, Refusal> {
         let (now, instances) = (self.now(), &mut *self.instances.lock());
         // This is not for the server to say: it could keep others quiet.
         let reported = self.audit.take_shared(instances::MOST_REPORTED);
         let reported: Vec<_> = reported.into_iter().map(Reported::from).collect();
+        // It may have been another server here that had it recorded.
+        let from_here = (instances.has_several() && !reported.is_empty()).then(|| Told {
+            at: now,
+            said: String::new(),
+            reported: reported.clone(),
+            is_first: false,
+        });
         let to_tell = if say.is_none() && reported.is_empty() {
             None
         } else {
             let say = say.unwrap_or_default();
-            let sealed = instances.tell(&self.seal, say, reported, now);
+            let sealed = instances.tell(server, &self.seal, say, reported, now);
             Some(sealed.ok_or_else(|| Refusal::Failed("too much to tell".into()))?)
         };
-        let (heard, strange) = instances.hear(&self.seal, &heard, now);
+        let (mut heard, strange) = instances.hear(server, &self.seal, &heard, now);
+        heard.extend(from_here);
         Ok(Exchanged {
             to_tell,
             heard,

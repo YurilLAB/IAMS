@@ -135,8 +135,8 @@ model](THREAT_MODEL.md#if-the-server-itself-is-taken-over).
 
 The three processes share one kernel. Whoever gets through that has all of them, with the master
 key, and that is worth [as much as every instance together](#if-somebody-had-a-whole-machine). So the one that
-answers the internet can have a machine to itself, where there is nothing to be had: no master key, no
-password for the database, no audit log.
+answers the internet can have a machine to itself, or [several](#several-machines-behind-a-load-balancer), where there
+is nothing to be had: no master key, no password for the database, no audit log.
 
 ```text
 front machine                            back machine
@@ -177,15 +177,59 @@ machine: the front gets those settings from there that a server needs, and no ot
 - **The two know each other by their keys alone.** No authority can vouch for anybody else. The back
   machine writes down who comes and goes (`front.connected`, `front.gone`), and tells your
   `security_contacts` if anybody else tries (`front.refused`), or if two machines have the same key.
-- **Let only the front machine connect to that port**, and don't let the front machine connect to the database.
+- **Let only front machines connect to that port**, and don't let them connect to the database.
 - The back machine makes no exception for the front when it starts: it creates accounts from the configuration file
   and signs them itself, before it lets anybody in.
 - If the connection breaks, the front ends, and starts again if systemd looks after it. The back
   machine goes on, and what it knows about attacks stays. Without the back machine, nobody can sign in.
 - Both need the same version of IAMS, Linux, and clocks that agree within a minute. Update the back machine
   first, then the front.
-- Each back machine has one front. Several pairs work like [several
-  instances](GETTING_STARTED.md#postgresql): the back machines share a master key, and the front machines have none.
+- One back machine can have [several in front of it](#several-machines-behind-a-load-balancer).
+
+### Several machines behind a load balancer
+
+Up to eight front machines can share one back machine. Then one of them can fail, be updated or be taken off the network
+while the others go on, and there is still only one machine with a master key. It works with the file store as well
+as with PostgreSQL.
+
+```text
+                 ┌► front machine ──┐
+load balancer ───┼► front machine ──┼──►  back machine: key keeper, porter
+                 └► front machine ──┘
+```
+
+Each of them gets a key of its own, made there with `iams link-key`. The back machine has the list:
+
+```toml
+[back]
+listen = "10.0.0.5:8443"
+fronts = ["iams-link:...", "iams-link:...", "iams-link:..."]
+```
+
+All front machines get the same settings from it. If their addresses differ, each says in its own `front.toml` where it
+listens, instead of what `iams.toml` has for all:
+
+```toml
+back = "10.0.0.5:8443"
+back_key = "iams-link:..."
+bind = "10.0.1.11:443"            # also: admin_bind, metrics_bind, console_bind
+```
+
+- **The load balancer** [asks each of them at `/readyz`](OUTAGES.md#several-instances), and can send every request to
+  another one: a sign-in can begin at one and go on at the next. Put its address into `trusted_proxies`, or everybody
+  seems to come from there.
+- **They defend themselves as one.** Each hears within a second or two what the others have seen: signs of an attack, paused
+  addresses, and requests that count towards the limits. One that has just started catches up on the last minutes. Everything that the
+  key keeper counts, such as used codes and wrong passwords, is in one place anyway.
+- **They take turns.** Passwords are checked on the back machine, in the order in which they come. Each front gets an
+  equal part of `max_connections` under `[storage]`, so raise that if you have many of them.
+- **An alarm says which one it was**, if that is known (`front` in `system.keeper_alarm`). Remove the key of that machine
+  from `fronts` and restart the back machine: the others are back within seconds, and that one gets no answer any more.
+  With `stop_after_alarm`, IAMS ends for all of them until you have looked into it.
+- **The back machine is the only one of its kind.** If it fails, nobody can sign in, and when it is updated, all
+  fronts wait for it and need the same version. To do without that, have two back machines with PostgreSQL, each with front machines of its
+  own. They are [two instances](GETTING_STARTED.md#several-instances), and [operators approve each
+  of them](#approve-each-new-instance).
 
 ## If somebody had a whole machine
 

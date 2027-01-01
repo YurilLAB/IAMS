@@ -143,7 +143,7 @@ What protects the most people for the least risk comes first.
 - Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM) for whoever wants to search it. The collector is for proving
   what was there.
-- Several front machines for one back machine, so that a load balancer doesn't need several copies of the master key.
+- A second back machine that takes over by itself when the first one fails.
 - Several collectors at once, and one that sends its state to witnesses by itself (C2SP `tlog-cosignature`).
 - Post-quantum encryption for what goes to the collector.
 - The admin API as a process of its own. The process that faces the internet can

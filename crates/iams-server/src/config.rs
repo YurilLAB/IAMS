@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::backup::hex;
-use crate::link::Peer;
+use crate::link::{MOST_FRONTS, Peer};
 use crate::logout::at_known_port;
 use crate::operators::{self, Operators};
 use crate::policies::{self, ManagedHeader, PolicySeed};
@@ -160,22 +160,52 @@ fn public_halves<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PublicHalf>, 
         .map_err(serde::de::Error::custom)
 }
 
-/// `[back]`: this machine has the keys, the audit log, the store and the mail, and one in
-/// front of it has none of that (see [`crate::link`]).
+/// `[back]`: this machine has the keys, the audit log, the store and the mail, and those in
+/// front of it have none of that (see [`crate::link`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackConfig {
-    /// Wait for that one here. Nobody else has to reach this.
+    /// Wait for them here. Nobody else has to reach this.
     pub listen: SocketAddr,
-    /// Its public key. Nobody else gets an answer.
-    pub front: Peer,
+    /// The public key of the only one. Nobody else gets an answer.
+    pub front: Option<Peer>,
+    /// Or those of several, each with a server of its own.
+    #[serde(default)]
+    pub fronts: Vec<Peer>,
 }
 
 impl BackConfig {
+    /// The public keys of all of them.
+    pub fn all(&self) -> Vec<Peer> {
+        self.front.iter().chain(&self.fronts).copied().collect()
+    }
+
     /// What is wrong with it.
     fn problem(&self, cfg: &Config) -> Option<String> {
         if !cfg!(target_os = "linux") {
             return Some("[back] is only available on Linux".into());
+        }
+        let all = self.all();
+        let has_twins = (1..all.len()).any(|n| all[..n].contains(&all[n]));
+        if all.is_empty() {
+            return Some(
+                "[back] needs the public key of the machine in front of this one: front, or \
+                 fronts for several"
+                    .into(),
+            );
+        }
+        if self.front.is_some() && !self.fronts.is_empty() {
+            return Some("[back] has front or fronts, and not both".into());
+        }
+        if has_twins {
+            return Some(
+                "back.fronts has one key twice. Each machine needs its own, which `iams link-key` \
+                 makes there"
+                    .into(),
+            );
+        }
+        if all.len() > MOST_FRONTS {
+            return Some(format!("back.fronts can have {MOST_FRONTS} keys at most"));
         }
         (cfg.server.isolation == Isolation::Off).then(|| {
             "with [back], server.isolation can't be \"off\": the keys and the store have to be in \
@@ -1846,6 +1876,39 @@ mod tests {
         assert!(
             Config::parse(&format!("{MIN}\nisolation = \"off\"\nscan_errands = true")).is_err()
         );
+    }
+
+    /// Whoever mistypes this could let in somebody else, or nobody.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_back_machine_knows_all_that_are_in_front_of_it() {
+        let key = |n: u8| format!("\"iams-link:{}\"", iams_crypto::b64::encode([n; 32]));
+        let back = |fronts: &str| {
+            let text = format!("{MIN}\n[back]\nlisten = \"10.0.0.5:7443\"\n{fronts}");
+            Config::parse(&text).map(|cfg| cfg.back.unwrap().all().len())
+        };
+        let many = |n| (1..=n).map(key).collect::<Vec<_>>().join(", ");
+        assert_eq!(back(&format!("front = {}", key(1))).unwrap(), 1);
+        for n in [1, 2, 8] {
+            assert_eq!(
+                back(&format!("fronts = [{}]", many(n))).unwrap(),
+                n as usize
+            );
+        }
+        for (fronts, why) in [
+            (String::new(), "needs the public key"),
+            ("fronts = []".into(), "needs the public key"),
+            (
+                format!("front = {}\nfronts = [{}]", key(1), key(2)),
+                "not both",
+            ),
+            (format!("fronts = [{}, {}]", many(2), key(1)), "twice"),
+            (format!("fronts = [{}]", many(9)), "8 keys at most"),
+            ("fronts = [\"abc\"]".into(), "iams link-key"),
+        ] {
+            let refused = back(&fronts).unwrap_err().to_string();
+            assert!(refused.contains(why), "{fronts}: {refused}");
+        }
     }
 
     #[test]

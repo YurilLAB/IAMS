@@ -912,6 +912,14 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                     detail("tried_to"),
                 ),
             };
+            if let Some(machine) = record.details.get("front") {
+                let _ = write!(
+                    text,
+                    " It was the server of the front machine with the key {machine}. Without this \
+                     key in the section [back] of the configuration file, IAMS goes on with the \
+                     others.",
+                );
+            }
             if record.details.contains_key("hold_until") {
                 let _ = write!(
                     text,
@@ -1491,6 +1499,12 @@ mod tests {
         let (_, text) = in_words(after([alarm(ALARM).detail("then", "stopped")]));
         assert!(
             text.contains("has stopped") && text.contains("alarms_since"),
+            "{text}"
+        );
+        assert!(!text.contains("front machine"), "{text}");
+        let (_, text) = in_words(after([alarm(ALARM).detail("front", "iams-link:abc")]));
+        assert!(
+            text.contains("the front machine with the key iams-link:abc"),
             "{text}"
         );
         // This one is all right.

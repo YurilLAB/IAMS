@@ -130,7 +130,7 @@ pub(super) async fn through_back_socket(client: errands::Client) -> tokio::net::
         .unwrap();
     let (to, _) = listener.accept().await.unwrap();
     let connector = TlsConnector::from(Arc::new(link::connects(&front, back.public()).unwrap()));
-    let acceptor = TlsAcceptor::from(Arc::new(link::accepts(&back, front.public()).unwrap()));
+    let acceptor = TlsAcceptor::from(Arc::new(link::accepts(&back, &[front.public()]).unwrap()));
     let (mut uplink, downlink) = tokio::try_join!(
         connector.connect(link::name().unwrap(), from),
         acceptor.accept(to)
@@ -141,7 +141,11 @@ pub(super) async fn through_back_socket(client: errands::Client) -> tokio::net::
         let _ = tokio::io::copy_bidirectional(&mut theirs, &mut uplink).await;
     });
     tokio::spawn(async move {
-        let _ = link::back::forward_porter(downlink, &client, || async {
+        let whose = link::back::Share {
+            front: 0,
+            at_once: 4,
+        };
+        let _ = link::back::forward_porter(downlink, &client, whose, || async {
             panic!("malformed test traffic")
         })
         .await;

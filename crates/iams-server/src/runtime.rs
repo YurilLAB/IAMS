@@ -497,7 +497,7 @@ fn open_authority(
     if let Some(Left::Order(order)) = left
         && let Some(there) = Standing::of(&log).operators
     {
-        let following = Following::new(site.clone(), there, me.clone());
+        let following = Following::new(site.clone(), there, me.clone()).at_start();
         let now = SystemClock.now();
         let obeyed = following.obey(&[order], now, &mut |event| {
             let recorded = audit.record(now, event);
@@ -1084,6 +1084,19 @@ impl Outside {
 pub struct Found {
     sources: Vec<Source>,
     policies: Vec<(TenantId, PolicySeed)>,
+    /// Other machines have a server for the same store.
+    has_others: bool,
+}
+
+impl Found {
+    /// For so many servers, each on a machine of its own.
+    #[must_use]
+    pub fn for_servers(self, count: usize) -> Self {
+        Self {
+            has_others: count > 1,
+            ..self
+        }
+    }
 }
 
 /// Do everything that only a server does which nobody can have reached yet: sign what
@@ -1120,6 +1133,7 @@ async fn set_up(
     let found = Found {
         sources: bootstrap::sources(target, cfg, now).await?,
         policies: policies::apply(store, authority, cfg, false).await?,
+        has_others: false,
     };
     if let Some(approvers) = &held.appointers {
         administrators::say_who_waits(raw, approvers, now).await?;
@@ -1252,7 +1266,11 @@ pub async fn build(
     let (records, log) = (held.records.clone(), held.audit.clone());
     let guarded = GuardedStore::new(raw.clone(), records, log, clock.clone());
     let store: Arc<dyn Store> = Arc::new(guarded.telling(sign_outs));
-    let Found { sources, policies } = match found {
+    let Found {
+        sources,
+        policies,
+        has_others,
+    } = match found {
         Some(found) => found,
         None => {
             set_up(
@@ -1296,7 +1314,7 @@ pub async fn build(
         );
     }
     // Several instances can have the same database.
-    let has_others = cfg.storage.backend == Backend::Postgres;
+    let has_others = has_others || cfg.storage.backend == Backend::Postgres;
     let shared = authority.watch_key();
     let shared = shared.map_err(|e| StartupError::Other(e.to_string()))?;
     let watch = if has_others {

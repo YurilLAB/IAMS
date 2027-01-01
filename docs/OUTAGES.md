@@ -65,8 +65,8 @@ between, that isn't necessary, but does no harm.
 - **A frozen instance holds up nobody.** The database ends whatever has stood still in the middle of a change for ten
   seconds, so the others get to it.
 
-`max_connections` under `[storage]` is for each instance. All together have to fit into what the database allows, and
-ten are enough for most.
+`max_connections` under `[storage]` is for each instance, and several front machines of one share it equally. All
+together have to fit into what the database allows, and ten are enough for most.
 
 ## A process that stands still
 
@@ -142,7 +142,8 @@ provider or a proxy in front that can take more than whoever sends it. Then set
 ## Several instances
 
 With PostgreSQL, [several instances](GETTING_STARTED.md#several-instances) can do the same work, so that one can fail, or be
-updated, and nobody notices.
+updated, and nobody notices. The same is true of [several front
+machines](DEPLOYMENT.md#several-machines-behind-a-load-balancer) that share one back machine, but not of that one.
 
 - **Have the load balancer ask `/readyz`,** every five seconds for example, and send nobody to an instance that
   answers with `503`. It does so if its database, its key keeper or its audit log doesn't work. However many ask, the
