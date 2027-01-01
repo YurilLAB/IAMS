@@ -163,6 +163,13 @@ fn header_of<'a>(r: &'a Resp, name: &str) -> &'a str {
     r.headers.get(name).map_or("", |v| v.to_str().unwrap())
 }
 
+/// Whether this word is on the page. Any three letters can be somewhere in what is encrypted
+/// there.
+fn names(r: &Resp, word: &str) -> bool {
+    let is_other = |c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c);
+    r.body.split(is_other).any(|w| w == word)
+}
+
 /// Back to the application with a code, and no page in between.
 fn is_in(r: &Resp) -> bool {
     r.status == StatusCode::SEE_OTHER
@@ -194,7 +201,7 @@ async fn the_second_application_opens_without_a_page() {
         let r = tab.open(&t, &wiki()).await;
         assert_eq!(r.status, StatusCode::OK);
         assert!(r.body.contains("name=\"password\""));
-        assert!(!r.body.contains("bob"), "nor whose it is");
+        assert!(!names(&r, "bob"), "nor whose it is");
     }
 }
 
@@ -379,7 +386,7 @@ async fn a_program_on_the_computer_gets_in_when_somebody_presses_the_button() {
     tab.sign_in(&t).await;
     let page = tab.open(&t, &portal("openid")).await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(page.body.contains("Continue as bob"));
+    assert!(page.body.contains("Continue as bob") && names(&page, "bob"));
     assert!(page.body.contains("Acme &lt;Portal&gt;"));
     // Or holding down the Enter key would do, which a page can ask for.
     assert!(!page.body.contains("autofocus"));

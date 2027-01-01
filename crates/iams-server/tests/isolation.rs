@@ -5135,7 +5135,12 @@ fn another_system_says_who_works_there() {
         let mut all = all.iter().map(|m| m.replace("=\n", ""));
         all.find(|m| m.contains("the account of an administrator was switched off"))
     });
-    assert!(mail.contains("helen") && !mail.contains("bob"), "{mail}");
+    // As words: what separates the parts of a mail is random.
+    let names = |name| {
+        mail.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == name)
+    };
+    assert!(names("helen") && !names("bob"), "{mail}");
     let events = format!("{:?}", site.events());
     let log = format!("{events}{}", running.stop());
     assert!(!log.contains(&token), "somebody could read the token");
