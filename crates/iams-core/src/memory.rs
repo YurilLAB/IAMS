@@ -29,8 +29,8 @@ use crate::model::{
 use crate::policy::LockoutPolicy;
 use crate::store::{
     ENDED_FAMILY_SECS, FoundUsers, IdleUsers, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS,
-    KEEPERS_KEPT_SECS, Listed, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_PENDING,
-    RecordKind, Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
+    KEEPERS_KEPT_SECS, LETTERS_KEPT_SECS, Listed, LoginGate, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS,
+    MOST_PENDING, RecordKind, Redemption, Store, StoreError, USED_TOKENS_KEPT, budget_in_ms,
 };
 
 /// Codes are kept this long past expiry so a late replay is still detected.
@@ -59,6 +59,34 @@ struct Durable {
     ended: HashMap<String, u64>,
     #[serde(default)]
     requests: HashMap<String, ChangeRequest>,
+}
+
+impl Durable {
+    /// Without a file, a failure would leave half of it, so everything is looked at first.
+    fn with(contents: Contents) -> Result<Self, StoreError> {
+        let mut new = Self::default();
+        put_all(contents.tenants, &mut new.tenants, |t| t.id)?;
+        put_all(contents.users, &mut new.users, |u| u.id)?;
+        put_all(contents.roles, &mut new.roles, |r| r.id)?;
+        put_all(contents.clients, &mut new.clients, |c| c.client_id.clone())?;
+        let mut names = HashSet::new();
+        let users = new
+            .users
+            .values()
+            .map(|u| (u.tenant_id, "user", &u.username));
+        let roles = new.roles.values().map(|r| (r.tenant_id, "role", &r.name));
+        let clients = new.clients.values();
+        let clients = clients.map(|c| (c.tenant_id, "client", &c.client_id));
+        for (tenant, kind, name) in users.chain(roles).chain(clients) {
+            if !new.tenants.contains_key(&tenant) {
+                return Err(StoreError::Invalid("unknown tenant".into()));
+            }
+            if !names.insert((tenant, kind, name)) {
+                return Err(StoreError::Conflict(format!("{kind} {name}")));
+            }
+        }
+        Ok(new)
+    }
 }
 
 /// A sign-in whose refresh token has been renewed. Just enough to recognise the
@@ -171,6 +199,7 @@ struct Ephemeral {
     /// What the operators want of all instances. They don't last longer than this either:
     /// nobody else uses this store.
     orders: VecDeque<String>,
+    letters: VecDeque<(u64, String)>,
 }
 
 impl Ephemeral {
@@ -362,28 +391,7 @@ impl Portable for MemoryStore {
     }
 
     async fn fill(&self, contents: Contents) -> Result<(), StoreError> {
-        // Without a file, a failure would leave half of it.
-        let mut new = Durable::default();
-        put_all(contents.tenants, &mut new.tenants, |t| t.id)?;
-        put_all(contents.users, &mut new.users, |u| u.id)?;
-        put_all(contents.roles, &mut new.roles, |r| r.id)?;
-        put_all(contents.clients, &mut new.clients, |c| c.client_id.clone())?;
-        let mut names = HashSet::new();
-        let users = new
-            .users
-            .values()
-            .map(|u| (u.tenant_id, "user", &u.username));
-        let roles = new.roles.values().map(|r| (r.tenant_id, "role", &r.name));
-        let clients = new.clients.values();
-        let clients = clients.map(|c| (c.tenant_id, "client", &c.client_id));
-        for (tenant, kind, name) in users.chain(roles).chain(clients) {
-            if !new.tenants.contains_key(&tenant) {
-                return Err(StoreError::Invalid("unknown tenant".into()));
-            }
-            if !names.insert((tenant, kind, name)) {
-                return Err(StoreError::Conflict(format!("{kind} {name}")));
-            }
-        }
+        let new = Durable::with(contents)?;
         self.mutate(|d| {
             let before = [
                 d.tenants.len(),
@@ -398,6 +406,29 @@ impl Portable for MemoryStore {
             (d.roles, d.clients) = (new.roles, new.clients);
             Ok(())
         })
+    }
+
+    async fn replace(&self, contents: Contents) -> Result<(), StoreError> {
+        let mut new = Durable::with(contents)?;
+        self.mutate(|d| {
+            let of = |u: &User| (u.tenant_id, u.username.clone());
+            let before: HashMap<_, _> = d.users.values().map(|u| (of(u), u.version)).collect();
+            for user in new.users.values_mut() {
+                // Whoever has read the one from before can't write over this one.
+                let there = before.get(&of(user));
+                user.version = there.map_or(user.version, |version| version + 1);
+            }
+            let version = d.version;
+            *d = Durable { version, ..new };
+            Ok(())
+        })?;
+        let mut e = self.ephemeral.lock();
+        e.pending.clear();
+        e.codes.clear();
+        e.messages.clear();
+        e.keeper_messages.clear();
+        e.keepers.clear();
+        Ok(())
     }
 }
 
@@ -1042,6 +1073,19 @@ impl Store for MemoryStore {
         Ok(orders.iter().rev().take(most as usize).cloned().collect())
     }
 
+    async fn send_letter(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        let letters = &mut self.ephemeral.lock().letters;
+        letters.retain(|(at, _)| at.saturating_add(LETTERS_KEPT_SECS) > now);
+        letters.push_back((now, body.to_string()));
+        Ok(())
+    }
+
+    async fn letters(&self, most: u32) -> Result<Vec<String>, StoreError> {
+        let letters = &self.ephemeral.lock().letters;
+        let newest = letters.iter().rev().take(most as usize);
+        Ok(newest.map(|(_, body)| body.clone()).collect())
+    }
+
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let mut removed = 0;
         {
@@ -1496,7 +1540,7 @@ mod tests {
     async fn everything_can_be_taken_along() {
         use std::sync::Arc;
 
-        crate::conformance::is_portable(|| async { Arc::new(MemoryStore::new()) }).await;
+        crate::conformance::is_portable(|| async { Arc::new(MemoryStore::new()) }, true).await;
         let dir = tempfile::tempdir().unwrap();
         let n = std::sync::atomic::AtomicUsize::new(0);
         let make = || {
@@ -1504,9 +1548,14 @@ mod tests {
             let path = dir.path().join(format!("p{n}.json"));
             async move { Arc::new(MemoryStore::open(&path).unwrap()) }
         };
-        crate::conformance::is_portable(make).await;
+        crate::conformance::is_portable(make, true).await;
         let filled = MemoryStore::open(&dir.path().join("p1.json")).unwrap();
         assert_eq!(filled.contents().await.unwrap().users.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn letters_wait_until_somebody_reads_them() {
+        crate::conformance::keeps_letters(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

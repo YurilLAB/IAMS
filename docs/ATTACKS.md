@@ -126,13 +126,14 @@ with a copy, counts for nothing, and gives the thief away:
 
 | In the audit log, and by mail | What has happened | What to do |
 |---|---|---|
-| `system.keeper_alarm`, with `made with a copy of the keys` | Somebody has shown a token or a link that no instance has made | Stop every instance, and go on [with a new master key](RECOVERY.md#a-new-master-key-if-somebody-was-root) |
+| `system.keeper_alarm`, with `made with a copy of the keys` | Somebody has shown a token or a link that no instance has made | Go on [with a new master key](RECOVERY.md#a-stolen-master-key): one command, and no instance trusts the old one any more |
 | `system.records_forged` | The store has an account, a role or an application that no instance has signed. Nobody can use it, and an account not even with the right password | The same |
 | `system.records_unclear` | The same, but there may be another reason: the last lines of the audit log are missing, an instance has ended a moment after its first start, or somebody has put back a very old copy of the store | If one of these is true, look at `iams sign-records`, and sign what is right with `--accept`. If not, take it as forged |
 | `system.instance_joined` | An instance uses the database that this one has never heard of | If it isn't yours, the same as for forged ones |
 | `system.instance_refused` | Somebody has the keys and the password of the database, and isn't on the [list of instances](DEPLOYMENT.md#approve-each-new-instance). Nobody believes them | If it isn't an instance of yours that still has to be approved or stopped, the same as for forged ones |
 | `system.orders_missing` | The operators have said something about the instances, and this one hasn't got it | Run `iams instance list` at each. If the operators are the same everywhere, somebody has taken it out of the database: run the last `iams instance add` or `remove` again, and change the password of the database |
 | `system.instance_twice` | Two instances have the same audit log: somebody has copied a whole data folder | The same |
+| `system.master_key_replaced` | Somebody at the machine has replaced the master key, and everybody has to sign in again. The new audit log begins with it. In the old ones, it is `system.master_key_revoked` | If it wasn't one of you, somebody is root there |
 
 - **The owner of a forged account can't get in either** until that is put right: nobody knows what else the thief has changed. A backup has
   the account as it was. To go on without one, `iams take-back` switches such accounts off and leaves nothing in them, or

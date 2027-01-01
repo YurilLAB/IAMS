@@ -25,9 +25,9 @@ use iams_core::model::{Role, User};
 use iams_core::{Clock, Contents, Portable, SystemClock, rbac};
 use iams_crypto::locked::{self, PublicHalf, RecoveryKey};
 use iams_crypto::{b64, hash, random};
-use iams_oidc::authority::compared::{Difference, Finding, History};
+use iams_oidc::authority::compared::{Difference, Finding, History, Kind};
 use iams_oidc::authority::records::{genuine_in, is_genuine};
-use iams_oidc::authority::{BACKUP_MADE, BackupMade};
+use iams_oidc::authority::{BACKUP_MADE, BackupMade, LocalAuthority};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -38,20 +38,22 @@ use crate::operators::Standing;
 use crate::{passphrase, runtime, when};
 
 mod rekey;
+mod replace;
 mod restore;
 
 pub use rekey::NewKey;
+pub use replace::{Wanted, replace_master_key};
 pub use restore::{How, restore};
 
 const PURPOSE: &str = "backup";
 const VERSION: u32 = 1;
 
-const MASTER_KEY: &str = "master.key";
+pub(crate) const MASTER_KEY: &str = "master.key";
 const AUDIT_LOG: &str = "audit.jsonl";
 const STORE: &str = "store";
 /// The configuration file.
 const SETTINGS: &str = "iams.toml";
-const SIGNING: &str = "signing/";
+pub(crate) const SIGNING: &str = "signing/";
 /// Files of the data folder that are taken along as they are, if they are there. Not
 /// since when unused days are counted: after a while without IAMS, nobody would have
 /// used their account in time.
@@ -81,7 +83,7 @@ struct Part {
 
 /// Whether a backup may have a part of this name. Anybody can make a file that looks
 /// like a backup, and most of these become files.
-fn is_part(name: &str) -> bool {
+pub(crate) fn is_part(name: &str) -> bool {
     let is_key = |file: &str| {
         let stem = file.strip_suffix(".json").unwrap_or_default();
         !stem.is_empty()
@@ -94,9 +96,14 @@ fn is_part(name: &str) -> bool {
         || name.strip_prefix(SIGNING).is_some_and(is_key)
 }
 
+/// A store that answers every question, and can be taken along as a whole.
+pub trait Whole: iams_core::store::Store + Portable {}
+
+impl<T: iams_core::store::Store + Portable> Whole for T {}
+
 /// The store that the settings name, to take everything along or put it back.
-pub async fn portable_store(cfg: &Config) -> Result<Arc<dyn Portable>, String> {
-    let store: Arc<dyn Portable> = match cfg.storage.backend {
+pub async fn portable_store(cfg: &Config) -> Result<Arc<dyn Whole>, String> {
+    let store: Arc<dyn Whole> = match cfg.storage.backend {
         Backend::File => {
             let store = runtime::open_file_store(&cfg.server.data_dir);
             Arc::new(store.map_err(|e| e.to_string())?)
@@ -109,6 +116,24 @@ pub async fn portable_store(cfg: &Config) -> Result<Arc<dyn Portable>, String> {
     Ok(store)
 }
 
+/// The files with keys for signing tokens: how they are called in a backup, and what is in
+/// them.
+pub(crate) fn signing_keys(data: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let signing = data.join("signing");
+    let folder = fs::read_dir(&signing).map_err(|e| format!("{}: {e}", signing.display()))?;
+    let mut keys = Vec::new();
+    for entry in folder {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = format!("{SIGNING}{name}");
+        if is_part(&name) {
+            let key = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            keys.push((name, key));
+        }
+    }
+    Ok(keys)
+}
+
 /// A backup that was just made.
 #[derive(Debug)]
 pub struct Made {
@@ -118,6 +143,71 @@ pub struct Made {
     pub noted: BackupMade,
     /// What is in it, and what is wrong with that.
     pub says: String,
+}
+
+/// Everything that IAMS needs, as it is at one moment.
+struct Along {
+    about: About,
+    parts: Vec<(String, Vec<u8>)>,
+    secrets: Secrets,
+    log: Vec<Record>,
+    /// Rows of the store that aren't in it.
+    unreadable: usize,
+}
+
+async fn take_along(
+    cfg: &Config,
+    master_key: &MasterKeyFrom,
+    settings: String,
+    now: u64,
+) -> Result<Along, String> {
+    let data = &cfg.server.data_dir;
+    let master = keystore::existing_master_key(data, master_key).map_err(|e| e.to_string())?;
+    let secrets = Secrets::derive(&master).map_err(|e| e.to_string())?;
+    // First the store, then the log. Whatever happens in between is in the log.
+    let contents = portable_store(cfg).await?.contents().await;
+    let contents = contents.map_err(|e| format!("cannot read the store: {e}"))?;
+    let path = runtime::audit_path(data);
+    let mut log = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The last line may be half written.
+    log.truncate(end_of(&log));
+    let read = read_log(&log, &secrets).map_err(|e| {
+        format!("the audit log is broken ({e}); find out who has done that before you go on")
+    });
+    let (records, outline) = read?;
+    let store = serde_json::to_vec(&contents).map_err(|e| e.to_string())?;
+    let mut parts = vec![
+        (
+            MASTER_KEY.to_string(),
+            keystore::print_master_key(&master).as_bytes().to_vec(),
+        ),
+        (STORE.into(), store),
+        (AUDIT_LOG.into(), log),
+        (SETTINGS.into(), settings.into_bytes()),
+    ];
+    for name in AS_THEY_ARE {
+        let path = data.join(name);
+        if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            parts.push((name.into(), bytes));
+        }
+    }
+    parts.extend(signing_keys(data)?);
+    let about = About {
+        version: VERSION,
+        made_at: now,
+        made_by: env!("CARGO_PKG_VERSION").into(),
+        issuer: cfg.server.issuer.clone(),
+        log_end: outline.end(),
+        parts: Vec::new(),
+    };
+    Ok(Along {
+        about,
+        parts,
+        secrets,
+        log: records,
+        unreadable: contents.unreadable,
+    })
 }
 
 /// Make a backup. The server can go on in the meantime. `to` is a file that doesn't
@@ -133,23 +223,15 @@ pub async fn make(
         "there is no [backup] section with recovery_keys. Make a recovery key with `iams backup \
          new-key`, best on another machine",
     )?;
-    let data = &cfg.server.data_dir;
-    let master = keystore::existing_master_key(data, master_key).map_err(|e| e.to_string())?;
-    let secrets = Secrets::derive(&master).map_err(|e| e.to_string())?;
-    // First the store, then the log. Whatever happens in between is in the log.
-    let contents = portable_store(cfg).await?.contents().await;
-    let contents = contents.map_err(|e| format!("cannot read the store: {e}"))?;
-    let path = runtime::audit_path(data);
-    let mut log = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // The last line may be half written.
-    log.truncate(end_of(&log));
     let now = SystemClock.now();
-    let read = read_log(&log, &secrets).map_err(|e| {
-        format!("the audit log is broken ({e}); find out who has done that before you go on")
-    });
-    let (records, outline) = read?;
-    let log_end = outline.end();
-    if let Some(there) = Standing::of(&records).operators {
+    let Along {
+        about,
+        parts,
+        secrets,
+        log,
+        unreadable,
+    } = take_along(cfg, master_key, settings, now).await?;
+    if let Some(there) = Standing::of(&log).operators {
         let others = keys.iter().filter(|key| !there.may_open_backups(key));
         let others: Vec<_> = others.map(PublicHalf::name).collect();
         if !others.is_empty() {
@@ -162,41 +244,6 @@ pub async fn make(
             ));
         }
     }
-
-    let store = serde_json::to_vec(&contents).map_err(|e| e.to_string())?;
-    let mut parts = vec![
-        (
-            MASTER_KEY.to_string(),
-            keystore::print_master_key(&master).as_bytes().to_vec(),
-        ),
-        (STORE.into(), store),
-        (AUDIT_LOG.into(), log),
-        (SETTINGS.into(), settings.into_bytes()),
-    ];
-    let read = |path: PathBuf| fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
-    for name in AS_THEY_ARE {
-        if data.join(name).exists() {
-            parts.push((name.into(), read(data.join(name))?));
-        }
-    }
-    let signing = data.join("signing");
-    let folder = fs::read_dir(&signing).map_err(|e| format!("{}: {e}", signing.display()))?;
-    for entry in folder {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = format!("{SIGNING}{name}");
-        if is_part(&name) {
-            parts.push((name, read(path)?));
-        }
-    }
-    let about = About {
-        version: VERSION,
-        made_at: now,
-        made_by: env!("CARGO_PKG_VERSION").into(),
-        issuer: cfg.server.issuer.clone(),
-        log_end,
-        parts: Vec::new(),
-    };
     let unlocked = pack(about, &parts)?;
     drop(parts);
     let locked = locked::lock(PURPOSE, keys, &unlocked).ok_or("cannot lock the backup")?;
@@ -204,7 +251,7 @@ pub async fn make(
     // As somebody would find it one day.
     let zone = runtime::time_zone(cfg);
     let mut backup = Backup::read(&unlocked, &locked)?;
-    backup.unreadable = contents.unreadable;
+    backup.unreadable = unreadable;
     let mut says = backup.describe_contents(&zone);
     says.push_str(&backup.describe_problems(None, now, &zone));
 
@@ -220,7 +267,7 @@ pub async fn make(
         bytes: locked.len() as u64,
         to: keys.iter().map(PublicHalf::name).collect(),
     };
-    keystore::note_backup(data, &noted.line(&secrets.seal)).map_err(|e| {
+    keystore::note_backup(&cfg.server.data_dir, &noted.line(&secrets.seal)).map_err(|e| {
         format!(
             "the backup is in {}, but the audit log won't have it: {e}",
             path.display()
@@ -276,7 +323,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Make sure that the disk knows which files there are.
-fn sync_folder(folder: &Path) -> Result<(), String> {
+pub(crate) fn sync_folder(folder: &Path) -> Result<(), String> {
     #[cfg(unix)]
     fs::File::open(folder)
         .and_then(|f| f.sync_all())
@@ -357,6 +404,10 @@ pub struct Backup {
     others: Vec<Vec<Record>>,
     /// Names of the recovery keys that open it.
     made_for: Vec<String>,
+    /// Nobody has made one: this is what there is here now.
+    is_live: bool,
+    /// What another instance has signed, going by its mark.
+    of_others: BTreeSet<(Kind, String)>,
 }
 
 impl Backup {
@@ -421,7 +472,38 @@ impl Backup {
             longer: Vec::new(),
             made_for: locked::made_for(locked),
             others: Vec::new(),
+            is_live: false,
+            of_others: BTreeSet::new(),
         })
+    }
+
+    /// What there is here now, as if somebody had made a backup and opened it again. `keeper`
+    /// knows the other instances.
+    async fn live(
+        cfg: &Config,
+        master_key: &MasterKeyFrom,
+        keeper: &LocalAuthority,
+    ) -> Result<Self, String> {
+        let now = SystemClock.now();
+        let along = take_along(cfg, master_key, String::new(), now).await?;
+        let packed = pack(along.about, &along.parts)?;
+        let mut live = Self::read(&packed, &packed)?;
+        live.is_live = true;
+        live.unreadable = along.unreadable;
+        let Contents {
+            users,
+            roles,
+            clients,
+            ..
+        } = &live.contents;
+        let users = users.iter().filter(|u| keeper.has_made(*u));
+        let roles = roles.iter().filter(|r| keeper.has_made(*r));
+        let clients = clients.iter().filter(|c| keeper.has_made(*c));
+        let users = users.map(|u| (Kind::Account, u.id.to_string()));
+        let roles = roles.map(|r| (Kind::Role, r.id.to_string()));
+        let clients = clients.map(|c| (Kind::Application, c.client_id.clone()));
+        live.of_others = users.chain(roles).chain(clients).collect();
+        Ok(live)
     }
 
     /// The configuration file.
@@ -573,14 +655,21 @@ impl Backup {
     /// What is signed with the master key, although the log doesn't say that IAMS has done
     /// that, and would count again after restoring this with `since`.
     pub fn unexplained_but_kept(&self, since: Option<u64>) -> Vec<String> {
+        self.not_explained(since).iter().map(called).collect()
+    }
+
+    fn not_explained(&self, since: Option<u64>) -> Vec<Finding> {
         let (genuine, history) = (self.genuine(), self.history());
-        let mut all = history.unexplained(&genuine, None);
+        // What others have signed before this moment is on record here, if they are there.
+        let until = self.is_live.then_some(u64::MAX);
+        let mut all = history.unexplained(&genuine, until);
+        all.retain(|f| !self.of_others.contains(&(f.kind, f.id.clone())));
         if since.is_some() {
             let suspects = history.unexplained(&genuine, since);
             let suspects: BTreeSet<_> = suspects.iter().map(|f| (f.kind, &*f.id)).collect();
             all.retain(|f| !suspects.contains(&(f.kind, &*f.id)));
         }
-        all.iter().map(called).collect()
+        all
     }
 
     fn made(&self) -> impl Iterator<Item = &Record> + Clone {
@@ -859,11 +948,25 @@ impl Backup {
                 self.list(&mut says, &older, zone);
             }
         }
+        says.push_str(&self.describe_suspects(since, zone));
+        says
+    }
+
+    /// The same for what is there now.
+    fn describe_now(&self, since: Option<u64>, now: u64, zone: &TimeZone) -> String {
+        let mut says = self.describe_contents(zone);
+        says.push_str(&self.describe_problems(since, now, zone));
+        says.push_str(&self.describe_suspects(since, zone));
+        says
+    }
+
+    fn describe_suspects(&self, since: Option<u64>, zone: &TimeZone) -> String {
+        let mut says = String::new();
         if let Some(since) = since {
             let recent = self.history().signed_since(since, &self.genuine());
             let _ = writeln!(
                 says,
-                "suspicious:   {} in the backup were made or changed in the time since {}, or the \
+                "suspicious:   {} of them were made or changed in the time since {}, or the \
                  log knows nothing about them. Accounts will be switched off, and the others left \
                  out:",
                 recent.len(),

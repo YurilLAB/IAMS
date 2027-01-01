@@ -109,6 +109,8 @@ property ships with a test proving it.
   sign messages independently. Operators approve changes to the list on each instance.
 - **After v0.3, operators approve each new instance**, once for all of them and while they go on. Copies of the keys and
   the password of the database aren't enough any more to add one, and one that is removed counts for nothing within seconds.
+- **After v0.3, one command makes a stolen master key worthless.** Every instance stops trusting it and ends, and IAMS goes on
+  with a new one. New instances get the key once they are approved, and nobody has to copy it from machine to machine.
 
 ## Next, in this order
 
@@ -141,7 +143,6 @@ What protects the most people for the least risk comes first.
 - Access reviews.
 - Audit log streaming (syslog / OTLP / SIEM) for whoever wants to search it. The collector is for proving
   what was there.
-- One step that makes all instances stop trusting a stolen master key.
 - Several front machines for one back machine, so that a load balancer doesn't need several copies of the master key.
 - Several collectors at once, and one that sends its state to witnesses by itself (C2SP `tlog-cosignature`).
 - Post-quantum encryption for what goes to the collector.

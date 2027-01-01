@@ -1251,6 +1251,9 @@ pub const BACKUP_RESTORED: &str = "system.backup_restored";
 /// That was with a new master key, and everything was sealed and signed anew. The first
 /// line of a new audit log.
 pub const MASTER_KEY_REPLACED: &str = "system.master_key_replaced";
+/// The master key that this log belongs to doesn't count any more, for good: whoever has a
+/// copy of it is not to get anywhere with it. Nothing starts with this log again.
+pub const MASTER_KEY_REVOKED: &str = "system.master_key_revoked";
 /// Somebody at the machine has let the owner of an account in who couldn't get in any more,
 /// with `iams let-in`.
 pub const LET_IN: &str = "system.let_in";
@@ -1373,6 +1376,7 @@ pub const NOTABLE: &[&str] = &[
     BACKUP_OVERDUE,
     BACKUP_RESTORED,
     LET_IN,
+    MASTER_KEY_REPLACED,
     NOT_APPROVED,
     OPERATORS_DIFFER,
     OPERATORS_SET,

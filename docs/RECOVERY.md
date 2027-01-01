@@ -7,6 +7,7 @@ part about backups before you need it.**
 - [Which command after a break-in](#which-command-after-a-break-in)
 - [Take back what an intruder has left](#take-back-what-an-intruder-has-left)
 - [After an alarm, nobody new gets in](#after-an-alarm-nobody-new-gets-in)
+- [A stolen master key](#a-stolen-master-key)
 - [Back up, and go on after losing everything](#back-up-and-go-on-after-losing-everything)
   - [Go on from a backup](#go-on-from-a-backup)
   - [A new master key, if somebody was root](#a-new-master-key-if-somebody-was-root)
@@ -36,7 +37,8 @@ part about backups before you need it.**
    Don't rely on its e-mails from then on. The key keeper writes the alarm to the
    system's log by itself, so send that log to another machine beforehand.
 5. If somebody was root on the machine, or you can't rule it out, none of this is enough: they may have a copy
-   of the master key. Go on from a backup, somewhere else, [with a new
+   of the master key. Is there an instance on another machine where nobody was? Then [one command
+   there](#a-stolen-master-key) makes the copy worthless for all of them. Otherwise, go on from a backup, somewhere else, [with a new
    one](#a-new-master-key-if-somebody-was-root). `system.records_forged` in the audit log, or an alarm about a copy of
    the keys, [shows that they have one](ATTACKS.md#when-somebody-uses-a-copy-of-the-keys).
 
@@ -46,7 +48,8 @@ part about backups before you need it.**
 |---|---|
 | Somebody was in the server, or had [the machine in front](DEPLOYMENT.md#give-the-internet-a-machine-of-its-own), but wasn't root on the one with the keys, and `iams audit verify` finds the log complete | [`iams take-back --intruder-since`](#take-back-what-an-intruder-has-left), on the same machine |
 | The machine or its data are gone, and nobody else was in | [`iams backup restore`](#go-on-from-a-backup), on another machine |
-| Somebody was root there, or has changed the audit log | [`iams backup restore --new-master-key --intruder-since`](#a-new-master-key-if-somebody-was-root) on another machine, with a backup from before that time if there is one. They have the old key |
+| Somebody has a copy of the master key, and there is a machine with IAMS where nobody was root | [`iams replace-master-key`](#a-stolen-master-key) on that one. All others stop trusting the old key |
+| Somebody was root there, or has changed the audit log, and there is no other machine | [`iams backup restore --new-master-key --intruder-since`](#a-new-master-key-if-somebody-was-root) on another machine, with a backup from before that time if there is one. They have the old key |
 | Everything is clean, but the owner of an account or the last administrator can't get in | [`iams let-in`](ADMINISTRATION.md#accounts-that-nobody-uses) |
 
 `take-back` and `restore` go by the same rule. What counts is everything the key keeper has signed since then that may
@@ -153,6 +156,65 @@ own](DEPLOYMENT.md#give-the-internet-a-machine-of-its-own), nobody can end it fr
 machine over can still show people a page that looks like yours, so take it off the network. Leave this setting off if there is only one
 instance and nobody is there at night: without it, nobody can sign in anywhere until somebody has
 come.
+
+## A stolen master key
+
+Whoever has a copy of the master key and the password of the database can sign accounts of their own. IAMS
+[finds out](ATTACKS.md#when-somebody-uses-a-copy-of-the-keys), but the copy stays one. One command ends that, for every instance:
+
+1. **Change the password of the database**, and put the new one into the settings of every machine. Whoever has the old one can
+   still delete what is in there.
+2. Choose **a machine where nobody was root**. If there is none, go on [from a backup on a new
+   one](#a-new-master-key-if-somebody-was-root): on a machine that isn't yours any more, no command does what it says.
+3. Stop IAMS there. The other instances may go on for now.
+4. Run this, with the time since when somebody may have been in any of the machines. If nobody was, and only the key may
+   have been seen by somebody, say `--nobody-was-in` instead:
+
+   ```sh
+   iams replace-master-key --intruder-since 2026-12-26T14:30:00+11:00 -c /etc/iams/iams.toml
+   ```
+
+   It shows what is in the store, what is suspicious, and what would happen. Nothing is changed yet. If there are
+   [operators](ADMINISTRATION.md#commands-that-need-the-approval-of-somebody-elsewhere), it prints a request for them.
+5. Run the same command again with `--approval` and what they have sent back. Without operators, it is `--accept`.
+6. Start IAMS there. Then approve the other instances again, one after another:
+   [`iams instance add`](DEPLOYMENT.md#approve-each-new-instance) gives each of them the new key.
+
+What happens at step 5:
+
+- **The operators' order goes to every instance.** Each checks the signatures, writes it into its audit log, and ends within
+  seconds. It never starts with the old key again, whoever asks it to. The command waits until all of them are gone.
+- **Everything gets a new signature and a new seal**, as [after restoring a backup](#a-new-master-key-if-somebody-was-root) with
+  `--new-master-key`. The rules are the same: what was made or changed since then is switched off or left out, and passwords that
+  were typed since don't count any more. Add `--forget-passwords` if somebody may have a copy of the store as well. In the
+  store, all of that changes at one moment.
+- **The old key opens nothing any more**: no account, token, sign-in, link or decoy from before counts. Everybody signs in again.
+- **The other instances put away what they had**, into `before-20261228` in their data folder, and make a new key of their
+  own. Then they wait for their approval. Nobody has to copy anything from one machine to another. Here, the folder has the old
+  keys, the old audit log and the store as it was. Copy it to where nobody else gets at it, and delete it once you know what has
+  happened.
+
+Good to know:
+
+- **It may be interrupted at any point.** Run the same command again, and it goes on where it was. It doesn't ask for a second
+  approval, and IAMS doesn't start before it is done.
+- **The audit logs of the others** say whose passwords were typed there. With `--intruder-since`, the command asks for them: copy
+  `audit.jsonl` of each of them, and add `--log` with each copy. Or say `--forget-passwords`: then it can go without them.
+- **Something that no audit log explains** keeps it from going on, and it says what that is. If you know where all of it comes from,
+  `--keep-unexplained` keeps it.
+- **Is something still using the database** after a minute and a half? Then the command says from which address. If it is an instance of yours, stop
+  it there. If it isn't, somebody has the password of the database.
+- **Without `instances = true`** in `[operators]`, nobody can tell the others. Stop them yourself first. Afterwards, each of them needs
+  copies of the new `master.key` and of the folder `signing`. With [a list in the configuration
+  file](DEPLOYMENT.md#approve-the-key-keepers-that-share-a-database), it is the same.
+- **If the master key comes from a TPM, a KMS or an HSM**, add `--new-key-to new.key`. The new one goes into that file. Put it where the
+  settings get it from, on every machine, and delete the file.
+- **Who else has to know a new key**: a [collector](MONITORING.md#keep-the-audit-log-where-an-intruder-cant-reach-it) of the audit log
+  has to get the new one of every instance (`iams collector instance`), and until then the records wait. A machine [in
+  front](DEPLOYMENT.md#give-the-internet-a-machine-of-its-own) needs the new one of the machine behind it (`iams link-key
+  data/link.key`) in its `front.toml`. The command says so if you have either.
+- **Make a new backup afterwards**, and take the old ones to where nobody gets at them: they have the old key in them. What
+  else the machine knew, such as the password of the mail server, is for you to change.
 
 ## Back up, and go on after losing everything
 
@@ -305,9 +367,9 @@ and passkeys. What else happens:
   goes into that file and not into the data folder. Put it where the settings get it from, and delete the file.
 - **Everything else that comes from the master key is new, too.** Whoever has written down a certificate or a public
   key of IAMS needs the new one. Applications that use OpenID Connect fetch it by themselves.
-- **If there are several instances**, set the others up anew with the new `master.key` and the folder `signing`. One that
-  still has the old key doesn't start with this store, and says why. If the operators [approve each
-  instance](DEPLOYMENT.md#approve-each-new-instance), each of them waits for that.
+- **If there are several instances**, and the operators [approve each of them](DEPLOYMENT.md#approve-each-new-instance), start the others
+  with an empty data folder. Each waits for its approval, and gets the new key with it. Otherwise, set them up anew with the
+  new `master.key` and the folder `signing`. One that still has the old key doesn't start with this store, and says why.
 - **No browser is known any more**, so [policies](ADMINISTRATION.md#rules-who-when-from-where-and-how) with `device = "known"` keep people
   out for a day, and those with `device = "confirmed"` until the browser is confirmed again. The command names them.
   Make an exception for whoever has to get in before that.
@@ -320,8 +382,9 @@ and passkeys. What else happens:
   make a new one there if somebody could use it.
 - **Make a new backup afterwards.** The old ones have the old key in them.
 
-There is no command that replaces the key in a running IAMS. If somebody was root, nothing on that machine can be
-relied on, including the program that would do it.
+If somebody was root, nothing on that machine can be relied on, including the program that would do it. That is why this takes
+another one. If only the key was copied, or there is an instance on a machine where nobody was, [one command
+there](#a-stolen-master-key) does it without a backup.
 
 ### If you have copies, but no backup
 

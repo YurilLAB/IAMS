@@ -332,7 +332,7 @@ themselves. They look up the public keys at `/jwks.json`; some keep them for som
 it at one of them, put a copy of its folder `signing` in place of that of the others, and restart them right
 after one another: until then, they don't know the new key, and still trust the old one. Backups from before have
 the old key, so make a new one now, and if you ever restore an older one, run the command again after that. If somebody may
-have the **master key**, that isn't enough: see [what to do then](RECOVERY.md#a-new-master-key-if-somebody-was-root).
+have the **master key**, that isn't enough: see [what to do then](RECOVERY.md#a-stolen-master-key).
 
 ## Get the master key from a KMS, an HSM or a vault
 
@@ -431,14 +431,22 @@ instances = true
 **The first instance** is the first on the list. It needs nobody's approval, and makes its key at the start
 (`keeper.key` in the data folder). Everything else goes like this:
 
-1. Set up the new machine [as always](GETTING_STARTED.md#several-instances), with copies of `master.key` and `signing/`, but never of
-   `keeper.key`. Start IAMS there. It opens nothing and listens to nobody, and says in its log which key it has, and that it waits
-   for an approval. `iams instance key` shows it, too.
+1. Set up the new machine [as always](GETTING_STARTED.md#several-instances), with the same settings and an empty data folder. Start IAMS
+   there. It opens nothing and listens to nobody, and says in its log which key it has, and that it waits for an approval.
+   `iams instance key` shows it, too.
 2. At an instance that counts already, run `iams instance add iams_keeper_...`. IAMS can go on there. The command prints a
-   request for the operators. Each of them runs `iams operator approve`, and compares the key with what the new machine says.
+   request for the operators. Each of them runs `iams operator approve`, and compares the key with what the new machine says. Take
+   that from the machine itself, and never from the database: whoever gets an approval gets the keys.
 3. Run the same command again with `--approval` and what they have sent back.
 
 That is all. Every instance hears it within seconds, and the new one goes on by itself. The command says who goes by it.
+
+**The new machine gets its keys that way, too.** With step 3, the command leaves the master key and the keys for tokens in the
+database, encrypted for this one machine: with a key that it has made while it waits, and signed with the one that the operators have
+approved. So nobody has to copy them from machine to machine. Whoever reads the database can't open them, and after a week they are
+deleted. A machine that has copies already goes on with those. If the [master key comes from a
+KMS](#get-the-master-key-from-a-kms-an-hsm-or-a-vault) or [the TPM chip](#keep-the-master-key-in-the-tpm-chip), put the same one
+there first.
 
 ```sh
 iams instance list                          # which ones count, and which of them are there
@@ -448,8 +456,8 @@ iams instance remove iams_keeper_...        # the others stop believing it withi
 
 - **Give up a machine, or has somebody been on it?** `iams instance remove` at any other one. Whatever it has made counts
   for nothing from then on, and people who signed in there sign in again. It still knows the password of the database, so
-  change that. If somebody may have copied the `master.key`, too, see [if somebody had a whole
-  machine](#if-somebody-had-a-whole-machine): with the folder `signing`, they can make tokens that other applications
+  change that. If somebody may have copied the `master.key`, too, have [all instances stop trusting
+  it](RECOVERY.md#a-stolen-master-key): with the folder `signing`, they can make tokens that other applications
   believe, without asking IAMS.
 - **IAMS is running with several instances already?** Put `instances = true` into every configuration file, and restart each.
   Nothing changes yet. Then run `iams instance add` at one of them with the keys of all others. The list counts from the next

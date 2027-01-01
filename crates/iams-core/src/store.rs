@@ -166,6 +166,8 @@ pub const MESSAGES_KEPT_SECS: u64 = 12 * 60 * 60;
 pub const KEEPER_MESSAGES_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
 /// How long a key keeper that has shown itself is remembered.
 pub const KEEPERS_KEPT_SECS: u64 = 24 * 60 * 60;
+/// And letters to instances that have no keys yet, for this long.
+pub const LETTERS_KEPT_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// How many used refresh tokens of a family are kept. Older ones are recognised
 /// by their [mark](RefreshToken::mark).
@@ -428,6 +430,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn purge_expired(&self, now: u64) -> Result<usize, StoreError>;
     /// Cheap liveness check of the backend (for readiness probes).
     async fn ping(&self) -> Result<(), StoreError>;
+    /// Leave a letter from or to an instance that has no keys yet, and take those away that
+    /// are older than [`LETTERS_KEPT_SECS`]. An IAMS that is running has nothing to do with
+    /// them.
+    async fn send_letter(&self, _body: &str, _now: u64) -> Result<(), StoreError> {
+        Err(StoreError::Invalid("no letters go this way".into()))
+    }
+    /// The last letters that there are, `most` of them at most, the newest first.
+    async fn letters(&self, _most: u32) -> Result<Vec<String>, StoreError> {
+        Err(StoreError::Invalid("no letters go this way".into()))
+    }
     /// Where other instances are that use this store at the moment, as far as it knows.
     /// Only commands ask that.
     async fn others_here(&self) -> Result<Vec<String>, StoreError> {

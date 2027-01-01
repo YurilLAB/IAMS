@@ -92,7 +92,7 @@ inventory check requires explicit review when a dispatch name changes.
 | Command | KeeperKey QuorumKey LinkKey HashPassword NewClientSecret NewClientKey NewProvisioningToken | Offline generation alone creates no enrollment. Protect key usage, export and admission |
 | Command | QuorumJournal | Offline, and only while the voter is stopped. Its own key signs the new beginning, every vote that can still count stays, and whoever starts it has to keep the new checkpoint |
 | Command | DownloadBreachedPasswords ImportBreachedPasswords TestEmail Collector | Outbound actions, policy inputs and audit destinations |
-| Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack Administrators | Privileged writes and recovery, including changes accepted from the audit log |
+| Command | PrepareDatabase SignRecords EnableAccount LetIn TakeBack Administrators ReplaceMasterKey | Privileged writes and recovery, including changes accepted from the audit log |
 | Command | QuorumStatus CheckConfig CheckIsolation CheckHardware Attempt FindSecrets | Only fixed public status is exempt. Protect diagnostics that reveal configuration or records |
 | Command | Keys Decoy Audit Backup Operator Instance | Subcommands below |
 | OperatorCommand | NewKey Approve List Change | Human authorization, roster replacement and policy |

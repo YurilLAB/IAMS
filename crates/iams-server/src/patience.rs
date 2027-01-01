@@ -147,6 +147,14 @@ macro_rules! patient {
             async fn others_here(&self) -> Result<Vec<String>, StoreError> {
                 self.ask("others_here", self.0.store.others_here()).await
             }
+
+            async fn send_letter(&self, body: &str, now: u64) -> Result<(), StoreError> {
+                self.ask("send_letter", self.0.store.send_letter(body, now)).await
+            }
+
+            async fn letters(&self, most: u32) -> Result<Vec<String>, StoreError> {
+                self.ask("letters", self.0.store.letters(most)).await
+            }
         }
     };
 }

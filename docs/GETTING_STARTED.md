@@ -122,8 +122,9 @@ finds a database in use creates and signs nothing.
 
 Whoever gets hold of these copies and the password of the database could add an instance of their own. So
 have [operators](ADMINISTRATION.md#commands-that-need-the-approval-of-somebody-elsewhere) [approve each
-one](DEPLOYMENT.md#approve-each-new-instance): a new one then waits until they have, and one that you give up counts for nothing
-within seconds.
+one](DEPLOYMENT.md#approve-each-new-instance): a new one then starts with an empty data folder, waits until they have, and gets its
+keys with that. Nobody has to copy any. One that you give up counts for nothing within seconds, and if the master key was stolen,
+[one command](RECOVERY.md#a-stolen-master-key) makes it worthless everywhere.
 
 A load balancer in front of them should [ask each at `/readyz`](OUTAGES.md#several-instances) whether it can work, so that nobody
 notices when you update them one by one.

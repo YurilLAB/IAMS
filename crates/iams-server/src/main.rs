@@ -387,6 +387,51 @@ enum Command {
         #[arg(long)]
         while_others_run: bool,
     },
+    /// Somebody has a copy of the master key: go on with a new one here, and make every
+    /// instance stop trusting the old one. All others end, and wait until they are approved
+    /// again (iams instance add). Everything in the store is signed and sealed anew, and
+    /// everybody has to sign in again. Stop the server here first. If it is interrupted, run the
+    /// same command again. Run it at a machine that nobody else was in. If there is none, use
+    /// iams backup restore on a new one instead.
+    ReplaceMasterKey {
+        /// Configuration file.
+        #[arg(short, long, default_value = "iams.toml")]
+        config: PathBuf,
+        /// Since when somebody else may have been in, at any machine, such as
+        /// 2026-12-26T14:30:00+11:00. Accounts that were made or changed since are switched off,
+        /// such roles and applications left out, and passwords that were typed since don't
+        /// count any more.
+        #[arg(long, value_parser = parse_moment)]
+        intruder_since: Option<u64>,
+        /// Nobody was in, and only the key may have been seen by somebody.
+        #[arg(long, conflicts_with = "intruder_since")]
+        nobody_was_in: bool,
+        /// No password counts any more, no authenticator app and no recovery code. Passkeys
+        /// do; everybody else is to be invited.
+        #[arg(long)]
+        forget_passwords: bool,
+        /// Keep what is signed with the master key, although the log doesn't say that IAMS
+        /// has done that. Only if you know where all of it comes from.
+        #[arg(long)]
+        keep_unexplained: bool,
+        /// A copy of the audit log of another instance. Can be given several times.
+        #[arg(long, value_name = "FILE")]
+        log: Vec<PathBuf>,
+        /// Write the new master key to this file, and not into the data folder: for one that
+        /// comes from a TPM, a KMS or an HSM. You put it there.
+        #[arg(long)]
+        new_key_to: Option<PathBuf>,
+        /// What an operator has sent back, if the command asks for their approval. Can be
+        /// given more than once.
+        #[arg(long)]
+        approval: Vec<String>,
+        /// Do it, if there are no operators.
+        #[arg(long)]
+        accept: bool,
+        /// Don't wait until other instances have stopped using the database.
+        #[arg(long)]
+        while_others_run: bool,
+    },
     /// People whose approval it takes to use commands that give power away, on computers of
     /// their own.
     Operator {
@@ -1223,6 +1268,41 @@ fn run(cli: Cli, protection: Protection) -> Result<(), String> {
                 .block_on(takeback::run(&cfg, master_key, &wanted, &mut |line| {
                     show(&line);
                 }))
+        }
+        Command::ReplaceMasterKey {
+            config,
+            intruder_since,
+            nobody_was_in,
+            forget_passwords,
+            keep_unexplained,
+            log,
+            new_key_to,
+            approval,
+            accept,
+            while_others_run,
+        } => {
+            let cfg = load_for_data(&config)?;
+            let wanted = backup::Wanted {
+                how: How {
+                    intruder_since,
+                    new_master_key: Some(new_key_to.map_or(NewKey::InDataFolder, NewKey::To)),
+                    forget_passwords,
+                    operators_anew: false,
+                },
+                nobody_was_in,
+                keep_unexplained,
+                logs: log,
+                approvals: approval,
+                accept,
+                while_others_run,
+            };
+            let from = master_key(&cfg)?;
+            block_on(backup::replace_master_key(
+                &cfg,
+                from,
+                &wanted,
+                &mut |line| show(line.trim_end()),
+            ))
         }
         Command::Operator { command } => run_operator(command),
         Command::FindSecrets { paths } => find_secrets(&paths),

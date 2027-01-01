@@ -7,7 +7,11 @@
 //! that counts already, and all of them go by it within seconds (see [`crate::orders`]).
 //!
 //! The first instance of all is the first on the list. Every other one waits at its start,
-//! before it opens any keys or listens to anybody, until there is an order with its name.
+//! before it opens any keys or listens to anybody, until there is an order with its name. If
+//! nobody has copied the keys to its machine, it gets them then (see [`crate::letters`]).
+//!
+//! If the operators have replaced the master key (`iams replace-master-key`), an instance puts
+//! everything away that belongs to the old one, and waits like a new one.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -16,16 +20,18 @@ use std::time::{Duration, Instant};
 
 use iams_audit::Record;
 use iams_core::{Clock, Store, SystemClock};
-use iams_crypto::keeper::KeeperKey;
+use iams_crypto::keeper::{KeeperKey, KeeperSecret};
 use iams_oidc::authority::orders::{are_others, how_many_are_there, opened, sealed, who_is_there};
 use jiff::tz::TimeZone;
 
+use crate::backup::{MASTER_KEY, signing_keys};
 use crate::config::{Backend, Config};
 use crate::keystore::{self, MasterKeyFrom, Secrets};
+use crate::letters::{Asking, Keys, MOST_LETTERS};
 use crate::operators::{Gate, Operators, Standing};
-use crate::orders::{Left, Site};
+use crate::orders::{Left, Site, is_revoked};
 use crate::others::orders_in;
-use crate::{runtime, when};
+use crate::{put_away, runtime, when};
 
 /// How often a new instance looks whether it is approved.
 const LOOKS_EVERY: Duration = Duration::from_secs(5);
@@ -48,12 +54,16 @@ pub fn is_needed(cfg: &Config) -> bool {
 
 /// Who this instance is. It gets an identity if it has none.
 pub fn identity(cfg: &Config) -> Result<KeeperKey, String> {
+    Ok(own_secret(cfg)?.public())
+}
+
+fn own_secret(cfg: &Config) -> Result<KeeperSecret, String> {
     let secret = match keystore::keeper_key(&cfg.server) {
         Some(path) => keystore::keeper_identity(&path),
         None => keystore::own_identity(&cfg.server.data_dir, true)
             .map(|key| key.expect("it has just been made")),
     };
-    Ok(secret.map_err(|e| text(&e))?.public())
+    secret.map_err(|e| text(&e))
 }
 
 /// What this instance knows by itself. IAMS may be running here in the meantime.
@@ -75,7 +85,15 @@ impl Here {
                 let read = secrets
                     .audit_key
                     .with(|key| iams_audit::verify_jsonl(key, &path));
-                read.map_err(|e| format!("{}: {e}", path.display()))?.0
+                read.map_err(|e| {
+                    format!(
+                        "{}: {e}. If there is a new master key here, this log and everything else \
+                         in this folder belongs to the old one: move all of it somewhere else, and \
+                         start IAMS again. Then this is a new instance",
+                        path.display()
+                    )
+                })?
+                .0
             }
             false => Vec::new(),
         };
@@ -98,15 +116,19 @@ impl Here {
         store: &dyn Store,
         operators: &Operators,
     ) -> Result<Option<(Operators, String)>, String> {
-        let orders = orders_in(store).await.map_err(|e| text(&e))?;
-        let orders = opened(&self.secrets.seal, &orders);
-        let Site {
-            issuer,
-            installation,
-        } = &self.site;
-        let found = operators.follow(&orders, issuer, installation);
-        Ok(found.and_then(|(new, pass)| Some((new, pass.order()?))))
+        let orders = self.orders(store).await?;
+        Ok(newest(operators, &orders, &self.site))
     }
+
+    async fn orders(&self, store: &dyn Store) -> Result<Vec<String>, String> {
+        let orders = orders_in(store).await.map_err(|e| text(&e))?;
+        Ok(opened(&self.secrets.seal, &orders))
+    }
+}
+
+fn newest(operators: &Operators, orders: &[String], site: &Site) -> Option<(Operators, String)> {
+    let (new, pass) = operators.follow(orders, &site.issuer, &site.installation)?;
+    Some((new, pass.order()?))
 }
 
 /// What a start should do.
@@ -116,9 +138,14 @@ enum Next {
     Start(Option<Left>),
     /// The operators haven't approved this one.
     Wait,
+    /// The master key that is here doesn't count any more.
+    PutAway,
 }
 
 async fn look(cfg: &Config, here: &Here, store: &dyn Store) -> Result<Next, String> {
+    if is_revoked(&here.log) {
+        return Ok(Next::PutAway);
+    }
     let is_listed = |all: &Operators| all.keepers().contains(&here.me);
     // A new instance only has the settings to go by. Its own administrator has written them.
     let there = match (&here.operators, cfg.operators()) {
@@ -126,7 +153,13 @@ async fn look(cfg: &Config, here: &Here, store: &dyn Store) -> Result<Next, Stri
         (None, Some(configured)) => configured.beside(None),
         (None, None) => return Ok(Next::Start(None)),
     };
-    if let Some((new, order)) = here.newest(store, &there).await? {
+    let orders = here.orders(store).await?;
+    let site = &here.site;
+    let revoked = there.has_revoked(&orders, &site.issuer, &site.installation);
+    if revoked.is_some() {
+        return Ok(Next::PutAway);
+    }
+    if let Some((new, order)) = newest(&there, &orders, site) {
         return Ok(match is_listed(&new) {
             true => Next::Start(Some(Left::Order(order))),
             false => Next::Wait,
@@ -161,48 +194,171 @@ async fn look(cfg: &Config, here: &Here, store: &dyn Store) -> Result<Next, Stri
 /// yet. Leaves the order for the key keeper, which checks it again.
 pub async fn enter(cfg: &Config, from: &MasterKeyFrom) -> Result<(), String> {
     let data = &cfg.server.data_dir;
+    if put_away::is_half_done(data) {
+        // The start says what to do.
+        return Ok(());
+    }
     keystore::ensure_private_dir(data).map_err(|e| text(&e))?;
     let me = identity(cfg)?;
-    let (store, _) = runtime::open_to_serve(cfg, None)
-        .await
-        .map_err(|e| text(&e))?;
-    let leave = |left: Option<Left>| Left::leave(left.as_ref(), data).map_err(|e| text(&e));
+    let store = runtime::open_to_wait(cfg).await.map_err(|e| text(&e))?;
     let is_new = !runtime::audit_path(data).exists();
     let is_used = runtime::is_in_use(store.as_ref());
-    if is_new && !is_used.await.map_err(|e| text(&e))? {
+    let left = if is_new && !is_used.await.map_err(|e| text(&e))? {
         // The first one of all.
-        return leave(Some(Left::First));
+        Some(Left::First)
+    } else if has_keys(cfg, from)? {
+        wait_for_approval(cfg, from, store.as_ref(), &me).await?
+    } else {
+        Some(wait_for_keys(cfg, from, store.as_ref()).await?)
+    };
+    Left::leave(left.as_ref(), data).map_err(|e| text(&e))
+}
+
+/// Whether there is everything here that the instances have in common. Somebody may have
+/// copied it from another one.
+fn has_keys(cfg: &Config, from: &MasterKeyFrom) -> Result<bool, String> {
+    let data = &cfg.server.data_dir;
+    if runtime::audit_path(data).exists() {
+        return Ok(true);
     }
-    let here = Here::read(cfg, from).map_err(|e| match is_new {
-        true => format!(
-            "other instances use this database, so this one needs the same keys: copies of \
-             master.key and the folder signing. {e}"
-        ),
-        false => e,
-    })?;
-    let mut said = None::<Instant>;
+    let has_master = match from {
+        MasterKeyFrom::Folder => data.join(MASTER_KEY).exists(),
+        // It may be there, or the old one.
+        _ => true,
+    };
+    let has_signing = data.join("signing").exists() && !signing_keys(data)?.is_empty();
+    Ok(has_master && has_signing)
+}
+
+/// What to say while an instance waits, now and then.
+#[derive(Default)]
+struct Says(Option<Instant>);
+
+impl Says {
+    fn now(&mut self) -> bool {
+        let is_time = self.0.is_none_or(|at| at.elapsed() >= SAYS_EVERY);
+        if is_time {
+            self.0 = Some(Instant::now());
+        }
+        is_time
+    }
+}
+
+async fn wait_for_approval(
+    cfg: &Config,
+    from: &MasterKeyFrom,
+    store: &dyn Store,
+    me: &KeeperKey,
+) -> Result<Option<Left>, String> {
+    let here = Here::read(cfg, from)?;
+    let mut says = Says::default();
     loop {
-        match look(cfg, &here, store.as_ref()).await {
+        match look(cfg, &here, store).await {
             Ok(Next::Start(left)) => {
-                if said.is_some() {
+                if says.0.is_some() {
                     tracing::info!("the operators have approved this instance");
                 }
-                return leave(left);
+                return Ok(left);
             }
-            Ok(Next::Wait) => {
-                if said.is_none_or(|at| at.elapsed() >= SAYS_EVERY) {
-                    tracing::warn!(
-                        "waiting for the operators to approve this instance. At one that they \
-                         have approved, run `iams instance add {me}`. Then IAMS goes on here by \
-                         itself"
-                    );
-                    said = Some(Instant::now());
-                }
+            Ok(Next::PutAway) => {
+                let (data, name) = (&cfg.server.data_dir, put_away::name(SystemClock.now()));
+                // Nobody can do anything with it any more, here or elsewhere.
+                drop(here);
+                let to = put_away::put_away(data, &name)?;
+                tracing::warn!(
+                    "the operators have replaced the master key. Everything that belongs to the \
+                     old one is in {} now, also the audit log. This instance has to be approved \
+                     again, like a new one",
+                    to.display()
+                );
+                return wait_for_keys(cfg, from, store).await.map(Some);
             }
+            Ok(Next::Wait) if says.now() => {
+                tracing::warn!(
+                    "waiting for the operators to approve this instance. At one that they have \
+                     approved, run `iams instance add {me}`. Then IAMS goes on here by itself"
+                );
+            }
+            Ok(Next::Wait) => {}
             Err(e) => tracing::warn!("cannot look for orders of the operators: {e}"),
         }
         tokio::time::sleep(LOOKS_EVERY).await;
     }
+}
+
+/// The same for one that has no keys yet. It asks for them, and gets them from wherever
+/// somebody adds it.
+async fn wait_for_keys(
+    cfg: &Config,
+    from: &MasterKeyFrom,
+    store: &dyn Store,
+) -> Result<Left, String> {
+    let data = &cfg.server.data_dir;
+    let me = own_secret(cfg)?;
+    let asking = Asking::new(data)?;
+    let mut says = Says::default();
+    loop {
+        match hear(cfg, &asking, &me, store).await {
+            Ok(Some((keys, order))) => {
+                keys.keep(data, from)?;
+                asking.is_done()?;
+                tracing::info!("the operators have approved this instance, and it has the keys");
+                return Ok(Left::Order(order));
+            }
+            Ok(None) if says.now() => {
+                let me = me.public();
+                tracing::warn!(
+                    "waiting for the operators to approve this instance, which has no keys yet. At \
+                     one that they have approved, run `iams instance add {me}`. Then this one gets \
+                     the keys, and goes on by itself"
+                );
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("cannot ask for the keys: {e}"),
+        }
+        tokio::time::sleep(LOOKS_EVERY).await;
+    }
+}
+
+/// Ask for the keys, unless that was done already. What has come, if the operators have said
+/// that this one is an instance, with that master key and no other.
+async fn hear(
+    cfg: &Config,
+    asking: &Asking,
+    me: &KeeperSecret,
+    store: &dyn Store,
+) -> Result<Option<(Keys, String)>, String> {
+    let (issuer, now) = (&cfg.server.issuer, SystemClock.now());
+    let letters = store.letters(MOST_LETTERS).await.map_err(|e| text(&e))?;
+    if let Some(letter) = asking.letter(&letters, issuer, me, now) {
+        let sent = store.send_letter(&letter, now).await;
+        sent.map_err(|e| text(&e))?;
+    }
+    let operators = cfg
+        .operators()
+        .ok_or("there are no operators")?
+        .beside(None);
+    let answers = asking.answers(&letters);
+    if answers.is_empty() {
+        return Ok(None);
+    }
+    let sealed = orders_in(store).await.map_err(|e| text(&e))?;
+    for keys in answers {
+        let secrets = keys.secrets()?;
+        let orders = opened(&secrets.seal, &sealed);
+        let site = Site {
+            issuer: issuer.clone(),
+            installation: secrets.installation(),
+        };
+        let revoked = operators.has_revoked(&orders, issuer, &site.installation);
+        if revoked.is_none()
+            && let Some((new, order)) = newest(&operators, &orders, &site)
+            && new.keepers().contains(&me.public())
+        {
+            return Ok(Some((keys, order)));
+        }
+    }
+    Ok(None)
 }
 
 /// Have another process do that, which ends with everything that it knows: this one goes on as
@@ -218,7 +374,7 @@ pub fn wait(config: &Path) -> Result<(), String> {
     let ended = command.arg("enter").arg("--config").arg(config).status();
     match ended.map_err(|e| text(&e))?.success() {
         true => Ok(()),
-        false => Err("this instance can't start without its approval, see above".into()),
+        false => Err("this instance can't start yet, see above".into()),
     }
 }
 
@@ -264,6 +420,20 @@ async fn current(here: &Here, store: &dyn Store) -> Result<Operators, String> {
     Ok(now)
 }
 
+/// Fails if the operators haven't approved this very instance, or not any more.
+pub(crate) async fn counts(
+    cfg: &Config,
+    from: &MasterKeyFrom,
+    store: &dyn Store,
+) -> Result<(), String> {
+    let here = Here::read(cfg, from)?;
+    match here.operators {
+        Some(_) => current(&here, store).await.map(drop),
+        // Nobody could have.
+        None => Ok(()),
+    }
+}
+
 async fn open(cfg: &Config) -> Result<std::sync::Arc<dyn Store>, String> {
     if cfg.storage.backend != Backend::Postgres || !is_needed(cfg) {
         return Err(
@@ -299,7 +469,11 @@ pub async fn change(
     }
     list.extend(change.add.iter().cloned());
     if list == *before.keepers() {
-        return Err("these are instances already, so nothing was changed".into());
+        // The answer may have got lost, or it has come too late.
+        return match answer(&here, cfg, from, store.as_ref(), change, say).await? {
+            0 => Err("these are instances already, so nothing was changed".into()),
+            _ => Ok(()),
+        };
     }
     let Site { installation, .. } = &here.site;
     if is_first {
@@ -338,6 +512,7 @@ pub async fn change(
         new.order().number,
         new.keepers().len()
     ));
+    answer(&here, cfg, from, store.as_ref(), change, say).await?;
     if is_first {
         say(
             "The list counts from the next start of each instance on. Start all of them again, soon \
@@ -350,12 +525,40 @@ pub async fn change(
     if !change.remove.is_empty() {
         say(
             "Whoever has the machine of an instance that was removed still has the master key and \
-             the password of the database. Change that password. If it was taken over, all others \
-             need a new master key, too: see \"After a break-in\" in docs/RECOVERY.md"
+             the password of the database. Change that password. If it was taken over, have all \
+             others stop trusting that key, too: see \"A stolen master key\" in docs/RECOVERY.md"
                 .into(),
         );
     }
     confirm(&here, store.as_ref(), &new, say).await
+}
+
+/// Those that were added and have no keys yet get them. They were approved as what they are, so
+/// nobody else can open what they get. Says how many that were.
+async fn answer(
+    here: &Here,
+    cfg: &Config,
+    from: &MasterKeyFrom,
+    store: &dyn Store,
+    change: &Change,
+    say: &mut dyn FnMut(String),
+) -> Result<usize, String> {
+    let letters = store.letters(MOST_LETTERS).await.map_err(|e| text(&e))?;
+    let (keys, now) = (Keys::read(&cfg.server.data_dir, from)?, SystemClock.now());
+    let mut count = 0;
+    for key in &change.add {
+        if let Some(letter) = keys.answer(&letters, &here.site.issuer, key, now) {
+            store
+                .send_letter(&letter, now)
+                .await
+                .map_err(|e| text(&e))?;
+            say(format!(
+                "{key} has asked for the keys, and gets them, locked for that instance"
+            ));
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn expected(before: &Operators, change: &Change, me: &KeeperKey) -> BTreeSet<KeeperKey> {
@@ -460,4 +663,184 @@ pub async fn list(cfg: &Config, from: &MasterKeyFrom) -> Result<String, String> 
         let _ = write!(says, "\nThis one isn't among them: {}", here.me);
     }
     Ok(says)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use iams_core::memory::MemoryStore;
+    use iams_crypto::operator::OperatorSecret;
+    use iams_oidc::defence::MASTER_KEY_REVOKED;
+
+    use super::*;
+    use crate::operators::{Act, OrderId, Pass, approve};
+
+    const ISSUER: &str = "https://id.example.com";
+
+    struct Waiting {
+        store: MemoryStore,
+        cfg: Config,
+        operator: OperatorSecret,
+        me: KeeperSecret,
+        asking: Asking,
+        folder: tempfile::TempDir,
+    }
+
+    /// An installation that somebody has.
+    struct Other {
+        keys: Keys,
+        secrets: Secrets,
+    }
+
+    impl Waiting {
+        fn new() -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let operator = OperatorSecret::generate();
+            let data = folder.path().join("data");
+            keystore::ensure_private_dir(&data).unwrap();
+            let cfg = Config::parse(&format!(
+                "[server]\nissuer = '{ISSUER}'\ndata_dir = {data:?}\n[storage]\nbackend = \
+                 'postgres'\n[operators]\nkeys = ['{}']\ninstances = true\n",
+                operator.public()
+            ));
+            Self {
+                store: MemoryStore::new(),
+                cfg: cfg.unwrap(),
+                operator,
+                me: KeeperSecret::generate(),
+                asking: Asking::new(&data).unwrap(),
+                folder,
+            }
+        }
+
+        fn other(&self, name: &str) -> Other {
+            let (data, from) = (self.folder.path().join(name), MasterKeyFrom::Folder);
+            let secrets = keystore::load_secrets(&data, &from).unwrap();
+            keystore::ensure_private_dir(&data.join("signing")).unwrap();
+            fs::write(data.join("signing/one.json"), "sealed").unwrap();
+            Other {
+                keys: Keys::read(&data, &from).unwrap(),
+                secrets,
+            }
+        }
+
+        /// What this one hears now: for which installation it would get the keys.
+        async fn hears(&self) -> Option<String> {
+            let heard = hear(&self.cfg, &self.asking, &self.me, &self.store).await;
+            let (keys, _) = heard.unwrap()?;
+            Some(keys.secrets().unwrap().installation())
+        }
+
+        async fn answers(&self, by: &Other) {
+            let letters = self.store.letters(MOST_LETTERS).await.unwrap();
+            let now = SystemClock.now();
+            let answer = by.keys.answer(&letters, ISSUER, &self.me.public(), now);
+            self.store.send_letter(&answer.unwrap(), now).await.unwrap();
+        }
+
+        /// The approval of this operator for that.
+        fn pass(act: &Act, of: &Operators, by: &OperatorSecret) -> Pass {
+            let (audit, now) = (audit_with(of), SystemClock.now());
+            let gate = Gate::new(&audit, ISSUER);
+            let asked = gate.pass(act.clone(), &[], now).unwrap_err();
+            let request = asked
+                .split_whitespace()
+                .find(|w| w.starts_with("iams_request_"));
+            let approval = approve(request.unwrap(), by, now).unwrap();
+            gate.pass(act.clone(), &[approval], now).unwrap()
+        }
+
+        async fn order(&self, at: &Other, pass: &Pass) {
+            let order = sealed(&at.secrets.seal, &pass.order().unwrap());
+            self.store.give_order(&order, 1).await.unwrap();
+        }
+
+        /// This operator says that there is this instance besides the first one.
+        async fn adds(&self, at: &Other, key: &KeeperSecret, by: &OperatorSecret, number: u64) {
+            let first = KeeperSecret::generate().public();
+            let before = Operators::new([by.public()].into(), 1).unwrap();
+            let id = OrderId {
+                number: number - 1,
+                ..OrderId::default()
+            };
+            let before = before.with_instances([first.clone()].into(), id);
+            let list = [first, key.public()].into();
+            let act = before.act_on_instances(list, &at.secrets.installation());
+            self.order(at, &Self::pass(&act.unwrap(), &before, by))
+                .await;
+        }
+    }
+
+    fn audit_with(operators: &Operators) -> Vec<Record> {
+        let sink = std::sync::Arc::new(iams_audit::MemorySink::default());
+        let audit = iams_audit::AuditLog::new([7; 32], Box::new(sink.clone()), None);
+        let wanted = (Some(operators), "one");
+        crate::operators::at_start(&audit, &mut vec![], wanted, 1).unwrap();
+        sink.records()
+    }
+
+    /// Nobody who only has the store may make it forget that, for example with an old copy of it.
+    #[tokio::test]
+    async fn what_was_replaced_never_starts_again() {
+        let waiting = Waiting::new();
+        let (by, me) = (waiting.operator.public(), waiting.me.public());
+        let operators = Operators::new([by].into(), 1).unwrap();
+        let operators = operators.with_instances([me.clone()].into(), OrderId::default());
+        let secrets = waiting.other("here").secrets;
+        let mut here = Here {
+            log: audit_with(&operators),
+            operators: Some(operators),
+            site: Site {
+                issuer: ISSUER.into(),
+                installation: secrets.installation(),
+            },
+            me,
+            secrets,
+        };
+        let next = look(&waiting.cfg, &here, &waiting.store).await;
+        assert_eq!(next, Ok(Next::Start(None)));
+        let mut revoked = here.log.last().unwrap().clone();
+        revoked.action = MASTER_KEY_REVOKED.into();
+        here.log.push(revoked);
+        let next = look(&waiting.cfg, &here, &waiting.store).await;
+        assert_eq!(next, Ok(Next::PutAway));
+    }
+
+    /// Whoever can write to the store would like to give it a master key of their own, and
+    /// whoever has stolen the one that there was would like to have it back in use.
+    #[tokio::test]
+    async fn a_new_instance_takes_only_the_keys_that_the_operators_have_approved_it_for() {
+        let new = Waiting::new();
+        let (real, thiefs) = (new.other("real"), new.other("thiefs"));
+        // It asks once.
+        assert_eq!((new.hears().await, new.hears().await), (None, None));
+        assert_eq!(new.store.letters(9).await.unwrap().len(), 1);
+
+        // Nobody has approved these, or only the thief.
+        new.answers(&thiefs).await;
+        assert_eq!(new.hears().await, None);
+        let eve = OperatorSecret::generate();
+        new.adds(&thiefs, &new.me, &eve, 1).await;
+        assert_eq!(new.hears().await, None);
+        // The right keys, and an approval for another one.
+        new.answers(&real).await;
+        assert_eq!(new.hears().await, None);
+        let somebody = KeeperSecret::generate();
+        new.adds(&real, &somebody, &new.operator, 1).await;
+        assert_eq!(new.hears().await, None);
+
+        new.adds(&real, &new.me, &new.operator, 2).await;
+        assert_eq!(new.hears().await, Some(real.secrets.installation()));
+        // It doesn't matter who was faster.
+        new.answers(&thiefs).await;
+        assert_eq!(new.hears().await, Some(real.secrets.installation()));
+
+        // By now, that key is worth nothing any more.
+        let people = Operators::new([new.operator.public()].into(), 1).unwrap();
+        let act = Act::of_new_key(&real.secrets.installation(), "the new one", None);
+        new.order(&real, &Waiting::pass(&act, &people, &new.operator))
+            .await;
+        assert_eq!(new.hears().await, None);
+    }
 }

@@ -44,8 +44,8 @@ use iams_oidc::authority::appointed::{
 };
 use iams_oidc::authority::compared::RECORDS_SIGNED;
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, APPROVED, BACKUP_RESTORED, LET_IN, NOT_APPROVED, OPERATORS_DIFFER,
-    OPERATORS_SET, SETTINGS_CHANGED, TAKEN_BACK,
+    ACCOUNT_ENABLED, APPROVED, BACKUP_RESTORED, LET_IN, MASTER_KEY_REVOKED, NOT_APPROVED,
+    OPERATORS_DIFFER, OPERATORS_SET, SETTINGS_CHANGED, TAKEN_BACK,
 };
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -81,6 +81,8 @@ const ORDER: &str = "order";
 const BEFORE: &str = "before";
 /// In both: for which master key. No other installation has it.
 const INSTALLATION: &str = "installation";
+/// The one that there is with a new master key.
+const NEW_INSTALLATION: &str = "new_installation";
 /// They are gone.
 pub const WAYS_IN_TAKEN: &str = "taken away";
 /// Other instances that haven't been there for so long are gone.
@@ -463,24 +465,29 @@ impl Operators {
         installation: &str,
     ) -> Option<(Self, Pass)> {
         let orders = orders.iter().filter_map(|order| {
-            let Order {
-                request: text,
-                signatures,
-            } = serde_json::from_str(order).ok()?;
-            let request = Request::read(&text).ok()?;
+            let (request, given) = Given::read(order)?;
             let is_here = request.issuer == issuer
                 && request.act.about.get(INSTALLATION).map(String::as_str) == Some(installation);
-            let new = self.after(&request, id_of(&text)).filter(|_| is_here)?;
-            let all = signatures.iter().map(String::as_str);
-            self.have_approved(&text, all).ok()?;
-            let given = Given {
-                request: text,
-                signatures,
-                command: Command::Instances,
-            };
+            let id = id_of(&given.request);
+            let new = self.after(&request, id).filter(|_| is_here)?;
+            let all = given.signatures.iter().map(String::as_str);
+            self.have_approved(&given.request, all).ok()?;
             Some((new, Pass(Some(given))))
         });
         orders.max_by(|(a, _), (b, _)| a.order.cmp(&b.order))
+    }
+
+    /// The order to stop trusting the master key of this installation, if they have given
+    /// one. It counts whenever that was, and whatever they have said before or after that:
+    /// nobody can make up for a key that somebody else has.
+    pub fn has_revoked(&self, orders: &[String], issuer: &str, installation: &str) -> Option<Pass> {
+        orders.iter().find_map(|order| {
+            let (request, given) = Given::read(order)?;
+            let is_here = request.issuer == issuer && request.act.revokes(installation);
+            let all = given.signatures.iter().map(String::as_str);
+            (is_here && self.have_approved(&given.request, all).is_ok())
+                .then_some(Pass(Some(given)))
+        })
     }
 
     /// Record that there are these instances from now on, as the operators have said.
@@ -606,6 +613,8 @@ pub enum Command {
     Operators,
     /// `iams instance add` and `iams instance remove`. Goes for every instance.
     Instances,
+    /// `iams replace-master-key`. This one as well.
+    MasterKey,
 }
 
 impl Command {
@@ -616,6 +625,7 @@ impl Command {
             TAKEN_BACK => Self::TakeBack,
             RECORDS_SIGNED => Self::SignRecords,
             ACCOUNT_ENABLED => Self::EnableAccount,
+            MASTER_KEY_REVOKED => Self::MasterKey,
             _ => return None,
         })
     }
@@ -629,6 +639,7 @@ impl Command {
             Self::EnableAccount => "iams enable-account",
             Self::Operators => "iams operator change",
             Self::Instances => "iams instance",
+            Self::MasterKey => "iams replace-master-key",
         }
     }
 }
@@ -654,6 +665,23 @@ impl Act {
     pub fn about(mut self, name: &str, value: impl ToString) -> Self {
         self.about.insert(name.into(), value.to_string());
         self
+    }
+
+    /// That the master key of this installation doesn't count any more, and this is the one
+    /// that there is from then on. `here` is the instance that goes on with it.
+    pub fn of_new_key(installation: &str, new: &str, here: Option<&KeeperKey>) -> Self {
+        let act = Self::new(Command::MasterKey)
+            .about(INSTALLATION, installation)
+            .about(NEW_INSTALLATION, new);
+        match here {
+            Some(key) => act.about("instance", key),
+            None => act,
+        }
+    }
+
+    fn revokes(&self, installation: &str) -> bool {
+        self.command == Command::MasterKey
+            && self.about.get(INSTALLATION).map(String::as_str) == Some(installation)
     }
 
     /// The same for a list. If it is too long to show, whoever approves it sees the
@@ -736,6 +764,12 @@ impl Request {
             && Operators::read(&request.act.about).is_none_or(|new| new.keepers.is_empty())
         {
             return Err("the request names no valid instances".into());
+        } else if request.act.command == Command::MasterKey
+            && [INSTALLATION, NEW_INSTALLATION]
+                .iter()
+                .any(|name| !request.act.about.contains_key(*name))
+        {
+            return Err("the request doesn't say which master key it is about".into());
         } else if request.previous_keepers.is_some() || request.previous_administrators.is_some() {
             return Err("this command can't change key keepers or administrators".into());
         }
@@ -841,11 +875,10 @@ impl Standing {
                     let fits = match r.act.command {
                         // It may have been given at another instance, and long ago.
                         Command::Instances => {
-                            let its = r.act.about.get(INSTALLATION);
-                            let here = all.installation.as_ref().or(its);
-                            let is_here = its.is_some() && its == here;
-                            is_here && operators.after(r, id_of(text)).is_some()
+                            is_here(&r.act, all.installation.as_ref())
+                                && operators.after(r, id_of(text)).is_some()
                         }
+                        Command::MasterKey => is_here(&r.act, all.installation.as_ref()),
                         _ => {
                             Some(&r.log) == name.as_ref()
                                 && operators.previous_keepers(&r.act) == r.previous_keepers
@@ -946,6 +979,12 @@ impl Standing {
         }
         Some(says)
     }
+}
+
+/// Whether this is about the installation of the log that it is in, if that says which it is.
+fn is_here(act: &Act, here: Option<&String>) -> bool {
+    let its = act.about.get(INSTALLATION);
+    its.is_some() && its == here.or(its)
 }
 
 /// With the recovery key, others can be named, but only then: right after restoring a
@@ -1124,6 +1163,25 @@ impl Gate {
     }
 }
 
+impl Gate {
+    /// The same for a command that goes on where it was interrupted, with the approval that
+    /// it has put aside. By now, that is used and may be more than a day old.
+    pub fn again(&self, act: &Act, order: &str) -> Result<Pass, String> {
+        let broken = || "this isn't the approval that the operators have given".to_string();
+        let operators = self.operators.as_ref().ok_or_else(broken)?;
+        let (request, given) = Given::read(order).ok_or_else(broken)?;
+        let all = given.signatures.iter().map(String::as_str);
+        operators.have_approved(&given.request, all)?;
+        if request.log != self.log || request.issuer != self.issuer {
+            return Err(broken());
+        }
+        match request.act == *act {
+            true => Ok(Pass(Some(given))),
+            false => Err(differs(&request.act, act)),
+        }
+    }
+}
+
 /// What is not as they have approved it.
 fn differs(approved: &Act, now: &Act) -> String {
     let again = "Run the command without --approval, and ask them again";
@@ -1143,7 +1201,29 @@ fn differs(approved: &Act, now: &Act) -> String {
     )
 }
 
+impl Given {
+    /// From an order in the store. Nobody has checked the signatures yet.
+    fn read(order: &str) -> Option<(Request, Self)> {
+        let Order {
+            request: text,
+            signatures,
+        } = serde_json::from_str(order).ok()?;
+        let request = Request::read(&text).ok()?;
+        let given = Self {
+            request: text,
+            signatures,
+            command: request.act.command,
+        };
+        Some((request, given))
+    }
+}
+
 impl Pass {
+    /// There are no operators, so nobody has to approve anything.
+    pub(crate) fn nobody() -> Self {
+        Self(None)
+    }
+
     /// For the store, so that every instance hears of it. Nothing if nobody had to approve
     /// it.
     pub fn order(&self) -> Option<String> {
@@ -1185,6 +1265,11 @@ impl Pass {
             None => event,
         }
     }
+}
+
+/// The operators go on with a new master key, and with it a new log.
+pub fn set_by_new_key(operators: &Operators, pass: &Pass) -> Event {
+    pass.mark(operators.event(BY_OPERATORS))
 }
 
 /// Whoever restores a backup has the recovery key, and says whose approval counts from
@@ -1395,6 +1480,47 @@ pub fn describe(request: &str, now: u64, zone: &TimeZone) -> Result<String, Stri
                 "As before, going by what that machine says:",
                 new.keepers.intersection(&before).collect(),
             );
+        }
+        Command::MasterKey => {
+            let _ = writeln!(
+                says,
+                "  EVERY INSTANCE STOPS TRUSTING THE MASTER KEY that there is, and ends within \
+                 seconds: whoever has a copy of it can do nothing with it any more. Everybody is \
+                 signed out.\n  IAMS goes on with a new one, at this machine only. All others wait \
+                 until you approve them again, one by one, and get the new key then.\n  Fingerprint \
+                 of the new one: {}",
+                plain(about(NEW_INSTALLATION))
+            );
+            if let Ok(since) = about("since").parse() {
+                let _ = writeln!(
+                    says,
+                    "  Somebody else may have been in since {}. Accounts that were made or changed \
+                     since are switched off until somebody has looked at them, and such roles and \
+                     applications are left out. Passwords that were typed since don't count any \
+                     more.",
+                    when::describe(since, zone)
+                );
+            } else {
+                let _ = writeln!(
+                    says,
+                    "  Nobody was in the machines, going by whoever has run the command. So \
+                     accounts, roles and applications stay as they are."
+                );
+            }
+            if about("passwords") == "forgotten" {
+                let _ = writeln!(
+                    says,
+                    "  No password counts any more, and no app. Passkeys do. Everybody else needs \
+                     an invitation."
+                );
+            }
+            if about("unexplained") == "kept" {
+                let _ = writeln!(
+                    says,
+                    "  What is signed with the old key KEEPS COUNTING, also if nothing shows that \
+                     IAMS has signed it. Somebody with a copy of the key could have made that."
+                );
+            }
         }
         Command::Operators => {
             let new = Operators::read(&request.act.about);
@@ -2584,6 +2710,154 @@ mod tests {
         let pass = site.gate();
         let pass = pass.pass(act.clone(), &signed(&site.ask(&act), &[&ann, &ben]), NOW);
         assert!(pass.unwrap().order().is_none_or(|order| !follows(order)));
+    }
+
+    #[test]
+    fn an_order_to_stop_trusting_a_master_key_counts_for_that_one_everywhere() {
+        let (ann, ben, eve) = (key(), key(), key());
+        let (one, two) = (keeper(), keeper());
+        let people = of(&[&ann, &ben], 2);
+        let now = people
+            .clone()
+            .with_instances(keepers([&one, &two]), OrderId::default());
+        let (here, other) = (Site::with(&now), Site::with(&now));
+        let act = Act::of_new_key(HERE, "the new one", Some(&one));
+        let pass = here.go(&act, &[&ann, &ben]).unwrap();
+        let orders = [pass.order().unwrap()];
+        for who in [&now, &people] {
+            let heard = who.has_revoked(&orders, ISSUER, HERE).unwrap();
+            assert_eq!(heard.order().as_ref(), Some(&orders[0]));
+            // The new one goes on, and so does everybody else.
+            assert!(who.has_revoked(&orders, ISSUER, "the new one").is_none());
+            let elsewhere = who.has_revoked(&orders, "https://evil.example", HERE);
+            assert!(elsewhere.is_none());
+            assert!(who.follow(&orders, ISSUER, HERE).is_none());
+        }
+        // Nobody can take it back, and none of these is one.
+        let list = order(&here, &now, keepers([&one]), &[&ann, &ben]);
+        let both = [orders[0].clone(), list.clone()];
+        assert!(now.has_revoked(&both, ISSUER, HERE).is_some());
+        assert!(now.has_revoked(&[list], ISSUER, HERE).is_none());
+
+        let Order {
+            request,
+            signatures,
+        } = serde_json::from_str(&orders[0]).unwrap();
+        let counts = |request: &str, signatures: &[String]| {
+            let order = Order {
+                request: request.into(),
+                signatures: signatures.to_vec(),
+            };
+            let orders = [serde_json::to_string(&order).unwrap()];
+            now.has_revoked(&orders, ISSUER, HERE).is_some()
+        };
+        assert!(counts(&request, &signatures));
+        assert!(!counts(&request, &signatures[..1]));
+        assert!(!counts(
+            &request,
+            &[signatures[0].clone(), signatures[0].clone()]
+        ));
+        let by_eve = eve.sign_by_name(request.as_bytes());
+        assert!(!counts(&request, &[signatures[0].clone(), by_eve]));
+        // They have said that about another installation.
+        let mut changed = Request::read(&request).unwrap();
+        changed.act = Act::of_new_key("another", "the new one", None);
+        let theirs = signed(&changed.text(), &[&ann, &ben]);
+        assert!(!counts(&changed.text(), &signatures));
+        assert!(!counts(&changed.text(), &theirs));
+
+        // Each instance has it on record, and whoever looks at a log finds who it was.
+        other.did(MASTER_KEY_REVOKED, "", Some(&pass));
+        assert_eq!(other.unapproved().len(), 1, "the approval isn't there yet");
+        let other = Site::with(&now);
+        for site in [&here, &other] {
+            if let Some(event) = pass
+                .event()
+                .filter(|_| std::ptr::eq(site, &raw const other))
+            {
+                site.audit.record(NOW, event).unwrap();
+            }
+            site.did(MASTER_KEY_REVOKED, "", Some(&pass));
+            assert_eq!(site.unapproved(), []);
+        }
+        here.did(MASTER_KEY_REVOKED, "", None);
+        let [(command, _)] = &here.unapproved()[..] else {
+            panic!("{:?}", here.unapproved());
+        };
+        assert_eq!(*command, Command::MasterKey);
+    }
+
+    /// The machine may stop while the key is being replaced, and be there again two days later.
+    #[test]
+    fn a_command_goes_on_with_the_approval_that_it_had() {
+        let (ann, ben, eve) = (key(), key(), key());
+        let site = Site::with(&of(&[&ann, &ben], 2));
+        let act = Act::of_new_key(HERE, "the new one", None).about("unexplained", "no");
+        let order = site.go(&act, &[&ann, &ben]).unwrap().order().unwrap();
+        let again = |site: &Site, act: &Act, order: &str| {
+            let pass = site.gate().again(act, order);
+            pass.map(|pass| pass.order())
+        };
+        assert_eq!(again(&site, &act, &order), Ok(Some(order.clone())));
+        // Not with anything else.
+        for (name, value) in [
+            (NEW_INSTALLATION, "mine"),
+            (INSTALLATION, "another"),
+            ("unexplained", "kept"),
+        ] {
+            let other = act.clone().about(name, value);
+            assert!(again(&site, &other, &order).is_err(), "{name}");
+        }
+        // Not elsewhere, and not because somebody says so.
+        let other = Site::with(&of(&[&ann, &ben], 2));
+        assert!(again(&other, &act, &order).is_err());
+        assert!(again(&Site::new(), &act, &order).is_err());
+        let Order {
+            request,
+            signatures,
+        } = serde_json::from_str(&order).unwrap();
+        for signatures in [
+            vec![],
+            vec![signatures[0].clone()],
+            vec![signatures[0].clone(), eve.sign_by_name(request.as_bytes())],
+        ] {
+            let order = Order {
+                request: request.clone(),
+                signatures,
+            };
+            let order = serde_json::to_string(&order).unwrap();
+            assert!(again(&site, &act, &order).is_err());
+        }
+        assert!(again(&site, &act, "").is_err());
+    }
+
+    #[test]
+    fn operators_read_what_a_new_master_key_means() {
+        let site = Site::with(&of(&[&key()], 1));
+        let says = |act: Act| describe(&site.ask(&act), NOW, &TimeZone::UTC);
+        let act = Act::of_new_key(HERE, "the new one", None);
+        let said = says(act.clone()).unwrap();
+        for what in ["EVERY INSTANCE STOPS", "the new one", "Nobody was in"] {
+            assert!(said.contains(what), "{what}: {said}");
+        }
+        for what in ["No password", "KEEPS COUNTING", "switched off"] {
+            assert!(!said.contains(what), "{what}: {said}");
+        }
+        let said = says(
+            act.about("since", NOW - DAY)
+                .about("passwords", "forgotten")
+                .about("unexplained", "kept"),
+        )
+        .unwrap();
+        for what in ["in since", "switched off", "No password", "KEEPS COUNTING"] {
+            assert!(said.contains(what), "{what}: {said}");
+        }
+        assert!(!said.contains("Nobody was in"), "{said}");
+        // Nobody can approve it without reading which one it is about.
+        for name in [INSTALLATION, NEW_INSTALLATION] {
+            let half = Act::new(Command::MasterKey).about(name, "x");
+            assert!(says(half).is_err());
+        }
     }
 
     /// Whoever has the keys can write this into a log of their own, and hand over that one.

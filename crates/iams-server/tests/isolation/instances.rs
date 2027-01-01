@@ -164,6 +164,11 @@ fn a_new_instance_waits_for_an_operator_and_a_removed_one_ends() {
     // With an old order, it stays out.
     let (ok, said) = two.run(&["instance", "list"]);
     assert!(ok && said.contains("This one isn't among them"), "{said}");
+    // And it can't end the others either.
+    let (ok, said) = two.run(&["replace-master-key", "--nobody-was-in"]);
+    let refused = "the operators haven't approved this instance";
+    assert!(!ok && said.contains(refused), "{said}");
+    assert!(!said.contains("iams_request_"), "{said}");
     first.stop();
 
     // The list is on record.
@@ -232,6 +237,17 @@ fn instances_that_are_there_already_go_on_with_a_list_after_their_next_start() {
         assert_eq!(site.count("system.operators_set", "success"), 2);
         assert_eq!(site.count("system.keeper_alarm", "denied"), 0);
     }
+    // One that was off when it was given up has to ask the others whether it still counts.
+    let first = one.start();
+    let (ok, said) = all.say(&one, "remove", &[&key_of(&two)]);
+    assert!(ok, "{said}");
+    first.stop();
+    let (ok, said) = two.run(&["replace-master-key", "--nobody-was-in"]);
+    assert!(
+        !ok && said.contains("haven't approved this instance itself"),
+        "{said}"
+    );
+    assert!(!said.contains("iams_request_"), "{said}");
     all.end();
 }
 
@@ -352,5 +368,170 @@ fn after_a_backup_was_restored_only_the_new_machine_is_an_instance() {
     assert!(ok && !said.contains("without the operators"), "{said}");
     all.end();
     all.schema = schema;
+    all.end();
+}
+
+/// A machine with its settings and the password of the database, and nothing else.
+fn empty_one(one: &Site, sections: &str) -> Site {
+    let mut new = Site::new("trusted_proxies = [\"127.0.0.1\"]", sections);
+    new.in_front = Some(one.port);
+    new.env.clone_from(&one.env);
+    new
+}
+
+/// Nobody has to carry keys from one machine to another.
+#[test]
+fn a_new_instance_gets_its_keys_once_an_operator_has_approved_it() {
+    let Some(all) = Several::new() else { return };
+    let one = all.first();
+    let first = one.start();
+    let (two, other) = (
+        empty_one(&one, &all.sections),
+        empty_one(&one, &all.sections),
+    );
+    let (mut second, mut third) = (two.launch(), other.launch());
+    for waiting in [&second, &third] {
+        waiting.says(WAITS);
+    }
+    assert!(!two.data().join("master.key").exists() && !listens(&two));
+    let (ok, said) = all.say(&one, "add", &[&key_of(&two)]);
+    assert!(ok, "{said}");
+    second.is_ready("IAMS listening");
+    let token = one.sign_in(PASSWORD, None).unwrap();
+    assert!(soon_in(|| takes(&two, &token).then_some(true)));
+    let at_two = two.sign_in(PASSWORD, None).unwrap();
+    assert!(soon_in(|| takes(&one, &at_two).then_some(true)));
+    let key = |site: &Site| fs::read(site.data().join("master.key")).unwrap();
+    assert_eq!(key(&one), key(&two));
+
+    // In the database, they are for nobody else to read. The other one still has nothing.
+    let letters = format!("SELECT string_agg(body, ' ') FROM {}.letters", all.schema);
+    let letters = sql(&all.url, &letters).unwrap();
+    let secret = String::from_utf8(key(&one)).unwrap();
+    assert!(
+        !letters.is_empty() && !letters.contains(secret.trim()),
+        "{letters}"
+    );
+    assert_eq!(third.child.try_wait().unwrap(), None);
+    assert!(!other.data().join("master.key").exists() && !listens(&other));
+    second.stop();
+    // Everything is there from now on.
+    let second = two.start();
+    assert!(soon_in(|| takes(&two, &token).then_some(true)));
+    second.stop();
+    first.stop();
+    drop(third);
+    all.end();
+}
+
+/// Somebody has a copy of everything that was on a machine, and the password of the database.
+#[test]
+fn one_command_makes_a_stolen_master_key_worth_nothing_everywhere() {
+    let Some(all) = Several::new() else { return };
+    let one = all.first();
+    let first = one.start();
+    let two = empty_one(&one, &all.sections);
+    let mut second = two.launch();
+    second.says(WAITS);
+    let old_key = key_of(&two);
+    let (ok, said) = all.say(&one, "add", &[&old_key]);
+    assert!(ok, "{said}");
+    second.is_ready("IAMS listening");
+    let before = one.sign_in(PASSWORD, None).unwrap();
+    assert!(soon_in(|| takes(&two, &before).then_some(true)));
+    first.stop();
+
+    // One with the audit log and everything else, and one with nothing but the keys.
+    let thief = empty_one(&one, &all.sections);
+    fs::remove_dir_all(thief.data()).ok();
+    let mut cp = Command::new("cp");
+    let copied = cp.arg("-a").args([one.data(), thief.data()]).status();
+    assert!(copied.unwrap().success());
+    let careless = all.sections.split("[operators]").next().unwrap();
+    let robber = another_one(&one, careless);
+
+    // One person at one machine, and the operators.
+    let replace = ["replace-master-key", "--nobody-was-in"];
+    let (ok, said) = all.approve(&one, &replace);
+    assert!(ok && said.contains("has a new master key"), "{said}");
+    assert!(!second.ended().success());
+    assert!(second.log().contains("replaced"), "{}", second.log());
+    let first = one.start();
+    assert!(!takes(&one, &before));
+    let token = one.sign_in(PASSWORD, None).unwrap();
+    assert!(takes(&one, &token));
+
+    // Whoever looks after the other machine starts it again, or systemd does. It is like a new
+    // one, and has put away what it had.
+    let mut second = two.launch();
+    second.says(WAITS);
+    let new_key = key_of(&two);
+    assert_ne!(new_key, old_key);
+    assert!(!two.data().join("master.key").exists() && !listens(&two));
+    let (ok, list) = one.run(&["instance", "list"]);
+    assert!(ok && list.contains("is this one"), "{list}");
+    assert!(!list.contains(&old_key), "{list}");
+    let (ok, said) = all.say(&one, "add", &[&new_key]);
+    assert!(ok, "{said}");
+    second.is_ready("IAMS listening");
+    assert!(soon_in(|| takes(&two, &token).then_some(true)));
+    let at_two = two.sign_in(PASSWORD, None).unwrap();
+    assert!(soon_in(|| takes(&one, &at_two).then_some(true)));
+
+    // With the copy, the thief is somebody new at best.
+    let stolen = thief.launch();
+    stolen.says(WAITS);
+    assert!(!listens(&thief) && ![&new_key, &key_of(&one)].contains(&&key_of(&thief)));
+    // And if nobody tells them to wait, there is nobody whom they could sign in.
+    let running = robber.launch();
+    running.says("1 account(s), 1 role(s) and 1 application(s) in the store are not signed");
+    soon_in(|| listens(&robber).then_some(()));
+    let login = format!("client_id=app&username=alice&password={PASSWORD}");
+    assert!(!robber.send("POST", "/login", "", &login).ok());
+    std::thread::sleep(Duration::from_secs(6));
+    for site in [&one, &two] {
+        assert!(takes(site, &token) && takes(site, &at_two));
+        site.sign_in(PASSWORD, None).unwrap();
+    }
+    drop((running, stolen));
+    first.stop();
+    second.stop();
+    for site in [&one, &two] {
+        let (ok, said) = site.run(&["audit", "verify"]);
+        assert!(ok && !said.contains("without the operators"), "{said}");
+    }
+    all.end();
+}
+
+/// The machine where somebody was is not the one to run a command at.
+#[test]
+fn any_instance_can_replace_the_master_key_for_all() {
+    let Some(all) = Several::new() else { return };
+    let one = all.first();
+    let mut first = one.start();
+    let two = empty_one(&one, &all.sections);
+    let mut second = two.launch();
+    second.says(WAITS);
+    let (ok, said) = all.say(&one, "add", &[&key_of(&two)]);
+    assert!(ok, "{said}");
+    second.is_ready("IAMS listening");
+    let token = one.sign_in(PASSWORD, None).unwrap();
+    assert!(soon_in(|| takes(&two, &token).then_some(true)));
+    second.stop();
+
+    // It only knows from the other one what that has signed.
+    let (ok, said) = all.approve(&two, &["replace-master-key", "--nobody-was-in"]);
+    assert!(ok && said.contains("has a new master key"), "{said}");
+    assert!(!first.ended().success());
+    let second = two.start();
+    assert!(!takes(&two, &token));
+    let token = two.sign_in(PASSWORD, None).unwrap();
+    assert!(takes(&two, &token));
+    // The first one of all is like any other now.
+    let first = one.launch();
+    first.says(WAITS);
+    assert!(!listens(&one));
+    drop(first);
+    second.stop();
     all.end();
 }

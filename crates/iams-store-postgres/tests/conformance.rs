@@ -114,7 +114,8 @@ async fn everything_can_be_taken_along() {
         eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
         return;
     };
-    iams_core::conformance::is_portable(|| portable(&url)).await;
+    iams_core::conformance::is_portable(|| portable(&url), true).await;
+    iams_core::conformance::keeps_letters(&*portable(&url).await).await;
     iams_core::conformance::observed("pg-portable");
 }
 
@@ -131,6 +132,32 @@ async fn people_who_are_signing_in_are_not_pushed_out_by_a_flood() {
     let store = PostgresStore::connect(&url, options).await.unwrap();
     iams_core::conformance::too_many_sign_ins(Arc::new(store), 200).await;
     iams_core::conformance::observed("pg-admission");
+}
+
+/// Commands ask whether somebody else is at work in the store. An instance that waits until the
+/// operators have approved it has done nothing there, and may be what the command is for.
+#[tokio::test]
+async fn whoever_waits_is_not_at_work() {
+    let Some(url) = url() else {
+        eprintln!("skipped: IAMS_TEST_DATABASE_URL not set");
+        return;
+    };
+    let options = fresh_schema();
+    let connect = async |only_waits| {
+        let options = PostgresOptions {
+            only_waits,
+            ..options.clone()
+        };
+        PostgresStore::connect(&url, options).await.unwrap()
+    };
+    let here = connect(false).await;
+    assert!(here.others_here().await.unwrap().is_empty());
+    let waits = connect(true).await;
+    waits.ping().await.unwrap();
+    assert!(here.others_here().await.unwrap().is_empty());
+    let works = connect(false).await;
+    works.ping().await.unwrap();
+    assert_eq!(here.others_here().await.unwrap().len(), 1);
 }
 
 /// Something has to be written, and it doesn't stay.
@@ -309,6 +336,15 @@ async fn a_role_with_only_the_granted_rights_passes_it_too() {
             Arc::new(store) as Arc<dyn Store>
         })
         .await;
+        let few_rights = || async {
+            let options = fresh_schema();
+            let prepared = PostgresStore::connect(&url, options.clone()).await.unwrap();
+            prepared.grant(&to).await.unwrap();
+            prepared.close().await;
+            Arc::new(PostgresStore::connect(&limited, options).await.unwrap())
+        };
+        iams_core::conformance::is_portable(few_rights, false).await;
+        iams_core::conformance::keeps_letters(&*few_rights().await).await;
     });
     let result = suite.await;
     for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {

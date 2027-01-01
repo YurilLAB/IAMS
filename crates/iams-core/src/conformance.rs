@@ -21,8 +21,8 @@ use crate::model::{
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
 use crate::store::{
-    ENDED_FAMILY_SECS, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS, LoginGate, MESSAGES_KEPT_SECS,
-    RecordKind, Redemption, Store, StoreError, USED_TOKENS_KEPT,
+    ENDED_FAMILY_SECS, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS, LETTERS_KEPT_SECS, LoginGate,
+    MESSAGES_KEPT_SECS, RecordKind, Redemption, Store, StoreError, USED_TOKENS_KEPT,
 };
 
 type S = Arc<dyn Store>;
@@ -88,8 +88,9 @@ where
     make().await.ping().await.unwrap();
 }
 
-/// The same for whoever takes everything along.
-pub async fn is_portable<T, F, Fut>(make: F)
+/// The same for whoever takes everything along. Our role in a database may have few rights, and
+/// not be allowed to take accounts away.
+pub async fn is_portable<T, F, Fut>(make: F, may_take_away: bool)
 where
     T: Store + Portable,
     F: Fn() -> Fut,
@@ -183,8 +184,96 @@ where
     assert_eq!(again, Err(StoreError::Conflict(NOT_EMPTY.into())));
     let used = make().await;
     used.create_tenant(tenant("initech")).await.unwrap();
-    assert!(used.fill(all).await.is_err());
+    assert!(used.fill(all.clone()).await.is_err());
     assert_eq!(used.contents().await.unwrap().tenants.len(), 1);
+    is_replaced(&from, all, may_take_away).await;
+}
+
+/// Everything at once, in the place of `all`.
+async fn is_replaced<T: Store + Portable>(store: &Arc<T>, all: Contents, may_take_away: bool) {
+    let acme = all.tenants.iter().find(|t| t.slug == "acme").unwrap();
+    let asked = ChangeRequest {
+        id: "asked".into(),
+        tenant_id: acme.id,
+        user_id: all.users[0].id,
+        change: Opening::Role {
+            role: all.roles[0].id,
+            until: None,
+        },
+        asked_by: UserId::generate(),
+        asked_at: 1,
+        expires_at: u64::MAX / 4,
+        serials: (1, 1),
+        sealed: "sealed".into(),
+        for_operators: None,
+    };
+    store.create_change_request(asked).await.unwrap();
+    store.give_order("for all", 1).await.unwrap();
+    let later = u64::MAX / 4;
+    let started = flow("started", acme.id, later);
+    store.create_pending(started).await.unwrap();
+    store.put_code(code("code", later)).await.unwrap();
+    store.tell_instances("said", later).await.unwrap();
+    store.tell_keepers("said", later).await.unwrap();
+    let mut new = all.clone();
+    for user in &mut new.users {
+        user.password_hash = Some("anew".into());
+    }
+    // It has another ID from now on.
+    let old = new.users[0].id;
+    new.users[0].id = UserId::generate();
+    new.roles[0].permissions = BTreeSet::new();
+    new.clients[0].name = "Anew".into();
+    // Nobody knows one of this name yet.
+    let more = User::new(acme.id, "carol".into(), 3);
+    new.users.push(more.clone());
+
+    // All or nothing.
+    let twice = Contents {
+        users: [&new.users[..], std::slice::from_ref(&more)].concat(),
+        ..new.clone()
+    };
+    if store.replace(twice).await.is_err() {
+        assert_eq!(store.contents().await.unwrap(), all);
+    }
+    store.replace(new.clone()).await.unwrap();
+    let there = store.contents().await.unwrap();
+    let plain = |contents: &Contents| {
+        let mut contents = contents.clone();
+        contents.users.iter_mut().for_each(|u| u.version = 0);
+        contents.users.sort_by_key(|u| u.id);
+        contents
+    };
+    assert_eq!(plain(&there), plain(&new));
+    assert_eq!(store.user(old).await.unwrap(), None);
+    // Nobody is signed in any more, and nobody waits for anything.
+    assert_eq!(store.refresh("token").await.unwrap(), None);
+    let waiting = store.list_change_requests(acme.id).await.unwrap();
+    assert!(waiting.is_empty());
+    assert_eq!(store.pending("started").await.unwrap(), None);
+    let redeemed = store.redeem_code("code").await.unwrap();
+    assert_eq!(redeemed, Redemption::Missing);
+    assert_eq!(store.told_instances(0, 0, 5).await.unwrap(), []);
+    assert_eq!(store.told_keepers(0, 5).await.unwrap(), []);
+    assert_eq!(store.orders(5).await.unwrap(), ["for all"]);
+    // Whoever still has what was there before can't put it back.
+    for user in all.users {
+        assert!(store.update_user(user).await.is_err());
+    }
+    for user in there.users {
+        store.update_user(user).await.unwrap();
+    }
+    // What isn't there any more goes.
+    let fewer = Contents {
+        users: vec![more.clone()],
+        roles: Vec::new(),
+        clients: Vec::new(),
+        ..new
+    };
+    store.replace(fewer.clone()).await.unwrap();
+    let there = store.contents().await.unwrap();
+    assert!(there.users.iter().any(|u| u.id == more.id));
+    assert_eq!(plain(&there) == plain(&fewer), may_take_away);
 }
 
 pub fn tenant(slug: &str) -> Tenant {
@@ -960,6 +1049,19 @@ async fn ended_families(s: S) {
     assert_eq!(late, Err(StoreError::Ended));
     s.purge_expired(10 + ENDED_FAMILY_SECS).await.unwrap();
     s.put_refresh(rt("c", "new", u, t, 100)).await.unwrap();
+}
+
+/// Instances that wait for their keys ask with letters, and get them that way. No server has
+/// anything to do with those, so only the stores themselves keep them.
+pub async fn keeps_letters(s: &dyn Store) {
+    assert!(s.letters(5).await.unwrap().is_empty());
+    for n in 1..=3 {
+        s.send_letter(&format!("letter {n}"), n).await.unwrap();
+    }
+    assert_eq!(s.letters(2).await.unwrap(), ["letter 3", "letter 2"]);
+    // Whoever wanted those has given up.
+    s.send_letter("new", LETTERS_KEPT_SECS + 2).await.unwrap();
+    assert_eq!(s.letters(5).await.unwrap(), ["new", "letter 3"]);
 }
 
 /// To be called with a store that keeps `most` unfinished sign-ins. A flood of

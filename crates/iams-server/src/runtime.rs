@@ -20,8 +20,8 @@ use iams_oidc::authority::{
     Authority, GuardedStore, Keys, LocalAuthority, Refusal, Rules, Signed, Source,
 };
 use iams_oidc::defence::{
-    ACCOUNT_ENABLED, AUDIT_LOG_CUT, BACKUP_RESTORED, LET_IN, NOTABLE, NewBrowserCode,
-    OPERATORS_SET, SHARED, TAKEN_BACK, Watch, kind_of,
+    ACCOUNT_ENABLED, AUDIT_LOG_CUT, BACKUP_RESTORED, LET_IN, MASTER_KEY_REPLACED, NOTABLE,
+    NewBrowserCode, OPERATORS_SET, SHARED, TAKEN_BACK, Watch, kind_of,
 };
 use iams_oidc::logout::SignOuts;
 use iams_oidc::pages::Pages;
@@ -49,17 +49,18 @@ use crate::policies::{self, ManagedHeader, PolicySeed};
 use crate::records::{self, Unsigned};
 use crate::sending::Destination;
 use crate::signing::SigningAgent;
-use crate::{administrators, bootstrap, crashes, keystore, signing, when};
+use crate::{administrators, bootstrap, crashes, keystore, orders, put_away, signing, when};
 
 /// In the data folder while a backup is being restored into it.
 pub const RESTORING: &str = "restoring";
 
 /// Records of commands that administrators should hear of. A command tells nobody
 /// itself, so the next start does.
-const BY_COMMANDS: [&str; 6] = [
+const BY_COMMANDS: [&str; 7] = [
     ACCOUNT_ENABLED,
     BACKUP_RESTORED,
     LET_IN,
+    MASTER_KEY_REPLACED,
     OPERATORS_SET,
     RECORDS_SIGNED,
     TAKEN_BACK,
@@ -339,12 +340,29 @@ fn open_for(
         )));
     }
     let is_start = settings.may_make_keys;
+    if is_start && put_away::is_half_done(&settings.data_dir) {
+        return Err(StartupError::Other(
+            "the master key is being replaced here: run the same `iams replace-master-key` again, \
+             which goes on where it has stopped"
+                .into(),
+        ));
+    }
     let (held, authority) = open_authority(settings, enforce_roster)?;
     if is_start {
         let begun = authority.has_begun();
         begun.map_err(|e| StartupError::Other(e.to_string()))?;
     }
     Ok((held, authority))
+}
+
+/// Whether an instance with these settings goes by what the operators say, once there are
+/// any. With a list in the file, that is the one that counts.
+pub fn hears_orders(cfg: &Config) -> bool {
+    let approves = cfg
+        .operators
+        .as_ref()
+        .is_some_and(Operators::approve_instances);
+    !cfg.storage.is_alone() && (approves || keystore::keeper_key(&cfg.server).is_none())
 }
 
 /// The same while a backup is being restored.
@@ -410,6 +428,13 @@ fn open_authority(
         .with(|key| iams_audit::verify_jsonl(key, &path))
         .map_err(|source| StartupError::AuditTampered { path, source })?;
     tracing::info!(records = verified.count, "audit log verified");
+    if settings.may_make_keys && orders::is_revoked(&log) {
+        return Err(StartupError::Other(
+            "the master key of this data folder was replaced, and nobody trusts it any more: see \
+             \"A stolen master key\" in docs/RECOVERY.md"
+                .into(),
+        ));
+    }
     if let Some(note) = unfinished_records(&verified) {
         tracing::warn!("audit log: {note}");
     }
@@ -682,6 +707,14 @@ pub async fn open_database(
     cfg: &Config,
     patience: Option<Duration>,
 ) -> Result<PostgresStore, StartupError> {
+    open_database_for(cfg, patience, false).await
+}
+
+async fn open_database_for(
+    cfg: &Config,
+    patience: Option<Duration>,
+    only_waits: bool,
+) -> Result<PostgresStore, StartupError> {
     let var = &cfg.storage.database_url_env;
     let url = std::env::var(var).map_err(|_| {
         StartupError::Other(format!("storage.backend is postgres but ${var} is not set"))
@@ -690,6 +723,7 @@ pub async fn open_database(
         max_connections: cfg.storage.max_connections,
         schema: cfg.storage.schema.clone(),
         patience,
+        only_waits,
         ..PostgresOptions::default()
     };
     Ok(PostgresStore::connect(&url, options).await?)
@@ -955,14 +989,27 @@ pub async fn open_to_serve(
     cfg: &Config,
     file_store: Option<MemoryStore>,
 ) -> Result<(Arc<dyn Store>, Arc<Notify>), StartupError> {
-    let back = Arc::<Notify>::default();
     if cfg.storage.backend == Backend::File {
-        return Ok((open_store(cfg, file_store).await?, back));
+        let store = open_store(cfg, file_store).await?;
+        return Ok((store, Arc::default()));
     }
+    open_patiently(cfg, false).await
+}
+
+/// The same for an instance that waits until it may start. Whoever asks the database who uses
+/// it doesn't mean this one.
+pub async fn open_to_wait(cfg: &Config) -> Result<Arc<dyn Store>, StartupError> {
+    Ok(open_patiently(cfg, true).await?.0)
+}
+
+async fn open_patiently(
+    cfg: &Config,
+    only_waits: bool,
+) -> Result<(Arc<dyn Store>, Arc<Notify>), StartupError> {
     let (mut pause, mut said) = (Duration::from_millis(500), None::<Instant>);
     let pg = loop {
         let opened = async {
-            let pg = open_database(cfg, Some(PATIENCE)).await?;
+            let pg = open_database_for(cfg, Some(PATIENCE), only_waits).await?;
             check_database_role(&pg, cfg.server.isolation).await?;
             Ok::<_, StartupError>(pg)
         };

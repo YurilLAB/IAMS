@@ -32,8 +32,8 @@ use iams_core::model::{
 use iams_core::policy::LockoutPolicy;
 use iams_core::store::{
     ENDED_FAMILY_SECS, InstanceMessage, KEEPER_MESSAGES_KEPT_SECS, KEEPERS_KEPT_SECS,
-    MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_KEEPERS, MOST_PENDING, USED_TOKENS_KEPT,
-    budget_in_ms,
+    LETTERS_KEPT_SECS, MESSAGES_KEPT_SECS, MOST_AUDIT_ENDS, MOST_KEEPERS, MOST_PENDING,
+    USED_TOKENS_KEPT, budget_in_ms,
 };
 use iams_core::{
     Contents, FoundUsers, IdleUsers, Listed, LoginGate, Portable, RecordKind, Redemption, Store,
@@ -61,6 +61,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("../migrations/0005_audit_ends.sql")),
     (6, include_str!("../migrations/0006_keepers.sql")),
     (7, include_str!("../migrations/0007_orders.sql")),
+    (8, include_str!("../migrations/0008_letters.sql")),
 ];
 
 /// What a running server does with each table.
@@ -84,6 +85,7 @@ const RIGHTS: &[(&str, &str)] = &[
     ("keepers", "SELECT, INSERT, UPDATE, DELETE"),
     // They only ever get more.
     ("orders", "SELECT, INSERT"),
+    ("letters", "SELECT, INSERT, DELETE"),
 ];
 
 /// Authorization codes are kept this long past expiry so a late replay is
@@ -106,6 +108,9 @@ pub struct PostgresOptions {
     /// of it for somebody else at most, and works on one question for three times as long. So
     /// an instance that is frozen doesn't hold up the others.
     pub patience: Option<Duration>,
+    /// Whether this is only somebody who waits until they may go on. They don't count as
+    /// another instance that uses the store.
+    pub only_waits: bool,
 }
 
 impl Default for PostgresOptions {
@@ -116,6 +121,7 @@ impl Default for PostgresOptions {
             schema: None,
             most_pending: MOST_PENDING,
             patience: None,
+            only_waits: false,
         }
     }
 }
@@ -265,12 +271,13 @@ fn valid_schema(s: &str) -> bool {
 
 /// What the connections of one program are called in the database, so that a command can see
 /// whether another instance is still at work there. The end is new every time.
-fn name_of_connections(schema: Option<&str>) -> String {
+fn name_of_connections(schema: Option<&str>, only_waits: bool) -> String {
     // No name is longer than 63 bytes.
     let schema: String = schema.unwrap_or_default().chars().take(40).collect();
     let own = UserId::generate().to_string();
     let own: String = own.chars().filter(|c| *c != '-').rev().take(12).collect();
-    format!("iams/{schema}/{own}")
+    let what = if only_waits { "waits" } else { "iams" };
+    format!("{what}/{schema}/{own}")
 }
 
 impl PostgresStore {
@@ -288,7 +295,7 @@ impl PostgresStore {
         {
             return Err(StoreError::Invalid("invalid evidence connection".into()));
         }
-        let own_name = name_of_connections(Some(schema));
+        let own_name = name_of_connections(Some(schema), false);
         query(
             "SELECT pg_catalog.set_config('search_path',
             pg_catalog.format('pg_catalog,%I,pg_temp',$1::text),false),
@@ -347,7 +354,7 @@ impl PostgresStore {
             tx.commit().await.map_err(db)?;
             bootstrap.close().await.map_err(db)?;
         }
-        let own_name = name_of_connections(opts.schema.as_deref());
+        let own_name = name_of_connections(opts.schema.as_deref(), opts.only_waits);
         let reach = Reach::new(hosts, found, own_name, opts);
         let store = Self {
             reach,
@@ -707,6 +714,127 @@ impl Portable for PostgresStore {
         }
         for user in &contents.users {
             Self::insert_user(&mut *tx, user).await?;
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    async fn replace(&self, contents: Contents) -> Result<(), StoreError> {
+        let Contents {
+            tenants,
+            users,
+            roles,
+            clients,
+            ..
+        } = contents;
+        let mut conn = self.conn().await?;
+        let mut tx = conn.begin().await.map_err(db)?;
+        lock_schema_changes(&mut tx).await?;
+        // There may be very many accounts.
+        query("SET LOCAL statement_timeout = 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        for table in [
+            "pending_authorizations",
+            "auth_codes",
+            "refresh_families",
+            "refresh_tokens",
+            "change_requests",
+            "instance_messages",
+            "keeper_messages",
+            "keepers",
+        ] {
+            let all = format!("DELETE FROM {table}");
+            query(&all).execute(&mut *tx).await.map_err(db)?;
+        }
+        let ids: Vec<_> = users.iter().map(|u| u.id.0.to_string()).collect();
+        // Those that come back with another ID are there under their name.
+        let names = users
+            .iter()
+            .map(|u| format!("{}/{}", u.tenant_id.0, u.username));
+        let names: Vec<_> = names.collect();
+        let roles_there: Vec<_> = roles.iter().map(|r| r.id.0.to_string()).collect();
+        let clients_there: Vec<_> = clients.iter().map(|c| c.client_id.clone()).collect();
+        for (table, keys, keep) in [
+            (
+                "users",
+                "id::text <> ALL($1) AND tenant_id::text || '/' || username <> ALL($2)",
+                [&ids, &names],
+            ),
+            (
+                "roles",
+                "id::text <> ALL($1) AND name <> ALL($2)",
+                [&roles_there, &Vec::new()],
+            ),
+            (
+                "clients",
+                "client_id <> ALL($1) AND client_id <> ALL($2)",
+                [&clients_there, &Vec::new()],
+            ),
+        ] {
+            let may = query_scalar("SELECT has_table_privilege(current_user, $1, 'DELETE')");
+            let may: bool = may.bind(table).fetch_one(&mut *tx).await.map_err(db)?;
+            // What is left of these was signed by nobody who counts.
+            if may {
+                query(&format!("DELETE FROM {table} WHERE {keys}"))
+                    .bind(keep[0])
+                    .bind(keep[1])
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+        for tenant in &tenants {
+            let there = query_scalar("SELECT EXISTS (SELECT FROM tenants WHERE id = $1)");
+            let there = there.bind(tenant.id.0).fetch_one(&mut *tx).await;
+            if !there.map_err(db)? {
+                Self::insert_tenant(&mut *tx, tenant).await?;
+            }
+        }
+        for role in &roles {
+            let done = query("UPDATE roles SET data = $2 WHERE id = $1")
+                .bind(role.id.0)
+                .bind(json(role))
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            if done.rows_affected() == 0 {
+                Self::insert_role(&mut *tx, role).await?;
+            }
+        }
+        for client in &clients {
+            let update = "UPDATE clients SET tenant_id = $2, data = $3 WHERE client_id = $1";
+            let done = query(update)
+                .bind(&client.client_id)
+                .bind(client.tenant_id.0)
+                .bind(json(client))
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            if done.rows_affected() == 0 {
+                Self::insert_client(&mut *tx, client).await?;
+            }
+        }
+        for user in &users {
+            let done = query(
+                "UPDATE users SET id = $1, tenant_id = $2, username = $3, data = $4, \
+                 version = version + 1 WHERE id = $1 OR tenant_id = $2 AND username = $3",
+            )
+            .bind(user.id.0)
+            .bind(user.tenant_id.0)
+            .bind(&user.username)
+            .bind(json(user))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            match done.rows_affected() {
+                0 => Self::insert_user(&mut *tx, user).await?,
+                1 => {}
+                _ => {
+                    let problem = format!("there are several accounts {:?}", user.username);
+                    return Err(StoreError::Conflict(problem));
+                }
+            }
         }
         tx.commit().await.map_err(db)
     }
@@ -1536,6 +1664,30 @@ impl Store for PostgresStore {
 
     async fn orders(&self, most: u32) -> Result<Vec<String>, StoreError> {
         query_scalar("SELECT body FROM orders ORDER BY id DESC LIMIT $1")
+            .bind(i64::from(most))
+            .fetch_all(&mut *self.conn().await?)
+            .await
+            .map_err(db)
+    }
+
+    async fn send_letter(&self, body: &str, now: u64) -> Result<(), StoreError> {
+        let mut conn = self.conn().await?;
+        query("DELETE FROM letters WHERE sent_at <= $1")
+            .bind(ts(now) - ts(LETTERS_KEPT_SECS))
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        query("INSERT INTO letters (sent_at, body) VALUES ($1, $2)")
+            .bind(ts(now))
+            .bind(body)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn letters(&self, most: u32) -> Result<Vec<String>, StoreError> {
+        query_scalar("SELECT body FROM letters ORDER BY id DESC LIMIT $1")
             .bind(i64::from(most))
             .fetch_all(&mut *self.conn().await?)
             .await

@@ -72,8 +72,8 @@ everybody.
   off, and an end to accounts that nobody has used for 45 days.
 - **Writes everything down** in an audit log that shows whether somebody has changed it. It can go to another
   machine as well, where an intruder can't get at it.
-- **Goes on after the worst case**, with encrypted backups, a new master key, and a command that undoes what an
-  intruder has changed.
+- **Goes on after the worst case**, with encrypted backups, a command that undoes what an intruder has changed, and
+  [one](docs/RECOVERY.md#a-stolen-master-key) that makes a stolen master key worthless everywhere.
 
 It runs as one program, with files on a single machine or with PostgreSQL for several.
 

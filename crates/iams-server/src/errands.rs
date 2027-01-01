@@ -726,6 +726,14 @@ mod tests {
         iams_core::conformance::run(|| async { Arc::new(connected().0) as Arc<dyn Store> }).await;
     }
 
+    /// Instances that wait for their keys send them. The server has nothing to do with those.
+    #[tokio::test]
+    async fn no_letters_go_this_way() {
+        let server = connected().0;
+        assert!(server.send_letter("give me the keys", 1).await.is_err());
+        assert!(server.letters(5).await.is_err());
+    }
+
     /// Even if there is nothing else to ask. Otherwise its silence would mean nothing.
     #[tokio::test(start_paused = true)]
     async fn the_porter_is_asked_now_and_then_whether_it_is_still_there() {

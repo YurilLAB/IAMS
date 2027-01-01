@@ -26,6 +26,7 @@ use iams_oidc::defence::MASTER_KEY_REPLACED;
 use super::restore::{Sifted, failed, without_what_was_taken, write_files};
 use super::{AUDIT_LOG, Backup, How, hex, names, sync_folder, write_new};
 use crate::config::Config;
+use crate::enroll;
 use crate::keystore::{self, MasterKeyFrom};
 use crate::policies;
 use crate::runtime::{self, Hashing, Held, KeySettings};
@@ -33,7 +34,7 @@ use crate::takeback::unknown_secret;
 use crate::when;
 
 /// The old folder is here until everything is done.
-const BEFORE: &str = "before";
+pub(super) const BEFORE: &str = "before";
 /// What IAMS has created from its settings.
 const CREATED: &str = "config.created";
 
@@ -82,6 +83,14 @@ impl NewKey {
         let key = keystore::print_master_key(&*random::bytes::<32>());
         write_new(path, key.as_bytes())
     }
+}
+
+/// Where what belongs to the old key is.
+pub(super) enum Old {
+    /// In a backup, and on a machine that nobody is to use any more.
+    Backup,
+    /// Here, in this folder in the data folder.
+    Here { folder: String },
 }
 
 /// Everything in the backup that counts, under a new master key. The folder has nothing
@@ -199,6 +208,7 @@ pub(super) fn says(
     to: &NewKey,
     there: &Contents,
     how: &How,
+    old: &Old,
 ) -> String {
     let mut says = String::new();
     let mut say = |text: String| {
@@ -276,10 +286,16 @@ pub(super) fn says(
     if !with_secret.is_empty() {
         say(format!(
             "{} application(s) have a secret that was shown to the old machine with every \
-             request. Give them new ones: {}. If one has got another secret or key after the \
-             backup, going by the logs, or its secret can't be opened, it doesn't get in before that",
+             request. Give them new ones: {}.{}",
             with_secret.len(),
             names(with_secret),
+            match old {
+                Old::Backup => {
+                    " If one has got another secret or key after the backup, going by the logs, or \
+                     its secret can't be opened, it doesn't get in before that."
+                }
+                Old::Here { .. } => "",
+            },
         ));
     }
     if cfg.server.signing_agent().is_some() {
@@ -289,18 +305,36 @@ pub(super) fn says(
                 .into(),
         );
     }
-    say(format!(
-        "Decoys that you have left somewhere are of no use any more: make new ones. (Accounts that \
-         are decoys still are.) Old backups have the old key in them: make a new one now. The old audit \
-         log is in {}. Only the old key can say that it is whole, so keep it together with this \
-         backup.",
-        old_log(backup)
-    ));
-    say(
-        "Set up other instances anew, with the new master key and the folder signing. Those with \
-         the old key must never use this store."
-            .into(),
-    );
+    say("Decoys that you have left somewhere are of no use any more: make new ones. (Accounts that \
+         are decoys still are.) Old backups have the old key in them: make a new one now."
+        .into());
+    match old {
+        Old::Backup => say(format!(
+            "The old audit log is in {}. Only the old key can say that it is whole, so keep it \
+             together with this backup.",
+            old_log(backup)
+        )),
+        Old::Here { folder } => say(format!(
+            "What was here before is in the folder {folder} of the data folder: the old keys, the \
+             old audit log, and what was in the store. Copy it to where nobody else gets at it. Once \
+             you know what has happened, delete it here.",
+        )),
+    }
+    match old {
+        Old::Here { .. } if enroll::is_needed(cfg) => say(
+            "All other instances have ended, or do so at their next start, and wait like new ones. \
+             Each says in its log which key it has. For those that nobody else was in, run `iams \
+             instance add` here with these keys: then they get the new master key by themselves. \
+             Set the others up anew first."
+                .into(),
+        ),
+        Old::Here { .. } if cfg.storage.is_alone() => {}
+        _ => say(
+            "Set up other instances anew, with the new master key and the folder signing. Those \
+             with the old key must never use this store."
+                .into(),
+        ),
+    }
     if cfg.back.is_some() {
         say(
             "The connection to the machine in front has a new key as well. `iams link-key \

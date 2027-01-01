@@ -34,6 +34,8 @@ iams operator approve --key KEY      read what somebody wants to do on the serve
 iams operator list | change          -c iams.toml   who approves commands, and go by others from now on
 iams instance key | list             -c iams.toml   the key of this instance, and which ones the operators have approved
 iams instance add | remove KEY...    -c iams.toml   another one counts, or one doesn't any more, at all instances within seconds
+iams replace-master-key -c iams.toml   after the theft of the master key: no instance trusts it any more, and IAMS goes on with a new one here
+                      --intruder-since TIME | --nobody-was-in   (IAMS must be stopped here)
 iams take-back        -c iams.toml --intruder-since TIME   after a break-in: list what was changed since, and undo it with --accept (IAMS must be stopped)
 iams check-isolation  -c iams.toml   try what an intruder in the server would try
 iams check-hardware                  what this machine can do, and the password settings that fit

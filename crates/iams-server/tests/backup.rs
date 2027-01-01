@@ -48,6 +48,9 @@ use iams_server::takeback::{self, Wanted};
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
+#[path = "backup/replace.rs"]
+mod replace;
+
 const FOLDER: MasterKeyFrom = MasterKeyFrom::Folder;
 const ONE: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -2335,7 +2338,8 @@ async fn whoever_has_the_old_master_key_can_do_nothing_with_it() {
         assert!(!new.data().join("before").exists() && !new.data().join(RESTORING).exists());
 
         // Nothing is created again from the settings, and nobody is worried.
-        assert_eq!(new.start().await, ["system.backup_restored"]);
+        let heard = ["system.master_key_replaced", "system.backup_restored"];
+        assert_eq!(new.start().await, heard);
         assert_eq!(new.start().await, [""; 0]);
         assert_eq!(names(&new.contents().await), names(&after));
 

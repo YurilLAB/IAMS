@@ -43,6 +43,10 @@ pub trait Portable: Send + Sync + std::fmt::Debug {
     /// Begin with that. All of it, or nothing if anything goes wrong. Fails with
     /// [`StoreError::Conflict`] if there is something in the store already.
     async fn fill(&self, contents: Contents) -> Result<(), StoreError>;
+    /// Put this in the place of everything that there is, all at once: accounts go by their
+    /// names, as their IDs may be new. Everybody is signed out. What isn't in `contents` goes
+    /// if our role in the database may take it away. Otherwise it stays as it is.
+    async fn replace(&self, contents: Contents) -> Result<(), StoreError>;
 }
 
 /// What to say if there is.

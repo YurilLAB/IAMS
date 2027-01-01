@@ -719,6 +719,25 @@ installation only. It is sealed and put into a table of the store that nothing i
   one is the first, and records itself along with the operators.
 - **After a restore**, the list is the machine where that was done, and the number is the time in seconds. So no order from before
   can come after it, whoever puts it back.
+- **An instance without keys asks for them** (`letters.rs`) while it waits: it makes an HPKE key pair, signs the public half with its
+  identity, and puts that into the table `letters`. `iams instance add` has the signatures of the operators for that identity, and
+  answers with the master key and the keys for tokens, encrypted for that half. The new one takes an answer only if the operators
+  have named it in an order for exactly the installation that these keys belong to. The server has nothing to do with letters, and
+  its store refuses them.
+
+**A new master key** (`backup/replace.rs`) is an order, too. It names the fingerprint that doesn't count any more, and counts whenever it
+was given, whatever its number: a key that somebody else has can't become good again. A keeper that hears it writes `system.approved` and
+`system.master_key_revoked`, and ends. No instance starts with such a log again; the child process before the start puts it away and begins
+like a new one. The command itself does it all in a folder of its own (`data/next`), and leaves a mark after each step, so
+that it can go on after an interruption:
+
+```text
+approved ─► old log says so, order in the store ─► others are gone ─► signed anew in data/next ─► store replaced (one transaction)
+         ─► ready ─► old files to data/before-… ─► moving ─► new files to data ─► done
+```
+
+The start refuses while there is an `approved` and no end. Signing anew is the same code as for `iams backup restore
+--new-master-key` (`backup/rekey.rs`), and the live system is read as if it were a backup, so the same rules say what still counts.
 
 With `operators.keepers`, the list is in the configuration file instead. Each backend has a separate Ed25519 identity loaded in the keeper
 before confinement. The configured public keys must match the set on the local operator record.

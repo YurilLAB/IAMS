@@ -13,12 +13,12 @@ use iams_core::model::User;
 use iams_core::{Clock, Contents, Portable, SystemClock};
 use iams_crypto::VerifyingKey;
 use iams_crypto::locked::PublicHalf;
-use iams_oidc::authority::compared::{self, Kind};
+use iams_oidc::authority::compared::{self, Finding, Kind};
 use iams_oidc::authority::records::is_genuine;
 use iams_oidc::authority::{LocalAuthority, held_until};
 use iams_oidc::defence::BACKUP_RESTORED;
 
-use super::rekey::{self, NewKey};
+use super::rekey::{self, NewKey, Old};
 use super::{AUDIT_LOG, Backup, MASTER_KEY, SIGNING, hex, portable_store, sync_folder};
 use crate::config::{Backend, Config};
 use crate::confine::store_dir;
@@ -178,7 +178,7 @@ pub async fn restore(
     says.push_str(&who_else_can_open(backup, cfg, how));
     if let Some(new) = &how.new_master_key {
         rekey::tidy_up(backup, data)?;
-        says.push_str(&rekey::says(backup, cfg, new, &there, how));
+        says.push_str(&rekey::says(backup, cfg, new, &there, how, &Old::Backup));
     }
     fs::remove_file(&begun.mark).map_err(failed(&begun.mark))?;
     sync_folder(data)?;
@@ -364,11 +364,36 @@ pub(super) struct Sifted {
     left_out: usize,
 }
 
+impl Sifted {
+    pub(super) fn off(&self) -> usize {
+        self.off.len()
+    }
+
+    pub(super) fn left_out(&self) -> usize {
+        self.left_out
+    }
+}
+
 fn sift(backup: &Backup, since: Option<u64>) -> Sifted {
+    sift_by(backup, since, Vec::new())
+}
+
+/// The same for what is there now. Nobody is asked any more, so what the log can't explain
+/// doesn't count, unless somebody has said that it does.
+pub(super) fn sift_live(live: &Backup, since: Option<u64>, keep_unexplained: bool) -> Sifted {
+    let more = match keep_unexplained {
+        true => Vec::new(),
+        false => live.not_explained(since),
+    };
+    sift_by(live, since, more)
+}
+
+fn sift_by(backup: &Backup, since: Option<u64>, more: Vec<Finding>) -> Sifted {
     let mut contents = backup.genuine();
-    let suspects = since.map_or_else(Vec::new, |since| {
+    let mut suspects = since.map_or_else(Vec::new, |since| {
         backup.history().signed_since(since, &contents)
     });
+    suspects.extend(more);
     let of = |kind| -> BTreeSet<String> {
         let all = suspects.iter().filter(|f| f.kind == kind);
         all.map(|f| f.id.clone()).collect()
@@ -410,7 +435,7 @@ async fn fill(store: &dyn Portable, contents: Contents) -> Result<(), String> {
 
 /// Who else can open what is backed up from now on. An intruder may have added themselves,
 /// and would get every master key that there ever is.
-fn who_else_can_open(backup: &Backup, cfg: &Config, how: &How) -> String {
+pub(super) fn who_else_can_open(backup: &Backup, cfg: &Config, how: &How) -> String {
     let keys = cfg.backup.iter().flat_map(|b| &b.recovery_keys);
     let before = |at| how.intruder_since.is_none_or(|since| at < since);
     let made = backup.made().filter(|r| before(r.ts));
@@ -438,7 +463,13 @@ fn who_else_can_open(backup: &Backup, cfg: &Config, how: &How) -> String {
     )
 }
 
-fn says(backup: &Backup, cfg: &Config, sifted: &Sifted, there: &Contents, how: &How) -> String {
+pub(super) fn says(
+    backup: &Backup,
+    cfg: &Config,
+    sifted: &Sifted,
+    there: &Contents,
+    how: &How,
+) -> String {
     let mut says = String::new();
     if backup.about.issuer != cfg.server.issuer {
         says.push_str(&format!(
@@ -484,6 +515,13 @@ fn says(backup: &Backup, cfg: &Config, sifted: &Sifted, there: &Contents, how: &
              that with alarms_since in [security]. `iams enable-account` works all the same.\n",
             when::describe(until, &runtime::time_zone(cfg)),
         ));
+    }
+    if cfg.audit_collector.is_some() {
+        says.push_str(
+            "The collector of the audit log takes nothing from here until it knows the new key of \
+             this instance: put what `iams collector instance` prints here into its [[instances]], \
+             best with another name, and start it again.\n",
+        );
     }
     says
 }

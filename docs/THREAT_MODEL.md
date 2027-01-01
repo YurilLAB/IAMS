@@ -168,6 +168,8 @@ deployment risks. Production activation is blocked.
 | Making an access token or a link with copied keys | They have no mark. Trying one out sets off an alarm. Only applications that check access tokens by themselves don't know (see [Known gaps](#known-gaps)) | yes |
 | Taking the mark of something genuine for something else, or saying in the name of an instance what it has signed | The mark is a signature over all of it, and so is that of a message between key keepers | yes |
 | Starting an instance of one's own with a copy of the master key, the keys for tokens and the password of the database | With `instances = true` in `[operators]`, only those count that people on other computers have approved, by a key that each instance has for itself. What others sign or say counts for nothing, and the `security_contacts` get mail | yes (also with real programs: with the settings of an instance, without them, with an old approval, after a restored backup) |
+| Going on with a copy of a master key that the operators have revoked, also with the audit log and everything else of a machine | After `iams replace-master-key`, nothing in the store is signed or sealed with it any more, every instance ends and never starts with it again, and it takes the operators to become one of the new ones | yes (also with real programs: with a copy of a whole machine, with the keys alone, and with the work interrupted at every step) |
+| Getting the keys that a new instance is given through the database | They are encrypted for a key that only the waiting machine has (HPKE), and that one is signed with the identity that the operators have approved. Somebody who can write to the database can keep it waiting, but can't put in a key of their own | yes |
 | Keeping an instance that was removed, or taking the order out of the database that removes it | The others stop believing it within five seconds of the order, and it ends. Each says which order it goes by, so a missing one shows. An order counts for one installation, and an older one never again | yes (also with real programs) |
 | Pretending to be an instance of an earlier version, which marks nothing | That counts for a day after an update, and for a week if it was there by then. The first instance of an installation knows that there is none | yes |
 | Signing an account, a role or an application with a copied master key, in a backup or with a date from long ago | The log has a fingerprint of everything that was signed. `iams backup check` names what isn't in there, `restore` only brings it back if it is told to, and `--intruder-since` switches it off or leaves it out. The log also says when the store had it for the first time | yes (with a copied key) |
@@ -760,9 +762,10 @@ Tracked in the roadmap:
 - **The machine with the key keeper is worth everything.** Root there has the master key, which every instance has.
   `iams backup restore --new-master-key` makes it worthless, but somebody has to notice first and do that. Whoever uses a
   copy of it from elsewhere gives themselves away. Root on the running machine doesn't have to: the key for the marks is in
-  the memory there, which is kept out of swap and crash dumps, but root can read it. There is no way for one instance to
-  tell the others to stop trusting the master key. Two machines move the internet away
-  from it. They don't help against somebody who comes from the inside.
+  the memory there, which is kept out of swap and crash dumps, but root can read it. If you have
+  [operators](ADMINISTRATION.md#commands-that-need-the-approval-of-somebody-elsewhere), [one
+  command](RECOVERY.md#a-stolen-master-key) at any instance has all of them stop trusting the master key. Two machines move
+  the internet away from it. They don't help against somebody who comes from the inside.
 - **Two machines share a line.** Whoever has the front machine can keep the key keeper busy with questions, up to the limits
   that a server has, and can cut the connection. Then nobody can sign in, which was so before.
   TLS between the two isn't safe against somebody who records it for a quantum computer; typed passwords in it
@@ -806,8 +809,9 @@ Tracked in the roadmap:
 - **A new master key doesn't make anybody forget.** Whoever had the old one and the store can still guess
   passwords, as fast as their computers can, and knows the seeds of authenticator apps. `--forget-passwords` helps
   against that, and costs everybody without a passkey an invitation. Which passwords were typed in front of an
-  intruder is in the audit log, where root can take it out. It also takes a backup and an interruption:
-  a running IAMS can't change its master key.
+  intruder is in the audit log, where root can take it out. IAMS isn't there while the key is replaced, which takes
+  seconds for the others to end and then as long as it takes to sign everything again. Without operators who approve instances,
+  the others have to be stopped by hand.
 - **One account that goes back to an older version** while IAMS isn't running isn't told apart from a change that
   couldn't be saved, so there is no mail about it. If it happens to several while it is running, there is one, and
   the next start doesn't say it again, not even if the newer versions were back in the meantime. Nothing in the log shows that the store ever had an account from the

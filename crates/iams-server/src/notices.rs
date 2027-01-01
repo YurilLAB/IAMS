@@ -22,10 +22,10 @@ use iams_oidc::defence::{
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
     AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED,
     COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_REFUSED, INSTANCE_TWICE,
-    LET_IN, LONG_SILENCE, MESSAGES_MISSING, MISTAKE, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER,
-    OPERATORS_SET, ORDERS_MISSING, RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR,
-    RESTARTED, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER,
-    TAKEN_BACK, TOO_MANY_LEFT, UNRECORDED, is_bait, sign,
+    LET_IN, LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, MISTAKE, NOT_APPROVED,
+    NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, ORDERS_MISSING, RECORD_OUTDATED, RECORDS_FORGED,
+    RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE,
+    SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT, UNRECORDED, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -113,7 +113,7 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 60] = [
+const BY_WEIGHT: [&str; 61] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
@@ -146,6 +146,7 @@ const BY_WEIGHT: [&str; 60] = [
     "system.records_signed",
     AUDIT_LOG_BEGUN,
     BACKUP_RESTORED,
+    MASTER_KEY_REPLACED,
     TAKEN_BACK,
     LET_IN,
     SETTINGS_CHANGED,
@@ -206,6 +207,7 @@ fn subject(worst: &Record) -> String {
         AUDIT_LOG_BEGUN => "there is another audit log",
         BACKUP_OVERDUE => "it is time for a backup",
         BACKUP_RESTORED => "a backup was restored",
+        MASTER_KEY_REPLACED => "there is a new master key",
         LET_IN => "somebody was let in without a password",
         TAKEN_BACK => "changes were taken back at the machine",
         NOT_APPROVED => "somebody has got around the operators",
@@ -567,6 +569,11 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
                 }
                 false => "",
             },
+        ),
+        MASTER_KEY_REPLACED => String::from(
+            "IAMS goes on with a new master key, and everything was signed and sealed anew. Nobody \
+             can do anything with a copy of the old one. Everybody has to sign in again. If nobody \
+             of yours has done that, somebody has got at the machine that IAMS runs on.",
         ),
         LET_IN => format!(
             "Somebody has used `iams let-in` at the machine that IAMS runs on, for the account {:?} \
