@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/iams-owl.png" width="112" height="112" alt="IAMS gold owl">
+</p>
+
 # IAMS
 
 **Identity and access management that expects to be attacked.**
