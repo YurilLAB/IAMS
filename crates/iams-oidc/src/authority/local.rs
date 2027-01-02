@@ -42,7 +42,7 @@ use super::decoy::{Decoys, Place};
 use super::doubts::{Company, Shown as ShownVersion, Worth};
 use super::ends::{self, KeptEnd};
 use super::instances::{self, Exchanged, Instances, Reported, Told};
-use super::keepers::{ForKeepers, HeardKeepers, Keepers, Letter, News};
+use super::keepers::{ForKeepers, HeardKeepers, InstancesThere, Keepers, Letter, News};
 use super::losses::{Losses, StoreList};
 use super::membership::Membership;
 use super::newest::{Newest, SIGNED, on_top_of};
@@ -2353,7 +2353,7 @@ impl LocalAuthority {
                 self.record(event)?;
             }
         }
-        for event in heard.missing_events() {
+        for event in heard.missing_events().chain(heard.behind.iter().cloned()) {
             self.record(event)?;
         }
         for stranger in &heard.strangers {
@@ -2389,6 +2389,7 @@ impl LocalAuthority {
         }
         Ok(HeardKeepers {
             strange: heard.strange,
+            is_new: heard.is_new,
         })
     }
 
@@ -2464,8 +2465,12 @@ impl LocalAuthority {
         Ok(())
     }
 
-    pub(super) fn count_instances(&self) -> Result<usize, Refusal> {
-        Ok(self.keepers.lock().count(self.now()))
+    pub(super) fn count_instances(&self) -> Result<InstancesThere, Refusal> {
+        let keepers = self.keepers.lock();
+        Ok(InstancesThere {
+            there: keepers.count(self.now()),
+            behind: keepers.behind(),
+        })
     }
 
     pub(super) fn tally(&self) -> Result<iams_audit::Tally, Refusal> {

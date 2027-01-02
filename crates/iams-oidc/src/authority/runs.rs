@@ -79,6 +79,12 @@ impl Began {
         &self.instance
     }
 
+    /// Its public key, if this has its mark.
+    pub(super) fn has_marked(&self, json: &[u8]) -> Option<&str> {
+        let marked = Marked::read(json)?;
+        marked.is_by(&self.verifying_key()?).then_some(&self.key)
+    }
+
     /// Nothing if the record is about something else.
     fn of(record: &Record) -> Option<Self> {
         let is_one = [RUN_BEGAN, RUN_ELSEWHERE].contains(&&*record.action);

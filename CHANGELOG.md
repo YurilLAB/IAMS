@@ -22,6 +22,8 @@ The first release with programs to download. [Get it](docs/GETTING_STARTED.md#ge
 - It runs as separate processes: the one that faces the internet has no keys, no passwords and no way out. It can have a
   machine of its own, or several behind a load balancer.
 - Operators approve each new instance, so stolen keys aren't enough to add one.
+- Instances defend themselves as one, and confirm to each other that they know whose account was disabled. If one that is
+  running doesn't, the `security_contacts` get mail.
 - The audit log shows whether somebody has changed it, and a copy can go to another machine.
 
 **When something goes wrong**

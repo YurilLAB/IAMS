@@ -46,6 +46,7 @@ pub mod appointed;
 mod browsers;
 pub mod compared;
 mod configured;
+mod confirmed;
 pub mod decoy;
 mod doubts;
 mod ends;
@@ -108,7 +109,7 @@ pub use configured::Configured;
 pub use ends::KeptEnd;
 pub use guarded::GuardedStore;
 pub use instances::{Exchanged, LONGEST as LONGEST_MESSAGE, MOST_REPORTED, Reported, Told};
-pub use keepers::{ForKeepers, HeardKeepers};
+pub use keepers::{ForKeepers, HeardKeepers, InstancesThere};
 pub use local::{Keys, LocalAuthority, Mark, Rules, Signed, on_behalf_of};
 pub use losses::StoreList;
 pub use noted::{BACKUP_MADE, BackupMade, Noted};
@@ -1019,8 +1020,9 @@ questions! {
     /// [`orders`].
     HearOrders = hear_orders(given: Vec<String>) -> HeardOrders;
 
-    /// How many instances there are, as far as this one knows.
-    Instances = count_instances() -> usize;
+    /// How many instances there are, as far as this one knows, and how many of them don't
+    /// hear what it says.
+    Instances = count_instances() -> InstancesThere;
 
     /// Whether there was an alarm, here or in another instance, that nobody has looked
     /// into.

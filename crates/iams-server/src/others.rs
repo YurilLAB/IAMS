@@ -332,13 +332,20 @@ impl Others {
                 self.heard(keeper.hear(some, None)?);
             } else {
                 // Nobody has anything of that length to say.
-                self.heard(HeardKeepers { strange: 1 });
+                self.heard(HeardKeepers {
+                    strange: 1,
+                    ..HeardKeepers::default()
+                });
             }
         }
         Ok(())
     }
 
-    fn heard(&mut self, HeardKeepers { strange }: HeardKeepers) {
+    fn heard(&mut self, HeardKeepers { strange, is_new }: HeardKeepers) {
+        if is_new {
+            // Whoever has said it waits for that.
+            self.shown_at = None;
+        }
         if strange > 0 && !self.warned {
             self.warned = true;
             tracing::warn!(

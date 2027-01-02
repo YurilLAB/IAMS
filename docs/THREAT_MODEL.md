@@ -194,7 +194,8 @@ deployment risks. Production activation is blocked.
 | Forged signatures in XML: an element that is signed and another one that is read, comments in names, parsers that disagree | IAMS goes by no signature in XML, so there is nothing of the kind to get wrong. What it signs itself is written in canonical form, so that nothing has to be read in another way than it is sent | yes (also with two SAML libraries that others use) |
 | A SAML request that somebody has made up: another address for the answer, entities that grow, a document that never ends | The answer goes only to an address that is registered. The reader knows no document types and no entities of its own, and has limits for size, depth and number | yes (also with random and altered documents) |
 | A SAML statement for one application that is used at another one, later, or as the answer to a question of somebody else | It names the application, its address and the request, and is good for three minutes. The application has to check that, and all libraries can. With `starts_here`, there is no request to name | yes |
-| Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
+| Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail, and what is missing is said again | yes (also with two real servers) |
+| Keeping one instance from hearing of it, with another database or from inside of its porter, so that an account that was disabled can still be used there | Each key keeper says what it has heard of the others. If one that is running hasn't heard something for two minutes, those who have said it write to the `security_contacts`. Somebody with a copy of the keys can't say that it has | yes (also with two whole servers) |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
 | Password lookups revealing passwords | Only five of 40 hash digits are sent, with padded answers so that their size says nothing; redirects are not followed; the request carries nothing about the deployment or the user | yes |
@@ -636,7 +637,8 @@ Tracked in the roadmap:
   looks like an ordinary morning. They can't keep the others from reporting one that is
   noticed, and none of it opens an account.
 - **Whoever can write to the database can keep instances from hearing each other**, by deleting
-  their messages. Then each defends itself, as before, and each writes to the `security_contacts`.
+  their messages again and again. What the key keepers tell each other is said again, up to three times. After that, each
+  defends itself, as before, and each writes to the `security_contacts`.
 - **Whoever can write to the store can open accounts that were held back**, and end pauses after
   wrong passwords. Those marks are counters and not signed. The password is still needed, and
   the key keeper has its own count.
@@ -764,8 +766,9 @@ Tracked in the roadmap:
   `security_contacts`: it should come once.
 - **Keeping instances apart.** Somebody who can write to the database can remove *everything* that an
   instance says, from its start on or from some moment on. To the others, it looks as if that one were off: only
-  `iams_instances` and its alarm show it. An instance that was off for more than 30 days doesn't hear what the others
-  have said before that.
+  `iams_instances` and its alarm show it. But that one sees that the others don't hear it, and says so
+  (`system.instance_behind`), unless it is kept from hearing them as well. An instance that was off for more than 30 days doesn't
+  hear what the others have said before that.
 - **Organisations aren't signed.** Somebody who can write to the database can rename one, or
   add one, which has no accounts then.
 - **Without a collector, cutting off the audit log is noticed, not prevented.** Somebody who has the machine *and* can

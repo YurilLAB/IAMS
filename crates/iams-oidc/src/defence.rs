@@ -1306,6 +1306,10 @@ pub const AUDIT_LOG_DIFFERS: &str = "system.audit_log_differs";
 /// Messages of another instance, by which it says whose account was disabled, are
 /// not in the store.
 pub const MESSAGES_MISSING: &str = "system.messages_missing";
+/// Another instance is there, but doesn't hear what this one says.
+pub const INSTANCE_BEHIND: &str = "system.instance_behind";
+/// It does again, and has heard everything.
+pub const INSTANCE_CAUGHT_UP: &str = "system.instance_caught_up";
 /// The store has an older version of an account than it had before.
 pub const RECORD_OUTDATED: &str = "system.record_outdated";
 
@@ -1388,6 +1392,8 @@ pub const NOTABLE: &[&str] = &[
     UNRECORDED,
     COLLECTOR_CHANGED,
     MESSAGES_MISSING,
+    INSTANCE_BEHIND,
+    INSTANCE_CAUGHT_UP,
     RECORDS_GONE,
     STORE_OLDER,
     ADMINISTRATOR_ADDED,

@@ -222,7 +222,9 @@ pub async fn page(s: &Shared) -> String {
                     Set security.alarms_since once somebody has.";
         page.one("iams_alarm_open", "gauge", help, u8::from(is_open));
         let help = "Instances of IAMS that this one hears of, with itself.";
-        page.one("iams_instances", "gauge", help, instances);
+        page.one("iams_instances", "gauge", help, instances.there);
+        let help = "Instances that are there and don't hear which accounts were disabled here.";
+        page.one("iams_instances_behind", "gauge", help, instances.behind);
         let help = "Records in the audit log. If there are ever fewer, somebody has cut it off.";
         page.one("iams_audit_log_records", "gauge", help, records);
         let name = "iams_events_total";

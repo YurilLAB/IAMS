@@ -42,6 +42,7 @@ collector, and **an audit log with fewer records than before**. To use it, call 
 | `iams_keeper_quorum_enforced` | Whether this running service enforces keeper approvals. Always 0 in this build |
 | `iams_scanner_pending`, `iams_scanner_peak`, `iams_scanner_busy_total` | Current and maximum outstanding requests and overload refusals on a local screened connection. Absent on a remote front |
 | `iams_instances` | How many instances with the same database this one hears of, with itself |
+| `iams_instances_behind` | How many of them are running and don't hear which accounts were disabled here. It should be 0 |
 | `iams_connections`, `iams_connections_max` | Open connections, by listener |
 | `iams_http_requests_total{route,status}`, `iams_http_request_duration_seconds` | Requests, and how long they took |
 

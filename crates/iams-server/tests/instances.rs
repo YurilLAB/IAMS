@@ -652,7 +652,7 @@ async fn nobody_comes_between_the_key_keepers() {
         one.raw.tell_keepers(body, now).await.unwrap();
         one.raw.show_keeper(body, body, now).await.unwrap();
     }
-    let count = |t: &T| t.state.provider.authority.count_instances().unwrap();
+    let count = |t: &T| t.state.provider.authority.count_instances().unwrap().there;
     tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
     assert_eq!((count(&one), count(&two)), (2, 2));
 
@@ -674,8 +674,68 @@ async fn nobody_comes_between_the_key_keepers() {
         tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
         assert_eq!((missing(&two), missing(&one)), (expected, 0), "{wait}");
     }
-    assert_eq!(recorded(&two, "record.signed_elsewhere"), 0);
     // It is told to people.
     let told = two.state.provider.audit.take_bundles();
     assert!(format!("{told:?}").contains("system.messages_missing"));
+
+    // The second one has said that something is missing, and the first one says it again. So
+    // whoever has removed it has won half a minute.
+    tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    assert_eq!(recorded(&two, "record.signed_elsewhere"), 1);
+    assert_eq!((missing(&two), missing(&one)), (1, 0));
+}
+
+/// The second instance gets its answers from a copy of the database that isn't up to date, or
+/// its porter was taken over. So it doesn't know that Bob was dismissed, nor that it has
+/// missed something. The first one does.
+#[tokio::test]
+async fn an_instance_that_hears_nothing_is_reported_by_the_others() {
+    let one = setup_with(one_of_several).await;
+    let two = another(&one, one_of_several);
+    let (mut a, mut b) = (Others::default(), Others::default());
+    tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    let behind = |t: &T| {
+        let there = t.state.provider.authority.count_instances().unwrap();
+        (there.there, there.behind)
+    };
+    assert_eq!((behind(&one), behind(&two)), ((2, 0), (2, 0)));
+
+    let id = user_id(&one, "bob").await;
+    let token = access(&sign_in(&one, "admin", "openid iams:admin:users").await);
+    let path = format!("/admin/v1/users/{id}/disable");
+    let answer = send(&one, api(Method::POST, &path, &token, None)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+
+    // It can still show that it is there, and nothing else gets through.
+    let elsewhere: &dyn iams_core::Store = &iams_core::MemoryStore::new();
+    for _ in 0..3 {
+        for t in [&one, &two] {
+            t.clock.advance(61);
+        }
+        tell_keepers(&mut [(&one, &mut a, vec![])]).await;
+        let (keeper, now) = (&*two.state.provider.authority, two.clock.now());
+        b.go(&keeper, elsewhere, vec![], now).await;
+        for sign in elsewhere.keepers().await.unwrap() {
+            one.raw.show_keeper("two", &sign, now).await.unwrap();
+        }
+    }
+    tell_keepers(&mut [(&one, &mut a, vec![])]).await;
+    let reported = |t: &T| recorded(t, "system.instance_behind");
+    assert_eq!((reported(&one), reported(&two)), (1, 0));
+    assert_eq!(behind(&one), (2, 1));
+    let told = one.state.provider.audit.take_bundles();
+    assert!(format!("{told:?}").contains("system.instance_behind"));
+    assert_eq!(recorded(&two, "record.signed_elsewhere"), 0);
+    assert_eq!(recorded(&two, "system.messages_missing"), 0);
+
+    // Once it has the right one again, it hears everything, and people hear of that, too.
+    for _ in 0..2 {
+        for t in [&one, &two] {
+            t.clock.advance(5);
+        }
+        tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    }
+    assert_eq!(recorded(&two, "record.signed_elsewhere"), 1);
+    assert_eq!(recorded(&one, "system.instance_caught_up"), 1);
+    assert_eq!((behind(&one), reported(&one)), ((2, 0), 1));
 }

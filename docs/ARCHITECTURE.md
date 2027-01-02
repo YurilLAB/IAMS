@@ -822,6 +822,24 @@ store has got it, so the numbers of a keeper have no gaps. Each keeper says once
 store should still have. If another one doesn't find them within 15 seconds, that is
 `system.messages_missing`, and the `security_contacts` hear of it.
 
+Who has heard what (`iams-oidc/src/authority/confirmed.rs`): an instance whose porter keeps everything from
+it doesn't know that there is something. So each sign of life also says, for each of the others, which of their messages that
+keeper has heard: all after one number, up to another one. Whoever has written them compares.
+
+```text
+keeper A ─ message 7: "disabled" ─► store ─► keeper B
+         ◄─ "of A, I have 1 to 7" ─────────  heard, nothing more to do
+         ◄─ "of A, I have those after 7" ──  it got lost: say it again, up to three times
+         ◄─ "of A, I have 1 to 6" ─────────  for two minutes: system.instance_behind
+```
+
+- The sign has the mark of the keeper that says it, or it counts as having heard nothing. So somebody with a copy of the keys
+  can't keep people from hearing of it.
+- Only instances that are there count: a sign within the last three minutes. Whoever starts later reads all
+  that the store has.
+- Builds from before 0.3.0 don't say what they have heard, and nobody waits for that. One that has said so once can't
+  go back to not saying it.
+
 A flood doesn't fill the database: 1,500 signs at once and 100 more a second from each instance, 500
 addresses a second, those with the most requests first. What nobody would act on is left out.
 

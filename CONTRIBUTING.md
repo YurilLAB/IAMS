@@ -57,6 +57,7 @@ crates/
   iams-webauthn passkey (WebAuthn) verification
   iams-audit    HMAC hash-chained audit log + verifier
   iams-core     tenants, users, roles, RBAC, Argon2id, policies, storage trait + backend
+  iams-saml     reads SAML requests and writes signed statements, without believing any XML
   iams-oidc     OAuth 2.0 / OIDC provider logic (framework-independent)
   iams-server   HTTP server (axum), sign-in pages, admin/account APIs, rate limits, `iams` CLI
   iams-store-postgres  PostgreSQL storage backend with migrations

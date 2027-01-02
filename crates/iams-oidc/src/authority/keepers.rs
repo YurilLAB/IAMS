@@ -17,8 +17,10 @@
 //! [`super::doubts`]). That one can write messages, too. So the real ones have a mark that
 //! takes a key which is only in the memory of a keeper that is running (see
 //! [`super::runs`]).
+//!
+//! And each says what it has heard of the others, see [`super::confirmed`].
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use iams_audit::{Event, Outcome, Record};
 use iams_core::UserId;
@@ -29,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use super::alarms::{self, Alarm};
 use super::compared::FINGERPRINT;
+use super::confirmed::{Contents, HasHeard, Listener, Unconfirmed};
 use super::doubts::Company;
 use super::losses::in_short;
 use super::membership::{Listed, Membership};
@@ -57,6 +60,8 @@ const VERSIONS_AGAIN_SECS: u64 = DAY;
 const MOST_UNTOLD: usize = 100_000;
 /// Keepers remembered at most. Each start is a new one.
 const MOST_OTHERS: usize = 10_000;
+/// A sign of life says of so many what was heard of them.
+const MOST_HEARD: usize = 100;
 /// A message may turn up a little later than a sign that speaks of it.
 const LATE_SECS: u64 = 15;
 /// An instance that isn't on the list may be one that hasn't started again since there is
@@ -163,6 +168,17 @@ pub struct ForKeepers {
 pub struct HeardKeepers {
     /// Messages that no keeper with this `master.key` has written.
     pub strange: usize,
+    /// There was something new, and the others wait for a sign that it has arrived.
+    pub is_new: bool,
+}
+
+/// Those that this one hears of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstancesThere {
+    /// With this one.
+    pub there: usize,
+    /// They don't hear what this one says, see `system.instance_behind`.
+    pub behind: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -201,6 +217,10 @@ struct Sign {
     /// The order of the operators that it goes by, if there was one.
     #[serde(default, skip_serializing_if = "is_none_yet")]
     order: u64,
+    /// What it has heard of those that are there, by their names. Builds from before 0.3.0
+    /// don't say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard: Option<BTreeMap<String, HasHeard>>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde asks like this")]
@@ -213,6 +233,8 @@ fn is_none_yet(order: &u64) -> bool {
 struct Other {
     /// Everything up to this number is settled.
     all_until: u64,
+    /// Something was missing among those up to this one.
+    missing_until: u64,
     heard: BTreeSet<u64>,
     says: Option<Numbers>,
     /// By the clock of this instance.
@@ -224,9 +246,33 @@ struct Other {
     keeper: Option<String>,
     /// By its own clock.
     wrote_at: u64,
+    /// The key that it marks its signs with. The first one counts.
+    run: Option<String>,
+    /// What it says that it has heard of this one. Nothing if it has a version that
+    /// doesn't say so.
+    has_heard: Option<HasHeard>,
 }
 
 impl Other {
+    fn is_there(&self, now: u64) -> bool {
+        self.seen_at.saturating_add(IS_THERE_SECS) > now
+    }
+
+    /// It `has_heard` so much, and has said so in this `sign`. Somebody with a copy of the keys
+    /// could say that as well, to keep people from hearing that it isn't so. Without the mark
+    /// of the one that it was from the start, it has heard nothing.
+    fn confirms(&mut self, has_heard: Option<HasHeard>, by: Option<&Began>, sign: &[u8]) {
+        let run = by.and_then(|began| began.has_marked(sign));
+        if let (None, Some(run)) = (&self.run, run) {
+            self.run = Some(run.into());
+        }
+        let is_by_it = run.is_some() && self.run.as_deref() == run;
+        // Nor does it go back to a version that doesn't say so.
+        if has_heard.is_some() || self.has_heard.is_some() {
+            self.has_heard = Some(has_heard.filter(|_| is_by_it).unwrap_or_default());
+        }
+    }
+
     fn is_new(&mut self, number: u64) -> bool {
         number > self.all_until && self.heard.insert(number)
     }
@@ -249,6 +295,9 @@ impl Other {
         }
         self.missing_since = None;
         self.all_until = self.all_until.max(last);
+        if missing > 0 {
+            self.missing_until = self.all_until;
+        }
         self.heard = self.heard.split_off(&self.all_until.saturating_add(1));
         missing
     }
@@ -288,6 +337,10 @@ pub(super) struct Heard {
     pub strangers: BTreeSet<Option<String>>,
     /// The last order that one of them goes by.
     pub order: u64,
+    /// Others don't hear what this one says, or do so again.
+    pub behind: Vec<Event>,
+    /// Whether there was anything that the others want to know of.
+    pub is_new: bool,
 }
 
 impl Heard {
@@ -308,6 +361,14 @@ struct Stranger {
     is_late: bool,
 }
 
+/// The next message, until the store has got it.
+#[derive(Debug)]
+struct Untold {
+    number: u64,
+    sealed: String,
+    contents: Contents,
+}
+
 /// This keeper among the others.
 #[derive(Debug)]
 pub(super) struct Keepers {
@@ -319,7 +380,10 @@ pub(super) struct Keepers {
     alarms: Vec<Alarm>,
     began_before: Vec<Began>,
     last: u64,
-    untold: Option<(u64, String)>,
+    untold: Option<Untold>,
+    /// Others haven't got this.
+    again: VecDeque<Contents>,
+    unconfirmed: Unconfirmed,
     /// Numbers of messages that the store has got, and when.
     told: VecDeque<(u64, u64)>,
     others: HashMap<String, Other>,
@@ -341,6 +405,8 @@ impl Keepers {
             began_before: Vec::new(),
             last: 0,
             untold: None,
+            again: VecDeque::new(),
+            unconfirmed: Unconfirmed::default(),
             told: VecDeque::new(),
             others: HashMap::new(),
             before: HashMap::new(),
@@ -462,35 +528,32 @@ impl Keepers {
         now: u64,
     ) -> ForKeepers {
         let began = me.map(|me| runs.began(me));
-        if let Some((number, _)) = self.untold.take_if(|(number, _)| got == Some(*number)) {
-            self.told.push_back((number, now));
-            self.last = number;
+        if let Some(told) = self.untold.take_if(|next| got == Some(next.number)) {
+            self.told.push_back((told.number, now));
+            self.last = told.number;
+            self.unconfirmed.add(told.number, told.contents, now);
         }
-        if self.untold.is_none() && self.has_more() {
-            let (mut news, mut size) = (Vec::new(), 0);
-            while let Some(next) = self.news.front()
-                && news.len() < MOST_NEWS
-                && (news.is_empty() || size + next.size() <= LONG)
-            {
-                size += next.size();
-                news.extend(self.news.pop_front());
-            }
-            let some = self.versions.len().min(MOST_VERSIONS);
-            let earlier = std::mem::take(&mut self.began_before);
+        if self.untold.is_none()
+            && let Some(contents) = self.next_contents()
+        {
             let message = Message {
                 from: self.me.clone(),
                 number: self.last + 1,
                 at: now,
-                news,
-                alarms: std::mem::take(&mut self.alarms),
-                began: began.iter().cloned().chain(earlier).collect(),
-                versions: self.versions.drain(..some).collect(),
+                news: contents.news.clone(),
+                alarms: contents.alarms.clone(),
+                began: began.iter().chain(&contents.began).cloned().collect(),
+                versions: contents.versions.clone(),
             };
             let json = serde_json::to_vec(&message).expect("plain structs serialize");
             let sealed = self
                 .membership
                 .sign(MESSAGE, key.seal(MESSAGE, &runs.mark(&json)));
-            self.untold = Some((message.number, sealed));
+            self.untold = Some(Untold {
+                number: message.number,
+                sealed,
+                contents,
+            });
         }
         // A day before the store forgets them.
         let is_gone = |at: u64| at + KEEPER_MESSAGES_KEPT_SECS - DAY <= now;
@@ -506,11 +569,15 @@ impl Keepers {
             },
             began,
             order,
+            heard: Some(self.heard_of_others(now)),
         };
+        let json = serde_json::to_vec(&sign).expect("plain structs serialize");
+        let sealed = key.seal(SIGN, &runs.mark(&json));
+        let next = self.untold.as_ref();
         ForKeepers {
             name: self.me.clone(),
-            sign: self.membership.sign(SIGN, seal(key, SIGN, &sign)),
-            message: self.untold.clone(),
+            sign: self.membership.sign(SIGN, sealed),
+            message: next.map(|next| (next.number, next.sealed.clone())),
         }
     }
 
@@ -519,6 +586,60 @@ impl Keepers {
             && self.versions.is_empty()
             && self.alarms.is_empty()
             && self.began_before.is_empty())
+    }
+
+    /// For one message. Nothing if there is nothing to say.
+    fn next_contents(&mut self) -> Option<Contents> {
+        // Alarms first, and then what should have been known long ago.
+        if self.alarms.is_empty()
+            && let Some(lost) = self.again.pop_front()
+        {
+            return Some(lost);
+        }
+        self.has_more().then_some(())?;
+        let (mut news, mut size) = (Vec::new(), 0);
+        while let Some(next) = self.news.front()
+            && news.len() < MOST_NEWS
+            && (news.is_empty() || size + next.size() <= LONG)
+        {
+            size += next.size();
+            news.extend(self.news.pop_front());
+        }
+        let some = self.versions.len().min(MOST_VERSIONS);
+        let mut contents = Contents::default();
+        contents.news = news;
+        contents.alarms = std::mem::take(&mut self.alarms);
+        contents.began = std::mem::take(&mut self.began_before);
+        contents.versions = self.versions.drain(..some).collect();
+        Some(contents)
+    }
+
+    /// What the others want to know: whether their messages have arrived here.
+    fn heard_of_others(&self, now: u64) -> BTreeMap<String, HasHeard> {
+        let there = self.others.iter().filter(|(_, other)| other.is_there(now));
+        let heard = there.map(|(name, other)| {
+            let heard = HasHeard {
+                after: other.missing_until,
+                until: other.all_until,
+            };
+            (name.clone(), heard)
+        });
+        heard.take(MOST_HEARD).collect()
+    }
+
+    /// Those that are there, and say what they have heard.
+    fn listeners(&self, now: u64) -> Vec<Listener<'_>> {
+        let there = self.others.iter().filter(|(_, other)| other.is_there(now));
+        let there = there.filter_map(|(name, other)| {
+            Some(Listener {
+                name,
+                instance: other.instance.as_deref(),
+                keeper: other.keeper.as_deref(),
+                has_heard: other.has_heard?,
+                at: other.seen_at,
+            })
+        });
+        there.collect()
     }
 
     /// Everything new in the store. If there are `signs`, there are no other
@@ -598,16 +719,20 @@ impl Keepers {
                 continue;
             };
             let sender = sender.map(str::to_owned);
-            let Some(Sign {
+            let json = key.open(SIGN, sign).ok();
+            let opened = json.and_then(|json| Some((serde_json::from_slice(&json).ok()?, json)));
+            let Some((sign, json)) = opened else {
+                heard.strange += 1;
+                continue;
+            };
+            let Sign {
                 from,
                 numbers,
                 mut began,
                 order,
-            }) = open(key, SIGN, sign)
-            else {
-                heard.strange += 1;
-                continue;
-            };
+                heard: has_heard,
+            } = sign;
+            let has_heard = has_heard.map(|all| all.get(&self.me).copied().unwrap_or_default());
             if let Some(run) = &mut began {
                 run.keeper.clone_from(&sender);
             }
@@ -628,6 +753,7 @@ impl Keepers {
                 other.keeper = sender;
                 heard.order = heard.order.max(order);
                 other.instance = began.as_ref().map(|b| b.instance().into());
+                other.confirms(has_heard, began.as_ref(), &json);
                 heard.began.extend(began);
             }
         }
@@ -635,18 +761,30 @@ impl Keepers {
             if other.instance.is_none() && other.says.is_some() && other.seen_at == now {
                 heard.older.push(name.clone());
             }
+            let before = other.all_until;
             let missing = other.missing(now);
             if missing > 0 {
                 heard.missing.push((name.clone(), missing));
             }
+            heard.is_new |= other.all_until > before;
         }
+        // It borrows all of it.
+        let mut unconfirmed = std::mem::take(&mut self.unconfirmed);
+        let (again, behind) = unconfirmed.compare(&self.listeners(now));
+        self.unconfirmed = unconfirmed;
+        self.again.extend(again);
+        heard.behind = behind;
         heard
+    }
+
+    /// How many others are there and don't hear what this one says.
+    pub(super) fn behind(&self) -> usize {
+        self.unconfirmed.behind()
     }
 
     /// Who else there is. `heard_at`: when the store was read for the last time.
     pub(super) fn company(&self, me: Option<&str>, heard_at: Option<u64>, now: u64) -> Company {
-        let is_there = |o: &Other| o.seen_at.saturating_add(IS_THERE_SECS) > now;
-        let there = self.others.values().filter(|o| is_there(o));
+        let there = self.others.values().filter(|o| o.is_there(now));
         // One that has said nothing since then may have crashed right after signing
         // something.
         let last_said = there.clone().map(|o| o.seen_at);
@@ -677,9 +815,7 @@ impl Keepers {
 
     /// How many instances there are, with this one.
     pub(super) fn count(&self, now: u64) -> usize {
-        let others = self.others.values();
-        let there = others.filter(|o| o.seen_at.saturating_add(IS_THERE_SECS) > now);
-        1 + there.count()
+        1 + self.others.values().filter(|o| o.is_there(now)).count()
     }
 
     /// Nothing for this one itself.
@@ -742,11 +878,6 @@ pub(super) fn how_many_are_there(key: &SealKey, signs: &[String], now: u64) -> u
     logs.len()
 }
 
-fn seal(key: &SealKey, context: &[u8], what: &impl Serialize) -> String {
-    let json = serde_json::to_vec(what).expect("plain structs serialize");
-    key.seal(context, &json)
-}
-
 fn open<T: serde::de::DeserializeOwned>(key: &SealKey, context: &[u8], what: &str) -> Option<T> {
     let json = key.open(context, what).ok()?;
     serde_json::from_slice(&json).ok()
@@ -764,6 +895,10 @@ mod tests {
 
     fn key() -> SealKey {
         SealKey::new(&[1; 32])
+    }
+
+    fn seal(key: &SealKey, context: &[u8], what: &impl Serialize) -> String {
+        key.seal(context, &serde_json::to_vec(what).unwrap())
     }
 
     impl Keepers {
@@ -1172,6 +1307,247 @@ mod tests {
         assert_eq!(heard.messages[0].began, [began, earlier]);
         assert!(runs.is_by_a_keeper(&heard.messages[0].json));
         assert_eq!(tell(Some(number)), None);
+    }
+
+    /// An instance with keepers of its own, and what the store shows it.
+    struct Instance {
+        keeper: Keepers,
+        runs: Runs,
+        name: &'static str,
+        got: Option<u64>,
+    }
+
+    impl Instance {
+        fn new(name: &'static str) -> Self {
+            let (keeper, runs, got) = (Keepers::new(NOW), Runs::new(NOW), None);
+            Self {
+                keeper,
+                runs,
+                name,
+                got,
+            }
+        }
+
+        /// Its next message, if there is one, and its sign.
+        fn says(&mut self, now: u64) -> (Option<String>, String) {
+            let who = (&self.runs, Some(self.name.to_string()), 0);
+            let told = self.keeper.tell(&key(), who, self.got, now);
+            self.got = told.message.as_ref().map(|(number, _)| *number);
+            (told.message.map(|(_, message)| message), told.sign)
+        }
+
+        /// All that it has to say, and the sign after that.
+        fn says_all(&mut self, now: u64) -> (Vec<String>, String) {
+            let mut messages = Vec::new();
+            loop {
+                let (message, sign) = self.says(now);
+                match message {
+                    Some(message) => messages.push(message),
+                    None => return (messages, sign),
+                }
+            }
+        }
+
+        fn hears(&mut self, messages: &[String], signs: &[&String], now: u64) -> Heard {
+            let signs: Vec<_> = signs.iter().map(|s| (*s).clone()).collect();
+            self.keeper.hear(&key(), messages, Some(&signs), now)
+        }
+    }
+
+    fn of_behind(heard: &Heard) -> Vec<(&str, &str)> {
+        let events = heard.behind.iter();
+        let named = events.map(|e| (&*e.action, &*e.details["instance"]));
+        named.collect()
+    }
+
+    /// Somebody removes them from the store.
+    #[test]
+    fn what_got_lost_is_said_again() {
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        let alarm = Alarm::unrecorded(NOW, "read the keys").unwrap();
+        one.keeper.add(signed(1));
+        one.keeper.add_alarms(vec![alarm.clone()]);
+        one.keeper.add_version(&hash::fingerprint("1"));
+        let mut now = NOW;
+        // They are never heard. After the third time, one gives up, and people hear of it.
+        for (times, is_over) in [(1, false), (2, false), (3, false), (4, true)] {
+            let (messages, sign) = one.says_all(now);
+            assert_eq!(messages.len(), 1, "time {times}");
+            two.hears(&[], &[&sign], now);
+            now += LATE_SECS;
+            let heard = two.hears(&[], &[&sign], now);
+            assert_eq!((heard.missing.len(), heard.is_new), (1, true));
+            let sign = two.says_all(now).1;
+            let heard = one.hears(&[], &[&sign], now);
+            assert!(heard.behind.is_empty());
+            assert_eq!(one.says(now).0.is_none(), is_over, "time {times}");
+            one.got = None;
+        }
+        now += super::super::confirmed::WITHIN_SECS;
+        let sign = two.says(now).1;
+        let heard = one.hears(&[], &[&sign], now);
+        assert_eq!(of_behind(&heard), [("system.instance_behind", "two")]);
+
+        // If only the first one was lost, the second one has all of it.
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        one.keeper.add(signed(1));
+        one.keeper.add_alarms(vec![alarm.clone()]);
+        one.keeper.add_version(&hash::fingerprint("1"));
+        let sign = one.says_all(NOW).1;
+        for at in [NOW, NOW + LATE_SECS] {
+            two.hears(&[], &[&sign], at);
+        }
+        let sign = two.says(NOW + LATE_SECS).1;
+        one.hears(&[], &[&sign], NOW + LATE_SECS);
+        // Something new comes up. That doesn't get mixed up with it.
+        one.keeper.add(signed(2));
+        let (messages, sign) = one.says_all(NOW + 20);
+        assert_eq!(messages.len(), 2);
+        let heard = two.hears(&messages, &[&sign], NOW + 20);
+        assert_eq!(targets(&heard), ["account 1", "account 2"]);
+        assert_eq!(heard.alarms, [alarm]);
+        assert_eq!(heard.messages[0].versions.len(), 1);
+        let sign = two.says(NOW + 20).1;
+        one.hears(&[], &[&sign], NOW + 20);
+        assert!(one.says(NOW + 20).0.is_none());
+        assert_eq!(one.keeper.unconfirmed.open(), 0);
+    }
+
+    /// One whose porter keeps everything from it doesn't know that there is something.
+    #[test]
+    fn whoever_hears_nothing_is_noticed_by_the_others() {
+        use super::super::confirmed::WITHIN_SECS;
+
+        let [mut one, mut two, mut three] = ["one", "two", "three"].map(Instance::new);
+        one.keeper.add(signed(1));
+        let (messages, sign) = one.says_all(NOW);
+        let heard = two.hears(&messages, &[&sign], NOW);
+        assert!(heard.is_new);
+        assert!(!two.hears(&messages, &[&sign], NOW).is_new);
+        let mut latest = String::new();
+        let mut step = |now: u64, three: &mut Instance, latest: &mut String| {
+            *latest = one.says(now).1;
+            let signs = [two.says(now).1, three.says(now).1];
+            let heard = one.hears(&[], &[&signs[0], &signs[1]], now);
+            let behind = of_behind(&heard);
+            let behind: Vec<_> = behind.iter().map(|(a, b)| format!("{a} {b}")).collect();
+            (behind, one.keeper.unconfirmed.open(), one.keeper.behind())
+        };
+        assert_eq!(step(NOW, &mut three, &mut latest), (vec![], 1, 0));
+        let almost = NOW + WITHIN_SECS - 1;
+        assert_eq!(step(almost, &mut three, &mut latest), (vec![], 1, 0));
+        let late = vec!["system.instance_behind three".to_string()];
+        assert_eq!(step(almost + 1, &mut three, &mut latest), (late, 1, 1));
+        // Once.
+        assert_eq!(step(almost + 60, &mut three, &mut latest), (vec![], 1, 1));
+        three.hears(&messages, &[&latest], almost + 70);
+        let again = vec!["system.instance_caught_up three".to_string()];
+        assert_eq!(step(almost + 70, &mut three, &mut latest), (again, 0, 0));
+        assert_eq!(step(almost + 130, &mut three, &mut latest), (vec![], 0, 0));
+    }
+
+    /// One that has ended doesn't have to hear anything. It reads everything when it is back.
+    #[test]
+    fn nobody_waits_for_whoever_is_gone() {
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        let sign = two.says(NOW).1;
+        one.hears(&[], &[&sign], NOW);
+        one.keeper.add(signed(1));
+        one.says_all(NOW);
+        assert_eq!(one.keeper.unconfirmed.open(), 1);
+        // The store still has its last sign.
+        for at in [NOW + IS_THERE_SECS - 1, NOW + IS_THERE_SECS] {
+            assert!(one.hears(&[], &[&sign], at).behind.is_empty());
+        }
+        assert_eq!(one.keeper.unconfirmed.open(), 0);
+    }
+
+    /// Builds from before 0.3.0 don't say what they have heard. And somebody who has a copy of the
+    /// keys may say whatever they like.
+    #[test]
+    fn only_a_keeper_itself_can_say_what_it_has_heard() {
+        use super::super::confirmed::WITHIN_SECS;
+
+        /// Without `heard`, as it was before.
+        fn without(sign: &str, runs: Option<&Runs>, to: &dyn Fn(&mut Sign)) -> String {
+            let mut sign: Sign = open(&key(), SIGN, sign).unwrap();
+            to(&mut sign);
+            let json = serde_json::to_vec(&sign).unwrap();
+            let json = runs.map_or(json.clone(), |runs| runs.mark(&json));
+            key().seal(SIGN, &json)
+        }
+        let later = NOW + WITHIN_SECS;
+        let behind = |change: &dyn Fn(&Instance, &str, &str) -> String| {
+            let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+            one.keeper.add(signed(1));
+            one.says_all(NOW);
+            let first = two.says(NOW).1;
+            one.hears(&[], &[&first], NOW);
+            let me = one.keeper.me.clone();
+            let genuine = two.says(later).1;
+            let sign = change(&two, &genuine, &me);
+            of_behind(&one.hears(&[], &[&sign], later)).len()
+        };
+        assert_eq!(behind(&|_, sign, _| sign.into()), 1);
+        let has_all = |me: &str| {
+            let me = me.to_string();
+            let heard = HasHeard { after: 0, until: 1 };
+            move |sign: &mut Sign| sign.heard = Some([(me.clone(), heard)].into())
+        };
+        // It would be enough if it said so itself.
+        let itself =
+            |two: &Instance, sign: &str, me: &str| without(sign, Some(&two.runs), &has_all(me));
+        assert_eq!(behind(&itself), 0);
+        // With no mark, and with that of somebody else, in the same name or another one.
+        assert_eq!(behind(&|_, sign, me| without(sign, None, &has_all(me))), 1);
+        let thief = Runs::new(NOW);
+        assert_eq!(
+            behind(&|_, sign, me| without(sign, Some(&thief), &has_all(me))),
+            1
+        );
+        let as_thief = |sign: &mut Sign, me: &str| {
+            has_all(me)(sign);
+            sign.began = Some(thief.began("two".into()));
+        };
+        assert_eq!(
+            behind(&|_, sign, me| without(sign, Some(&thief), &|s| as_thief(s, me))),
+            1
+        );
+        // Nor does it help to look like an earlier version all of a sudden.
+        let older = |sign: &mut Sign| sign.heard = None;
+        assert_eq!(behind(&|_, sign, _| without(sign, None, &older)), 1);
+
+        // One that has always been one is left alone.
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        one.keeper.add(signed(1));
+        one.says_all(NOW);
+        for at in [NOW, later, later + 60] {
+            let sign = without(&two.says(at).1, None, &older);
+            assert!(one.hears(&[], &[&sign], at).behind.is_empty());
+            assert_eq!(one.keeper.count(at), 2);
+        }
+        assert_eq!(one.keeper.unconfirmed.open(), 0);
+    }
+
+    #[test]
+    fn what_nobody_confirms_has_a_limit() {
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        let sign = two.says(NOW).1;
+        one.hears(&[], &[&sign], NOW);
+        for n in 0..150 {
+            one.keeper.add(signed(n));
+            one.says_all(NOW);
+        }
+        assert_eq!(one.keeper.unconfirmed.open(), 150);
+        assert_eq!(one.keeper.unconfirmed.kept(), 100);
+        // All of them are lost. What is still known is said again.
+        let last = one.says(NOW).1;
+        for at in [NOW, NOW + LATE_SECS] {
+            two.hears(&[], &[&last], at);
+        }
+        let sign = two.says(NOW + LATE_SECS).1;
+        one.hears(&[], &[&sign], NOW + LATE_SECS);
+        assert_eq!(one.says_all(NOW + LATE_SECS).0.len(), 100);
     }
 
     /// Everything that is signed, as far as the log says which version that is.

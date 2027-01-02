@@ -21,11 +21,12 @@ use iams_oidc::defence::{
     AFTER_A_RESTART, ALARM, ALARM_ELSEWHERE, ALARM_OPEN, APPLICATION_ACCESS, APPLICATION_ELSEWHERE,
     AUDIT_LOG_BEGUN, AUDIT_LOG_CUT, AUDIT_LOG_DIFFERS, AUDIT_LOG_NOT_OUTSIDE,
     AUDIT_LOG_OUTSIDE_AGAIN, AUDIT_LOG_TOUCHED, BACKUP_OVERDUE, BACKUP_RESTORED, BROWSER_SWAPPED,
-    COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_JOINED, INSTANCE_REFUSED, INSTANCE_TWICE,
-    LET_IN, LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING, MISTAKE, NOT_APPROVED,
-    NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, ORDERS_MISSING, RECORD_OUTDATED, RECORDS_FORGED,
-    RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED, SESSION_OVERUSED, SETTINGS_CHANGED, SOURCE_ELSEWHERE,
-    SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT, UNRECORDED, is_bait, sign,
+    COLLECTOR_CHANGED, COUNTS, FRONT_REFUSED, INSTANCE_BEHIND, INSTANCE_CAUGHT_UP, INSTANCE_JOINED,
+    INSTANCE_REFUSED, INSTANCE_TWICE, LET_IN, LONG_SILENCE, MASTER_KEY_REPLACED, MESSAGES_MISSING,
+    MISTAKE, NOT_APPROVED, NOT_AS_SHOWN, OPERATORS_DIFFER, OPERATORS_SET, ORDERS_MISSING,
+    RECORD_OUTDATED, RECORDS_FORGED, RECORDS_GONE, RECORDS_UNCLEAR, RESTARTED, SESSION_OVERUSED,
+    SETTINGS_CHANGED, SOURCE_ELSEWHERE, SOURCE_ENDS, STORE_OLDER, TAKEN_BACK, TOO_MANY_LEFT,
+    UNRECORDED, is_bait, sign,
 };
 use iams_oidc::unused::Unused;
 use jiff::tz::TimeZone;
@@ -113,10 +114,11 @@ impl Notices {
 }
 
 /// What matters least, and so on.
-const BY_WEIGHT: [&str; 61] = [
+const BY_WEIGHT: [&str; 63] = [
     "attack.ended",
     "bait",
     AUDIT_LOG_OUTSIDE_AGAIN,
+    INSTANCE_CAUGHT_UP,
     "auth.held_back",
     "admin.approval_refused",
     APPLICATION_ACCESS,
@@ -162,6 +164,7 @@ const BY_WEIGHT: [&str; 61] = [
     "decoy.used",
     RECORD_OUTDATED,
     MESSAGES_MISSING,
+    INSTANCE_BEHIND,
     ORDERS_MISSING,
     INSTANCE_TWICE,
     INSTANCE_JOINED,
@@ -233,6 +236,8 @@ fn subject(worst: &Record) -> String {
         INSTANCE_REFUSED => "something that isn't an approved instance has the keys",
         ORDERS_MISSING => "somebody has removed an order of the operators",
         MESSAGES_MISSING => "somebody has removed messages from the database",
+        INSTANCE_BEHIND => "an instance doesn't hear which accounts were disabled",
+        INSTANCE_CAUGHT_UP => "all instances know again which accounts were disabled",
         RECORD_OUTDATED => "the database has an older version of an account",
         "decoy.used" if is_bait(worst) => "somebody has taken the bait",
         "decoy.used" => "somebody has used a decoy",
@@ -849,6 +854,18 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              backup of the database, that is why. If not, somebody has removed them who can write \
              to it, perhaps to use an account that was disabled.",
             detail("missing"),
+        ),
+        INSTANCE_BEHIND => format!(
+            "The instance {:?} is running, but it doesn't say that it has heard what this one tells \
+             the others: whose account was disabled or signed out, for example. Somebody may \
+             still get in there with such an account. Stop that instance until you know \
+             why. It may have another database than the others, or a copy of it that isn't up to \
+             date. If not, somebody may have taken over the machine.",
+            detail("instance"),
+        ),
+        INSTANCE_CAUGHT_UP => format!(
+            "The instance {:?} has heard everything now that this one has told the others.",
+            detail("instance"),
         ),
         RECORD_OUTDATED => format!(
             "The database had a newer version of the account {:?} ({account}), and has an older \

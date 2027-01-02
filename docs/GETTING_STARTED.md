@@ -181,9 +181,11 @@ They defend themselves as one, with nothing to set up:
   `attack.noticed_elsewhere` in their audit logs. If the one that wanted to doesn't say
   within a minute that it has, another one does.
 
-If somebody removes messages between the key keepers, the `security_contacts` get mail: they are
-numbered, and each says every minute what its last one was. `iams_instances` among the
-[numbers](MONITORING.md#let-a-monitoring-system-watch) is how many instances hear each other.
+If somebody removes messages between the key keepers, the `security_contacts` get mail, and the messages are sent again: they are
+numbered, and each key keeper says every minute what its last one was, and what it has heard of the others. So they
+also get mail if an instance is running and doesn't hear which accounts were disabled (`system.instance_behind`). Stop that
+one until you know why. `iams_instances` and `iams_instances_behind` among the
+[numbers](MONITORING.md#let-a-monitoring-system-watch) say how many hear each other.
 
 If messages don't get through, each of them defends itself. Their clocks should agree to
 a few seconds, as for codes of authenticator apps.
