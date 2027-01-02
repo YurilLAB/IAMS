@@ -120,7 +120,12 @@ jobs:
         with:
           path: files
           merge-multiple: true
-      - run: cd files && test "$(ls | wc -l)" = 2 && sha256sum -- *.tar.gz | tee SHA256SUMS
+      - name: Their checksums
+        working-directory: files
+        run: |
+          files=(*.tar.gz)
+          test "${#files[@]}" = 2
+          sha256sum -- "${files[@]}" | tee SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: files/SHA256SUMS
