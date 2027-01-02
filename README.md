@@ -8,7 +8,8 @@
 
 IAMS (Identity Access Management Security) signs people in to your applications, decides who may do
 what, and keeps a record that shows if somebody has tampered with it. You run it yourself. It speaks OpenID
-Connect and OAuth 2.0, so most applications can use it with a library that they already have.
+Connect and OAuth 2.0, and SAML 2.0 with applications that know nothing newer, so most of them can use it as they are
+or with a library that they already have.
 
 Attackers now let AI agents do the work: thousands of accounts at once, each with only a few tries. IAMS
 [notices that and reacts by itself](docs/ATTACKS.md), and it is built so that whoever breaks into one part of

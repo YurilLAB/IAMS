@@ -70,7 +70,8 @@ property ships with a test proving it.
 - **v0.3, an anchor for the audit log**: whoever takes over the machine can't cut off what they did
   without somebody noticing.
 - **v0.3, key keepers tell each other** who was disabled, signed out or relieved of a role, so that an older
-  version of an account is refused at every instance.
+  version of an account is refused at every instance. They confirm what they have heard, and people get mail if one
+  that is running doesn't.
 - **v0.3, invitations**: new people choose their own first password, by a link that they get by e-mail, so
   that no administrator has to know it and pass it on.
 - **v0.3, SCIM 2.0**: the system that knows who works there switches off the accounts of people who have
