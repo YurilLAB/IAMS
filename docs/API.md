@@ -23,9 +23,9 @@ Every call needs the area's scope in the token **and** the permission.
 | `POST /users/{id}/roles` · `DELETE /users/{id}/roles/{role}` | `iams:admin:roles` | `iams:roles:assign`; with `"hours": 8`, the role [ends by itself](ADMINISTRATION.md#administrators-for-some-hours) |
 | `GET /approvals` · `POST /approvals/{id}/approve` · `POST /approvals/{id}/refuse` | that of the change | that of the change |
 | `GET /roles` · `POST /roles` | `iams:admin:roles` | `iams:roles:read` · `iams:roles:write` |
-| `GET /clients` | `iams:admin:clients` | `iams:clients:read` |
+| `GET /clients` · `GET /clients/{id}/saml` | `iams:admin:clients` | `iams:clients:read`; the second one says what to put into an application that [only knows SAML](APPLICATIONS.md#applications-that-only-know-saml) |
 | `GET /policies` | `iams:admin:clients` | `iams:clients:read`; the [rules](ADMINISTRATION.md#rules-who-when-from-where-and-how), which only the configuration file can change |
-| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` · `PUT /clients/{id}/post-logout-redirect-uris` · `PUT /clients/{id}/own-sign-in` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
+| `POST /clients` · `POST /clients/{id}/rotate-secret` · `PUT /clients/{id}/jwks` · `PUT /clients/{id}/networks` · `PUT /clients/{id}/backchannel-logout-uri` · `PUT /clients/{id}/post-logout-redirect-uris` · `PUT /clients/{id}/own-sign-in` · `PUT /clients/{id}/saml` | `iams:admin:clients` | `iams:clients:write` (secrets are returned once); for an application with `iams:` scopes also `iams:trusted-clients:write` |
 
 `role_ends` of a user has the Unix time for each role that ends by itself; one that has ended isn't
 in `roles` any more.
@@ -85,8 +85,8 @@ else. Without the claim, everything is as before.
 | create one | `user`, `email`, `name` (what people read), and whichever is `true` of `for_emergencies`, `decoy`, `password` (there is one already) |
 | approve a request | the same as for the change, and `change`: `mfa_reset`, `email`, `role` (with `until` if it ends) or `enable` |
 | create a role | `role`, `permissions` |
-| register an application | `name`, `redirect_uris`, `scopes`, and `public`, `own_sign_in`, `networks`, `backchannel_logout_uri`, `post_logout_redirect_uris` if they are in the request |
-| change one | `name`, and what is new: `networks`, `backchannel_logout_uri`, `post_logout_redirect_uris`, `own_sign_in`. A new secret has only the name |
+| register an application | `name`, `redirect_uris`, `scopes` (`["openid"]` if it only knows SAML), `saml` with what is in the request, and `public`, `own_sign_in`, `networks`, `backchannel_logout_uri`, `post_logout_redirect_uris` if they are in the request |
+| change one | `name`, and what is new: `networks`, `backchannel_logout_uri`, `post_logout_redirect_uris`, `own_sign_in`, or `saml` with all of its settings. A new secret has only the name |
 
 The order in lists doesn't matter. A change that brings public keys along (`jwks`) can't have this claim.
 

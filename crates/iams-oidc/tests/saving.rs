@@ -454,6 +454,49 @@ async fn no_older_secret_becomes_good_with_another_key() {
     }
 }
 
+/// Nor can it say that an application has learnt too much about people before.
+#[tokio::test]
+async fn no_older_settings_for_saml_come_back_with_another_key() {
+    let h = harness().await;
+    let saml = |attributes: serde_json::Value| {
+        let saml = serde_json::json!({
+            "entity_id": "old", "name": "email", "attributes": attributes,
+            "certificate": 3, "starts_here": true
+        });
+        ClientKind::Saml(serde_json::from_value(saml).unwrap())
+    };
+    let change = |before: Option<OAuthClient>, after: OAuthClient| {
+        let signed = ask(&h.setup).change_client(before, after, Proof::Setup);
+        signed.unwrap()
+    };
+    let web = h.p.store.client("web").await.unwrap().unwrap();
+    let first = change(
+        None,
+        OAuthClient {
+            client_id: "old".into(),
+            kind: saml(serde_json::json!({ "groups": { "text": "admins" } })),
+            allowed_scopes: ["openid".into()].into(),
+            ..web
+        },
+    );
+    h.clock.advance(10);
+    let less = OAuthClient {
+        kind: saml(serde_json::json!({ "groups": "roles" })),
+        ..first.clone()
+    };
+    let second = change(Some(first.clone()), less);
+    let (old, to) = (h.starting(), h.with_other_keys());
+    let now = old.hand_over_client(second.clone(), &to, || panic!("it has no secret"));
+    assert_eq!(now.unwrap().kind, second.kind);
+    let now = old.hand_over_client(first.clone(), &to, || panic!("it has no secret"));
+    let now = now.unwrap();
+    assert!(is_genuine(to.records_key(), &now));
+    let nothing = serde_json::json!({ "entity_id": "old", "certificate": 3 });
+    let nothing = ClientKind::Saml(serde_json::from_value(nothing).unwrap());
+    assert_eq!(now.kind, nothing);
+    assert_eq!(now.redirect_uris, first.redirect_uris);
+}
+
 /// What somebody else could have made or used who knew the old keys is gone, and what only
 /// its owner has stays.
 #[tokio::test]

@@ -50,6 +50,7 @@ pub mod pages;
 pub mod passkey;
 pub mod provisioning;
 pub mod queue;
+pub mod saml;
 pub mod screened;
 pub mod seen;
 pub mod sessions;

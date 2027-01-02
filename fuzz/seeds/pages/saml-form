@@ -1,0 +1,3 @@
+POST /saml/old/sso
+
+SAMLRequest=PHA%2BeDk8L3A%2B&RelayState=x9

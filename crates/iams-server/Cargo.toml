@@ -27,6 +27,7 @@ iams-core.workspace = true
 iams-crypto.workspace = true
 iams-mfa.workspace = true
 iams-oidc.workspace = true
+iams-saml.workspace = true
 iams-store-postgres.workspace = true
 iams-webauthn.workspace = true
 jiff.workspace = true

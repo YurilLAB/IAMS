@@ -25,10 +25,13 @@ use std::sync::LazyLock;
 
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use common::*;
 use iams_core::model::{Card, ClientKind, OAuthClient};
 use iams_crypto::dbsc::testing::Browser;
 use iams_crypto::issued::Kind;
+use iams_saml::request::AuthnRequest;
 use libfuzzer_sys::fuzz_target;
 use tokio::runtime::{Builder, Runtime};
 
@@ -36,6 +39,8 @@ use tokio::runtime::{Builder, Runtime};
 const FRESH_AFTER: usize = 300;
 /// Of an application that isn't on the computer of whoever uses it.
 const WIKI: &str = "https://wiki.acme.example/cb";
+/// Of an application that only knows SAML.
+const OLD: &str = "https://old.acme.example/acs";
 
 struct Server {
     t: T,
@@ -56,7 +61,7 @@ async fn fresh() -> Server {
         s
     })
     .await;
-    t.add_client(OAuthClient {
+    let wiki = OAuthClient {
         client_id: "wiki".into(),
         tenant_id: t.tenant,
         name: "Acme Wiki".into(),
@@ -69,8 +74,19 @@ async fn fresh() -> Server {
         own_sign_in: false,
         created_at: START,
         card: Card::default(),
+    };
+    let saml = r#"{ "entity_id": "old", "attributes": { "mail": "email" }, "starts_here": true }"#;
+    let saml = serde_json::from_str(saml).expect("settings");
+    t.add_client(OAuthClient {
+        client_id: "old".into(),
+        kind: ClientKind::Saml(saml),
+        redirect_uris: vec![OLD.into()],
+        allowed_scopes: ["openid".into()].into(),
+        post_logout_redirect_uris: Vec::new(),
+        ..wiki.clone()
     })
     .await;
+    t.add_client(wiki).await;
     let id = user_id(&t, "bob").await;
     Server { t, id, used: 0 }
 }
@@ -125,6 +141,31 @@ async fn copied(t: &T) -> (String, String) {
     (cookie_of(&r), name.expect("a name"))
 }
 
+/// What the application sends that only knows SAML.
+fn saml_request(passive: bool) -> String {
+    let request = AuthnRequest {
+        id: "_1".into(),
+        issuer: "old".into(),
+        answer_to: None,
+        destination: None,
+        force: false,
+        passive,
+        name_format: None,
+        contexts: Vec::new(),
+    };
+    form(&[("", &request.for_address())])[1..].into()
+}
+
+/// What goes on to that application, if anything does.
+fn statement(body: &str) -> Option<String> {
+    let (_, rest) = body.split_once("name=\"SAMLResponse\" value=\"")?;
+    let document = STANDARD.decode(rest.split('"').next()?);
+    let document = document.expect("Base64");
+    let at = format!("<form method=\"post\" action=\"{OLD}\">");
+    assert!(body.contains(&at), "{body}");
+    Some(String::from_utf8(document).expect("text"))
+}
+
 fn parse(text: &str) -> Option<Request<Body>> {
     let (head, body) = text.split_once("\n\n").unwrap_or((text, ""));
     let mut lines = head.lines();
@@ -168,7 +209,13 @@ fn check(input: &str, asked: &str, r: &Resp, knows_something: bool) {
         "{}",
         about()
     );
+    let said = statement(&r.body);
     if !knows_something {
+        assert!(
+            !said.is_some_and(|s| s.contains(":Assertion") || s.contains("status:Success")),
+            "{}",
+            about()
+        );
         assert!(!to.contains("code="), "{}", about());
         let gives = |what: &str| r.body.contains(&format!("\"{what}\":\""));
         assert!(
@@ -205,7 +252,7 @@ async fn run(server: &mut Server, input: &str) {
             .any(|what| input.contains(what));
     let knows_something = knows_a_password || only_session;
     let f = start_flow(t, "openid").await;
-    let mut code = String::new();
+    let (mut code, mut state) = (String::new(), String::new());
     for one in input.split("\n===\n").take(5) {
         let mut asked = one
             .replace("{pending}", &f.pending)
@@ -219,6 +266,9 @@ async fn run(server: &mut Server, input: &str) {
             .replace("{copied}", &copied.0)
             .replace("{name}", &copied.1)
             .replace("{id}", &server.id)
+            .replace("{request}", &saml_request(false))
+            .replace("{passive}", &saml_request(true))
+            .replace("{state}", &state)
             .replace("{code}", &code);
         for (name, token) in &tokens {
             asked = asked.replace(**name, token);
@@ -235,6 +285,7 @@ async fn run(server: &mut Server, input: &str) {
         let to = r.header(header::LOCATION);
         if let Some((_, rest)) = to.split_once("code=") {
             code = rest.split('&').next().unwrap_or_default().to_string();
+            state = rest.split_once("state=").unwrap_or_default().1.to_string();
         }
         let has_key = knows_something || input.contains("{basic}");
         check(input, &asked, &r, has_key);

@@ -19,7 +19,7 @@ use iams_core::model::{ClientKind, MfaState, OAuthClient, Role, User, UserStatus
 use iams_core::{Contents, RoleId, UserId};
 
 use super::compared::{self, Difference, History, Origin, Version};
-use super::newest::{ELSEWHERE, NEW_SECRET, SIGNED};
+use super::newest::{ELSEWHERE, NEW_SAML, NEW_SECRET, SIGNED};
 use super::records::{CREATED, Change};
 use crate::defence::{ACCOUNT_ENABLED, ALARM, ALARM_ELSEWHERE, TAKEN_BACK};
 
@@ -102,6 +102,7 @@ pub struct Aftermath {
     forged: BTreeSet<String>,
     uses: BTreeMap<UserId, Uses>,
     applications: BTreeSet<String>,
+    with_sessions_of_their_own: BTreeSet<String>,
     /// And when that was: several instances may have it on record.
     alarms: BTreeMap<String, BTreeSet<u64>>,
 }
@@ -147,6 +148,12 @@ impl Aftermath {
                 }
                 "oauth.token" => {
                     self.applications.insert(record.actor.clone());
+                    if let Some(target) = &record.target {
+                        self.used(target, false, record);
+                    }
+                }
+                "saml.statement" => {
+                    self.with_sessions_of_their_own.insert(record.actor.clone());
                     if let Some(target) = &record.target {
                         self.used(target, false, record);
                     }
@@ -200,6 +207,12 @@ impl Aftermath {
     /// Which applications got tokens. Those that have a secret have shown it.
     pub fn applications(&self) -> &BTreeSet<String> {
         &self.applications
+    }
+
+    /// Which applications got statements. They only know SAML, and nobody can tell them that
+    /// somebody is signed out.
+    pub fn with_sessions_of_their_own(&self) -> &BTreeSet<String> {
+        &self.with_sessions_of_their_own
     }
 
     /// What the server has tried, and when.
@@ -429,8 +442,8 @@ impl Aftermath {
     }
 
     /// What there is to undo about an application. One that got another secret or key, or
-    /// may use it from elsewhere, gets a `secret` that nobody knows. One that is new is
-    /// of no use any more.
+    /// may use it from elsewhere, gets a `secret` that nobody knows. One that only knows SAML
+    /// gets the least settings. One that is new is of no use any more.
     pub fn application(
         &self,
         client: &OAuthClient,
@@ -461,6 +474,16 @@ impl Aftermath {
         if suspect.changes.remove("own_sign_in") {
             after.own_sign_in = true;
             why.push("told whether people have to sign in for it, which they do now".into());
+        }
+        if let ClientKind::Saml(saml) = &client.kind
+            && suspect.changes.remove(NEW_SAML)
+        {
+            after.kind = ClientKind::Saml(saml.least());
+            why.push(
+                "told other things about people, so it only hears their ID now, until somebody \
+                 sets that again"
+                    .into(),
+            );
         }
         let secrets = NEW_SECRET.map(|name| suspect.changes.remove(name).then_some(name));
         let names = secrets.into_iter().flatten().map(|name| match name {
@@ -611,6 +634,7 @@ mod tests {
     use iams_core::model::{Card, Passkey, Provisioned, TotpEnrollment};
     use iams_core::{Permission, TenantId};
     use iams_crypto::hash;
+    use serde_json::json;
 
     const SINCE: u64 = 1_800_000_000;
     const NOW: u64 = SINCE + 5000;
@@ -1063,6 +1087,25 @@ mod tests {
             let events = vec![signed(NOBODY, "shop", change, 1)];
             assert_eq!(undo(&after(events), &old, true), None, "{change}");
         }
+        // One that only knows SAML has no secret. It learns nothing but who somebody is.
+        let saml = |settings| {
+            let settings = serde_json::from_value(settings);
+            OAuthClient {
+                kind: ClientKind::Saml(settings.unwrap()),
+                backchannel_logout_uri: None,
+                post_logout_redirect_uris: Vec::new(),
+                ..old.clone()
+            }
+        };
+        let before = saml(json!({
+            "entity_id": "shop", "name": "email", "attributes": { "groups": { "text": "admins" } },
+            "certificate": 2, "starts_here": true
+        }));
+        let least = saml(json!({ "entity_id": "shop", "certificate": 2 }));
+        let events = vec![signed(ADMIN, "shop", "saml", 1)];
+        assert_eq!(undo(&after(events), &before, true), Some(least));
+        let events = vec![signed(NOBODY, "shop", "saml", 1)];
+        assert_eq!(undo(&after(events), &before, true), None);
         // Whatever else there will be some day.
         let events = vec![signed(ADMIN, "shop", "something else", 1)];
         assert!(
@@ -1101,6 +1144,9 @@ mod tests {
         let token = Event::new("shop", "oauth.token", Outcome::Success)
             .target(bob)
             .ip(Some("192.0.2.2".into()));
+        let statement = Event::new("old", "saml.statement", Outcome::Success)
+            .target(bob)
+            .ip(Some("192.0.2.3".into()));
         let alarm = Event::new("system", ALARM, Outcome::Denied).detail("tried_to", "read keys");
         let heard = Event {
             action: ALARM_ELSEWHERE.into(),
@@ -1115,6 +1161,7 @@ mod tests {
             login(alice, "pwd otp mfa", SINCE),
             (SINCE + 1, token),
             (SINCE + 1, refused),
+            (SINCE + 1, statement),
             (SINCE + 2, alarm),
             (SINCE + 4, heard.detail("at", SINCE + 2)),
             signed(ADMIN, "none", "created", -1),
@@ -1122,19 +1169,24 @@ mod tests {
             signed(ADMIN, "one", "enabled", 6),
             signed(ADMIN, "two", "created", 7),
         ]);
-        let uses = |with_password, from: &str| Uses {
-            times: 1,
+        let uses = |with_password, from: &[&str]| Uses {
+            times: from.len(),
             with_password,
-            from: BTreeSet::from([from.to_string()]),
+            from: from.iter().map(ToString::to_string).collect(),
         };
         let expected = [
-            (alice, uses(true, "192.0.2.1")),
-            (bob, uses(false, "192.0.2.2")),
+            (alice, uses(true, &["192.0.2.1"])),
+            (bob, uses(false, &["192.0.2.2", "192.0.2.3"])),
         ];
         assert_eq!(*aftermath.uses(), BTreeMap::from(expected));
         assert_eq!(
             *aftermath.applications(),
             BTreeSet::from(["shop".to_string()])
+        );
+        // It hasn't shown a secret, and nobody can end a session there.
+        assert_eq!(
+            *aftermath.with_sessions_of_their_own(),
+            BTreeSet::from(["old".to_string()])
         );
         assert_eq!(aftermath.alarms()["read keys"].len(), 1);
         assert_eq!(aftermath.by(), BTreeMap::from([(ADMIN, 2)]));

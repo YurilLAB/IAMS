@@ -34,6 +34,7 @@ use iams_core::store::RecordKind;
 use iams_core::{Contents, TenantId, UserId};
 use iams_crypto::Secret;
 use iams_crypto::dpop::{self, DpopError};
+use iams_saml::statement::No;
 use serde::{Deserialize, Serialize};
 
 use crate::alert::Visitor;
@@ -86,6 +87,8 @@ pub(crate) mod reason {
     pub(crate) const NOT_THIS_COMPUTER: &str = "code from another network";
     /// Right, but added so recently that it doesn't count yet.
     pub(crate) const TOO_NEW: &str = "too_new";
+    /// The application takes people by their address, and the account has none.
+    pub(crate) const NO_EMAIL: &str = "no e-mail address";
 }
 
 /// Why nobody can sign in to an account, whatever they know. For the log, and
@@ -608,6 +611,18 @@ pub struct Finished {
     pub last_use: Option<LastUse>,
     /// For the next application, if there are sessions.
     pub session: Option<NewSession>,
+    /// The application, if it only knows SAML. The code isn't for that one, but for
+    /// [`Ask::Statement`].
+    pub saml: Option<String>,
+}
+
+/// What an application that only knows SAML gets for a code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stated {
+    /// Signed.
+    pub document: String,
+    /// Where the browser takes it.
+    pub answer_to: String,
 }
 
 /// What an application gets for a code or refresh token.
@@ -839,6 +854,30 @@ questions! {
 
     /// Does the browser still have the key?
     ShowHere = show_here(name: String, proof: Option<String>) -> Here;
+
+    /// Who has signed in, for an application that only knows SAML. The same checks as with
+    /// [`Ask::RedeemCode`]. `roles` are theirs.
+    Statement = state(
+        grant: String,
+        code: String,
+        verifier: String,
+        user: Box<User>,
+        roles: Vec<Role>,
+        client: OAuthClient,
+        ip: Option<String>,
+    ) -> Stated;
+
+    /// This request won't have a statement for an answer, and why.
+    NoStatement = refuse_statement(
+        client: OAuthClient,
+        answer_to: String,
+        request: String,
+        no: No,
+    ) -> String;
+
+    /// The certificate by which such an application recognises what is for it (DER,
+    /// Base64), or the one that comes after that.
+    Certificate = certificate(client: OAuthClient, next: bool) -> String;
 
     /// A new challenge for a passkey, good for one answer.
     Challenge = challenge() -> String;

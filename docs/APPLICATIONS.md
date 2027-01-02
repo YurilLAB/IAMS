@@ -4,6 +4,7 @@ What an application needs to sign people in with IAMS, and what you can ask of i
 
 - [Connect an application](#connect-an-application)
 - [Give applications a key instead of a secret](#give-applications-a-key-instead-of-a-secret)
+- [Applications that only know SAML](#applications-that-only-know-saml)
 - [Keep applications in their own networks](#keep-applications-in-their-own-networks)
 - [Programs on people's own computers](#programs-on-peoples-own-computers)
 - [Sign in once for all applications](#sign-in-once-for-all-applications)
@@ -68,6 +69,62 @@ curl -X PUT https://id.example.com/admin/v1/clients/acme-portal/jwks \
   you can get its public part as a JWK.
 - **A new key**: register both, let the application change over, then register only the new one.
 - **There is no way back** to a secret for that application. Register it again if you need one.
+
+## Applications that only know SAML
+
+If an application offers OpenID Connect, take that: IAMS can do more for it. For those that don't, it speaks SAML
+2.0. In the configuration file:
+
+```toml
+[[tenants.clients]]
+client_id = "expenses"
+name = "Expenses"
+redirect_uris = ["https://expenses.example.com/saml/acs"]    # there it is the "ACS URL" or "reply URL"
+saml = { entity_id = "https://expenses.example.com/saml", attributes = { mail = "email", groups = "roles" } }
+```
+
+or in the [console](ADMINISTRATION.md#administrator-console), or with `POST /admin/v1/clients` and the same fields. There are
+no scopes, secrets or networks. Then put this into the application:
+
+| It asks for | |
+| --- | --- |
+| Metadata | `https://id.example.com/saml/expenses/metadata`. Many take the rest from there |
+| Entity ID or issuer of the identity provider | `https://id.example.com/saml/expenses` |
+| Sign-in or SSO URL | `https://id.example.com/saml/expenses/sso` |
+| Certificate | The console shows it, and so does `GET /admin/v1/clients/expenses/saml` |
+
+An application that you register in the console or with the API has an ID that IAMS has made up, and that is in these addresses
+in place of `expenses`. These are the settings:
+
+| In `saml` | |
+| --- | --- |
+| `entity_id` | What the application calls itself. It says so in its own metadata |
+| `name` | What it knows people by: `"id"` (default), `"username"` or `"email"`. Only the ID stays the same for ever, and belongs to one person. With the others, whoever gets the address of somebody else also gets what is theirs over there |
+| `attributes` | What else it learns, by the names that the application uses: `"id"`, `"username"`, `"email"`, `"name"`, `"roles"` (one value for each), `{ text = "always the same" }`, or something for those who have a role: `{ by_role = { cloud-admin = "arn:aws:iam::123456789012:role/Admin" } }` |
+| `starts_here` | `true`: people can begin at the sign-in URL above, without having been to the application. Some insist on it. But then, any page can send people into an account that isn't theirs, and wait for what they leave there |
+| `certificate` | 1, and one more each time you want another one, see below |
+
+- **Everything else holds as well**: [policies](ADMINISTRATION.md#rules-who-when-from-where-and-how), `own_sign_in`, [one sign-in for
+  all applications](#sign-in-once-for-all-applications), the [defence against attacks](ATTACKS.md#when-somebody-attacks). An
+  application can ask for a new sign-in (`ForceAuthn`), for none (`IsPassive`), or for a kind of sign-in
+  (`RequestedAuthnContext`), such as a passkey or two factors.
+- **Each application has a key and a certificate of its own.** They follow from the master key, so there
+  is no file to look after, but [with another master key](RECOVERY.md#a-stolen-master-key), each application needs its new
+  certificate. To change one, take the next one from the console or from `next_certificate` in the answer above,
+  put it into the application in addition to the old one, and then set `certificate` to the next number.
+- **Signing out doesn't reach these applications.** IAMS tells them until when the session is good
+  (`SessionNotOnOrAfter`), and those that go by it ask again then. Until that time, disabling an account doesn't
+  end what somebody has open there. That is the best reason to take OpenID Connect. If you need to be sure, end the
+  session in the application as well.
+- **What passes through the browser** is signed (RSA with 3072 bits, SHA-256; the whole answer and the statement in it),
+  but not encrypted: put nothing into `attributes` that the person may not see. It is good for one application,
+  for three minutes and as the answer to one question.
+- **Update all instances before you register the first one.** Earlier versions than 0.3 can't read it, and there is no way
+  back to them except to a backup.
+
+This was tried with python3-saml and pysaml2, two libraries that many applications use, with their strictest settings,
+and checked with xmlsec1, but not with the products of the big vendors. Not supported: encrypted statements,
+single logout, the artifact binding, and other identity providers that sign people in to IAMS.
 
 ## Keep applications in their own networks
 

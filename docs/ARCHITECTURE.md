@@ -48,6 +48,7 @@ flowchart TD
     oidc["iams-oidc<br/>OAuth 2.0 / OIDC protocol logic"]
     core["iams-core<br/>model, RBAC, Argon2id,<br/>policies, Store trait"]
     mfa["iams-mfa<br/>TOTP, recovery codes"]
+    saml["iams-saml<br/>requests and statements in XML"]
     webauthn["iams-webauthn<br/>passkey verification"]
     audit["iams-audit<br/>hash-chained audit log"]
     crypto["iams-crypto<br/>JWT, keys, JWKS, sealing"]
@@ -58,6 +59,7 @@ flowchart TD
     server --> audit
     oidc --> core
     oidc --> mfa
+    oidc --> saml
     oidc --> webauthn
     oidc --> audit
     oidc --> crypto
@@ -1498,6 +1500,39 @@ browser        ── POST /session/refresh, name, signed ──► the second c
 - **The second cookie names the key**, not the session.
 - The W3C's text is a draft. The form of the first one, with the key among the claims, is
   understood as well. Browsers without all this ignore the header.
+
+## Applications that only know SAML
+
+Only one direction exists: IAMS says who somebody is, and signs that. Most holes in SAML were where somebody checks
+signatures: one part of a program looks at the element that is signed, and another one takes the name from an
+element that isn't. IAMS has no code that could make this mistake.
+
+1. The application sends the browser to `/saml/{client_id}/sso` with a request. `iams-saml` has a reader of its own for it,
+   which knows only as much XML as it takes: no document types, no entities but the five of XML itself,
+   no comments, at most 64 KB, not nested deeply. Nothing in a request is believed. It chooses among what an
+   administrator has registered: the answer goes to one of `redirect_uris`, or nowhere.
+2. The request then becomes an ordinary authorization request (`Provider::begin_saml`): the same pages, the same
+   sessions, the same policies, and in the end a code. The browser is sent to `/saml/{client_id}/answer` with it, and
+   not to the application. In place of PKCE, the verifier follows from the cookie that names the browser
+   (HMAC), so a code is worth nothing in another one. What the application has asked for travels sealed by the key
+   keeper, in the place of the `nonce`.
+3. `/answer` gives the code to the key keeper (`Ask::Statement`). It checks everything that it checks for a token, and then writes
+   and signs the statement itself. The server can't choose the words: neither the name, nor the
+   application, nor the address. It gets a finished document, and puts it into a form that the browser sends.
+
+A request that comes in a form (POST binding) is written again as an address and redirected, because
+browsers send no cookies along with a form of another site.
+
+- **Written in canonical form.** `statement.rs` writes documents so that they are their own canonical form (Exclusive
+  XML Canonicalization). There is no step between what is signed and what is sent. Tests compare four documents byte
+  by byte with some that xmlsec1 and signxml have accepted.
+- **Keys** follow from the master key, the organisation, the client ID and the number of the certificate
+  (`RsaKey::derive`). The key keeper finds the primes itself, by a method that never changes, because each instance has to
+  come to the same key. That takes a moment the first time after a start. Then they wait in memory encrypted, as all others.
+- **Older settings are worth nothing**, like an older secret: if they come back into the database, no instance makes a
+  statement with them, as soon as it has heard of the newer ones. `iams take-back` and a new master key leave only the ID of
+  the person, where nobody can be sure of the rest.
+- **Tokens and statements don't mix.** `/token` refuses these applications, and `Ask::Statement` all others.
 
 ## Telling applications about sign-outs
 

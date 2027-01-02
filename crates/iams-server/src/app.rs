@@ -18,8 +18,8 @@ use iams_oidc::discovery::{
     INTROSPECT_PATH, INVITATION_ACCEPT_PATH, INVITATION_AGAIN_PATH, INVITATION_PATH, JWKS_PATH,
     LOGIN_AGAIN_PATH, LOGIN_CODE_PATH, LOGIN_CONTINUE_PATH, LOGIN_MFA_PATH, LOGIN_PASSKEY_PATH,
     LOGIN_PATH, LOGOUT_CONFIRM_PATH, LOGOUT_PATH, NOTICE_CONTINUE_PATH, PASSKEY_CONTINUE_PATH,
-    PASSKEY_REGISTER_PATH, REVOKE_PATH, SESSION_BIND_PATH, SESSION_REFRESH_PATH, TOKEN_PATH,
-    USERINFO_PATH,
+    PASSKEY_REGISTER_PATH, REVOKE_PATH, SAML_ANSWER_PATH, SAML_METADATA_PATH, SAML_SSO_PATH,
+    SESSION_BIND_PATH, SESSION_REFRESH_PATH, TOKEN_PATH, USERINFO_PATH,
 };
 use jiff::tz::TimeZone;
 use tower_http::timeout::TimeoutLayer;
@@ -31,7 +31,7 @@ use crate::limits::{Cidr, RateLimiter};
 use crate::metrics::{self, Metrics};
 use crate::policies::{ManagedHeader, PolicySeed};
 use crate::ready::Readiness;
-use crate::routes::{account, admin, decoys, invitation, oidc, scim, security, session};
+use crate::routes::{account, admin, decoys, invitation, oidc, saml, scim, security, session};
 use crate::{html, http, sites};
 
 /// Everything handlers need.
@@ -246,6 +246,10 @@ pub fn router(state: Shared) -> Router {
         .route(INVITATION_PATH, get(invitation::open))
         .route(INVITATION_AGAIN_PATH, post(invitation::again))
         .route(INVITATION_ACCEPT_PATH, post(invitation::accept));
+    // Applications that only know SAML send people here, with an address or a form.
+    let from_forms = Router::new()
+        .route(SAML_SSO_PATH, get(saml::sso).post(saml::sso_form))
+        .route(SAML_ANSWER_PATH, get(saml::answer));
     // Browsers send these by themselves, whoever has sent people to us.
     let browsers = Router::new()
         .route(SESSION_BIND_PATH, post(session::bind))
@@ -260,6 +264,8 @@ pub fn router(state: Shared) -> Router {
         .route(DISCOVERY_PATH, get(oidc::discovery))
         .route(JWKS_PATH, get(oidc::jwks))
         .route(USERINFO_PATH, get(oidc::userinfo).post(oidc::userinfo))
+        .route(SAML_METADATA_PATH, get(saml::metadata))
+        .merge(limited(from_forms).route_layer(middleware::from_fn(sites::forms)))
         .merge(limited(pages).route_layer(middleware::from_fn(sites::pages)))
         .merge(limited(browsers).route_layer(middleware::from_fn(sites::browsers)))
         .merge(

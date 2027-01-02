@@ -124,7 +124,7 @@ it](docs/GETTING_STARTED.md#before-real-people-use-it).
 
 ## What it can't do yet
 
-- **SAML**, and signing in through another identity provider. Both are [next on the list](docs/ROADMAP.md).
+- **Signing in through another identity provider.** That is [on the list](docs/ROADMAP.md).
 - **Reset a forgotten password by e-mail.** For now, it takes a [command on the
   server](docs/ADMINISTRATION.md#accounts-that-nobody-uses), while IAMS is stopped. People with a passkey get in without a password.
 - **Container images that are ready to download.** For now, you [build your

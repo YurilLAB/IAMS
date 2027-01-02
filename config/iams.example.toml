@@ -337,6 +337,14 @@ scopes = ["openid", "profile", "email", "offline_access", "iams:account"]
 # People have to sign in for this one, whatever others they have open.
 # own_sign_in = true
 
+# An application that only knows SAML has an address for its answers, and no secret
+# or scopes. docs/APPLICATIONS.md says what to put into the application.
+# [[tenants.clients]]
+# client_id = "expenses"
+# name = "Expenses"
+# redirect_uris = ["https://expenses.example.com/saml/acs"]
+# saml = { entity_id = "https://expenses.example.com/saml", attributes = { mail = "email" } }
+
 # Applications that use the admin API are added here and only here. Give each
 # one the area it needs: iams:admin:users, iams:admin:recovery,
 # iams:admin:roles or iams:admin:clients ("iams:admin" allows all four, one

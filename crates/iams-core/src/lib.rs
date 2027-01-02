@@ -21,6 +21,7 @@ pub mod password;
 pub mod permission;
 pub mod policy;
 pub mod rbac;
+pub mod saml;
 pub mod store;
 pub mod validate;
 

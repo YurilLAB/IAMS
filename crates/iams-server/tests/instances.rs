@@ -6,7 +6,8 @@ mod common;
 
 use std::sync::Arc;
 
-use axum::http::{Method, StatusCode, header};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use iams_core::model::{ClientKind, OAuthClient, User, UserStatus};
 use iams_core::{Clock, UserId};
@@ -593,6 +594,51 @@ async fn a_replaced_secret_is_no_use_at_any_instance() {
     assert_eq!(ask(&two).await, "invalid_grant", "nobody has told it");
     tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
     assert_eq!(ask(&two).await, "invalid_client");
+}
+
+/// An application has learnt too much about people, or could be entered with a key that
+/// somebody has copied there. Now it has other settings, and somebody puts the old ones back.
+#[tokio::test]
+async fn replaced_settings_for_saml_are_no_use_at_any_instance() {
+    let one = setup_with(one_of_several).await;
+    let two = another(&one, one_of_several);
+    let (mut a, mut b) = (Others::default(), Others::default());
+    let saml = json!({ "entity_id": "https://old.example/", "attributes": { "mail": "email" } });
+    let old = OAuthClient {
+        client_id: "old".into(),
+        name: "Old".into(),
+        kind: ClientKind::Saml(serde_json::from_value(saml).unwrap()),
+        redirect_uris: vec!["https://old.example/acs".into()],
+        allowed_scopes: ["openid".to_string()].into(),
+        ..one.raw.client("portal").await.unwrap().unwrap()
+    };
+    one.add_client(old).await;
+    let old = one.raw.client("old").await.unwrap().unwrap();
+    let is_known = async |t: &T| {
+        let request = Request::get("/saml/old/metadata").body(Body::empty());
+        let answer = send(t, request.unwrap()).await;
+        answer.status == StatusCode::OK
+    };
+    assert!(is_known(&one).await && is_known(&two).await);
+    one.clock.advance(1);
+    let token = access(&sign_in(&one, "admin", "openid iams:admin:clients").await);
+    let less = json!({ "entity_id": "https://old.example/", "certificate": 2 });
+    let change = api(
+        Method::PUT,
+        "/admin/v1/clients/old/saml",
+        &token,
+        Some(less),
+    );
+    let answer = send(&one, change).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+    let new = one.raw.client("old").await.unwrap().unwrap();
+    one.raw.update_client(old).await.unwrap();
+    assert!(!is_known(&one).await);
+    assert!(is_known(&two).await, "nobody has told it");
+    tell_keepers(&mut [(&one, &mut a, vec![]), (&two, &mut b, vec![])]).await;
+    assert!(!is_known(&two).await);
+    one.raw.update_client(new).await.unwrap();
+    assert!(is_known(&one).await && is_known(&two).await);
 }
 
 /// Somebody who can write to the database removes what the key keepers say.

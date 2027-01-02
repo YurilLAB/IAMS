@@ -298,6 +298,24 @@ pub(super) fn says(
             },
         ));
     }
+    let with_saml = there.clients.iter().filter(|c| c.saml().is_some());
+    let with_saml: Vec<_> = with_saml.map(|c| format!("{:?}", c.name)).collect();
+    if !with_saml.is_empty() {
+        say(format!(
+            "{} application(s) only know SAML, and each has another certificate now. Nobody gets in \
+             there before it has that, and the old one is still good there until you take it out. \
+             The console shows the new ones: {}.{}",
+            with_saml.len(),
+            names(with_saml),
+            match old {
+                Old::Backup => {
+                    " If its settings have changed after the backup, going by the logs, it only \
+                     hears people's IDs until you set the rest again."
+                }
+                Old::Here { .. } => "",
+            },
+        ));
+    }
     if cfg.server.signing_agent().is_some() {
         say(
             "Tokens are signed by an agent, and that has the same key as before. If somebody could \

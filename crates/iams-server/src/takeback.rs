@@ -433,6 +433,21 @@ async fn list(
             seen.join(", ")
         ));
     }
+    let mut theirs = Vec::new();
+    for id in aftermath.with_sessions_of_their_own() {
+        let client = store.client(id).await.map_err(|e| text(&e))?;
+        theirs.push(format!(
+            "{:?}",
+            client.map_or_else(|| id.clone(), |c| c.name)
+        ));
+    }
+    if !theirs.is_empty() {
+        say(format!(
+            "sessions     in applications that only know SAML, which hear of no sign-out, so end \
+             them there: {}",
+            theirs.join(", ")
+        ));
+    }
     Ok(())
 }
 

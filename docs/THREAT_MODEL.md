@@ -104,6 +104,8 @@ deployment risks. Production activation is blocked.
 - **Browser ↔ IAMS**: untrusted input; sign-in pages and form posts.
 - **Relying party ↔ IAMS**: semi-trusted; confidential clients authenticate,
   public clients only prove possession via PKCE.
+- **Application that only knows SAML ↔ IAMS**: what it asks for comes through the browser of anybody who likes,
+  so nothing in it is believed, signed or not. It only chooses among what an administrator has registered.
 - **Admin/account API callers**: authenticated by bearer token + scope + live RBAC.
   The admin API is divided into four areas (users, recovery, roles,
   applications), and each is a boundary of its own: a token for one is worthless
@@ -189,6 +191,9 @@ deployment risks. Production activation is blocked.
 | Keeping a copy of the master key for later, when the machine is long replaced | `iams backup restore --new-master-key` seals and signs everything anew. Accounts, tokens, cookies, links and decoys that are made with the old key count for nothing. Passwords that were typed while they were there go as well, and so does a secret of an application that was replaced after the backup, going by the logs | yes (with a copied key, also with the real program) |
 | Putting something into the store that nobody can open, so that nobody can go on with a new master key later | Such an account or application comes back without it, and all others as they were | yes |
 | Changing an account at one instance in the very moment in which it is disabled at another, so that one of the two changes gets lost | The store takes one of them. The key keeper of the other instance knows which version its own change was made from, and adds that change to the version in the store instead of putting its own version over it | yes (also with two real servers) |
+| Forged signatures in XML: an element that is signed and another one that is read, comments in names, parsers that disagree | IAMS goes by no signature in XML, so there is nothing of the kind to get wrong. What it signs itself is written in canonical form, so that nothing has to be read in another way than it is sent | yes (also with two SAML libraries that others use) |
+| A SAML request that somebody has made up: another address for the answer, entities that grow, a document that never ends | The answer goes only to an address that is registered. The reader knows no document types and no entities of its own, and has limits for size, depth and number | yes (also with random and altered documents) |
+| A SAML statement for one application that is used at another one, later, or as the answer to a question of somebody else | It names the application, its address and the request, and is good for three minutes. The application has to check that, and all libraries can. With `starts_here`, there is no request to name | yes |
 | Removing these messages from the database, so that the others don't hear of it | They are numbered, and each key keeper says which there should be. The `security_contacts` get mail | yes (also with two real servers) |
 | Rows that are no accounts, to keep the search for unused accounts from ever getting to the others | They are skipped, in the file store and in PostgreSQL | yes |
 | Stolen database pointing out crackable passwords | Which passwords are known to have leaked is kept in memory, not in user records (the audit log has it, by design) | yes |
@@ -371,6 +376,7 @@ keeper and the porter (see [Architecture](ARCHITECTURE.md#processes)).
 | Read a code that IAMS sends by e-mail, without having the mailbox | The keeper encrypts it for the porter. The server hears of it when somebody types it, and where the settings ask for one, the keeper itself insists on it | yes |
 | Keep the security contacts from hearing about it | The porter gets what they should know from the keeper, and sends it even if the server has ended | yes (also with the real program) |
 | Use a sign-in for all applications as somebody else, for IAMS itself, after it has ended, or without the key or the network | The keeper makes and opens these cookies and decides each time, from the signed account. The server can end a session that it has the cookie of, and change nothing else along with that | yes |
+| Have a SAML statement signed about somebody else, with a role that they don't have, or for another application or address | The keeper writes it itself, from the signed records, after the same checks as for a token. It takes the code of a finished sign-in and the cookie of the browser that has begun it | yes |
 | Keep applications from hearing that somebody was signed out, or tell them so about somebody who wasn't | The porter tells them when it saves the account, even if the server has ended. The keeper signs a message only for the porter, and only about somebody who was signed out in the last 10 minutes | yes (also with the real program) |
 | Get around a policy about the time, a role, the kind of sign-in or the browser, or change one | The keeper has them from the configuration file and decides, by its own clock and what it has signed. About the address and the certificate of a computer it has to believe the server | yes (also with the real program) |
 | Use the sign-in of an administrator with a key of their own | With `device = "confirmed"`, the keeper wants an answer that takes the link from an e-mail and the key itself. It records a key that was swapped | yes (also in a browser) |
@@ -576,6 +582,11 @@ Tracked in the roadmap:
   `backchannel_logout_uri`, or if they ignore what comes, a session there goes on after a
   sign-out here. They aren't told when `sign_ins_since` signs everybody out, nor when only a
   refresh token has ended, for example because it was used twice.
+- **Applications that only know SAML never hear of a sign-out.** Their sessions go on until the time that the
+  statement names, and longer if they don't go by it. Their statements pass through the browser and through the
+  server process, so whoever has taken over the server can use one before its owner does, unless the application
+  compares it with its own cookie for that browser. A statement isn't encrypted, and an application that
+  doesn't check whom it is for can't be helped from here.
 - **A copied code for a program on the owner's own computer** still works for somebody in the same
   network, behind the same VPN for example. With `localhost_codes = "notice"`, which is the default,
   it works everywhere, until the owner reads the e-mail: people do use such programs on other

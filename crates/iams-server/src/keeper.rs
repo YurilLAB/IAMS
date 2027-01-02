@@ -96,7 +96,7 @@ const MOST_LINES: usize = 128;
 /// has lost the way to the system's log.
 const LOST: i32 = 3;
 /// Events that the authority records itself, when they are true.
-const ITS_OWN: [&str; 9] = [
+const ITS_OWN: [&str; 10] = [
     ADMINISTRATOR_ADDED,
     APPLICATION_ACCESS,
     AUDIT_LOG_BEGUN,
@@ -105,6 +105,7 @@ const ITS_OWN: [&str; 9] = [
     "emergency.used",
     "oauth.token",
     "record.signed",
+    "saml.statement",
     "system.keeper_alarm",
 ];
 
@@ -1724,6 +1725,7 @@ mod tests {
             "auth.login",
             "emergency.used",
             "oauth.token",
+            "saml.statement",
         ];
         for action in ITS_OWN.into_iter().chain(to_stay) {
             let (k, dir) = keeper();

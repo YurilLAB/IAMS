@@ -29,7 +29,7 @@ use iams_core::{
 };
 use iams_fault::Mutex;
 use iams_oidc::discovery::{
-    AUTHORIZE_PATH, INTROSPECT_PATH, LOGIN_PATH, REVOKE_PATH, SESSION_BIND_PATH,
+    AUTHORIZE_PATH, INTROSPECT_PATH, LOGIN_PATH, REVOKE_PATH, SAML_ANSWER_PATH, SESSION_BIND_PATH,
     SESSION_REFRESH_PATH, TOKEN_PATH, USERINFO_PATH,
 };
 use tokio::sync::oneshot;
@@ -63,12 +63,22 @@ impl Lane {
             let rest = path.strip_prefix(above);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
+        // Each application has one of its own.
+        let is_one_of = |pattern: &str| {
+            let (before, after) = pattern.split_once("{client_id}").unwrap_or_default();
+            let id = path
+                .strip_prefix(before)
+                .and_then(|p| p.strip_suffix(after));
+            id.is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        };
         match path {
             "/healthz" | "/readyz" => None,
             AUTHORIZE_PATH => Some(Self::Opening),
             TOKEN_PATH | REVOKE_PATH | INTROSPECT_PATH | USERINFO_PATH | SESSION_BIND_PATH
             | SESSION_REFRESH_PATH => Some(Self::Applications),
             _ if is_below(LOGIN_PATH) => Some(Self::SigningIn),
+            // The last step for an application that only knows SAML. They have signed in.
+            _ if is_one_of(SAML_ANSWER_PATH) => Some(Self::SigningIn),
             _ if is_below("/admin/v1") || is_below("/account/v1") => Some(Self::Accounts),
             _ if is_below(crate::scim::PATH) => Some(Self::Accounts),
             _ => Some(Self::Opening),
@@ -356,6 +366,10 @@ mod tests {
             ("/login", Some(Lane::SigningIn)),
             ("/login/mfa", Some(Lane::SigningIn)),
             ("/login/passkey/register", Some(Lane::SigningIn)),
+            ("/saml/wiki/answer", Some(Lane::SigningIn)),
+            ("/saml/wiki/sso", Some(Lane::Opening)),
+            ("/saml/wiki/metadata", Some(Lane::Opening)),
+            ("/saml/answer", Some(Lane::Opening)),
             ("/token", Some(Lane::Applications)),
             ("/introspect", Some(Lane::Applications)),
             ("/session/refresh", Some(Lane::Applications)),

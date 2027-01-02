@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use iams_audit::{AuditLog, Event, MemorySink, Outcome, Record};
 use iams_core::model::{
-    Card, ClientKind, KnownDevice, LastUse, Passkey, PreviousPassword, Role, Tenant,
+    Card, ClientKind, KnownDevice, LastUse, OAuthClient, Passkey, PreviousPassword, Role, Tenant,
     TotpEnrollment, User, UserStatus,
 };
 use iams_core::password::{PasswordHasher, Sealed};
@@ -1946,6 +1946,85 @@ async fn an_old_secret_of_an_application_stays_worthless() {
     assert!(says.contains("\"App\""), "{says}");
 }
 
+/// What an application that only knows SAML heard too much of, it doesn't hear again. And
+/// whoever makes a new master key reads that it needs another certificate.
+#[tokio::test]
+async fn old_settings_for_saml_stay_worthless() {
+    let saml = |attributes: Value| {
+        let saml = json!({ "entity_id": "old", "attributes": attributes });
+        ClientKind::Saml(serde_json::from_value(saml).unwrap())
+    };
+    let (much, less) = (
+        saml(json!({ "groups": { "text": "admins" } })),
+        saml(json!({})),
+    );
+    let site = Site::new();
+    let old = site.running().await;
+    let mut before = old.contents().await.clients[0].clone();
+    (before.client_id, before.name) = ("old".into(), "Wiki".into());
+    before.kind = much.clone();
+    let before = {
+        let authority = old.open().held.authority;
+        let signed = authority.change_client(None, before, Proof::Setup);
+        let store = runtime::open_store(&old.cfg, None).await.unwrap();
+        store.create_client(signed.unwrap()).await.unwrap();
+        store.client("old").await.unwrap().unwrap()
+    };
+    let made = old.backup().await;
+    {
+        let held = old.open();
+        let after = OAuthClient {
+            kind: less.clone(),
+            ..before.clone()
+        };
+        let by = old.alice(&held, SCOPE_ADMIN_CLIENTS).await;
+        let signed = held.authority.change_client(Some(before), after, by);
+        let store = runtime::open_store(&old.cfg, None).await.unwrap();
+        store.update_client(signed.unwrap()).await.unwrap();
+    }
+    let of_wiki = async |machine: &Machine| {
+        let clients = machine.contents().await.clients;
+        let client = clients.into_iter().find(|c| c.client_id == "old").unwrap();
+        let authority = machine.open().held.authority;
+        (
+            authority.certificate(client.clone(), false).ok(),
+            client.kind,
+        )
+    };
+    let (certificate, _) = of_wiki(&old).await;
+    assert!(certificate.is_some());
+
+    let mut backup = site.open(&made);
+    let new = site.machine();
+    new.restore(&backup).await.unwrap();
+    // The same key, so it stays as it is there.
+    assert_eq!(of_wiki(&new).await, (certificate.clone(), much));
+    backup.add_log(&old.log()).unwrap();
+    let says = describe(&backup);
+    let older = says.split("\nolder: ").nth(1).unwrap();
+    assert!(older.contains("application \"Wiki\""), "{says}");
+    let new = site.machine();
+    new.restore(&backup).await.unwrap();
+    assert_eq!(of_wiki(&new).await.0, None, "until somebody sets it again");
+
+    let new = site.machine();
+    let says = new.restore_anew(&backup, How::default()).await.unwrap();
+    let (another, kind) = of_wiki(&new).await;
+    assert_eq!(kind, less);
+    assert!(another.is_some() && another != certificate);
+    for part in [
+        "1 application(s) only know SAML",
+        "\"Wiki\"",
+        "only hears people's IDs",
+    ] {
+        assert!(says.contains(part), "{part}: {says}");
+    }
+    let without = site.open(&site.running().await.backup().await);
+    let new = site.machine();
+    let says = new.restore_anew(&without, How::default()).await.unwrap();
+    assert!(!says.contains("SAML"), "{says}");
+}
+
 /// Whoever restores a backup has said that it is in order. A new master key doesn't change that.
 #[tokio::test]
 async fn an_application_that_nobody_can_explain_comes_with_a_new_master_key() {
@@ -3251,6 +3330,80 @@ async fn whatever_somebody_else_has_signed_is_taken_back_as_a_whole() {
         there.take_back(since, vec![]).await.unwrap();
         assert!(of(&there.contents().await, "bob") == bob);
     }
+}
+
+/// An intruder has told an application that everybody is an administrator there. Nobody can look
+/// up what it heard before, so it hears next to nothing until somebody sets that again.
+#[tokio::test]
+async fn what_an_application_with_saml_hears_is_taken_back() {
+    let site = Site::new();
+    let there = site.running().await;
+    let saml = |attributes: Value| {
+        let saml = json!({ "entity_id": "old", "name": "email", "attributes": attributes });
+        ClientKind::Saml(serde_json::from_value(saml).unwrap())
+    };
+    let mut wiki = there.contents().await.clients[0].clone();
+    (wiki.client_id, wiki.name) = ("old".into(), "Wiki".into());
+    wiki.kind = saml(json!({ "groups": "roles" }));
+    let store = async || runtime::open_store(&there.cfg, None).await.unwrap();
+    {
+        let authority = there.open().held.authority;
+        let signed = authority.change_client(None, wiki, Proof::Setup);
+        store().await.create_client(signed.unwrap()).await.unwrap();
+    }
+    there.start().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let since = SystemClock.now();
+    {
+        let held = there.open();
+        let before = store().await.client("old").await.unwrap().unwrap();
+        let after = OAuthClient {
+            kind: saml(json!({ "groups": { "text": "admins" } })),
+            ..before.clone()
+        };
+        let by = there.alice(&held, SCOPE_ADMIN_CLIENTS).await;
+        let signed = held.authority.change_client(Some(before), after, by);
+        store().await.update_client(signed.unwrap()).await.unwrap();
+        let bob = of(&there.contents().await, "bob").id;
+        let stated = Event::new("old", "saml.statement", Outcome::Success).target(bob);
+        held.held.audit.record(since, stated).unwrap();
+    }
+    let take_back = async |accept| {
+        let wanted = Wanted {
+            since,
+            accept,
+            ..Wanted::default()
+        };
+        let mut says = String::new();
+        let mut say = |line: String| says += &(line + "\n");
+        let done = takeback::run(&there.cfg, FOLDER, &wanted, &mut say).await;
+        done.unwrap();
+        says
+    };
+    let says = take_back(false).await;
+    let line = |start: &str| says.lines().find(|l| l.starts_with(start)).unwrap_or(&says);
+    assert!(
+        line("application").contains("only hears their ID now"),
+        "{says}"
+    );
+    assert!(
+        line("sessions").ends_with("end them there: \"Wiki\""),
+        "{says}"
+    );
+    assert!(!says.contains("secrets  "), "{says}");
+    take_back(true).await;
+    let now = store().await.client("old").await.unwrap().unwrap();
+    let least = json!({ "entity_id": "old" });
+    let least = ClientKind::Saml(serde_json::from_value(least).unwrap());
+    assert_eq!(now.kind, least);
+    assert_eq!(now.redirect_uris.len(), 1);
+    // And it counts.
+    {
+        let authority = there.open().held.authority;
+        assert!(authority.certificate(now, false).is_ok());
+    }
+    let says = take_back(false).await;
+    assert!(!says.contains("only hears their ID"), "{says}");
 }
 
 /// Another instance has started and signed something while this one was off. Nobody here can know

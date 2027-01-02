@@ -1,0 +1,1 @@
+GET /saml/old/sso?SAMLRequest={request}&RelayState=x9

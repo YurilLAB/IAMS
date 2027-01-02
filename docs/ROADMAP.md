@@ -116,6 +116,8 @@ property ships with a test proving it.
 - **v0.3, programs to download** for x86-64 and ARM64, with GitHub's signature for what they were built from.
 - **v0.3, one command makes a stolen master key worthless.** Every instance stops trusting it and ends, and IAMS goes on
   with a new one. New instances get the key once they are approved, and nobody has to copy it from machine to machine.
+- **v0.3, SAML 2.0 for applications that know nothing newer**: IAMS signs statements for them, with a key
+  for each. It reads requests, but believes nothing in them.
 
 ## Next, in this order
 
@@ -131,8 +133,9 @@ What protects the most people for the least risk comes first.
    Production still needs trusted current evidence for each flow, independent
    key enforcement and checkpoint custody, complete writer exclusion,
    deployment tooling, recovery drills and multi-host failover tests.
-2. **SAML federation** and upstream identity providers. Forged signatures in XML have opened many
-   products to anybody, so it gets a process of its own.
+2. **Identity providers of others**, over OpenID Connect: people sign in with the account of their own
+   organisation. Not over SAML: forged signatures in XML have opened many products to anybody, and
+   IAMS doesn't go by any.
 
 ## Later
 

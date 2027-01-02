@@ -289,6 +289,7 @@ async fn a_browser_with_a_key_shows_that_it_has_it() {
                     { "type": "exclude", "domain": "*", "path": "/" },
                     include("/authorize"),
                     include("/login/continue"),
+                    include("/saml"),
                 ],
             },
             "credentials": [{

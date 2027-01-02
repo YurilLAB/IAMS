@@ -1,5 +1,6 @@
 //! `GET /authorize`: validate the request and start a sign-in flow.
 
+use iams_core::UserId;
 use iams_core::model::{LoginStage, OAuthClient, PendingAuthorization};
 use iams_crypto::{hash, random};
 use serde::Deserialize;
@@ -80,6 +81,22 @@ pub enum AuthorizeOutcome {
     Reject(&'static str),
     /// Redirect an OAuth error response back to the (validated) client.
     RedirectError(String),
+    /// The same for an application that knows SAML: it gets a form.
+    Statement(crate::saml::Answer),
+}
+
+/// What an application wants, when it is clear that it may.
+pub(crate) struct Begin {
+    pub client: OAuthClient,
+    pub redirect_uri: String,
+    pub scopes: Vec<String>,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+    pub code_challenge: String,
+    pub wish: Wish,
+    /// It is about nobody else.
+    pub expected: Option<UserId>,
+    pub no_page: bool,
 }
 
 const MAX_STATE_LEN: usize = 1024;
@@ -142,6 +159,11 @@ impl Provider {
                 "The redirect_uri is not registered for this application.",
             ));
         };
+        if client.saml().is_some() {
+            return Ok(AuthorizeOutcome::Reject(
+                "This application signs people in with SAML, and in no other way.",
+            ));
+        }
 
         // From here on errors go back to the client.
         let state = p.state.as_deref().filter(|s| s.len() <= MAX_STATE_LEN);
@@ -224,28 +246,58 @@ impl Provider {
         }
         let expected = expected.flatten();
 
-        let flow_secret = random::token();
-        let flow_fingerprint = hash::fingerprint(&flow_secret);
-        let requested = self.authority.request(
-            client.clone(),
-            redirect_uri.to_string(),
-            scopes.clone(),
-            p.nonce.clone(),
-            challenge.to_string(),
-            flow_fingerprint.clone(),
-            wish,
-        )?;
-        let known = self.known(&requested.request, visitor, expected).await?;
-        let pending = PendingAuthorization {
-            id: random::token(),
-            flow_fingerprint,
-            client_id: client.client_id.clone(),
-            tenant_id: client.tenant_id,
+        let begin = Begin {
             redirect_uri: redirect_uri.to_string(),
             scopes,
             state: state.map(str::to_string),
             nonce: p.nonce,
             code_challenge: challenge.to_string(),
+            wish,
+            expected,
+            no_page,
+            client,
+        };
+        match self.begin(begin, visitor).await? {
+            Ok(outcome) => Ok(outcome),
+            Err((error, why)) => fail(error, why),
+        }
+    }
+
+    /// The request is in order, whatever kind of application it is from. If there is
+    /// nothing to be done about it, the application has to hear why.
+    pub(crate) async fn begin(
+        &self,
+        what: Begin,
+        visitor: &Visitor,
+    ) -> Result<Result<AuthorizeOutcome, (&'static str, &'static str)>, ProviderError> {
+        let Begin {
+            client, no_page, ..
+        } = what;
+        let fail = |error, why| Ok(Err((error, why)));
+        let flow_secret = random::token();
+        let flow_fingerprint = hash::fingerprint(&flow_secret);
+        let requested = self.authority.request(
+            client.clone(),
+            what.redirect_uri.clone(),
+            what.scopes.clone(),
+            what.nonce.clone(),
+            what.code_challenge.clone(),
+            flow_fingerprint.clone(),
+            what.wish,
+        )?;
+        let known = self
+            .known(&requested.request, visitor, what.expected)
+            .await?;
+        let pending = PendingAuthorization {
+            id: random::token(),
+            flow_fingerprint,
+            client_id: client.client_id.clone(),
+            tenant_id: client.tenant_id,
+            redirect_uri: what.redirect_uri,
+            scopes: what.scopes,
+            state: what.state,
+            nonce: what.nonce,
+            code_challenge: what.code_challenge,
             stage: LoginStage::Password,
             attempts: 0,
             webauthn_challenge: requested.challenge,
@@ -259,7 +311,7 @@ impl Provider {
         {
             match or_expired(self.go_on(pending.clone(), user, visitor).await)? {
                 LoginOutcome::Redirect(url, session) => {
-                    return Ok(AuthorizeOutcome::GoOn(url, session));
+                    return Ok(Ok(AuthorizeOutcome::GoOn(url, session)));
                 }
                 LoginOutcome::NotAllowed(_) if no_page => {
                     return fail(
@@ -281,7 +333,7 @@ impl Provider {
                 fail("login_required", "nobody is signed in")
             };
         }
-        Ok(AuthorizeOutcome::Login {
+        Ok(Ok(AuthorizeOutcome::Login {
             page: self.first_page(&pending).await?,
             passkey: self.passwordless_request(&pending),
             typing: self.typing(&pending)?,
@@ -292,6 +344,6 @@ impl Provider {
                 .map(|k| k.user.username)
                 .filter(|_| not_allowed.is_none()),
             not_allowed,
-        })
+        }))
     }
 }

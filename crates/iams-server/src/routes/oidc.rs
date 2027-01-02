@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use iams_crypto::random;
+use iams_oidc::ProviderError;
 use iams_oidc::authorize::{AuthorizeOutcome, AuthorizeParams};
 use iams_oidc::introspect::IntrospectRequest;
 use iams_oidc::login::{
@@ -17,11 +18,9 @@ use iams_oidc::token::{OAuthError, RevokeRequest, TokenError, TokenRequest, pars
 use serde_json::json;
 
 use crate::app::Shared;
-use iams_oidc::ProviderError;
-
 use crate::html;
 use crate::http::{ApiError, ClientIp, Credentials, SentBy, Who, authorization, cookie};
-use crate::routes::{security, session};
+use crate::routes::{saml, security, session};
 use crate::when;
 
 /// When to come back if there are too many.
@@ -83,21 +82,24 @@ fn flow_cookie(s: &Shared, value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
+/// What a browser has in that cookie, or what it will have.
+pub(crate) fn device(current: Option<String>) -> String {
+    let is_good = |c: &String| {
+        let is_part = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+        c.len() == 43 && c.bytes().all(is_part)
+    };
+    current.filter(is_good).unwrap_or_else(random::token)
+}
+
 /// Remembers this browser, see [`crate::app::AppState::device_cookie_name`].
 /// `Lax`, unlike the flow cookie: applications on other sites send
 /// people here, and the cookie has to come along. 400 days is the most that
 /// browsers allow; it is renewed at every sign-in.
-fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
+pub(crate) fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
     if !s.knows_browsers {
         return None;
     }
-    let value = current
-        .filter(|c| {
-            c.len() == 43
-                && c.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        })
-        .unwrap_or_else(random::token);
+    let value = device(current);
     let secure = if s.secure_cookies { "; Secure" } else { "" };
     let max_age = 400 * 24 * 60 * 60;
     HeaderValue::from_str(&format!(
@@ -107,19 +109,14 @@ fn device_cookie(s: &Shared, current: Option<String>) -> Option<HeaderValue> {
     .ok()
 }
 
-/// `GET /authorize`
-pub async fn authorize(
-    State(s): State<Shared>,
-    Who(visitor): Who,
-    query: Result<Query<AuthorizeParams>, QueryRejection>,
+/// Somebody has come from an application, and this is what they get. `device` is what
+/// they have in their cookie.
+pub(crate) fn begin(
+    s: &Shared,
+    outcome: Result<AuthorizeOutcome, ProviderError>,
+    device: Option<String>,
 ) -> Response {
-    let Ok(Query(params)) = query else {
-        return error_page(
-            StatusCode::BAD_REQUEST,
-            "The sign-in request is malformed (duplicate or invalid parameters).",
-        );
-    };
-    match s.provider.authorize_from(params, &visitor).await {
+    match outcome {
         Ok(AuthorizeOutcome::Login {
             pending: _,
             page,
@@ -136,9 +133,9 @@ pub async fn authorize(
             let mut res = Html(page).into_response();
             res.headers_mut().insert(
                 header::SET_COOKIE,
-                flow_cookie(&s, &flow_secret, s.provider.config.login_ttl),
+                flow_cookie(s, &flow_secret, s.provider.config.login_ttl),
             );
-            if let Some(c) = device_cookie(&s, visitor.device) {
+            if let Some(c) = device_cookie(s, device) {
                 res.headers_mut().append(header::SET_COOKIE, c);
             }
             res
@@ -146,14 +143,31 @@ pub async fn authorize(
         Ok(AuthorizeOutcome::GoOn(url, session)) => {
             let mut res = Redirect::to(&url).into_response();
             if let Some(session) = session {
-                session::begin(&s, &mut res, &session);
+                session::begin(s, &mut res, &session);
             }
             res
         }
         Ok(AuthorizeOutcome::Reject(msg)) => error_page(StatusCode::BAD_REQUEST, msg),
         Ok(AuthorizeOutcome::RedirectError(url)) => Redirect::to(&url).into_response(),
+        Ok(AuthorizeOutcome::Statement(answer)) => saml::take_there(&answer),
         Err(e) => internal_page(&e),
     }
+}
+
+/// `GET /authorize`
+pub async fn authorize(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    query: Result<Query<AuthorizeParams>, QueryRejection>,
+) -> Response {
+    let Ok(Query(params)) = query else {
+        return error_page(
+            StatusCode::BAD_REQUEST,
+            "The sign-in request is malformed (duplicate or invalid parameters).",
+        );
+    };
+    let outcome = s.provider.authorize_from(params, &visitor).await;
+    begin(&s, outcome, visitor.device)
 }
 
 pub(crate) fn login_response(s: &Shared, outcome: LoginOutcome) -> Response {

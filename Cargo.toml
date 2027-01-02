@@ -7,6 +7,7 @@ members = [
     "crates/iams-mfa",
     "crates/iams-audit",
     "crates/iams-webauthn",
+    "crates/iams-saml",
     "crates/iams-oidc",
     "crates/iams-server",
     "crates/iams-store-postgres",
@@ -29,6 +30,7 @@ iams-crypto = { path = "crates/iams-crypto", version = "0.3.0" }
 iams-mfa = { path = "crates/iams-mfa", version = "0.3.0" }
 iams-audit = { path = "crates/iams-audit", version = "0.3.0" }
 iams-webauthn = { path = "crates/iams-webauthn", version = "0.3.0" }
+iams-saml = { path = "crates/iams-saml", version = "0.3.0" }
 iams-oidc = { path = "crates/iams-oidc", version = "0.3.0" }
 iams-store-postgres = { path = "crates/iams-store-postgres", version = "0.3.0" }
 
@@ -38,6 +40,10 @@ axum = { version = "0.8", default-features = false, features = ["original-uri", 
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
+# For the RSA keys that SAML applications want: `ring` signs with them, and can't make
+# any. The first is in the graph through `p256`, the second only says what is a prime.
+crypto-bigint = { version = "0.7", default-features = false }
+crypto-primes = { version = "0.7", default-features = false }
 data-encoding = "2"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 hkdf = "0.12"
@@ -57,6 +63,8 @@ seccompiler = "0.5"
 # SMTP. TLS through rustls + ring, which the PostgreSQL driver already uses,
 # trusting the operating system's CAs so internal mail relays work.
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
+# Requests for SAML sign-ins are compressed. Already in the graph through `ureq`.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 # Tests only: a safe way to ask for executable memory.
 memmap2 = "0.9"
@@ -108,6 +116,13 @@ missing_debug_implementations = "warn"
 unwrap_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
+
+# Finding an RSA key takes many seconds without it, and tests need several.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

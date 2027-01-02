@@ -952,6 +952,8 @@
     client_secret_basic: "on a server, with a secret",
     private_key_jwt: "on a server, with a key",
   };
+  const runs = (app) =>
+    app.saml ? "on a server, and only knows SAML" : KINDS[app.token_endpoint_auth_method] || app.token_endpoint_auth_method;
 
   async function apps() {
     const all = await call("clients", "GET", "clients");
@@ -970,7 +972,12 @@
               h("strong", null, app.name),
               h("span.sub", null, app.client_id),
             ),
-            h("span.marks", null, app.scopes.some((s) => s.startsWith("iams:")) ? badge("can use IAMS itself", "strong") : null),
+            h(
+              "span.marks",
+              null,
+              app.saml ? badge("SAML") : null,
+              app.scopes.some((s) => s.startsWith("iams:")) ? badge("can use IAMS itself", "strong") : null,
+            ),
           ),
         ),
       ),
@@ -986,9 +993,129 @@
     ];
   }
 
+  // What an application that only knows SAML learns about people, as a person writes it.
+  const FACTS = {
+    id: "an ID that always stays the same",
+    username: "the username",
+    email: "the e-mail address",
+  };
+
+  function written(attributes) {
+    const each = ([name, fact]) => {
+      if (typeof fact === "string") return name + " = " + fact;
+      if ("text" in fact) return name + ' = "' + fact.text + '"';
+      return Object.entries(fact.by_role).map(([role, text]) => name + " = " + role + ": " + text);
+    };
+    return Object.entries(attributes || {}).flatMap(each).join("\n");
+  }
+
+  function attributes(text) {
+    const all = Object.create(null);
+    const each = text.split("\n").map((l) => l.trim());
+    for (const line of each.filter(Boolean)) {
+      const [, name, value] = /^(.+?)\s+=\s+(.+)$/.exec(line) || [];
+      const [, fixed] = /^"(.*)"$/.exec(value) || [];
+      const [, role, given] = /^([^\s:]+):\s+(.+)$/.exec(value) || [];
+      const had = all[name];
+      if (role && (!had || had.by_role)) {
+        all[name] = had || { by_role: Object.create(null) };
+        all[name].by_role[role] = given;
+      } else if (!had && fixed !== undefined) all[name] = { text: fixed };
+      else if (!had && ["id", "username", "email", "name", "roles"].includes(value)) all[name] = value;
+      else throw new Problem("IAMS can't make sense of this line: " + line);
+    }
+    return all;
+  }
+
+  const samlFields = () => [
+    field("text", "entity", "Its entity ID", {
+      required: true,
+      maxlength: 1024,
+      hint: "The application says what that is. It is often an address.",
+    }),
+    field("choice", "called", "What it knows people by", {
+      options: Object.entries(FACTS).map(([value, text]) => [value, text[0].toUpperCase() + text.slice(1)]),
+      hint: "Usernames and e-mail addresses can change, or go to somebody else. The ID can't.",
+    }),
+    field("area", "attributes", "What else it learns", {
+      hint:
+        "One in a line: mail = email, groups = roles, level = \"2\". There are id, username, email, name, " +
+        "roles and any text in quotes. Something for whoever has a role: access = accounting: full",
+    }),
+    field("check", "starts", "People can start here", {
+      hint: "Only if the application insists on it. Others can then send people into an account that isn't theirs.",
+    }),
+  ];
+
+  const samlOf = (typed) => ({
+    entity_id: typed.entity.trim(),
+    name: typed.called,
+    attributes: attributes(typed.attributes),
+    starts_here: typed.starts,
+  });
+
+  function newSamlApp() {
+    return [
+      h("p.crumb", null, link("apps/new", "New application")),
+      h("h1", { tabindex: "-1" }, "New application that only knows SAML"),
+      form({
+        title: "What do people sign in to?",
+        text: ["If it also knows OpenID Connect, take that: IAMS can do more for it."],
+        content: [
+          field("text", "name", "Name", {
+            required: true,
+            maxlength: 128,
+            autocapitalize: "words",
+            hint: "People read it on the sign-in page.",
+          }),
+          field("area", "redirect", "Addresses that take the answer", {
+            required: true,
+            hint: "One in a line. The application calls it the ACS URL or reply URL.",
+          }),
+          samlFields(),
+          field("check", "own", "People sign in for this one, whatever else they have open", {
+            hint: "For example the payroll.",
+          }),
+        ],
+        button: "Register it",
+        back: "apps",
+        async go(typed) {
+          const what = {
+            name: typed.name.trim(),
+            redirect_uris: lines(typed.redirect),
+            scopes: ["openid"],
+            own_sign_in: typed.own,
+            saml: samlOf(typed),
+          };
+          const made = await call("clients", "POST", "clients", what, what);
+          return "apps/" + id(made.client_id) + "/saml";
+        },
+      }),
+    ];
+  }
+
+  /** What has to be typed into the application. */
+  async function samlApp(app) {
+    const told = await call("clients", "GET", "clients/" + id(app.client_id) + "/saml");
+    return h(
+      "section.card",
+      null,
+      h("h2", null, "Put this into " + app.name),
+      h("p", null, "Many applications take the address of the metadata, and get the rest from there."),
+      facts([
+        ["Metadata", told.metadata],
+        ["Entity ID of IAMS", told.entity_id],
+        ["Address to sign in at", told.sso],
+      ]),
+      h("p", null, "The certificate that answers are signed with:"),
+      toCopy(told.certificate.trim(), link("apps/" + id(app.client_id) + "/certificate", "Change the certificate", ".button.alt")),
+    );
+  }
+
   function newApp() {
     return [
       h("h1", { tabindex: "-1" }, "New application"),
+      h("p", null, link("apps/new-saml", "It only knows SAML")),
       form({
         title: "What do people sign in to?",
         content: [
@@ -1092,6 +1219,41 @@
         return "apps/" + id(app.client_id);
       },
     }),
+    answers: (app) => ({
+      title: "What " + app.name + " learns about people",
+      text: ["This takes the place of all that was there. Whoever signs in from now on is known by it."],
+      content: samlFields(),
+      start: {
+        entity: app.saml.entity_id,
+        called: app.saml.name,
+        attributes: written(app.saml.attributes),
+        starts: Boolean(app.saml.starts_here),
+      },
+      button: "Save",
+      async go(typed) {
+        const saml = { ...samlOf(typed), certificate: app.saml.certificate };
+        await call("clients", "PUT", "clients/" + id(app.client_id) + "/saml", saml, { name: app.name, saml });
+        return "apps/" + id(app.client_id);
+      },
+    }),
+    certificate: async (app) => {
+      const told = await call("clients", "GET", "clients/" + id(app.client_id) + "/saml");
+      return {
+        title: "Another certificate for " + app.name + "?",
+        text: [
+          "First put the next one into the application, next to the current one. Many can have two. If this one " +
+            "can't, nobody gets in between your change there and this one here.",
+          "From then on, IAMS signs with the next one, and what somebody else may have of the current one is worth nothing.",
+        ],
+        content: toCopy(told.next_certificate.trim()),
+        button: "It has it. Sign with the next one",
+        async go() {
+          const saml = { ...app.saml, certificate: app.saml.certificate + 1 };
+          await call("clients", "PUT", "clients/" + id(app.client_id) + "/saml", saml, { name: app.name, saml });
+          return "apps/" + id(app.client_id) + "/saml";
+        },
+      };
+    },
     own: (app) => ({
       title: app.own_sign_in ? "Open " + app.name + " without another sign-in?" : "A sign-in of its own for " + app.name + "?",
       text: [
@@ -1115,14 +1277,22 @@
     if (!app) throw new Problem("There is no such application.");
     const to = (what, text) => link("apps/" + id(app.client_id) + "/" + what, text, ".button.alt");
     const page = [h("p.crumb", null, link("apps", "Applications")), h("h1", { tabindex: "-1" }, app.name)];
-    if (deed && Object.prototype.hasOwnProperty.call(APP_DEEDS, deed)) {
-      const what = { back: "apps/" + id(app.client_id), ...APP_DEEDS[deed](app) };
+    if (app.saml && deed === "saml") {
+      return [...page, await samlApp(app), h("p", null, link("apps/" + id(app.client_id), "Go on"))];
+    }
+    const fits = app.saml ? ["answers", "certificate", "own"] : ["secret", "networks", "signout", "back", "own"];
+    if (fits.includes(deed)) {
+      const what = { back: "apps/" + id(app.client_id), ...(await APP_DEEDS[deed](app)) };
       if (what.start && !(draft && draft.hash === location.hash)) {
         draft = { hash: location.hash, values: what.start };
       }
       return [...page, form(what)];
     }
     const each = (all) => (all.length ? h("ul.plain", null, all.map((a) => h("li", null, a))) : null);
+    const saml = app.saml && {
+      learns: each(written(app.saml.attributes).split("\n").filter(Boolean)) || "nothing else",
+      ...app.saml,
+    };
     return [
       ...page,
       h(
@@ -1130,10 +1300,15 @@
         null,
         facts([
           ["Client ID", app.client_id],
-          ["Runs", KINDS[app.token_endpoint_auth_method] || app.token_endpoint_auth_method],
-          ["Comes back to", each(app.redirect_uris)],
-          ["Can ask for", app.scopes.join(", ")],
-          ["Good in", app.public ? null : each(app.networks) || "every network"],
+          ["Runs", runs(app)],
+          [saml ? "Takes the answer at" : "Comes back to", each(app.redirect_uris)],
+          ["Its entity ID", saml && saml.entity_id],
+          ["Knows people by", saml && FACTS[saml.name]],
+          ["Learns as well", saml && saml.learns],
+          ["People can start here", saml && (saml.starts_here ? "yes" : "no")],
+          ["Certificate", saml && "no. " + saml.certificate],
+          ["Can ask for", saml ? null : app.scopes.join(", ")],
+          ["Good in", app.public || saml ? null : each(app.networks) || "every network"],
           ["Hears of sign-outs at", app.backchannel_logout_uri],
           ["After signing out", each(app.post_logout_redirect_uris)],
           ["Another sign-in", app.own_sign_in ? "opens it, too: no. People sign in for this one" : "opens it, too, if IAMS is set up like that"],
@@ -1143,9 +1318,11 @@
           "div.buttons",
           null,
           app.token_endpoint_auth_method === "client_secret_basic" ? to("secret", "New secret") : null,
-          app.public ? null : to("networks", "Networks"),
-          to("signout", "Tell it about sign-outs"),
-          to("back", "After signing out"),
+          saml ? to("saml", "What to put into it") : null,
+          saml ? to("answers", "What it learns") : null,
+          app.public || saml ? null : to("networks", "Networks"),
+          saml ? null : to("signout", "Tell it about sign-outs"),
+          saml ? null : to("back", "After signing out"),
           to("own", app.own_sign_in ? "No sign-in of its own" : "A sign-in of its own"),
         ),
       ),
@@ -1253,7 +1430,7 @@
   const PAGES = {
     people: ["users", (rest, query) => (rest[0] === "new" ? newPerson() : rest[0] ? person(rest) : people(rest, query))],
     roles: ["roles", (rest) => (rest[0] === "new" ? newRole() : roles())],
-    apps: ["clients", (rest) => (rest[0] === "new" ? newApp() : rest[0] ? app(rest) : apps())],
+    apps: ["clients", (rest) => (rest[0] === "new" ? newApp() : rest[0] === "new-saml" ? newSamlApp() : rest[0] ? app(rest) : apps())],
     requests: [null, () => requests()],
   };
 

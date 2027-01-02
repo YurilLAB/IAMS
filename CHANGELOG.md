@@ -9,7 +9,8 @@ The first release with programs to download. [Get it](docs/GETTING_STARTED.md#ge
 **Sign-in**
 - Passkeys, or a password with a second factor. Leaked passwords are refused, and browsers encrypt what people type for
   the one process that checks it.
-- One sign-in for all applications, and one sign-out that reaches all of them.
+- One sign-in for all applications, and one sign-out that reaches every application that listens.
+- OpenID Connect and OAuth 2.0, and SAML 2.0 for [applications that know nothing newer](docs/APPLICATIONS.md#applications-that-only-know-saml).
 - Invitations by e-mail, accounts from your HR system (SCIM 2.0), and alerts with a "This wasn't me" button.
 
 **Administration**
@@ -32,5 +33,6 @@ The first release with programs to download. [Get it](docs/GETTING_STARTED.md#ge
 [what it doesn't defend against](docs/THREAT_MODEL.md#known-gaps) before you rely on it.
 
 **Updating** from a build of your own: make a [backup](docs/RECOVERY.md#back-up-and-go-on-after-losing-everything), replace the
-program and `iams.service`, and run `iams check-config` before you start it. [More about
+program and `iams.service`, and run `iams check-config` before you start it. With several instances, update all of them before
+you register the first application that only knows SAML: earlier builds can't read it. [More about
 updates](docs/GETTING_STARTED.md#update-iams).

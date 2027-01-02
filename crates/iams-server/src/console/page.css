@@ -76,7 +76,7 @@ border-top:1px solid var(--line)}
 dl{display:grid;grid-template-columns:minmax(120px,200px) 1fr;gap:8px 16px;margin:0}
 dt{color:var(--soft)}
 dd{margin:0}
-.secret{display:block;padding:12px;border-radius:8px;background:var(--back);font:15px/1.6 ui-monospace,Menlo,Consolas,monospace}
+.secret{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border-radius:8px;background:var(--back);font:15px/1.6 ui-monospace,Menlo,Consolas,monospace}
 .request{border-top:1px solid var(--line);padding:12px 0}
 .request:first-of-type{border-top:0}
 .request p{margin:4px 0}

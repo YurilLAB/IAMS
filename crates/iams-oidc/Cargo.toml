@@ -16,6 +16,7 @@ iams-audit.workspace = true
 iams-core.workspace = true
 iams-crypto.workspace = true
 iams-mfa.workspace = true
+iams-saml.workspace = true
 iams-webauthn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +27,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+jiff.workspace = true
 parking_lot.workspace = true
 iams-store-postgres.workspace = true
 proptest.workspace = true

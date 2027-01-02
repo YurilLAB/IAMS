@@ -324,6 +324,7 @@ fn authority_with_cost(
             seal: SealKey::new(&[5; 32]),
             typing: [4; 32].into(),
             decoys: DECOYS.into(),
+            saml: [6; 32].into(),
         },
         hasher,
         Rules::new(config, false, None),

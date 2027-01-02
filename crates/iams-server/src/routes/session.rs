@@ -8,7 +8,8 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use iams_oidc::authority::{NewSession, Presence};
 use iams_oidc::discovery::{
-    AUTHORIZE_PATH, LOGIN_CONTINUE_PATH, LOGOUT_PATH, SESSION_BIND_PATH, SESSION_REFRESH_PATH,
+    AUTHORIZE_PATH, LOGIN_CONTINUE_PATH, LOGOUT_PATH, SAML_PATH, SESSION_BIND_PATH,
+    SESSION_REFRESH_PATH,
 };
 use iams_oidc::sessions::{GoOnForm, LogoutOutcome, LogoutParams};
 use serde_json::{Value, json};
@@ -102,6 +103,7 @@ fn instructions(s: &Shared, name: &str) -> Value {
                 rule("exclude", "/"),
                 rule("include", AUTHORIZE_PATH),
                 rule("include", LOGIN_CONTINUE_PATH),
+                rule("include", SAML_PATH),
             ],
         },
         "credentials": [{

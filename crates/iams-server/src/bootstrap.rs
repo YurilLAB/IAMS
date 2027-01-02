@@ -14,6 +14,7 @@ use iams_core::password::{is_usable, is_weak};
 use iams_core::{Permission, RoleId, Store, StoreError, TenantId, validate};
 use iams_crypto::client_key::ClientKey;
 use iams_crypto::hash;
+use iams_oidc::SCOPE_OPENID;
 use iams_oidc::authority::{Authority, Proof, Refusal, Source};
 
 use crate::config::{Config, RoleSeed, TenantSeed, UserSeed};
@@ -474,20 +475,26 @@ async fn apply_tenant(to: Target<'_>, seed: &TenantSeed, now: u64) -> Result<(),
             .iter()
             .map(|u| validate::redirect_uri(u))
             .collect::<Result<Vec<_>, _>>()?;
-        let allowed_scopes = c
-            .scopes
+        let only = [SCOPE_OPENID.to_string()];
+        let scopes = if c.saml.is_some() {
+            &only[..]
+        } else {
+            c.scopes.as_deref().unwrap_or_default()
+        };
+        let allowed_scopes = scopes
             .iter()
             .map(|s| validate::scope(s))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let kind = match &c.secret_hash {
-            Some(h) => {
+        let kind = match (&c.saml, &c.secret_hash) {
+            (Some(saml), _) => ClientKind::Saml(saml.clone()),
+            (None, Some(h)) => {
                 usable("secret_hash", &entry, h, "new-client-secret")?;
                 ClientKind::Confidential {
                     secret_hash: h.clone(),
                 }
             }
-            None if c.keys.is_empty() => ClientKind::Public,
-            None => {
+            (None, None) if c.keys.is_empty() => ClientKind::Public,
+            (None, None) => {
                 let keys = ClientKey::all(&c.keys)
                     .map_err(|e| BootstrapError(format!("client {}: {e}", c.client_id)))?;
                 ClientKind::Keys {

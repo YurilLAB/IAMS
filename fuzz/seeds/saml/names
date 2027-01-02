@@ -1,0 +1,2 @@
+<a xmlns='urn:a' xmlns:b="urn:b"><b:c b:d="1" d='2' xml:lang="en"/><c xmlns=""><c xmlns:b="urn:c" b:e=" &#x9;&lt;"/>&#13;x&quot;</c>
+ y</a>

@@ -46,6 +46,7 @@ use iams_core::model::{
     Card, ClientKind, OAuthClient, Opening, Provisioned, Role, User, UserStatus,
 };
 use iams_core::permission::builtin;
+use iams_core::saml::Saml;
 use iams_core::{Permission, RoleId, StoreError, UserId, rbac, validate};
 use iams_crypto::Secret;
 use iams_crypto::client_key::ClientKey;
@@ -54,8 +55,10 @@ use iams_oidc::alert::{AlertKind, Visitor};
 use iams_oidc::authority::Proof;
 use iams_oidc::bearer::Authenticated;
 use iams_oidc::defence::ADMINISTRATOR_NOT_APPROVED;
+use iams_oidc::discovery::{SAML_METADATA_PATH, SAML_SSO_PATH, path_of};
 use iams_oidc::{
     ProviderError, SCOPE_ADMIN_CLIENTS, SCOPE_ADMIN_RECOVERY, SCOPE_ADMIN_ROLES, SCOPE_ADMIN_USERS,
+    SCOPE_OPENID,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -97,6 +100,7 @@ pub fn router() -> Router<Shared> {
             put(change_ways_back),
         )
         .route("/clients/{id}/own-sign-in", put(change_own_sign_in))
+        .route("/clients/{id}/saml", get(show_saml).put(change_saml))
         .route("/policies", get(list_policies))
         .merge(super::approvals::router())
 }
@@ -956,7 +960,9 @@ struct CreateClient {
     #[serde(default)]
     public: bool,
     redirect_uris: Vec<String>,
-    scopes: Vec<String>,
+    /// There may be none, for one that only checks tokens, but it has to say so.
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
     #[serde(default)]
     backchannel_logout_uri: Option<String>,
     /// Where a browser may go after signing out.
@@ -971,6 +977,33 @@ struct CreateClient {
     /// Public keys that it signs in with instead of a secret.
     #[serde(default)]
     jwks: Option<Jwks>,
+    /// It only knows SAML. Then there are only `redirect_uris`, where it wants its
+    /// answers, and `own_sign_in`.
+    #[serde(default)]
+    saml: Option<Saml>,
+}
+
+impl CreateClient {
+    /// Whether there is something that an application has no use for that only knows
+    /// SAML.
+    fn has_more_than_saml(&self) -> bool {
+        let mut scopes = self.scopes.iter().flatten();
+        self.public
+            || self.jwks.is_some()
+            || self.backchannel_logout_uri.is_some()
+            || !self.post_logout_redirect_uris.is_empty()
+            || !self.networks.is_empty()
+            || scopes.any(|s| s != SCOPE_OPENID)
+    }
+}
+
+/// Such an application has nothing to do with most of what others have.
+fn unless_saml(client: &OAuthClient, what: &str) -> Result<(), ApiError> {
+    let why = || {
+        let why = format!("this application only knows SAML, and has no {what} here");
+        ApiError::bad_request(why)
+    };
+    client.saml().is_none().then_some(()).ok_or_else(why)
 }
 
 /// A JWK set (RFC 7517).
@@ -1043,8 +1076,24 @@ async fn create_client(
         .map(|u| validate::redirect_uri(u))
         .collect::<Result<Vec<_>, _>>()
         .map_err(bad)?;
-    let allowed_scopes = req
-        .scopes
+    if let Some(saml) = &req.saml {
+        saml.check().map_err(bad)?;
+        if req.has_more_than_saml() {
+            return Err(ApiError::bad_request(
+                "an application that only knows SAML has redirect_uris and own_sign_in, and \
+                 nothing else",
+            ));
+        }
+    } else if req.scopes.is_none() {
+        return Err(ApiError::bad_request("scopes are required"));
+    }
+    let only = [SCOPE_OPENID.to_string()];
+    let scopes = if req.saml.is_some() {
+        &only[..]
+    } else {
+        req.scopes.as_deref().unwrap_or_default()
+    };
+    let allowed_scopes = scopes
         .iter()
         .map(|sc| validate::scope(sc))
         .collect::<Result<BTreeSet<_>, _>>()
@@ -1070,13 +1119,14 @@ async fn create_client(
         ));
     }
     let name = validate::display_text("name", &req.name).map_err(bad)?;
-    let (kind, secret) = match (&req.jwks, req.public) {
-        (Some(_), true) => {
+    let (kind, secret) = match (&req.saml, &req.jwks, req.public) {
+        (Some(saml), ..) => (ClientKind::Saml(saml.clone()), None),
+        (None, Some(_), true) => {
             return Err(ApiError::bad_request("public clients have no keys"));
         }
-        (Some(jwks), false) => (jwks.read()?.0, None),
-        (None, true) => (ClientKind::Public, None),
-        (None, false) => {
+        (None, Some(jwks), false) => (jwks.read()?.0, None),
+        (None, None, true) => (ClientKind::Public, None),
+        (None, None, false) => {
             let secret = Kind::ClientSecret.generate();
             let secret_hash = s.provider.hash_secret(&secret).await?;
             (ClientKind::Confidential { secret_hash }, Some(secret))
@@ -1109,7 +1159,8 @@ async fn create_client(
             .event("admin.client_created", Outcome::Success)
             .target(&client_id)
             .detail("public", req.public)
-            .detail("keys", req.jwks.is_some()),
+            .detail("keys", req.jwks.is_some())
+            .detail("saml", req.saml.is_some()),
     )?;
     admin
         .report(&s, format!("registered the application {name}"))
@@ -1249,7 +1300,10 @@ struct ClientView {
     client_id: String,
     name: String,
     public: bool,
-    token_endpoint_auth_method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_endpoint_auth_method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saml: Option<Saml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     jwks: Option<Value>,
     redirect_uris: Vec<String>,
@@ -1289,10 +1343,12 @@ async fn list_clients(
         .map(|c| ClientView {
             public: c.is_public(),
             token_endpoint_auth_method: match &c.kind {
-                ClientKind::Public => "none",
-                ClientKind::Confidential { .. } => "client_secret_basic",
-                ClientKind::Keys { .. } => "private_key_jwt",
+                ClientKind::Public => Some("none"),
+                ClientKind::Confidential { .. } => Some("client_secret_basic"),
+                ClientKind::Keys { .. } => Some("private_key_jwt"),
+                ClientKind::Saml(_) => None,
             },
+            saml: c.saml().cloned(),
             jwks: match &c.kind {
                 ClientKind::Keys { keys } => {
                     let keys = keys.iter().flat_map(|k| serde_json::from_str::<Value>(k));
@@ -1343,6 +1399,7 @@ async fn change_logout_uri(
     if before.is_trusted() {
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
+    unless_saml(&before, "address for sign-outs")?;
     let uri = logout_uri(&s, req.uri.as_ref(), &before.redirect_uris)?;
     let after = OAuthClient {
         backchannel_logout_uri: uri.clone(),
@@ -1400,6 +1457,7 @@ async fn change_networks(
     if before.is_trusted() {
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
+    unless_saml(&before, "secret or key")?;
     let after = OAuthClient {
         networks: networks(&req.networks, before.is_public())?,
         ..before.clone()
@@ -1437,7 +1495,7 @@ async fn change_application(
     s: &Shared,
     admin: &Admin,
     id: &str,
-    change: impl FnOnce(OAuthClient) -> OAuthClient,
+    change: impl FnOnce(OAuthClient) -> Result<OAuthClient, ApiError>,
     action: &str,
     what: String,
 ) -> Result<Response, ApiError> {
@@ -1447,7 +1505,7 @@ async fn change_application(
     if before.is_trusted() {
         admin.require(s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
-    let after = change(before.clone());
+    let after = change(before.clone())?;
     let client = s
         .provider
         .authority
@@ -1487,9 +1545,12 @@ async fn change_ways_back(
         [] => "after signing out, nobody is sent back".to_string(),
         some => format!("after signing out, people may go to {}", some.join(", ")),
     };
-    let change = |c| OAuthClient {
-        post_logout_redirect_uris: uris,
-        ..c
+    let change = |c| {
+        unless_saml(&c, "way to sign out")?;
+        Ok(OAuthClient {
+            post_logout_redirect_uris: uris,
+            ..c
+        })
     };
     let action = "admin.client_post_logout_redirect_uris_changed";
     change_application(&s, &admin, &id, change, action, what).await
@@ -1518,9 +1579,74 @@ async fn change_own_sign_in(
     } else {
         "whoever has signed in to another application gets in"
     };
-    let change = |c| OAuthClient { own_sign_in, ..c };
+    let change = |c| Ok(OAuthClient { own_sign_in, ..c });
     let action = "admin.client_own_sign_in_changed";
     change_application(&s, &admin, &id, change, action, what.into()).await
+}
+
+/// What an application that only knows SAML hears from now on, and how.
+async fn change_saml(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+    json: Result<Json<Saml>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require_change(&s, builtin::CLIENTS_WRITE).await?;
+    let saml = body(json)?;
+    saml.check()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    // It may be long, and is in the list of applications.
+    let what = format!(
+        "SAML for {}, {} attributes, certificate {}",
+        saml.entity_id,
+        saml.attributes.len(),
+        saml.certificate
+    );
+    let change = |c: OAuthClient| {
+        if c.saml().is_none() {
+            return Err(ApiError::bad_request("this application doesn't use SAML"));
+        }
+        Ok(OAuthClient {
+            kind: ClientKind::Saml(saml),
+            ..c
+        })
+    };
+    change_application(&s, &admin, &id, change, "admin.client_saml_changed", what).await
+}
+
+/// What to tell such an application about IAMS, if it can't read the metadata.
+async fn show_saml(
+    State(s): State<Shared>,
+    Who(visitor): Who,
+    credentials: Credentials,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let admin = Admin::load(&s, &credentials, visitor, SCOPE_ADMIN_CLIENTS).await?;
+    admin.require(&s, builtin::CLIENTS_READ)?;
+    let client = s.provider.store.client(&id).await?;
+    let client = client.filter(|c| c.tenant_id == admin.tenant() && c.saml().is_some());
+    let client = client.ok_or_else(|| ApiError::not_found("client"))?;
+    let certificate = |next: bool| {
+        let der = s.provider.authority.certificate(client.clone(), next);
+        let der = der.map_err(ProviderError::from)?;
+        let lines = der.as_bytes().chunks(64).map(String::from_utf8_lossy);
+        let lines = lines.collect::<Vec<_>>().join("\n");
+        Ok::<_, ApiError>(format!(
+            "-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n"
+        ))
+    };
+    let issuer = &s.provider.config.issuer;
+    let address = |path: &str| format!("{issuer}{}", path_of(path, &client.client_id));
+    let answer = json!({
+        "entity_id": iams_oidc::saml::name_of(issuer, &client.client_id),
+        "metadata": address(SAML_METADATA_PATH),
+        "sso": address(SAML_SSO_PATH),
+        "certificate": certificate(false)?,
+        "next_certificate": certificate(true)?,
+    });
+    Ok(Json(answer).into_response())
 }
 
 /// From then on, only these keys count, and a secret no longer does.
@@ -1544,6 +1670,7 @@ async fn change_client_keys(
     if before.is_public() {
         return Err(ApiError::bad_request("public clients have no keys"));
     }
+    unless_saml(&before, "secret or key")?;
     if before.is_trusted() {
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;
     }
@@ -1597,6 +1724,7 @@ async fn rotate_client_secret(
                 "this application has keys instead of a secret, see /jwks",
             ));
         }
+        ClientKind::Saml(_) => unless_saml(&client, "secret or key")?,
     }
     if client.is_trusted() {
         admin.require(&s, builtin::TRUSTED_CLIENTS_WRITE)?;

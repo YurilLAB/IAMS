@@ -54,6 +54,8 @@ fn prepare(supervisor: &mut Wire, audit: &Path, pin: &str) -> io::Result<Pending
             seal: SealKey::new(&secrets.seal),
             typing: secrets.typing.into(),
             decoys: secrets.decoys.into(),
+            // It makes no statements.
+            saml: random::bytes::<32>().into(),
         },
         PasswordHasher::recommended(),
         Rules::new(&settings, false, None),

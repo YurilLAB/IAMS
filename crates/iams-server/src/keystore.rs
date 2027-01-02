@@ -54,6 +54,8 @@ pub struct Secrets {
     pub typing: Shielded,
     /// Seed that decoys are made from.
     pub decoys: Shielded,
+    /// See [`Keys::saml`](iams_oidc::authority::Keys::saml).
+    pub saml: Shielded,
     /// Audit log MAC key.
     pub audit_key: Shielded,
 }
@@ -500,6 +502,7 @@ impl Secrets {
                 .map_err(|e| KeystoreError::Invalid(e.to_string()))?,
             typing: derive_key(master, "iams/typing/v1").into(),
             decoys: derive_key(master, "iams/decoys/v1").into(),
+            saml: derive_key(master, "iams/saml/v1").into(),
             audit_key: derive_key(master, "iams/audit/v1").into(),
         })
     }

@@ -20,10 +20,13 @@ iams-core = { path = "../crates/iams-core", features = ["test-util"] }
 iams-crypto = { path = "../crates/iams-crypto", features = ["test-util"] }
 iams-mfa = { path = "../crates/iams-mfa" }
 iams-oidc = { path = "../crates/iams-oidc" }
+iams-saml = { path = "../crates/iams-saml" }
 iams-server = { path = "../crates/iams-server" }
 iams-store-postgres = { path = "../crates/iams-store-postgres" }
 iams-webauthn = { path = "../crates/iams-webauthn", features = ["test-util"] }
 libfuzzer-sys = "0.4"
+# Another opinion about what a document says.
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
@@ -50,6 +53,12 @@ doc = false
 [[bin]]
 name = "scim"
 path = "targets/scim.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "saml"
+path = "targets/saml.rs"
 test = false
 doc = false
 

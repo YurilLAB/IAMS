@@ -83,6 +83,7 @@ IAMS undoes the rest:
 | Roles that are new | Allow nothing any more |
 | Applications with another secret, key or network | Get a secret that nobody knows, until you give them a new one |
 | Applications with other pages or addresses for signing out | Have none any more |
+| Applications that [only know SAML](APPLICATIONS.md#applications-that-only-know-saml) and were told other things about people | Hear only the ID of a person, until you set the rest again |
 | Applications that are new | Have no address and no secret any more |
 | Accounts, roles and applications that were signed since then, and no log says for whom | The same as if they were new |
 | Accounts, roles and applications that [no instance has signed](ATTACKS.md#when-somebody-uses-a-copy-of-the-keys), whenever that was | The same, and the accounts lose their roles and everything that somebody could sign in with |
@@ -94,7 +95,8 @@ an intruder. Ask them, and name them with `--keep`. So run this before you ask e
 one. Nothing is deleted, so you can also enable an account
 again later (`iams enable-account`). If there are [operators](ADMINISTRATION.md#commands-that-need-the-approval-of-somebody-elsewhere), one of
 them has to approve the list. The list also says who should choose a new password because it was typed
-in that time, which applications need a new secret because the server has seen it, and what this doesn't
+in that time, which applications need a new secret because the server has seen it, where sessions go on that nobody can
+end from here (applications that only know SAML), and what this doesn't
 undo because it lets nobody in: an account that was disabled, a role that was taken away, or another display
 name, which may be there to look like somebody else. What you have changed with commands is
 not in it. At the end, it gives you two lines for the configuration file.
@@ -212,7 +214,9 @@ Good to know:
 - **Who else has to know a new key**: a [collector](MONITORING.md#keep-the-audit-log-where-an-intruder-cant-reach-it) of the audit log
   has to get the new one of every instance (`iams collector instance`), and until then the records wait. A machine [in
   front](DEPLOYMENT.md#give-the-internet-a-machine-of-its-own) needs the new one of the machine behind it (`iams link-key
-  data/link.key`) in its `front.toml`. The command says so if you have either.
+  data/link.key`) in its `front.toml`. Each application that [only knows SAML](APPLICATIONS.md#applications-that-only-know-saml)
+  needs its new certificate, and nobody gets in there before. Take the old one out there as well: whoever has the old key can
+  sign for it. The command says so if you have any of these.
 - **Make a new backup afterwards**, and take the old ones to where nobody gets at them: they have the old key in them. What
   else the machine knew, such as the password of the mail server, is for you to change.
 

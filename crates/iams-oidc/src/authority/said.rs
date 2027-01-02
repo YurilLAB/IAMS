@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use iams_core::model::{ClientKind, OAuthClient, Opening, Role, User};
+use iams_core::saml::Saml;
 use iams_core::validate;
 use serde::Deserialize;
 use serde_json::Value;
@@ -56,6 +57,8 @@ pub(super) struct Said {
     post_logout_redirect_uris: BTreeSet<String>,
     own_sign_in: bool,
     networks: BTreeSet<String>,
+    /// How to talk to it, if it only knows SAML.
+    saml: Option<Saml>,
     /// Nothing that an application says is the same as this.
     #[serde(skip)]
     has_keys: bool,
@@ -135,6 +138,7 @@ impl Said {
             scopes: client.allowed_scopes.clone(),
             own_sign_in: client.own_sign_in,
             has_keys: matches!(client.kind, ClientKind::Keys { .. }),
+            saml: client.saml().cloned(),
             ..Self::of_addresses(client)
         }
     }
@@ -166,6 +170,10 @@ impl Said {
             },
             "own-sign-in" => Self {
                 own_sign_in: after.own_sign_in,
+                ..Self::default()
+            },
+            "saml" => Self {
+                saml: after.saml().cloned(),
                 ..Self::default()
             },
             "jwks" => Self {
@@ -273,6 +281,22 @@ mod tests {
             own_sign_in: true,
             created_at: 0,
             card: Default::default(),
+        }
+    }
+
+    /// One that only knows SAML.
+    fn old() -> OAuthClient {
+        let saml = json!({ "entity_id": "old", "attributes": { "mail": "email" } });
+        OAuthClient {
+            name: "Old".into(),
+            kind: ClientKind::Saml(Saml::deserialize(saml).unwrap()),
+            redirect_uris: vec!["https://old.example/acs".into()],
+            allowed_scopes: ["openid".into()].into(),
+            backchannel_logout_uri: None,
+            networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
+            ..shop()
         }
     }
 
@@ -402,6 +426,27 @@ mod tests {
                 json!({"name": "Shop", "own_sign_in": true}),
             ),
             (
+                "new application for SAML",
+                Said::of_new_client(&old()),
+                json!({
+                    "name": "Old",
+                    "redirect_uris": ["https://old.example/acs"],
+                    "scopes": ["openid"],
+                    "saml": { "entity_id": "old", "attributes": { "mail": "email" } },
+                }),
+            ),
+            (
+                "what it hears",
+                Said::of_client(&old(), "saml"),
+                json!({
+                    "name": "Old",
+                    "saml": {
+                        "entity_id": "old", "name": "id", "attributes": { "mail": "email" },
+                        "certificate": 1, "starts_here": false
+                    },
+                }),
+            ),
+            (
                 "new secret",
                 Said::of_client(&shop(), "rotate-secret"),
                 json!({"name": "Shop"}),
@@ -420,6 +465,31 @@ mod tests {
         }
     }
 
+    /// The same with one thing in it that is different, for each of them.
+    fn others(value: &Value) -> Vec<Value> {
+        match value {
+            Value::String(text) => vec![json!(format!("{text}x"))],
+            Value::Bool(yes) => vec![json!(!yes)],
+            Value::Number(n) => vec![json!(n.as_u64().unwrap() + 1)],
+            Value::Array(all) => vec![json!([all, &[json!("x")][..]].concat())],
+            Value::Object(all) => {
+                let mut found = Vec::new();
+                for (word, value) in all {
+                    for another in others(value) {
+                        let mut all = all.clone();
+                        all[word] = another;
+                        found.push(all.into());
+                    }
+                }
+                let mut more = all.clone();
+                more.insert("x".into(), json!("x"));
+                found.push(more.into());
+                found
+            }
+            Value::Null => Vec::new(),
+        }
+    }
+
     #[test]
     fn every_word_counts() {
         for (what, said, claim) in all() {
@@ -427,15 +497,11 @@ mod tests {
                 let mut without = claim.clone();
                 without.as_object_mut().unwrap().remove(word);
                 assert!(!said.is(&without, NOW), "{what} without {word}");
-                let mut other = claim.clone();
-                other[word] = match &claim[word] {
-                    Value::String(text) => json!(format!("{text}x")),
-                    Value::Bool(yes) => json!(!yes),
-                    Value::Number(n) => json!(n.as_u64().unwrap() + 1),
-                    Value::Array(all) => json!([all, &[json!("x")][..]].concat()),
-                    _ => unreachable!(),
-                };
-                assert!(!said.is(&other, NOW), "{what} with another {word}");
+                for another in others(&claim[word]) {
+                    let mut other = claim.clone();
+                    other[word] = another;
+                    assert!(!said.is(&other, NOW), "{what} with another {word}: {other}");
+                }
             }
             let mut more = claim.clone();
             more["something"] = json!("else");

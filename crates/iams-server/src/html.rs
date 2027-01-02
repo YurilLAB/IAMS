@@ -1,7 +1,8 @@
 //! Server-rendered sign-in pages. Every dynamic value is HTML-escaped.
 //!
-//! There are two scripts: browsers only expose passkeys to JavaScript, and
-//! passwords are encrypted for the key keeper before they are sent. They are
+//! There are three scripts: browsers only expose passkeys to JavaScript, passwords
+//! are encrypted for the key keeper before they are sent, and nobody has to press a
+//! button to get on to an application that only knows SAML. They are
 //! constants: allowed by their hash in the CSP, never containing request data
 //! (that travels in escaped `data-` attributes), and only on pages that use
 //! them. Everything but passkeys works without them.
@@ -16,10 +17,13 @@ use iams_oidc::discovery::{
     PASSKEY_REGISTER_PATH,
 };
 use iams_oidc::passkey::{PasskeyCreation, PasskeyRequest};
+use iams_oidc::saml::Answer;
 use serde::Serialize;
 
 const SCRIPT: &str = include_str!("passkey.js");
 const PASSWORD_SCRIPT: &str = include_str!("password.js");
+/// Presses the button. Whoever has no scripts does it by hand.
+const SEND_SCRIPT: &str = "document.forms[0].submit()";
 
 // Inputs are 16px because iPhones zoom in on anything smaller, and everything
 // that can be tapped is at least 44px high.
@@ -61,11 +65,12 @@ footer{margin-top:24px;font-size:12px;color:#64748b;text-align:center}";
 pub fn csp() -> String {
     let hash = |s: &str| base64::engine::general_purpose::STANDARD.encode(sha256(s));
     format!(
-        "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}' 'sha256-{}'; \
+        "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}' 'sha256-{}' 'sha256-{}'; \
          img-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         hash(STYLE),
         hash(SCRIPT),
-        hash(PASSWORD_SCRIPT)
+        hash(PASSWORD_SCRIPT),
+        hash(SEND_SCRIPT)
     )
 }
 
@@ -786,6 +791,27 @@ pub fn error(message: &str) -> String {
     )
 }
 
+/// The way on to an application that only knows SAML: with a form.
+pub fn statement(answer: &Answer) -> String {
+    let field = |name: &str, value: &str| {
+        let value = esc(value);
+        format!("<input type=\"hidden\" name=\"{name}\" value=\"{value}\">")
+    };
+    let document = base64::engine::general_purpose::STANDARD.encode(&answer.document);
+    let relay_state = answer.relay_state.as_deref();
+    page(
+        "Signing in",
+        &format!(
+            "<h1>Nearly there</h1><p class=\"sub\">You are going on to the application.</p>\
+             <form method=\"post\" action=\"{}\">{}{}<button type=\"submit\">Go on</button></form>\
+             <script>{SEND_SCRIPT}</script>",
+            esc(&answer.to),
+            field("SAMLResponse", &document),
+            relay_state.map_or_else(String::new, |r| field("RelayState", r)),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,11 +884,12 @@ mod tests {
     #[test]
     fn the_only_scripts_are_the_hashed_constants() {
         let hash = |s| base64::engine::general_purpose::STANDARD.encode(sha256(s));
-        let (one, other) = (hash(SCRIPT), hash(PASSWORD_SCRIPT));
-        let allowed = format!("script-src 'sha256-{one}' 'sha256-{other}';");
+        let all = [SCRIPT, PASSWORD_SCRIPT, SEND_SCRIPT];
+        let hashes = all.map(|s| format!("'sha256-{}'", hash(s))).join(" ");
+        let allowed = format!("script-src {hashes};");
         assert!(csp().contains(&allowed));
         // The HTML parser would end the script here and the hash would differ.
-        assert!(!SCRIPT.contains("</") && !PASSWORD_SCRIPT.contains("</"));
+        assert!(all.iter().all(|s| !s.contains("</")));
         let html = login("a", "b", None, None, &typing("k"), None);
         assert_eq!(html.matches("<script").count(), 1);
         assert!(html.contains(&format!("<script>{PASSWORD_SCRIPT}</script>")));
@@ -877,6 +904,18 @@ mod tests {
         assert_eq!(html.matches("<script>").count(), 1);
         assert!(html.contains(&format!("<script>{SCRIPT}</script>")));
         assert!(!html.contains("alert(1)</script>"));
+
+        // Whoever knows the address of an application chooses what it gets back.
+        let html = statement(&Answer {
+            to: "https://a.example/?b=\"c&d".into(),
+            document: evil.into(),
+            relay_state: Some(evil.into()),
+        });
+        assert_eq!(html.matches("<script>").count(), 1);
+        assert!(html.contains(&format!("<script>{SEND_SCRIPT}</script>")));
+        assert!(!html.contains("alert(1)</script>"));
+        assert!(html.contains("action=\"https://a.example/?b=&quot;c&amp;d\""));
+        assert_eq!(html.matches("<form").count(), 1);
     }
 
     #[test]

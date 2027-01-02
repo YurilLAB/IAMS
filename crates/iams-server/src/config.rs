@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use iams_core::password::{is_strong_enough, is_weak};
 use iams_core::permission::builtin;
+use iams_core::saml::Saml;
 use iams_core::{Clock, Permission, SystemClock, validate};
 use iams_crypto::Algorithm;
 use iams_crypto::agent::is_fingerprint;
@@ -904,8 +905,12 @@ pub struct ClientSeed {
     pub keys: Vec<Value>,
     /// Exact redirect URIs.
     pub redirect_uris: Vec<String>,
-    /// Allowed scopes.
-    pub scopes: Vec<String>,
+    /// Allowed scopes. There may be none, for one that only checks tokens, but it has to
+    /// say so.
+    pub scopes: Option<Vec<String>>,
+    /// It only knows SAML. Then it has no scopes, and only `redirect_uris` and
+    /// `own_sign_in` of all the others.
+    pub saml: Option<Saml>,
     /// Where it wants to hear that somebody was signed out.
     pub backchannel_logout_uri: Option<String>,
     /// Where a browser may go after signing out.
@@ -918,6 +923,50 @@ pub struct ClientSeed {
     /// `["203.0.113.0/24"]`. Everywhere, if there are none.
     #[serde(default)]
     pub networks: Vec<String>,
+}
+
+impl ClientSeed {
+    fn problem_with_saml(&self) -> Option<String> {
+        let Some(saml) = &self.saml else {
+            let why = "it needs scopes, or saml if it knows nothing of OpenID Connect";
+            return self.scopes.is_none().then(|| why.into());
+        };
+        let has_more = self.secret_hash.is_some()
+            || !self.keys.is_empty()
+            || self.scopes.as_ref().is_some_and(|s| !s.is_empty())
+            || self.backchannel_logout_uri.is_some()
+            || !self.post_logout_redirect_uris.is_empty()
+            || !self.networks.is_empty();
+        if has_more {
+            let why = "an application with saml has redirect_uris, where it wants its answers, \
+                       and own_sign_in, but nothing else";
+            return Some(why.into());
+        }
+        saml.check().err().map(|e| format!("saml: {e}"))
+    }
+
+    /// Allowed, but something to think about.
+    fn weaknesses(&self) -> Vec<String> {
+        let Some(saml) = &self.saml else {
+            return Vec::new();
+        };
+        [
+            (
+                saml.starts_here,
+                "starts_here = true; any page can send people into an account that isn't theirs, \
+                 and wait for what they leave there",
+            ),
+            (
+                !saml.has_lasting_names(),
+                "it knows people by something that can change, or go to somebody else, who then \
+                 has what is theirs over there; name = \"id\" can't",
+            ),
+        ]
+        .into_iter()
+        .filter(|(is_weak, _)| *is_weak)
+        .map(|(_, why)| format!("client {}: {why}", self.client_id))
+        .collect()
+    }
 }
 
 fn default_bind() -> SocketAddr {
@@ -1222,6 +1271,7 @@ impl Config {
                 }
             }
             found.extend(t.policies.iter().filter_map(PolicySeed::weakness));
+            found.extend(t.clients.iter().flat_map(ClientSeed::weaknesses));
             for source in &t.provisioning {
                 found.extend(source.weaknesses(SystemClock.now()));
             }
@@ -1377,6 +1427,9 @@ impl Config {
             return bad("server.app_ports must be numbers from 1 to 65535");
         }
         for client in self.tenants.iter().flat_map(|t| &t.clients) {
+            if let Some(problem) = client.problem_with_saml() {
+                return bad(&format!("client {}: {problem}", client.client_id));
+            }
             if let Some(uri) = &client.backchannel_logout_uri {
                 validate::backchannel_logout_uri(uri, &client.redirect_uris)
                     .map_err(|e| e.to_string())
@@ -1633,7 +1686,8 @@ mod tests {
         let to = ["https://console.acme.example/acme"];
         assert_eq!(client.redirect_uris, to);
         assert!(client.own_sign_in && client.secret_hash.is_none());
-        assert!(!client.scopes.iter().any(|s| s == "offline_access"));
+        let scopes = client.scopes.as_deref().unwrap();
+        assert!(!scopes.iter().any(|s| s == "offline_access"));
         for (at, port) in [("https://localhost", ""), ("http://localhost", ":8484")] {
             with("", &format!("url = \"{at}{port}\""), acme).unwrap();
         }
@@ -1796,6 +1850,60 @@ mod tests {
         for same in [same_token, same_name] {
             let error = parse(&[source(&|_| {}), same]).unwrap_err().to_string();
             assert!(error.contains("another one with the same"), "{error}");
+        }
+    }
+
+    #[test]
+    fn applications_can_know_only_saml() {
+        let parse = |client: &str| {
+            Config::parse(&format!(
+                "{MIN}\n[[tenants]]\nslug = \"acme\"\nname = \"Acme\"\n[[tenants.clients]]\n\
+                 client_id = \"old\"\nname = \"Old\"\n\
+                 redirect_uris = [\"https://old.example/acs\"]\n{client}\n"
+            ))
+        };
+        // One that only checks tokens.
+        assert!(parse("scopes = []").is_ok());
+        let good = parse("saml = { entity_id = \"old\" }\nown_sign_in = true").unwrap();
+        assert_eq!(good.weaknesses(), Vec::<String>::new());
+        let saml = good.tenants[0].clients[0].saml.as_ref().unwrap();
+        assert_eq!((saml.entity_id.as_str(), saml.certificate), ("old", 1));
+
+        for (setting, says) in [
+            ("", "needs scopes, or saml"),
+            ("scopes = [\"openid\"]", "nothing else"),
+            ("secret_hash = \"x\"", "nothing else"),
+            ("networks = [\"203.0.113.0/24\"]", "nothing else"),
+            (
+                "backchannel_logout_uri = \"https://old.example/out\"",
+                "nothing else",
+            ),
+            (
+                "post_logout_redirect_uris = [\"https://old.example/\"]",
+                "nothing else",
+            ),
+            ("saml.entity_id = \"a b\"", "saml: "),
+            ("saml.certificate = 0", "saml: "),
+            ("saml.attributes = { a = \"phone\" }", "phone"),
+            ("saml.logout = true", "logout"),
+        ] {
+            let saml = match setting {
+                "" => "",
+                s if s.contains("entity_id") => "",
+                _ => "saml.entity_id = \"old\"\n",
+            };
+            let error = parse(&format!("{saml}{setting}")).unwrap_err().to_string();
+            assert!(error.contains(says), "{setting}: {error}");
+        }
+        for (setting, says) in [
+            ("starts_here = true", "any page can send people"),
+            ("name = \"username\"", "can change"),
+            ("name = \"email\"", "can change"),
+        ] {
+            let weak = parse(&format!("saml = {{ entity_id = \"old\", {setting} }}"));
+            let weak = weak.unwrap().weaknesses();
+            assert!(weak.len() == 1 && weak[0].contains(says), "{weak:?}");
+            assert!(weak[0].contains("client old"), "{weak:?}");
         }
     }
 

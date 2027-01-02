@@ -2307,6 +2307,17 @@ async fn an_alarm_holds_up_what_an_intruder_would_leave_behind() {
     disabled.status = UserStatus::Disabled;
     let disabled = s.signed(disabled);
     let web = s.p.store.client("web").await.unwrap().unwrap();
+    let knows_saml = |mail: &str| {
+        let settings = json!({ "entity_id": "old", "attributes": { "mail": { "text": mail } } });
+        ClientKind::Saml(serde_json::from_value(settings).unwrap())
+    };
+    let mut old = web.clone();
+    old.client_id = "old".into();
+    old.kind = knows_saml("all@acme.example");
+    old.allowed_scopes = ["openid".to_string()].into();
+    let old = ask(&s.h.setup).change_client(None, old, Proof::Setup);
+    let old = old.unwrap();
+    s.p.store.create_client(old.clone()).await.unwrap();
     // Everything that lets somebody in, as the area it takes and what is held up.
     let all = |s: &Site| -> Vec<(&'static str, Result<(), Refusal>)> {
         let mut done = Vec::new();
@@ -2352,12 +2363,18 @@ async fn an_alarm_holds_up_what_an_intruder_would_leave_behind() {
             .asks()
             .change_client(Some(web.clone()), after, by(s, "clients"));
         done.push(("application", changed.map(drop)));
+        let mut after = old.clone();
+        after.kind = knows_saml("boss@acme.example");
+        let changed = s
+            .asks()
+            .change_client(Some(old.clone()), after, by(s, "clients"));
+        done.push(("what an application hears", changed.map(drop)));
         done
     };
     s.authority.alarm("read the keys");
     let until = s.clock.now() + HOLD;
     let held = all(&s);
-    assert_eq!(held.len(), 9);
+    assert_eq!(held.len(), 10);
     for (what, done) in held {
         assert_eq!(done, Err(Refusal::Held(until)), "{what}");
     }
@@ -2366,7 +2383,7 @@ async fn an_alarm_holds_up_what_an_intruder_would_leave_behind() {
     assert_eq!(alarm.unwrap().details["hold_until"], until.to_string());
     let on_hold = records.iter().filter(|r| r.action == "authz.on_hold");
     let on_hold: Vec<_> = on_hold.collect();
-    assert_eq!(on_hold.len(), 9);
+    assert_eq!(on_hold.len(), 10);
     for record in on_hold {
         assert_eq!(record.actor, s.admin.id.to_string());
         assert_eq!(record.details["hold_until"], until.to_string());

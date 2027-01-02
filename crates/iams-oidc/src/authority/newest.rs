@@ -55,7 +55,7 @@ pub(super) fn matters_elsewhere(kind: &str, changes: &str) -> bool {
     let is = |change: &str, what: Change| change == what.to_string();
     let mut changes = changes.split(", ");
     match kind {
-        "application" => changes.any(|c| NEW_SECRET.contains(&c)),
+        "application" => changes.any(replaces_what_counts),
         "account" => {
             let all: Vec<_> = changes.collect();
             // Somebody may have used it at the last moment.
@@ -81,6 +81,13 @@ pub(super) fn matters_elsewhere(kind: &str, changes: &str) -> bool {
 
 /// What of an application lets somebody in who has seen it.
 pub(super) const NEW_SECRET: [&str; 3] = ["secret", "keys", "networks"];
+/// What one that only knows SAML hears about people, and with which key.
+pub(super) const NEW_SAML: &str = "saml";
+
+/// Whether versions of an application from before this change are good for nothing.
+fn replaces_what_counts(change: &str) -> bool {
+    NEW_SECRET.contains(&change) || change == NEW_SAML
+}
 
 /// The server may have read an account just before somebody saved the next version.
 /// It doesn't wait longer than this until it asks.
@@ -315,7 +322,7 @@ impl Newest {
         let changes = || changes.split(", ");
         let is = |change: &str, what: Change| change == what.to_string();
         if kind == "application" {
-            if changes().any(|c| NEW_SECRET.contains(&c)) {
+            if changes().any(replaces_what_counts) {
                 self.has_new_secret(target, serial);
             }
             return;

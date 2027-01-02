@@ -87,6 +87,7 @@ use iams_crypto::keeper::{KeeperKey, KeeperSecret};
 
 mod appointing;
 mod external;
+mod saml;
 mod sessions;
 
 /// What the authority goes by. It learns this once, when it starts.
@@ -271,6 +272,9 @@ struct Request {
     /// See [`OAuthClient::own_sign_in`].
     #[serde(default)]
     own_sign_in: bool,
+    /// The application only knows SAML.
+    #[serde(default)]
+    saml: bool,
 }
 
 /// What somebody has shown so far.
@@ -564,6 +568,7 @@ fn change_of_client(
         (ClientKind::Confidential { .. } | ClientKind::Keys { .. }, ClientKind::Keys { .. }) => {
             Some(("keys", "jwks"))
         }
+        (ClientKind::Saml(_), ClientKind::Saml(_)) => Some(("saml", "saml")),
         _ => None,
     }
 }
@@ -766,6 +771,8 @@ pub struct Keys {
     pub typing: Shielded,
     /// Tells decoys from the real thing.
     pub decoys: Shielded,
+    /// Where the keys come from that sign statements for applications that only know SAML.
+    pub saml: Shielded,
 }
 
 /// The last order that another instance goes by.
@@ -787,6 +794,7 @@ pub struct LocalAuthority {
     seal: SealKey,
     typing: TypingKeys,
     decoys: Decoys,
+    saml: saml::SamlKeys,
     hasher: PasswordHasher,
     rules: RwLock<Rules>,
     clock: Arc<dyn Clock>,
@@ -908,6 +916,7 @@ impl LocalAuthority {
             seal: keys.seal,
             typing: TypingKeys::new(keys.typing),
             decoys: Decoys::new(keys.decoys),
+            saml: saml::SamlKeys::new(keys.saml),
             hasher,
             rules: RwLock::new(rules),
             clock,
@@ -1442,7 +1451,8 @@ impl LocalAuthority {
     }
 
     /// Whether this is a version from before it got another secret or other keys, or before they
-    /// were only good in other networks. Then it comes with older ones, too.
+    /// were only good in other networks, or from before it heard something else with SAML. Then
+    /// it comes with older ones, too.
     fn has_old_secret(&self, client: &OAuthClient) -> bool {
         client.card.serial < self.memory.lock().newest.secret_since(&client.client_id)
     }
@@ -1590,6 +1600,7 @@ impl LocalAuthority {
                 "give an application more than it may ask for",
             ));
         }
+        let saml = client.saml().is_some();
         let request = Request {
             client: client.client_id,
             tenant: client.tenant_id,
@@ -1601,6 +1612,7 @@ impl LocalAuthority {
             exp: self.now() + self.rules.read().login_ttl,
             wish,
             own_sign_in: client.own_sign_in,
+            saml,
         };
         Ok(Requested {
             request: self.seal(REQUEST, &request),
@@ -1746,7 +1758,7 @@ impl LocalAuthority {
         client: &OAuthClient,
         sender: &Sender,
     ) -> Result<u64, Refusal> {
-        let address = if client.is_public() {
+        let address = if client.is_with_its_users() {
             &sender.ip
         } else {
             &grant.address
@@ -3320,6 +3332,7 @@ impl LocalAuthority {
         Finished {
             approved_expiry: self.release.is_some().then_some(grant.exp),
             grant: self.seal(CODE, grant),
+            saml: request.saml.then_some(request.client),
             redirect_uri: request.redirect_uri,
             auth_time: grant.auth_time,
             amr: grant.amr.clone(),
@@ -3368,6 +3381,33 @@ impl LocalAuthority {
         Ok(user)
     }
 
+    /// What a code is good for, if whoever has it is the one who has asked for it. It is
+    /// the first and last time. Returns the account as it is now.
+    fn spend_code(
+        &self,
+        grant: &str,
+        code: &str,
+        verifier: &str,
+        user: &User,
+        client: &OAuthClient,
+    ) -> Result<(Grant, CodeGrant, Box<User>), Refusal> {
+        let made_up = || Refusal::forbidden("make up a code");
+        let mut grant: Grant = self.open(CODE, grant).ok_or_else(made_up)?;
+        let for_code = grant.code.take().ok_or_else(made_up)?;
+        let user = self.check_grant(&grant, code, user, client)?;
+        let challenge = hash::pkce_s256(verifier);
+        if !hash::ct_eq(challenge.as_bytes(), for_code.code_challenge.as_bytes()) {
+            return Err(Refusal::forbidden("use a code it doesn't have"));
+        }
+        if self.now() > grant.exp || !self.run.counts(&for_code.by, for_code.at) {
+            return Err(Refusal::Expired);
+        }
+        if !self.used.first_time(&grant.secret, grant.exp, self.now())? {
+            return Err(Refusal::forbidden("use a code twice"));
+        }
+        Ok((grant, for_code, user))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn redeem_code(
         &self,
@@ -3379,21 +3419,15 @@ impl LocalAuthority {
         client: OAuthClient,
         sender: Sender,
     ) -> Result<Tokens, Refusal> {
-        let made_up = || Refusal::forbidden("make up a code");
-        let mut grant: Grant = self.open(CODE, &grant).ok_or_else(made_up)?;
-        let for_code = grant.code.take().ok_or_else(made_up)?;
-        let user = self.check_grant(&grant, &code, &user, &client)?;
-        let challenge = hash::pkce_s256(&verifier);
-        if !hash::ct_eq(challenge.as_bytes(), for_code.code_challenge.as_bytes())
-            || redirect_uri != for_code.redirect_uri
-        {
+        if client.saml().is_some() {
+            return Err(Refusal::forbidden(
+                "get tokens for an application that takes none",
+            ));
+        }
+        let (mut grant, for_code, user) =
+            self.spend_code(&grant, &code, &verifier, &user, &client)?;
+        if redirect_uri != for_code.redirect_uri {
             return Err(Refusal::forbidden("use a code it doesn't have"));
-        }
-        if self.now() > grant.exp || !self.run.counts(&for_code.by, for_code.at) {
-            return Err(Refusal::Expired);
-        }
-        if !self.used.first_time(&grant.secret, grant.exp, self.now())? {
-            return Err(Refusal::forbidden("use a code twice"));
         }
         let network = sender.ip.as_deref().and_then(network_of);
         let mut elsewhere = for_code
@@ -4698,7 +4732,8 @@ impl LocalAuthority {
     /// The same for an application. Its secret stays, as only the application can have
     /// another one. But if it has got one since then, the authority of the new key would have
     /// no way to know, and the old one would be good again: it gets `unknown`, which is the
-    /// hash of something that nobody knows. So does one whose secret can't be opened.
+    /// hash of something that nobody knows. So does one whose secret can't be opened. One that
+    /// only knows SAML has none: it gets the least settings.
     pub fn hand_over_client(
         &self,
         mut client: OAuthClient,
@@ -4714,7 +4749,12 @@ impl LocalAuthority {
             }
             _ => true,
         };
-        if (self.has_old_secret(&client) || !can_open) && client.kind != ClientKind::Public {
+        let is_old = self.has_old_secret(&client);
+        if let ClientKind::Saml(saml) = &mut client.kind {
+            if is_old {
+                *saml = saml.least();
+            }
+        } else if (is_old || !can_open) && client.kind != ClientKind::Public {
             client.kind = ClientKind::Confidential {
                 secret_hash: unknown(),
             };
@@ -4901,12 +4941,12 @@ impl LocalAuthority {
         }
         let is_good = |good: Vec<String>| good == after.networks;
         if !validate::networks(&after.networks).is_ok_and(is_good)
-            || (after.is_public() && !after.networks.is_empty())
+            || (after.is_with_its_users() && !after.networks.is_empty())
         {
             return Err(Refusal::forbidden("register something that is no network"));
         }
         let gives_access =
-            |what: &str| [records::CREATED, "secret", "keys", "networks"].contains(&what);
+            |what: &str| [records::CREATED, "secret", "keys", "networks", "saml"].contains(&what);
         if by.as_ref().is_some_and(|(_, what)| gives_access(what)) {
             self.may_give_powers()?;
         }
@@ -4925,6 +4965,14 @@ impl LocalAuthority {
                 }
             }
             ClientKind::Public => {}
+            ClientKind::Saml(saml) => {
+                let has_more = after.backchannel_logout_uri.is_some()
+                    || !after.post_logout_redirect_uris.is_empty()
+                    || !after.allowed_scopes.iter().eq([SCOPE_OPENID]);
+                if saml.check().is_err() || has_more {
+                    return Err(Refusal::forbidden("register something that isn't SAML"));
+                }
+            }
         }
         if before.is_none() {
             after.card = Card::default();

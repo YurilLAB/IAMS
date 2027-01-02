@@ -6,6 +6,7 @@ mod approvals;
 pub mod decoys;
 pub mod invitation;
 pub mod oidc;
+pub mod saml;
 pub mod scim;
 pub mod security;
 pub mod session;

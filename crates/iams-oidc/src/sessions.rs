@@ -201,7 +201,11 @@ impl Provider {
             params.push(("state", state));
         }
         params.push(("iss", self.config.issuer.as_str()));
-        let url = redirect_with(&done.redirect_uri, &params);
+        // An application that knows SAML gets no codes. They are for the next page.
+        let to = done
+            .saml
+            .map(|client_id| self.saml_answer_address(&client_id));
+        let url = redirect_with(to.as_deref().unwrap_or(&done.redirect_uri), &params);
         Ok(LoginOutcome::Redirect(url, done.session))
     }
 

@@ -23,6 +23,7 @@ pub mod keys;
 pub mod locked;
 pub mod operator;
 pub mod random;
+pub mod rsa;
 pub mod seal;
 pub mod secret;
 pub mod shield;

@@ -7,6 +7,14 @@ use crate::{ACR_PASSKEY, Provider};
 
 /// Authorization endpoint path.
 pub const AUTHORIZE_PATH: &str = "/authorize";
+/// Applications that only know SAML have addresses below this one, each its own.
+pub const SAML_PATH: &str = "/saml";
+/// There, they send people to sign in.
+pub const SAML_SSO_PATH: &str = "/saml/{client_id}/sso";
+/// There, people come back when they have.
+pub const SAML_ANSWER_PATH: &str = "/saml/{client_id}/answer";
+/// There is what the application has to know.
+pub const SAML_METADATA_PATH: &str = "/saml/{client_id}/metadata";
 /// Password form target.
 pub const LOGIN_PATH: &str = "/login";
 /// Second-factor form target.
@@ -57,6 +65,11 @@ pub const USERINFO_PATH: &str = "/userinfo";
 pub const JWKS_PATH: &str = "/jwks.json";
 /// Discovery document path.
 pub const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
+
+/// One of the paths that each application has for itself.
+pub fn path_of(path: &str, client_id: &str) -> String {
+    path.replace("{client_id}", client_id)
+}
 
 impl Provider {
     /// OpenID Connect Discovery 1.0 metadata.

@@ -1,0 +1,5 @@
+GET /saml/old/sso?RelayState=%3Cx9%3E
+cookie: {session}; iams_device=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+===
+GET /saml/old/answer?code={code}&state={state}
+cookie: iams_device=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA

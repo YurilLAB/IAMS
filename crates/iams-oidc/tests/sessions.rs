@@ -134,6 +134,7 @@ async fn open(h: &H, params: AuthorizeParams, visitor: &Visitor) -> String {
         }
         AuthorizeOutcome::RedirectError(url) => query_param(&url, "error").unwrap(),
         AuthorizeOutcome::Reject(why) => why.into(),
+        other => panic!("{other:?}"),
     }
 }
 

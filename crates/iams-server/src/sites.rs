@@ -133,6 +133,19 @@ pub async fn pages(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// The same where applications have the browser send a form when they send people here.
+/// It is as good as an address: whatever is in it, people get our page.
+pub async fn forms(req: Request, next: Next) -> Response {
+    let is_page = matches!(
+        says(req.headers(), "sec-fetch-dest"),
+        None | Some(b"document")
+    );
+    if req.method() == Method::POST && is_page {
+        return next.run(req).await;
+    }
+    pages(req, next).await
+}
+
 /// Middleware for what browsers send by themselves, along with what another page had
 /// them do. No cookie comes along with what that sends itself.
 pub async fn browsers(mut req: Request, next: Next) -> Response {

@@ -498,6 +498,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1080,6 +1090,8 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
+ "crypto-bigint",
+ "crypto-primes",
  "ed25519-dalek",
  "hkdf",
  "hmac 0.12.1",
@@ -1115,10 +1127,12 @@ dependencies = [
  "iams-crypto",
  "iams-mfa",
  "iams-oidc",
+ "iams-saml",
  "iams-server",
  "iams-store-postgres",
  "iams-webauthn",
  "libfuzzer-sys",
+ "roxmltree",
  "serde_json",
  "tokio",
  "tower",
@@ -1149,6 +1163,7 @@ dependencies = [
  "iams-crypto",
  "iams-fault",
  "iams-mfa",
+ "iams-saml",
  "iams-webauthn",
  "serde",
  "serde_json",
@@ -1157,6 +1172,18 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "iams-saml"
+version = "0.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "iams-crypto",
+ "jiff",
+ "miniz_oxide",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -1175,6 +1202,7 @@ dependencies = [
  "iams-fault",
  "iams-mfa",
  "iams-oidc",
+ "iams-saml",
  "iams-store-postgres",
  "iams-webauthn",
  "jiff",
@@ -1961,6 +1989,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

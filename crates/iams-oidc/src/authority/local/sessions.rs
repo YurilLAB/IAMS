@@ -558,6 +558,7 @@ mod tests {
                 seal: SealKey::new(&[9; 32]),
                 typing: [4; 32].into(),
                 decoys: [3; 32].into(),
+                saml: [3; 32].into(),
             },
             PasswordHasher::insecure_fast_for_tests(),
             Rules::new(&config, false, None),

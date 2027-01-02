@@ -135,6 +135,7 @@ impl H {
             seal: SealKey::new(&[19; 32]),
             typing: [14; 32].into(),
             decoys: DECOYS.into(),
+            saml: [15; 32].into(),
         };
         let rules = Rules::new(&self.p.config, false, None);
         let sink = Box::new(MemorySink::default());
@@ -282,6 +283,7 @@ pub fn test_keys(tokens: Arc<KeyRing>) -> Keys {
         seal: SealKey::new(&[9; 32]),
         typing: [4; 32].into(),
         decoys: DECOYS.into(),
+        saml: [6; 32].into(),
     }
 }
 

@@ -12,6 +12,7 @@ use crate::ids::{RoleId, TenantId, UserId};
 use crate::network;
 use crate::permission::Permission;
 use crate::policy::LockoutPolicy;
+use crate::saml::Saml;
 
 /// Later than the end of any role.
 pub const FOR_GOOD: u64 = u64::MAX;
@@ -1031,6 +1032,9 @@ pub enum ClientKind {
     },
     /// Browser, mobile or CLI app; PKCE is its only proof.
     Public,
+    /// It knows nothing of OpenID Connect. It gets a signed statement by way of the
+    /// browser, and no tokens. Its `redirect_uris` are where it wants that.
+    Saml(Saml),
 }
 
 /// Somebody has signed out in one browser.
@@ -1088,6 +1092,19 @@ impl OAuthClient {
     /// Whether the client is a public client.
     pub fn is_public(&self) -> bool {
         matches!(self.kind, ClientKind::Public)
+    }
+
+    /// Whether what it gets passes through the hands of its users, wherever they are.
+    pub fn is_with_its_users(&self) -> bool {
+        matches!(self.kind, ClientKind::Public | ClientKind::Saml(_))
+    }
+
+    /// How to talk to it, if it only knows SAML.
+    pub fn saml(&self) -> Option<&Saml> {
+        match &self.kind {
+            ClientKind::Saml(saml) => Some(saml),
+            _ => None,
+        }
     }
 
     /// Whether its secret or key is good in the hands of whoever sends it from

@@ -387,6 +387,8 @@ impl Provider {
             }
             // A secret from before it had a key, for example.
             (ClientKind::Keys { .. }, shown) => return fail("missing_assertion", shown).await,
+            // It has no business here.
+            (ClientKind::Saml(_), shown) => return fail("knows_only_saml", shown).await,
         }
         if !client.may_be_at(from) {
             // Somebody has it who shouldn't. They hear the same as if it were
@@ -408,7 +410,7 @@ impl Provider {
     /// Signing a user out revokes the refresh tokens that exist at that moment.
     /// A code not yet redeemed, or a refresh racing with the sign-out, would slip
     /// through, so the time of the sign-in itself is checked as well.
-    fn still_valid(&self, user: &User, client: &OAuthClient, auth_time: u64) -> bool {
+    pub(crate) fn still_valid(&self, user: &User, client: &OAuthClient, auth_time: u64) -> bool {
         user.is_active() && user.tenant_id == client.tenant_id && self.still_counts(user, auth_time)
     }
 

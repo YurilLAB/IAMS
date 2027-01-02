@@ -251,6 +251,7 @@ fn subject(worst: &Record) -> String {
         APPLICATION_ACCESS => match worst.details.get("what").map(String::as_str) {
             Some("created") => "there is another application",
             Some("networks") => "the networks of an application were changed",
+            Some("saml") => "the settings for SAML of an application were changed",
             _ => "an application got another secret or key",
         },
         APPLICATION_ELSEWHERE => "somebody else has the secret of an application",
@@ -345,6 +346,16 @@ fn describe(thing: &Happened, zone: &TimeZone) -> String {
              {:?} ({account}) is good in. If nobody planned that, somebody else may be using the \
              sign-in of {:?}, and has the secret or key as well: disable that account, change the \
              networks back, and give the application a new secret or key.",
+            detail("by"),
+            detail("application"),
+            detail("by"),
+        ),
+        APPLICATION_ACCESS if detail("what") == "saml" => format!(
+            "Administrator {:?} has changed what the application {:?} ({account}) is told about \
+             people, or which certificate it is signed with. That decides who somebody is over \
+             there, and what they may do. If nobody planned that, somebody else may be using the \
+             sign-in of {:?}: disable that account, and compare these settings with what they \
+             should be.",
             detail("by"),
             detail("application"),
             detail("by"),
@@ -1409,6 +1420,12 @@ mod tests {
                 "c_5",
                 "networks of an app",
                 "has changed the networks",
+            ),
+            (
+                "saml",
+                "c_6",
+                "settings for SAML of an app",
+                "has changed what the application",
             ),
         ] {
             let new = n.due(after([change(what, id)]), 1000);
