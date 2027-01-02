@@ -3,7 +3,7 @@
 //! A key follows from a secret and a purpose, so there is nothing to keep but the
 //! secret, and every instance that has it gets the same one. That only works if the
 //! way from one to the other never changes, whatever a library does: the candidates
-//! come from here ([`Stream`]), and all that a library says is whether one of them is
+//! come from here (`Stream`), and all that a library says is whether one of them is
 //! a prime. A test compares two keys with what they have always been.
 //!
 //! `ring` signs, and checks the numbers when it takes the key.

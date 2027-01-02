@@ -736,6 +736,19 @@ impl Ask {
             Self::Password { .. } | Self::NewPassword { .. } | Self::FirstPassword { .. }
         )
     }
+
+    /// The RSA key that the answer takes: of which application, and for which of its
+    /// certificates. The keeper makes each of them once, when it is first asked for. That takes
+    /// up to a second, and longer on an older machine.
+    pub fn rsa_key(&self) -> Option<(&str, u32)> {
+        let (client, next) = match self {
+            Self::Certificate { client, next } => (client, *next),
+            Self::Statement { client, .. } => (client, false),
+            _ => return None,
+        };
+        let number = client.saml()?.certificate.saturating_add(next.into());
+        Some((&client.client_id, number))
+    }
 }
 
 /// An account as it is now, only to look at: nobody has signed this.
@@ -857,7 +870,7 @@ questions! {
     ShowHere = show_here(name: String, proof: Option<String>) -> Here;
 
     /// Who has signed in, for an application that only knows SAML. The same checks as with
-    /// [`Ask::RedeemCode`]. `roles` are theirs.
+    /// [`Ask::Redeem`]. `roles` are theirs.
     Statement = state(
         grant: String,
         code: String,

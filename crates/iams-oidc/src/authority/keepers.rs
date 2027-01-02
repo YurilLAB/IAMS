@@ -267,9 +267,14 @@ impl Other {
             self.run = Some(run.into());
         }
         let is_by_it = run.is_some() && self.run.as_deref() == run;
-        // Nor does it go back to a version that doesn't say so.
-        if has_heard.is_some() || self.has_heard.is_some() {
-            self.has_heard = Some(has_heard.filter(|_| is_by_it).unwrap_or_default());
+        // Nor does it go back to a version that doesn't say so. What it said last stays, and
+        // nothing that comes after it is heard.
+        if let Some(has_heard) = has_heard {
+            self.has_heard = Some(if is_by_it {
+                has_heard
+            } else {
+                HasHeard::default()
+            });
         }
     }
 
@@ -1477,6 +1482,38 @@ mod tests {
         let again = vec!["system.instance_caught_up three".to_string()];
         assert_eq!(step(almost + 70, &mut three, &mut latest), (again, 0, 0));
         assert_eq!(step(almost + 130, &mut three, &mut latest), (vec![], 0, 0));
+    }
+
+    /// There may be a lot to say again.
+    #[test]
+    fn an_alarm_goes_before_what_got_lost() {
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        one.keeper.add(signed(1));
+        let sign = one.says_all(NOW).1;
+        for at in [NOW, NOW + LATE_SECS] {
+            two.hears(&[], &[&sign], at);
+        }
+        let sign = two.says(NOW + LATE_SECS).1;
+        one.hears(&[], &[&sign], NOW + LATE_SECS);
+        let alarm = Alarm::unrecorded(NOW, "read the keys").unwrap();
+        one.keeper.add_alarms(vec![alarm.clone()]);
+        let (messages, _) = one.says_all(NOW + LATE_SECS);
+        let mut hears = |m: String| two.hears(&[m], &[], NOW + LATE_SECS);
+        let heard: Vec<_> = messages.into_iter().map(&mut hears).collect();
+        assert_eq!(heard[0].alarms, [alarm]);
+        assert!(targets(&heard[0]).is_empty());
+        assert_eq!(targets(&heard[1]), ["account 1"]);
+    }
+
+    /// Nor does a sign become longer with each instance that there ever was.
+    #[test]
+    fn it_only_speaks_of_those_that_are_there() {
+        let (mut one, mut two) = (Instance::new("one"), Instance::new("two"));
+        two.hears(&[], &[&one.says(NOW).1], NOW);
+        for (at, known) in [(NOW, 1), (NOW + IS_THERE_SECS, 0)] {
+            let sign: Sign = open(&key(), SIGN, &two.says(at).1).unwrap();
+            assert_eq!(sign.heard.unwrap().len(), known);
+        }
     }
 
     /// One that has ended doesn't have to hear anything. It reads everything when it is back.

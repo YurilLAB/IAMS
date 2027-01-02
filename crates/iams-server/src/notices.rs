@@ -1798,8 +1798,12 @@ mod tests {
                 "{}",
                 bundle.kind
             );
-            assert!(subject(&thing.record).len() > 10);
         }
+        // What has no subject of its own is taken for an attack on passwords.
+        let as_attack = "IAMS: somebody is trying passwords";
+        let same = (all.iter().map(|b| &b.things[0].record)).filter(|r| subject(r) == as_attack);
+        let same: Vec<_> = same.map(|r| &*r.action).collect();
+        assert_eq!(same, ["attack.started", "auth.held_back"]);
         let (subject, text) = in_words(all.clone());
         assert!(subject.contains("may have been taken over"));
         for bundle in &all {

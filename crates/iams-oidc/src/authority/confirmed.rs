@@ -173,3 +173,93 @@ impl Listener<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// With so much in it that it can be told apart.
+    fn about(version: &str) -> Contents {
+        Contents {
+            versions: vec![version.into()],
+            ..Contents::default()
+        }
+    }
+
+    /// That one has heard all after the first number, up to the second.
+    fn listener(name: &str, (after, until): (u64, u64), at: u64) -> Listener<'_> {
+        Listener {
+            name,
+            instance: None,
+            keeper: None,
+            has_heard: HasHeard { after, until },
+            at,
+        }
+    }
+
+    fn actions(events: &[Event]) -> Vec<&str> {
+        events.iter().map(|e| &*e.action).collect()
+    }
+
+    /// An instance that never hears anything would use up the memory of all others.
+    #[test]
+    fn there_is_an_end_to_what_is_remembered() {
+        let mut all = Unconfirmed::default();
+        for number in 1..=MOST_TOLD as u64 + 5 {
+            all.add(number, Contents::default(), NOW);
+        }
+        assert_eq!(all.open(), MOST_TOLD);
+        assert_eq!(all.told[0].number, 6, "the oldest ones go");
+    }
+
+    /// Somebody who removes it from the store each time could put off for ever that people hear
+    /// of it.
+    #[test]
+    fn saying_it_again_gains_no_time() {
+        let mut all = Unconfirmed::default();
+        all.add(1, about("x"), NOW);
+        let lost = listener("two", (1, 1), NOW + 20);
+        let (mut again, events) = all.compare(&[lost]);
+        assert!(events.is_empty());
+        all.add(2, again.pop().unwrap(), NOW + 20);
+        let at = |now| listener("two", (1, 1), now);
+        assert!(all.compare(&[at(NOW + WITHIN_SECS - 1)]).1.is_empty());
+        let events = all.compare(&[at(NOW + WITHIN_SECS)]).1;
+        assert_eq!(actions(&events), [INSTANCE_BEHIND]);
+    }
+
+    /// Whoever misses one that comes later says so of all up to there.
+    #[test]
+    fn what_was_heard_is_not_lost_later() {
+        let mut all = Unconfirmed::default();
+        all.add(1, about("first"), NOW);
+        let silent = || listener("three", (0, 0), NOW);
+        assert!(
+            all.compare(&[listener("two", (0, 1), NOW), silent()])
+                .0
+                .is_empty()
+        );
+        all.add(2, about("second"), NOW);
+        let (again, _) = all.compare(&[listener("two", (2, 2), NOW), silent()]);
+        let again: Vec<_> = again.iter().map(|c| &*c.versions[0]).collect();
+        assert_eq!(again, ["second"]);
+    }
+
+    /// Nobody can do anything about it then, and the metrics shouldn't say so for ever.
+    #[test]
+    fn whoever_is_gone_is_not_behind() {
+        let mut all = Unconfirmed::default();
+        all.add(1, about("x"), NOW);
+        let late = || listener("two", (0, 0), NOW + WITHIN_SECS);
+        assert_eq!(actions(&all.compare(&[late()]).1), [INSTANCE_BEHIND]);
+        assert!(all.compare(&[late()]).1.is_empty(), "once");
+        assert_eq!(all.behind(), 1);
+        assert!(all.compare(&[]).1.is_empty());
+        assert_eq!(all.behind(), 0);
+        // If it comes back and still hears nothing, people are told again.
+        all.add(2, about("y"), NOW);
+        assert_eq!(actions(&all.compare(&[late()]).1), [INSTANCE_BEHIND]);
+    }
+}

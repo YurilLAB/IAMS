@@ -20,6 +20,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut, PipeReader, Read, Write};
 use std::mem::MaybeUninit;
@@ -486,6 +487,8 @@ pub struct Client {
     keys: Arc<Line>,
     passwords: Arc<Lines>,
     log: Arc<Line>,
+    /// The RSA keys that the keeper has made by now.
+    made: Arc<Mutex<HashSet<(String, u32)>>>,
     /// The others are for a server on another machine. This one isn't.
     own: Option<Reporter>,
     leaving: Arc<AtomicBool>,
@@ -613,6 +616,7 @@ pub fn hire(
         passwords: Arc::new(Lines::new(passwords)),
         log: Arc::new(Line(Mutex::new(log))),
         own: own.map(Reporter::new),
+        made: Arc::default(),
         leaving: Arc::default(),
     };
     Ok(Hired {
@@ -661,6 +665,7 @@ impl Client {
             passwords: Arc::new(Lines::new(passwords)),
             log: Arc::new(Line(Mutex::new(log))),
             own: None,
+            made: Arc::default(),
             leaving: Arc::default(),
         })
     }
@@ -891,7 +896,10 @@ fn recorded(answer: Answer) -> Result<Record, AuditError> {
 
 impl Authority for Client {
     fn ask(&self, question: Ask) -> Result<Reply, Refusal> {
-        let hard = question.is_hard();
+        let key = question.rsa_key().map(|(client, n)| (client.to_owned(), n));
+        // Nobody who only wants a token has to wait until the keeper has made it.
+        let key = key.filter(|key| !self.made.lock().contains(key));
+        let hard = question.is_hard() || key.is_some();
         let question = Question::Ask(Box::new(question));
         let answer = if hard {
             self.passwords.ask(&question)
@@ -904,6 +912,9 @@ impl Authority for Client {
         };
         if let Err(Refusal::Forbidden(why)) = &reply {
             tracing::error!(why, "the key keeper refused");
+        }
+        if reply.is_ok() {
+            self.made.lock().extend(key);
         }
         reply
     }
@@ -2525,9 +2536,71 @@ mod tests {
             passwords: Arc::new(Lines::new(mine)),
             log,
             own: None,
+            made: Arc::default(),
             leaving: Arc::default(),
         };
         (client, threads)
+    }
+
+    /// Making one takes up to a second. Tokens, sign-ins and everything else have one line.
+    #[test]
+    fn nobody_waits_for_the_key_of_an_application() {
+        let (k, _dir) = keeper();
+        let app = OAuthClient {
+            client_id: "old".into(),
+            tenant_id: iams_core::TenantId::generate(),
+            name: "Old".into(),
+            kind: iams_core::model::ClientKind::Saml(
+                serde_json::from_value(serde_json::json!({ "entity_id": "old" })).unwrap(),
+            ),
+            redirect_uris: vec!["https://old.example/acs".into()],
+            allowed_scopes: ["openid".to_string()].into(),
+            backchannel_logout_uri: None,
+            networks: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            own_sign_in: false,
+            created_at: 1,
+            card: Default::default(),
+        };
+        let app = (k.held.authority)
+            .change_client(None, app, Proof::Setup)
+            .unwrap();
+        let (client, threads) = hired(k);
+        let authority: &dyn Authority = &client;
+        let certificate = |next: bool| authority.certificate(app.clone(), next);
+        // Something that was refused made no key.
+        let forged = OAuthClient {
+            name: "Mine".into(),
+            ..app.clone()
+        };
+        assert!(authority.certificate(forged, false).is_err());
+        // While these lines are busy. None if no other one is used.
+        let meanwhile = |next: bool, release: Box<dyn FnOnce() + '_>| {
+            let (answered, answers) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(move || answered.send(certificate(next)));
+                let answer = answers.recv_timeout(Duration::from_secs(60));
+                release();
+                answer.ok().map(Result::unwrap)
+            })
+        };
+        for next in [false, true] {
+            let busy = client.keys.0.lock();
+            let first = meanwhile(next, Box::new(|| drop(busy)));
+            assert!(first.is_some());
+            // From then on, nobody who signs in waits for those who guess passwords.
+            let busy = std::mem::take(&mut *client.passwords.free.lock());
+            let give_back = || {
+                client.passwords.free.lock().extend(busy);
+                client.passwords.one_is_free.notify_one();
+            };
+            assert_eq!(meanwhile(next, Box::new(give_back)), first);
+        }
+        client.goodbye();
+        drop(client);
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 
     #[test]

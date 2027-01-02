@@ -1246,7 +1246,7 @@
           "From then on, IAMS signs with the next one, and what somebody else may have of the current one is worth nothing.",
         ],
         content: toCopy(told.next_certificate.trim()),
-        button: "It has it. Sign with the next one",
+        button: "Sign with the next one",
         async go() {
           const saml = { ...app.saml, certificate: app.saml.certificate + 1 };
           await call("clients", "PUT", "clients/" + id(app.client_id) + "/saml", saml, { name: app.name, saml });

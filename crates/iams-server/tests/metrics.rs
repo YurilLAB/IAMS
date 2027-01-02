@@ -78,6 +78,7 @@ async fn they_say_what_has_happened() {
     assert_eq!(before["iams_keeper_quorum_enforced"], 0.);
     assert!(!before.contains_key("iams_scanner_pending"));
     assert_eq!(before["iams_instances"], 1.0);
+    assert_eq!(before["iams_instances_behind"], 0.0);
     assert_eq!(before["iams_under_attack"], 0.0);
     assert_eq!(before["iams_paused_networks"], 0.0);
 

@@ -14,7 +14,10 @@ use roxmltree::{Document, Node};
 
 fn same(ours: &Element, theirs: Node) {
     assert_eq!(ours.name, theirs.tag_name().name());
-    assert_eq!(ours.space, theirs.tag_name().namespace().unwrap_or_default());
+    assert_eq!(
+        ours.space,
+        theirs.tag_name().namespace().unwrap_or_default()
+    );
     let mut here: Vec<_> = ours.attributes.iter().collect();
     let mut there: Vec<_> = theirs.attributes().collect();
     here.sort_by_key(|a| (&a.space, &a.name));
