@@ -167,6 +167,25 @@ These use synthetic records, ephemeral keys and in-memory exchanges. They
 cannot replace the separate end-to-end process tests. Systemd, root and separate
 process behavior need their own checks even when a coverage figure is high.
 
+## Releases
+
+[The release workflow](../.github/workflows/release.yml) makes the programs that people download. It starts with a
+tag such as `v0.3.0`, and goes on only if that is the version in `Cargo.toml` and CI has passed for the same commit
+on `main`. For both processors it then
+
+1. builds the static program without any cache, checks it with [`release.py`](../scripts/ci/release.py) and runs the
+   scanner and the voters with it,
+2. packs it with [`package.py`](../scripts/ci/package.py): with the guides, the examples, the systemd units and the licence of every
+   library that is in it. A library without one, or a program that needs a C library, ends the build,
+3. unpacks that again, installs it as the archive says, and tries the service there and in older distributions.
+
+A job of its own, which runs nothing of all that, has GitHub sign the checksums together with the commit and the workflow that
+they come from, and adds everything to a draft. It never touches a release that is already public. Somebody reads the
+draft and publishes it.
+
+To make one: change the version in `Cargo.toml` and describe it in [CHANGELOG.md](../CHANGELOG.md), wait for CI on
+`main`, and push the tag. Started by hand, the workflow does everything up to step 3 and keeps the archives for a day.
+
 ## What the tests look for
 
 The tests have several layers:

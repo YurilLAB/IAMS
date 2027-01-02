@@ -107,9 +107,14 @@ property ships with a test proving it.
   that end after a week, and an identity of the key keeper that a TPM chip can encrypt.
 - **v0.3, keeper identities and operator approval** for shared PostgreSQL deployments. Each keeper can
   sign messages independently. Operators approve changes to the list on each instance.
-- **After v0.3, operators approve each new instance**, once for all of them and while they go on. Copies of the keys and
+- **v0.3, operators approve each new instance**, once for all of them and while they go on. Copies of the keys and
   the password of the database aren't enough any more to add one, and one that is removed counts for nothing within seconds.
-- **After v0.3, one command makes a stolen master key worthless.** Every instance stops trusting it and ends, and IAMS goes on
+- **v0.3, several machines for the internet** in front of one that has the keys, so that a load balancer takes no
+  copies of them. They hear from each other about attacks and share the same limits.
+- **v0.3, outages**: IAMS waits for its database and follows it to another host, starts again by itself when a process
+  stands still, and keeps working for the others while somebody floods it.
+- **v0.3, programs to download** for x86-64 and ARM64, with GitHub's signature for what they were built from.
+- **v0.3, one command makes a stolen master key worthless.** Every instance stops trusting it and ends, and IAMS goes on
   with a new one. New instances get the key once they are approved, and nobody has to copy it from machine to machine.
 
 ## Next, in this order

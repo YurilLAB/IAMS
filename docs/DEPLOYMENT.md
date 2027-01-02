@@ -257,7 +257,9 @@ counts for nothing then. An instance that still has the old one doesn't start wi
 [`deploy/iams.service`](../deploy/iams.service) (systemd) and
 [`deploy/Containerfile`](../deploy/Containerfile) run IAMS as a user of its own,
 with a read-only system, no capabilities, and no shell in the container. The
-commands to install them are at the top of each file.
+commands to install them are at the top of each file. In the [archive that you can
+download](GETTING_STARTED.md#get-it), the units are in `deploy/` as well, with the commands
+that fit there.
 
 ## Commands on the server
 
@@ -271,8 +273,9 @@ commands to install them are at the top of each file.
 
 ## Older systems and small machines
 
-A program built on a new distribution usually doesn't start on an older one,
-because of its C library. A static build has none and runs on all of them:
+The programs that you can [download](GETTING_STARTED.md#get-it) run on all of them. One that you have
+built yourself on a new distribution usually doesn't start on an older one,
+because of its C library. A static build needs none:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl    # and the package musl-tools

@@ -19,8 +19,10 @@ timeline with you. We're happy to credit reporters who want to be named.
 
 ## Supported versions
 
-IAMS is pre-1.0. Security fixes are made on the `main` branch and included in
-the next release.
+IAMS is pre-1.0. Security fixes are made on the `main` branch and come with the next
+release. Only the latest release gets them, so update when there is a new one: under **Watch**,
+**Custom** and **Releases**, GitHub tells you. [Check what you
+download](docs/GETTING_STARTED.md#get-it) before you run it.
 
 ## Scope
 

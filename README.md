@@ -23,7 +23,7 @@ everybody.
 
 **Set it up**
 
-- [Getting started](docs/GETTING_STARTED.md): build it, sign in for the first time, get ready for real people
+- [Getting started](docs/GETTING_STARTED.md): get it, sign in for the first time, get ready for real people
 - [Run it safely](docs/DEPLOYMENT.md): as a service or in a container, on one machine or two, with keys in an HSM
 - [Every setting](config/iams.example.toml): the example configuration, with explanations
 
@@ -47,6 +47,7 @@ everybody.
 - [Architecture](docs/ARCHITECTURE.md): how it is built, and why
 - [Threat model](docs/THREAT_MODEL.md): what it defends against, and what not
 - [Roadmap](docs/ROADMAP.md): what is done, and what comes next
+- [Changes](CHANGELOG.md): what is new in each version
 - [Approval by several key keepers](docs/QUORUM.md): an experiment, not for real use yet
 
 **Take part**
@@ -95,12 +96,14 @@ share one set of keys. The
 
 ## Quick start
 
-This takes [Rust](https://rustup.rs) 1.89 or newer and a C compiler.
+On any Linux with an x86-64 or ARM64 processor:
 
 ```sh
-git clone https://github.com/YurilLAB/IAMS.git && cd IAMS
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
+name=iams-0.3.0-$(uname -m)-linux
+from=https://github.com/YurilLAB/IAMS/releases/download/v0.3.0
+curl -fL -O $from/$name.tar.gz -O $from/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf $name.tar.gz && cd $name && export PATH="$PWD:$PATH"
 
 cp config/iams.example.toml iams.toml
 iams hash-password             # asks for a password for the first administrator
@@ -114,7 +117,8 @@ iams check-config -c iams.toml
 iams serve -c iams.toml
 ```
 
-IAMS now answers at `http://localhost:8080`. [Getting started](docs/GETTING_STARTED.md) goes on from here: the
+IAMS now answers at `http://localhost:8080`. [Getting started](docs/GETTING_STARTED.md) says how to [check where the
+program comes from](docs/GETTING_STARTED.md#get-it) or build it yourself, and goes on from here: the
 administrator console, a first application, PostgreSQL, and [what to do before real people use
 it](docs/GETTING_STARTED.md#before-real-people-use-it).
 
@@ -123,7 +127,8 @@ it](docs/GETTING_STARTED.md#before-real-people-use-it).
 - **SAML**, and signing in through another identity provider. Both are [next on the list](docs/ROADMAP.md).
 - **Reset a forgotten password by e-mail.** For now, it takes a [command on the
   server](docs/ADMINISTRATION.md#accounts-that-nobody-uses), while IAMS is stopped. People with a passkey get in without a password.
-- **Programs that are ready to download.** For now, you build it yourself.
+- **Container images that are ready to download.** For now, you [build your
+  own](docs/DEPLOYMENT.md#as-a-service-or-in-a-container).
 - **Separate processes on anything but Linux.** They are what limits a break-in, so use Linux for real people.
 
 ## Contributing, security and licence

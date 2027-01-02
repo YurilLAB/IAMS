@@ -2,7 +2,8 @@
 
 From nothing to a running IAMS: first on your own computer, then for real people.
 
-- [Build it and start it](#build-it-and-start-it)
+- [Get it](#get-it)
+- [Start it](#start-it)
 - [Open the administrator console](#open-the-administrator-console)
 - [Connect a first application](#connect-a-first-application)
 - [Before real people use it](#before-real-people-use-it)
@@ -10,20 +11,48 @@ From nothing to a running IAMS: first on your own computer, then for real people
 - [Several instances](#several-instances)
 - [Update IAMS](#update-iams)
 
-## Build it and start it
+## Get it
 
-You need [Rust](https://rustup.rs) 1.89 or newer and a C compiler. Linux is best: only there does IAMS
-[split itself up](DEPLOYMENT.md#limit-what-a-break-in-gets) to limit what a break-in gets.
+Linux is best: only there does IAMS [split itself up](DEPLOYMENT.md#limit-what-a-break-in-gets) to limit what a break-in
+gets. There is a program for x86-64 and one for ARM64. Each runs on every
+distribution and needs nothing else.
 
-1. Build it:
+1. Download it from the [releases](https://github.com/YurilLAB/IAMS/releases), and see that it has arrived complete:
 
    ```sh
-   git clone https://github.com/YurilLAB/IAMS.git && cd IAMS
-   cargo build --release
-   export PATH="$PWD/target/release:$PATH"
+   name=iams-0.3.0-$(uname -m)-linux
+   from=https://github.com/YurilLAB/IAMS/releases/download/v0.3.0
+   curl -fL -O $from/$name.tar.gz -O $from/SHA256SUMS
+   sha256sum --check --ignore-missing SHA256SUMS
    ```
 
-2. Take the example configuration, and make the two values that it asks for:
+2. See that it was built from the code in this repository, and that nobody has swapped it since. GitHub signs that, and its
+   [command](https://cli.github.com) `gh` checks it:
+
+   ```sh
+   gh attestation verify $name.tar.gz --repo YurilLAB/IAMS
+   ```
+
+3. Unpack it. The program is there with these guides, with examples for its configuration and for systemd, and with the
+   licences of everything that is in it.
+
+   ```sh
+   tar -xzf $name.tar.gz && cd $name
+   export PATH="$PWD:$PATH"
+   ```
+
+**Or build it yourself**, with [Rust](https://rustup.rs) 1.89 or newer and a C compiler:
+
+```sh
+git clone https://github.com/YurilLAB/IAMS.git && cd IAMS
+git checkout v0.3.0        # without this, you get what the next version will be
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+```
+
+## Start it
+
+1. Take the example configuration, and make the two values that it asks for:
 
    ```sh
    cp config/iams.example.toml iams.toml
@@ -34,7 +63,7 @@ You need [Rust](https://rustup.rs) 1.89 or newer and a C compiler. Linux is best
    In `iams.toml`, put the first hash into `password_hash` under `[[tenants.users]]`, and the `secret_hash` into
    the one under `[[tenants.clients]]`. The application needs the `client_secret` itself, and nobody else does.
 
-3. Check the configuration, and start IAMS:
+2. Check the configuration, and start IAMS:
 
    ```sh
    iams check-config -c iams.toml

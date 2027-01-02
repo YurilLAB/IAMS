@@ -1,0 +1,138 @@
+name: Release
+
+# For a tag such as v0.3.0: builds the programs, has GitHub sign what they were built from, and
+# adds them to the draft of a release. A person reads the draft and publishes it. Started by
+# hand, it builds and tests everything and keeps it for a day, and makes no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 4
+  RUSTFLAGS: -D warnings
+
+jobs:
+  allowed:
+    name: the tag, and the checks of its commit
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The tag says the version, and CI has passed for this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
+          test "$passed" -ge 1
+
+  build:
+    name: program for ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      IAMS_CI_HEAD: ${{ github.sha }}
+      IAMS_CI_CHECKOUT: ${{ github.sha }}
+      RUST_TEST_THREADS: 2
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      # No cache: what other jobs have left behind has no business in what people install.
+      - run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y musl-tools
+      - name: Build it, and exercise its scanner and voters
+        run: python3 -B scripts/ci/release.py --exercise native
+      - name: Pack it with the examples and all licences
+        run: python3 -B scripts/ci/package.py target/"$CARGO_BUILD_TARGET"/release/iams "$RUNNER_TEMP/files"
+      - name: Unpack it, and install it as the archive says
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/files/*.tar.gz --strip-components 1 -C "$RUNNER_TEMP/unpacked"
+          cp deploy/test-service.sh "$RUNNER_TEMP/unpacked/deploy/"
+          cd "$RUNNER_TEMP/unpacked"
+          cat > iams.toml <<'END'
+          [server]
+          issuer = "http://localhost:8080"
+          bind = "127.0.0.1:8080"
+          data_dir = "/var/lib/iams/data"
+          isolation = "require"
+          [[tenants]]
+          slug = "acme"
+          name = "Acme"
+          END
+          sed -n 's/^#   sudo /sudo /p' deploy/iams.service > install.sh
+          bash -e install.sh
+          bash deploy/test-service.sh
+      - if: failure()
+        run: sudo journalctl -u iams --no-pager -o cat -n 100
+      - name: Try it on older systemd and C library versions
+        run: >-
+          deploy/test-containers.sh "$RUNNER_TEMP/unpacked/iams"
+          docker.io/almalinux/8-init docker.io/almalinux/9-init
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.arch }}
+          path: ${{ runner.temp }}/files/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # Runs nothing of what was built, and nothing that somebody else has written but these actions.
+  draft:
+    name: signature and draft
+    needs: [allowed, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - run: cd files && test "$(ls | wc -l)" = 2 && sha256sum -- *.tar.gz | tee SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: files/SHA256SUMS
+      - name: Add them to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "IAMS ${GITHUB_REF_NAME#v}" --notes ""
+            draft=true
+          fi
+          # Nobody swaps the files of a release that people already install.
+          test "$draft" = true
+          gh release upload "$GITHUB_REF_NAME" files/* --clobber
