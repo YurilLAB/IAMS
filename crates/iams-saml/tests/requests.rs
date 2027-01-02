@@ -247,6 +247,8 @@ fn a_reader_for_nothing_but_elements_attributes_and_text() {
         "<?xml version=\"1.0\"encoding=\"utf-8\"?><a/>",
         "<?xml version=\"1.0\" version=\"1.0\"?><a/>",
         " <?xml version=\"1.0\"?><a/>",
+        // Right, but there are readers that don't take it.
+        "<?xml\nversion=\"1.0\"?><a/>",
     ];
     for text in bad {
         assert!(xml::read(text).is_err(), "{text}");
@@ -279,6 +281,9 @@ fn line_ends_and_spaces() {
     let a = xml::read("<a b=\"1\r\n2\t3&#9;4\">x\r\ny\rz&#13;</a>").unwrap();
     assert_eq!(a.attribute("b"), Some("1 2 3\t4"));
     assert_eq!(a.text, "x\ny\nz\r");
+    // What is written as a number is no part of a line end.
+    let a = xml::read("<a>&#13;\n&#13;\r&lt;\r&lt;\r\n</a>").unwrap();
+    assert_eq!(a.text, "\r\n\r\n<\n<\n");
 }
 
 #[test]

@@ -144,7 +144,8 @@ impl<'a> Reader<'a> {
     /// `<?xml version="1.0" encoding="UTF-8"?>`, if it is there.
     fn declaration(&mut self) -> Result<(), NotXml> {
         const WRONG: NotXml = NotXml("only XML 1.0 in UTF-8 will do");
-        if !self.take("<?xml") {
+        // A line could end there, but some readers want a space. Nobody writes anything else.
+        if !self.rest.starts_with("<?xml ") || !self.take("<?xml") {
             return Ok(());
         }
         let mut names = vec!["version", "encoding", "standalone"].into_iter();
