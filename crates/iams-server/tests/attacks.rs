@@ -974,3 +974,30 @@ async fn the_application_in_the_bait_is_there() {
         assert_eq!(ask(&name, path).await, ask("portal", path).await);
     }
 }
+
+/// The fuzzer goes by this.
+#[test]
+fn only_what_gets_out_of_its_value_breaks_out_of_a_page() {
+    for fine in [
+        r#"<input name="a" value="x9=b"><input value='x9='>"#,
+        r#"<p class="x9"> x9= "x9= 'x9= &lt;x9&gt;</p>"#,
+        r#"<a href="/?a=&quot;x9=&amp;b= x9=">x9</a x9><br/>"#,
+        r#"<script>if (a<b) c("'")</script><style>p>a{}</style><p title="x9">"#,
+    ] {
+        assert!(!breaks_out(fine, "x9"), "{fine}");
+    }
+    for theirs in [
+        r#"<input value=""x9="">"#,
+        r#"<input value="a" x9=b>"#,
+        r#"<input value=''x9=''>"#,
+        r#"<img/x9=1>"#,
+        "<p>a</p>\n<br\nx9>",
+        "<p>a<x9>",
+        r#"<input value="<x9>">"#,
+        r#"<script>var a = "x9";</script>"#,
+        r#"<style>x9{}</style>"#,
+        r#"<script>a</script><p title=""x9=1>"#,
+    ] {
+        assert!(breaks_out(theirs, "x9"), "{theirs}");
+    }
+}

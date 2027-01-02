@@ -496,6 +496,54 @@ pub fn hidden_pending(html: &str) -> String {
     html[start..start + html[start..].find('"').unwrap()].to_string()
 }
 
+/// Whether somebody who wrote this has got a tag, an attribute or a part of a script of their own
+/// into the page. Read as browsers do: what is between quotes is a value, whatever it begins with.
+pub fn breaks_out(page: &str, mark: &str) -> bool {
+    let tag_of_theirs = format!("<{mark}");
+    let mut rest = page;
+    while let Some(at) = rest.find('<') {
+        if rest[at..].starts_with(&tag_of_theirs) {
+            return true;
+        }
+        rest = &rest[at + 1..];
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let (mut quote, mut is_new, mut end) = (None, false, rest.len());
+        for (at, c) in rest.char_indices() {
+            match (quote, c) {
+                (Some(open), _) if c == open => (quote, is_new) = (None, true),
+                (Some(_), _) => {}
+                (None, '>') => {
+                    end = at;
+                    break;
+                }
+                (None, '"' | '\'') => quote = Some(c),
+                (None, _) if is_new && rest[at..].starts_with(mark) => return true,
+                (None, _) => is_new = c.is_ascii_whitespace() || c == '/',
+            }
+        }
+        let tag = &rest[..end];
+        // Even in a value, nobody else's tags are there as they are.
+        if tag.contains(&tag_of_theirs) {
+            return true;
+        }
+        rest = &rest[end..];
+        // No tags in there, and nothing that anybody else has written.
+        if let Some(whole) = ["script", "style"]
+            .iter()
+            .find(|name| tag.starts_with(**name))
+        {
+            let inside = rest.find(&format!("</{whole}")).unwrap_or(rest.len());
+            if rest[..inside].contains(mark) {
+                return true;
+            }
+            rest = &rest[inside..];
+        }
+    }
+    false
+}
+
 pub fn flow_cookie(r: &Resp) -> String {
     let set = r.header(header::SET_COOKIE);
     assert!(

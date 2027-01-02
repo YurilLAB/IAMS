@@ -151,10 +151,7 @@ fn check(input: &str, asked: &str, r: &Resp, knows_something: bool) {
     assert_ne!(r.status.as_u16(), 500, "{}", about());
     let is_page = r.header(header::CONTENT_TYPE).starts_with("text/html");
     if is_page && input.contains("x9") {
-        // Marks that only the fuzzer writes, and that can't be part of a token.
-        for mark in ["<x9", "\"x9=", "'x9="] {
-            assert!(!r.body.contains(mark), "{}", about());
-        }
+        assert!(!breaks_out(&r.body, "x9"), "{}", about());
     }
     if is_page {
         assert!(

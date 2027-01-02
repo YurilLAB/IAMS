@@ -1,0 +1,2 @@
+GET /logout?id_token_hint=x9=&post_logout_redirect_uri=https%3A%2F%2Fwiki.acme.example%2Fcb&client_id=wiki&state=%22x9%3D%27%20x9%3D
+cookie: {session}
