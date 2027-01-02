@@ -58,6 +58,8 @@ mod old_kernel;
 mod outages;
 #[path = "common/ports.rs"]
 mod ports;
+#[path = "isolation/together.rs"]
+mod together;
 
 use ports::free_port;
 
@@ -1158,6 +1160,12 @@ impl Collector {
 
     /// Have `site` send its audit log here.
     fn takes(&mut self, site: &mut Site, name: &str) {
+        self.is_named_by(site, name);
+        self.config += &Self::entry_of(site);
+    }
+
+    /// Only what `site` has to know for that.
+    fn is_named_by(&self, site: &mut Site, name: &str) {
         let certificate = self.site.path("cert.pem");
         site.sections = format!(
             "[audit_collector]\nurl = \"https://localhost:{}\"\nkey = \"{}\"\n\
@@ -1168,7 +1176,6 @@ impl Collector {
             self.site.env["READER"],
             site.sections,
         );
-        self.config += &Self::entry_of(site);
     }
 
     fn start(&self) -> Running {

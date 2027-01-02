@@ -877,6 +877,23 @@ mod tests {
     use super::MasterKeyFrom::{Command, File, Folder};
     use super::*;
 
+    /// Whoever updates IAMS has stores that were sealed and signed with these, and applications
+    /// that have such a certificate.
+    #[test]
+    fn an_update_changes_no_key() {
+        let secrets = Secrets::derive(&[7; 32]).unwrap();
+        let short = |bytes: &[u8]| b64::encode(&iams_crypto::hash::sha256(bytes)[..6]);
+        let seeds = [
+            &secrets.typing,
+            &secrets.decoys,
+            &secrets.saml,
+            &secrets.audit_key,
+        ];
+        let seeds = seeds.map(|seed| seed.with(|seed| short(seed)));
+        assert_eq!(seeds, ["li7ML78E", "w2wI5-yb", "DvC-4hI-", "7oyrEXq_"]);
+        assert_eq!(secrets.installation(), "O0ptt94lFm0TeLZCWD3neg");
+    }
+
     #[test]
     fn keys_persist_rotate_and_are_private() {
         let dir = tempfile::tempdir().unwrap();

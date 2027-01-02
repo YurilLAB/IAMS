@@ -348,6 +348,7 @@ async fn logs_of_other_instances_have_to_be_there() {
     wanted.logs = vec![log.clone()];
     let refused = one.replace(&wanted).await.unwrap_err();
     assert!(refused.contains("not to their end"), "{refused}");
+    assert!(refused.contains("Stop IAMS at each of them"), "{refused}");
     fs::write(&log, two.log()).unwrap();
     one.replace(&wanted).await.unwrap();
     let there = one.contents().await;

@@ -454,8 +454,8 @@ impl Here<'_> {
         Err(format!(
             "there are other instances whose audit logs aren't here, or not to their end:{}\nWhoever \
              was in may know the passwords that were typed there, and only those logs say whose they \
-             are. Copy audit.jsonl from the data folder of each of them to this machine, and run this \
-             again with --log and the copy. Or run it with --forget-passwords: then nobody can go on \
+             are. Stop IAMS at each of them, so that nothing is added any more, copy audit.jsonl from \
+             the data folder there to this machine, and run this again with --log and the copy. Or run it with --forget-passwords: then nobody can go on \
              with their password",
             list.collect::<String>()
         ))

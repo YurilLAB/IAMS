@@ -558,6 +558,9 @@ within a minute if an instance falls silent, and has contradictions side by side
   three processes do everything they are for, with files and with PostgreSQL,
   while `iams check-isolation` tries what an intruder would. The same attempts
   are made without isolation, where all of them have to succeed.
+- **Everything at once** (`tests/isolation/together.rs` in `iams-server`): two instances with two machines in front
+  of each, operators, a collector, and all protections switched on. People work there, somebody is dismissed, somebody
+  attacks, an intruder gets in, and a new master key puts an end to that.
 - **Backups** (`tests/backup.rs` in `iams-server`): restored with files and with PostgreSQL, altered in every
   part, cut short, false ones, with logs that fit and logs that don't, and interrupted at every step. Accounts
   are deleted, and older copies of the store put back.

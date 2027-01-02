@@ -2192,7 +2192,8 @@ impl LocalAuthority {
 
     fn record_backups(&self) -> Result<(), Refusal> {
         let now = self.now();
-        let others = self.keepers.lock().count(now) > 1;
+        let me = self.me();
+        let others = self.keepers.lock().count(me.as_deref(), now) > 1;
         let mut noted = self.noted.lock();
         match noted.new_ones(&self.seal) {
             Ok(new) => {
@@ -2466,9 +2467,10 @@ impl LocalAuthority {
     }
 
     pub(super) fn count_instances(&self) -> Result<InstancesThere, Refusal> {
+        let me = self.me();
         let keepers = self.keepers.lock();
         Ok(InstancesThere {
-            there: keepers.count(self.now()),
+            there: keepers.count(me.as_deref(), self.now()),
             behind: keepers.behind(),
         })
     }

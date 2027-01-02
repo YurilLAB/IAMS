@@ -370,6 +370,8 @@ mod tests {
             ("/saml/wiki/sso", Some(Lane::Opening)),
             ("/saml/wiki/metadata", Some(Lane::Opening)),
             ("/saml/answer", Some(Lane::Opening)),
+            ("/saml//answer", Some(Lane::Opening)),
+            ("/saml/wiki/more/answer", Some(Lane::Opening)),
             ("/token", Some(Lane::Applications)),
             ("/introspect", Some(Lane::Applications)),
             ("/session/refresh", Some(Lane::Applications)),

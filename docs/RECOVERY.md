@@ -168,7 +168,8 @@ Whoever has a copy of the master key and the password of the database can sign a
    still delete what is in there.
 2. Choose **a machine where nobody was root**. If there is none, go on [from a backup on a new
    one](#a-new-master-key-if-somebody-was-root): on a machine that isn't yours any more, no command does what it says.
-3. Stop IAMS there. The other instances may go on for now.
+3. Stop IAMS there. If only the key was seen, the other instances may go on for now. If somebody was in, stop all of them: whoever
+   types a password there may give it away, and the next step needs their audit logs to the end.
 4. Run this, with the time since when somebody may have been in any of the machines. If nobody was, and only the key may
    have been seen by somebody, say `--nobody-was-in` instead:
 
@@ -200,8 +201,9 @@ Good to know:
 
 - **It may be interrupted at any point.** Run the same command again, and it goes on where it was. It doesn't ask for a second
   approval, and IAMS doesn't start before it is done.
-- **The audit logs of the others** say whose passwords were typed there. With `--intruder-since`, the command asks for them: copy
-  `audit.jsonl` of each of them, and add `--log` with each copy. Or say `--forget-passwords`: then it can go without them.
+- **The audit logs of the others** say whose passwords were typed there. With `--intruder-since`, the command asks for them: stop
+  those instances, copy `audit.jsonl` of each of them, and add `--log` with each copy. What a [collector](MONITORING.md#keep-the-audit-log-where-an-intruder-cant-reach-it)
+  prints with `iams collector read` is as good, and nobody at that machine could change it. Or say `--forget-passwords`: then it can go without them.
 - **Something that no audit log explains** keeps it from going on, and it says what that is. If you know where all of it comes from,
   `--keep-unexplained` keeps it.
 - **Is something still using the database** after a minute and a half? Then the command says from which address. If it is an instance of yours, stop

@@ -441,6 +441,44 @@ async fn an_administrator_registers_one() {
 
 /// The key keeper would take it for the doing of somebody who has taken over the server.
 #[tokio::test]
+async fn nobody_else_sees_or_changes_it() {
+    let t = site().await;
+    let saml = || json!({ "entity_id": ENTITY });
+    // One of another organisation.
+    let mut theirs = t.store.client("old").await.unwrap().unwrap();
+    theirs.client_id = "theirs".into();
+    let tenant = iams_core::model::Tenant {
+        id: iams_core::TenantId::generate(),
+        slug: "other".into(),
+        name: "Other".into(),
+        created_at: START,
+    };
+    theirs.tenant_id = tenant.id;
+    t.store.create_tenant(tenant).await.unwrap();
+    t.add_client(theirs).await;
+    let bob = common::sign_in(&t, "bob", "openid iams:admin:clients").await;
+    let (bob, admin) = (access(&bob), admin(&t).await);
+    for (who, id, expected) in [
+        (&bob, "old", StatusCode::FORBIDDEN),
+        (&admin, "theirs", StatusCode::NOT_FOUND),
+        (&admin, "nobody", StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("/admin/v1/clients/{id}/saml");
+        for (method, body) in [(Method::GET, None), (Method::PUT, Some(saml()))] {
+            let r = send(&t, api(method, &path, who, body)).await;
+            assert_eq!(r.status, expected, "{id}: {}", r.body);
+        }
+    }
+    let path = "/admin/v1/clients/old/saml";
+    assert!(
+        send(&t, api(Method::GET, path, &admin, None))
+            .await
+            .status
+            .is_success()
+    );
+}
+
+#[tokio::test]
 async fn what_makes_no_sense_is_a_mistake_and_no_alarm() {
     let t = site().await;
     let token = admin(&t).await;

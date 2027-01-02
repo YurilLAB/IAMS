@@ -3,16 +3,16 @@
 use super::*;
 
 /// Several machines with one database, where an operator says which of them count.
-struct Several {
-    url: String,
-    schema: String,
-    sections: String,
-    operator: OperatorSecret,
+pub(super) struct Several {
+    pub(super) url: String,
+    pub(super) schema: String,
+    pub(super) sections: String,
+    pub(super) operator: OperatorSecret,
 }
 
 impl Several {
     /// Nothing if there is no database.
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         let Ok(url) = std::env::var("IAMS_TEST_DATABASE_URL") else {
             eprintln!("note: skipped, IAMS_TEST_DATABASE_URL is not set");
             return None;
@@ -40,14 +40,16 @@ impl Several {
     }
 
     /// `iams instance add` or `remove` at `site`, with the approval that it asks for.
-    fn say(&self, site: &Site, what: &str, keys: &[&str]) -> (bool, String) {
+    pub(super) fn say(&self, site: &Site, what: &str, keys: &[&str]) -> (bool, String) {
         self.approve(site, &[&["instance", what], keys].concat())
     }
 
     /// Run a command that takes the approval of the operator, and then with that.
-    fn approve(&self, site: &Site, args: &[&str]) -> (bool, String) {
+    pub(super) fn approve(&self, site: &Site, args: &[&str]) -> (bool, String) {
         let (ok, asked) = site.run(args);
-        assert!(!ok && asked.contains("nothing was changed"), "{asked}");
+        let nothing = ["nothing was changed", "don't have the approval"];
+        let nothing = nothing.iter().any(|says| asked.contains(says));
+        assert!(!ok && nothing, "{asked}");
         let request = asked
             .split_whitespace()
             .rfind(|w| w.starts_with("iams_request_"));
@@ -56,12 +58,12 @@ impl Several {
         site.run(&[args, &["--approval", &approval]].concat())
     }
 
-    fn end(&self) {
+    pub(super) fn end(&self) {
         sql(&self.url, &format!("DROP SCHEMA {} CASCADE", self.schema)).unwrap();
     }
 }
 
-fn key_of(site: &Site) -> String {
+pub(super) fn key_of(site: &Site) -> String {
     let (ok, key) = site.run(&["instance", "key"]);
     assert!(ok, "{key}");
     key.trim().into()
@@ -72,12 +74,12 @@ fn listens(site: &Site) -> bool {
 }
 
 /// Whether what this token says counts at `site`.
-fn takes(site: &Site, token: &str) -> bool {
+pub(super) fn takes(site: &Site, token: &str) -> bool {
     let headers = format!("authorization: Bearer {token}\r\n");
     site.send("GET", "/userinfo", &headers, "").ok()
 }
 
-const WAITS: &str = "waiting for the operators to approve this instance";
+pub(super) const WAITS: &str = "waiting for the operators to approve this instance";
 
 #[test]
 fn a_new_instance_waits_for_an_operator_and_a_removed_one_ends() {
@@ -372,7 +374,7 @@ fn after_a_backup_was_restored_only_the_new_machine_is_an_instance() {
 }
 
 /// A machine with its settings and the password of the database, and nothing else.
-fn empty_one(one: &Site, sections: &str) -> Site {
+pub(super) fn empty_one(one: &Site, sections: &str) -> Site {
     let mut new = Site::new("trusted_proxies = [\"127.0.0.1\"]", sections);
     new.in_front = Some(one.port);
     new.env.clone_from(&one.env);

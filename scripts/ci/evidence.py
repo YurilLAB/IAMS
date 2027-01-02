@@ -27,7 +27,7 @@ STORE = {
 }
 PG_CLUSTER = {
     "pg-list-local", "pg-list-split", "pg-shared-sign-in", "pg-shared-limits", "pg-account-rollback",
-    "pg-store-rollback", "pg-shared-alarm", "pg-incident-recovery", "pg-stop-local", "pg-stop-split",
+    "pg-store-rollback", "pg-shared-alarm", "pg-together", "pg-incident-recovery", "pg-stop-local", "pg-stop-split",
 }
 RELEASE = {"scanner-process", "scanner-service-stop", "five-voters", "release-scanner", "release-voters"}
 LANDLOCK = {"landlock-files", "landlock-tcp"}

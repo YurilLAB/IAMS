@@ -813,9 +813,19 @@ impl Keepers {
         }
     }
 
-    /// How many instances there are, with this one.
-    pub(super) fn count(&self, now: u64) -> usize {
-        1 + self.others.values().filter(|o| o.is_there(now)).count()
+    /// How many instances there are, with this one, which is `me`. Where one has just started
+    /// again, the store still has the sign of the run before.
+    pub(super) fn count(&self, me: Option<&str>, now: u64) -> usize {
+        let there = self.others.values().filter(|o| o.is_there(now));
+        let name = |o: &'_ Other| o.instance.clone().filter(|name| !name.is_empty());
+        let there: Vec<_> = there.map(name).collect();
+        let nameless = there.iter().filter(|name| name.is_none()).count();
+        let names: BTreeSet<_> = there.into_iter().flatten().collect();
+        let others = names
+            .iter()
+            .filter(|name| Some(name.as_str()) != me)
+            .count();
+        1 + others + nameless
     }
 
     /// Nothing for this one itself.
@@ -960,12 +970,12 @@ mod tests {
         let rejected = two.hear(&key(), &changed, Some(&[sign.clone() + "x"]), NOW);
         assert_eq!(rejected.strange, 2);
         assert!(rejected.alarms.is_empty() && rejected.messages.is_empty());
-        assert_eq!(two.count(NOW), 1);
+        assert_eq!(two.count(None, NOW), 1);
         let heard = two.hear(&key(), &messages, Some(&[sign]), NOW);
         assert_eq!(heard.strange, 0);
         assert_eq!(heard.alarms.len(), 1);
         assert_eq!(targets(&heard), ["account 3"]);
-        assert_eq!(two.count(NOW), 2);
+        assert_eq!(two.count(None, NOW), 2);
         assert!(two.hear(&key(), &messages, None, NOW).alarms.is_empty());
     }
 
@@ -1131,7 +1141,7 @@ mod tests {
     #[test]
     fn it_knows_how_many_there_are() {
         let [mut one, mut two, mut three] = [(); 3].map(|()| Keepers::new(NOW));
-        assert_eq!(one.count(NOW), 1);
+        assert_eq!(one.count(None, NOW), 1);
         let show = |k: &mut Keepers, now| k.said(None, now).sign;
         let signs = [
             show(&mut two, NOW),
@@ -1139,7 +1149,7 @@ mod tests {
             show(&mut one, NOW),
         ];
         one.hear(&key(), &[], Some(&signs), NOW);
-        assert_eq!(one.count(NOW + IS_THERE_SECS - 1), 3);
+        assert_eq!(one.count(None, NOW + IS_THERE_SECS - 1), 3);
         // The third one has ended, whatever the store still says.
         let later = NOW + IS_THERE_SECS;
         one.hear(
@@ -1148,17 +1158,40 @@ mod tests {
             Some(&[show(&mut two, later), signs[1].clone()]),
             later,
         );
-        assert_eq!(one.count(later), 2);
+        assert_eq!(one.count(None, later), 2);
         let mut new = Keepers::new(later + 1);
         new.hear(&key(), &[], Some(&signs), later + 1);
-        assert_eq!(new.count(later + 1), 1);
+        assert_eq!(new.count(None, later + 1), 1);
         // A clock that is wrong by an hour runs all the same.
         let mut slow = Keepers::new(NOW - 3600);
         for ahead in [0, 60] {
             let sign = show(&mut slow, later - 3600 + ahead);
             new.hear(&key(), &[], Some(&[sign]), later + ahead);
         }
-        assert_eq!(new.count(later + 60), 2);
+        assert_eq!(new.count(None, later + 60), 2);
+    }
+
+    /// Otherwise, there would be one more for three minutes, and then one would seem to be gone.
+    #[test]
+    fn one_that_has_started_again_is_still_one() {
+        let sign = |instance: &str, at: u64| {
+            let runs = (&Runs::new(at), Some(instance.to_string()), 0);
+            Keepers::new(at).tell(&key(), runs, None, at).sign
+        };
+        let mut one = Keepers::new(NOW);
+        let signs = [
+            sign("one", NOW - 20),
+            sign("two", NOW - 30),
+            sign("two", NOW),
+            sign("three", NOW),
+        ];
+        one.hear(&key(), &[], Some(&signs), NOW);
+        assert_eq!(one.count(Some("one"), NOW), 3);
+        assert_eq!(one.count(Some("four"), NOW), 4);
+        // Some builds don't say which instance they are.
+        let nameless = Keepers::new(NOW).said(None, NOW).sign;
+        one.hear(&key(), &[], Some(&[nameless]), NOW);
+        assert_eq!(one.count(Some("one"), NOW), 4);
     }
 
     /// The store may have been restored from a backup before the start: then what
@@ -1524,7 +1557,7 @@ mod tests {
         for at in [NOW, later, later + 60] {
             let sign = without(&two.says(at).1, None, &older);
             assert!(one.hears(&[], &[&sign], at).behind.is_empty());
-            assert_eq!(one.keeper.count(at), 2);
+            assert_eq!(one.keeper.count(None, at), 2);
         }
         assert_eq!(one.keeper.unconfirmed.open(), 0);
     }
